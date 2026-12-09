@@ -34,6 +34,12 @@ O FAVELA tem duas partes:
 
 <p align="center"><img src="docs/img/como-funciona.png" alt="Como funciona: o seu jogo, o FAVELA, a placa NVIDIA, a sua tela" width="100%"></p>
 
+<p align="center">
+  <a href="docs/img/lancador-inicio.jpg"><img src="docs/img/lancador-inicio.jpg" width="32%"></a>
+  <a href="docs/img/lancador-preparo.png"><img src="docs/img/lancador-preparo.png" width="32%"></a>
+  <a href="docs/img/lancador-builds.jpg"><img src="docs/img/lancador-builds.jpg" width="32%"></a>
+</p>
+
 ## Requisitos
 
 | | |
