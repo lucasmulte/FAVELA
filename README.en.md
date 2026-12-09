@@ -35,9 +35,9 @@ FAVELA has two parts:
 <p align="center"><img src="docs/img/how-it-works.png" alt="How it works: your game, FAVELA, the NVIDIA GPU, your screen" width="100%"></p>
 
 <p align="center">
-  <a href="docs/img/lancador-inicio.jpg"><img src="docs/img/lancador-inicio.jpg" width="32%"></a>
-  <a href="docs/img/lancador-preparo.png"><img src="docs/img/lancador-preparo.png" width="32%"></a>
-  <a href="docs/img/lancador-builds.jpg"><img src="docs/img/lancador-builds.jpg" width="32%"></a>
+  <a href="docs/img/lancador-inicio.png"><img src="docs/img/lancador-inicio.png" width="32%"></a>
+  <a href="docs/img/lancador-jogar.png"><img src="docs/img/lancador-jogar.png" width="32%"></a>
+  <a href="docs/img/lancador-saves.png"><img src="docs/img/lancador-saves.png" width="32%"></a>
 </p>
 
 ## Requirements
