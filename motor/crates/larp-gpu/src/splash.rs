@@ -1330,15 +1330,15 @@ mod tests {
     }
 
     /// Each part's screen drawn into memory (no window, no title) and saved as
-    /// PNG for the eye: `LARP_SPLASH_PNG_DIR`, else `D:\GAME\integ\telinha-0912`.
+    /// PNG for the eye: `LARP_SPLASH_PNG_DIR`, else `X:\favela\integ\telinha-0912`.
     /// The picture is `LARP_SPLASH_IMAGE`, else the user's, if it is there.
     #[test]
     #[ignore = "draws with GDI into memory for a few seconds; writes PNGs; no title"]
     fn the_screen_of_each_part_is_drawn_off_screen() {
         larp_core::i18n::set_language(Some("pt-BR"));
-        let dir = std::env::var_os("LARP_SPLASH_PNG_DIR").map_or_else(|| std::path::PathBuf::from(r"D:\GAME\integ\telinha-0912"), Into::into);
+        let dir = std::env::var_os("LARP_SPLASH_PNG_DIR").map_or_else(|| std::path::PathBuf::from(r"X:\favela\integ\telinha-0912"), Into::into);
         std::fs::create_dir_all(&dir).unwrap();
-        let image = std::env::var_os("LARP_SPLASH_IMAGE").or_else(|| Some(r"D:\GAME\favela-dados\splash\carregar-shaders.png".into()));
+        let image = std::env::var_os("LARP_SPLASH_IMAGE").or_else(|| Some(r"X:\favela\favela-dados\splash\carregar-shaders.png".into()));
         let (picture, source) = screen::pick_picture(image);
         eprintln!("picture: {source:?}");
         let ago = |s: u64| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();

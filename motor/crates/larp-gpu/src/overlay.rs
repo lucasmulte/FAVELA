@@ -875,12 +875,12 @@ mod tests {
     }
 
     /// Pictures of the counter over a light sky and a dark street, bare
-    /// and (for comparison) on its old ground, in `D:\GAME\integ\fps-0912`
+    /// and (for comparison) on its old ground, in `X:\favela\integ\fps-0912`
     /// (`LARP_FPS_PREVIEW_DIR` for another folder).
     #[test]
     #[ignore = "writes pictures for a person to look at"]
     fn preview_pictures() {
-        let dir = std::env::var_os("LARP_FPS_PREVIEW_DIR").map_or_else(|| r"D:\GAME\integ\fps-0912".into(), std::path::PathBuf::from);
+        let dir = std::env::var_os("LARP_FPS_PREVIEW_DIR").map_or_else(|| r"X:\favela\integ\fps-0912".into(), std::path::PathBuf::from);
         std::fs::create_dir_all(&dir).unwrap();
         // A light sky (bright, with a band of white cloud) and a dark street.
         let light = |x: u32, y: u32| -> [u8; 3] {

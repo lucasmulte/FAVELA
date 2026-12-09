@@ -18,7 +18,7 @@
 //!   explorer (the engine's menu; a community build and a report, told by
 //!   the launcher, are listed with their ids), faithful (7 different days,
 //!   10 manual saves).
-//! - The launcher's contract (`D:\GAME\launcher\docs\CONQUISTAS.md`): the
+//! - The launcher's contract (`X:\favela\launcher\docs\CONQUISTAS.md`): the
 //!   whole state as JSON at `FAVELA_ACHIEVEMENTS_FILE`, written to a
 //!   temporary file beside it and renamed over it, by one writer, only when
 //!   it changed. Each entry may carry `progresso` (0 to 100), which the
