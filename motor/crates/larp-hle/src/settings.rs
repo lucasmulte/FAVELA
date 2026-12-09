@@ -1207,6 +1207,9 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // (`LARP_MENU_JOGO_PROBE=1`, once, log only: nothing but a flag otherwise.)
+    // SAFETY: the caller's manager.
+    unsafe { crate::menu_jogo::probe::manager_asked(manager) };
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

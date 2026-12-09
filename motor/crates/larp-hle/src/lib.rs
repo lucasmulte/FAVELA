@@ -30,6 +30,7 @@ macro_rules! assert_layout {
 
 mod audio_class;
 pub mod exit_item;
+pub mod menu_jogo;
 mod host;
 pub mod modules;
 pub mod mods;

@@ -244,6 +244,8 @@ pub fn run(
     unsafe { larp_hle::mousehook::install(image.base()) };
     // SAFETY: as above. ("Sair do jogo" in the title's pause menu; `LARP_EXIT_ITEM=0`: off.)
     unsafe { larp_hle::exit_item::install(image.base()) };
+    // SAFETY: as above. (The title's options menu: `LARP_MENU_JOGO_PROBE=1` reads and logs; nothing else yet.)
+    unsafe { larp_hle::menu_jogo::install(image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
