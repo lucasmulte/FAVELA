@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Pedido de recurso / Feature request
+    url: https://github.com/lucasmulte/FAVELA/issues/new?labels=ideia&title=Ideia%3A+
+    about: Tem uma ideia? Conte aqui. / Got an idea? Tell us here.

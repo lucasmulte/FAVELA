@@ -1,0 +1,6 @@
+# O repositório nunca recebe jogo, saves, tabelas ou binários.
+*.exe
+*.dll
+*.rpf
+bcpack-tables.bin
+motor/target/

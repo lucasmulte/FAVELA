@@ -1,0 +1,756 @@
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::{Console, Unimplemented};
+
+pub fn run(
+    exe: &Path,
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Option<Console>,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+    title_args: &[String],
+) -> Result<()> {
+    use std::sync::Arc;
+    use larp_hle::{HleResolver, HostPolicy};
+    use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+    use larp_loader::erro::{self, Code};
+
+    // FAVELA: crashes are reported from the first line on (to the crash log once its place
+    // is known, below), not only once the title is about to run.
+    larp_loader::report_crashes();
+    // Before anything else lands below 4 GiB: room for the title's
+    // 32-bit graphics heap (`LARP_LOW_WINDOW_MB`).
+    if execute {
+        larp_hle::modules::xmem::reserve_low_window();
+    }
+    // A title that relaunched itself: the old process must be gone first.
+    larp_hle::modules::lifecycle::wait_for_previous();
+    let cfg = larp_core::Config::load()?;
+    // FAVELA: the line the launcher reads when the engine stops for a reason it knows
+    // (`larp_loader::erro`); an earlier run's is removed.
+    erro::use_file(cfg.data_dir.join("favela-erro.txt"));
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    // A missing manifest leaves id 0 and no storage quota.
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    // The crash log beside the title's data, as soon as the title's id is known.
+    let title_data = cfg.data_subdir(&format!("{:08X}", title.id))?;
+    larp_loader::log_crashes_to(title_data.join("crashes.log"));
+    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let prepared = larp_loader::prepare(&original)?;
+    let original_hash = prepared.original_hash.clone();
+    let hash = prepared.original_hash.to_hex();
+    let build = larp_game::identify(&hash);
+    match build {
+        Some(build) => println!("build          {} ({hash})", build.label),
+        None => println!("build          unknown ({hash})"),
+    }
+    // FAVELA: every hook is placed by the known build's offsets; another build would run
+    // without them and fail somewhere later. `FAVELA_BUILD_DESCONHECIDA=1` runs it anyway.
+    if execute && build.is_none() && !larp_core::switch::on("FAVELA_BUILD_DESCONHECIDA") {
+        erro::stop(Code::BuildDesconhecida, &unknown_build(exe, hash.as_str()));
+    }
+    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
+    let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
+    larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
+        keep_env.as_deref(),
+        keep.as_deref(),
+    ));
+    let images = cfg.cache_subdir("images")?;
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    // Our replacement shaders, before the title starts.
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    // DirectStorage's decoded results, beside the translations.
+    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    // Keep an owner in this scope until the watchdog guard has joined its worker.
+    let image = Arc::new(larp_loader::load(&prepared, &images)?);
+    // The title's watchdog is fed while a draw or dispatch waits for its
+    // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
+    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
+        larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+    }
+
+    // The program is mapped from the copy `load` wrote: the file's bytes
+    // and their patched copy are not read again, and were held for the
+    // whole run (two blocks of 114.7 MB each for the title, in
+    // physical memory: one run's memory map).
+    drop(prepared);
+    drop(original);
+    larp_hle::runtime::set_main_image(image.base());
+    larp_hle::runtime::set_image_path(image.base(), exe);
+    larp_hle::modules::kernel::set_title_args(exe, title_args);
+    println!(
+        "mapped at      {:#x} (preferred {:#x})",
+        image.base(),
+        image.info().image_base
+    );
+    let resolver = HleResolver::new(if strict {
+        HostPolicy::none()
+    } else {
+        HostPolicy::default()
+    });
+    let wanted = |dll: &str| title_dll(&resolver.host, dll);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    println!(
+        "title          {:08X}, storage {} ({} MB)",
+        title.id,
+        storage.display(),
+        title.storage_bytes >> 20
+    );
+    // The console's fixed drives: the package as `G:`, temporary files `T:`.
+    larp_hle::modules::files::mount_at('G', title_dir);
+    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    larp_hle::modules::files::mount_at('T', &temp);
+    larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    let console = console.map(|console| match console {
+        Console::SeriesX => larp_hle::console::Console::SeriesX,
+        Console::SeriesS => larp_hle::console::Console::SeriesS,
+    });
+    larp_hle::console::set(larp_hle::settings::console(console, &settings));
+    println!("console        {}", larp_hle::console::current().name());
+    larp_hle::ask_host_ray_tracing(larp_hle::settings::host_rt(&settings));
+    println!("ray tracing    {}", if larp_hle::host_ray_tracing() { "by the card's RT cores" } else { "off" });
+    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    for (name, dll) in &dlls {
+        println!("title dll      {name} at {:#x}", dll.base());
+        larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+    }
+
+    let policy = match unimplemented {
+        Unimplemented::Trap => UnimplementedPolicy::Trap,
+        Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
+    };
+    let with_dlls = WithTitleDlls {
+        inner: &resolver,
+        dlls: &dlls,
+    };
+    // The title's Bink exports go through the movie skipper when
+    // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
+    let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    let show = |name: &str, report: BindReport| {
+        println!(
+            "bound          {name}: {} hle, {} host, {} title, {} missing",
+            report.hle,
+            report.host,
+            report.title,
+            report.missing.len()
+        );
+        for m in &report.missing {
+            println!("  missing      {}!{}", m.dll, m.symbol);
+        }
+    };
+    for (name, dll) in &dlls {
+        show(name, dll.bind_imports(&with_dlls, policy)?);
+    }
+    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    if !execute {
+        println!("not executing (pass --execute to start the title)");
+        return Ok(());
+    }
+    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
+    // and PC Keyboard key-cap prompts:
+    //   LARP_PROMPTS=auto (default): the pictures of what the player used last, as each of
+    //     the title's screens loads them; before anything is pressed, PlayStation prompts if
+    //     a DualSense/DS4 pad is connected, else LARP_PROMPTS_START (the same names; xbox)
+    //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
+    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    {
+        use larp_game::prompts::{self, hook::Wanted};
+        let named = std::env::var("LARP_PROMPTS").ok();
+        let wanted: Option<(&str, Wanted)> = match named.as_deref().and_then(prompt_style) {
+            Some(None) => None,
+            Some(Some(prompts::Style::PlayStation)) => {
+                Some(("PlayStation symbols", || Some(prompts::Style::PlayStation)))
+            }
+            Some(Some(prompts::Style::KeyCaps)) => Some(("Keyboard key caps", || Some(prompts::Style::KeyCaps))),
+            None => Some(("of the device in use", prompts_in_use)),
+        };
+        if let (Some((label, wanted)), Some(b)) = (wanted, build) {
+            use larp_hle::modules::gameinput::mnk;
+            if let Some(keys) = mnk::prompt_keys() {
+                prompts::use_bound_keys(keys);
+                prompts::use_printed_letters(mnk::printed_letters());
+            }
+            // SAFETY: the mapped and bound image of the build the offsets belong to, before
+            // any title thread runs.
+            match unsafe { prompts::hook::install(&image, b.key_prompts, wanted) } {
+                Ok(()) => println!("prompts        {label}: hook placed"),
+                Err(refused) => println!("prompts        {label}: {refused}"),
+            }
+        }
+        larp_hle::modules::gameinput::install_dualsense_triggers();
+    }
+    // Which processors title threads run on, before anything starts one.
+    larp_hle::modules::placement::start();
+    // The settings file before the hooks that read it.
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // FAVELA: the splash screen, once the language is known and before the title has a window.
+    larp_hle::splash::open();
+    if let Some(res) = larp_hle::settings::requested_resolution() {
+        crate::hooks::ui_pool_for_resolution(
+            &hash,
+            image.base(),
+            larp_hle::console::current() == larp_hle::console::Console::SeriesS,
+            res,
+        );
+    }
+    larp_hle::modules::kernel::report_host_aborts();
+    larp_hle::runtime::use_console_timers();
+    // Every thread's stack when the title stops for good (the stall observer).
+    larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    #[cfg(feature = "diagnostics")]
+    diagnostics();
+    // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    crate::subrender::recording_threads(&hash, image.base());
+    bvh_builder(&image, &hash)?;
+    crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::capacities(&hash, image.base());
+    crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::hooks::streamed_final(&hash, image.base());
+    crate::hooks::render_phases(&hash, image.base());
+    crate::hooks::render_phases_create(&hash, image.base());
+    crate::hooks::scenes(&hash, image.base());
+    crate::hooks::reflex(&hash, image.base());
+    crate::hooks::mods(&hash, image.base());
+    crate::hooks::global_tables(&hash, image.base());
+    crate::hooks::descriptor_tables(&hash, image.base());
+    crate::hooks::wcheap_final(&hash, image.base());
+    dlss(&hash, &image)?;
+    crate::hooks::view_pool_free(&hash, image.base());
+    crate::hooks::stream_band_choice(&hash, image.base());
+    crate::hooks::settings(&hash, image.base());
+    crate::hooks::rain_height_range(&hash, image.base());
+    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    #[cfg(feature = "diagnostics")]
+    crate::hooks::mip_counts(&hash, image.base());
+    #[cfg(feature = "diagnostics")]
+    crate::hooks::speech(&hash, image.base());
+    crate::hooks::video_planes(&hash, image.base());
+    crate::heap_events::heap_events(&hash, image.base());
+    // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mousehook::install(image.base()) };
+    // SAFETY: as above. ("Sair do jogo" in the title's pause menu; `LARP_EXIT_ITEM=0`: off.)
+    unsafe { larp_hle::exit_item::install(image.base()) };
+    let late = LateDlls {
+        host: resolver.host.clone(),
+        title_dir: title_dir.to_owned(),
+        cache_dir: images,
+        policy,
+        mapped: std::sync::Mutex::new(dlls.clone()),
+        lock: LoaderLock::default(),
+    };
+    larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
+        late.load(file, show).map_err(|e| format!("{e:#}"))
+    }));
+    // FAVELA: no title code runs on a PC whose card cannot be the host device.
+    check_card();
+    // Start only after setup succeeds, immediately before title code can run.
+    // The guard joins its worker before the mapped image is released.
+    let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // SAFETY: imports are bound; from here on we run title code.
+    let main = unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let code = main
+        .join()
+        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    drop(_title_watchdog);
+    if larp_hle::modules::gameinput::stop_playstation_rumble() {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    println!("title exited with {code}");
+    Ok(())
+}
+
+/// FAVELA: the sentence for a game executable of a build the engine does not know.
+fn unknown_build(exe: &Path, hash: &str) -> String {
+    let known: Vec<String> = larp_game::KNOWN_BUILDS
+        .iter()
+        .map(|b| format!("{} (BLAKE3 {}...)", b.label, &b.blake3[..16]))
+        .collect();
+    format!(
+        "o executável do jogo ({}) não é uma versão que o FAVELA conhece: o BLAKE3 dele é {hash}, e o FAVELA \
+         roda só {}. Use o dump da versão certa do jogo.",
+        exe.display(),
+        known.join(", ")
+    )
+}
+
+/// FAVELA: stops the engine, with its reason ([`larp_loader::erro`]), on a PC where the
+/// host device cannot be made (no D3D12 device, or none with enhanced barriers), before
+/// any title code runs: else the title would start and find no device.
+fn check_card() {
+    use larp_hle::HostCheck;
+    use larp_loader::erro::{self, Code};
+    match larp_hle::check_host_device() {
+        HostCheck::Ready { adapter, vram_mb } => {
+            println!("card           {adapter} ({vram_mb} MB): D3D12 with enhanced barriers")
+        }
+        HostCheck::Skipped(why) => println!("card           not checked before the title ({why})"),
+        HostCheck::NoDevice(error) => {
+            let runtime = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("D3D12").join("D3D12Core.dll")));
+            let missing = match runtime {
+                Some(file) if !file.is_file() => format!(
+                    "Falta {} (o runtime D3D12 que vai junto com o motor): reinstale o FAVELA. ",
+                    file.display()
+                ),
+                _ => String::new(),
+            };
+            erro::stop(
+                Code::SemD3d12,
+                &format!(
+                    "nenhuma placa de vídeo criou um dispositivo D3D12 ({error}). {missing}Atualize o driver da \
+                     placa de vídeo e confira se o Windows põe o motor na placa dedicada."
+                ),
+            );
+        }
+        HostCheck::NoEnhancedBarriers(lacking) => erro::stop(
+            Code::SemBarreiras,
+            &format!(
+                "a placa de vídeo não tem as enhanced barriers do D3D12, que o motor exige ({lacking}). \
+                 Atualize o driver da placa de vídeo e o Windows; placas antigas demais não servem."
+            ),
+        ),
+    }
+}
+
+/// The style a name of `LARP_PROMPTS` gives; `None` inside for the title's
+/// own pictures, and outside for a name that gives none (`auto`).
+fn prompt_style(name: &str) -> Option<Option<larp_game::prompts::Style>> {
+    use larp_game::prompts::Style;
+    match name.trim().to_ascii_lowercase().as_str() {
+        "xbox" => Some(None),
+        "playstation" | "ps" | "dualsense" => Some(Some(Style::PlayStation)),
+        "keys" | "keycaps" | "keyboard" | "kb" => Some(Some(Style::KeyCaps)),
+        _ => None,
+    }
+}
+
+/// The button pictures of what the player used last (`LARP_PROMPTS=auto`).
+fn prompts_in_use() -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::{Used, last_used, playstation_pad_present};
+    match last_used() {
+        Used::PlayStation => Some(Style::PlayStation),
+        Used::Pad => None,
+        Used::Keys => Some(Style::KeyCaps),
+        Used::Nothing if playstation_pad_present() => Some(Style::PlayStation),
+        Used::Nothing => std::env::var("LARP_PROMPTS_START").ok().as_deref().and_then(prompt_style).flatten(),
+    }
+}
+
+/// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
+/// else `pipeline_cache_dir` of the title's settings file (read here, before
+/// the title starts), else the cache's `pipelines`. A folder asked for that
+/// is inside the source tree or cannot be made is said once, and the
+/// cache's is used.
+fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+    use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
+    let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
+    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+    if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
+        let by = match from {
+            PipelinesFrom::Env => "LARP_PIPELINE_CACHE_DIR".to_owned(),
+            PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
+        };
+        match cache_dir_at(&dir) {
+            Ok(dir) => {
+                let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
+                println!(
+                    "pipelines      kept in {} (from {by}){}",
+                    dir.display(),
+                    if fixed { "; fixed by the environment: pipeline_cache_dir (LARP_PIPELINE_CACHE_DIR)" } else { "" }
+                );
+                return Ok(dir);
+            }
+            Err(e) => tracing::warn!(
+                "pipeline cache: {} (from {by}) cannot be used ({e:#}); the cache's pipelines folder is used",
+                dir.display()
+            ),
+        }
+    }
+    cfg.cache_subdir("pipelines")
+}
+
+fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
+    env.map_or(setting == Some("on"), |value| value == "1")
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::prompt_style;
+    use larp_game::prompts::Style;
+
+    #[test]
+    fn a_named_style_is_kept_and_any_other_name_follows_the_device() {
+        assert_eq!(prompt_style("xbox"), Some(None));
+        assert_eq!(prompt_style(" DualSense "), Some(Some(Style::PlayStation)));
+        assert_eq!(prompt_style("keys"), Some(Some(Style::KeyCaps)));
+        assert_eq!(prompt_style("auto"), None);
+        assert_eq!(prompt_style(""), None);
+    }
+}
+
+#[cfg(test)]
+mod pipeline_residency_tests {
+    use super::keep_graphics_pipelines;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn residency_is_opt_in_and_environment_overrides_the_settings_file() {
+        assert!(!keep_graphics_pipelines(None, None));
+        assert!(!keep_graphics_pipelines(None, Some("default")));
+        assert!(!keep_graphics_pipelines(None, Some("off")));
+        assert!(keep_graphics_pipelines(None, Some("on")));
+        assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
+    }
+}
+
+/// The title's calls into the console's ray-tracing structure builder
+/// (`XboxBvhBuilder.dll`) go to `larp_gpu::bvh`, which answers the prebuild with the host's
+/// sizes and the build, rehydrate and copy calls with host structures alone (the prebuild with
+/// the DLL's own when the host has no ray tracing), and the title's structure memory is the
+/// layer's buffers (`crate::hooks::bvh_memory`). Only if all four imports are there and both
+/// memory functions are detoured; else no import is touched (a detour placed runs the function
+/// as it was), and nothing builds the title's structures.
+fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
+    use larp_hle::bvh;
+    const DLL: &str = "xboxbvhbuilder";
+    const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
+    let imports = [
+        (PREBUILD, bvh::prebuild as *const () as usize),
+        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
+        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
+        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+    ];
+    // All four first: one missing, or bound to nothing (the prebuild's is called without host
+    // ray tracing), leaves every slot as it was.
+    let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
+    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
+        tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
+        return Ok(());
+    }
+    if !crate::hooks::bvh_memory(hash, image.base()) {
+        tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
+        return Ok(());
+    }
+    let mut console_prebuild = 0;
+    for (symbol, entry) in imports {
+        let original = image.hook_import(DLL, symbol, entry)?;
+        if symbol == PREBUILD {
+            console_prebuild = original.unwrap_or(0);
+        }
+        tracing::debug!("hook: {symbol} (host ray tracing)");
+    }
+    bvh::now_hooked(console_prebuild);
+    Ok(())
+}
+
+/// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
+/// by DLSS or FSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+/// FidelityFX imports go to the layer and the title's upscaler pick is
+/// detoured to the FidelityFX path. Everything is checked first (the build's
+/// hooks, the imports, NGX and AMD's runtime on the host device); each of
+/// the two missing is said, and with neither the title is left as it is.
+fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+    use larp_hle::dlss;
+    if !dlss::wanted() {
+        return Ok(());
+    }
+    let not_used = |why: &str| {
+        println!("dlss           not used: {why}");
+        dlss::not_used(why);
+    };
+    const DLL: &str = "amd_fidelityfx_loader_xbox";
+    let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
+        not_used("no hooks for this build (the upscaler's pick)");
+        return Ok(());
+    };
+    let imports = [
+        ("ffxCreateContext", dlss::create_context as *const () as usize),
+        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
+        ("ffxDispatch", dlss::dispatch as *const () as usize),
+        ("ffxQuery", dlss::query as *const () as usize),
+    ];
+    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
+        not_used(&format!("no import {missing}"));
+        return Ok(());
+    }
+    // Each upscaler readied by itself: one missing leaves the other.
+    let mut ready = false;
+    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", larp_hle::fsr::prepare())] {
+        match prepared {
+            Ok(line) => {
+                println!("dlss           {name}: {line}");
+                ready = true;
+            }
+            Err(why) => {
+                println!("dlss           {name} not there: {why}");
+                dlss::missing(upscaler, &why);
+            }
+        }
+    }
+    if !ready {
+        not_used("neither DLSS nor FSR is there");
+        return Ok(());
+    }
+    // The imports first: only the FidelityFX path calls them, and it is not
+    // taken until the pick is detoured. The console's FidelityFX code is
+    // never called.
+    for (symbol, entry) in imports {
+        image.hook_import(DLL, symbol, entry)?;
+        tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
+    }
+    if crate::hooks::upscaler_mode(image.base(), &mode) {
+        // Frame generation goes by the upscaler dispatch's inputs.
+        crate::hooks::camera_source(hash, image.base());
+        // Each generator's answer: NGX's where DLSS's prepare made it
+        // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
+        for line in larp_hle::dlssfg::prepare() {
+            println!("dlss           {line}");
+        }
+    }
+    Ok(())
+}
+
+/// The debugging aids (README): scheduled stack dumps.
+#[cfg(feature = "diagnostics")]
+fn diagnostics() {
+    larp_loader::dump_stacks_on_schedule();
+    larp_hle::modules::audio::timing_probe();
+}
+
+/// DLLs the host or our runtime provide are never taken from the title.
+fn title_dll(host: &larp_hle::HostPolicy, dll: &str) -> bool {
+    !host.allows(dll) && !larp_hle::registry().iter().any(|m| m.serves(dll))
+}
+
+/// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
+/// e.g. The title's upscaler behind its FidelityFX loader.
+struct LateDlls {
+    host: larp_hle::HostPolicy,
+    title_dir: std::path::PathBuf,
+    cache_dir: std::path::PathBuf,
+    policy: larp_loader::UnimplementedPolicy,
+    /// Every title DLL mapped so far, to bind new ones against.
+    mapped: std::sync::Mutex<Vec<(String, larp_loader::LoadedImage)>>,
+    lock: LoaderLock,
+}
+
+impl LateDlls {
+    /// Every `LoadLibrary` of the title comes here first. Returns a title
+    /// image called `file`, mapping it and the title DLLs it needs first,
+    /// binding them and running their `DllMain` on the calling thread, as
+    /// the Windows loader would; `None` if `file` is no title image.
+    fn load(
+        &self,
+        file: &str,
+        show: impl Fn(&str, larp_loader::BindReport),
+    ) -> Result<Option<usize>> {
+        use larp_hle::runtime::{forget_image, image_named, set_image_path};
+        // Waits while another thread initialises a DLL; a `DllMain` that
+        // loads another DLL re-enters.
+        self.lock.hold(|| {
+            if let Some(base) = image_named(file) {
+                return Ok(Some(base));
+            }
+            let new = {
+                let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+                let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
+                let new = larp_loader::load_title_dll(
+                    file,
+                    &self.title_dir,
+                    &self.cache_dir,
+                    &wanted,
+                )?;
+                let hle = larp_hle::HleResolver::new(self.host.clone());
+                let old = larp_loader::WithTitleDlls {
+                    inner: &hle,
+                    dlls: &mapped,
+                };
+                let resolver = larp_loader::WithTitleDlls {
+                    inner: &old,
+                    dlls: &new,
+                };
+                // As at startup: Bink imports of DLLs loaded later too.
+                let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
+                for (name, dll) in &new {
+                    println!(
+                        "title dll      {name} at {:#x} (loaded by the title)",
+                        dll.base()
+                    );
+                    show(name, dll.bind_imports(&resolver, self.policy)?);
+                    set_image_path(dll.base(), &self.title_dir.join(name));
+                }
+                // Visible before their `DllMain`s run, which may load more.
+                mapped.extend(new.iter().cloned());
+                new
+            };
+            let failed = new.iter().enumerate().find_map(|(i, (name, dll))| {
+                // SAFETY: bound above, dependencies attached first.
+                let attached = unsafe { dll.attach() };
+                attached
+                    .err()
+                    .map(|e| (i, e.context(format!("attaching {name}"))))
+            });
+            let Some((i, error)) = failed else {
+                return Ok(new.last().map(|(_, dll)| dll.base()));
+            };
+            // As `LoadLibrary` does when a `DllMain` fails: detach what this
+            // load attached (the failed one too) and unmap all of it.
+            let bases: Vec<_> = new.iter().map(|(_, d)| d.base()).collect();
+            self.mapped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, d)| !bases.contains(&d.base()));
+            for (_, done) in new[..=i].iter().rev() {
+                // SAFETY: attached (or failing to) on this thread just now.
+                unsafe { done.detach() };
+            }
+            for (_, dll) in new {
+                forget_image(dll.base());
+                // SAFETY: detached, and no title code holds it yet.
+                unsafe { dll.unload() };
+            }
+            Err(error)
+        })
+    }
+}
+
+/// The Windows loader lock's shape: one thread at a time, re-entered by
+/// the thread that holds it.
+#[derive(Default)]
+struct LoaderLock {
+    owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
+    free: std::sync::Condvar,
+}
+
+impl LoaderLock {
+    fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        let me = std::thread::current().id();
+        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut owner = lock();
+            while owner.0.is_some_and(|o| o != me) {
+                owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
+            }
+            *owner = (Some(me), owner.1 + 1);
+        }
+        let result = f();
+        let mut owner = lock();
+        owner.1 -= 1;
+        if owner.1 == 0 {
+            owner.0 = None;
+            self.free.notify_one();
+        }
+        result
+    }
+}
+
+/// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// the process when its heartbeat has not changed for 30 one-second ticks,
+/// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
+/// feeds the heartbeat while a draw waits for its pipeline, but a stall
+/// elsewhere (stream-in, a long driver call) still trips it. In
+/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
+/// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
+/// set again every half second, as the title may clear it while it starts.
+/// Off by default: with it a real hang stays a hang instead of ending.
+struct QuietTitleWatchdog {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for QuietTitleWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // Wake the worker immediately; joining guarantees it can no longer
+            // touch the mapped image when run returns and drops it.
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
+    if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
+        eprintln!(
+            "LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
+        );
+        return None;
+    };
+    eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = std::sync::Arc::clone(&stop);
+    let worker = std::thread::Builder::new()
+        .name("larp-watchdog-off".to_owned())
+        .spawn(move || {
+            // SAFETY: the guard joins this worker before the mapped image is
+            // dropped, so this writable byte remains valid for the worker's life.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::park_timeout(std::time::Duration::from_millis(500));
+            }
+        });
+    match worker {
+        Ok(worker) => Some(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        }),
+        Err(error) => {
+            eprintln!(
+                "LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod quiet_title_watchdog_tests {
+    use super::QuietTitleWatchdog;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn dropping_the_guard_stops_and_joins_its_worker() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_finished = Arc::clone(&finished);
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            worker_finished.store(true, Ordering::Release);
+        });
+
+        drop(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        });
+        assert!(finished.load(Ordering::Acquire));
+    }
+}

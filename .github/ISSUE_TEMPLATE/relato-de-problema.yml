@@ -1,0 +1,42 @@
+name: Relato de problema / Problem report
+description: O jogo não abre, fecha sozinho, saves, instalador... / The game does not open, closes by itself, saves, installer...
+labels: ["problema"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Não envie nem cole arquivos do jogo, saves, chaves ou a sua tabela BCPack.** Não publicamos nem pedimos nada disso.
+        *Do not post game files, saves, keys or your BCPack table.*
+        O lançador tem o botão **Reportar problema**: ele mostra tudo antes de qualquer envio e troca o seu usuário por `<usuario>`.
+  - type: input
+    id: versao
+    attributes:
+      label: Versão do FAVELA / FAVELA version
+      description: Aparece no rodapé do lançador (ex. 0.6.3). / Shown at the launcher's footer.
+    validations:
+      required: true
+  - type: input
+    id: placa
+    attributes:
+      label: Placa de vídeo e driver / Graphics card and driver
+      placeholder: "RTX 5090 Laptop, driver 5xx.xx"
+    validations:
+      required: true
+  - type: textarea
+    id: o-que-aconteceu
+    attributes:
+      label: O que aconteceu? / What happened?
+      description: O que você fez e o que viu. A mensagem que o lançador mostrou, se houve. / What you did and what you saw, and the message the launcher showed.
+    validations:
+      required: true
+  - type: input
+    id: codigo
+    attributes:
+      label: Código de recibo (se você usou "Enviar relatório") / Receipt code (if you used "Send report")
+      placeholder: "ABCD-2345"
+  - type: textarea
+    id: relatorio
+    attributes:
+      label: Texto do relatório (opcional) / Report text (optional)
+      description: Cole o texto que o botão Reportar problema montou, depois de conferir. / Paste the text the Report a problem button built, after checking it.
+      render: text

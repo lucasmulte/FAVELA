@@ -1,0 +1,9 @@
+/target
+/dist
+**/*.rs.bk
+
+
+# FAVELA: the user's own copy of the tables, never committed.
+crates/larp-formats/src/bcpack-tables.bin
+*.exe
+*.dll
