@@ -4,7 +4,7 @@ Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instal
 
 This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.3** (engine FAVELA-12), as the GPL-3.0 requires: the tree of commit **aa642a3** of the project's `favela/larp-portes` branch (tracked files only), **without** `target/`, BCPack tables, the game's corrected shaders and any game file.
 
-Uma única diferença em relação ao commit: um texto de teste em `crates/larp-hle/src/modules/saveinfo.rs` perdeu o nome de uma pasta de pacote do Windows (só dentro de um teste). / One difference from the commit: a test string in `crates/larp-hle/src/modules/saveinfo.rs` had a Windows package folder name removed (inside a test only).
+Diferenças em relação ao commit (só textos, para não publicar caminhos do PC de desenvolvimento): (1) um texto de teste em `crates/larp-hle/src/modules/saveinfo.rs` perdeu o nome de uma pasta de pacote do Windows; (2) em `crates/larp-gpu/src/achievements.rs`, `overlay.rs` e `splash.rs`, os caminhos de desenvolvimento `D:\GAME\…` (pastas de teste e de imagem de prévia) viraram `X:avela\…`. / Differences from the commit (text only, so that no development-PC paths are published): (1) a test string in `saveinfo.rs` lost a Windows package folder name; (2) in `achievements.rs`, `overlay.rs` and `splash.rs`, development paths `D:\GAME\…` became `X:avela\…`.
 
 ## Compilar / Build
 
