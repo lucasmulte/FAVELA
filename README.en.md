@@ -37,7 +37,7 @@
 | **Disk** | about 10 GB for the prepared graphics data |
 | **.NET** | .NET 10 Desktop Runtime |
 | **The game** | **your own copy**, obtained legally |
-| **BCPack table** | your own BCPack table in `%LOCALAPPDATA%\FAVELA\bcpack\bcpack-tables.bin` (not included) |
+| **BCPack table** | your own BCPack table. It is **not included** and FAVELA **never downloads it**; without it some ground and map textures render black. The launcher puts **your** file in the right place: see [How to install your BCPack table](#bcpack-table) |
 | **Controller** | DualSense (USB or Bluetooth), Xbox controller, or keyboard and mouse |
 
 ## Install
@@ -47,13 +47,26 @@
 1. **Download** `FAVELA-Setup-<version>.exe` from the [releases page](https://github.com/lucasmulte/FAVELA/releases/latest) (optionally check its SHA-256 against `SHA256SUMS.txt`). Windows may warn because the installer is not signed: *More info > Run anyway*.
 2. **Install** (no administrator needed).
 3. **Pick your game** (FAVELA looks for it by itself on first start).
-4. **Put your BCPack table** in `%LOCALAPPDATA%\FAVELA\bcpack\`.
+4. **Install your BCPack table** with the launcher's **Choose my BCPack file…** button (see [How to install your BCPack table](#bcpack-table)).
 5. **DLSS / FSR:** in the **DLSS** tab, download the official libraries (NVIDIA or AMD), signature-checked.
 6. Choose a **preset** (Low, Medium, High or Ultra) and press **PLAY**.
 
 **Updates:** when a new version comes out, the launcher tells you and updates with **one click**.
 
 On first start a small screen **prepares the shaders** for a few minutes; later starts are much faster.
+
+### How to install your BCPack table
+
+<a id="bcpack-table"></a>
+
+The BCPack table is **not included** and FAVELA **never downloads it**: each person uses **their own** `bcpack-tables.bin` file.
+
+1. When the table is missing, the launcher shows *Your BCPack table is missing* above the **PLAY** button (the first time it finds the game, it also asks).
+2. Click **Choose my BCPack file…** and pick your file, or **drag the file** onto the warning.
+3. The launcher checks the file (the size and format the engine reads) and **copies YOUR file** to `%LOCALAPPDATA%\FAVELA\bcpack\bcpack-tables.bin`, creating the folder. Your original file stays where it was.
+4. **BCPack table installed.** appears and the warning goes away. If the file does not fit (empty, wrong size or wrong content), the launcher says why and copies nothing. If another valid table is already installed, it asks before replacing it.
+
+To do it by hand instead: create the folder `%LOCALAPPDATA%\FAVELA\bcpack\` and copy your file into it named `bcpack-tables.bin`.
 
 ## Features
 

@@ -49,7 +49,7 @@ O FAVELA tem duas partes:
 | **Disco** | cerca de 10 GB para os dados gráficos preparados |
 | **.NET** | .NET 10 Desktop Runtime (o instalador avisa e abre a página oficial da Microsoft se faltar) |
 | **O jogo** | **a sua própria cópia**, obtida legalmente. O FAVELA nunca copia nem altera o jogo |
-| **Tabela BCPack** | cada pessoa precisa ter a sua própria tabela BCPack. Ela **não vem** com o FAVELA, e sem ela algumas texturas ficam pretas. Ponha o seu arquivo em `%LOCALAPPDATA%\FAVELA\bcpack\bcpack-tables.bin` |
+| **Tabela BCPack** | cada pessoa precisa ter a sua própria tabela BCPack. Ela **não vem** com o FAVELA e o FAVELA **nunca a baixa**; sem ela algumas texturas do chão e dos mapas ficam pretas. O lançador põe o **seu** arquivo no lugar certo: veja [Como instalar a sua tabela BCPack](#tabela-bcpack) |
 | **Controle** | DualSense (USB ou Bluetooth), controle de Xbox, ou teclado e mouse |
 
 ## Instalar
@@ -63,11 +63,24 @@ O FAVELA tem duas partes:
 1. **Baixe** `FAVELA-Setup-<versão>.exe` na [página de versões](https://github.com/lucasmulte/FAVELA/releases/latest) e, se quiser, confira o SHA-256 com o `SHA256SUMS.txt` da mesma página. O Windows pode avisar porque o instalador não é assinado digitalmente: escolha *Mais informações > Executar assim mesmo*.
 2. **Instale.** Não precisa de administrador.
 3. **Escolha o seu jogo.** Na primeira abertura o FAVELA procura o jogo sozinho; se não achar, use **Escolher a pasta eu mesmo**.
-4. **Ponha a sua tabela BCPack** em `%LOCALAPPDATA%\FAVELA\bcpack\` (veja [Requisitos](#requisitos)).
+4. **Instale a sua tabela BCPack** com o botão **Escolher o meu arquivo BCPack…** do lançador (veja [Como instalar a sua tabela BCPack](#tabela-bcpack)).
 5. **DLSS / FSR:** na aba **DLSS**, baixe as bibliotecas oficiais (NVIDIA ou AMD). Elas vêm dos repositórios oficiais, depois do seu clique, com a assinatura conferida.
 6. Escolha a **predefinição** (Baixo, Médio, Alto ou Ultra) e clique em **JOGAR**.
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
+
+### Como instalar a sua tabela BCPack
+
+<a id="tabela-bcpack"></a>
+
+A tabela BCPack **não vem** com o FAVELA e o FAVELA **nunca a baixa**: cada pessoa usa o **seu próprio** arquivo `bcpack-tables.bin`.
+
+1. Quando falta a tabela, o lançador mostra, acima do botão **JOGAR**, o aviso *Falta a sua tabela BCPack* (na primeira vez que ele acha o jogo, também pergunta).
+2. Clique em **Escolher o meu arquivo BCPack…** e escolha o seu arquivo, ou **arraste o arquivo** para cima do aviso.
+3. O lançador confere o arquivo (o tamanho e o formato que o motor lê) e **copia o SEU arquivo** para `%LOCALAPPDATA%\FAVELA\bcpack\bcpack-tables.bin`, criando a pasta. O seu arquivo original fica onde estava.
+4. Aparece **Tabela BCPack instalada.** e o aviso some. Se o arquivo não servir (vazio, tamanho errado ou conteúdo errado), o lançador diz o motivo e não copia nada. Se já houver outra tabela válida instalada, ele pergunta antes de substituir.
+
+Se preferir fazer à mão: crie a pasta `%LOCALAPPDATA%\FAVELA\bcpack\` e copie o seu arquivo para ela com o nome `bcpack-tables.bin`.
 
 ### Primeira abertura
 
