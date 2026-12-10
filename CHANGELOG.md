@@ -2,6 +2,20 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.6
+
+Lançador 0.6.6 + motor FAVELA-25. Quem está na 0.6.5 atualiza com um clique no próprio lançador.
+
+### Tabela BCPack mais fácil
+O FAVELA precisa da **sua própria tabela BCPack** (`bcpack-tables.bin`). Ela **não vem com o FAVELA** e o FAVELA nunca a baixa. Sem ela o jogo roda, mas algumas texturas do chão e dos mapas ficam pretas.
+- O lançador **procura sozinho** o seu arquivo: primeiro em Downloads, Área de Trabalho, Documentos e na pasta do jogo, depois em todos os discos, na mesma busca que acha o jogo. Se achar, instala e avisa.
+- Se não achar, o aviso mostra o botão **Escolher o meu arquivo BCPack…**, ou você pode **arrastar o arquivo** para cima do aviso. O lançador confere o arquivo e o coloca no lugar certo.
+- Basta fazer isso **uma vez**: as atualizações não mexem na tabela.
+
+### Outras melhorias
+- Predefinições com o nome do console: **Baixo · Series S**, **Médio · Series X**, **Alto · Xbox Series X**.
+- Texto da primeira abertura corrigido (a preparação leva alguns minutos).
+
 ## 0.6.5
 
 Lançador 0.6.5 + motor FAVELA-25. Quem está na 0.6.4 atualiza com um clique no próprio lançador.
