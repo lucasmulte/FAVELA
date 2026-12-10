@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.8" src="https://img.shields.io/badge/vers%C3%A3o-0.6.8-107c10">
+  <img alt="Versão 0.6.9" src="https://img.shields.io/badge/vers%C3%A3o-0.6.9-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
