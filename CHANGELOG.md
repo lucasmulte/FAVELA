@@ -2,6 +2,19 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.5
+
+Lançador 0.6.5 + motor FAVELA-25. Quem está na 0.6.4 atualiza com um clique no próprio lançador.
+
+### Correções e melhorias
+- **DualSense:** os gatilhos adaptativos (o peso no freio, a resistência da arma) e a cor da luz do jogo voltam a chegar ao controle, pelo USB e pelo Bluetooth. A vibração continua funcionando junto. Ao fechar o jogo, os gatilhos são soltos.
+- **Contador de FPS:** com geração de quadros, o número grande é o FPS da tela, e os quadros reais do jogo aparecem entre parênteses, em verde.
+- **Painel de desempenho:** nunca abre grande sozinho; ao iniciar aparece só o contador pequeno. O painel completo abre com **F9** durante o jogo.
+- **DLAA:** o modo de imagem "Nativo" agora se chama **DLAA / Nativo**, que é o que ele é com DLSS.
+
+### Conhecido
+- No **Ultra** ainda pode aparecer um pontilhado em objetos finos (postes) em algumas luzes; o **Alto** está limpo. A correção vem na próxima versão.
+
 ## 0.6.4
 
 Lançador 0.6.4 + motor FAVELA-24. Você precisa da sua própria cópia do jogo e da sua própria tabela BCPack; nada de nenhum jogo vem junto.

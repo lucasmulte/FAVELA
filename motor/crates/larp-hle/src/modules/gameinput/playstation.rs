@@ -169,7 +169,7 @@ fn police_light(level: u32, ms: u128) -> Option<[u8; 3]> {
 }
 
 /// The colour the light bar should have now, `None` to leave it as it is.
-fn lightbar_now() -> Option<[u8; 3]> {
+pub(super) fn lightbar_now() -> Option<[u8; 3]> {
     static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
     let police = if police_flash() {
         police_light(crate::wanted::level(), START.elapsed().as_millis())

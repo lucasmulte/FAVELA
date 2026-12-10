@@ -587,13 +587,19 @@ mod sampler {
             let mut head = Vec::new();
             let mut columns = COLUMNS;
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
-                let mut after = rate.chars().count() as u16 * 2 + 1;
-                head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
+                // FAVELA 10/12 (the user's choice): with frame generation the
+                // large number is what the screen shows, and the title's own
+                // frames follow in brackets, in green.
+                let real = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let (big, bracket) = match shown {
+                    Some(shown) => (format!("{shown:.0}"), Some(format!("({real})"))),
+                    None => (real, None),
+                };
+                let mut after = big.chars().count() as u16 * 2 + 1;
+                head.push(span(0, big, Tone::Heading));
+                if let Some(bracket) = bracket {
+                    let width = bracket.chars().count() as u16;
+                    head.push(span(after, bracket, Tone::Rgb(GENERATED)));
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));

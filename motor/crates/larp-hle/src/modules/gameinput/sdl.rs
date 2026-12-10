@@ -24,6 +24,16 @@
 //! PlayStation button pictures and any other pad the Xbox ones
 //! (`super::last_used`).
 //!
+//! FAVELA: a DualSense SDL owns is not opened by `super::playstation`'s HID
+//! readers, so its adaptive-trigger effects and light bar go through SDL
+//! too: the thread reads what that module keeps (the title's effects, the
+//! trigger levels, the light bar's colour) every tick and, when it changed,
+//! sends the trigger effects with `SDL_SendGamepadEffect` (SDL's
+//! `DS5EffectsState_t`) and the colour with `SDL_SetGamepadLED` (so SDL's
+//! own later reports keep it, not the player's blue); the rumble stays
+//! `SDL_RumbleGamepad`. USB and Bluetooth alike. A pad's leftover trigger
+//! resistance is cleared when it opens, and released when the game ends.
+//!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
@@ -32,7 +42,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,8 +54,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, device, host, lock, mnk, note_used,
-    now, pad_in_use,
+    now, pad_in_use, playstation,
 };
+use playstation::{OutputRetry, Triggers};
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
@@ -64,6 +75,21 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+/// `SDL_GAMEPAD_TYPE_PS5`: the DualSense and the DualSense Edge.
+const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+
+/// SDL's `DS5EffectsState_t` (`SDL_hidapi_ps5.c`, 3.4): the DualSense's
+/// output report after its report id (USB) or its three Bluetooth header
+/// bytes. `SDL_SendGamepadEffect` sends it as given, with the header and,
+/// over Bluetooth, the CRC.
+const DS5_EFFECTS_LEN: usize = 47;
+/// `ucEnableBits1`, and its bits for the right and the left trigger's effect.
+const DS5_ENABLE_BITS1: usize = 0;
+const DS5_RIGHT_TRIGGER_ENABLE: u8 = 0x04;
+const DS5_LEFT_TRIGGER_ENABLE: u8 = 0x08;
+/// `rgucRightTriggerEffect[11]` and `rgucLeftTriggerEffect[11]`.
+const DS5_RIGHT_TRIGGER: usize = 10;
+const DS5_LEFT_TRIGGER: usize = 21;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
@@ -145,6 +171,8 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
 }
 
 impl Api {
@@ -320,6 +348,101 @@ pub(super) fn playstation_listed() -> bool {
     PLAYSTATION_LISTED.load(Ordering::Relaxed) != 0
 }
 
+/// FAVELA: the game is ending ([`stop_effects`]): the thread releases the
+/// DualSense triggers and stops the motors, and sends nothing else.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// The game is ending: with its next tick (within a few milliseconds) the
+/// thread releases the adaptive triggers of the DualSense pads SDL has open
+/// and stops every pad's motors. Whether SDL has a PlayStation pad open
+/// (then the caller waits a moment for it).
+pub(super) fn stop_effects() -> bool {
+    ENDING.store(true, Ordering::Release);
+    playstation_listed()
+}
+
+/// The `DS5EffectsState_t` that sets the trigger effects in `triggers` (a
+/// trigger with no effect, mode 0, is left out: its enable bit stays off
+/// and the pad keeps what it has); `None` when neither has one. Nothing
+/// else is enabled: the motors and the light bar stay as SDL set them.
+fn ds5_trigger_effects(triggers: Triggers) -> Option<[u8; DS5_EFFECTS_LEN]> {
+    let mut effects = [0u8; DS5_EFFECTS_LEN];
+    if triggers.right[0] != 0 {
+        effects[DS5_ENABLE_BITS1] |= DS5_RIGHT_TRIGGER_ENABLE;
+        effects[DS5_RIGHT_TRIGGER..DS5_RIGHT_TRIGGER + 11].copy_from_slice(&triggers.right);
+    }
+    if triggers.left[0] != 0 {
+        effects[DS5_ENABLE_BITS1] |= DS5_LEFT_TRIGGER_ENABLE;
+        effects[DS5_LEFT_TRIGGER..DS5_LEFT_TRIGGER + 11].copy_from_slice(&triggers.left);
+    }
+    (effects[DS5_ENABLE_BITS1] != 0).then_some(effects)
+}
+
+/// The effects that take a pad from the trigger effects it was sent
+/// (`None`: none yet) to `wanted`; `None` when nothing is to be sent. A
+/// trigger whose effect ends is released (`effect_off`, as the HID readers
+/// do); the first report releases each trigger the title has no effect on,
+/// so no resistance an earlier session left stays.
+fn trigger_report(sent: Option<Triggers>, wanted: Triggers) -> Option<[u8; DS5_EFFECTS_LEN]> {
+    let outgoing = match sent {
+        Some(sent) if sent == wanted => return None,
+        Some(sent) => playstation::resolve_trigger_transition(sent, wanted),
+        None => {
+            let or_off = |effect: playstation::Trigger| {
+                if effect[0] != 0 { effect } else { playstation::effect_off() }
+            };
+            Triggers {
+                left: or_off(wanted.left),
+                right: or_off(wanted.right),
+            }
+        }
+    };
+    ds5_trigger_effects(outgoing)
+}
+
+/// The speeds to hand `SDL_RumbleGamepad` for `speeds`. SDL drops a call
+/// with the speeds it has (it only moves their end) and sends nothing to
+/// the pad; when the rumble must reach the pad again (`due`: after a trigger
+/// effect, whose report has no rumble bits) and SDL has these speeds
+/// (`last`), a speed differing only below what the pad takes goes instead:
+/// the PS5 driver keeps `>> 8`, so the motors run as asked and SDL sends
+/// them in a whole report. Never 0, 0 (a stop) when `speeds` is not.
+fn rumble_out(due: bool, last: Option<(u16, u16)>, speeds: (u16, u16)) -> (u16, u16) {
+    if !due || speeds == (0, 0) || last != Some(speeds) {
+        return speeds;
+    }
+    let (low, high) = speeds;
+    if low > 1 {
+        (low ^ 1, high)
+    } else if high > 1 {
+        (low, high ^ 1)
+    } else {
+        // Both below 2 (the motors still): 2 or 3, still below 256.
+        (low ^ 2, high)
+    }
+}
+
+/// The light bar colour to send: `wanted` when it is one the pad was not
+/// sent last; `None` leaves the light as it is.
+fn light_due(sent: Option<[u8; 3]>, wanted: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    wanted.filter(|colour| sent != Some(*colour))
+}
+
+/// What a DualSense SDL owns was sent through SDL.
+#[derive(Default)]
+struct Effects {
+    /// The trigger effects it has; `None` until the first report.
+    triggers: Option<Triggers>,
+    /// The light bar colour it was given last.
+    light: Option<[u8; 3]>,
+    /// A refused send is tried again after 80 ms, then twice as long each
+    /// time up to 2 s.
+    retry: OutputRetry,
+    retry_at: Option<Instant>,
+    /// SDL refused an effect for it (said once).
+    refused: bool,
+}
+
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
 /// there are open, the source over them; why not, when it does not start.
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
@@ -393,9 +516,17 @@ struct Pad {
     name: String,
     /// A PlayStation pad (`device::sdl_playstation`).
     playstation: bool,
+    /// A DualSense (`SDL_GAMEPAD_TYPE_PS5`): its trigger effects and light
+    /// bar go through SDL ([`Effects`]).
+    dualsense: bool,
     raw: Raw,
-    /// The speeds being held, and when they were last sent.
+    /// The speeds being held, as SDL was last given them, and when.
     rumble: Option<((u16, u16), Instant)>,
+    /// The held speeds go out again at the next tick, to the pad itself
+    /// ([`rumble_out`]: after a trigger effect, whose report has no rumble
+    /// bits).
+    rumble_due: bool,
+    effects: Effects,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -503,7 +634,78 @@ impl Thread<'_> {
         unsafe { (self.api.update_gamepads)() };
         self.plug();
         self.read();
+        self.effects();
         self.rumble();
+    }
+
+    /// The DualSense pads' trigger effects and light bar, as
+    /// `super::playstation` keeps them, sent when they changed (once the
+    /// game is ending: the triggers released, the light left).
+    fn effects(&mut self) {
+        if !self.pads.iter().flatten().any(|pad| pad.dualsense) {
+            return;
+        }
+        let ending = ENDING.load(Ordering::Acquire);
+        let (triggers, light) = if ending {
+            (Triggers::default(), None)
+        } else {
+            (playstation::triggers(), playstation::lightbar_now())
+        };
+        for (slot, pad) in self.pads.iter_mut().enumerate() {
+            let Some(pad) = pad.as_mut().filter(|pad| pad.dualsense) else {
+                continue;
+            };
+            let effects = &mut pad.effects;
+            // Once the game is ending the release goes at once: the process
+            // waits only a moment for it, not for a retry after a refusal.
+            if !ending && effects.retry_at.is_some_and(|at| Instant::now() < at) {
+                continue;
+            }
+            let mut refused = false;
+            if effects.triggers != Some(triggers) {
+                match trigger_report(effects.triggers, triggers) {
+                    Some(report) => {
+                        // SAFETY: an open gamepad and a whole DS5EffectsState_t.
+                        let sent = unsafe {
+                            (self.api.send_gamepad_effect)(
+                                pad.gamepad,
+                                report.as_ptr().cast(),
+                                report.len() as c_int,
+                            )
+                        };
+                        if sent {
+                            effects.triggers = Some(triggers);
+                            pad.rumble_due = pad.rumble.is_some();
+                        } else {
+                            refused = true;
+                        }
+                    }
+                    None => effects.triggers = Some(triggers),
+                }
+            }
+            if let Some([red, green, blue]) = light_due(effects.light, light) {
+                // SAFETY: an open gamepad.
+                if unsafe { (self.api.set_gamepad_led)(pad.gamepad, red, green, blue) } {
+                    effects.light = light;
+                } else {
+                    refused = true;
+                }
+            }
+            if !refused {
+                effects.retry_at = None;
+                effects.retry.sent();
+                continue;
+            }
+            if !effects.refused {
+                effects.refused = true;
+                tracing::warn!(
+                    slot,
+                    "DualSense: SDL refused a trigger effect or the light bar, trying again: {}",
+                    self.api.error()
+                );
+            }
+            effects.retry_at = Some(Instant::now() + effects.retry.failed());
+        }
     }
 
     /// Closes the pads that went, opens those that came; counts the
@@ -558,14 +760,22 @@ impl Thread<'_> {
             if playstation {
                 PLAYSTATION_LISTED.fetch_add(1, Ordering::Relaxed);
             }
+            let dualsense = kind == SDL_GAMEPAD_TYPE_PS5;
+            if dualsense {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("DualSense: trigger effects and light through SDL"));
+            }
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 playstation,
+                dualsense,
                 raw,
                 rumble: None,
+                rumble_due: false,
+                effects: Effects::default(),
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -610,19 +820,29 @@ impl Thread<'_> {
 
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// Once the game is ending, only a stop goes out, to a pad that runs.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let ending = ENDING.load(Ordering::Acquire);
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
+            let due = std::mem::take(&mut pad.rumble_due);
+            let last = pad.rumble.map(|(speeds, _)| speeds);
             let held = pad
                 .rumble
-                .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
+                .filter(|(_, sent)| due || sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            let wanted = if ending {
+                pad.rumble.map(|_| (0, 0))
+            } else {
+                asked[slot].or(held)
+            };
+            let Some(wanted) = wanted else {
                 continue;
             };
+            let speeds @ (low, high) = rumble_out(due && !ending, last, wanted);
             let stop = speeds == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
@@ -645,11 +865,19 @@ impl Thread<'_> {
         }
     }
 
-    /// Closes the pads and stops SDL.
+    /// Closes the pads (a DualSense with its triggers released) and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             if pad.playstation {
                 PLAYSTATION_LISTED.fetch_sub(1, Ordering::Relaxed);
+            }
+            if pad.dualsense
+                && let Some(report) = trigger_report(None, Triggers::default())
+            {
+                // SAFETY: an open gamepad and a whole DS5EffectsState_t.
+                unsafe {
+                    (self.api.send_gamepad_effect)(pad.gamepad, report.as_ptr().cast(), report.len() as c_int)
+                };
             }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
@@ -669,5 +897,135 @@ fn pump() {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect(mode: u8, fill: u8) -> playstation::Trigger {
+        let mut e = [fill; 11];
+        e[0] = mode;
+        e
+    }
+
+    #[test]
+    fn the_effects_state_has_sdl_s_ds5_layout() {
+        // DS5EffectsState_t: ucEnableBits1 at 0, the right trigger's effect
+        // at 10, the left's at 21, the light's blue last at 46.
+        assert_eq!(DS5_EFFECTS_LEN, 47);
+        assert_eq!(DS5_ENABLE_BITS1, 0);
+        assert_eq!(DS5_RIGHT_TRIGGER, 10);
+        assert_eq!(DS5_LEFT_TRIGGER, 21);
+        assert_eq!(DS5_LEFT_TRIGGER + 11, 32);
+    }
+
+    #[test]
+    fn trigger_effects_go_where_sdl_reads_them_with_their_enable_bits() {
+        let right = effect(0x21, 0xAB);
+        let left = effect(0x26, 0xCD);
+        let packed = ds5_trigger_effects(Triggers { left, right }).unwrap();
+        assert_eq!(packed[0], DS5_RIGHT_TRIGGER_ENABLE | DS5_LEFT_TRIGGER_ENABLE);
+        assert_eq!(packed[0], 0x0C);
+        assert_eq!(&packed[10..21], &right);
+        assert_eq!(&packed[21..32], &left);
+        // Nothing else: no rumble bits, no light, no audio.
+        assert_eq!(packed[1], 0);
+        assert!(packed[2..10].iter().all(|&b| b == 0));
+        assert!(packed[32..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_trigger_without_an_effect_is_left_out() {
+        let right = effect(0x21, 1);
+        let packed = ds5_trigger_effects(Triggers { left: [0; 11], right }).unwrap();
+        assert_eq!(packed[0], 0x04);
+        assert_eq!(&packed[10..21], &right);
+        assert!(packed[21..32].iter().all(|&b| b == 0));
+
+        let left = effect(0x21, 2);
+        let packed = ds5_trigger_effects(Triggers { left, right: [0; 11] }).unwrap();
+        assert_eq!(packed[0], 0x08);
+        assert!(packed[10..21].iter().all(|&b| b == 0));
+        assert_eq!(&packed[21..32], &left);
+
+        assert_eq!(ds5_trigger_effects(Triggers::default()), None);
+    }
+
+    #[test]
+    fn the_first_report_releases_the_triggers_the_title_has_no_effect_on() {
+        let off = playstation::effect_off();
+        let packed = trigger_report(None, Triggers::default()).unwrap();
+        assert_eq!(packed[0], 0x0C);
+        assert_eq!(&packed[10..21], &off);
+        assert_eq!(&packed[21..32], &off);
+
+        let right = effect(0x21, 3);
+        let packed = trigger_report(None, Triggers { left: [0; 11], right }).unwrap();
+        assert_eq!(packed[0], 0x0C);
+        assert_eq!(&packed[10..21], &right);
+        assert_eq!(&packed[21..32], &off);
+    }
+
+    #[test]
+    fn only_a_change_is_sent_and_an_ended_effect_is_released() {
+        let brake = playstation::title_presets::resistance(playstation::title_presets::VEH_BRAKE_HEAVY);
+        let held = Triggers { left: brake, right: [0; 11] };
+        assert_eq!(trigger_report(Some(held), held), None);
+        assert_eq!(trigger_report(Some(Triggers::default()), Triggers::default()), None);
+
+        // A new effect on the left trigger.
+        let packed = trigger_report(Some(Triggers::default()), held).unwrap();
+        assert_eq!(packed[0], 0x08);
+        assert_eq!(&packed[21..32], &brake);
+
+        // The title releases it: the pad gets effect_off on that trigger.
+        let packed = trigger_report(Some(held), Triggers::default()).unwrap();
+        assert_eq!(packed[0], 0x08);
+        assert_eq!(&packed[21..32], &playstation::effect_off());
+        assert!(packed[10..21].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_rumble_due_after_a_trigger_effect_differs_from_what_sdl_has() {
+        let cases = [(0x8000, 0x4000), (0xFFFF, 0), (0, 0xFFFF), (0x0100, 0), (2, 0), (1, 0), (0, 1), (1, 1)];
+        for speeds in cases {
+            let out = rumble_out(true, Some(speeds), speeds);
+            // SDL sends it: not the speeds it has, and not a stop.
+            assert_ne!(out, speeds, "{speeds:?}");
+            assert_ne!(out, (0, 0), "{speeds:?}");
+            // The pad runs the same: the PS5 driver keeps the high byte.
+            assert_eq!((out.0 >> 8, out.1 >> 8), (speeds.0 >> 8, speeds.1 >> 8), "{speeds:?}");
+            // The next one due differs again from that.
+            let again = rumble_out(true, Some(out), out);
+            assert_ne!(again, out, "{speeds:?}");
+            assert_ne!(again, (0, 0), "{speeds:?}");
+            assert_eq!((again.0 >> 8, again.1 >> 8), (speeds.0 >> 8, speeds.1 >> 8), "{speeds:?}");
+        }
+    }
+
+    #[test]
+    fn a_rumble_not_due_or_new_goes_as_asked() {
+        let speeds = (0x8000, 0x4000);
+        // The 1 s resend only moves SDL's end.
+        assert_eq!(rumble_out(false, Some(speeds), speeds), speeds);
+        // New speeds reach the pad by themselves.
+        assert_eq!(rumble_out(true, Some((0x1000, 0)), speeds), speeds);
+        assert_eq!(rumble_out(true, None, speeds), speeds);
+        // A stop stays a stop.
+        assert_eq!(rumble_out(true, Some((0, 0)), (0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn the_light_is_sent_when_its_colour_changes() {
+        let pink = playstation::title_presets::LIGHTBAR_MAGENTA;
+        let red = playstation::title_presets::LIGHTBAR_RED;
+        assert_eq!(light_due(None, Some(pink)), Some(pink));
+        assert_eq!(light_due(Some(pink), Some(pink)), None);
+        assert_eq!(light_due(Some(pink), Some(red)), Some(red));
+        // No colour wanted: the light is left as it is.
+        assert_eq!(light_due(Some(pink), None), None);
+        assert_eq!(light_due(None, None), None);
     }
 }

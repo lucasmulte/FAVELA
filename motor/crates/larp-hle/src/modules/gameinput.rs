@@ -86,11 +86,13 @@ pub fn playstation_pad_present() -> bool {
 }
 
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
-/// PlayStation pads before process exit (#875).
+/// PlayStation pads before process exit (#875). FAVELA: those SDL owns too
+/// (`sdl::stop_effects`). Whether there is one (worth a short wait).
 pub fn stop_playstation_rumble() -> bool {
     #[cfg(windows)]
     {
-        playstation::stop_rumble()
+        let sdl = sdl::stop_effects();
+        playstation::stop_rumble() | sdl
     }
     #[cfg(not(windows))]
     {
