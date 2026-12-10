@@ -1,8 +1,8 @@
 # Código-fonte do motor FAVELA / FAVELA engine source
 
-Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.5** (motor FAVELA-25), como exige a GPL-3.0. É a árvore do commit **7b31f9b** do ramo de integração 0.6.4 do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders corrigidos do jogo e sem arquivos de nenhum jogo.
+Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.7** (motor FAVELA-26), como exige a GPL-3.0. É a árvore do commit **bdd9b67** do ramo de integração 0.6.4 do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders corrigidos do jogo e sem arquivos de nenhum jogo.
 
-This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.5** (engine FAVELA-25), as the GPL-3.0 requires: the tree of commit **7b31f9b** of the project's 0.6.4 integration branch (tracked files only), **without** `target/`, BCPack tables, the game's corrected shaders and any game file.
+This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.7** (engine FAVELA-26), as the GPL-3.0 requires: the tree of commit **bdd9b67** of the project's 0.6.4 integration branch (tracked files only), **without** `target/`, BCPack tables, the game's corrected shaders and any game file.
 
 Diferenças em relação ao commit (só textos, para não publicar caminhos do PC de desenvolvimento): (1) um texto de teste em `crates/larp-hle/src/modules/saveinfo.rs` perdeu o nome de uma pasta de pacote do Windows; (2) em `crates/larp-gpu/src/achievements.rs`, `overlay.rs` e `splash.rs`, os caminhos de desenvolvimento `D:\…` (pastas de teste e de imagem de prévia) viraram `X:avela\…`. / Differences from the commit (text only, so that no development-PC paths are published): (1) a test string in `saveinfo.rs` lost a Windows package folder name; (2) in `achievements.rs`, `overlay.rs` and `splash.rs`, development paths `D:\…` became `X:avela\…`.
 

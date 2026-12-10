@@ -127,6 +127,81 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// The line under which copies of title memory are placed in the
+    /// card's memory ([`may_place`]): [`place_pct`] of the budget (four
+    /// fifths unless `LARP_PLACE_LINE_PCT` says otherwise).
+    pub(crate) fn place_line(&self) -> u64 {
+        place_line(self.budget, place_pct())
+    }
+
+    /// The line the kept mip textures, a cache, are held under
+    /// (`crate::mips` `Store::trim`): with the cache first ([`cache_first`],
+    /// the default) the lower of the target and [`Self::place_line`], so
+    /// that the cache is given up before a copy of title memory is refused
+    /// the card (the order of the module comment); without, the target.
+    pub(crate) fn cache_line(&self) -> u64 {
+        cache_line(self.target(), self.place_line(), cache_first())
+    }
+}
+
+/// [`Figures::place_line`] of a budget of `budget` bytes at `pct` percent.
+pub(crate) const fn place_line(budget: u64, pct: u64) -> u64 {
+    budget / 100 * pct
+}
+
+/// [`Figures::cache_line`] of a target and a place line.
+pub(crate) const fn cache_line(target: u64, place_line: u64, cache_first: bool) -> u64 {
+    if cache_first && place_line < target { place_line } else { target }
+}
+
+/// FAVELA (vram-cidade): `LARP_CACHE_FIRST=0` (or `off`, `false`, `no`)
+/// holds the kept mip textures under the target, as before; anything else,
+/// or nothing, under the place line too ([`Figures::cache_line`]). The
+/// kept textures are a cache: dropping one changes no level the title
+/// shows, only whether its next use reads it again. Before, a drive on a
+/// 24 GB card (10/12) had copies refused the card from 18.2 GB of use on
+/// while the cache was held up to 21.3 GB, so the cache stayed and the
+/// copies went to the PC's memory, read by the card over the bus.
+pub(crate) fn cache_first() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = switch_on(std::env::var("LARP_CACHE_FIRST").ok().as_deref());
+        tracing::info!(on, "card memory: kept mip textures given up before copies are refused the card (LARP_CACHE_FIRST)");
+        on
+    });
+    *ON
+}
+
+/// A switch that is on unless it says `0`, `off`, `false` or `no`.
+pub(crate) fn switch_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_none_or(|v| {
+        !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
+    })
+}
+
+/// The percent of the budget under which copies are placed on the card
+/// ([`Figures::place_line`]): `LARP_PLACE_LINE_PCT=<50..=95>`, 80 when not
+/// set or out of that range. Where a copy lies changes no byte of it, only
+/// whether the card reads it over the bus.
+fn place_pct() -> u64 {
+    static PCT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let pct = parse_place_pct(std::env::var("LARP_PLACE_LINE_PCT").ok().as_deref());
+        if pct != PLACE_PCT_DEFAULT {
+            tracing::info!(pct, "card memory: copies of title memory placed on the card under this percent of the budget (LARP_PLACE_LINE_PCT)");
+        }
+        pct
+    });
+    *PCT
+}
+
+/// The default of [`place_pct`]: four fifths.
+const PLACE_PCT_DEFAULT: u64 = 80;
+
+fn parse_place_pct(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|p| (50..=95).contains(p))
+        .unwrap_or(PLACE_PCT_DEFAULT)
 }
 
 /// The least margin between the budget and the target.
@@ -235,15 +310,20 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under the place line ([`Figures::place_line`], four fifths of the
+/// budget by default). Copies are made as the world loads, before its
+/// textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+/// A refusal is counted, with its bytes, for the budget's line.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.place_line();
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
+    } else {
+        add(PLACE_REFUSED, 1);
+        add(PLACE_REFUSED_BYTES, bytes);
     }
     may
 }
@@ -294,7 +374,11 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Copies of title memory [`may_place`] left in the PC's memory, and their
+/// bytes.
+const PLACE_REFUSED: usize = 9;
+const PLACE_REFUSED_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -333,14 +417,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}; the kept textures held under {} MB{}, copies placed on the card under {} MB; \
+         since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB; {} copies of title memory left in the PC's memory for room \
+         ({} MB)",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
+        mb(f.cache_line()),
+        if cache_first() { "" } else { " (LARP_CACHE_FIRST=0)" },
+        mb(f.place_line()),
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
@@ -350,5 +439,54 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[PLACE_REFUSED],
+        mb(c[PLACE_REFUSED_BYTES]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Figures, cache_line, parse_place_pct, place_line, switch_on};
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn the_place_line_is_four_fifths_by_default_and_the_percent_is_bounded() {
+        assert_eq!(parse_place_pct(None), 80);
+        assert_eq!(parse_place_pct(Some("")), 80);
+        assert_eq!(parse_place_pct(Some("lots")), 80);
+        assert_eq!(parse_place_pct(Some("49")), 80);
+        assert_eq!(parse_place_pct(Some("96")), 80);
+        assert_eq!(parse_place_pct(Some(" 90 ")), 90);
+        assert_eq!(parse_place_pct(Some("50")), 50);
+        assert_eq!(parse_place_pct(Some("95")), 95);
+        // The 10/12 card: a budget of 22,751 MB, copies refused from 18,200.
+        let budget = 22_751 * MB;
+        assert_eq!(place_line(budget, 80) / MB, 18_200);
+    }
+
+    #[test]
+    fn the_cache_goes_before_the_copies_unless_switched_off() {
+        // The 10/12 card: target 21,329 MB, place line 18,200 MB.
+        let f = Figures { budget: 22_751 * MB, system: 22_751 * MB, used: 0 };
+        let (target, place) = (f.target(), place_line(f.budget, 80));
+        assert_eq!(target / MB, 21_329);
+        assert_eq!(cache_line(target, place, true), place);
+        assert_eq!(cache_line(target, place, false), target);
+        // A place line at or over the target (a percent of 95 on a small
+        // budget) leaves the target as the cache's line.
+        assert_eq!(cache_line(1000, 1200, true), 1000);
+        assert_eq!(cache_line(1000, 1000, true), 1000);
+    }
+
+    #[test]
+    fn a_switch_is_on_unless_it_says_off() {
+        assert!(switch_on(None));
+        assert!(switch_on(Some("")));
+        assert!(switch_on(Some("1")));
+        assert!(switch_on(Some("yes")));
+        for off in ["0", "off", "OFF", "false", "No", " 0 ", "off\r\n"] {
+            assert!(!switch_on(Some(off)), "{off:?}");
+        }
+    }
 }

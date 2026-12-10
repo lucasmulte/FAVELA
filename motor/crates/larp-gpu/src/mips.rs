@@ -173,6 +173,18 @@
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
 //!
+//! FAVELA (vram-cidade): "the target" above is the cache's line
+//! (`crate::cardmem::Figures::cache_line`): by default the lower of the
+//! target and the line copies of title memory are placed on the card
+//! under, so that the cache is given up before a copy goes to the PC's
+//! memory; `LARP_CACHE_FIRST=0` makes it the target again. Past that line
+//! the kept side is cut once by what the use is past it, the heaps' holes
+//! counting up to the reserve only (`kept_trim`), and again only once a heap
+//! went back or the use fell (`may_cut`); held meanwhile, the holes count
+//! whole and the heaps keep the reserve free (and what the use is past the
+//! target), so the cache is not emptied with the use unchanged, the 15 GB
+//! run above.
+//!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
 //! whole in the front end), from its place to its release. Its bytes come
@@ -1600,6 +1612,9 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// The last cut past the cache's line ([`Store::trim`], [`may_cut`]);
+    /// none since the use was last under it.
+    cut: Option<Cut>,
 }
 
 impl Store {
@@ -1707,15 +1722,66 @@ impl Store {
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        // The line the cache is held under: the lower of the target and the
+        // line copies of title memory are placed on the card under
+        // (`crate::cardmem::Figures::cache_line`; `LARP_CACHE_FIRST=0`: the
+        // target).
+        let line = f.cache_line();
+        if f.used <= line {
+            self.cut = None;
+        }
+        if (f.used + f.reserve()).saturating_sub(line) == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        // FAVELA (vram-cidade): past the line, the heaps' free space beyond the
+        // reserve is not counted. It is holes between pieces, which the next
+        // textures did not fit (#889: a heap was made past the target with
+        // gigabytes "free"), or the use would not be past the line. Counted
+        // whole, it kept every kept texture while the use climbed to the
+        // budget and the system moved memory to the PC's (10/12, a drive on a
+        // 24 GB card: 22.4 GB in use of a budget of 22.75, frames of 200-500
+        // ms, a compute list over a second). So past the line the kept side gives
+        // up what the use is past it, once: a cache, no level the title shows.
+        // A dropped texture is a hole of its heap, and a heap goes back to the
+        // system only empty, so the cut need not lower the use; it is made
+        // again only once the use or the heaps fell since ([`may_cut`]).
+        // Meanwhile the holes count whole and the heaps are held at the
+        // reserve free: before, the cut was made every [`GOING_FRAMES`] and
+        // emptied the cache while the use stayed past the line, as the
+        // module comment's 15 GB limit did, and the heaps grew as before.
+        let over = f.used > line;
+        let cutting = over && may_cut(self.cut, frame, f.used, heaps, f.reserve());
+        let (asked, mut free, most) =
+            kept_trim(f.used, line, f.target(), f.reserve(), heaps.saturating_sub(taken), going, cutting);
+        if over {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    times = n,
+                    used_mb = f.used >> 20,
+                    line_mb = line >> 20,
+                    target_mb = f.target() >> 20,
+                    budget_mb = f.budget >> 20,
+                    heaps_mb = heaps >> 20,
+                    holes_mb = heaps.saturating_sub(taken) >> 20,
+                    kept_mb = self.kept_bytes >> 20,
+                    cutting,
+                    "kept mip textures: the card's use is past the cache's line; cutting: what the use is past it \
+                     is dropped, the heaps' holes past the reserve not counted as free; else held, the heaps' holes \
+                     counted whole until the use or the heaps fall (said at 1, 2, 4, ... times)"
+                );
+            }
+        }
+        let mut dropped = 0u64;
+        while free < asked && dropped < most {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+            dropped += bytes;
+        }
+        if cutting && dropped > 0 {
+            self.cut = Some(Cut { at: frame, used: f.used, heaps });
         }
     }
 
@@ -1752,9 +1818,129 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     Some(mb.min(1 << 20) << 20)
 }
 
+/// A cut of the kept side past the cache's line ([`Store::trim`]): the
+/// frame, the card's use and the streamed textures' heaps' bytes at it.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    at: u64,
+    used: u64,
+    heaps: u64,
+}
+
+/// FAVELA (vram-cidade): whether [`Store::trim`] cuts the kept side for
+/// the use past the cache's line at `frame`, with the use `used` and the
+/// heaps' bytes `heaps`, after the cut `last` (none since the use was
+/// under the line). Once its drops can have gone ([`GOING_FRAMES`]),
+/// again only if a heap went back to the system since, or the use fell by
+/// the `reserve` (the budget's figure moves by hundreds of MB). A cut that
+/// lowered neither left holes the heaps keep: cutting again would empty the
+/// cache and give back nothing.
+fn may_cut(last: Option<Cut>, frame: u64, used: u64, heaps: u64, reserve: u64) -> bool {
+    last.is_none_or(|c| frame >= c.at + GOING_FRAMES && (heaps < c.heaps || used + reserve <= c.used))
+}
+
+/// What [`Store::trim`] asks free of the streamed textures' heaps, what it
+/// counts free before dropping, and the most it drops, with the use `used`,
+/// the cache's `line`, the budget's `reserve`, the heaps' `holes` and
+/// `going` (bytes dropped the system may count still, counted whole).
+/// - Under the line, the use with `reserve` free stays under it; the holes
+///   count whole.
+/// - Past it, `cutting` ([`may_cut`]): the same ask, the holes count up to
+///   `reserve` (they are where the next textures did not fit), and no more
+///   than what the use is past the line, less `going`, is dropped.
+/// - Past it, not cutting (held): the heaps keep `reserve` free for the
+///   next textures, and past the `target` what the use is past it too (the
+///   rule before the line, 7b31f9b), the holes counting whole.
+fn kept_trim(
+    used: u64,
+    line: u64,
+    target: u64,
+    reserve: u64,
+    holes: u64,
+    going: u64,
+    cutting: bool,
+) -> (u64, u64, u64) {
+    if used <= line {
+        ((used + reserve).saturating_sub(line), holes + going, u64::MAX)
+    } else if cutting {
+        ((used + reserve) - line, holes.min(reserve) + going, (used - line).saturating_sub(going))
+    } else {
+        ((used + reserve).saturating_sub(target).max(reserve), holes + going, u64::MAX)
+    }
+}
+
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::parse_kept_cap;
+    use super::{Cut, GOING_FRAMES, kept_trim, may_cut, parse_kept_cap};
+
+    const MB: u64 = 1 << 20;
+    // A 24 GB card's figures (10/12): line 18,200 MB, target 21,329 MB.
+    const LINE: u64 = 18_200 * MB;
+    const TARGET: u64 = 21_329 * MB;
+    const RESERVE: u64 = 1024 * MB;
+
+    #[test]
+    fn under_the_line_the_holes_count_whole() {
+        // 17 GB in use, reserve 1 GB: asked nothing.
+        let (asked, _, most) = kept_trim(17_000 * MB, LINE, TARGET, RESERVE, 5_000 * MB, 0, false);
+        assert_eq!(asked, 0);
+        assert_eq!(most, u64::MAX);
+        // 17.5 GB: 324 MB asked, 5 GB of holes enough.
+        let (asked, free, _) = kept_trim(17_500 * MB, LINE, TARGET, RESERVE, 5_000 * MB, 0, true);
+        assert_eq!(asked, 324 * MB);
+        assert_eq!(free, 5_000 * MB);
+    }
+
+    #[test]
+    fn past_the_line_a_cut_gives_up_what_the_use_is_past_it_and_no_more() {
+        // 10/12: 22,400 MB in use, 4 GB of holes: they count 1 GB, so 4,200
+        // MB of the cache is to be dropped, and no more than that.
+        let (asked, free, most) = kept_trim(22_400 * MB, LINE, TARGET, RESERVE, 4_000 * MB, 0, true);
+        assert_eq!(asked, 5_224 * MB);
+        assert_eq!(free, 1024 * MB);
+        assert_eq!(asked - free, 4_200 * MB);
+        assert_eq!(most, 4_200 * MB);
+        // With no holes the ask is more than the excess; the drop is not.
+        let (asked, free, most) = kept_trim(22_400 * MB, LINE, TARGET, RESERVE, 0, 0, true);
+        assert_eq!(asked - free, 5_224 * MB);
+        assert_eq!(most, 4_200 * MB);
+        // What is going counts: dropped in the last frames, not again.
+        let (asked, free, most) = kept_trim(22_400 * MB, LINE, TARGET, RESERVE, 4_000 * MB, 4_200 * MB, true);
+        assert!(free >= asked);
+        assert_eq!(most, 0);
+    }
+
+    #[test]
+    fn past_the_line_held_the_holes_count_whole() {
+        // The cut left 4.2 GB more of holes and the use where it was: held,
+        // the heaps keep the reserve and what the use is past the target.
+        let (asked, free, _) = kept_trim(22_400 * MB, LINE, TARGET, RESERVE, 8_200 * MB, 0, false);
+        assert_eq!(asked, (22_400 + 1024 - 21_329) * MB);
+        assert!(free >= asked);
+        // Under the target, the reserve.
+        let (asked, _, _) = kept_trim(20_000 * MB, LINE, TARGET, RESERVE, 0, 0, false);
+        assert_eq!(asked, RESERVE);
+        // Holes used up by new textures: the kept side gives them room again.
+        let (asked, free, most) = kept_trim(20_000 * MB, LINE, TARGET, RESERVE, 300 * MB, 0, false);
+        assert_eq!(asked - free, 724 * MB);
+        assert_eq!(most, u64::MAX);
+    }
+
+    #[test]
+    fn a_cut_is_made_again_only_once_the_heaps_or_the_use_fell() {
+        let cut = Cut { at: 100, used: 22_400 * MB, heaps: 12_000 * MB };
+        assert!(may_cut(None, 100, 22_400 * MB, 12_000 * MB, RESERVE));
+        // Its drops may not have gone yet.
+        assert!(!may_cut(Some(cut), 100 + GOING_FRAMES - 1, 20_000 * MB, 8_000 * MB, RESERVE));
+        // Gone, nothing fell (the 10/12 case): held, however long.
+        assert!(!may_cut(Some(cut), 100 + GOING_FRAMES, 22_400 * MB, 12_000 * MB, RESERVE));
+        assert!(!may_cut(Some(cut), 10_000, 22_400 * MB, 12_500 * MB, RESERVE));
+        // The budget's figure moving by hundreds of MB is not a fall.
+        assert!(!may_cut(Some(cut), 10_000, 22_173 * MB, 12_000 * MB, RESERVE));
+        // A heap given back, or the use down by the reserve: again.
+        assert!(may_cut(Some(cut), 10_000, 22_400 * MB, 11_936 * MB, RESERVE));
+        assert!(may_cut(Some(cut), 10_000, 21_376 * MB, 12_000 * MB, RESERVE));
+    }
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
@@ -2725,12 +2911,14 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        (f.used + f.reserve()).saturating_sub(f.cache_line()) >> 20
                     )
                 });
                 format!(
-                    "{} MB in use against a target of {} MB (a budget of {} MB, the reserve {} MB){heaps}",
+                    "{} MB in use against a cache line of {} MB and a target of {} MB (a budget of {} MB, the reserve \
+                     {} MB){heaps}",
                     f.used >> 20,
+                    f.cache_line() >> 20,
                     f.target() >> 20,
                     f.budget >> 20,
                     f.reserve() >> 20

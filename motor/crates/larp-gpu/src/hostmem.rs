@@ -377,27 +377,90 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+/// FAVELA (vram-cidade): with the log at info (a player's run), the line is
+/// written at info every this many seconds (`LARP_MEM_LINE_SECS=<n>`, at
+/// least [`INFO_LEAST`]; `0`: not at info). The 10/12 drive that filled a
+/// 24 GB card had no line at all: it was debug's only.
+const INFO_EVERY_DEFAULT: u64 = 60;
+const INFO_LEAST: u64 = 5;
+
+/// [`INFO_EVERY_DEFAULT`]'s reading of `LARP_MEM_LINE_SECS`; `None`: no
+/// line at info.
+fn parse_info_every(value: Option<&str>) -> Option<Duration> {
+    let secs = match value.map(str::trim) {
+        None | Some("") => INFO_EVERY_DEFAULT,
+        Some(v) => v.parse::<u64>().unwrap_or(INFO_EVERY_DEFAULT),
+    };
+    (secs > 0).then(|| Duration::from_secs(secs.max(INFO_LEAST)))
+}
+
+fn info_every() -> Option<Duration> {
+    static EVERY_INFO: std::sync::LazyLock<Option<Duration>> = std::sync::LazyLock::new(|| {
+        let every = parse_info_every(std::env::var("LARP_MEM_LINE_SECS").ok().as_deref());
+        tracing::info!(
+            secs = every.map_or(0, |d| d.as_secs()),
+            "memory account: the layer's memory by pool and the system's budget said at info this often \
+             (LARP_MEM_LINE_SECS; 0: never)"
+        );
+        every
+    });
+    *EVERY_INFO
+}
+
+/// When a line was last written for the use passing the budget, in
+/// milliseconds from [`START`] plus one; 0: never.
+static PASSING_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// FAVELA (vram-cidade): whether a pass of the budget is said at once at
+/// info, at `now` (ms), with the last line `written` then and the last
+/// one for a pass at `last_passing`: at most one such line every `every`
+/// ms, and none within [`INFO_LEAST`] of any line. The use near a budget
+/// that itself moves (10/12: 22,173 to 22,448 MB in use of 22,749 to
+/// 22,751) passes it every second or two; each line is hundreds of
+/// characters, starts the counts "since the last line" again
+/// (`crate::cardmem::line`) and takes the mip handles' lock.
+fn passing_due(now: u64, written: u64, last_passing: Option<u64>, every: u64) -> bool {
+    now >= written + INFO_LEAST * 1000 && last_passing.is_none_or(|at| now >= at + every)
+}
+
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// [`EVERY`] at debug, or every [`info_every`] at info where debug is off,
+/// and at once when the card's use first passes its budget (at info, no
+/// more than once every [`info_every`]: [`passing_due`]).
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let debug = tracing::enabled!(tracing::Level::DEBUG);
+    let every = if debug {
+        EVERY
+    } else {
+        match info_every() {
+            Some(every) if tracing::enabled!(tracing::Level::INFO) => every,
+            _ => return,
+        }
+    };
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
-    let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    let written = WRITTEN.load(Ordering::Relaxed);
+    let every = every.as_millis() as u64;
+    let passed = over
+        && !was_over
+        && (debug || passing_due(now, written, PASSING_SAID.load(Ordering::Relaxed).checked_sub(1), every));
+    if !passed && now < written + every {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    if passed {
+        PASSING_SAID.store(now + 1, Ordering::Relaxed);
+    }
+    line(groups, passed, debug);
 }
 
-/// The account's line. The kept mip textures' bytes in it are read under
-/// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
-/// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+/// The account's line, at debug with `debug` and at info without. The kept
+/// mip textures' bytes in it are read under the mip handles' lock
+/// (`crate::mips::kept_bytes`): once a line, not by the panel.
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, debug: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -430,7 +493,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let said = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -467,4 +530,40 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if debug {
+        tracing::debug!("{said}");
+    } else {
+        tracing::info!("{said}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{parse_info_every, passing_due};
+
+    #[test]
+    fn a_pass_of_the_budget_is_said_at_most_once_a_minute_at_info() {
+        let minute = 60_000;
+        // The first pass, a line written 10 s before: said.
+        assert!(passing_due(100_000, 90_000, None, minute));
+        // Within 5 s of any line: not.
+        assert!(!passing_due(100_000, 97_000, None, minute));
+        // A pass 2 s after the last one said: not, nor 59 s after.
+        assert!(!passing_due(102_000, 90_000, Some(100_000), minute));
+        assert!(!passing_due(159_000, 150_000, Some(100_000), minute));
+        // A minute after: said.
+        assert!(passing_due(160_000, 150_000, Some(100_000), minute));
+    }
+
+    #[test]
+    fn the_info_line_is_every_minute_unless_asked_otherwise() {
+        assert_eq!(parse_info_every(None), Some(Duration::from_secs(60)));
+        assert_eq!(parse_info_every(Some("")), Some(Duration::from_secs(60)));
+        assert_eq!(parse_info_every(Some("often")), Some(Duration::from_secs(60)));
+        assert_eq!(parse_info_every(Some(" 30 ")), Some(Duration::from_secs(30)));
+        assert_eq!(parse_info_every(Some("1")), Some(Duration::from_secs(5)));
+        assert_eq!(parse_info_every(Some("0")), None);
+    }
 }

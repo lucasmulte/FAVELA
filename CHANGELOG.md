@@ -2,6 +2,14 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.7
+
+Lançador 0.6.7 + motor FAVELA-26. Quem está na 0.6.6 atualiza com um clique no próprio lançador.
+
+### Correção
+- **Travadas no centro da cidade:** a memória da placa enchia (o cache de texturas do motor crescia sem limite) e o jogo caía para menos de 10 fps. Agora o cache é liberado antes de a placa transbordar. A imagem não muda: é só a reserva do motor.
+- O registro do jogo mostra, a cada minuto, quanto cada parte do motor ocupa na placa (ajuda a investigar travadas).
+
 ## 0.6.6
 
 Lançador 0.6.6 + motor FAVELA-25. Quem está na 0.6.5 atualiza com um clique no próprio lançador.
