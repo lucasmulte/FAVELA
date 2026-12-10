@@ -2,6 +2,16 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.8
+
+Lançador 0.6.8 + motor FAVELA-26. Quem está na 0.6.7 atualiza com um clique no próprio lançador.
+
+### Correção
+- **Tela de carregamento sem a arte:** em PCs onde nenhuma imagem tinha sido escolhida, a tela que prepara os shaders aparecia só com um fundo cinza. Agora ela usa a arte do próprio FAVELA.
+
+### Lembrete
+- Na **primeira** abertura num PC novo, a preparação dos shaders pode levar bastante tempo, dependendo do processador (de alguns minutos a perto de uma hora). Ela acontece só uma vez; das outras vezes o jogo abre rápido. Dá para apertar **Esc** e jogar enquanto ela termina.
+
 ## 0.6.7
 
 Lançador 0.6.7 + motor FAVELA-26. Quem está na 0.6.6 atualiza com um clique no próprio lançador.
