@@ -23,6 +23,7 @@ mod allocators;
 pub mod achievements;
 pub mod photo;
 pub mod ambient;
+pub mod antilag;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -55,6 +56,10 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// FAVELA (10/12): the swap chain on a queue of its own (`LARP_FG_PRESENT_QUEUE=1`).
+mod presentqueue;
+/// FAVELA: which DLSS models and presets the run takes (the launcher's DLSS manager).
+mod ngxfiles;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -71,6 +76,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -79,8 +85,10 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+pub mod display_mode;
 pub mod hdr;
 pub(crate) mod hudless;
+pub mod icon;
 mod host;
 mod indirect;
 pub mod list;
@@ -105,6 +113,9 @@ mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+/// FAVELA: DLSS frame generation through NVIDIA Streamline, opt-in
+/// (`frame_generation_backend = streamline`); ported from larpcity/larp.
+pub mod slfg;
 mod memory;
 mod shadow;
 mod safecopy;
@@ -135,7 +146,8 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{HostCheck, check_host_device};
-pub use host::{alt_enter, ask_borderless, borderless_status, on_close, on_every_report, on_failure, on_frame_thread, on_report};
+pub use display_mode::{DisplayFrom, DisplayMode, ask_display_mode, display_mode_status};
+pub use host::{alt_enter, on_close, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::title_wc_heap;
 pub use rt::{RtMode, ask as ask_host_ray_tracing, asked as host_ray_tracing, mode as host_ray_tracing_mode};
 pub use titleviews::title_memory_view;

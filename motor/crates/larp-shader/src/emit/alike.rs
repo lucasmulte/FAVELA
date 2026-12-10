@@ -572,6 +572,14 @@ fn rule(
 /// by lane), and the memory instructions but buffer and image loads (LDS loads, stores and
 /// atomics). [`Alike::makers`] neither marks nor follows such a value.
 fn alike_nowhere(inst: &Inst) -> bool {
+//~ ray tracing
+    // (a host ray query's instruction, which decodes with no operands: what it gives is each
+    // lane's own, alike in no two lanes; [`rule`] gives it nothing alike and
+    // [`Alike::makers`] does not follow its reads)
+    if super::sites::Synthetic::of(&inst.machine).is_some() {
+        return true;
+    }
+//~ end
     let name = inst.name();
     match &inst.fields {
         Fields::Sop { .. } | Fields::Smem { .. } => false,

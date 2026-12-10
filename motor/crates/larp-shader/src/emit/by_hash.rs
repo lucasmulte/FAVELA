@@ -242,6 +242,9 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
+/// The DefragHeap programs: [`Rule::LanePairs`] too, from a list of their own.
+const DEFRAG_PAIRS: &[u64] = include!("by_hash/defrag.rs");
+
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
 /// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
@@ -472,7 +475,11 @@ fn rule_with(h: u64, shadow_pairs: bool) -> Option<Rule> {
     if shadow_pairs && SHADOW_PAIRS.contains(&h) {
         return Some(Rule::LanePairs);
     }
-    WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+    WHOLE
+        .iter()
+        .find(|e| e.0 == h)
+        .map(|e| e.1)
+        .or_else(|| DEFRAG_PAIRS.contains(&h).then_some(Rule::LanePairs))
 }
 
 /// The six tiled shadow programs [`WHOLE`] has no entry for since larpcity/larp's #432 (they
@@ -542,7 +549,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 // FAVELA: digests por escopo de `alike.rs` (tag 12) e `own_bits.rs` (tag 13); o escopo das
 // consultas de raio ja e o de `sites::feed`.
 fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, text: &'static str) -> &'static [u8; 32] {
-    cell.get_or_init(|| *blake3::hash(text.as_bytes()).as_bytes())
+//~ ray tracing
+    // (the file without its marked parts, as the translator's own sources are taken,
+    // [`crate::without_marked`]: those only a program with queries reaches, whose key has the
+    // whole file, `sites::feed`)
+    cell.get_or_init(|| *blake3::hash(crate::without_marked(text).as_bytes()).as_bytes())
+//~ was
+//    cell.get_or_init(|| *blake3::hash(text.as_bytes()).as_bytes())
+//~ end
 }
 
 fn scoped_alike_digest() -> &'static [u8; 32] {
@@ -756,7 +770,8 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
+            ("DEFRAG_PAIRS", DEFRAG_PAIRS.to_vec()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -790,7 +805,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 5);
-        assert_eq!(aux.len(), 10);
+        assert_eq!(aux.len(), 11);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");

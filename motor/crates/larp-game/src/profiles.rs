@@ -10,10 +10,20 @@
 //! ray tracing; medium is the console's own with ray tracing off and shadows
 //! and volumetrics a step lower; high is exactly the console's own; ultra is
 //! everything at its most with ray tracing on the card's RT Cores.
+//!
+//! A change of console (Series X, Series S) takes the profile along
+//! (asked by the user on 10/12/2026, as the launcher does): options that
+//! were a profile of the old console become the same profile of the new
+//! one (high on the Series X, high on the Series S: the Series S's own);
+//! options that were none stay as they are, but ray tracing goes off on
+//! the Series S. See [`follow_console`]. Custom options that happen to be a
+//! profile of the new console are remembered as custom ([`KEPT_KEY`]), so
+//! that going back does not make them that profile of the old one (its rays
+//! turned on again).
 
 use std::sync::OnceLock;
 
-use crate::settings::SETTINGS;
+use crate::settings::{HOST_RT_KEY, SETTINGS};
 
 /// The data, as shipped.
 pub const DATA: &str = include_str!("perfis-qualidade.ini");
@@ -151,6 +161,98 @@ pub fn matching(series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Op
     })
 }
 
+/// What a change of console does to the quality options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Follow {
+    /// The console is the same: nothing.
+    Same,
+    /// The options were this profile for the old console: they become the
+    /// same profile for the new one.
+    Profile(Profile),
+    /// They were no profile (custom) and the new console is the Series S
+    /// with the host's rays on: they stay, but the rays go off.
+    CustomRaysOff,
+    /// They were no profile and nothing is to change (the Series X, or the
+    /// rays were off already): they stay as they are.
+    Custom,
+}
+
+/// The settings file's line that remembers custom options kept through a
+/// change of console which are, on the console they went to, one of its
+/// profiles: its text is that profile and console ([`kept_text`]), else
+/// [`KEPT_NONE`]. Without it, the Series X's high with only the rays turned
+/// off (custom) is the Series S's high, and going back to the Series X
+/// would make it the Series X's high, rays on again.
+pub const KEPT_KEY: &str = "graphics_custom_kept";
+/// [`KEPT_KEY`]'s text when nothing is remembered (as a file without it).
+pub const KEPT_NONE: &str = "none";
+
+/// [`KEPT_KEY`]'s text for options that are `profile` of a console:
+/// `high.series-s`, as the data's sections are named.
+pub const fn kept_text(profile: Profile, series_s: bool) -> &'static str {
+    match (profile, series_s) {
+        (Profile::Low, false) => "low.series-x",
+        (Profile::Low, true) => "low.series-s",
+        (Profile::Medium, false) => "medium.series-x",
+        (Profile::Medium, true) => "medium.series-s",
+        (Profile::High, false) => "high.series-x",
+        (Profile::High, true) => "high.series-s",
+        (Profile::Ultra, false) => "ultra.series-x",
+        (Profile::Ultra, true) => "ultra.series-s",
+    }
+}
+
+/// What a change of console from `was_series_s` to `now_series_s` does,
+/// for options whose texts `value_of` gives (as [`matching`] has them; the
+/// console is no quality option, so before and after the change they are
+/// the same; and [`KEPT_KEY`]'s). Approved 10/12/2026: a profile of the old
+/// console becomes the same profile of the new one; custom stays custom,
+/// with the host's rays off on the Series S (never turned on by going to
+/// the Series X). Options that are a profile only because custom ones were
+/// kept through the last change ([`KEPT_KEY`] says that profile of the old
+/// console) are custom still.
+pub fn follow_console(was_series_s: bool, now_series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Follow {
+    if was_series_s == now_series_s {
+        return Follow::Same;
+    }
+    let kept = value_of(KEPT_KEY);
+    let kept_as = |profile: Profile| kept.as_deref().is_some_and(|text| same(text, kept_text(profile, was_series_s)));
+    if let Some(profile) = matching(was_series_s, &value_of).filter(|p| !kept_as(*p)) {
+        return Follow::Profile(profile);
+    }
+    let rays = canonical(HOST_RT_KEY, value_of(HOST_RT_KEY).as_deref().unwrap_or("default"));
+    if now_series_s && rays != "off" { Follow::CustomRaysOff } else { Follow::Custom }
+}
+
+/// The lines [`follow_console`]'s answer sets, for the new console: every
+/// quality option's for a profile, the host's rays off for custom on the
+/// Series S, none else.
+pub fn follow_lines(follow: Follow, now_series_s: bool) -> Vec<(&'static str, &'static str)> {
+    match follow {
+        Follow::Profile(profile) => values(profile, now_series_s).to_vec(),
+        Follow::CustomRaysOff => vec![(HOST_RT_KEY, "off")],
+        Follow::Same | Follow::Custom => Vec::new(),
+    }
+}
+
+/// [`KEPT_KEY`]'s text after a change of console that did `follow`, for
+/// options (after its lines are set) whose texts `value_of` gives: custom
+/// options that are a profile of the new console are remembered as that;
+/// anything else, nothing. `None` for no change of console (the line stays
+/// as it is).
+pub fn follow_kept(follow: Follow, now_series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    match follow {
+        Follow::Same => None,
+        Follow::Profile(_) => Some(KEPT_NONE),
+        Follow::Custom | Follow::CustomRaysOff => Some(matching(now_series_s, value_of).map_or(KEPT_NONE, |p| kept_text(p, now_series_s))),
+    }
+}
+
+/// Whether [`KEPT_KEY`]'s text in the file (`None`: not there) is `text`.
+pub fn kept_is(file_text: Option<&str>, text: &str) -> bool {
+    same(file_text.unwrap_or(KEPT_NONE), text)
+}
+
 /// What the data says wrongly, if anything: a section missing, a key that is
 /// no option, a value that is none of its option's, sections that do not
 /// have the same keys. (A test asserts there is none.)
@@ -253,7 +355,9 @@ mod tests {
     fn low_and_ultra_are_the_least_and_the_most_of_what_can_be_counted() {
         // Where an option's choices are numbers in order, low has the first
         // and ultra the last.
-        for key in ["grass_lod", "lod_scale", "ssro_sample_count", "water_reflection_res_x", "water_reflection_res_y"] {
+        // (ssro_sample_count is not: its most, 8, draws vertical stripes on reflecting
+        // surfaces, 10/12/2026; ultra keeps the console's own.)
+        for key in ["grass_lod", "lod_scale", "water_reflection_res_x", "water_reflection_res_y"] {
             let setting = SETTINGS.iter().find(|s| s.key == key).expect("the option");
             let (least, most) = (setting.choices.first().expect("choices").text, setting.choices.last().expect("choices").text);
             for series_s in [false, true] {
@@ -287,6 +391,163 @@ mod tests {
         assert_eq!(Profile::of("ULTRA"), Some(Profile::Ultra));
         assert_eq!(Profile::of("custom"), None);
         assert_eq!(console_name(true), "series-s");
+    }
+
+    /// A settings file as key -> text, with lines set over it.
+    type Lines = std::collections::BTreeMap<String, String>;
+
+    fn lines_of(values: &[(&str, &str)]) -> Lines {
+        values.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    fn set_over(file: &mut Lines, lines: &[(&str, &str)]) {
+        for (k, v) in lines {
+            file.insert((*k).to_owned(), (*v).to_owned());
+        }
+    }
+
+    /// The console of `file` changes from `was_s` to `now_s`: what it does,
+    /// and the file after it.
+    fn change_console(file: &Lines, was_s: bool, now_s: bool) -> (Follow, Lines) {
+        let follow = follow_console(was_s, now_s, |key| file.get(key).cloned());
+        let mut after = file.clone();
+        set_over(&mut after, &follow_lines(follow, now_s));
+        if let Some(kept) = follow_kept(follow, now_s, |key| after.get(key).cloned())
+            && !kept_is(after.get(KEPT_KEY).map(String::as_str), kept)
+        {
+            after.insert(KEPT_KEY.to_owned(), kept.to_owned());
+        }
+        (follow, after)
+    }
+
+    #[test]
+    fn a_profile_follows_the_console_high_on_the_x_is_high_on_the_s() {
+        let high_x = lines_of(values(Profile::High, false));
+        let (follow, on_s) = change_console(&high_x, false, true);
+        assert_eq!(follow, Follow::Profile(Profile::High));
+        assert_eq!(matching(true, |k| on_s.get(k).cloned()), Some(Profile::High), "the Series S's own");
+        assert_eq!(canonical(HOST_RT_KEY, &on_s[HOST_RT_KEY]), "off", "the Series S's high has no rays");
+        // Every profile, both ways.
+        for profile in Profile::ALL {
+            for was_s in [false, true] {
+                let file = lines_of(values(profile, was_s));
+                let (follow, after) = change_console(&file, was_s, !was_s);
+                assert_eq!(follow, Follow::Profile(profile), "{profile:?} from {was_s}");
+                assert_eq!(matching(!was_s, |k| after.get(k).cloned()), Some(profile), "{profile:?} to {}", !was_s);
+            }
+        }
+    }
+
+    #[test]
+    fn back_to_the_x_keeps_the_profile() {
+        let high_x = lines_of(values(Profile::High, false));
+        let (_, on_s) = change_console(&high_x, false, true);
+        let (follow, back) = change_console(&on_s, true, false);
+        assert_eq!(follow, Follow::Profile(Profile::High));
+        assert_eq!(matching(false, |k| back.get(k).cloned()), Some(Profile::High));
+        assert_eq!(canonical(HOST_RT_KEY, &back[HOST_RT_KEY]), "on", "the Series X's high has its rays again");
+        // Ultra goes and comes back ultra, rays on both ways.
+        let ultra = lines_of(values(Profile::Ultra, false));
+        let (_, on_s) = change_console(&ultra, false, true);
+        assert_eq!(canonical(HOST_RT_KEY, &on_s[HOST_RT_KEY]), "on");
+        let (follow, back) = change_console(&on_s, true, false);
+        assert_eq!((follow, back), (Follow::Profile(Profile::Ultra), ultra));
+    }
+
+    #[test]
+    fn custom_stays_custom_with_the_rays_off_on_the_s() {
+        // High on the Series X with one option changed by hand: custom.
+        let mut custom = lines_of(values(Profile::High, false));
+        let changed = values(Profile::High, false).iter().map(|(k, _)| *k).find(|k| *k == "directional_shadow_quality").expect("a shadow option");
+        custom.insert(changed.to_owned(), "low".to_owned());
+        assert_eq!(matching(false, |k| custom.get(k).cloned()), None);
+        let (follow, on_s) = change_console(&custom, false, true);
+        assert_eq!(follow, Follow::CustomRaysOff);
+        assert_eq!(canonical(HOST_RT_KEY, &on_s[HOST_RT_KEY]), "off");
+        // Nothing else changed: the player's own value stays.
+        for (key, value) in &custom {
+            if key != HOST_RT_KEY {
+                assert_eq!(on_s.get(key), Some(value), "{key}");
+            }
+        }
+        assert_eq!(on_s[changed], "low");
+        // Back to the Series X: still custom, and the rays are not turned on.
+        let (follow, back) = change_console(&on_s, true, false);
+        assert_eq!((follow, &back), (Follow::Custom, &on_s));
+        // Custom with the rays off already: nothing to change on the S.
+        let mut no_rays = custom.clone();
+        no_rays.insert(HOST_RT_KEY.to_owned(), "off".to_owned());
+        assert_eq!(change_console(&no_rays, false, true), (Follow::Custom, no_rays.clone()));
+        // Emulated rays are rays too: off on the S.
+        no_rays.insert(HOST_RT_KEY.to_owned(), "emulated".to_owned());
+        assert_eq!(change_console(&no_rays, false, true).0, Follow::CustomRaysOff);
+    }
+
+    #[test]
+    fn the_same_console_changes_nothing() {
+        for was_s in [false, true] {
+            let file = lines_of(values(Profile::Low, was_s));
+            assert_eq!(change_console(&file, was_s, was_s), (Follow::Same, file.clone()));
+        }
+        assert!(follow_lines(Follow::Same, true).is_empty() && follow_lines(Follow::Custom, true).is_empty());
+        // An empty file on the Series X (the title's own with no rays) is no
+        // profile of the X: custom, and on the S it is high (its own),
+        // remembered as custom kept...
+        let (follow, on_s) = change_console(&Lines::new(), false, true);
+        assert_eq!(follow, Follow::Custom);
+        assert_eq!(matching(true, |k| on_s.get(k).cloned()), Some(Profile::High));
+        assert_eq!(on_s.get(KEPT_KEY).map(String::as_str), Some("high.series-s"));
+        // ...so that back on the X it is custom still: no rays turned on.
+        let (follow, back) = change_console(&on_s, true, false);
+        assert_eq!(follow, Follow::Custom);
+        assert_eq!(canonical(HOST_RT_KEY, back.get(HOST_RT_KEY).map_or("default", String::as_str)), "off");
+        assert_eq!(back.get(KEPT_KEY).map(String::as_str), Some(KEPT_NONE), "forgotten once used");
+    }
+
+    #[test]
+    fn high_on_the_x_with_the_rays_off_goes_to_the_s_and_back_with_the_rays_off() {
+        // The Series X's high and the Series S's differ in the host's rays
+        // only: the X's with the rays off by hand is custom on the X, and
+        // the S's high once there.
+        let mut custom = lines_of(values(Profile::High, false));
+        custom.insert(HOST_RT_KEY.to_owned(), "off".to_owned());
+        assert_eq!(matching(false, |k| custom.get(k).cloned()), None);
+        let (follow, on_s) = change_console(&custom, false, true);
+        assert_eq!(follow, Follow::Custom);
+        assert_eq!(matching(true, |k| on_s.get(k).cloned()), Some(Profile::High));
+        let (follow, back) = change_console(&on_s, true, false);
+        assert_eq!(follow, Follow::Custom, "custom on the X, never the X's high");
+        assert_eq!(canonical(HOST_RT_KEY, &back[HOST_RT_KEY]), "off", "the rays stay off");
+        for (key, value) in &custom {
+            assert_eq!(back.get(key), Some(value), "{key}");
+        }
+        // And again to the S and back: the same.
+        let (_, on_s) = change_console(&back, false, true);
+        let (follow, back) = change_console(&on_s, true, false);
+        assert_eq!((follow, canonical(HOST_RT_KEY, &back[HOST_RT_KEY]).as_str()), (Follow::Custom, "off"));
+        // Every profile of the X that differs from the S's only in what
+        // custom kept: none comes back as the X's profile.
+        for profile in Profile::ALL {
+            let on_s = lines_of(values(profile, true));
+            let mut kept = on_s.clone();
+            kept.insert(KEPT_KEY.to_owned(), kept_text(profile, true).to_owned());
+            assert_eq!(change_console(&kept, true, false).0, Follow::Custom, "{profile:?}");
+            // Without the line (the player chose the S's profile), it follows.
+            assert_eq!(change_console(&on_s, true, false).0, Follow::Profile(profile), "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_kept_for_another_profile_or_console_does_not_hold() {
+        // Kept as the S's high, but the options are the S's ultra now (the
+        // player chose it there): ultra follows.
+        let mut file = lines_of(values(Profile::Ultra, true));
+        file.insert(KEPT_KEY.to_owned(), "high.series-s".to_owned());
+        assert_eq!(change_console(&file, true, false).0, Follow::Profile(Profile::Ultra));
+        // A profile that follows forgets the line.
+        let (_, after) = change_console(&file, true, false);
+        assert_eq!(after.get(KEPT_KEY).map(String::as_str), Some(KEPT_NONE));
+        assert!(kept_is(None, KEPT_NONE) && kept_is(Some(" NONE "), KEPT_NONE) && !kept_is(Some("high.series-s"), KEPT_NONE));
     }
 
     #[test]

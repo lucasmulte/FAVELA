@@ -6,7 +6,7 @@
 
 /// A JSON value. Numbers are kept as `f64`; objects keep their order.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Value {
+pub enum Value {
     Null,
     Bool(bool),
     Num(f64),
@@ -17,7 +17,7 @@ pub(crate) enum Value {
 
 impl Value {
     /// The member `key` of an object (the first, if more than one).
-    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
+    pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Value::Obj(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -25,11 +25,11 @@ impl Value {
     }
 
     /// The member found first among `keys`.
-    pub(crate) fn any(&self, keys: &[&str]) -> Option<&Value> {
+    pub fn any(&self, keys: &[&str]) -> Option<&Value> {
         keys.iter().find_map(|k| self.get(k))
     }
 
-    pub(crate) fn as_str(&self) -> Option<&str> {
+    pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::Str(s) => Some(s),
             _ => None,
@@ -38,7 +38,7 @@ impl Value {
 
     /// A number, or a string that holds one (the title writes some numbers
     /// as strings).
-    pub(crate) fn as_f64(&self) -> Option<f64> {
+    pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Num(n) => Some(*n),
             Value::Str(s) => s.trim().parse().ok(),
@@ -48,7 +48,7 @@ impl Value {
 
     /// A string as is, or a whole number written as text (an id may come as
     /// either).
-    pub(crate) fn as_text(&self) -> Option<String> {
+    pub fn as_text(&self) -> Option<String> {
         match self {
             Value::Str(s) => Some(s.clone()),
             Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(format!("{}", *n as i64)),
@@ -56,7 +56,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn as_bool(&self) -> Option<bool> {
+    pub fn as_bool(&self) -> Option<bool> {
         match self {
             Value::Bool(b) => Some(*b),
             _ => None,
@@ -69,7 +69,7 @@ const DEPTH: usize = 64;
 
 /// The value of `text`, all of it (spaces around it allowed); `None` if it is
 /// not JSON.
-pub(crate) fn parse(text: &str) -> Option<Value> {
+pub fn parse(text: &str) -> Option<Value> {
     let mut r = Reader { b: text.as_bytes(), at: 0 };
     let v = r.value(0)?;
     r.space();
@@ -210,7 +210,7 @@ impl Reader<'_> {
 }
 
 /// `text` as a JSON string, quotes included.
-pub(crate) fn quote(text: &str) -> String {
+pub fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {

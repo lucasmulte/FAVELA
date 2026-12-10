@@ -33,7 +33,7 @@
 //! All of it runs on a thread of its own: the title's threads only copy the
 //! request (at most 64 KB) and send it.
 
-pub(crate) mod json;
+pub mod json;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};

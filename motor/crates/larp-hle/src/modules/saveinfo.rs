@@ -17,7 +17,7 @@
 //!   The 24 newest are kept, and the newest of each of the last 14 days.
 //! - **The state file.** `saves-estado.json` beside the saves' folder (written to a temporary,
 //!   renamed): the folder in use, whether it is inside an app's package (a program opened from a
-//!   packaged app, has its `AppData` redirected), the containers, the last save by
+//!   packaged app, as Claude's, has its `AppData` redirected), the containers, the last save by
 //!   hand and the last by the game, the points.
 //!
 //! Every save operation is under `xgamesave`'s lock when it calls here.
@@ -133,7 +133,7 @@ impl Listed {
 // ---------------------------------------------------------------- time
 
 /// Seconds since 1970 now.
-fn unix_now() -> i64 {
+pub(super) fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
@@ -188,7 +188,7 @@ fn rfc3339(seconds: i64) -> String {
 }
 
 /// The name of a point made at `seconds` (UTC): the PC's local time, `yyyymmdd-hhmmss`.
-fn point_name(seconds: i64) -> String {
+pub(super) fn point_name(seconds: i64) -> String {
     let (y, mo, d, h, mi, s) = civil(seconds + local_offset_minutes(seconds) * 60);
     format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
@@ -330,6 +330,37 @@ fn photos_dir() -> Option<PathBuf> {
     folder_from("FAVELA_FOTOS_DIR", "fotos")
 }
 
+/// The launcher's gallery, where the photos the title takes go: `galeria` in
+/// the photos' folder. None (said in the log) with no photos' folder, or with
+/// one inside the data folder of the saves in use, as for the saves' photos:
+/// nothing of ours removes a photo from the gallery, and none is to pile up
+/// among the saves.
+pub(super) fn gallery_dir() -> Option<PathBuf> {
+    let saves = state().saves.clone();
+    gallery_in(photos_dir(), saves.as_deref())
+}
+
+/// The gallery in `photos`, unless that is inside the data folder of `saves`
+/// (when known).
+fn gallery_in(photos: Option<PathBuf>, saves: Option<&Path>) -> Option<PathBuf> {
+    let Some(photos) = photos else {
+        tracing::warn!("screenshot: no folder for the gallery (neither FAVELA_FOTOS_DIR nor LOCALAPPDATA)");
+        return None;
+    };
+    if let Some(saves) = saves
+        && is_inside(&photos, data_folder(saves))
+    {
+        tracing::warn!(photos = %photos.display(), "screenshot: the photos' folder is inside the data folder: no gallery there");
+        return None;
+    }
+    Some(photos.join("galeria"))
+}
+
+/// The data folder of `saves` (`<data>\<title>\<saves>`): no folder of ours goes in it.
+fn data_folder(saves: &Path) -> &Path {
+    saves.parent().and_then(Path::parent).unwrap_or(saves)
+}
+
 fn folder_from(variable: &str, default: &str) -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
@@ -438,7 +469,7 @@ fn point_now(saves: &Path, listed: &[Listed], why: &str) {
     if listed.is_empty() {
         return;
     }
-    if is_inside(&points, saves.parent().and_then(Path::parent).unwrap_or(saves)) {
+    if is_inside(&points, data_folder(saves)) {
         tracing::warn!(points = %points.display(), "game save: the restore points' folder is inside the data folder: none made (the launcher refuses such a source)");
         return;
     }
@@ -542,7 +573,7 @@ fn photo_meta(header: Option<&Header>) -> Option<String> {
 fn ask_photo(saves: &Path, name: &str, number: u64, by_hand: bool, header: Option<&Header>) {
     let meta = photo_meta(header);
     let Some(photos) = photos_dir() else { return };
-    if is_inside(&photos, saves.parent().and_then(Path::parent).unwrap_or(saves)) {
+    if is_inside(&photos, data_folder(saves)) {
         tracing::warn!(photos = %photos.display(), "game save: the photos' folder is inside the data folder: no photo");
         return;
     }
@@ -710,8 +741,20 @@ mod tests {
         assert!(!is_inside(Path::new(r"C:\Users\x\AppData\Local\FAVELA\pontos"), Path::new(r"C:\Users\x\AppData\Local\FAVELA\data")));
         assert!(!is_inside(Path::new(r"C:\a\data2"), Path::new(r"C:\a\data")));
         assert!(is_inside(Path::new(r"C:\a\data"), Path::new(r"C:\a\data\")));
-        assert!(inside_package(Path::new(r"C:\Users\x\AppData\Local\Packages\Claude_x\LocalCache\Local\FAVELA\data\7952987A\saves")));
+        assert!(inside_package(Path::new(r"C:\Users\x\AppData\Local\Packages\App_x\LocalCache\Local\FAVELA\data\7952987A\saves")));
         assert!(!inside_package(Path::new(r"C:\Users\x\AppData\Local\FAVELA\data\7952987A\saves")));
+    }
+
+    #[test]
+    fn the_gallery_is_never_inside_the_data_folder() {
+        let saves = Path::new(r"C:\x\FAVELA\data\7952987A\saves");
+        assert_eq!(data_folder(saves), Path::new(r"C:\x\FAVELA\data"));
+        let photos = PathBuf::from(r"C:\x\FAVELA\fotos");
+        assert_eq!(gallery_in(Some(photos.clone()), Some(saves)), Some(photos.join("galeria")));
+        assert_eq!(gallery_in(Some(photos.clone()), None), Some(photos.join("galeria")), "no saves yet: nothing to be inside");
+        assert_eq!(gallery_in(Some(PathBuf::from(r"C:\x\FAVELA\data\fotos")), Some(saves)), None);
+        assert_eq!(gallery_in(Some(PathBuf::from(r"c:\x\favela\data")), Some(saves)), None);
+        assert_eq!(gallery_in(None, Some(saves)), None);
     }
 
     #[test]

@@ -17,8 +17,9 @@
 //! - the mouse buttons by seat: on foot, as a passenger and flying, left =
 //!   RT (fire), right = LT (aim); driving, left = RB, right = LB; middle = R3
 //!   everywhere;
-//! - the keys: Darner's stand-in table (WASD move, I/J/K/L look, Z/C
-//!   triggers, Space, R, Shift and Ctrl, the letters by where they are on
+//! - the keys: Darner's stand-in table (WASD move, I/J/K/L look, Z/X
+//!   triggers while the mouse is not taken, Space, Shift and Ctrl, the
+//!   letters by where they are on
 //!   the keyboard) plus `bindings.ini` (`LARP_MNK_BINDINGS`, Darner's file
 //!   format; unset: `bindings.ini` in the package's folder or `bin\`, else
 //!   Darner's own default): a key the file binds drives
@@ -27,10 +28,30 @@
 //! - the weapon wheel: while it is open the mouse pushes the right stick
 //!   toward where it moves (`LARP_WHEEL_SENS`, default 0.008).
 //!
+//! FAVELA (09/12, the player's report "the click does nothing"):
+//! - the mouse buttons are read as they are (`GetAsyncKeyState`) while the
+//!   mouse is taken and the window is in front, as Darner does, not from the
+//!   window's messages alone (a click another window of ours took never
+//!   reached the pad); Mouse4/Mouse5, the wheel (one short press per notch:
+//!   `WheelUp`/`WheelDown`) and Mouse3 are keys `bindings.ini` can bind;
+//! - the default keys are those of the PC game the player knows, on this
+//!   title's Default pad scheme (Space jumps, Shift runs, Ctrl crouches, B
+//!   and Mouse3 hit, F/E enter, Q cover, Tab the weapon wheel, C looks back,
+//!   T the phone, M/V the map, the wheel the weapon): the "GTA 5" preset of
+//!   larpcity-larp's controls profiles (ab2b8f9, GPL-3.0, as ours);
+//! - on foot and unarmed the left button also presses X, this title's punch
+//!   (`LARP_LMB_MELEE=0`: not), the weapon read from the player's ped as
+//!   larpcity-larp does (ab2b8f9);
+//! - in the driver's seat Space is the handbrake (A, this title's Default
+//!   scheme, as larpcity-larp and Darner have it), E the horn (L3) and Q the
+//!   radio (D-pad left); neither fires (RB is the left button's drive-by);
+//! - Windows' "switch primary and secondary buttons" is followed (the
+//!   buttons are read as the mouse has them, then swapped as Windows does).
+//!
 //! Left out from Darner: the world map's mouse cursor and drag, mouse hover
-//! and clicks in the title's menus, mouse wheel bindings, the vehicle camera
-//! auto-center bypass and the F1 settings rows. The keyboard keeps pressing
-//! the pad when a host pad is in use as well.
+//! and clicks in the title's menus, the vehicle camera auto-center bypass and
+//! the F1 settings rows. The keyboard keeps pressing the pad when a host pad
+//! is in use as well.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -137,30 +158,25 @@ const VK_RIGHT: u8 = 0x27;
 
 /// The stand-in pad's keys (Darner's table): key, button. The letters are
 /// read by where they are on the keyboard ([`pad_key`]).
-const FALLBACK_BUTTONS: [(u8, u32); 20] = [
+/// FAVELA: without Darner's X, Y, E, H and R (and Z/C as the triggers),
+/// which pressed what the PC keys do not (C fired, R crouched).
+const FALLBACK_BUTTONS: [(u8, u32); 15] = [
     (VK_ESCAPE, MENU),
     (VK_TAB, VIEW),
     (VK_RETURN, A),
     (VK_BACK, B),
-    (b'X', X),
-    (b'Y', Y),
     (VK_UP, UP),
     (VK_DOWN, DOWN),
     (VK_LEFT, LEFT),
     (VK_RIGHT, RIGHT),
     (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
     (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
     (0x20, A),           // Space
-    (b'R', B),           // reload / back
     (0xA0, LEFT_STICK),  // LShift
     (0xA1, LEFT_STICK),  // RShift
     (0xA2, RIGHT_STICK), // LCtrl
     (0xA3, RIGHT_STICK), // RCtrl
 ];
-const KEY_LT: u8 = b'Z';
-const KEY_RT: u8 = b'C';
 const KEY_MOVE_UP: u8 = b'W';
 const KEY_MOVE_DOWN: u8 = b'S';
 const KEY_MOVE_LEFT: u8 = b'A';
@@ -172,12 +188,18 @@ const KEY_LOOK_RIGHT: u8 = b'L';
 
 /// Where the table's letters are (scan code, set 1) and the letter a US
 /// layout prints there: the same keys under the fingers on every layout.
-const LETTER_POSITIONS: [(u32, u8); 17] = [
+const LETTER_POSITIONS: [(u32, u8); 23] = [
     (0x10, b'Q'),
     (0x11, b'W'),
     (0x12, b'E'),
     (0x13, b'R'),
+    (0x14, b'T'),
     (0x15, b'Y'),
+    (0x19, b'P'),
+    (0x22, b'G'),
+    (0x2F, b'V'),
+    (0x30, b'B'),
+    (0x32, b'M'),
     (0x17, b'I'),
     (0x1E, b'A'),
     (0x1F, b'S'),
@@ -245,7 +267,11 @@ const AXES: [&str; 10] = [
     "LookUp",
 ];
 
-/// Darner's own `bindings.ini`, for when `LARP_MNK_BINDINGS` names none.
+/// The keys for when `LARP_MNK_BINDINGS` names no file: the PC game's, on this
+/// title's Default pad scheme (A jumps, L3 runs, B crouches, X hits, Y enters,
+/// RB covers, LB the weapon wheel, R3 looks back, L3+R3 focus, D-pad up the
+/// phone). larpcity-larp's "GTA 5" preset (ab2b8f9, GPL-3.0), with Enter and
+/// Backspace kept for the menus and the wheel on the D-pad's sides.
 const DEFAULT_BINDINGS: &str = "\
 Sensitivity = 0.135
 MoveUp = W
@@ -254,20 +280,20 @@ MoveLeft = A
 MoveRight = D
 RT = Mouse1
 LT = Mouse2
-A = Shift, Enter
-B = R, Backspace
-X = Space
-Y = F
+A = Space, Enter
+B = Ctrl, Backspace
+X = B, Mouse3
+Y = F, E
 LB = Tab
 RB = Q
-LS = Ctrl
-RS = Mouse3
-Menu = Esc
-View = V
-DpadUp = Up
+LS = Shift, CapsLock
+RS = C, CapsLock
+Menu = Esc, P
+View = V, M
+DpadUp = Up, T
 DpadDown = Down
-DpadLeft = Left
-DpadRight = Right
+DpadLeft = Left, WheelUp
+DpadRight = Right, WheelDown
 ";
 
 struct Bindings {
@@ -286,15 +312,17 @@ fn key(name: &str) -> Option<u8> {
             .filter(|v| *v > 0 && *v < 255);
     }
     Some(match name.as_str() {
-        // The mouse buttons are the seat's (see the module); the wheel is not
-        // read. Both are accepted so Darner's file loads as it is.
+        // The mouse buttons and the wheel's notches, as the keys
+        // `mouse_keys` gives (the left and right buttons are also the seat's
+        // triggers, see `mouse_pad`).
         "MOUSE1" => 1,
         "MOUSE2" => 2,
         "MOUSE3" => 4,
         "MOUSE4" => 5,
         "MOUSE5" => 6,
-        "WHEELUP" => 0x0E,
-        "WHEELDOWN" => 0x0F,
+        "WHEELUP" => WHEEL_UP,
+        "WHEELDOWN" => WHEEL_DOWN,
+        "CAPSLOCK" => 0x14,
         "BACKSPACE" => 8,
         "TAB" => 9,
         "ENTER" => 13,
@@ -471,18 +499,21 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
         keys.iter()
             .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
     };
-    let axis = |i: usize| -> f32 {
-        if b.axes[i].iter().any(|&vk| held(vk)) {
+    // Driving, the left and right buttons are the seat's RB and LB
+    // (`mouse_pad`), not the throttle and brake a `RT = Mouse1` would make.
+    let axis_skip = |i: usize, skip_mouse: bool| -> f32 {
+        if b.axes[i].iter().any(|&vk| !(skip_mouse && matches!(vk, 1 | 2)) && held(vk)) {
             1.0
         } else {
             0.0
         }
     };
+    let axis = |i: usize| axis_skip(i, false);
     let buttons = b
         .buttons
         .iter()
         .fold(0, |all, &(vk, bit)| if held(vk) { all | bit } else { all });
-    let (lt, rt, left_x, up, down) = (axis(0), axis(1), axis(3) - axis(2), axis(5), axis(4));
+    let (lt, rt, left_x, up, down) = (axis_skip(0, driving), axis_skip(1, driving), axis(3) - axis(2), axis(5), axis(4));
     let (left_trigger, right_trigger, left_y) = if driving {
         (lt.max(down), rt.max(up), 0.0)
     } else {
@@ -503,9 +534,19 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
 /// driving only that. Driving: W and S are the triggers, Shift and Ctrl
 /// pitch (the table's stick clicks on them are off).
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    let b = &*BINDINGS;
+    stand_in_pad_with(keys, seat, &BINDINGS, *BINDINGS_ONLY, mouse_captured())
+}
+
+/// The keys used for the triggers on foot while the mouse is not taken
+/// (`LARP_NATIVE_MOUSE=0`, F6): Darner's Z, and X (C is the look back now).
+const KEY_LT_LOOSE: u8 = b'Z';
+const KEY_RT_LOOSE: u8 = b'X';
+
+/// [`stand_in_pad`] with its bindings, `LARP_BINDINGS_ONLY` and whether the
+/// mouse is taken given. Pure.
+fn stand_in_pad_with(keys: &[KeyState], seat: VehicleSeat, b: &Bindings, bindings_only: bool, captured: bool) -> PadState {
     let driving = seat == VehicleSeat::Driver;
-    if *BINDINGS_ONLY {
+    if bindings_only {
         return bound_only_pad(keys, b, driving);
     }
     let on_key = |vk: u8| -> f32 {
@@ -517,30 +558,45 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     };
     let rebound = |vk: u8| b.buttons.iter().any(|&(key, _)| same_key(key, vk));
     let on = |vk: u8| if rebound(vk) { 0.0 } else { on_key(vk) };
+    // Driving: Shift and Ctrl pitch, E is the horn and Q the radio (the PC
+    // game's), whatever the file gives them on foot. Space stays the file's
+    // A: this title's handbrake (RB is the drive-by's fire, the left button).
+    let driving_own = |vk: u8| driving && (matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3) || vk == b'Q' || vk == b'E');
     let buttons = FALLBACK_BUTTONS
         .iter()
-        .filter(|&&(vk, _)| {
-            !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
-        })
+        .filter(|&&(vk, _)| !driving_own(vk) && !rebound(vk) && on_key(vk) != 0.0)
         .fold(0, |all, (_, bit)| all | bit);
     let buttons = b.buttons.iter().fold(buttons, |all, &(vk, bit)| {
-        if keys
-            .iter()
-            .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
+        if !driving_own(vk)
+            && keys
+                .iter()
+                .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
         {
             all | bit
         } else {
             all
         }
     });
-    let (left_trigger, right_trigger, left_y) = if driving {
-        (
-            on(KEY_LT).max(on(KEY_MOVE_DOWN)),
-            on(KEY_RT).max(on(KEY_MOVE_UP)),
-            on_key(0xA0) - on_key(0xA2),
-        )
+    let buttons = if driving {
+        let pressed = |letter: u8| keys.iter().any(|k| pad_key(k) == letter || k.virtual_key == letter);
+        buttons | if pressed(b'E') { LEFT_STICK } else { 0 } | if pressed(b'Q') { LEFT } else { 0 }
     } else {
-        (on(KEY_LT), on(KEY_RT), on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN))
+        buttons
+    };
+    // On foot the triggers are the mouse's, and the file's LT and RT keys;
+    // with the mouse not taken (`LARP_NATIVE_MOUSE=0`, F6) Z and X too.
+    // Driving, W and S.
+    let (left_trigger, right_trigger, left_y) = if driving {
+        (on(KEY_MOVE_DOWN), on(KEY_MOVE_UP), on_key(0xA0) - on_key(0xA2))
+    } else {
+        let bound = |vk: u8| keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key));
+        let axis = |i: usize| -> f32 { if b.axes[i].iter().any(|&vk| bound(vk)) { 1.0 } else { 0.0 } };
+        let loose = |vk: u8| if captured { 0.0 } else { on(vk) };
+        (
+            axis(0).max(loose(KEY_LT_LOOSE)),
+            axis(1).max(loose(KEY_RT_LOOSE)),
+            on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN),
+        )
     };
     PadState {
         buttons,
@@ -565,6 +621,15 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 static USER_WANTS: AtomicBool = AtomicBool::new(true);
 /// The mouse buttons the window's messages have seen down (bit = virtual key 1, 2, 4).
 static LATCHED: AtomicU32 = AtomicU32::new(0);
+/// The wheel's motion not yet turned into notches (120 a notch; up positive).
+static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
+/// The wheel's notches as short presses, [`wheel_step`].
+static WHEEL_PRESS: Mutex<WheelPress> = Mutex::new(WheelPress { pending: 0, key: 0, until: 0, rest_until: 0 });
+/// The first button that reached the pad was told of (the log says the
+/// mouse's clicks reach the title).
+static FIRST_CLICK: AtomicBool = AtomicBool::new(false);
+/// `LARP_LMB_MELEE` (on unless "0"): unarmed on foot, the left button also hits.
+static LMB_MELEE: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_LMB_MELEE", "0"));
 /// Buttons held when the mouse was taken: not given to the title until let go.
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// The block and time of the last delta handed out, and the delta: both of
@@ -597,6 +662,9 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     (dx, dy)
 }
 
+/// The title's window gets raw mouse input ([`register_raw_mouse`]).
+static RAW_MOUSE: AtomicBool = AtomicBool::new(false);
+
 /// Asks for raw mouse input on the title's window (its own thread).
 pub(crate) fn register_raw_mouse(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
@@ -618,12 +686,28 @@ pub(crate) fn register_raw_mouse(hwnd: HWND) {
     if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "mouse and keyboard: RegisterRawInputDevices failed");
     } else {
+        RAW_MOUSE.store(true, Ordering::Relaxed);
         tracing::info!("mouse and keyboard: raw mouse input on the title's window");
     }
 }
 
-/// `WM_INPUT`: the mouse's motion, while captured.
-pub(crate) fn on_raw_input(lparam: isize) {
+/// What one `WM_INPUT` of the mouse holds.
+struct RawMouse {
+    /// FAVELA: input with no device is injected (SendInput: a remapper's or
+    /// Steam Input's mouse from a pad's touchpad, our own hooks'); it moves
+    /// the camera but does not pick the key caps.
+    from_a_mouse: bool,
+    /// The wheel's turn, if it turned.
+    wheel: Option<i16>,
+    /// Relative motion, if any. Absolute pointers (tablets, remote desktop)
+    /// give positions, not motion: left out.
+    motion: Option<(i32, i32)>,
+}
+
+/// Reads the mouse's `WM_INPUT` at `lparam`; `None` for another device's,
+/// or one that cannot be read. Reading leaves the input to the window's
+/// other readers.
+fn read_raw_mouse(lparam: isize) -> Option<RawMouse> {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
         RIM_TYPEMOUSE,
@@ -641,20 +725,83 @@ pub(crate) fn on_raw_input(lparam: isize) {
         )
     };
     if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
+        return None;
     }
     // SAFETY: 8-byte aligned, holds at least the header.
     let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
     if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
+        return None;
     }
     // SAFETY: a mouse's data.
     let mouse = unsafe { &raw.data.mouse };
-    // Absolute pointers (tablets, remote desktop) give positions, not motion: left out.
-    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+    // SAFETY: the button fields of the same data (a union of two views of one u32).
+    let (flags, data) = unsafe { (mouse.Anonymous.Anonymous.usButtonFlags, mouse.Anonymous.Anonymous.usButtonData) };
+    let relative = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0);
+    Some(RawMouse {
+        from_a_mouse: !raw.header.hDevice.is_null(),
+        wheel: (flags & RI_MOUSE_WHEEL != 0).then_some(data as i16),
+        motion: relative.then_some((mouse.lLastX, mouse.lLastY)),
+    })
+}
+
+/// Whether `raw` is the player's hand on a mouse: a wheel turned, or a
+/// deliberate move ([`motion_is_the_players`]) with no pad in hand; both
+/// from a mouse, not injected. Injected motion never reaches the count.
+fn raw_mouse_is_the_players(raw: &RawMouse) -> bool {
+    if !raw.from_a_mouse {
+        return false;
     }
+    let moved = raw.motion.is_some_and(|(dx, dy)| {
+        motion_is_the_players(&mut lock(&RAW_MOTION), dx, dy, now_us())
+            && super::device::mouse_motion_counts(super::now())
+    });
+    raw.wheel.is_some() || moved
+}
+
+/// `WM_INPUT`: the mouse's motion, while captured.
+pub(crate) fn on_raw_input(lparam: isize) {
+    let Some(raw) = read_raw_mouse(lparam) else {
+        return;
+    };
+    if let Some(turn) = raw.wheel {
+        WHEEL_DELTA.fetch_add(i32::from(turn), Ordering::Relaxed);
+    }
+    if let Some((dx, dy)) = raw.motion {
+        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+    // Native camera motion bypasses the emulated pad, but must still
+    // select keyboard and mouse prompts: a real move, not a desk that
+    // shakes under a pad's rumble, nor one while a pad is in hand.
+    if raw_mouse_is_the_players(&raw) {
+        super::note_used(super::Used::Keys);
+    }
+}
+
+/// FAVELA: `WM_INPUT` with the mouse let go (menus, the map, the phone):
+/// only whether the player took the mouse, by the same rules as while
+/// captured. The title sees the message as before.
+pub(crate) fn on_raw_input_released(lparam: isize) {
+    if read_raw_mouse(lparam).is_some_and(|raw| raw_mouse_is_the_players(&raw)) {
+        super::note_used(super::Used::Keys);
+    }
+}
+
+/// The raw motion counted toward [`motion_is_the_players`]: since when, how much.
+static RAW_MOTION: Mutex<(u64, i32)> = Mutex::new((0, 0));
+/// This many counts (|dx| + |dy|) within [`MOTION_WINDOW_US`] are the
+/// player's hand; fewer are noise (the order of [`POINTER_MOVE`]'s pixels).
+const MOTION_COUNTS: i32 = 16;
+const MOTION_WINDOW_US: u64 = 150_000;
+
+/// Adds a raw move to `acc` (window start, counts); whether the window now
+/// holds enough motion to be the player's. Pure.
+fn motion_is_the_players(acc: &mut (u64, i32), dx: i32, dy: i32, now: u64) -> bool {
+    if acc.1 == 0 || now.saturating_sub(acc.0) > MOTION_WINDOW_US {
+        *acc = (now, 0);
+    }
+    acc.1 = acc.1.saturating_add(dx.saturating_abs().saturating_add(dy.saturating_abs()));
+    acc.1 >= MOTION_COUNTS
 }
 
 /// Keeps the cursor inside the window's client area (1 px in).
@@ -734,7 +881,9 @@ pub(crate) fn pointer_shown() -> bool {
 }
 
 fn refresh_pointer() {
-    let wanted = pointer_wanted(POINTER_MOVED.load(Ordering::Relaxed), PAD_USED.load(Ordering::Relaxed), now_us());
+    let wanted = !mouse_captured()
+        && focused()
+        && pointer_wanted(POINTER_MOVED.load(Ordering::Relaxed), PAD_USED.load(Ordering::Relaxed), now_us());
     if POINTER_SHOWN.swap(wanted, Ordering::Relaxed) != wanted {
         notify_window_cursor(GAME_HWND.load(Ordering::Relaxed) as HWND);
     }
@@ -748,6 +897,9 @@ pub(super) fn pad_used() {
 
 /// The pointer moved over the game's window, or the system says so.
 pub(crate) fn on_pointer_moved() {
+    if mouse_captured() || !focused() {
+        return;
+    }
     let mut at = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
     // SAFETY: a plain query into our structure.
     if unsafe { wm::GetCursorPos(&mut at) } == 0 {
@@ -761,6 +913,12 @@ pub(crate) fn on_pointer_moved() {
     *last = Some((at.x, at.y));
     drop(last);
     POINTER_MOVED.store(now_us().max(1), Ordering::Relaxed);
+    // FAVELA: the key caps go by the raw mouse (`on_raw_input_released`),
+    // which tells a mouse from injected motion; the cursor only where there
+    // is no raw mouse (`LARP_NATIVE_MOUSE=0`, or it was refused).
+    if !RAW_MOUSE.load(Ordering::Relaxed) && super::device::mouse_motion_counts(super::now()) {
+        super::note_used(super::Used::Keys);
+    }
     refresh_pointer();
 }
 
@@ -772,8 +930,15 @@ fn apply_capture(capture: bool) {
     }
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
+    // The wheel turned in a menu or the map is not a weapon change after it,
+    // nor a press left over a D-pad press in the menu.
+    forget_wheel();
+    *lock(&RAW_MOTION) = (0, 0);
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
     if capture {
+        POINTER_MOVED.store(0, Ordering::Relaxed);
+        *lock(&POINTER_AT) = None;
+        refresh_pointer();
         // Buttons already down (the click that took it) stay the player's own,
         // also one whose message the window has still to see: the click that
         // brings the window to the front does so before its message.
@@ -798,7 +963,24 @@ fn buttons_down() -> u32 {
     let buttons = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON];
     // SAFETY: plain queries.
     let down = buttons.into_iter().filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-    down.fold(0, |bits, vk| bits | 1 << vk)
+    logical(down.fold(0, |bits, vk| bits | 1 << vk), buttons_swapped())
+}
+
+/// Windows' "switch primary and secondary buttons" is on.
+fn buttons_swapped() -> bool {
+    // SAFETY: a plain query.
+    unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) != 0 }
+}
+
+/// The buttons as the window's messages have them from those the mouse
+/// itself has (`GetAsyncKeyState` reads the physical ones): with `swapped`
+/// the left and right exchanged, the middle and side buttons as they are. Pure.
+fn logical(physical: u32, swapped: bool) -> u32 {
+    if !swapped {
+        return physical;
+    }
+    let (left, right) = (physical & 1 << 1, physical & 1 << 2);
+    (physical & !(1 << 1 | 1 << 2)) | left << 1 | right >> 1
 }
 
 fn focused() -> bool {
@@ -821,6 +1003,8 @@ pub(crate) fn on_button(message: u32) -> bool {
     };
     if down {
         LATCHED.fetch_or(bit, Ordering::Relaxed);
+        // FAVELA: a click picks the key caps, the mouse taken or not.
+        super::note_used(super::Used::Keys);
     } else {
         LATCHED.fetch_and(!bit, Ordering::Relaxed);
         SWALLOWED.fetch_and(!bit, Ordering::Relaxed);
@@ -836,7 +1020,11 @@ pub(crate) fn on_button(message: u32) -> bool {
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
     LATCHED.store(0, Ordering::Relaxed);
+    forget_wheel();
+    POINTER_MOVED.store(0, Ordering::Relaxed);
+    *lock(&POINTER_AT) = None;
     apply_capture(false);
+    refresh_pointer();
 }
 
 /// F6: let the mouse go, or take it back.
@@ -846,8 +1034,110 @@ pub(crate) fn toggle_capture() {
     tracing::info!(wants, "mouse and keyboard: F6");
 }
 
-/// The mouse buttons as the pad, by seat, and the weapon wheel's stick.
-fn mouse_pad(seat: VehicleSeat) -> PadState {
+/// `RI_MOUSE_WHEEL`: the raw data's wheel flag.
+const RI_MOUSE_WHEEL: u16 = 0x0400;
+/// The keys the wheel's notches are (`WheelUp`, `WheelDown` in `bindings.ini`).
+const WHEEL_UP: u8 = 0x0E;
+const WHEEL_DOWN: u8 = 0x0F;
+/// A notch's press, and the rest after it: the title reads its pads every
+/// frame, so a press it is sure to see and a release it is sure to see.
+const WHEEL_PRESS_US: u64 = 70_000;
+const WHEEL_REST_US: u64 = 50_000;
+/// At most this many notches wait (a fast spin is not a minute of presses).
+const WHEEL_MOST: i32 = 3;
+
+/// The wheel's notches being pressed: those to come (+ up, - down), the key
+/// held and until when, the rest after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WheelPress {
+    pending: i32,
+    key: u8,
+    until: u64,
+    rest_until: u64,
+}
+
+/// The wheel's key this poll from the motion in `delta` (whole notches
+/// only; what is left of a partial one stays for the next). With the mouse
+/// not taken the wheel is the menu's: its motion and the presses still to
+/// come are dropped.
+fn wheel_poll(w: &mut WheelPress, delta: &AtomicI32, captured: bool, now: u64) -> u8 {
+    if !captured {
+        delta.store(0, Ordering::Relaxed);
+        *w = WheelPress::default();
+        return 0;
+    }
+    let notches = delta.load(Ordering::Relaxed) / 120;
+    if notches != 0 {
+        delta.fetch_sub(notches * 120, Ordering::Relaxed);
+    }
+    wheel_step(w, notches, now)
+}
+
+/// Drops the wheel's motion and the presses still to come.
+fn forget_wheel() {
+    WHEEL_DELTA.store(0, Ordering::Relaxed);
+    *lock(&WHEEL_PRESS) = WheelPress::default();
+}
+
+/// Adds `notches` and gives the wheel's key held at `now` (0: none). Pure.
+fn wheel_step(w: &mut WheelPress, notches: i32, now: u64) -> u8 {
+    w.pending = (w.pending + notches).clamp(-WHEEL_MOST, WHEEL_MOST);
+    if w.key != 0 && now < w.until {
+        return w.key;
+    }
+    if w.key != 0 {
+        w.key = 0;
+        w.rest_until = now + WHEEL_REST_US;
+    }
+    if w.pending == 0 || now < w.rest_until {
+        return 0;
+    }
+    let up = w.pending > 0;
+    w.pending -= if up { 1 } else { -1 };
+    w.key = if up { WHEEL_UP } else { WHEEL_DOWN };
+    w.until = now + WHEEL_PRESS_US;
+    w.key
+}
+
+/// The mouse buttons down now (bits as in [`LATCHED`], plus 1 << 5 and 1 << 6
+/// for the side buttons), as the mouse itself has them, swapped as Windows does.
+fn buttons_held() -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    };
+    let buttons = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
+    // SAFETY: plain queries.
+    let down = buttons.into_iter().filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+    logical(down.fold(0, |bits, vk| bits | 1 << vk), buttons_swapped())
+}
+
+/// The buttons the title gets from `physical` (down now) and `latched` (the
+/// window's messages): the mouse's own while the window is in front, not
+/// those `swallowed` (down when the mouse was taken, until let go). Pure.
+fn buttons_for_title(physical: u32, latched: u32, swallowed: u32, front: bool) -> u32 {
+    (if front { physical } else { latched }) & !swallowed
+}
+
+/// What the left button presses on foot: RT, and X too unarmed with the
+/// weapon wheel shut (this title hits with X). Pure.
+fn left_button_on_foot(lmb: bool, unarmed: Option<bool>, wheel: bool, melee: bool) -> (f32, u32) {
+    let hit = lmb && melee && !wheel && unarmed == Some(true);
+    (if lmb { 1.0 } else { 0.0 }, if hit { X } else { 0 })
+}
+
+/// The mouse's buttons and wheel as keys (virtual keys 1, 2, 4, 5, 6 and
+/// [`WHEEL_UP`]/[`WHEEL_DOWN`]) for the bindings.
+fn mouse_keys(held: u32, wheel_key: u8) -> impl Iterator<Item = KeyState> {
+    [1u8, 2, 4, 5, 6]
+        .into_iter()
+        .filter(move |vk| held & 1 << vk != 0)
+        .chain((wheel_key != 0).then_some(wheel_key))
+        .map(|virtual_key| KeyState { virtual_key, ..Default::default() })
+}
+
+/// The mouse buttons as the pad, by seat, and the weapon wheel's stick; also
+/// the buttons held (for the bindings).
+fn mouse_pad(seat: VehicleSeat) -> (PadState, u32) {
     let mut pad = PadState::default();
     let wheel = mouse_captured() && mousehook::is_radial_wheel_active();
     {
@@ -875,13 +1165,16 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
         }
     }
     if !mouse_captured() {
-        return pad;
+        return (pad, 0);
     }
-    let held = LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed);
-    let (lmb, rmb, mmb) = (held & 1 << 1 != 0, held & 1 << 2 != 0, held & 1 << 4 != 0);
-    if mmb {
-        pad.buttons |= RIGHT_STICK;
+    let physical = buttons_held();
+    // A button taken with the mouse is the player's again once let go.
+    SWALLOWED.fetch_and(physical | LATCHED.load(Ordering::Relaxed), Ordering::Relaxed);
+    let held = buttons_for_title(physical, LATCHED.load(Ordering::Relaxed), SWALLOWED.load(Ordering::Relaxed), focused());
+    if held != 0 && !FIRST_CLICK.swap(true, Ordering::Relaxed) {
+        tracing::info!(buttons = held, ?seat, "mouse and keyboard: a mouse button reaches the pad");
     }
+    let (lmb, rmb) = (held & 1 << 1 != 0, held & 1 << 2 != 0);
     if seat == VehicleSeat::Driver {
         if !wheel {
             if rmb {
@@ -892,22 +1185,50 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
             }
         }
     } else {
+        let unarmed = if lmb && seat == VehicleSeat::None && *LMB_MELEE { mousehook::is_unarmed() } else { None };
+        let (rt, hit) = left_button_on_foot(lmb, unarmed, wheel, *LMB_MELEE && seat == VehicleSeat::None);
         pad.left_trigger = if rmb { 1.0 } else { 0.0 };
-        pad.right_trigger = if lmb { 1.0 } else { 0.0 };
+        pad.right_trigger = rt;
+        pad.buttons |= hit;
     }
-    pad
+    (pad, held)
 }
 
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
-    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
-    let hidden = larp_gpu::splash::covering();
-    apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu && !hidden);
+    let blocked = if !USER_WANTS.load(Ordering::Relaxed) {
+        Some("released by player")
+    } else if !focused() {
+        Some("game window out of focus")
+    } else if crate::settings::is_open() {
+        Some("settings")
+    } else if larp_gpu::splash::covering() {
+        Some("loading screen")
+    } else {
+        mousehook::menu_or_paused_cause()
+    };
+    #[cfg(feature = "diagnostics")]
+    {
+        // Record why capture never starts as well as why it was released.
+        static LAST_BLOCK: Mutex<Option<&str>> = Mutex::new(None);
+        let mut last = lock(&LAST_BLOCK);
+        if *last != blocked {
+            *last = blocked;
+            tracing::info!(reason = blocked.unwrap_or("none"), "mouse and keyboard: capture blocker changed");
+        }
+    }
+    apply_capture(blocked.is_none());
     refresh_pointer();
     let seat = mousehook::vehicle_seat();
-    let k = stand_in_pad(keys, seat);
-    let m = mouse_pad(seat);
+    let (m, held) = mouse_pad(seat);
+    let wheel_key = wheel_poll(&mut lock(&WHEEL_PRESS), &WHEEL_DELTA, mouse_captured(), now_us());
+    let k = if held != 0 || wheel_key != 0 {
+        let all: Vec<KeyState> = keys.iter().copied().chain(mouse_keys(held, wheel_key)).collect();
+        stand_in_pad(&all, seat)
+    } else {
+        stand_in_pad(keys, seat)
+    };
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {
         buttons: k.buttons | m.buttons,
@@ -944,17 +1265,201 @@ mod tests {
     }
 
     #[test]
-    fn darners_default_file_parses() {
+    fn the_default_file_parses() {
         let b = parse(DEFAULT_BINDINGS).unwrap();
-        assert!(b.buttons.contains(&(0x20, X)));
+        assert!(b.buttons.contains(&(0x20, A)));
+        assert!(b.buttons.contains(&(4, X)));
+        assert!(b.buttons.contains(&(WHEEL_UP, LEFT)));
         assert_eq!(b.axes[5], vec![b'W']);
     }
 
     #[test]
-    fn a_bound_key_drives_only_its_binding() {
-        // Space is A in the table and X in the file: X alone.
-        let pad = stand_in_pad(&held(&[0x20]), VehicleSeat::None);
-        assert_eq!(pad.buttons, X);
+    fn the_pc_keys_press_this_titles_default_pad() {
+        let pressed = |vk: u8| stand_in_pad(&held(&[vk]), VehicleSeat::None).buttons;
+        assert_eq!(pressed(0x20), A, "Space jumps");
+        assert_eq!(pressed(0xA0), LEFT_STICK, "Shift runs");
+        assert_eq!(pressed(0xA2), B, "Ctrl crouches");
+        assert_eq!(pressed(b'B'), X, "B hits");
+        assert_eq!(pressed(b'F'), Y, "F enters");
+        assert_eq!(pressed(b'E'), Y, "E interacts");
+        assert_eq!(pressed(b'Q'), RIGHT_SHOULDER, "Q covers");
+        assert_eq!(pressed(VK_TAB), LEFT_SHOULDER, "Tab: the weapon wheel");
+        assert_eq!(pressed(b'C'), RIGHT_STICK, "C looks back");
+        assert_eq!(pressed(b'T'), UP, "T: the phone");
+        assert_eq!(pressed(b'M'), VIEW, "M: the map");
+        assert_eq!(pressed(0x14), LEFT_STICK | RIGHT_STICK, "CapsLock: focus");
+        assert_eq!(pressed(b'R'), 0, "R: nothing (it crouched)");
+        let c = stand_in_pad(&held(&[b'C']), VehicleSeat::None);
+        assert_eq!(c.right_trigger, 0.0, "C no longer fires");
+    }
+
+    #[test]
+    fn the_mouse_and_its_wheel_are_keys_too() {
+        let keys: Vec<KeyState> = mouse_keys(1 << 4 | 1 << 5, WHEEL_DOWN).collect();
+        let pad = stand_in_pad(&keys, VehicleSeat::None);
+        // Mouse3 hits; Mouse4 is bound to nothing; a notch down is the D-pad's right.
+        assert_eq!(pad.buttons, X | RIGHT);
+    }
+
+    fn defaults() -> Bindings {
+        parse(DEFAULT_BINDINGS).unwrap()
+    }
+
+    #[test]
+    fn driving_space_is_the_handbrake_a_and_e_the_horn() {
+        let pad = stand_in_pad(&held(&[0x20, b'E']), VehicleSeat::Driver);
+        assert_eq!(pad.buttons, A | LEFT_STICK, "Space: A, this title's handbrake; E: the horn");
+        assert_eq!(pad.buttons & RIGHT_SHOULDER, 0, "Space does not fire the drive-by");
+        let q = stand_in_pad(&held(&[b'Q']), VehicleSeat::Driver);
+        assert_eq!(q.buttons, LEFT, "Q: the radio, not RB's fire");
+        let shift = stand_in_pad(&held(&[0xA0]), VehicleSeat::Driver);
+        assert_eq!((shift.buttons, shift.left_y), (0, 1.0), "Shift pitches, presses nothing");
+        // Not driving, Q is still cover.
+        assert_eq!(stand_in_pad(&held(&[b'Q']), VehicleSeat::Passenger).buttons, RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn with_the_mouse_loose_z_and_x_are_the_triggers_on_foot() {
+        let b = defaults();
+        let key = |scan_code: u32, virtual_key: u8| [KeyState { scan_code, virtual_key, ..Default::default() }];
+        let (z, x) = (key(0x2C, b'Z'), key(0x2D, b'X'));
+        let loose = |keys: &[KeyState], seat| stand_in_pad_with(keys, seat, &b, false, false);
+        assert_eq!(loose(&z, VehicleSeat::None).left_trigger, 1.0, "Z aims");
+        assert_eq!(loose(&x, VehicleSeat::None).right_trigger, 1.0, "X fires");
+        assert_eq!(loose(&x, VehicleSeat::Passenger).right_trigger, 1.0);
+        // With the mouse taken the buttons are the triggers: Z and X press nothing.
+        let taken = stand_in_pad_with(&z, VehicleSeat::None, &b, false, true);
+        assert_eq!((taken.left_trigger, taken.right_trigger), (0.0, 0.0));
+        // C stays the look back.
+        let c = loose(&key(0x2E, b'C'), VehicleSeat::None);
+        assert_eq!((c.right_trigger, c.buttons), (0.0, RIGHT_STICK));
+        // A file's own LT and RT keys work, taken or not.
+        let mine = parse("LT = Z\nRT = 0x45\n").unwrap();
+        let taken = stand_in_pad_with(&z, VehicleSeat::None, &mine, false, true);
+        assert_eq!(taken.left_trigger, 1.0);
+        let e = stand_in_pad_with(&held(&[0x45]), VehicleSeat::None, &mine, false, true);
+        assert_eq!(e.right_trigger, 1.0);
+        // The mouse's buttons as keys (taken): the same trigger `mouse_pad` gives.
+        let lmb: Vec<KeyState> = mouse_keys(1 << 1, 0).collect();
+        assert_eq!(stand_in_pad_with(&lmb, VehicleSeat::None, &b, false, true).right_trigger, 1.0);
+        // Driving: W and S, never the mouse.
+        assert_eq!(stand_in_pad_with(&lmb, VehicleSeat::Driver, &b, false, true).right_trigger, 0.0);
+    }
+
+    #[test]
+    fn bindings_only_driving_the_buttons_are_not_throttle_and_brake() {
+        let b = defaults();
+        let lmb: Vec<KeyState> = mouse_keys(1 << 1, 0).collect();
+        let rmb: Vec<KeyState> = mouse_keys(1 << 2, 0).collect();
+        assert_eq!(bound_only_pad(&lmb, &b, true).right_trigger, 0.0, "left click: RB (mouse_pad), no throttle");
+        assert_eq!(bound_only_pad(&rmb, &b, true).left_trigger, 0.0, "right click: LB, no brake");
+        assert_eq!(bound_only_pad(&lmb, &b, false).right_trigger, 1.0, "on foot: fires");
+        assert_eq!(bound_only_pad(&rmb, &b, false).left_trigger, 1.0, "on foot: aims");
+        let w = [KeyState { scan_code: 0x11, virtual_key: b'W', ..Default::default() }];
+        assert_eq!(bound_only_pad(&w, &b, true).right_trigger, 1.0, "W still the throttle");
+        // A mouse button bound to a button still presses it.
+        let mine = parse("A = Mouse1\n").unwrap();
+        assert_eq!(bound_only_pad(&lmb, &mine, true).buttons, A);
+    }
+
+    #[test]
+    fn swapped_buttons_are_read_as_windows_gives_them() {
+        assert_eq!(logical(0b0010, false), 0b0010);
+        assert_eq!(logical(0b0010, true), 0b0100, "the physical left is the secondary");
+        assert_eq!(logical(0b0100, true), 0b0010);
+        assert_eq!(logical(0b0110, true), 0b0110);
+        let others = 1 << 4 | 1 << 5 | 1 << 6;
+        assert_eq!(logical(others | 0b0010, true), others | 0b0100, "middle and side buttons kept");
+    }
+
+    #[test]
+    fn the_wheel_turned_with_the_mouse_loose_is_dropped() {
+        let delta = AtomicI32::new(5 * 120);
+        let mut w = WheelPress { pending: 2, ..Default::default() };
+        // In the map: nothing pressed, and nothing left for later.
+        assert_eq!(wheel_poll(&mut w, &delta, false, 0), 0);
+        assert_eq!((delta.load(Ordering::Relaxed), w), (0, WheelPress::default()));
+        // Back in the world: no weapon change from it.
+        assert_eq!(wheel_poll(&mut w, &delta, true, 1_000_000), 0);
+        // Taken: a notch is a press, a partial one waits.
+        delta.store(120 + 60, Ordering::Relaxed);
+        assert_eq!(wheel_poll(&mut w, &delta, true, 2_000_000), WHEEL_UP);
+        assert_eq!(delta.load(Ordering::Relaxed), 60);
+        // A press under way when the mouse is let go does not reach the menu.
+        assert_eq!(wheel_poll(&mut w, &delta, false, 2_010_000), 0);
+        assert_eq!(w, WheelPress::default());
+    }
+
+    #[test]
+    fn a_shaking_desk_is_not_the_player_moving_the_mouse() {
+        let mut acc = (0, 0);
+        // One or a few counts now and then: noise.
+        assert!(!motion_is_the_players(&mut acc, 1, 0, 1_000_000));
+        assert!(!motion_is_the_players(&mut acc, 0, -2, 1_050_000));
+        assert!(!motion_is_the_players(&mut acc, 3, 0, 1_500_000), "a new window");
+        assert!(!motion_is_the_players(&mut acc, 1, 1, 3_000_000));
+        // A real move: many counts within the window.
+        let mut acc = (0, 0);
+        assert!(!motion_is_the_players(&mut acc, 6, 2, 5_000_000));
+        assert!(motion_is_the_players(&mut acc, -7, 3, 5_020_000));
+        assert!(motion_is_the_players(&mut acc, 1, 0, 5_030_000), "still moving");
+    }
+
+    #[test]
+    fn injected_mouse_input_never_counts_nor_adds_to_the_players_motion() {
+        // A remapper's or Steam Input's mouse (no device): however large,
+        // it never picks the key caps, and leaves the count of a real
+        // mouse's motion as it was.
+        let before = *lock(&RAW_MOTION);
+        let injected = RawMouse {
+            from_a_mouse: false,
+            wheel: Some(120),
+            motion: Some((500, -500)),
+        };
+        assert!(!raw_mouse_is_the_players(&injected));
+        assert_eq!(*lock(&RAW_MOTION), before);
+        // A real mouse's wheel turned is the player's hand.
+        let wheel = RawMouse {
+            from_a_mouse: true,
+            wheel: Some(-120),
+            motion: None,
+        };
+        assert!(raw_mouse_is_the_players(&wheel));
+    }
+
+    #[test]
+    fn the_buttons_are_the_mouses_own_while_in_front() {
+        // In front: the mouse's state, whatever the messages saw.
+        assert_eq!(buttons_for_title(0b10, 0, 0, true), 0b10);
+        // Not in front: the messages.
+        assert_eq!(buttons_for_title(0b10, 0, 0, false), 0);
+        assert_eq!(buttons_for_title(0, 0b100, 0, false), 0b100);
+        // The click that took the mouse is not the title's.
+        assert_eq!(buttons_for_title(0b10, 0b10, 0b10, true), 0);
+    }
+
+    #[test]
+    fn the_left_button_hits_unarmed_on_foot() {
+        assert_eq!(left_button_on_foot(true, Some(true), false, true), (1.0, X));
+        assert_eq!(left_button_on_foot(true, Some(false), false, true), (1.0, 0), "armed: fires");
+        assert_eq!(left_button_on_foot(true, None, false, true), (1.0, 0), "not known: fires only");
+        assert_eq!(left_button_on_foot(true, Some(true), true, true), (1.0, 0), "the wheel open");
+        assert_eq!(left_button_on_foot(true, Some(true), false, false), (1.0, 0), "LARP_LMB_MELEE=0");
+        assert_eq!(left_button_on_foot(false, Some(true), false, true), (0.0, 0));
+    }
+
+    #[test]
+    fn each_wheel_notch_is_one_short_press() {
+        let mut w = WheelPress::default();
+        assert_eq!(wheel_step(&mut w, 2, 0), WHEEL_UP);
+        assert_eq!(wheel_step(&mut w, 0, 60_000), WHEEL_UP, "held for its length");
+        assert_eq!(wheel_step(&mut w, 0, 70_000), 0, "then let go");
+        assert_eq!(wheel_step(&mut w, 0, 100_000), 0, "a rest the title sees");
+        assert_eq!(wheel_step(&mut w, 0, 120_000), WHEEL_UP, "the second notch");
+        assert_eq!(wheel_step(&mut w, 0, 190_000), 0);
+        assert_eq!(wheel_step(&mut w, 0, 400_000), 0, "nothing left");
+        assert_eq!(wheel_step(&mut w, -9, 500_000), WHEEL_DOWN, "down, and a fast spin is capped");
+        assert_eq!(w.pending, -(WHEEL_MOST - 1));
     }
 
     #[test]

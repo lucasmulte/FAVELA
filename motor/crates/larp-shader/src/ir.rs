@@ -21,7 +21,7 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// no machine instruction names them.
+/// they name no machine register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
@@ -32,7 +32,14 @@ pub enum Reg {
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
-/// The first scalar code past the machine's (0-127): see [`Reg`].
+/// The first scalar code past the machine's (0-127): see [`Reg`]. Machine
+/// words decoded by `build` (and `unspill`, `inst_of`) may carry it and the
+/// codes above it only in scalar ALU moves (`Fields::Sop`, where `build`
+/// writes parked codes); elsewhere decoding refuses them (larpcity/larp
+/// a5d03aa, #4293). A built program's instructions may hold them in any
+/// field: `emit::sites` renames registers into them (the ray tracing's
+/// replays), and [`operand_reads`] takes them there (`parked_anywhere`), so
+/// it must not be narrowed to the decoding's rule.
 pub const PARKED: u8 = 128;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
@@ -260,7 +267,7 @@ pub(crate) fn build_on(
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, false)? {
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -296,7 +303,7 @@ pub(crate) fn build_on(
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which no machine word can hold), and
+/// names, then codes from [`PARKED`] up, which name no machine register), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -363,7 +370,7 @@ fn unspill(
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
-        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs, false) else {
             return Vec::new();
         };
         let mut codes = Vec::new();
@@ -995,7 +1002,7 @@ pub(crate) fn inst_of(machine: Instruction, wave64: bool, vgprs: u16) -> Result<
         what: "unknown opcode",
     })?;
     let fields = machine.fields(wave64);
-    let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? else {
+    let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, false)? else {
         return Ok(None);
     };
     for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
@@ -2253,20 +2260,25 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine) {
         return s.operand_reads(lanes);
     }
-    effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
+    // A program's instructions may hold parked codes in any field: the ray
+    // tracing's replays (`emit::sites`) rename registers into them.
+    effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs, true)
         .ok()
         .flatten()
         .map_or_else(Vec::new, |e| e.0)
 }
 
 /// Registers an instruction reads and writes, one per dword, or `None` if
-/// the IR drops it.
+/// the IR drops it. `parked_anywhere`: scalar codes from [`PARKED`] up are
+/// taken in any field (an instruction of a built program, renamed by the ray
+/// tracing's replays), not only in scalar ALU moves (a machine word decoded).
 fn effects(
     inst: &Instruction,
     fields: &Fields,
     name: &'static str,
     lanes: u8,
     vgprs: u16,
+    parked_anywhere: bool,
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
@@ -2277,8 +2289,11 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
+    // `build` writes parked codes only into the scalar ALU moves `unspill` makes
+    // (larpcity/larp a5d03aa, #4293); `emit::sites` renames into them anywhere.
+    let allow_parked = parked_anywhere || matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2598,15 +2613,22 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 }
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
-/// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
+/// `scc` or `lds_direct` reads the register behind it. Scalar codes from
+/// [`PARKED`] up name parked scalars only where `allow_parked` says so.
+fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
             // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
+            // scalar (`unspill`) within those past them. An 8-bit VALU scalar
+            // destination can encode a code past the machine's, which names
+            // no register.
+            let limit = match code {
+                ..PARKED => 128,
+                _ if allow_parked => 256,
+                _ => return Err(()),
+            };
             if end > limit {
                 return Err(());
             }

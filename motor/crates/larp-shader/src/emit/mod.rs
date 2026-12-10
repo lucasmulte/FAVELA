@@ -101,6 +101,10 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+
+/// The DefragHeap programs in lane pairs, run on the host GPU.
+#[cfg(test)]
+mod defrag_tests;
 /// The float forms of `LARP_NVIDIA_FLOAT` against the exact forms, on the card.
 #[cfg(test)]
 mod float_forms_tests;
@@ -641,6 +645,11 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// asks for).
 fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
+//~ ray tracing
+    // (what this translation made and met is its own: a wave32 retry's too, [`translate`])
+    QUERIES.set(false);
+    let _ = sites::take_room_ran_out();
+//~ end
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
@@ -648,7 +657,34 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {
         match translate_built(&c, &native, &q) {
-            Ok(shader) => return Ok(shader),
+//~ ray tracing
+            Ok(shader) if FORM.get().1 == Fit::Exact => {
+                QUERIES.set(true);
+                return Ok(shader);
+            }
+            // A form short of exact with the queries where the walks have a nearer one ([`Fit`]:
+            // exact, then approximate, then left at 64 lanes, which a host of 32-lane waves
+            // refuses): the walks (a wave64 program whose substitution only an approximate form
+            // lowers, or none but at 64 lanes).
+            Ok(shader) => {
+                let (form, wave) = (FORM.get(), WAVE.get());
+                match translate_built(&c, &native, &p) {
+                    Ok(walks) if FORM.get().1 < form.1 => {
+                        let why = format!("translated with its walks: with the queries only {:?} ({})", form.1, form.0);
+                        sites::note(by_hash::hash(&c), &why);
+                        return Ok(walks);
+                    }
+                    _ => {
+                        FORM.set(form);
+                        WAVE.set(wave);
+                        QUERIES.set(true);
+                        return Ok(shader);
+                    }
+                }
+            }
+//~ was
+//            Ok(shader) => return Ok(shader),
+//~ end
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
@@ -764,7 +800,59 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+//~ ray tracing
+    /// The form the last [`emit_forms`] on this thread took the program in, and how near that
+    /// is to the console's program ([`Fit`]): [`last_form`].
+    static FORM: std::cell::Cell<(&'static str, Fit)> = const { std::cell::Cell::new(("as is", Fit::Exact)) };
+    /// The wave size the last emission on this thread asked of the host ([`emit_program`]).
+    static WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The last [`translate_for_host`] on this thread made the form with the host's ray
+    /// queries in place of the walks ([`with_queries`]).
+    static QUERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+//~ end
 }
+//~ ray tracing
+
+/// Whether the last translation made on this thread ([`translate`], [`translate_quad_masked`])
+/// is the form with the host's ray queries in place of its walks ([`sites::substituted`]):
+/// false for one that kept its walks, a program without any or one whose queries did not
+/// translate (lane conditions past their room among the reasons,
+/// [`sites::take_room_ran_out`]), or whose queries were only a form less near than its walks.
+pub fn with_queries() -> bool {
+    QUERIES.get()
+}
+//~ end
+//~ ray tracing
+
+/// How near a form of a program is to the console's program on this host ([`last_form`]):
+/// the nearer first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    /// The program as the console runs it.
+    Exact,
+    /// Each host wave's masks and lane reads its own, where the program's wave operations are
+    /// not the allocation idiom (a tile-wide result becomes two half-tile ones).
+    Approximate,
+    /// Left at 64 lanes on a host of 32-lane waves, which refuses it (E_INVALIDARG): its
+    /// dispatches are dropped.
+    At64,
+}
+
+/// The form the last translation on this thread took its program in, how near that is to the
+/// console's program, and the wave size it asks of the host.
+pub fn last_form() -> (&'static str, Fit, Option<u32>) {
+    let (form, fit) = FORM.get();
+    (form, fit, WAVE.get())
+}
+
+/// [`Fit::At64`] for an emission left at 64 lanes on a host of 32-lane waves.
+fn note_left_at_64(r: &Result<(HostShader, Option<u32>), ShaderError>, form: &'static str) {
+    if matches!(r, Ok((_, Some(64)))) && host_uses_wave32() {
+        WAVE.set(Some(64));
+        FORM.set((form, Fit::At64));
+    }
+}
+//~ end
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,
 /// with the error of the attempt that had them go on; taken once.
@@ -860,6 +948,9 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
+//~ ray tracing
+    FORM.set(("as is", Fit::Exact));
+//~ end
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
@@ -876,6 +967,9 @@ fn emit_forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+//~ ray tracing
+            FORM.set(("local waves, the idiom (by hash)", Fit::Exact));
+//~ end
             return local.map(|(shader, _)| shader);
         }
     }
@@ -900,6 +994,9 @@ fn emit_forms(
             let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
             let again = emit_program(c, native, &p, &st, &io, &res);
             if again.is_ok() {
+//~ ray tracing
+                FORM.set(("without early-outs or skips (64-lane host)", Fit::Exact));
+//~ end
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -924,6 +1021,9 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
+//~ ray tracing
+                FORM.set(("lane pairs (by hash)", Fit::Exact));
+//~ end
                 return paired.map(|(shader, _)| shader);
             }
         }
@@ -954,6 +1054,9 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false);
             if done(&again) {
+//~ ray tracing
+                FORM.set(("wave-wide (by hash)", Fit::Exact));
+//~ end
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -965,6 +1068,9 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false));
             if done(&again) {
+//~ ray tracing
+                FORM.set(("wave-wide, made of scalars (by hash)", Fit::Exact));
+//~ end
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -973,6 +1079,9 @@ fn emit_forms(
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
+//~ ray tracing
+                    FORM.set(("without early-outs or skips", Fit::Exact));
+//~ end
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -989,6 +1098,9 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
+//~ ray tracing
+                        FORM.set(("without skips (deep)", Fit::Exact));
+//~ end
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1000,6 +1112,9 @@ fn emit_forms(
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true));
                     if done(&again) {
+//~ ray tracing
+                        FORM.set(("console branches (by hash)", Fit::Exact));
+//~ end
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1017,6 +1132,9 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
+//~ ray tracing
+                    FORM.set(if exact { ("local waves, the idiom", Fit::Exact) } else { ("local waves, not the idiom", Fit::Approximate) });
+//~ end
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -1026,6 +1144,9 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+//~ ray tracing
+                        FORM.set(if exact { ("local waves, the idiom", Fit::Exact) } else { ("local waves, not the idiom", Fit::Approximate) });
+//~ end
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -1037,12 +1158,18 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+//~ ray tracing
+                        FORM.set(("local waves, any", Fit::Approximate));
+//~ end
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
+//~ ray tracing
+                FORM.set(("local waves, any", Fit::Approximate));
+//~ end
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -1066,6 +1193,9 @@ fn emit_forms(
         if let Some(base) = bases.into_iter().flatten().next() {
             let again = widen(c, native, base, false);
             if done(&again) {
+//~ ray tracing
+                FORM.set(("widened", Fit::Exact));
+//~ end
                 return again.map(|(shader, _)| shader);
             }
         }
@@ -1079,6 +1209,7 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = form(ir::without_skips_of_loops(p, deep)) {
                     let again = emit_program(c, native, &p, &st, &io, &res);
                     if done(&again) {
+                        FORM.set(("without skips of loops (by hash)", Fit::Exact));
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -1101,6 +1232,9 @@ fn emit_forms(
         }
         other => other,
     };
+//~ ray tracing
+    note_left_at_64(&original, "left at 64 lanes");
+//~ end
     let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
@@ -1115,7 +1249,13 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+//~ ray tracing
+    let threaded = emit_program(c, native, &p, &st, &io, &res);
+    note_left_at_64(&threaded, "left at 64 lanes, edges threaded");
+    threaded.map(|(shader, _)| shader)
+//~ was
+//    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+//~ end
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1197,12 +1337,35 @@ fn widen(
             .into_iter()
             .filter(|b| !wide.contains(b))
             .collect();
+//~ ray tracing
+        let more = widenable(p, more);
+//~ end
         if more.is_empty() {
             return r;
         }
         wide.extend(more);
     }
 }
+//~ ray tracing
+
+/// Of the blocks `more` whose branches [`widen`] would take wave-wide, those it may: not the
+/// loop head P of a host ray query (the block of its [`sites::Kind::Proceed`]). P's test is
+/// each lane's own and the substitution narrows EXEC nowhere: taken by the whole wave, every
+/// lane in EXEC would go into the candidate's code while any lane's query has a candidate, and
+/// a lane whose query has ended would call the candidate getters and the commit on it, its
+/// body's code writing over its registers. With none left, [`widen`] stops where it is.
+fn widenable(p: &ir::Program, more: Vec<usize>) -> Vec<usize> {
+    let proceeds = |b: usize| {
+        p.blocks[b].insts.iter().any(|i| sites::Synthetic::of(&i.machine).is_some_and(|s| s.kind == sites::Kind::Proceed))
+    };
+    more.into_iter().filter(|&b| !proceeds(b)).collect()
+}
+
+/// Whether `p` holds a host ray query's instructions ([`sites::substituted`]).
+fn holds_queries(p: &ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| sites::Synthetic::of(&i.machine).is_some())
+}
+//~ end
 
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
 /// gives each corner ten bits: a 9-bit index and above it the corner's edge flag (bits 9,
@@ -1234,6 +1397,13 @@ fn corner_index_mask() -> u32 {
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
+//~ ray tracing
+    // A host ray query's loop runs per lane: widened here, a lane whose query has ended would
+    // go on into its candidate's code with the other lane of its pair.
+    if holds_queries(p) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "host ray queries with two console lanes to a host thread" });
+    }
+//~ end
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
@@ -1365,6 +1535,9 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };
+//~ ray tracing
+    WAVE.set(wave_size);
+//~ end
     Ok((shader, wave_size))
 }
 

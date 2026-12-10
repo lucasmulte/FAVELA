@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
+use crate::ngxfiles::{RECOMMENDED, nvidia_default_for, preset_name};
 use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -148,6 +149,12 @@ pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
         let _ = slot.set(why.to_owned());
     }
+}
+
+/// Why `upscaler` cannot answer in this run, where [`missing`] was told.
+/// (larpcity/larp f2d29fe, #4191.)
+pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
+    MISSING.get(upscaler.checked_sub(1)? as usize)?.get().map(String::as_str)
 }
 
 /// Asks for a render size of `scale` of the output size (to the title's
@@ -330,9 +337,6 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
-const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -633,30 +637,6 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
-    }
-}
-
-fn preset_name(preset: u32) -> String {
-    match preset {
-        1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
-        n => n.to_string(),
-    }
-}
-
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
@@ -692,8 +672,10 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    // The models' folder, searched after the program's own: `LARP_DLSS_PATH`,
+    // or one put together of the components' own (`crate::ngxfiles`).
+    let picked = crate::ngxfiles::picked();
+    let model = picked.folder.as_ref().map(|f| f.to_string_lossy().into_owned());
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
@@ -750,7 +732,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let preset = picked.sr_preset;
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -769,7 +751,7 @@ pub fn prepare() -> Result<String, String> {
         preset_name(preset),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
-    ))
+    ) + &format!("; {}", picked.line))
 }
 
 /// The title's mode pick went through the detour: `picked` is what the
@@ -1227,11 +1209,19 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    static LOADED_SAID: AtomicBool = AtomicBool::new(false);
+    crate::ngxfiles::say_loaded("nvngx_dlss.dll", &LOADED_SAID);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = match ngx.preset {
+            RECOMMENDED => format!(
+                "recommended by NVIDIA (the header's default for this mode: {})",
+                preset_name(nvidia_default_for(quality))
+            ),
+            p => preset_name(p),
+        },
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1442,17 +1432,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            // Androtim/MiniXS c7ae275 (PR #490), from larpcity/larp #1416: a NaN or an
+            // infinity the title passes never reaches NGX (it would stay in the history).
+            let safe_jitter = sanitize_jitter(jitter);
+            let safe_scale = sanitize_mv_scale(scale);
+            let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
+            map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
+            map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
+            map.set_f32(c"MV.Scale.X", safe_scale[0]);
+            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
@@ -1556,6 +1551,84 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+// Ported from Androtim/MiniXS c7ae275 (PR #490), crates/larp-gpu/src/dlss.rs
+// (GPL-3.0-or-later; the idea is larpcity/larp #1416). Also used by FSR (`crate::fsr`)
+// and by frame generation's inputs (`crate::dlssfg::dispatched`).
+
+/// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
+pub(crate) fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces zero (`±0.0`) or non-finite motion-vector scale components with `1.0`
+/// before passing to NGX, preserving valid negative scales.
+pub(crate) fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// FAVELA: FSR's motion-vector scale, as the title gives it to its FidelityFX: only a
+/// non-finite component becomes `1.0` (a zero is the title's, passed as before).
+pub(crate) fn sanitize_fsr_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() { v } else { 1.0 })
+}
+
+/// Replaces non-positive/non-finite pre-exposure and negative/non-finite frame deltas.
+pub(crate) fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
+    let pre = if pre_exposure.is_finite() && pre_exposure > 0.0 {
+        pre_exposure
+    } else {
+        1.0
+    };
+    let delta = if frame_ms.is_finite() && frame_ms >= 0.0 {
+        frame_ms
+    } else {
+        16.667
+    };
+    (pre, delta)
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::{sanitize_fsr_mv_scale, sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
+
+    #[test]
+    fn sanitizes_nonfinite_and_out_of_range_dlss_scalars() {
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_jitter([f32::NEG_INFINITY, 0.125]), [0.0, 0.125]);
+
+        assert_eq!(sanitize_mv_scale([1.0, 2.0]), [1.0, 2.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NEG_INFINITY, -0.25]), [1.0, -0.25]);
+
+        assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
+        assert_eq!(sanitize_scalars(1.0, 0.0), (1.0, 0.0));
+        assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(-0.5, f32::NAN), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::INFINITY, f32::NEG_INFINITY), (1.0, 16.667));
+    }
+
+    /// FAVELA: valid values pass bit for bit (no change where nothing is wrong), and FSR keeps
+    /// a zero scale as the title gave it.
+    #[test]
+    fn valid_values_pass_unchanged_and_fsr_keeps_a_zero_scale() {
+        for v in [0.0f32, -0.0, 1e-30, -3.5, 1e30] {
+            assert_eq!(sanitize_jitter([v, v])[0].to_bits(), v.to_bits());
+        }
+        for v in [1e-30f32, -3.5, 1e30, -1920.0] {
+            assert_eq!(sanitize_mv_scale([v, v])[0].to_bits(), v.to_bits());
+            assert_eq!(sanitize_fsr_mv_scale([v, v])[0].to_bits(), v.to_bits());
+        }
+        assert_eq!(sanitize_fsr_mv_scale([0.0, -0.0]).map(f32::to_bits), [0.0f32.to_bits(), (-0.0f32).to_bits()]);
+        assert_eq!(sanitize_fsr_mv_scale([f32::NAN, f32::NEG_INFINITY]), [1.0, 1.0]);
+        let (pre, ms) = sanitize_scalars(1e-30, 1e30);
+        assert_eq!((pre.to_bits(), ms.to_bits()), (1e-30f32.to_bits(), 1e30f32.to_bits()));
+    }
 }
 
 #[cfg(test)]

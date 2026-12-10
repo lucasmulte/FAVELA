@@ -36,7 +36,6 @@ Larp\
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created by configure.cmd)
 ├── mods\                 (optional — drop .dll / .asi trainers here)
-├── mfg\                  (optional — drop MFGUnlocker winmm.dll here)
 └── bin\
     ├── larp.exe          <-- replace this with the Enhanced release binary
     ├── launch.ps1

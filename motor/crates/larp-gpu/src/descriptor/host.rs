@@ -333,6 +333,7 @@ pub(crate) fn probe_view_limit() {
              slots and {STAGED} staged views follow"
         );
         larp_shader::emit::set_view_title_limit(end);
+        larp_shader::emit::sites::set_empty_structure_slot(empty_structure_slot(end));
     });
 }
 
@@ -346,6 +347,113 @@ const SINGLES: u32 = 1 << 17;
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
+
+/// The dynamic slot (from a view heap's first, the heap view's: after the
+/// loop report's, kept with or without the report) that holds, for good, a
+/// structure view of the host's empty top level, written once the host's
+/// ray-tracing side is ready ([`show_empty_structures`]): where a
+/// program that picks a structure from the view heap traces an index at or
+/// past the end of the title's slots, so that its rays miss instead of
+/// reading the null view there (`larp_shader::emit::sites::empty_structure_slot`).
+/// Never handed out.
+const EMPTY_STRUCTURE_AT: u32 = 2;
+
+/// The slot of the empty structure's view ([`EMPTY_STRUCTURE_AT`]) in a
+/// view heap whose title's slots end at `end` (a null slot; the dynamic
+/// slots start after it), what the translator is told.
+pub(super) fn empty_structure_slot(end: u32) -> u32 {
+    end + 1 + EMPTY_STRUCTURE_AT
+}
+
+/// Which of a heap's `dynamic` slots are never handed out, as
+/// `HostHeap::next` starts: the first `fixed` (the heap view's, and the
+/// loop report's with it) and the empty structure's ([`EMPTY_STRUCTURE_AT`]).
+fn reserved_dynamic(dynamic: u32, fixed: u32) -> Vec<bool> {
+    (0..dynamic).map(|at| at < fixed || at == EMPTY_STRUCTURE_AT).collect()
+}
+
+/// A view heap whose empty structure's slot ([`EMPTY_STRUCTURE_AT`]) is not
+/// written yet: the heap's first CPU address (what it is known by) and the
+/// slot's CPU address; `None` where the slot is not the one the translator
+/// was told (`probe_view_limit`): never written, as programs trace another
+/// slot of that heap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Unwritten {
+    heap: usize,
+    slot: Option<usize>,
+}
+
+/// The view heaps whose empty structure's slot is not written yet
+/// ([`show_empty_structures`]), and how many (read with no lock).
+static UNWRITTEN: Mutex<Vec<Unwritten>> = Mutex::new(Vec::new());
+static UNWRITTEN_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn unwritten() -> std::sync::MutexGuard<'static, Vec<Unwritten>> {
+    UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A view heap was made (its first CPU address `heap`) whose empty
+/// structure's slot is `slot`, at CPU address `at`: listed until the slot is
+/// written ([`show_empty_structures`]) or the heap goes (its drop).
+fn list_empty_structure(heap: usize, slot: u32, at: usize) {
+    let told = larp_shader::emit::sites::empty_structure_slot();
+    if slot != told {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                slot,
+                told,
+                "empty structure: a view heap whose slot {slot} is not the one shaders trace it at ({told}): \
+                 programs that pick a structure from the view heap are dropped while it lives"
+            );
+        });
+    }
+    let mut u = unwritten();
+    u.push(Unwritten { heap, slot: (slot == told).then_some(at) });
+    UNWRITTEN_N.store(u.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// The view heap at `heap` goes: it leaves the list.
+fn unlist_empty_structure(heap: usize) {
+    let mut u = unwritten();
+    u.retain(|e| e.heap != heap);
+    UNWRITTEN_N.store(u.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// Writes, in every view heap whose empty structure's slot
+/// ([`EMPTY_STRUCTURE_AT`]) does not hold it yet, a structure view of the
+/// host's empty top level (`crate::rt::show_empty`): where a program that
+/// picks a structure from the view heap traces an index at or past the end
+/// of the title's slots (`larp_shader::emit::sites::empty_structure_slot`),
+/// so that its rays miss. True once every view heap holds it; false before
+/// the host's ray-tracing side is ready, and while a heap lives whose slot
+/// is not the one shaders were told. Asked at every bind of such a program
+/// (`crate::rt::heap_structures`, which drops the dispatch on false): a heap
+/// a list binds was made, so listed, before; once written a slot is never
+/// handed out nor written again ([`reserved_dynamic`]).
+pub(crate) fn show_empty_structures() -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if UNWRITTEN_N.load(Acquire) == 0 {
+        return true;
+    }
+    let mut u = unwritten();
+    let all = write_unwritten(&mut u, |at| {
+        let written = crate::rt::show_empty(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at });
+        if written {
+            tracing::debug!(at = format_args!("{at:#x}"), "empty structure: a view of the host's empty top level written");
+        }
+        written
+    });
+    UNWRITTEN_N.store(u.len(), Release);
+    all
+}
+
+/// Writes each listed slot with `write` (true: written); the slots written
+/// leave the list. True when none is left.
+fn write_unwritten(list: &mut Vec<Unwritten>, mut write: impl FnMut(usize) -> bool) -> bool {
+    list.retain(|e| !e.slot.is_some_and(&mut write));
+    list.is_empty()
+}
 
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
@@ -365,6 +473,16 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// The most samplers a host sampler heap takes, and what shaders clamp a
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
+
+impl Drop for HostHeap {
+    /// A view heap leaves the list of those whose empty structure's slot is
+    /// not written yet (before its descriptor heap goes).
+    fn drop(&mut self) {
+        if !self.sampler {
+            unlist_empty_structure(self.cpu);
+        }
+    }
+}
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
@@ -523,6 +641,8 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let reserved = reserved_dynamic(dynamic, fixed);
+        let unreserved = reserved.iter().filter(|&&r| !r).count() as u32;
         let h = HostHeap {
             heap,
             cpu,
@@ -543,9 +663,10 @@ impl HostHeap {
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+            // the report's, `crate::loopreport`; its third the empty
+            // structure's, `show_empty_structures`.)
+            next: Mutex::new((0, reserved)),
+            free: std::sync::atomic::AtomicU32::new(unreserved),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
                 let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
@@ -585,6 +706,13 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            // The empty structure's slot, written once the host's
+            // ray-tracing side is ready (`show_empty_structures`); none with
+            // no limit told to the translator, which then traces no slot of it.
+            if null != 0 {
+                let at = dynamic_base + EMPTY_STRUCTURE_AT;
+                list_empty_structure(h.cpu, at, h.cpu(at).ptr);
+            }
         }
         Some(h)
     }
@@ -1008,6 +1136,14 @@ pub(crate) mod drawstat {
     }
 }
 
+/// Whether the `failures`-th dynamic-slot refusal is worth a warning line:
+/// the first, and every 1024th after - exhaustion that persists stays
+/// visible in the log without a line per refused take. (Porte de
+/// larpcity/larp d63d3e0, #4967.)
+fn dynamic_refusal_due(failures: u64) -> bool {
+    failures == 1 || failures % 1024 == 0
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1046,8 +1182,11 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dynamic_refusal_due(failures) {
+                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1822,6 +1961,35 @@ impl HostHeap {
             }
         }
         if index >= self.count {
+            // A structure view the title wrote there is not made: a program
+            // that picks it from the heap traces the empty structure instead
+            // (`show_empty_structures`), so its rays miss. (Only a view of
+            // the list of views, kind 0, can be a structure view: a record
+            // of another kind is not looked up.)
+            if !for_draw && !self.sampler {
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                let title = (tag == VIEW_TAG && generation >> super::KIND_SHIFT == 0)
+                    .then(|| view_at(i, generation))
+                    .flatten()
+                    .and_then(|view| super::structure_address(&view));
+                if let Some(title) = title {
+                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if said < 16 || said.is_power_of_two() {
+                        tracing::warn!(
+                            index,
+                            end = self.count,
+                            title = format_args!("{title:#x}"),
+                            times = said + 1,
+                            "host view heap: a structure view at title slot {index}, at or past the end of the \
+                             title's slots ({}): not made, a program that picks it from the heap traces the empty \
+                             structure there (its rays miss; while no slot below the end shows a structure, its \
+                             dispatches are dropped)",
+                            self.count
+                        );
+                    }
+                }
+            }
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2315,6 +2483,14 @@ macro_rules! once {
     }};
 }
 
+/// [`once!`] at debug level: what is expected and harmless.
+macro_rules! once_debug {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::debug!($($arg)*));
+    }};
+}
+
 /// A view description from its words, with the format as the host has it.
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
@@ -2588,7 +2764,11 @@ pub(super) fn shifts_line(frames: f64) {
 /// without the raw flag, with strides the host has no structured buffers
 /// for. Since every buffer view of the heap is made for shaders that pick
 /// them by index, one such view ended the run.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+/// A typed view also needs the host's support of its format for buffers,
+/// and for an unordered one for typed unordered access (larpcity/larp
+/// 0c5a9eb, #4179, from victory-7900xtx 08706c7): an element size alone
+/// does not say the device takes it.
+fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64, uav: bool) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -2616,6 +2796,49 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
+        && (raw || stride > 0 || {
+            // VKD3D-Proton derives the typed UAV bit from storage images,
+            // where buffer UAVs use storage texel buffers (R32G32B32_FLOAT on
+            // RADV): there the buffer bit alone is asked.
+            let required = if uav && !crate::host::on_wine() {
+                D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
+            } else {
+                D3D12_FORMAT_SUPPORT1_BUFFER
+            };
+            buffer_format_support(format).0 & required.0 == required.0
+        })
+}
+
+/// What the host device supports of `format` ([`buffer_view_ok`]), asked
+/// once per format for the process's device, with no lock after.
+/// (larpcity/larp 0c5a9eb, #4179.)
+fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
+    static FORMATS: [std::sync::OnceLock<D3D12_FORMAT_SUPPORT1>; 256] = [const { std::sync::OnceLock::new() }; 256];
+    let Some(slot) = FORMATS.get(format.0 as usize) else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
+    };
+    if let Some(&cached) = slot.get() {
+        return cached;
+    }
+    let Some(host) = host() else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
+    };
+    *slot.get_or_init(|| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+        // SAFETY: a plain query into our own structure.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        };
+        if asked.is_ok() {
+            support.Support1
+        } else {
+            D3D12_FORMAT_SUPPORT1_NONE
+        }
+    })
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -2936,7 +3159,22 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if count == 0 {
+        // Ported from larpcity/larp 4c16968 (#2493): the title's view has no elements: it
+        // reads zeros and drops writes, as the host's null view does. Not a refusal (#2297
+        // read the warning as a cause).
+        left_null(w::NO_ELEMENTS, false, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        once_debug!(
+            format = desc.Format.0,
+            first,
+            raw,
+            width,
+            "buffer view: the title's view has no elements, left null"
+        );
+        return None;
+    }
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
@@ -3049,7 +3287,22 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if count == 0 {
+        // larpcity/larp 4c16968 (#2493): the title's view has no elements: it reads zeros
+        // and drops writes, as the host's null view does. Not a refusal (#2297 read the
+        // warning as a cause).
+        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        once_debug!(
+            format = desc.Format.0,
+            first,
+            raw,
+            width,
+            "unordered buffer view: the title's view has no elements, left null"
+        );
+        return None;
+    }
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
@@ -3859,38 +4112,87 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
-    // Unordered views: whether a buffer, and the title's view dimension.
-    let (buffer, dimension) = match view {
-        View::Unordered(r, _, desc) => (
+    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some(), true);
+}
+
+/// [`null_for`] for a staging slot that retires: the title object may be
+/// gone already, so whether its view is of a buffer is asked of the host
+/// resource the slot still holds, and no stand-in is tried (that asks the
+/// title object for its format, extent and bytes): the slot gets the null
+/// view of its kind, as upstream. (larpcity/larp 3fe1d51, #5145.)
+pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
+    let is_buffer = |_: &usize| {
+        // SAFETY: the staging slot holds this host resource through the write.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+    };
+    write_null(view, at, is_buffer, false);
+}
+
+/// Which null (or stand-in) a slot of `view` gets: [`write_null`]'s choice,
+/// kept apart from the writes so it is seen without a device.
+#[derive(Debug, PartialEq)]
+enum NullPath {
+    /// A null unordered view: of a buffer or not, the title's dimension.
+    Unordered(bool, Option<u32>),
+    Buffer,
+    /// `standin` wrote a stand-in into the slot.
+    StoodIn,
+    Like([u32; 10]),
+    Constant,
+    View,
+}
+
+/// `standin` is asked only when `stand_in` is set; a retiring slot clears
+/// it, so its title object (possibly freed) is not read.
+fn null_path(
+    view: &View,
+    is_buffer: impl Fn(&usize) -> bool,
+    stand_in: bool,
+    standin: impl Fn(&View) -> bool,
+) -> NullPath {
+    match view {
+        View::Unordered(r, _, desc) => NullPath::Unordered(
             is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
             desc.map(|d| d[1]),
         ),
-        View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
+        View::Placed(true, resource, desc) => NullPath::Unordered(resource[0] == 1, Some(desc[1])),
         // Shader views of buffers read nothing through a null buffer view:
         // a null 2D view where the shader expects a buffer is a mismatch
         // the hardware does not survive in general (GPU-based validation
         // reports it).
-        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
-            return null_buffer_view(at);
-        }
-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NullPath::Buffer,
+        View::Placed(false, resource, _) if resource[0] == 1 => NullPath::Buffer,
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
         // One whose zeros would be wrong reads a stand-in (`super::standin`).
-        View::Shader(..) | View::Placed(false, ..) if super::standin::shown(view, at) => return,
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
-        View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
-        }
-        View::Constant(..) => {
+        View::Shader(..) | View::Placed(false, ..) if stand_in && standin(view) => NullPath::StoodIn,
+        View::Shader(_, Some(desc)) => NullPath::Like(*desc),
+        View::Placed(false, _, desc) => NullPath::Like(desc[..10].try_into().unwrap_or([0; 10])),
+        View::Constant(..) => NullPath::Constant,
+        _ => NullPath::View,
+    }
+}
+
+fn write_null(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    is_buffer: impl Fn(&usize) -> bool,
+    stand_in: bool,
+) {
+    let Some(host) = host() else { return };
+    // Unordered views: whether a buffer, and the title's view dimension.
+    let (buffer, dimension) = match null_path(view, is_buffer, stand_in, |v| super::standin::shown(v, at)) {
+        NullPath::Unordered(buffer, dimension) => (buffer, dimension),
+        NullPath::Buffer => return null_buffer_view(at),
+        NullPath::StoodIn => return,
+        NullPath::Like(desc) => return null_like(&desc, at),
+        NullPath::Constant => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.
             unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
             return crate::shows::wrote(at, None, "null");
         }
-        _ => return null_view(at),
+        NullPath::View => return null_view(at),
     };
     let desc = if buffer {
         null_uav_buffer_desc(view)
@@ -4170,6 +4472,117 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From larpcity/larp 4c16968 (#2493).
+    #[test]
+    fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
+        // The world-entry view of our logs and #2297: raw, 0 elements, well
+        // inside its 182452224-byte host copy.
+        let (first, count) = (10891968, 0);
+        assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
+        assert_eq!(elements_inside(first, count, 4, 182452224), 0);
+        assert_eq!(
+            refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, 182452224),
+            buffer_null::NO_ELEMENTS
+        );
+        // Clipping to the copy never makes a view empty: one past the end
+        // keeps the title's count (and is refused as past the end).
+        assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
+        assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    /// A retiring slot's texture view gets the null view of its kind and
+    /// never asks the stand-in, which would read the title object (freed
+    /// by then, here a bad address). A live slot still asks it.
+    /// (larpcity/larp 3fe1d51, #5145.)
+    #[test]
+    fn retired_texture_views_take_no_stand_in() {
+        const GONE: usize = 0xdead_0000;
+        let mut desc = [0u32; 10];
+        desc[1] = 4; // a 2D texture view, not a buffer
+        let shader = View::Shader(GONE, Some(desc));
+        let mut placed_desc = [0u32; 16];
+        placed_desc[1] = 4;
+        let mut placed_resource = [0u32; 14];
+        placed_resource[0] = 3; // a 2D texture
+        let placed = View::Placed(false, placed_resource, placed_desc);
+        let not_buffer = |_: &usize| false;
+        let asked = |_: &View| -> bool { panic!("a retiring slot asked the stand-in") };
+        assert_eq!(null_path(&shader, not_buffer, false, asked), NullPath::Like(desc));
+        assert_eq!(
+            null_path(&placed, not_buffer, false, asked),
+            NullPath::Like(placed_desc[..10].try_into().unwrap())
+        );
+        assert_eq!(null_path(&View::Shader(GONE, None), not_buffer, false, asked), NullPath::View);
+        assert_eq!(null_path(&shader, not_buffer, true, |_| true), NullPath::StoodIn);
+        assert_eq!(null_path(&shader, not_buffer, true, |_| false), NullPath::Like(desc));
+    }
+
+    /// Raw and structured views ask nothing of the format's host support
+    /// (larpcity/larp 0c5a9eb): no device is needed to take them.
+    #[test]
+    fn raw_and_structured_buffer_views_need_no_format_support() {
+        for uav in [false, true] {
+            assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
+            assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
+            assert!(!buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 255, uav));
+            assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096, uav));
+        }
+    }
+
+    /// Typed views follow the host's format support: a format the device
+    /// has no buffers of is refused, an SRV format need not be a typed UAV
+    /// one, and the usual ones stay. (larpcity/larp 0c5a9eb, #4179.)
+    #[test]
+    #[ignore = "makes a D3D12 device on the host GPU"]
+    fn typed_buffer_views_follow_the_host_format_support() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let support = |format: DXGI_FORMAT| {
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+            // SAFETY: a plain query into our own structure.
+            unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                )
+            }
+            .unwrap();
+            support.Support1.0
+        };
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT] {
+            let buffers = support(format) & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0;
+            if format == DXGI_FORMAT_D32_FLOAT || !crate::host::on_wine() {
+                assert!(!buffers, "format {} unexpectedly supports buffers", format.0);
+            }
+            assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, false), buffers, "format {}", format.0);
+        }
+        let format = DXGI_FORMAT_R32G32B32_FLOAT;
+        assert_ne!(support(format) & D3D12_FORMAT_SUPPORT1_BUFFER.0, 0);
+        let uav = crate::host::on_wine() || support(format) & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+        assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
+        assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), uav);
+        for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
+            for uav in [false, true] {
+                assert!(buffer_view_ok(format, 2, 16, 0, false, 4096, uav));
+                assert!(!buffer_view_ok(format, 1020, 16, 0, false, 4096, uav));
+                assert!(!buffer_view_ok(format, 0, 0, 0, false, 4096, uav));
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_slot_refusals_warn_first_and_every_1024th() {
+        assert!(dynamic_refusal_due(1));
+        assert!(!dynamic_refusal_due(2));
+        assert!(!dynamic_refusal_due(1023));
+        assert!(dynamic_refusal_due(1024));
+        assert!(!dynamic_refusal_due(1025));
+        assert!(dynamic_refusal_due(2048));
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
@@ -4590,6 +5003,83 @@ mod tests {
         // Every old resource went exactly once: by the release, or (when the
         // new taker came first, which the slot's lock orders) never kept.
         assert!(retired.len() <= ROUNDS);
+    }
+
+    /// The empty structure's dynamic slot is never handed out, with or without
+    /// the loop report's, and lies past both among the single slots, where
+    /// the translator is told it is.
+    #[test]
+    fn the_empty_structure_slot_is_reserved_past_the_heap_view_and_the_loop_report() {
+        for fixed in [1, 2] {
+            let reserved = reserved_dynamic(SINGLES, fixed);
+            assert!(reserved[EMPTY_STRUCTURE_AT as usize], "fixed {fixed}");
+            assert!(reserved[..fixed as usize].iter().all(|&r| r), "fixed {fixed}");
+            let taken = reserved.iter().filter(|&&r| r).count();
+            assert_eq!(taken, if fixed == 1 { 2 } else { 3 }, "fixed {fixed}");
+            assert!(reserved[EMPTY_STRUCTURE_AT as usize + 1..].iter().all(|&r| !r), "fixed {fixed}");
+        }
+        assert!(reserved_dynamic(0, 1).is_empty());
+        // (the translator's slots past the title's end: the heap view's, the loop report's, and
+        // the empty structure's after them, among the single slots)
+        let end = title_end(PORTABLE_VIEWS);
+        assert_eq!(end, 606_782);
+        let empty = empty_structure_slot(end);
+        assert_eq!(empty, 606_785);
+        assert!(empty > end + 2 && empty < end + 1 + SINGLES);
+    }
+
+    /// The empty structure's slots: the ones written leave the list; one not
+    /// written (before the host's ray-tracing side is ready) or one that is
+    /// not the slot the translator was told stays, and the answer is that
+    /// every heap holds it only when the list is empty.
+    #[test]
+    fn empty_structure_slots_leave_the_list_once_written() {
+        let a = Unwritten { heap: 0x1000, slot: Some(0x1100) };
+        let b = Unwritten { heap: 0x2000, slot: Some(0x2100) };
+        let other = Unwritten { heap: 0x3000, slot: None };
+        // before the host side is ready: nothing written, both stay
+        let mut list = vec![a, b];
+        assert!(!write_unwritten(&mut list, |_| false));
+        assert_eq!(list, [a, b]);
+        // ready: each written once, and none is left
+        let mut seen = Vec::new();
+        assert!(write_unwritten(&mut list, |at| {
+            seen.push(at);
+            true
+        }));
+        assert_eq!(seen, [0x1100, 0x2100]);
+        assert!(list.is_empty());
+        assert!(write_unwritten(&mut list, |_| panic!("nothing to write")));
+        // a heap whose slot is not the told one is never written, and keeps the answer false
+        let mut list = vec![a, other];
+        let mut seen = Vec::new();
+        assert!(!write_unwritten(&mut list, |at| {
+            seen.push(at);
+            true
+        }));
+        assert_eq!(seen, [0x1100]);
+        assert_eq!(list, [other]);
+        // only a slot whose write failed stays
+        let mut list = vec![a, b];
+        assert!(!write_unwritten(&mut list, |at| at == 0x2100));
+        assert_eq!(list, [a]);
+    }
+
+    /// A view heap is listed as made, with its slot or with none where the
+    /// slot is not the one the translator was told, and leaves the list when
+    /// it goes.
+    #[test]
+    fn a_view_heap_leaves_the_empty_structure_list_when_it_goes() {
+        let told = larp_shader::emit::sites::empty_structure_slot();
+        let (heap, odd) = (0x7EAD_0000usize, 0x7EAD_1000usize);
+        list_empty_structure(heap, told, heap + 0x40);
+        list_empty_structure(odd, told.wrapping_add(1), odd + 0x40);
+        let listed = |h: usize| unwritten().iter().filter(|e| e.heap == h).copied().collect::<Vec<_>>();
+        assert_eq!(listed(heap), [Unwritten { heap, slot: Some(heap + 0x40) }]);
+        assert_eq!(listed(odd), [Unwritten { heap: odd, slot: None }]);
+        unlist_empty_structure(heap);
+        unlist_empty_structure(odd);
+        assert!(listed(heap).is_empty() && listed(odd).is_empty());
     }
 
     /// Only slots that were taken are emptied and counted, and a range past

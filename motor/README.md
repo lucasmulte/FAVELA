@@ -137,7 +137,6 @@ Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into 
 - **PlayStation & PC Keyboard Button Prompts** (`LARP_PROMPTS=auto|playstation|keys|xbox`).
 - **Auto NVIDIA Shader Heap Fix (`larp nv-profile`)** — sets `0x001ABC0F` (`1024` or `2048` MiB) via NVAPI without NVIDIA Profile Inspector.
 - **AMD `amdxc64` Crash Fixes** — includes both the DXIL `size_view_handle` non-uniform buffer query fix and automatic skip of `cad3ecfdcdcf2a7d` on AMD GPUs (`LARP_LEAVE_OUT` also supported).
-- **MFGUnlocker Support (`LARP_MFG_UNLOCKER=1`)** — unlocks DLSS Frame Gen / Multi-Frame Gen on RTX 30-series GPUs.
 - **Built-in `mods\` DLL/ASI Loader + Z-ROX Controller Hold (`LARP_TRAINER=1`)**.
 - **Display Mode, Refresh Rate & Dark Title Bar** (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`, `LARP_DISPLAY_REFRESH=<Hz>`, `LARP_DARK_TITLE=auto|1|0`).
 - **Live Exposure / Brightness Slider (`LARP_EXPOSURE` + `F10` Menu)** (`-2.0` to `+2.0` EV live).
@@ -158,6 +157,8 @@ cargo build --release -p larp
 # Produces target\release\ReLarpory.exe — copy into your play folder's bin\ directory
 # (rename to larp.exe if updating an older launcher package that expects bin\larp.exe).
 ```
+
+Before a commit, `cargo xtask policy --staged` checks what is staged against the asset policy (only small text files we wrote: no binaries, no hex/base64 blobs, no title names or IDs; `xtask/src/policy.rs`, no exceptions). The hook is not installed for you; to wire it by hand, put `cargo xtask policy --staged` in `.git/hooks/pre-commit`.
 
 ---
 

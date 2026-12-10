@@ -1,0 +1,745 @@
+//! The settings for whoever shows them outside the F10 menu (Motor FAVELA,
+//! 09/12/2026): the rows of the title's own options menu
+//! (`crate::menu_jogo`). What each option is and has, a change of one, a
+//! quality profile applied whole, and the restart some changes wait for.
+//!
+//! A change here is what a change in the F10 menu is (`menu::change`, which
+//! is that menu's own and is not called from here): the file's value at
+//! once, written to the file at once, and given to the title at once or at
+//! the next start as the option takes it. The two are kept alike by hand:
+//! the F10 menu's note of a restart and its drawing are its own.
+//!
+//! Nothing here calls into the title. The settings' state is held while
+//! the file is written, as the F10 menu holds it: the title's thread that
+//! asks its settings manager that frame waits for the writing.
+
+use larp_game::profiles::{self, Follow, Profile};
+use larp_game::settings::{Page, Target, When};
+
+use super::{Pick, QUEUED, State};
+
+/// When a change of an option takes effect in this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applies {
+    /// At once.
+    Now,
+    /// At once, by a reset of the title's frame.
+    Reset,
+    /// At the next start of the game.
+    Start,
+}
+
+/// One option, for a row.
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub key: &'static str,
+    /// Its name and what it does, in the layer's language.
+    pub label: String,
+    pub about: String,
+    /// Its choices, as shown.
+    pub choices: Vec<String>,
+    /// What `default` is, as shown.
+    pub default_text: String,
+    /// The file's value (`None`: default) and the one this run has.
+    pub pick: Option<usize>,
+    pub running: Option<usize>,
+    pub applies: Applies,
+    /// The variable of the environment that fixes it in this run, if one
+    /// does: it cannot be changed, and what runs is the variable's value
+    /// (`fixed_value`, as given), not the file's.
+    pub fixed_by: Option<&'static str>,
+    pub fixed_value: Option<String>,
+}
+
+/// Why a change was not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The settings were not read yet.
+    NotLoaded,
+    NoSuchKey,
+    NoSuchChoice,
+    /// A variable of the environment fixes the option in this run.
+    Fixed(&'static str),
+}
+
+/// What a change did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Changed {
+    /// The option had that value already.
+    Same,
+    /// Changed, taking effect as said.
+    To(Applies),
+}
+
+fn applies(when: When) -> Applies {
+    match when {
+        When::Now => Applies::Now,
+        When::Reset => Applies::Reset,
+        When::Start(_) => Applies::Start,
+    }
+}
+
+fn text_of(key: &str, part: &str, or: &str) -> String {
+    larp_core::i18n::lookup(&format!("setting.{key}.{part}")).unwrap_or(or).to_owned()
+}
+
+fn row(s: &State, o: usize) -> Row {
+    let opt = &s.opts[o];
+    Row {
+        key: opt.def.key,
+        label: text_of(opt.def.key, "label", opt.def.label),
+        about: text_of(opt.def.key, "about", opt.def.about),
+        choices: (0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))).collect(),
+        default_text: opt.display_text(None),
+        pick: opt.wanted,
+        running: opt.running,
+        applies: applies(opt.when(s.live)),
+        fixed_by: fixed_by(opt),
+        fixed_value: opt.env.as_ref().map(|(text, _)| text.clone()),
+    }
+}
+
+/// Every option, in the settings' order.
+pub fn rows() -> Vec<Row> {
+    let guard = super::state();
+    guard.as_ref().map_or_else(Vec::new, |s| (0..s.opts.len()).map(|o| row(s, o)).collect())
+}
+
+/// One option by its key.
+pub fn row_of(key: &str) -> Option<Row> {
+    let guard = super::state();
+    let s = guard.as_ref()?;
+    s.opts.iter().position(|o| o.def.key == key).map(|o| row(s, o))
+}
+
+/// The file's value of option `o` becomes `to`, in the state and in the
+/// file's lines (not written here), and is given to the title at once or at
+/// the next start. As `menu::change`, but for the writing and the menu's
+/// own note.
+fn change_in(s: &mut State, o: usize, to: Pick) -> Changed {
+    let live = s.live;
+    let opt = &mut s.opts[o];
+    if opt.wanted == to {
+        // FAVELA: as `menu::change`: the file's display mode picked again is applied (the
+        // launcher's may be the window's).
+        if opt.def.target == Target::DisplayMode && opt.env.is_none() {
+            super::ours(opt.def.target, to.map(|i| opt.def.choices[i].value));
+        }
+        return Changed::Same;
+    }
+    let def = opt.def;
+    opt.wanted = to;
+    s.file.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
+    let opt = &mut s.opts[o];
+    let when = opt.when(live);
+    match when {
+        When::Now | When::Reset if !def.target.in_block() => {
+            opt.running = to;
+            super::ours(def.target, to.map(|i| def.choices[i].value));
+        }
+        When::Now | When::Reset => {
+            opt.queued = Some(to);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        }
+        When::Start(_) => {}
+    }
+    // (As the F10 menu does: another upscaler asks the title's TAA again.)
+    if def.target == Target::Upscaler
+        && live
+        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+        && taa.wanted.is_none()
+        && taa.running.is_none()
+        && taa.env.is_none()
+    {
+        taa.queued = Some(None);
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    Changed::To(applies(when))
+}
+
+/// The option of `key` and whether it may be changed to `to`.
+fn changeable(s: &State, key: &str, to: Pick) -> Result<usize, Refused> {
+    let o = s.opts.iter().position(|o| o.def.key == key).ok_or(Refused::NoSuchKey)?;
+    let opt = &s.opts[o];
+    if to.is_some_and(|i| i >= opt.def.choices.len()) {
+        return Err(Refused::NoSuchChoice);
+    }
+    match fixed_by(opt) {
+        Some(var) => Err(Refused::Fixed(var)),
+        None => Ok(o),
+    }
+}
+
+/// The variable that fixes `opt` in this run, if the environment does.
+fn fixed_by(opt: &super::Opt) -> Option<&'static str> {
+    opt.env.as_ref().map(|_| opt.def.env.unwrap_or("the environment"))
+}
+
+/// A change is in the state and not in the file on the disk (a writing
+/// failed): tried again before a restart.
+static UNWRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Writes the file as the state has it, and says so: whether it was.
+fn write(s: &State, what: &str) -> bool {
+    let written = match super::save(&s.path, &s.file.text()) {
+        Ok(()) => {
+            println!("settings       {what}; written to {}", s.path.display());
+            true
+        }
+        Err(e) => {
+            println!("settings       {what}; NOT written to {} ({e})", s.path.display());
+            false
+        }
+    };
+    UNWRITTEN.store(!written, std::sync::atomic::Ordering::Relaxed);
+    written
+}
+
+/// Changes option `key` to `to` (`None`: default; else one of its choices
+/// by its place), as the F10 menu would.
+pub fn set(key: &str, to: Option<usize>) -> Result<Changed, Refused> {
+    let mut guard = super::state();
+    let s = guard.as_mut().ok_or(Refused::NotLoaded)?;
+    let o = changeable(s, key, to)?;
+    let was = s.opts[o].text(s.opts[o].wanted);
+    let was_series_s = series_s(s);
+    let changed = change_in(s, o, to);
+    // (Another console takes the graphics preset along, in the same writing.)
+    let followed = match changed {
+        Changed::To(_) if s.opts[o].def.target == Target::Console => follow_console_in(s, was_series_s).0,
+        _ => Follow::Same,
+    };
+    if let Changed::To(when) = changed {
+        write(s, &format!("{key} {was} -> {} ({when:?}){}", s.opts[o].text(to), follow_said(followed)));
+    }
+    Ok(changed)
+}
+
+/// A line of the file another console sets: key, text, the option's page.
+pub(super) type Line = (&'static str, &'static str, Page);
+
+/// The launcher's line of the console's profile (`profile = series-x` or
+/// `series-s`; `custom`), which says the console and its rays were chosen
+/// together.
+const LAUNCHER_PROFILE_KEY: &str = "profile";
+
+const fn console_name(series_s: bool) -> &'static str {
+    if series_s { "series-s" } else { "series-x" }
+}
+
+/// After the file's console changed from `was_series_s` (the F10 menu, a
+/// row of the title's menu, the file read again): the graphics preset
+/// follows it ([`profiles::follow_console`], approved 10/12/2026: a preset
+/// of the old console becomes the same preset of the new one; custom stays,
+/// with the host's rays off on the Series S). Each option as [`change_in`]
+/// changes one (not written here; what the environment fixes is left);
+/// and the launcher's `profile` line, if it named the old console, names
+/// the new one (as the launcher writes it with the console). Custom options
+/// that are, after it, a profile of the new console are remembered as
+/// custom in the file ([`profiles::KEPT_KEY`]): going back does not make
+/// them the old console's profile. What it did (as it was done: the rays
+/// left on when the environment fixes them are no "rays off") and the
+/// lines it set. (The file's own lines, `profile` and the one kept, are
+/// read in `s.file`: the file read again has to be there first.)
+pub(super) fn follow_console_in(s: &mut State, was_series_s: bool) -> (Follow, Vec<Line>) {
+    let now = series_s(s);
+    let mut follow = profiles::follow_console(was_series_s, now, |key| value_in(s, key));
+    let mut set = Vec::new();
+    for (key, text) in profiles::follow_lines(follow, now) {
+        let Some((o, pick)) = s.opts.iter().position(|o| o.def.key == key).and_then(|o| Some((o, super::parse(s.opts[o].def, text)?))) else {
+            continue;
+        };
+        if changeable(s, key, pick).is_ok() && change_in(s, o, pick) != Changed::Same {
+            set.push((key, text, s.opts[o].def.page));
+        }
+    }
+    // (The rays a variable of the environment fixes stay on: custom kept.)
+    if follow == Follow::CustomRaysOff && !set.iter().any(|(key, _, _)| *key == larp_game::settings::HOST_RT_KEY) {
+        follow = Follow::Custom;
+    }
+    if let Some(kept) = profiles::follow_kept(follow, now, |key| value_in(s, key))
+        && !profiles::kept_is(file_line(s, profiles::KEPT_KEY).as_deref(), kept)
+    {
+        s.file.set(profiles::KEPT_KEY, kept, Page::Picture);
+        set.push((profiles::KEPT_KEY, kept, Page::Picture));
+    }
+    if follow != Follow::Same
+        && file_line(s, LAUNCHER_PROFILE_KEY).is_some_and(|value| value.eq_ignore_ascii_case(console_name(was_series_s)))
+    {
+        s.file.set(LAUNCHER_PROFILE_KEY, console_name(now), Page::Picture);
+        set.push((LAUNCHER_PROFILE_KEY, console_name(now), Page::Picture));
+    }
+    (follow, set)
+}
+
+/// The value of `key`'s last line in the file's lines (as the start reads
+/// a key), for a line that is no option: none without one.
+fn file_line(s: &State, key: &str) -> Option<String> {
+    let mut value = None;
+    for e in s.file.entries().filter(|e| e.key == key) {
+        value = Some(e.value.to_owned());
+    }
+    value
+}
+
+/// [`profiles::KEPT_KEY`] says nothing in the file's lines (not written
+/// here): whether it said something before.
+fn forget_kept(s: &mut State) -> bool {
+    if profiles::kept_is(file_line(s, profiles::KEPT_KEY).as_deref(), profiles::KEPT_NONE) {
+        return false;
+    }
+    s.file.set(profiles::KEPT_KEY, profiles::KEPT_NONE, Page::Picture);
+    true
+}
+
+/// A key's text for the profiles: an option's as [`file_text`] has it,
+/// else the file's line ([`profiles::KEPT_KEY`]).
+fn value_in(s: &State, key: &str) -> Option<String> {
+    file_text(s, key).or_else(|| file_line(s, key))
+}
+
+/// What [`follow_console_in`] did, for the line of the log.
+pub(super) fn follow_said(follow: Follow) -> String {
+    match follow {
+        Follow::Same => String::new(),
+        Follow::Profile(p) => format!("; the graphics preset {} follows the console", p.name()),
+        Follow::CustomRaysOff => "; custom graphics kept, the host's rays off on the Series S".to_owned(),
+        Follow::Custom => "; custom graphics kept as they are".to_owned(),
+    }
+}
+
+/// What [`follow_console_in`] did, for the player (the F10 menu's note):
+/// empty when there is nothing to say.
+pub(super) fn follow_note(follow: Follow) -> String {
+    match follow {
+        Follow::Profile(p) => larp_core::i18n::format("menu.note.console_preset", &[&larp_core::i18n::text(&format!("game_menu.profile.{}", p.name()))]),
+        Follow::CustomRaysOff => larp_core::i18n::text("menu.note.console_custom_rays_off").to_owned(),
+        Follow::Same | Follow::Custom => String::new(),
+    }
+}
+
+/// The choice option `key` is as it stands, by its text in the file's
+/// words: what the environment fixes if it does, else the file's pick, else
+/// what its default is when that is one of its choices (`default` when it
+/// is not: the title's own value, or the card's best).
+pub fn chosen(key: &str) -> Option<String> {
+    let guard = super::state();
+    let opt = guard.as_ref()?.opts.iter().find(|o| o.def.key == key)?;
+    Some(match &opt.env {
+        // (A variable may give a choice by its number: the choice of that value.)
+        Some((text, value)) => opt.def.choices.iter().find(|c| (c.value - *value).abs() < 1e-4).map_or_else(|| text.trim().to_ascii_lowercase(), |c| c.text.to_owned()),
+        None => effective(opt, opt.wanted).map_or("default", |i| opt.def.choices[i].text).to_owned(),
+    })
+}
+
+/// [`set`] by the choice's text in the file's words (`default` for the
+/// default).
+pub fn set_text(key: &str, text: &str) -> Result<Changed, Refused> {
+    let to = if text.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == key).ok_or(Refused::NoSuchKey)?;
+        Some(def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text)).ok_or(Refused::NoSuchChoice)?)
+    };
+    set(key, to)
+}
+
+/// Whether the console is the Series S: the one the environment fixes, if
+/// it does (`LARP_CONSOLE`: the launcher's and the shortcuts' way), else the
+/// file's, which the next start is. (A console given on the command line is
+/// not known here.)
+pub(super) fn series_s(s: &State) -> bool {
+    let Some(o) = s.opts.iter().find(|o| o.def.target == Target::Console) else {
+        return false;
+    };
+    let named = |text: &str| matches!(text.trim().to_ascii_lowercase().as_str(), "series-s" | "1");
+    match &o.env {
+        Some((text, _)) => named(text),
+        None => o.wanted.is_some_and(|i| named(o.def.choices[i].text)),
+    }
+}
+
+/// The file's text of a key (`default` for its default).
+fn file_text(s: &State, key: &str) -> Option<String> {
+    let opt = s.opts.iter().find(|o| o.def.key == key)?;
+    Some(opt.wanted.map_or("default", |i| opt.def.choices[i].text).to_owned())
+}
+
+fn profile_in(s: &State) -> Option<Profile> {
+    profiles::matching(series_s(s), |key| file_text(s, key))
+}
+
+/// The quality profile the file is, for its console; `None`: custom.
+pub fn profile() -> Option<Profile> {
+    super::state().as_ref().and_then(profile_in)
+}
+
+/// Every quality option becomes what `profile` says for the file's console:
+/// how many changed, and how many it had to leave (fixed by the
+/// environment, or a value that is none of the option's).
+fn apply_profile_in(s: &mut State, profile: Profile) -> (usize, usize) {
+    let (mut changed, mut left) = (0, 0);
+    for (key, text) in profiles::values(profile, series_s(s)) {
+        let pick = s.opts.iter().find(|o| o.def.key == *key).and_then(|o| super::parse(o.def, text));
+        match pick.ok_or(Refused::NoSuchChoice).and_then(|pick| changeable(s, key, pick).map(|o| (o, pick))) {
+            Ok((o, pick)) => changed += usize::from(change_in(s, o, pick) != Changed::Same),
+            Err(_) => left += 1,
+        }
+    }
+    (changed, left)
+}
+
+/// Applies a quality profile whole, in one writing of the file: how many
+/// options changed and how many were left as they are. A profile chosen is
+/// no custom kept through a change of console: that line is forgotten.
+pub fn apply_profile(profile: Profile) -> Result<(usize, usize), Refused> {
+    let mut guard = super::state();
+    let s = guard.as_mut().ok_or(Refused::NotLoaded)?;
+    let (changed, left) = apply_profile_in(s, profile);
+    let forgot = forget_kept(s);
+    if changed > 0 || forgot {
+        write(s, &format!("quality profile {}: {changed} options changed, {left} left as they are", profile.name()));
+    }
+    Ok((changed, left))
+}
+
+/// The choice a pick is when it runs: its own, or for `default` of one of
+/// the layer's options whose default is one of its choices, that choice
+/// (the host's rays: off; the console: Series X). `None`: the title's own.
+fn effective(opt: &super::Opt, pick: Pick) -> Option<usize> {
+    pick.or_else(|| {
+        let default = opt.def.target.layer_default()?;
+        opt.def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(default))
+    })
+}
+
+fn restart_pending_in(s: &State) -> bool {
+    s.opts
+        .iter()
+        .any(|o| o.env.is_none() && effective(o, o.wanted) != effective(o, o.running) && matches!(o.when(s.live), When::Start(_)))
+}
+
+/// Whether a change waits for the next start of the game.
+pub fn restart_pending() -> bool {
+    super::state().as_ref().is_some_and(restart_pending_in)
+}
+
+/// The process's exit code that asks for the game to be started again (the
+/// launcher and `Jogar-BaseNova-SeriesX.cmd` do; the F10 menu's is the same).
+pub const RESTART_CODE: u32 = 75;
+
+/// Ends the title so that the game is started again, the safe way: the
+/// title is suspended as the console does, a save being written is waited
+/// for (`modules::lifecycle::end_title`), and then the process ends with
+/// [`RESTART_CODE`]. Returns at once; the end follows within seconds. (The
+/// F10 menu's restart comes here too.) Never called with the state's lock
+/// held: it takes it.
+///
+/// Every change is in the file already (each is written as it is made); one
+/// whose writing failed is written again here first. If the title is being
+/// ended already (the window closed), that end goes on as it is, with its
+/// own exit code.
+pub fn restart_now() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    if UNWRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(s) = super::state().as_ref()
+    {
+        write(s, "changes not written before");
+    }
+    println!("settings       the game is to be started again (exit code {RESTART_CODE}), after the title's saves");
+    crate::modules::lifecycle::end_title(
+        "restart asked for in the settings",
+        Box::new(|| {
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            // SAFETY: this process, suspended and with its saves at rest:
+            // as the title's own end is made, with the code that asks for
+            // another start.
+            unsafe { TerminateProcess(GetCurrentProcess(), RESTART_CODE) };
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Opt, file};
+    use larp_game::settings::SETTINGS;
+
+    /// A state as the start makes it from `text`, with no title behind it
+    /// (nothing is live: the title's options wait for a start).
+    fn state_of(text: &str) -> State {
+        let file = file::File::parse(text);
+        let mut opts: Vec<Opt> = SETTINGS.iter().map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect();
+        for e in file.entries() {
+            if let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key)
+                && let Some(pick) = crate::settings::parse(o.def, e.value)
+            {
+                o.wanted = pick;
+                o.running = pick;
+            }
+        }
+        State { path: std::path::PathBuf::from("not written in tests.ini"), file, opts, menu: Default::default(), manager: None, live: false, applied: false }
+    }
+
+    fn at(s: &State, key: &str) -> usize {
+        s.opts.iter().position(|o| o.def.key == key).expect("the option")
+    }
+
+    #[test]
+    fn a_change_goes_to_the_state_and_to_the_file_s_lines() {
+        let mut s = state_of("[picture]\n; mine\ndirectional_shadow_quality = default\n");
+        let o = at(&s, "directional_shadow_quality");
+        assert_eq!(change_in(&mut s, o, Some(1)), Changed::To(Applies::Start), "no title: at the next start");
+        assert_eq!(s.opts[o].wanted, Some(1));
+        assert_eq!(s.opts[o].running, None, "this run keeps what it began with");
+        let text = s.file.text();
+        assert!(text.contains(&format!("directional_shadow_quality = {}\n", s.opts[o].def.choices[1].text)));
+        assert!(text.contains("; mine\n"));
+        assert_eq!(change_in(&mut s, o, Some(1)), Changed::Same);
+        assert!(restart_pending_in(&s));
+        assert_eq!(change_in(&mut s, o, None), Changed::To(Applies::Start));
+        assert!(!restart_pending_in(&s), "back to what this run has");
+    }
+
+    #[test]
+    fn what_cannot_be_changed_is_refused_with_the_reason() {
+        let mut s = state_of("");
+        assert_eq!(changeable(&s, "no_such_key", None), Err(Refused::NoSuchKey));
+        let o = at(&s, "directional_shadow_quality");
+        let n = s.opts[o].def.choices.len();
+        assert_eq!(changeable(&s, "directional_shadow_quality", Some(n)), Err(Refused::NoSuchChoice));
+        assert_eq!(changeable(&s, "directional_shadow_quality", Some(n - 1)), Ok(o));
+        assert_eq!(changeable(&s, "directional_shadow_quality", None), Ok(o));
+        // Fixed by the environment (an option that has a variable).
+        let fixed = s.opts.iter().position(|o| o.def.env.is_some()).expect("an option with a variable");
+        let (key, var) = (s.opts[fixed].def.key, s.opts[fixed].def.env.expect("its variable"));
+        s.opts[fixed].env = Some(("x".to_owned(), 0.0));
+        assert_eq!(changeable(&s, key, None), Err(Refused::Fixed(var)));
+    }
+
+    #[test]
+    fn a_profile_applied_is_the_profile_the_file_is_and_one_option_off_is_custom() {
+        for console in ["series-x", "series-s"] {
+            let mut s = state_of(&format!("[layer]\nconsole = {console}\n"));
+            assert_eq!(series_s(&s), console == "series-s");
+            for profile in Profile::ALL {
+                let (_, left) = apply_profile_in(&mut s, profile);
+                assert_eq!(left, 0, "{profile:?} on {console}");
+                assert_eq!(profile_in(&s), Some(profile), "{profile:?} on {console}");
+                // The file's lines say the same to whoever reads the file.
+                let again = state_of(&s.file.text());
+                assert_eq!(profile_in(&again), Some(profile), "{profile:?} on {console}, read again");
+                // Applied twice: nothing changes.
+                assert_eq!(apply_profile_in(&mut s, profile), (0, 0));
+            }
+            // One quality option changed by hand: custom.
+            let o = at(&s, "directional_shadow_quality");
+            let other = if s.opts[o].wanted == Some(0) { Some(1) } else { Some(0) };
+            change_in(&mut s, o, other);
+            assert_eq!(profile_in(&s), None, "{console}");
+        }
+    }
+
+    #[test]
+    fn an_option_outside_the_profiles_changes_no_profile() {
+        let mut s = state_of("");
+        apply_profile_in(&mut s, Profile::Low);
+        let outside = SETTINGS.iter().find(|d| d.target.in_block() && !profiles::quality_keys().contains(&d.key) && !d.choices.is_empty()).expect("one");
+        let o = at(&s, outside.key);
+        change_in(&mut s, o, Some(0));
+        assert_eq!(profile_in(&s), Some(Profile::Low));
+    }
+
+    #[test]
+    fn a_profile_leaves_what_the_environment_fixes_and_says_so() {
+        let mut s = state_of("");
+        let o = at(&s, "host_rt");
+        s.opts[o].env = Some(("off".to_owned(), 0.0));
+        assert!(changeable(&s, "host_rt", None).is_err());
+        let (_, left) = apply_profile_in(&mut s, Profile::Ultra);
+        assert_eq!(left, 1, "the host's rays are the environment's in this run");
+        assert_eq!(s.opts[o].wanted, None);
+    }
+
+    #[test]
+    fn a_row_has_the_option_s_choices_and_where_it_stands() {
+        let s = state_of("directional_shadow_quality = medium\n");
+        let r = row(&s, at(&s, "directional_shadow_quality"));
+        assert_eq!(r.key, "directional_shadow_quality");
+        assert_eq!(r.choices.len(), s.opts[at(&s, "directional_shadow_quality")].def.choices.len());
+        let medium = s.opts[at(&s, "directional_shadow_quality")].def.choices.iter().position(|c| c.text == "medium");
+        assert!(medium.is_some() && r.pick == medium && r.running == medium);
+        assert_eq!(r.applies, Applies::Start);
+        assert_eq!((r.fixed_by, r.fixed_value.as_deref()), (None, None));
+        assert_eq!(RESTART_CODE, 75);
+    }
+
+    #[test]
+    fn default_of_a_layer_option_is_the_choice_it_runs_and_waits_for_no_restart() {
+        // The host's rays at `default` are off: `off` written in its place
+        // changes nothing of the next start.
+        let mut s = state_of("");
+        let o = at(&s, "host_rt");
+        let off = s.opts[o].def.choices.iter().position(|c| c.text == "off").expect("off");
+        assert_eq!(effective(&s.opts[o], None), Some(off));
+        change_in(&mut s, o, Some(off));
+        assert!(!restart_pending_in(&s), "default and off are one");
+        let on = s.opts[o].def.choices.iter().position(|c| c.text == "on").expect("on");
+        change_in(&mut s, o, Some(on));
+        assert!(restart_pending_in(&s));
+        // A title's option has no such default.
+        let quality = at(&s, "directional_shadow_quality");
+        assert_eq!(effective(&s.opts[quality], None), None);
+    }
+
+    /// The console of `s` becomes `to`, as [`set`] does it (but for the writing).
+    fn console_to(s: &mut State, to: &str) -> (Follow, Vec<Line>) {
+        let was = series_s(s);
+        let o = at(s, "console");
+        let pick = s.opts[o].def.choices.iter().position(|c| c.text == to);
+        assert_ne!(change_in(s, o, pick), Changed::Same, "{to}");
+        follow_console_in(s, was)
+    }
+
+    #[test]
+    fn another_console_takes_the_preset_along_and_custom_stays_with_no_rays_on_the_s() {
+        // High on the Series X, then the Series S: high, the Series S's own.
+        let mut s = state_of("[layer]\nconsole = series-x\nprofile = series-x\n");
+        apply_profile_in(&mut s, Profile::High);
+        assert_eq!(profile_in(&s), Some(Profile::High));
+        let (follow, set) = console_to(&mut s, "series-s");
+        assert_eq!(follow, Follow::Profile(Profile::High));
+        assert!(series_s(&s));
+        assert_eq!(profile_in(&s), Some(Profile::High), "high on the Series S");
+        assert_eq!(chosen_in(&s, "host_rt"), "off");
+        assert!(set.iter().any(|(k, v, _)| *k == "host_rt" && *v == "off"));
+        // The launcher's line of the console's profile names the new one.
+        assert!(s.file.text().contains("profile = series-s\n"));
+        assert!(set.iter().any(|(k, v, _)| *k == "profile" && *v == "series-s"));
+        // Read again, the file says the same.
+        assert_eq!(profile_in(&state_of(&s.file.text())), Some(Profile::High));
+        // Back to the Series X: high again, with its rays.
+        let (follow, _) = console_to(&mut s, "series-x");
+        assert_eq!(follow, Follow::Profile(Profile::High));
+        assert_eq!(profile_in(&s), Some(Profile::High));
+        assert_eq!(chosen_in(&s, "host_rt"), "on");
+
+        // Custom on the Series X with the rays on: kept, rays off on the S.
+        let mut s = state_of("[layer]\nconsole = series-x\nprofile = custom\n");
+        apply_profile_in(&mut s, Profile::Ultra);
+        let shadows = at(&s, "directional_shadow_quality");
+        change_in(&mut s, shadows, Some(0));
+        assert_eq!(profile_in(&s), None);
+        let (follow, set) = console_to(&mut s, "series-s");
+        assert_eq!(follow, Follow::CustomRaysOff);
+        assert_eq!(set.iter().map(|(k, v, _)| (*k, *v)).collect::<Vec<_>>(), vec![("host_rt", "off")], "nothing else, and `profile = custom` stays");
+        assert_eq!(s.opts[shadows].wanted, Some(0), "the player's own value stays");
+        assert_eq!(chosen_in(&s, "host_rt"), "off");
+        // Back to the X: still custom, the rays are not turned on.
+        let (follow, set) = console_to(&mut s, "series-x");
+        assert_eq!((follow, set.len()), (Follow::Custom, 0));
+        assert_eq!(chosen_in(&s, "host_rt"), "off");
+    }
+
+    #[test]
+    fn high_on_the_x_with_the_rays_off_by_hand_comes_back_from_the_s_with_the_rays_off() {
+        // The Series X's high with only the rays off: custom on the X, and
+        // exactly the Series S's high.
+        let mut s = state_of("[layer]\nconsole = series-x\nprofile = series-x\n");
+        apply_profile_in(&mut s, Profile::High);
+        let rays = at(&s, "host_rt");
+        let off = s.opts[rays].def.choices.iter().position(|c| c.text == "off");
+        change_in(&mut s, rays, off);
+        assert_eq!(profile_in(&s), None);
+        let (follow, set) = console_to(&mut s, "series-s");
+        assert_eq!(follow, Follow::Custom);
+        assert_eq!(profile_in(&s), Some(Profile::High), "the Series S's high");
+        // Remembered as custom kept, in the file.
+        assert!(set.iter().any(|(k, v, _)| *k == profiles::KEPT_KEY && *v == "high.series-s"));
+        assert!(s.file.text().contains("graphics_custom_kept = high.series-s\n"));
+        // Back to the X: custom still, the rays stay off.
+        let (follow, set) = console_to(&mut s, "series-x");
+        assert_eq!(follow, Follow::Custom);
+        assert_eq!(chosen_in(&s, "host_rt"), "off");
+        assert_eq!(profile_in(&s), None);
+        assert!(set.iter().all(|(k, _, _)| *k != "host_rt"));
+        assert!(s.file.text().contains("graphics_custom_kept = none\n"));
+        // The same from the file read at a start.
+        let mut s = state_of(&s.file.text());
+        let (follow, _) = console_to(&mut s, "series-s");
+        assert_eq!(follow, Follow::Custom);
+        let mut s = state_of(&s.file.text());
+        assert_eq!(console_to(&mut s, "series-x").0, Follow::Custom);
+        assert_eq!(chosen_in(&s, "host_rt"), "off");
+        // A preset chosen on the S forgets it: then back on the X it is the
+        // X's high, rays on.
+        let mut s = state_of("[layer]\nconsole = series-s\ngraphics_custom_kept = high.series-s\n");
+        apply_profile_in(&mut s, Profile::High);
+        assert!(forget_kept(&mut s));
+        assert!(!forget_kept(&mut s), "once");
+        assert_eq!(console_to(&mut s, "series-x").0, Follow::Profile(Profile::High));
+        assert_eq!(chosen_in(&s, "host_rt"), "on");
+    }
+
+    #[test]
+    fn rays_the_environment_fixes_are_not_said_to_go_off() {
+        let mut s = state_of("[layer]\nconsole = series-x\nprofile = custom\n");
+        apply_profile_in(&mut s, Profile::Ultra);
+        let shadows = at(&s, "directional_shadow_quality");
+        change_in(&mut s, shadows, Some(0));
+        let rays = at(&s, "host_rt");
+        s.opts[rays].env = Some(("on".to_owned(), 1.0));
+        let (follow, set) = console_to(&mut s, "series-s");
+        assert_eq!(follow, Follow::Custom, "the rays stay on: nothing to say of them");
+        assert!(set.iter().all(|(k, _, _)| *k != "host_rt"));
+        assert_eq!(follow_note(follow), "");
+    }
+
+    #[test]
+    fn a_console_fixed_by_the_environment_takes_nothing_along() {
+        let mut s = state_of("[layer]\nconsole = series-x\n");
+        apply_profile_in(&mut s, Profile::Ultra);
+        let o = at(&s, "console");
+        s.opts[o].env = Some(("series-x".to_owned(), 0.0));
+        // (The file's console changes, as the file read again would have it;
+        // the run's is the environment's: the same.)
+        let was = series_s(&s);
+        s.opts[o].wanted = Some(1);
+        assert_eq!(follow_console_in(&mut s, was), (Follow::Same, Vec::new()));
+        assert_eq!(profile_in(&s), Some(Profile::Ultra));
+        assert_eq!(follow_said(Follow::Same), "");
+    }
+
+    fn chosen_in(s: &State, key: &str) -> &'static str {
+        let opt = &s.opts[at(s, key)];
+        effective(opt, opt.wanted).map_or("default", |i| opt.def.choices[i].text)
+    }
+
+    #[test]
+    fn the_console_is_the_environment_s_if_it_fixes_one_else_the_file_s() {
+        let mut s = state_of("[layer]\nconsole = series-s\n");
+        assert!(series_s(&s));
+        let o = at(&s, "console");
+        s.opts[o].env = Some(("series-x".to_owned(), 0.0));
+        assert!(!series_s(&s), "LARP_CONSOLE wins over the file");
+        s.opts[o].env = Some(("1".to_owned(), 1.0));
+        assert!(series_s(&s));
+        assert!(!series_s(&state_of("")), "no line: a Series X");
+    }
+
+    #[test]
+    fn a_ray_option_held_with_the_rays_too_waits_for_no_restart() {
+        // FAVELA: held at its least at every start, with the host's rays or without
+        // (`HELD_WITH_RAYS_TOO`), so a change of it in a run with the title's hooks offers no
+        // restart that would change nothing.
+        for key in larp_game::settings::HELD_WITH_RAYS_TOO {
+            let mut s = state_of("");
+            s.live = true;
+            let o = at(&s, key);
+            let last = s.opts[o].def.choices.len() - 1;
+            assert_eq!(change_in(&mut s, o, Some(last)), Changed::To(Applies::Now), "{key}");
+            assert!(!restart_pending_in(&s), "{key}");
+            assert_eq!(row(&s, o).applies, Applies::Now, "{key}");
+        }
+    }
+}

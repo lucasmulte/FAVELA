@@ -86,6 +86,7 @@ extern "system" fn associated_products_async(
     _per_page: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    crate::pause_sair::store_called("associated products", false);
     offline(block, "associated products")
 }
 
@@ -265,6 +266,7 @@ extern "system" fn purchase_ui_async(
     _json: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    crate::pause_sair::store_called("purchase page", true);
     offline(block, "purchase page")
 }
 extern "system" fn product_page_ui_async(
@@ -273,6 +275,7 @@ extern "system" fn product_page_ui_async(
     _store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    crate::pause_sair::store_called("product page", true);
     offline(block, "product page")
 }
 extern "system" fn redeem_ui_async(
@@ -284,6 +287,7 @@ extern "system" fn redeem_ui_async(
     _disallow_csv: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    crate::pause_sair::store_called("redeem page", false);
     offline(block, "redeem page")
 }
 extern "system" fn updates_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {

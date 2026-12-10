@@ -25,6 +25,9 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod autostart;
+pub mod chord;
+mod device;
+pub mod haptics;
 pub mod mnk;
 pub mod mouse;
 mod playstation;
@@ -39,7 +42,8 @@ mod stats;
 pub enum Used {
     Nothing,
     PlayStation,
-    /// Any pad XInput lists.
+    /// Any other pad: one XInput lists, or one SDL lists that is no
+    /// PlayStation pad (`device::sdl_playstation`).
     Pad,
     /// The keyboard or a mouse button, where they press the title's pad.
     Keys,
@@ -76,8 +80,9 @@ fn pad_in_use(playstation: bool, xinput: bool, now: u64, playstation_last: &mut 
 }
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
+/// FAVELA: or one SDL lists (`sdl`: the DualSense over Bluetooth, too).
 pub fn playstation_pad_present() -> bool {
-    playstation::present()
+    sdl::playstation_listed() || playstation::present()
 }
 
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
@@ -307,8 +312,9 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press goes on to the small panel, the whole one, none. The title is not
-/// given the key.
+/// press goes on to the small panel, the whole one, none, for this run
+/// alone (nothing writes it to the settings: the next start is the small
+/// one or none, as they say). The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -348,11 +354,14 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+/// the title gets pads at rest and no keys. The pads' chord that opens the
+/// menu ([`chord`]) is served first: its buttons are held back while it is
+/// made, from the title and from the menu's own buttons.
+fn menu_input(mut pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down, Delete, F12.
-    const KEYS: [(u8, u32); 12] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down, Delete, F12, Insert.
+    const KEYS: [(u8, u32); 13] = [
+        (0x2D, menu::PIN),
         (0x2E, menu::DEFAULT),
         (0x7B, menu::RESTART),
         (0x79, menu::TOGGLE),
@@ -366,7 +375,8 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
     ];
-    const BUTTONS: [(u32, u32); 10] = [
+    const BUTTONS: [(u32, u32); 11] = [
+        (RIGHT_STICK, menu::PIN),
         (X, menu::DEFAULT),
         (Y, menu::RESTART),
         (UP, menu::UP),
@@ -382,16 +392,14 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // The chord of the player's choosing (the menu's "Controle" tab; View +
+    // Menu until another is chosen): made, it toggles the menu as F10 does.
+    // Whether the menu is open is asked first: no lock of its is held here.
+    if chord::filter(&mut pads, menu::is_open()) {
+        held |= menu::TOGGLE;
+    }
+    let raw = chord::raw(&pads);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
-        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
-        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
-        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
-        {
-            held |= menu::TOGGLE;
-        }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // The left stick as a d-pad.
         for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -401,7 +409,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    if menu::input(held, anything, raw) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -612,6 +620,11 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// FAVELA: the keys down and the keyboard's stand-in pad at the last
+    /// poll, so that only a key or a mouse button going down picks the key
+    /// caps ([`device`]).
+    keys_seen: device::KeyWatch,
+    typed_seen: device::PadWatch,
 }
 
 pub struct Hub {
@@ -664,6 +677,8 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                keys_seen: device::KeyWatch::default(),
+                typed_seen: device::PadWatch::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -794,6 +809,7 @@ impl State {
         // hands the keyboard is a keyboard.
         // With mouse and keyboard on (`mnk`) the keys and the mouse always
         // press the pad, a host pad or not.
+        let keys_press_the_pad = mnk::enabled() || !HOST_PAD_USED.load(Ordering::Relaxed);
         let typed = if mnk::enabled() {
             mnk::pad(&keys)
         } else if HOST_PAD_USED.load(Ordering::Relaxed) {
@@ -801,14 +817,25 @@ impl State {
         } else {
             fallback(&keys)
         };
-        if typed.pressed() {
+        // FAVELA: a key or a mouse button going down picks the key caps
+        // (`device`); one held on does not, so that a stuck key cannot keep
+        // them against the pad. Keys count where they press the pad.
+        // Nor do the system's shortcuts (Alt+Tab, Win+G), though Tab presses
+        // the stand-in pad: read on, so that a key held past them is no press.
+        let key_down = self.keys_seen.pressed(keys.iter().map(|key| key.virtual_key));
+        let typed_used = self.typed_seen.read(&typed).used;
+        let shortcut = device::system_shortcut(keys.iter().map(|key| key.virtual_key));
+        if !shortcut && ((key_down && keys_press_the_pad) || typed_used) {
             note_used(Used::Keys);
         }
         // `LARP_AUTO_START`: A at the start screen, for the player
         // (`autostart`); the player's own presses (pads, any key) are looked
         // at before it.
-        let player = typed.pressed() || !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-        let auto = autostart::buttons(player, host::focused());
+        // Keys that are no player at the start screen are left out: Windows,
+        // Print Screen, and the media and volume keys (0xA6..=0xB7).
+        let player_keys = keys.iter().any(|k| !matches!(k.virtual_key, 0x5B | 0x5C | 0x2C | 0xA6..=0xB7));
+        let player = typed.pressed() || player_keys || pads.iter().flatten().any(PadState::pressed);
+        let auto = autostart::buttons(player, host::focused() || host::shown());
         let typed = PadState { buttons: typed.buttons | auto, ..typed };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -1479,7 +1506,7 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
 
     use super::*;
@@ -1556,6 +1583,21 @@ mod host {
         ps_cache: Vec<(u64, PadState)>,
         /// When a PlayStation pad last showed something pressed ([`pad_in_use`]).
         ps_pressed: Option<u64>,
+        /// FAVELA: each XInput slot's pad and each PlayStation HID pad (by
+        /// id) at the last read, for the device in use ([`device`]).
+        watch: [device::PadWatch; PADS],
+        ps_watch: Vec<(u64, device::PadWatch)>,
+    }
+
+    /// FAVELA: reads a pad for the device in use ([`device`]), and stamps
+    /// its movement for the mouse's check.
+    fn read_pad(watch: &mut device::PadWatch, pad: &PadState) -> device::Read {
+        let read = watch.read(pad);
+        if read.stirred {
+            device::pad_stirred(now());
+            mnk::pad_used();
+        }
+        read
     }
 
     /// Milliseconds since the first call.
@@ -1599,7 +1641,28 @@ mod host {
                 } else {
                     super::playstation::pads()
                 };
-                let pressed = self.ps_cache.iter().any(|(_, pad)| pad.pressed());
+                // FAVELA: a PlayStation pad counts on a change of the player's
+                // hand, not while a stick drifts ([`device`]).
+                let ps_cache = &self.ps_cache;
+                self.ps_watch.retain(|(id, _)| ps_cache.iter().any(|(pad, _)| pad == id));
+                let (mut pressed, mut stirred) = (false, false);
+                for &(id, pad) in ps_cache {
+                    let at = match self.ps_watch.iter().position(|(seen, _)| *seen == id) {
+                        Some(at) => at,
+                        None => {
+                            self.ps_watch.push((id, device::PadWatch::default()));
+                            self.ps_watch.len() - 1
+                        }
+                    };
+                    let read = read_pad(&mut self.ps_watch[at].1, &pad);
+                    pressed |= read.used;
+                    stirred |= read.stirred;
+                }
+                // While the PlayStation pad is in hand, a remapper's XInput
+                // copy of it moving too is not another pad.
+                if stirred {
+                    self.ps_pressed = Some(now_ms());
+                }
                 if let Some(device) = pad_in_use(pressed, false, now_ms(), &mut self.ps_pressed) {
                     note_used(device);
                     mnk::pad_used();
@@ -1624,7 +1687,9 @@ mod host {
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    if pad.pressed() && let Some(device) = pad_in_use(false, true, now_ms(), &mut self.ps_pressed) {
+                    if read_pad(&mut self.watch[slot], &pad).used
+                        && let Some(device) = pad_in_use(false, true, now_ms(), &mut self.ps_pressed)
+                    {
                         note_used(device);
                         mnk::pad_used();
                     }
@@ -1635,6 +1700,7 @@ mod host {
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
+                self.watch[slot].forget();
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
             // The first is in slot 0 whether that is empty or not.
@@ -1672,9 +1738,18 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
+    /// Keys held down while our process has focus, none without it, and none
+    /// while the loading screen covers the game (`larp_gpu::splash`): the
+    /// title's input is held then, and the 244 keys asked about every poll
+    /// (some 30,000 calls into the system a second) could only take the
+    /// system's time from the mouse while the screen was in front (the
+    /// mouse slow with it in front, 10/12/2026). The screen reads its Esc
+    /// itself; F9 and the other keys of ours wait for the game to be shown.
     pub(super) fn keys() -> Vec<KeyState> {
-        let mut down = Vec::new();
+        if larp_gpu::splash::covering() {
+            return Vec::new();
+        }
+        let mut down: Vec<u8> = Vec::new();
         if focused() {
             // Left/right modifier keys only, as devices report them; no
             // mouse buttons (below 0x08).
@@ -1695,6 +1770,31 @@ mod host {
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// A window of ours is up on the screen: visible and not minimized (in
+    /// front or behind another program's). For the start screen's press
+    /// (`autostart`): the press goes to the title's own pads, never to
+    /// another program, so it need not wait for the window to be in front
+    /// (09/12: a player who looked at another window while the game loaded
+    /// was left at the start screen for good).
+    pub(super) fn shown() -> bool {
+        unsafe extern "system" fn each(hwnd: *mut core::ffi::c_void, found: isize) -> i32 {
+            let mut process = 0;
+            // SAFETY: plain queries of a window the enumeration gives.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut process);
+                if process == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                    *(found as *mut bool) = true;
+                    return 0;
+                }
+            }
+            1
+        }
+        let mut found = false;
+        // SAFETY: the callback only writes `found`, which outlives the call.
+        unsafe { EnumWindows(Some(each), (&raw mut found) as isize) };
+        found
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

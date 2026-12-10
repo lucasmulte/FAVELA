@@ -17,10 +17,13 @@ mod standin;
 /// Offline translation as on a host whose view heap ends in the null slot
 /// `null_slot`: the translator gets the two clamps the game sets from its
 /// heap (`host::probe_view_limit`), the heap's null slot and the end of the
-/// title's slots.
+/// title's slots, and the slot of the host's empty structure (where a query
+/// whose view is picked from the heap past the title's slots traces).
 pub fn translate_as_host(null_slot: u32) {
     larp_shader::emit::set_view_heap_limit(null_slot);
-    larp_shader::emit::set_view_title_limit(host::title_end(null_slot.saturating_add(1)));
+    let end = host::title_end(null_slot.saturating_add(1));
+    larp_shader::emit::set_view_title_limit(end);
+    larp_shader::emit::sites::set_empty_structure_slot(host::empty_structure_slot(end));
 }
 
 const HEAP_IIDS: [Iid; 4] = [

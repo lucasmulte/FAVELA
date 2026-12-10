@@ -105,6 +105,10 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     larp_hle::modules::files::mount_at('G', title_dir);
+    // The launcher's file mods (its Mods tab): read in place of the game's own files, never written.
+    larp_hle::modules::mod_overlay::load_from_env();
+    // The game's own icon on its windows, from its logo in the same folder.
+    larp_hle::icon::use_folder(title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
@@ -157,9 +161,12 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default): the pictures of what the player used last, as each of
-    //     the title's screens loads them; before anything is pressed, PlayStation prompts if
-    //     a DualSense/DS4 pad is connected, else LARP_PROMPTS_START (the same names; xbox)
+    //   LARP_PROMPTS=auto (default): the pictures of what the player used last (key caps for
+    //     a key, a click or a deliberate mouse move; PlayStation for a DualSense/DS4 over USB
+    //     or Bluetooth; Xbox for another pad), as each of the title's screens loads them and,
+    //     with the lookup hook (larpcity 69cb4e3), on the icons already on screen; before
+    //     anything is pressed, PlayStation prompts if a DualSense/DS4 pad is connected, else
+    //     LARP_PROMPTS_START (the same names; xbox)
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
@@ -209,10 +216,15 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // SAFETY: the mapped title image; no title thread runs yet. (`LARP_EXIT_ITEM_PROBE=1`: the title's code
+    // the pause list's analysis asked for, dumped before the hooks that follow; `pause_sair::install`
+    // names what they changed in it.)
+    unsafe { larp_hle::pause_sair::probe_before_hooks(image.base()) };
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -222,6 +234,7 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::scenes(&hash, image.base());
+    crate::hooks::dualsense_audio(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::mods(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
@@ -244,8 +257,15 @@ pub fn run(
     unsafe { larp_hle::mousehook::install(image.base()) };
     // SAFETY: as above. ("Sair do jogo" in the title's pause menu; `LARP_EXIT_ITEM=0`: off.)
     unsafe { larp_hle::exit_item::install(image.base()) };
-    // SAFETY: as above. (The title's options menu: `LARP_MENU_JOGO_PROBE=1` reads and logs; nothing else yet.)
+    // SAFETY: as above. (The title's options menu, after the settings were read: `LARP_MENU_JOGO_PROBE=1`
+    // reads and logs; `LARP_MENU_JOGO_TEXT=1` wraps the title's lookup of texts; the row "Sair do jogo"
+    // in Configurações > Tela > Motor FAVELA, with its texts, unless `LARP_MENU_JOGO_SAIR=0`.)
     unsafe { larp_hle::menu_jogo::install(image.base()) };
+    // SAFETY: as above. ("Sair do jogo" under Configurações in the pause menu's list, after the
+    // options menu's probe saw the image as it was: `LARP_PAUSE_SAIR` unset or `probe` only logs,
+    // `lista` adds the entry only at the builder `LARP_PAUSE_SAIR_RET` names, `loja` ends on Loja
+    // chosen at two openings, `0` off.)
+    unsafe { larp_hle::pause_sair::install(image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -342,15 +362,65 @@ fn prompt_style(name: &str) -> Option<Option<larp_game::prompts::Style>> {
 }
 
 /// The button pictures of what the player used last (`LARP_PROMPTS=auto`).
+/// Asked at every load of the icon movie and, by the icons on screen, every
+/// frame (`larp_game::prompts::hook`): one atomic read once anything is used.
 fn prompts_in_use() -> Option<larp_game::prompts::Style> {
+    prompts_for(larp_hle::modules::gameinput::last_used(), prompts_at_start)
+}
+
+/// The pictures for the device `used`: key caps for the keyboard and the
+/// mouse, PlayStation symbols for a DualSense or DualShock 4 (native HID or
+/// SDL, USB or Bluetooth), the title's Xbox pictures for any other pad;
+/// `at_start` until anything is used.
+fn prompts_for(
+    used: larp_hle::modules::gameinput::Used,
+    at_start: impl FnOnce() -> Option<larp_game::prompts::Style>,
+) -> Option<larp_game::prompts::Style> {
     use larp_game::prompts::Style;
-    use larp_hle::modules::gameinput::{Used, last_used, playstation_pad_present};
-    match last_used() {
+    use larp_hle::modules::gameinput::Used;
+    match used {
         Used::PlayStation => Some(Style::PlayStation),
         Used::Pad => None,
         Used::Keys => Some(Style::KeyCaps),
-        Used::Nothing if playstation_pad_present() => Some(Style::PlayStation),
-        Used::Nothing => std::env::var("LARP_PROMPTS_START").ok().as_deref().and_then(prompt_style).flatten(),
+        Used::Nothing => at_start(),
+    }
+}
+
+/// Before anything is pressed: PlayStation prompts if a DualSense/DS4 pad is
+/// connected, else `LARP_PROMPTS_START`. Looking for the pad lists the HID
+/// devices, too slow for every frame: once here, then, while none is found
+/// and nothing is used, every 2 s on a thread of its own (a pad turned on
+/// after the start, or one SDL lists later); a pad found stays found.
+fn prompts_at_start() -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::{Used, last_used, playstation_pad_present};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    static LOOK: std::sync::Once = std::sync::Once::new();
+    static START: std::sync::OnceLock<Option<Style>> = std::sync::OnceLock::new();
+    LOOK.call_once(|| {
+        if playstation_pad_present() {
+            FOUND.store(true, Ordering::Relaxed);
+            return;
+        }
+        let looking = std::thread::Builder::new().name("prompts-pad-look".into()).spawn(|| {
+            while last_used() == Used::Nothing {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if playstation_pad_present() {
+                    FOUND.store(true, Ordering::Relaxed);
+                    tracing::info!("prompts: a PlayStation pad is connected now, its pictures until something is used");
+                    return;
+                }
+            }
+        });
+        if let Err(e) = looking {
+            tracing::warn!("prompts: cannot look for a PlayStation pad again ({e}); the start style stays");
+        }
+    });
+    if FOUND.load(Ordering::Relaxed) {
+        Some(Style::PlayStation)
+    } else {
+        *START.get_or_init(|| std::env::var("LARP_PROMPTS_START").ok().as_deref().and_then(prompt_style).flatten())
     }
 }
 
@@ -393,8 +463,21 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
 
 #[cfg(test)]
 mod prompt_tests {
-    use super::prompt_style;
+    use super::{prompt_style, prompts_for};
     use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::Used;
+
+    #[test]
+    fn the_prompts_follow_the_last_device_used() {
+        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+            assert_eq!(prompts_for(Used::Nothing, || at_start), at_start, "nothing used yet");
+            assert_eq!(prompts_for(Used::Keys, || at_start), Some(Style::KeyCaps));
+            // The DualSense over Bluetooth read by SDL counts as this too.
+            assert_eq!(prompts_for(Used::PlayStation, || at_start), Some(Style::PlayStation));
+            // An Xbox pad: the title's own pictures, whatever was at start.
+            assert_eq!(prompts_for(Used::Pad, || at_start), None);
+        }
+    }
 
     #[test]
     fn a_named_style_is_kept_and_any_other_name_follows_the_device() {

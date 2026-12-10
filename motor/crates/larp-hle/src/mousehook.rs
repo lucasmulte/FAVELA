@@ -50,6 +50,11 @@ const PED_COMP_MAP: usize = 0x0abb_eed8;
 const PED_COMP_POOLS: usize = 0x0abb_eee8;
 const PED_COMP_VEH_ALT: usize = 0x46;
 const PED_COMP_VEHICLE: usize = 0x47;
+/// The ped's weapon component, the equipped weapon's hash in it and the
+/// bare hands' (larpcity-larp ab2b8f9, GPL-3.0, from its #776).
+const PED_COMP_WEAPON: usize = 0x4b;
+const PED_WEAPON_HASH_OFF: u64 = 0x1714;
+const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
 const PED_POOL: usize = 0x0abb_6918;
 const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
@@ -275,6 +280,20 @@ pub fn is_menu_or_paused() -> bool {
     menu_or_paused_cause().is_some()
 }
 
+/// Whether the HUD component of the title's pause menu (`pause_menu`)
+/// shows, whatever else pauses the title (in [`menu_or_paused_cause`] the
+/// pause flags come first, so it may name those instead). `None` for
+/// another build, with mouse and keyboard off, or before the HUD is made.
+pub fn is_pause_menu_shown() -> Option<bool> {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `READ_BASE` is set only for the known build; the table is
+    // checked before it is read through.
+    unsafe { hud_table(base).map(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)) }
+}
+
 /// The first check that makes [`is_menu_or_paused`] true, or `None`.
 pub fn menu_or_paused_cause() -> Option<&'static str> {
     let base = READ_BASE.load(Ordering::Acquire);
@@ -328,6 +347,18 @@ unsafe fn ecs_slot_ptr(
     pools: u64,
     comp_id: usize,
 ) -> Option<u64> {
+    // SAFETY: forwarded.
+    unsafe { ecs_slot_with_size(ent_idx, stride, map, pools, comp_id).map(|(comp, _)| comp) }
+}
+
+/// [`ecs_slot_ptr`] and the component's size.
+unsafe fn ecs_slot_with_size(
+    ent_idx: usize,
+    stride: usize,
+    map: u64,
+    pools: u64,
+    comp_id: usize,
+) -> Option<(u64, u64)> {
     if ent_idx == INVALID_HANDLE_IDX as usize
         || !(1..=512).contains(&stride)
         || comp_id >= stride
@@ -350,8 +381,60 @@ unsafe fn ecs_slot_ptr(
             return None;
         }
         let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
-        ptr_ok(comp).then_some(comp)
+        ptr_ok(comp).then_some((comp, elem_size))
     }
+}
+
+/// The local player's equipped weapon's hash (component 0x4b, +0x1714), in
+/// the image at `base`. Ported from larpcity-larp (ab2b8f9, GPL-3.0).
+///
+/// # Safety
+/// `base` is the known build's image (or a test arena covering its `.data`
+/// words `LOCAL_PLAYER` and `PED_COMP_*`); every pointer read through is
+/// checked first.
+unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
+    // SAFETY: as above.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if (ped_handle & 0x003e_0000) != 0x0006_0000 {
+            return None;
+        }
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        let (comp, size) =
+            ecs_slot_with_size((ped_handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, PED_COMP_WEAPON)?;
+        if size < PED_WEAPON_HASH_OFF + 4 {
+            return None;
+        }
+        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+    }
+}
+
+/// Whether the local player has bare hands (`Some(true)`), a weapon
+/// (`Some(false)`), or it is not known (`None`: another build, out of play).
+pub fn is_unarmed() -> Option<bool> {
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let base = READ_BASE.load(Ordering::Acquire);
+    let unarmed = if base == 0 || is_menu_or_paused() {
+        None
+    } else {
+        // SAFETY: `READ_BASE` is set only for the known build.
+        unsafe { equipped_weapon_hash_in(base) }.map(|hash| hash == WEAPON_UNARMED_HASH)
+    };
+    let code = match unarmed {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        tracing::debug!(?unarmed, "mouse and keyboard: the player's hands");
+    }
+    unarmed
 }
 
 unsafe fn ped_ecs_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
@@ -578,6 +661,51 @@ pub unsafe fn install(base: usize) {
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse and keyboard: mouse camera hook not placed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_u32(buf: &mut [u8], at: usize, v: u32) {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u64(buf: &mut [u8], at: usize, v: u64) {
+        buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// From larpcity-larp (ab2b8f9, GPL-3.0).
+    #[test]
+    fn the_equipped_weapon_is_read_from_the_players_ped() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let mut player = vec![0u8; 0x100];
+        player[0x30] = ENTITY_TYPE_PED;
+        let ped_idx = 1usize;
+        write_u32(&mut player, 0x9c, 0x0046_0000 | ped_idx as u32);
+        let stride = PED_COMP_WEAPON + 2;
+        let mut comp_map = vec![0xffffu16; (ped_idx + 1) * stride];
+        comp_map[ped_idx * stride + PED_COMP_WEAPON] = 0;
+        let elem_size = 0x1930usize;
+        let mut comp_pool = vec![0u8; elem_size];
+        write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, WEAPON_UNARMED_HASH);
+        let mut pools = vec![0u64; stride * 2];
+        pools[PED_COMP_WEAPON * 2] = comp_pool.as_ptr() as u64;
+        pools[PED_COMP_WEAPON * 2 + 1] = elem_size as u64;
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+        let base = arena.as_ptr() as usize;
+        // SAFETY: the arena covers every `.data` word read.
+        unsafe {
+            assert_eq!(equipped_weapon_hash_in(base), Some(WEAPON_UNARMED_HASH));
+            write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
+            assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
+            // No player: not known.
+            write_u64(&mut arena, LOCAL_PLAYER, 0);
+            assert_eq!(equipped_weapon_hash_in(base), None);
         }
     }
 }

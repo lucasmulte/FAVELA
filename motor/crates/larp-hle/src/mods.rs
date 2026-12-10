@@ -63,6 +63,92 @@ pub mod sites {
     pub const CLOCK_SET_TIME: Site = site("Clock_SetTime", 0x01AB_9B20, 0x1ceb_ac7e_14c1_0375);
     pub const TIME_SCALE_SET: Site = site("TimeScale_Set", 0x03E9_57B0, 0xf5d2_50ee_6e09_a3f0);
     pub const VEHICLE_REQUEST_FIX: Site = site("Vehicle_RequestFix", 0x01D1_B1C0, 0xac3b_7153_162e_aca8);
+
+    // The weather (XTrainerVI `xtvi-layout/src/game.rs`, ReVIctory
+    // `title_cheats.rs`; both GPL-3.0-or-later: the places and what each is for).
+    pub const WEATHER_INDEX: Site = site("Weather_Index", 0x01CD_5210, 0x232b_cc33_f19c_c154);
+    pub const WEATHER_RESET_FORCED: Site = site("Weather_ResetForced", 0x0237_0E20, 0x35f3_24f5_e709_0c50);
+    pub const WEATHER_SET_NOW_PERSIST: Site = site("Weather_SetNowPersist", 0x0237_1E60, 0x042f_02de_d94e_6c94);
+    pub const WEATHER_CLEAR_PERSIST: Site = site("Weather_ClearPersist", 0x0237_0E70, 0x6ca2_4764_251b_da30);
+
+    // Script commands (XTrainerVI, GPL-3.0-or-later). The first 16 bytes of a
+    // command's handler are a prologue many commands share (three of these
+    // hash alike): what tells a command from another is the place in it where
+    // it loads its own 64-bit name, the `_ID` site. A mod needs both.
+    pub const CMD_SET_TRAFFIC: Site = site("SET_RANDOM_VEHICLE_DENSITY", 0x04A8_E170, 0x53d1_4073_d4fb_b7e7);
+    pub const CMD_SET_TRAFFIC_ID: Site = site("SET_RANDOM_VEHICLE_DENSITY_ID", 0x04A8_E1AB, 0x3892_7d8f_9136_a15f);
+    pub const CMD_SET_PARKED: Site = site("SET_PARKED_VEHICLE_DENSITY", 0x04A9_0870, 0x53d1_4073_d4fb_b7e7);
+    pub const CMD_SET_PARKED_ID: Site = site("SET_PARKED_VEHICLE_DENSITY_ID", 0x04A9_08AB, 0x317c_1c29_781a_f249);
+    pub const CMD_RESET_TRAFFIC: Site = site("RESET_RANDOM_VEHICLE_DENSITY", 0x04A7_F920, 0x45c0_6926_6507_0fb8);
+    pub const CMD_RESET_TRAFFIC_ID: Site = site("RESET_RANDOM_VEHICLE_DENSITY_ID", 0x04A7_F94F, 0xe222_312b_0431_d58a);
+    pub const CMD_RESET_PARKED: Site = site("RESET_PARKED_VEHICLE_DENSITY", 0x04A7_FB90, 0x43d6_8b26_6366_728e);
+    pub const CMD_RESET_PARKED_ID: Site = site("RESET_PARKED_VEHICLE_DENSITY_ID", 0x04A7_FBBF, 0x5a47_4441_f38c_35d6);
+
+    // Clearing the area (XTrainerVI, GPL-3.0-or-later). The last two are not
+    // called: each reads the global of a pool (of persons, of vehicles), and
+    // so says that global is where build 1.0.2.1 has it.
+    pub const VEHICLE_DELETE: Site = site("Vehicle_DeleteDeferred", 0x009E_A7E0, 0xac3b_5153_162e_7648);
+    pub const PED_DELETE: Site = site("Ped_DeleteDeferred", 0x0124_D700, 0x8998_127c_7b7a_a483);
+    pub const PED_CAN_BE_DELETED: Site = site("Ped_CanBeDeletedFlags", 0x004C_8910, 0xa377_9c6c_7dc0_2efe);
+    pub const ENTITY_SCRIPT_OWNER: Site = site("Entity_GetScriptOwner", 0x00B8_2E60, 0x428b_3ff8_cd47_97a8);
+    pub const VEHICLE_NONRANDOM_OCCUPANT: Site = site("Vehicle_HasNonRandomOccupant", 0x002F_AE00, 0x223c_ed7c_3910_fef4);
+    pub const PED_FROM_ID: Site = site("PedFromEntityId", 0x0082_65C0, 0x16b8_ab2f_779e_bc69);
+    pub const VEHICLE_FROM_ID: Site = site("VehicleFromEntityId", 0x00BC_0170, 0x18bd_ef8d_87a7_4f51);
+
+    // A vehicle from the title's own factory (ReVIctory `title_cheats.rs`,
+    // `spawn_vehicle_by_hash`; XTrainerVI for the model's request; both
+    // GPL-3.0-or-later).
+    pub const MODEL_LOOKUP: Site = site("GetArchetypeFromHashKey", 0x000B_F810, 0xca2f_8cf8_0316_df3f);
+    pub const MODEL_REQUEST_BLOCKING: Site = site("ModelRequest_Blocking", 0x03B2_5440, 0x018a_a682_1dce_d86e);
+    pub const MODEL_REQUEST_LOADED: Site = site("ModelRequest_Loaded", 0x051E_7FF0, 0xeb58_01c6_687b_7170);
+    pub const MODEL_REQUEST_RELEASE: Site = site("ModelRequest_Release", 0x052D_56F0, 0x4c56_9e0a_fd77_3627);
+    pub const VEH_PARAMS_CTOR: Site = site("VehicleParams_Ctor", 0x0528_5AB0, 0x8f94_f362_1f12_8d96);
+    pub const VEH_FACTORY_QUEUE: Site = site("VehicleFactory_Queue", 0x0079_20B0, 0xf525_8471_bbc9_c6a7);
+    pub const VEH_PARAMS_SUB_DTOR: Site = site("VehicleParams_SubDtor", 0x0528_58D0, 0x65f2_cfa5_db06_1e5f);
+    pub const VEH_PARAMS_RELEASE: Site = site("VehicleParams_Release", 0x0522_4170, 0x09bd_d9c6_4ace_e367);
+    pub const GROUND_Z_XY: Site = site("GroundZ_XY", 0x00FD_BA70, 0x927b_4f4c_a7e8_375d);
+    pub const PLAYER_WORLD_POS: Site = site("Player_WorldPos", 0x04F9_3C60, 0xa820_4b8b_b8c4_bfa3);
+
+    // Weapons (XTrainerVI `add_weapon_item`, ReVIctory `give_weapon`; both
+    // GPL-3.0-or-later). `Inv_AddWeapon` begins as `SetWanted` does (the
+    // same hash): the hash says the build, not which function.
+    pub const INV_ADD_WEAPON: Site = site("Inv_AddWeapon", 0x02EE_4C60, 0x1127_5499_30d7_0a75);
+    pub const WEAPON_INFO_FIND: Site = site("WeaponInfo_Find", 0x0008_1790, 0x25e7_541a_a93d_da97);
+    pub const INV_CAN_ADD_WEAPON: Site = site("Inv_CanAddWeapon", 0x02EC_72C0, 0x0eed_3eed_2146_cfc1);
+    pub const ITEMDEF_FIND: Site = site("ItemDef_Find", 0x00B1_ED80, 0x0d72_d711_b5e1_ac31);
+
+    // To the map's waypoint (XTrainerVI `teleport_to_waypoint`, ReVIctory;
+    // both GPL-3.0-or-later). `Waypoint_GetMgr` is not called: it reads the
+    // waypoints' global, and so says where that is.
+    pub const WAYPOINT_MGR_READ: Site = site("Waypoint_GetMgr", 0x00D8_A760, 0xd8ed_d532_9653_69b3);
+    pub const HEIGHTMAP_HEIGHT: Site = site("HeightMap_GetHeight", 0x04E7_8810, 0xab54_1d7d_acbd_95c8);
+    pub const GROUND_Z_PROBE: Site = site("GetGroundZAndNormal", 0x019A_FE80, 0x8d60_9e71_6635_e8a0);
+    pub const COLLISION_REQUEST_AT: Site = site("RequestCollisionAt", 0x0446_BD00, 0xd8ab_066a_037e_0ce2);
+    pub const ENTITY_SET_POSITION: Site = site("Entity_SetPosition", 0x052A_E150, 0xfbcc_3e99_239a_ff6f);
+
+    // Skipping a cutscene (XTrainerVI `skip_cutscenes`, GPL-3.0-or-later).
+    // The two `_Read` are not called (they are the middle of a function):
+    // they read the scenes' global and its lock's, and so say where those are.
+    pub const ANIM_SCENE_CAN_SKIP: Site = site("AnimScene_CanSkipById", 0x0316_0340, 0x3a01_b59f_7e28_5260);
+    pub const ANIM_SCENE_SKIP: Site = site("AnimScene_TriggerSkipById", 0x0316_02A0, 0x0874_5dfd_5737_1b3e);
+    pub const READ_LOCK_ENTER: Site = site("ReadLock_Enter", 0x0034_7FD0, 0xdd38_f6b2_87d8_e7b2);
+    pub const READ_LOCK_LEAVE: Site = site("ReadLock_Leave", 0x002C_59F0, 0xffec_bc99_1aeb_6df8);
+    pub const ANIM_SCENE_MGR_READ: Site = site("AnimSceneMgr_Read", 0x0315_6012, 0x3468_1096_d60d_470d);
+    pub const ANIM_SCENE_MGR_LOCK_READ: Site = site("AnimSceneMgrLock_Read", 0x0315_6001, 0x6a12_56b7_3504_62c0);
+
+    // Vehicles (XTrainerVI `xtvi-layout/src/game.rs` and ReVIctory
+    // `title_cheats.rs`, GPL-3.0-or-later: each place is in both, and their
+    // first bytes in XTrainerVI are the user's copy's). Read on 2026-12-10.
+    /// The vehicles' own `SetPosition` (with who is in it): teleport in a vehicle.
+    pub const VEHICLE_SET_POSITION: Site = site("CVehicle_SetPosition", 0x01A5_7430, 0x682e_68f7_1747_c14e);
+    /// A health component, made where the entity has none (vehicles get one
+    /// at their first damage); and the one it has, looked up only.
+    pub const HEALTH_COMPONENT_CREATE: Site = site("GetOrCreateHealthComponent", 0x01A6_1C00, 0x15b0_2447_f237_53dc);
+    pub const HEALTH_COMPONENT: Site = site("HealthComponent", 0x0504_9640, 0x437b_1c60_995c_3285);
+    pub const PHYSICS_COMPONENT: Site = site("PhysicsComponent", 0x050B_B780, 0xa7ab_732b_5eba_130d);
+    pub const PHYSICS_SET_VELOCITY: Site = site("PhysComp_SetVelocity", 0x001E_3B80, 0x8d49_0231_2059_2332);
+    pub const CVEHICLE_SET_HEADING: Site = site("CVehicle_SetHeading", 0x05CA_E750, 0xa1d8_da38_1356_c46d);
+    pub const VEHICLE_PLACE_ON_GROUND: Site = site("Vehicle_PlaceOnGroundProperly", 0x01CC_8570, 0x901c_9d82_19cd_ab7d);
 }
 
 /// What a mod is: held on until switched off, or done once when asked.
@@ -72,38 +158,267 @@ pub enum Kind {
     Once,
 }
 
+/// The groups the tab shows the mods in, under the favourites ([`rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Player,
+    Police,
+    Vehicle,
+    Weapons,
+    World,
+    Time,
+}
+
+/// The groups in the tab's order.
+pub const GROUPS: [Group; 6] = [Group::Player, Group::Police, Group::Vehicle, Group::Weapons, Group::World, Group::Time];
+
+impl Group {
+    /// Its name's key in the locales.
+    pub fn key(self) -> &'static str {
+        match self {
+            Group::Player => "mods.group.player",
+            Group::Police => "mods.group.police",
+            Group::Vehicle => "mods.group.vehicle",
+            Group::Weapons => "mods.group.weapons",
+            Group::World => "mods.group.world",
+            Group::Time => "mods.group.time",
+        }
+    }
+}
+
 /// A mod: its key in the locales (`mods.<key>.label`, `mods.<key>.about`),
-/// what it is, and the functions it needs.
+/// its group, what it is, and the functions it needs.
 #[derive(Debug, Clone, Copy)]
 pub struct Mod {
     pub key: &'static str,
+    pub group: Group,
     pub kind: Kind,
     pub needs: &'static [Site],
 }
 
 use sites::*;
 
-/// The mods, in the menu's order.
+/// The mods: what the orders name by their place here ([`Order`]). The menu
+/// shows them by [`rows`].
 pub const MODS: &[Mod] = &[
     Mod {
         key: "heal",
+        group: Group::Player,
         kind: Kind::Once,
         needs: &[PED_REVIVE_DOWNED, PED_SET_DOWNED, PED_SET_HEALTH, PED_GET_MAX_HEALTH, PED_DEATH_STATE],
     },
-    Mod { key: "invincible", kind: Kind::Switch, needs: &[PED_SET_DAMAGE_MULTIPLIER, PED_COMPONENT_32] },
+    Mod { key: "invincible", group: Group::Player, kind: Kind::Switch, needs: &[PED_SET_DAMAGE_MULTIPLIER, PED_COMPONENT_32] },
     Mod {
         key: "infinite_ammo",
+        group: Group::Weapons,
         kind: Kind::Switch,
         needs: &[INV_SET_INFINITE_CLIP, INV_SET_INFINITE_AMMO, PED_COMPONENT_15, INVENTORY_GET],
     },
-    Mod { key: "infinite_stamina", kind: Kind::Switch, needs: &[PED_SET_CONFIG_FLAG] },
-    Mod { key: "fast_run", kind: Kind::Switch, needs: &[PED_COMPONENT_51] },
-    Mod { key: "clear_wanted", kind: Kind::Once, needs: &[SET_WANTED, WANTED_COMPONENT] },
-    Mod { key: "never_wanted", kind: Kind::Switch, needs: &[SET_WANTED, WANTED_COMPONENT, WANTED_SET_MAX_LEVEL] },
-    Mod { key: "next_time", kind: Kind::Once, needs: &[CLOCK_SET_TIME] },
-    Mod { key: "slow_motion", kind: Kind::Switch, needs: &[TIME_SCALE_SET] },
-    Mod { key: "repair_vehicle", kind: Kind::Once, needs: &[VEHICLE_REQUEST_FIX] },
+    Mod { key: "infinite_stamina", group: Group::Player, kind: Kind::Switch, needs: &[PED_SET_CONFIG_FLAG] },
+    Mod { key: "fast_run", group: Group::Player, kind: Kind::Switch, needs: &[PED_COMPONENT_51] },
+    Mod { key: "clear_wanted", group: Group::Police, kind: Kind::Once, needs: &[SET_WANTED, WANTED_COMPONENT] },
+    Mod { key: "never_wanted", group: Group::Police, kind: Kind::Switch, needs: &[SET_WANTED, WANTED_COMPONENT, WANTED_SET_MAX_LEVEL] },
+    Mod { key: "next_time", group: Group::Time, kind: Kind::Once, needs: &[CLOCK_SET_TIME] },
+    Mod { key: "slow_motion", group: Group::Time, kind: Kind::Switch, needs: &[TIME_SCALE_SET] },
+    Mod { key: "repair_vehicle", group: Group::Vehicle, kind: Kind::Once, needs: &[VEHICLE_REQUEST_FIX] },
+    // (the last is what lets the weather go again at "all off")
+    Mod {
+        key: "next_weather",
+        group: Group::World,
+        kind: Kind::Once,
+        needs: &[WEATHER_INDEX, WEATHER_RESET_FORCED, WEATHER_SET_NOW_PERSIST, WEATHER_CLEAR_PERSIST],
+    },
+    Mod { key: "natural_weather", group: Group::World, kind: Kind::Once, needs: &[WEATHER_CLEAR_PERSIST] },
+    Mod {
+        key: "no_traffic",
+        group: Group::World,
+        kind: Kind::Switch,
+        needs: &[
+            CMD_SET_TRAFFIC,
+            CMD_SET_TRAFFIC_ID,
+            CMD_SET_PARKED,
+            CMD_SET_PARKED_ID,
+            CMD_RESET_TRAFFIC,
+            CMD_RESET_TRAFFIC_ID,
+            CMD_RESET_PARKED,
+            CMD_RESET_PARKED_ID,
+        ],
+    },
+    Mod {
+        key: "clear_area",
+        group: Group::World,
+        kind: Kind::Once,
+        needs: &[
+            VEHICLE_DELETE,
+            PED_DELETE,
+            PED_CAN_BE_DELETED,
+            ENTITY_SCRIPT_OWNER,
+            VEHICLE_NONRANDOM_OCCUPANT,
+            PED_FROM_ID,
+            VEHICLE_FROM_ID,
+        ],
+    },
+    // (`VehicleFromEntityId` for the vehicles' pool, which is asked for room)
+    Mod {
+        key: "spawn_vehicle",
+        group: Group::Vehicle,
+        kind: Kind::Once,
+        needs: &[
+            MODEL_LOOKUP,
+            MODEL_REQUEST_BLOCKING,
+            MODEL_REQUEST_LOADED,
+            MODEL_REQUEST_RELEASE,
+            VEH_PARAMS_CTOR,
+            VEH_FACTORY_QUEUE,
+            VEH_PARAMS_SUB_DTOR,
+            VEH_PARAMS_RELEASE,
+            GROUND_Z_XY,
+            PLAYER_WORLD_POS,
+            VEHICLE_FROM_ID,
+        ],
+    },
+    Mod {
+        key: "give_weapons",
+        group: Group::Weapons,
+        kind: Kind::Once,
+        needs: &[INVENTORY_GET, ITEMDEF_FIND, WEAPON_INFO_FIND, INV_CAN_ADD_WEAPON, INV_ADD_WEAPON],
+    },
+    Mod {
+        key: "teleport_waypoint",
+        group: Group::Player,
+        kind: Kind::Once,
+        needs: &[WAYPOINT_MGR_READ, HEIGHTMAP_HEIGHT, GROUND_Z_PROBE, COLLISION_REQUEST_AT, ENTITY_SET_POSITION],
+    },
+    Mod {
+        key: "skip_cutscene",
+        group: Group::World,
+        kind: Kind::Once,
+        needs: &[
+            ANIM_SCENE_CAN_SKIP,
+            ANIM_SCENE_SKIP,
+            READ_LOCK_ENTER,
+            READ_LOCK_LEAVE,
+            ANIM_SCENE_MGR_READ,
+            ANIM_SCENE_MGR_LOCK_READ,
+        ],
+    },
+    // Added on 2026-12-10 (FAVELA): what the favourites ask for, and the car.
+    Mod {
+        key: "infinite_health",
+        group: Group::Player,
+        kind: Kind::Switch,
+        needs: &[PED_SET_HEALTH, PED_GET_MAX_HEALTH, PED_DEATH_STATE],
+    },
+    Mod { key: "wanted_up", group: Group::Police, kind: Kind::Once, needs: &[SET_WANTED, WANTED_COMPONENT] },
+    Mod { key: "wanted_down", group: Group::Police, kind: Kind::Once, needs: &[SET_WANTED, WANTED_COMPONENT] },
+    Mod { key: "vehicle_god", group: Group::Vehicle, kind: Kind::Switch, needs: &[HEALTH_COMPONENT_CREATE, HEALTH_COMPONENT] },
+    Mod { key: "vehicle_boost", group: Group::Vehicle, kind: Kind::Once, needs: &[PHYSICS_COMPONENT, PHYSICS_SET_VELOCITY] },
+    Mod { key: "flip_vehicle", group: Group::Vehicle, kind: Kind::Once, needs: &[CVEHICLE_SET_HEADING, VEHICLE_PLACE_ON_GROUND] },
 ];
+
+/// The mods kept on top of the tab until the player chooses others (the
+/// settings file's `mods_favorites`): the most asked for, the police, god
+/// mode, health, the car.
+pub const DEFAULT_FAVORITES: &[&str] =
+    &["invincible", "infinite_health", "heal", "never_wanted", "clear_wanted", "repair_vehicle", "infinite_ammo", "teleport_waypoint", "spawn_vehicle"];
+
+/// The place in [`MODS`] of the mod `key`.
+pub fn index_of(key: &str) -> Option<usize> {
+    MODS.iter().position(|m| m.key == key)
+}
+
+pub fn default_favorites() -> Vec<usize> {
+    DEFAULT_FAVORITES.iter().filter_map(|k| index_of(k)).collect()
+}
+
+/// The favourites as the settings file has them: `default`, `off` (none),
+/// or mods' keys joined with `,`, in their order. A key no mod has is left
+/// out, and a mod named twice is there once.
+pub fn parse_favorites(text: &str) -> Vec<usize> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("default") {
+        return default_favorites();
+    }
+    let mut favorites = Vec::new();
+    for key in text.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+        if let Some(i) = index_of(key)
+            && !favorites.contains(&i)
+        {
+            favorites.push(i);
+        }
+    }
+    favorites
+}
+
+/// The favourites as the settings file writes them: `default` while they
+/// are the default ones, `off` with none.
+pub fn favorites_text(favorites: &[usize]) -> String {
+    if favorites == default_favorites().as_slice() {
+        return "default".to_owned();
+    }
+    if favorites.is_empty() {
+        return "off".to_owned();
+    }
+    favorites.iter().filter_map(|&i| MODS.get(i)).map(|m| m.key).collect::<Vec<_>>().join(", ")
+}
+
+/// Mod `i` pinned to the favourites (last of them), or taken out: whether
+/// it is pinned now.
+pub fn toggle_favorite(favorites: &mut Vec<usize>, i: usize) -> bool {
+    if let Some(at) = favorites.iter().position(|&f| f == i) {
+        favorites.remove(at);
+        false
+    } else {
+        favorites.push(i);
+        true
+    }
+}
+
+/// A row of the mods' tab: a group's name (its locales' key), or a mod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Header(&'static str),
+    Mod(usize),
+}
+
+/// The tab's rows: the favourites first, in their order, under their name;
+/// then every other mod under its group's, in [`GROUPS`]' order. A mod is
+/// shown once; an empty group is not shown.
+pub fn rows(favorites: &[usize]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let pinned: Vec<usize> = favorites.iter().copied().filter(|&i| i < MODS.len()).collect();
+    if !pinned.is_empty() {
+        rows.push(Row::Header("mods.group.favorites"));
+        rows.extend(pinned.iter().map(|&i| Row::Mod(i)));
+    }
+    for group in GROUPS {
+        let rest: Vec<usize> = (0..MODS.len()).filter(|i| MODS[*i].group == group && !pinned.contains(i)).collect();
+        if !rest.is_empty() {
+            rows.push(Row::Header(group.key()));
+            rows.extend(rest.into_iter().map(Row::Mod));
+        }
+    }
+    rows
+}
+
+/// The row of a mod after `at` (`down`) or before it, round, past the
+/// groups' names; `at` where no row is a mod.
+pub fn next_mod_row(rows: &[Row], at: usize, down: bool) -> usize {
+    let n = rows.len();
+    (1..=n)
+        .map(|k| if down { (at + k) % n } else { (at % n.max(1) + 2 * n - k) % n })
+        .find(|&r| matches!(rows[r], Row::Mod(_)))
+        .unwrap_or(at)
+}
+
+/// The cursor `at` on a mod's row: itself, or the next mod's below it.
+pub fn mod_row(rows: &[Row], at: usize) -> usize {
+    let at = at.min(rows.len().saturating_sub(1));
+    match rows.get(at) {
+        Some(Row::Mod(_)) | None => at,
+        Some(Row::Header(_)) => next_mod_row(rows, at, true),
+    }
+}
 
 /// Whether a mod can be used, and why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +441,10 @@ pub enum Order {
     Set(usize, bool),
     /// Mod `0` once.
     Do(usize),
+    /// What a deed left held or under way is let go (a weather held, a
+    /// vehicle still loading, a teleport waiting for its ground): the menu's
+    /// "all off".
+    LetGo,
 }
 
 /// Reads title memory; false when it is not readable.
@@ -297,7 +616,7 @@ pub struct Shown {
     pub state: State,
 }
 
-/// The mods as they stand, in the menu's order.
+/// The mods as they stand, by their place in [`MODS`].
 pub fn shown() -> Vec<Shown> {
     let mut guard = mods();
     let m = looked(&mut guard);
@@ -333,23 +652,29 @@ fn press_in(m: &mut Mods, i: usize, on: bool, wired: bool) -> Result<Order, Stat
     Ok(order)
 }
 
-/// Every switch off, each with its order: the menu's "all off", and the end
-/// of a run.
+/// Every switch off, each with its order, and what the deeds left held let
+/// go ([`Order::LetGo`]): the menu's "all off", and the end of a run. How
+/// many switches went off.
 pub fn all_off() -> usize {
     let mut guard = mods();
     let m = looked(&mut guard);
-    let n = all_off_in(m);
+    let n = all_off_in(m, WIRED.load(Ordering::Acquire));
     tell(m);
     n
 }
 
-fn all_off_in(m: &mut Mods) -> usize {
+/// (`wired`: something takes the orders; with nothing to take it, the order
+/// to let go is not given, as no deed was done either.)
+fn all_off_in(m: &mut Mods, wired: bool) -> usize {
     let mut n = 0;
     for i in 0..m.on.len() {
         if std::mem::take(&mut m.on[i]) {
             m.orders.push(Order::Set(i, false));
             n += 1;
         }
+    }
+    if wired && !m.orders.contains(&Order::LetGo) {
+        m.orders.push(Order::LetGo);
     }
     n
 }
@@ -419,6 +744,16 @@ mod tests {
             for s in m.needs {
                 assert!(s.rva != 0 && s.hash != 0, "{} of {}", s.name, m.key);
             }
+            // A script command is told by two places: its handler, and where in it it loads its own name.
+            for s in m.needs.iter().filter(|s| (s.name.starts_with("SET_") || s.name.starts_with("RESET_")) && !s.name.ends_with("_ID")) {
+                let id = format!("{}_ID", s.name);
+                assert!(
+                    m.needs.iter().any(|n| n.name == id && n.rva > s.rva && n.rva - s.rva < 0x100),
+                    "{} of {} has no {id}",
+                    s.name,
+                    m.key
+                );
+            }
             for part in ["label", "about"] {
                 let key = format!("mods.{}.{part}", m.key);
                 assert!(larp_core::i18n::lookup(&key).is_some(), "{key} has no text");
@@ -457,15 +792,97 @@ mod tests {
         // All off: one order for each switch that was on.
         assert_eq!(press_in(&mut m, switch, true, true), Ok(Order::Set(switch, true)));
         m.orders.clear();
-        assert_eq!(all_off_in(&mut m), 1);
+        assert_eq!(all_off_in(&mut m, false), 1);
         assert_eq!(m.orders, [Order::Set(switch, false)]);
         assert!(m.on.iter().all(|on| !on));
+        // With something to take the orders, what the deeds left held is let go too: once, however often asked.
+        assert_eq!(all_off_in(&mut m, true), 0);
+        assert_eq!(all_off_in(&mut m, true), 0);
+        assert_eq!(m.orders, [Order::Set(switch, false), Order::LetGo]);
+        undo_in(&mut m, &[Order::LetGo]);
+        assert!(m.on.iter().all(|on| !on));
+        m.orders.clear();
         // A mod that is not there.
         assert_eq!(press_in(&mut m, MODS.len(), true, true), Err(State::Off));
         // An order that could not be carried out: the switch is as before it.
         assert_eq!(press_in(&mut m, switch, true, true), Ok(Order::Set(switch, true)));
         undo_in(&mut m, &[Order::Set(switch, true), Order::Do(once), Order::Set(MODS.len(), true)]);
         assert!(!m.on[switch]);
+    }
+
+    #[test]
+    fn the_tab_shows_the_favourites_first_then_every_other_mod_once_by_group() {
+        let favorites = default_favorites();
+        assert_eq!(favorites.len(), DEFAULT_FAVORITES.len(), "a default favourite is no mod");
+        let rows = rows(&favorites);
+        assert_eq!(rows[0], Row::Header("mods.group.favorites"));
+        let mods: Vec<usize> = rows.iter().filter_map(|r| if let Row::Mod(i) = r { Some(*i) } else { None }).collect();
+        // The favourites on top, in their order; then each other mod once.
+        assert_eq!(&mods[..favorites.len()], favorites.as_slice());
+        let mut sorted = mods.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..MODS.len()).collect::<Vec<_>>());
+        // A group's name stands over its mods only, and none is empty.
+        for (at, row) in rows.iter().enumerate() {
+            if let Row::Header(key) = row {
+                assert!(matches!(rows.get(at + 1), Some(Row::Mod(_))), "{key} is empty");
+                assert!(larp_core::i18n::lookup(key).is_some(), "{key} has no text");
+            }
+        }
+        for g in GROUPS {
+            assert!(larp_core::i18n::lookup(g.key()).is_some(), "{} has no text", g.key());
+        }
+        // No favourites: no such name either.
+        assert!(!rows_have_header(&super::rows(&[]), "mods.group.favorites"));
+        assert_eq!(super::rows(&[]).iter().filter(|r| matches!(r, Row::Mod(_))).count(), MODS.len());
+    }
+
+    fn rows_have_header(rows: &[Row], key: &'static str) -> bool {
+        rows.iter().any(|r| *r == Row::Header(key))
+    }
+
+    #[test]
+    fn the_cursor_stops_on_mods_only_and_goes_round() {
+        let rows = rows(&default_favorites());
+        let first = mod_row(&rows, 0);
+        assert_eq!(first, 1);
+        let mut at = first;
+        let mut seen = 0;
+        for _ in 0..rows.len() * 2 {
+            at = next_mod_row(&rows, at, true);
+            assert!(matches!(rows[at], Row::Mod(_)));
+            seen += 1;
+        }
+        assert!(seen > 0);
+        // Up from the first mod: the last row, round.
+        assert_eq!(next_mod_row(&rows, first, false), rows.len() - 1);
+        // Down from the last favourite: past the next group's name.
+        let last_favourite = DEFAULT_FAVORITES.len();
+        assert_eq!(next_mod_row(&rows, last_favourite, true), last_favourite + 2);
+        // Past the end, or on a name: the next mod.
+        assert!(matches!(rows[mod_row(&rows, 999)], Row::Mod(_)));
+        assert_eq!(next_mod_row(&[], 0, true), 0);
+        assert_eq!(mod_row(&[], 3), 0);
+    }
+
+    #[test]
+    fn the_favourites_are_written_and_read_back() {
+        assert_eq!(parse_favorites("default"), default_favorites());
+        assert_eq!(favorites_text(&default_favorites()), "default");
+        assert_eq!(parse_favorites("off"), Vec::<usize>::new());
+        assert_eq!(favorites_text(&[]), "off");
+        let heal = index_of("heal").unwrap();
+        let ammo = index_of("infinite_ammo").unwrap();
+        // Unknown keys are left out, a key twice is there once, the order is kept.
+        assert_eq!(parse_favorites(" infinite_ammo, jetpack ,heal,infinite_ammo"), [ammo, heal]);
+        assert_eq!(favorites_text(&[ammo, heal]), "infinite_ammo, heal");
+        assert_eq!(parse_favorites(&favorites_text(&[ammo, heal])), [ammo, heal]);
+        // Pinned last, taken out where it was.
+        let mut f = vec![heal];
+        assert!(toggle_favorite(&mut f, ammo));
+        assert_eq!(f, [heal, ammo]);
+        assert!(!toggle_favorite(&mut f, heal));
+        assert_eq!(f, [ammo]);
     }
 
     #[test]

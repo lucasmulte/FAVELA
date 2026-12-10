@@ -23,6 +23,23 @@
 //! `LARP_SPLASH=0` leaves it out. `LARP_SPLASH_IMAGE` names the picture, a PNG
 //! read when the screen opens; none is part of this repository or program.
 //!
+//! The screen is light on the PC while it is up (10/12/2026: with it in
+//! front the desktop and the mouse felt slow, minimized they did not): it
+//! is painted again only when what it shows changes ([`repaint_due`]), and
+//! then only the band of the text and the bar ([`band`]); it is a layered
+//! window only while it fades in and from the moment it leaves
+//! (`LARP_SPLASH_LAYERED=keep`: throughout, as before); the title's keys
+//! are not read while it covers the game (`larp-hle`'s `gameinput`); and with `LARP_SPLASH_HEADROOM` the pipeline
+//! workers leave the fastest cores to the PC while it is in front. The log
+//! says what is in front when that changes, with the pipelines made a
+//! second until then, and at the end what painting it cost.
+//!
+//! To the user it is one window: the screen has the game's icon
+//! (`crate::icon`), and the taskbar has one button at any time ([`Buttons`]):
+//! the screen's while it covers the game, with the game's name once its
+//! window has one, the game's windows' taken away meanwhile; when the game is
+//! shown they get theirs back and the screen's goes.
+//!
 //! Adapted from the screen of our engine before this one (its `preload.rs`, of
 //! 02/12/2026), GPL-3.0-or-later as this repository.
 
@@ -73,6 +90,126 @@ static LAST_SEEN: AtomicIsize = AtomicIsize::new(0);
 static SAMPLES: Mutex<VecDeque<(Instant, u64)>> = Mutex::new(VecDeque::new());
 /// The menu's hint starts once, when the title first has its input.
 static HINT_ONCE: Once = Once::new();
+/// The taskbar's buttons while the screen is up (see [`Buttons`]).
+static BUTTONS: Mutex<Buttons> = Mutex::new(Buttons::new());
+/// A window of the title's was hidden since the last tick: its button is
+/// taken at the next.
+static BUTTONS_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// How soon the game's windows' buttons are taken again after one of them
+/// came or was put in front (the taskbar adds a button when a window is
+/// shown or activated, a little after), and how often in any case while the
+/// screen covers the game.
+const BUTTON_AGAIN: Duration = Duration::from_millis(300);
+const BUTTON_EVERY: Duration = Duration::from_millis(1500);
+
+/// Which of our windows has the taskbar's button: one at any time. While the
+/// screen covers the game it is the screen's: the screen is what is seen, it
+/// has the game's icon, and clicking it or choosing it with Alt+Tab brings
+/// it; the game's windows, cloaked under it, have theirs taken away (they
+/// are shown and activated as the title wants, and the taskbar would give
+/// them one; a cloaked window's button brings nothing to see). When the game
+/// is shown they get theirs back and the screen's goes. Only what to do is
+/// decided here; the screen's thread does it (`screen::buttons`, [`reveal`]).
+#[derive(Debug)]
+struct Buttons {
+    /// The game's windows whose button was taken.
+    taken: Vec<isize>,
+    /// When they were last taken.
+    last: Option<Instant>,
+    /// When to take them again, soon after one came or was put in front.
+    again: Option<Instant>,
+    /// The window in front at the last tick.
+    front: isize,
+    /// The name on the screen's button (the game's window's).
+    name: String,
+    /// Given back: the game is shown, nothing more is taken.
+    given_back: bool,
+}
+
+/// What the screen's thread does at a tick for the taskbar.
+#[derive(Debug, Default, PartialEq)]
+struct ButtonWork {
+    /// The game's windows whose button to take away now.
+    take: Vec<isize>,
+    /// The game's window was just put in front: the screen goes above it
+    /// (not activated), so that it stays what is seen and clicked.
+    raise: bool,
+}
+
+impl Buttons {
+    const fn new() -> Buttons {
+        Buttons { taken: Vec::new(), last: None, again: None, front: 0, name: String::new(), given_back: false }
+    }
+
+    /// A tick at `now` while the screen covers `hidden` (the game's windows):
+    /// `asked` when one was hidden since the last; `front` the window in
+    /// front (0: none).
+    fn tick(&mut self, now: Instant, hidden: &[isize], asked: bool, front: isize) -> ButtonWork {
+        let mut work = ButtonWork::default();
+        if self.given_back {
+            return work;
+        }
+        let came_front = front != 0 && front != self.front && hidden.contains(&front);
+        self.front = front;
+        work.raise = came_front;
+        // A window not taken yet (new, or one that was just shown) goes at once too.
+        let fresh = asked || came_front || hidden.iter().any(|w| !self.taken.contains(w));
+        if fresh {
+            self.again = Some(now + BUTTON_AGAIN);
+        }
+        let again = !fresh && self.again.is_some_and(|at| now >= at);
+        if again {
+            self.again = None;
+        }
+        let due = fresh || again || self.last.is_none_or(|at| now.duration_since(at) >= BUTTON_EVERY);
+        if due && !hidden.is_empty() {
+            self.last = Some(now);
+            for &window in hidden {
+                if !self.taken.contains(&window) {
+                    self.taken.push(window);
+                }
+            }
+            work.take = hidden.to_vec();
+        }
+        work
+    }
+
+    /// The name for the screen's button from `text`, the game's window's
+    /// (without the rates `host` adds to it), if it is to take it: not empty,
+    /// and not the one it has.
+    fn named(&mut self, text: String) -> Option<String> {
+        let name = text.split(" | larp ").next().unwrap_or_default().trim_end();
+        if name.trim().is_empty() || name == self.name {
+            return None;
+        }
+        self.name = name.to_owned();
+        Some(self.name.clone())
+    }
+
+    /// The game is shown: the windows whose button to give back (after which
+    /// the screen's goes), once; `None` when that was done.
+    fn give_back(&mut self) -> Option<Vec<isize>> {
+        if self.given_back {
+            return None;
+        }
+        self.given_back = true;
+        Some(std::mem::take(&mut self.taken))
+    }
+}
+
+/// `WS_EX_TOOLWINDOW` and `WS_EX_APPWINDOW`, for [`has_button`].
+const TOOL_WINDOW: u32 = 0x0000_0080;
+const APP_WINDOW: u32 = 0x0004_0000;
+
+/// Whether the taskbar gives a window a button by itself: shown (a cloaked
+/// window still is), and either asking for one (`WS_EX_APPWINDOW`) or with
+/// no owner and not a tool window. Only such windows of the game's have
+/// their button taken and given back: `ITaskbarList::AddTab` would give any
+/// other a button it never had.
+fn has_button(visible: bool, owned: bool, ex_style: u32) -> bool {
+    visible && ((ex_style & APP_WINDOW) != 0 || (!owned && (ex_style & TOOL_WINDOW) == 0))
+}
 
 /// When the title got its input in this part.
 fn ready_at() -> Option<Instant> {
@@ -97,25 +234,36 @@ pub fn open() {
 /// right, bottom) or as the small window in the middle; whether it is there.
 fn open_screen(over: Option<[i32; 4]>) -> bool {
     let (tell, told) = std::sync::mpsc::channel();
+    // This screen's buttons start afresh (the screen's own is its only one).
+    *BUTTONS.lock().unwrap_or_else(|e| e.into_inner()) = Buttons::new();
+    BUTTONS_ASKED.store(false, Ordering::Release);
     let spawned = std::thread::Builder::new().name("larp-splash".into()).spawn(move || {
-        // The game is shown however this thread ends.
-        struct Shown;
-        impl Drop for Shown {
-            fn drop(&mut self) {
-                SCREEN.store(0, Ordering::Release);
-                reveal();
+        // The taskbar's buttons are put right from this thread only.
+        taskbar::here();
+        {
+            // The game is shown however this thread ends (its windows' buttons given back).
+            struct Shown;
+            impl Drop for Shown {
+                fn drop(&mut self) {
+                    SCREEN.store(0, Ordering::Release);
+                    crate::pipeline::leave_cores(false, 0);
+                    reveal();
+                    // FAVELA: the game's window in its display mode, in front (`crate::display_mode`).
+                    crate::display_mode::revealed();
+                }
+            }
+            let _shown = Shown;
+            let made = screen::make(over);
+            if made {
+                *HIDDEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+                COVERING.store(true, Ordering::Release);
+            }
+            let _ = tell.send(made);
+            if made {
+                screen::pump();
             }
         }
-        let _shown = Shown;
-        let made = screen::make(over);
-        if made {
-            *HIDDEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-            COVERING.store(true, Ordering::Release);
-        }
-        let _ = tell.send(made);
-        if made {
-            screen::pump();
-        }
+        taskbar::end();
     });
     spawned.is_ok() && told.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
 }
@@ -144,6 +292,8 @@ pub fn hide(window: isize) {
         && cloak(window, true)
     {
         list.push(window);
+        // Its taskbar button goes at the screen's next tick (`Buttons`).
+        BUTTONS_ASKED.store(true, Ordering::Release);
     }
 }
 
@@ -158,12 +308,25 @@ fn remember(window: isize) {
     }
 }
 
-/// Shows the title's windows, and hides none from now on.
+/// Shows the title's windows, and hides none from now on. On the screen's
+/// thread (its every caller): the game's windows get their taskbar button
+/// back, and the screen's goes, so that there is still one.
 pub(crate) fn reveal() {
     let hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).take();
     COVERING.store(false, Ordering::Release);
     for window in hidden.into_iter().flatten() {
         cloak(window, false);
+    }
+    let back = BUTTONS.lock().unwrap_or_else(|e| e.into_inner()).give_back();
+    if let Some(back) = back {
+        // Only those that would have one by themselves now (one gone, hidden
+        // since, or its handle another process's would get a stray button).
+        let given = back.iter().filter(|&&window| screen::on_taskbar(window) && taskbar::give(window)).count();
+        let screen = SCREEN.load(Ordering::Acquire);
+        let screens_gone = screen != 0 && taskbar::take(screen);
+        if !back.is_empty() || screen != 0 {
+            tracing::info!(taken = back.len(), given, screens_gone, "splash: the game's windows have their taskbar button again; the screen's goes");
+        }
     }
 }
 
@@ -336,13 +499,231 @@ fn says_elapsed(seconds: u64) -> String {
     larp_core::i18n::format("splash.elapsed", &[&format!("{}:{:02}", seconds / 60, seconds % 60)])
 }
 
-/// What the screen says: what is being done, and the count (empty when there
-/// is none).
-fn status() -> (&'static str, String) {
+/// What the screen shows at a moment: what is being done, the count, the
+/// bar, the times and Esc. The screen is painted again only when this
+/// changes, or while its bar moves ([`repaint_due`]).
+#[derive(Debug, Clone, PartialEq)]
+struct View {
+    said: &'static str,
+    /// Empty when there is no count.
+    count: String,
+    bar: Bar,
+    /// The time left and the time gone by: none once the title has its
+    /// input, or before there is a count.
+    times: Option<String>,
+    /// What Esc does: none once the title has its input.
+    skip: Option<&'static str>,
+}
+
+/// The screen's bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Bar {
+    /// Made of total (all of it with no total, once the title has its input).
+    Share(u64, u64),
+    /// Before there is a count: a piece that moves, where it is now.
+    Moving(f32),
+}
+
+/// What the screen shows now, in the part that began at `opened`.
+fn view(opened: Instant) -> View {
     let (made, total) = (MADE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed));
-    let key = status_key(ready_at().is_some(), PART.load(Ordering::Relaxed), COLD.load(Ordering::Relaxed), total);
+    let ready = ready_at().is_some();
+    let part = PART.load(Ordering::Relaxed);
+    let key = status_key(ready, part, COLD.load(Ordering::Relaxed), total);
     let count = if total == 0 { String::new() } else { format!("{} / {}", thousands(made), thousands(total)) };
-    (larp_core::i18n::text(key), count)
+    let bar = if ready || total != 0 {
+        Bar::Share(made, total)
+    } else {
+        Bar::Moving((opened.elapsed().as_secs_f32() * 0.7).fract() * 1.3 - 0.3)
+    };
+    let times = (!ready && total != 0).then(|| {
+        let left = LEFT_S.load(Ordering::Relaxed);
+        format!("{} · {}", says_left((left != u64::MAX).then_some(left)), says_elapsed(opened.elapsed().as_secs()))
+    });
+    let skip = (!ready).then(|| larp_core::i18n::text(if part == 2 { "splash.skip_part2" } else { "splash.skip" }));
+    View { said: larp_core::i18n::text(key), count, bar, times, skip }
+}
+
+/// The shortest time between two paints of the screen: about 30 a second
+/// at most, as before, for the bar that moves.
+const PAINT_GAP: Duration = Duration::from_millis(30);
+
+/// Whether the screen is painted again `since` its last paint, which
+/// showed `last` (none: not painted yet): when what it shows (`now`)
+/// changed, or its bar moves; never sooner than [`PAINT_GAP`]. With a
+/// count, that is a few times a second (the count comes four times a
+/// second, the time gone by once), not 30.
+fn repaint_due(last: Option<&View>, now: &View, since: Duration) -> bool {
+    since >= PAINT_GAP && (matches!(now.bar, Bar::Moving(_)) || last.is_none_or(|last| last != now))
+}
+
+/// The part of a `width` by `height` screen that changes as it loads (left,
+/// top, right, bottom), inside it: the text's line, the bar and the line
+/// of the times and Esc (`screen::draw`: 402 to 467 high, 32 to 448 wide
+/// in its square of `BASE`), with two pixels more round it for the bar's
+/// soft edge. Only that is painted again; the rest is the background.
+fn band(width: i32, height: i32) -> [i32; 4] {
+    const MARGIN: i32 = 2;
+    let unit = width.min(height) as f32 / screen::BASE;
+    let (ox, oy) = ((width as f32 - screen::BASE * unit) * 0.5, (height as f32 - screen::BASE * unit) * 0.5);
+    let r = [
+        (ox + 32.0 * unit).floor() as i32 - MARGIN,
+        (oy + 402.0 * unit).floor() as i32 - MARGIN,
+        (ox + 448.0 * unit).ceil() as i32 + MARGIN,
+        (oy + 467.0 * unit).ceil() as i32 + MARGIN,
+    ];
+    inside(r, width, height)
+}
+
+/// `r` cut to a `width` by `height` window.
+fn inside([l, t, r, b]: [i32; 4], width: i32, height: i32) -> [i32; 4] {
+    let (l, t) = (l.clamp(0, width), t.clamp(0, height));
+    [l, t, r.clamp(l, width), b.clamp(t, height)]
+}
+
+/// What a paint asked for `paint` (the system's rectangle; empty: none)
+/// draws again of a `width` by `height` screen: that and the band
+/// ([`band`]) together, so that the text and the bar are always drawn
+/// whole over their background, never over themselves.
+fn repainted(paint: [i32; 4], width: i32, height: i32) -> [i32; 4] {
+    let band = band(width, height);
+    let paint = inside(paint, width, height);
+    if paint[2] <= paint[0] || paint[3] <= paint[1] {
+        return band;
+    }
+    [paint[0].min(band[0]), paint[1].min(band[1]), paint[2].max(band[2]), paint[3].max(band[3])]
+}
+
+/// What the screen cost to paint in one opening, said in the log when it
+/// ends (`screen::window_proc`, `WM_DESTROY`).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct PaintCost {
+    /// Paints of the screen, of which `whole` were of all of it (the first,
+    /// the system's, a new size) and `grown` while it grows over the game.
+    paints: u64,
+    whole: u64,
+    grown: u64,
+    /// Time in them, and pixels drawn.
+    nanos: u64,
+    pixels: u64,
+}
+
+impl PaintCost {
+    fn note(&mut self, took: Duration, pixels: u64, whole: bool, grown: bool) {
+        self.paints += 1;
+        self.whole += u64::from(whole);
+        self.grown += u64::from(grown);
+        self.nanos = self.nanos.saturating_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
+        self.pixels = self.pixels.saturating_add(pixels);
+    }
+
+    /// Milliseconds a paint took on average.
+    fn average_ms(&self) -> f64 {
+        if self.paints == 0 { 0.0 } else { self.nanos as f64 / 1e6 / self.paints as f64 }
+    }
+
+    /// Paints a second over `open`.
+    fn per_second(&self, open: Duration) -> f64 {
+        let s = open.as_secs_f64();
+        if s <= 0.0 { 0.0 } else { self.paints as f64 / s }
+    }
+}
+
+/// `LARP_SPLASH_LAYERED=keep` keeps the screen a layered window throughout,
+/// as it was before 10/12/2026; else it is one only while it fades in and
+/// from the moment it leaves (grows and fades out) (`screen::tick`).
+fn keep_layered() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| parse_keep_layered(std::env::var("LARP_SPLASH_LAYERED").ok().as_deref()))
+}
+
+fn parse_keep_layered(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "keep" | "1" | "on" | "always"))
+}
+
+/// Which window is in front, as the log says it (`screen::watch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Front {
+    /// None.
+    Nothing,
+    /// The screen.
+    Screen,
+    /// Another window of this process: the game's, hidden under the screen.
+    Game,
+    /// Another program's.
+    Other,
+}
+
+/// Where the screen is, for the log: what is in front and whether the
+/// screen is minimized. Each change says how fast pipelines were made in
+/// the state before, to tell what being in front costs the load.
+#[derive(Debug)]
+struct Watch {
+    state: Option<(Front, bool)>,
+    since: Option<Instant>,
+    made_then: u64,
+    /// Changes said so far (a few dozen at most: [`Watch::MOST`]).
+    said: u32,
+}
+
+/// One change of [`Watch`], to say.
+#[derive(Debug, PartialEq)]
+struct Change {
+    front: Front,
+    minimized: bool,
+    /// The state before, how long it lasted and the pipelines made in it.
+    before: Option<(Front, bool, Duration, u64)>,
+}
+
+impl Watch {
+    const MOST: u32 = 40;
+
+    const fn new() -> Watch {
+        Watch { state: None, since: None, made_then: 0, said: 0 }
+    }
+
+    /// At `now`, with `front` in front, the screen `minimized` or not and
+    /// `made` pipelines made: the change to say, if there is one.
+    fn look(&mut self, now: Instant, front: Front, minimized: bool, made: u64) -> Option<Change> {
+        if self.state == Some((front, minimized)) {
+            return None;
+        }
+        let before = match (self.state, self.since) {
+            (Some((f, m)), Some(since)) => Some((f, m, now.saturating_duration_since(since), made.saturating_sub(self.made_then))),
+            _ => None,
+        };
+        self.state = Some((front, minimized));
+        self.since = Some(now);
+        self.made_then = made;
+        (self.said < Self::MOST).then(|| {
+            self.said += 1;
+            Change { front, minimized, before }
+        })
+    }
+}
+
+/// `LARP_SPLASH_HEADROOM`: while the screen is in front and covers the game,
+/// the pipeline workers leave this many of the fastest cores to the rest of
+/// the PC (the desktop, the mouse); 0 (the default) leaves none.
+/// `on` is 2, and never more than 2 (the pipeline workers bound it again
+/// to the processor: none on one of 4 to 7 cores, `make::headroom_sets`).
+fn headroom_cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        let cores = parse_headroom(std::env::var("LARP_SPLASH_HEADROOM").ok().as_deref());
+        if cores != 0 {
+            tracing::info!(cores, "splash: the pipeline workers leave cores to the PC while the screen is in front (LARP_SPLASH_HEADROOM)");
+        }
+        cores
+    })
+}
+
+fn parse_headroom(value: Option<&str>) -> usize {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "no") => 0,
+        Some("on" | "yes") => 2,
+        Some(n) => n.parse::<usize>().map_or(0, |n| n.min(2)),
+    }
 }
 
 /// The screen's side at `dpi` dots per inch: 480 at 96 (720 at 144, 960 at
@@ -401,7 +782,7 @@ mod screen {
     const TIMER: usize = 1;
     const ESCAPE: i32 = 0x1b;
     /// The screen is laid out in a square of this side, then scaled.
-    const BASE: f32 = 480.0;
+    pub(super) const BASE: f32 = 480.0;
 
     /// The launcher's colours.
     mod tint {
@@ -474,6 +855,27 @@ mod screen {
     pub(super) fn exists(window: isize) -> bool {
         // SAFETY: a plain query of a handle (one that is gone is refused).
         unsafe { IsWindow(Some(HWND(window as *mut _))) }.as_bool()
+    }
+
+    /// Whether `window` is one of this process's that the taskbar gives a
+    /// button by itself (`super::has_button`).
+    pub(super) fn on_taskbar(window: isize) -> bool {
+        if window == 0 || !exists(window) {
+            return false;
+        }
+        let hwnd = HWND(window as *mut _);
+        let mut process = 0;
+        // SAFETY: plain queries of a handle (one that is gone is refused); no
+        // message is sent to its thread.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut process));
+            if process != windows::Win32::System::Threading::GetCurrentProcessId() {
+                return false;
+            }
+            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null());
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            super::has_button(IsWindowVisible(hwnd).as_bool(), owned, ex_style)
+        }
     }
 
     /// The rectangle of `window` if it has one that is seen; else the
@@ -646,6 +1048,16 @@ mod screen {
         /// The screen is over the game's own window (the second part): it
         /// fades where it is, it does not grow.
         over_game: bool,
+        /// What the last paint showed: the next is only for a change
+        /// (`super::repaint_due`).
+        shown: Option<super::View>,
+        /// What its paints cost, said at its end.
+        cost: super::PaintCost,
+        /// Whether the window is layered now: only while it fades
+        /// (`super::keep_layered`).
+        layered: bool,
+        /// What is in front, for the log.
+        watch: super::Watch,
     }
 
     thread_local! {
@@ -696,13 +1108,19 @@ mod screen {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             let Ok(instance) = GetModuleHandleW(None) else { return false };
             let instance: HINSTANCE = instance.into();
+            // The game's own icon (`crate::icon`: its folder is known before the screen opens).
+            let icons = crate::icon::handles();
             let class = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 hCursor: LoadCursorW(None, IDC_APPSTARTING).unwrap_or_default(),
-                // (the program's own icon, if it has one)
-                hIcon: LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
+                // (else the program's own icon, if it has one)
+                hIcon: match icons {
+                    Some((big, _)) => HICON(big as *mut _),
+                    None => LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
+                },
+                hIconSm: icons.map(|(_, small)| HICON(small as *mut _)).unwrap_or_default(),
                 lpszClassName: CLASS,
                 ..Default::default()
             };
@@ -732,6 +1150,10 @@ mod screen {
                     painted: now,
                     leaving: None,
                     over_game: over.is_some(),
+                    shown: None,
+                    cost: super::PaintCost::default(),
+                    layered: true,
+                    watch: super::Watch::new(),
                 })
             });
             let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, CLASS, w!("FAVELA"), WS_POPUP, x, y, wide, high, None, None, Some(instance), None);
@@ -739,6 +1161,9 @@ mod screen {
                 forget();
                 return false;
             };
+            // Its taskbar button and Alt+Tab have the game's icon from the first frame
+            // (the class has it too, but a second part's screen finds the class made).
+            crate::icon::put_on(hwnd.0 as isize);
             SCREEN.store(hwnd.0 as isize, Ordering::Release);
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -779,10 +1204,89 @@ mod screen {
         alpha: Option<u8>,
         place: Option<[i32; 4]>,
         above: bool,
+        /// All of it painted again (growing), or only what changes as it
+        /// loads (`super::band`).
         paint: bool,
+        band: bool,
+        /// Layered again (as it leaves, or fades in) or no more (shown whole).
+        layered: Option<bool>,
         reveal: bool,
         /// The game's window to put in front (0: none), and the screen's end.
         close: Option<isize>,
+    }
+
+    /// Which window is in front, for the log and the workers' headroom.
+    fn front_now(hwnd: HWND) -> super::Front {
+        // SAFETY: plain queries.
+        unsafe {
+            let front = GetForegroundWindow();
+            if front.0.is_null() {
+                return super::Front::Nothing;
+            }
+            if front.0 == hwnd.0 {
+                return super::Front::Screen;
+            }
+            let mut process = 0;
+            GetWindowThreadProcessId(front, Some(&mut process));
+            if process == windows::Win32::System::Threading::GetCurrentProcessId() { super::Front::Game } else { super::Front::Other }
+        }
+    }
+
+    /// Says in the log what is in front when it changes, with the rate the
+    /// pipelines were made at before (in front, behind, minimized); and
+    /// has the workers leave cores to the PC while the screen is in front
+    /// (`super::headroom_cores`).
+    fn watch(hwnd: HWND, s: &mut Screen, now: Instant) {
+        let front = front_now(hwnd);
+        // SAFETY: a plain query of our window.
+        let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let made = super::MADE.load(Ordering::Relaxed);
+        if let Some(change) = s.watch.look(now, front, minimized, made) {
+            match change.before {
+                Some((was, was_minimized, lasted, made_in)) => {
+                    let per_s = if lasted.as_secs_f64() > 0.0 { made_in as f64 / lasted.as_secs_f64() } else { 0.0 };
+                    tracing::info!(
+                        front = ?change.front,
+                        minimized = change.minimized,
+                        made,
+                        before = ?was,
+                        before_minimized = was_minimized,
+                        before_s = format_args!("{:.1}", lasted.as_secs_f64()),
+                        made_before = made_in,
+                        per_s_before = format_args!("{per_s:.0}"),
+                        "splash: what is in front changed"
+                    );
+                }
+                None => tracing::info!(front = ?change.front, minimized = change.minimized, made, "splash: what is in front at the start"),
+            }
+        }
+        let cores = super::headroom_cores();
+        if cores != 0 {
+            let ours = matches!(front, super::Front::Screen | super::Front::Game);
+            crate::pipeline::leave_cores(ours && !minimized && super::covering() && s.leaving.is_none(), cores);
+        }
+    }
+
+    /// What painting the screen cost in this opening, in the log.
+    fn say_cost() {
+        STATE.with(|s| {
+            let Ok(s) = s.try_borrow() else { return };
+            let Some(s) = &*s else { return };
+            let c = s.cost;
+            let open = s.opened.elapsed();
+            tracing::info!(
+                part = super::PART.load(Ordering::Relaxed),
+                paints = c.paints,
+                whole = c.whole,
+                grown = c.grown,
+                avg_ms = format_args!("{:.3}", c.average_ms()),
+                per_s = format_args!("{:.1}", c.per_second(open)),
+                kpixels_per_paint = c.pixels / c.paints.max(1) / 1000,
+                open_s = open.as_secs(),
+                layered = if super::keep_layered() { "always (LARP_SPLASH_LAYERED=keep)" } else { "while it fades" },
+                "splash: what painting the screen cost"
+            );
+        });
     }
 
     /// Why the game is shown now, if it is to be: its window (0: not known).
@@ -806,9 +1310,19 @@ mod screen {
     /// for a test. `opened` is when its part began.
     #[cfg(test)]
     pub(super) fn render(width: i32, height: i32, picture: Option<&Picture>, opened: Instant) -> Option<Vec<u32>> {
+        render_steps(width, height, picture, &[(super::view(opened), None)])
+    }
+
+    /// The screen drawn into memory in steps, each a view and what of the
+    /// screen is drawn again (none: all of it, as a new frame is): its
+    /// pixels after the last, for a test.
+    #[cfg(test)]
+    pub(super) fn render_steps(width: i32, height: i32, picture: Option<&Picture>, steps: &[(super::View, Option<[i32; 4]>)]) -> Option<Vec<u32>> {
         let (font_file, face) = face();
         let mut frame = Frame::new(width, height, face, picture)?;
-        draw(&mut frame, opened);
+        for (view, area) in steps {
+            draw(&mut frame, view, area.unwrap_or([0, 0, width, height]));
+        }
         let pixels = frame.pixels().to_vec();
         drop(frame);
         if let Some(file) = font_file {
@@ -816,6 +1330,54 @@ mod screen {
             let _ = unsafe { RemoveFontResourceExW(PCWSTR(file.as_ptr()), FR_PRIVATE.0, None) };
         }
         Some(pixels)
+    }
+
+    /// The taskbar while the screen covers the game (`super::Buttons`): the
+    /// game's windows' buttons taken away, the game's name on the screen's,
+    /// and the screen above the game's window when that is put in front.
+    fn buttons(hwnd: HWND) {
+        if !super::covering() {
+            return;
+        }
+        let all: Vec<isize> = super::HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+        // Only the hidden windows the taskbar shows by themselves (not one
+        // never shown, owned, or a tool window): those are the ones whose
+        // button is taken now and given back at the end.
+        let hidden: Vec<isize> = all.iter().copied().filter(|&window| on_taskbar(window)).collect();
+        let asked = super::BUTTONS_ASKED.swap(false, Ordering::AcqRel);
+        // SAFETY: a plain query.
+        let front = unsafe { GetForegroundWindow() }.0 as isize;
+        let work = super::BUTTONS.lock().unwrap_or_else(|e| e.into_inner()).tick(Instant::now(), &hidden, asked, front);
+        let leaving = STATE.with(|s| matches!(&*s.borrow(), Some(shown) if shown.leaving.is_some()));
+        if work.raise && !leaving {
+            // SAFETY: our own window, its place in the order only (not activated).
+            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        }
+        if work.take.is_empty() {
+            return;
+        }
+        let took = work.take.iter().filter(|&&window| super::taskbar::take(window)).count();
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(hidden = all.len(), windows = work.take.len(), took, "splash: one taskbar button, the screen's (the game's icon), while it covers the game"));
+        // The game's name on the screen's button, as it will be on the game's
+        // own: the window it presents in, else the last with a button.
+        let presenting = [super::GAME.load(Ordering::Acquire), super::LAST_SEEN.load(Ordering::Relaxed)];
+        let Some(named_by) = presenting.into_iter().find(|w| *w != 0 && hidden.contains(w)).or_else(|| hidden.last().copied()) else { return };
+        let named = super::BUTTONS.lock().unwrap_or_else(|e| e.into_inner()).named(caption(named_by));
+        if let Some(name) = named {
+            let wide = name.encode_wide_nul();
+            // SAFETY: our own window and a text ending in a zero.
+            let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) };
+        }
+    }
+
+    /// `window`'s text as the system keeps it: no message to its thread,
+    /// which may be busy.
+    fn caption(window: isize) -> String {
+        let mut text = [0u16; 256];
+        // SAFETY: a plain read into our buffer, its length given.
+        let n = unsafe { InternalGetWindowText(HWND(window as *mut _), &mut text) };
+        String::from_utf16_lossy(&text[..(n.max(0) as usize).min(text.len())])
     }
 
     fn tick(hwnd: HWND) {
@@ -855,14 +1417,36 @@ mod screen {
                     }
                     alpha = alpha.min((255.0 * (1.0 - super::ease(t))).round() as u8);
                 }
-            } else if now.duration_since(s.painted).as_millis() >= 30 {
-                s.painted = now;
-                asked.paint = true;
+            } else {
+                // Only when what it shows changed, or its bar moves, and only
+                // the part that changes (before: all of it, 33 times a second).
+                let since = now.duration_since(s.painted);
+                if since >= super::PAINT_GAP && super::repaint_due(s.shown.as_ref(), &super::view(s.opened), since) {
+                    s.painted = now;
+                    asked.band = true;
+                }
             }
             if alpha != s.alpha {
                 s.alpha = alpha;
                 asked.alpha = Some(alpha);
             }
+            // Layered only while it fades in, and again from the moment it
+            // leaves: shown whole, it is a plain window, which the window
+            // manager need not blend. Layered again at the tick the game's
+            // window opens, while the game is still hidden and the screen
+            // still small (part 1) or as it was (over the game): the new
+            // surface is painted cheaply before anything shows under it,
+            // and it grows and fades layered, as it always did.
+            if !super::keep_layered() {
+                if s.layered && alpha == 255 && s.leaving.is_none() {
+                    s.layered = false;
+                    asked.layered = Some(false);
+                } else if !s.layered && (alpha < 255 || s.leaving.is_some()) {
+                    s.layered = true;
+                    asked.layered = Some(true);
+                }
+            }
+            watch(hwnd, s, now);
             Some(asked)
         });
         let Some(asked) = asked else { return };
@@ -882,11 +1466,38 @@ mod screen {
             if let Some([l, t, r, b]) = asked.place {
                 let _ = SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            if asked.layered == Some(true) {
+                // Layered again as it leaves (before the game is shown,
+                // below), opaque until the fade's first step, and painted
+                // into the new surface at once.
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
             if let Some(alpha) = asked.alpha {
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
             }
+            if asked.layered == Some(false) {
+                // Shown whole: a plain window from now on (the system frees
+                // what layering kept), painted again at once.
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("splash: shown whole, the screen is a plain window until it leaves (LARP_SPLASH_LAYERED=keep: layered throughout)"));
+            }
             if asked.paint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if asked.band {
+                let mut client = RECT::default();
+                if GetClientRect(hwnd, &mut client).is_ok() {
+                    let [l, t, r, b] = super::band(client.right - client.left, client.bottom - client.top);
+                    if r > l && b > t {
+                        let band = RECT { left: l, top: t, right: r, bottom: b };
+                        let _ = InvalidateRect(Some(hwnd), Some(&band), false);
+                    }
+                }
             }
             if asked.reveal {
                 let _ = UpdateWindow(hwnd);
@@ -909,7 +1520,11 @@ mod screen {
         // SAFETY: the handling of our own window's messages.
         unsafe {
             match message {
-                WM_TIMER if wparam.0 == TIMER => guarded(|| tick(hwnd)),
+                WM_TIMER if wparam.0 == TIMER => guarded(|| {
+                    // (Before the tick, which may end the window.)
+                    buttons(hwnd);
+                    tick(hwnd);
+                }),
                 WM_PAINT => guarded(|| paint(hwnd)),
                 WM_ERASEBKGND => LRESULT(1),
                 // Dragged by any point.
@@ -926,6 +1541,9 @@ mod screen {
                 WM_DESTROY => {
                     let _ = KillTimer(Some(hwnd), TIMER);
                     SCREEN.store(0, Ordering::Release);
+                    // The workers have every core again.
+                    crate::pipeline::leave_cores(false, 0);
+                    say_cost();
                     forget();
                     PostQuitMessage(0);
                     LRESULT(0)
@@ -937,12 +1555,47 @@ mod screen {
 
     fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
+        let began = Instant::now();
         // SAFETY: the paint of our own window; the frame is ours.
         unsafe {
-            let dc = BeginPaint(hwnd, &mut ps);
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
             let (width, height) = (client.right - client.left, client.bottom - client.top);
+            // What it is to show, looked at once (before the paint, under a
+            // short borrow). The copy to the window is clipped to the region
+            // the system asks for: if the band is to change, or the frame
+            // is to be made anew, that region takes the band, or all of
+            // it, first, so what is said to be shown is what the window
+            // shows, never a count left behind by a paint asked for
+            // elsewhere (the screen dragged off the edge and back).
+            let (view, widen) = STATE.with(|s| {
+                let s = s.borrow();
+                let Some(s) = s.as_ref() else { return (None, None) };
+                if s.leaving.as_ref().is_some_and(|l| l.to.is_some()) {
+                    return (None, None);
+                }
+                let view = super::view(s.opened);
+                let widen = if s.frame.as_ref().is_none_or(|f| f.width != width || f.height != height) {
+                    Some(None)
+                } else if s.shown.as_ref() != Some(&view) {
+                    Some(Some(super::band(width, height)))
+                } else {
+                    None
+                };
+                (Some(view), widen)
+            });
+            if width > 0 && height > 0 {
+                match widen {
+                    Some(None) => {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    Some(Some([l, t, r, b])) if r > l && b > t => {
+                        let _ = InvalidateRect(Some(hwnd), Some(&RECT { left: l, top: t, right: r, bottom: b }), false);
+                    }
+                    _ => {}
+                }
+            }
+            let dc = BeginPaint(hwnd, &mut ps);
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
                 let Some(s) = s.as_mut() else { return };
@@ -963,15 +1616,30 @@ mod screen {
                     SetStretchBltMode(dc, if leaving.over.is_some() { HALFTONE } else { COLORONCOLOR });
                     let _ = SetBrushOrgEx(dc, 0, 0, None);
                     let _ = StretchBlt(dc, x as i32, y as i32, w as i32, h as i32, Some(frame.dc), 0, 0, frame.width, frame.height, SRCCOPY);
+                    s.cost.note(began.elapsed(), (width as u64) * (height as u64), true, true);
                     return;
                 }
-                if s.frame.as_ref().is_none_or(|f| f.width != width || f.height != height) {
+                let fresh = s.frame.as_ref().is_none_or(|f| f.width != width || f.height != height);
+                if fresh {
                     s.frame = None;
                     s.frame = Frame::new(width, height, s.face, s.picture.as_ref());
                 }
                 let Some(frame) = s.frame.as_mut() else { return };
-                draw(frame, s.opened);
-                let _ = BitBlt(dc, 0, 0, width, height, Some(frame.dc), 0, 0, SRCCOPY);
+                // What the system asks for and what changes as it loads (a
+                // new frame: all of it); the rest is as the last paint left it.
+                let asked = ps.rcPaint;
+                let area = if fresh {
+                    [0, 0, width, height]
+                } else {
+                    super::repainted([asked.left, asked.top, asked.right, asked.bottom], width, height)
+                };
+                let view = view.unwrap_or_else(|| super::view(s.opened));
+                draw(frame, &view, area);
+                let [l, t, r, b] = area;
+                let _ = BitBlt(dc, l, t, r - l, b - t, Some(frame.dc), l, t, SRCCOPY);
+                s.shown = Some(view);
+                let whole = area == [0, 0, width, height];
+                s.cost.note(began.elapsed(), ((r - l) as u64) * ((b - t) as u64), whole, false);
             });
             let _ = EndPaint(hwnd, &ps);
         }
@@ -1107,9 +1775,14 @@ mod screen {
         }
     }
 
-    /// A frame line at the window's edge.
-    fn edge(px: &mut [u32], width: i32, height: i32) {
+    /// A frame line at the window's edge, where it is in `[l, t, r, b]` (what
+    /// was just put back from the background: it is mixed over the pixel, so
+    /// never twice over the same one).
+    fn edge(px: &mut [u32], width: i32, height: i32, [l, t, r, b]: [i32; 4]) {
         let mut put = |x: i32, y: i32| {
+            if x < l || x >= r || y < t || y >= b {
+                return;
+            }
             let i = (y * width + x) as usize;
             px[i] = pack(mix(channels(px[i]), tint::EDGE, 0.5));
         };
@@ -1139,56 +1812,190 @@ mod screen {
 
     /// The screen, laid out in a square of [`BASE`] scaled to the window's
     /// shorter side: the text over the shade at its foot, the bar, the time
-    /// left and Esc.
-    fn draw(frame: &mut Frame, opened: Instant) {
+    /// left and Esc, as `view` has them. Only `area` (left, top, right,
+    /// bottom) is put back from the background first, and it holds all that
+    /// changes (`super::band`, `super::repainted`): the rest of the frame is
+    /// as the last draw left it, the same.
+    fn draw(frame: &mut Frame, view: &super::View, area: [i32; 4]) {
         let (w, h) = (frame.width, frame.height);
         let unit = w.min(h) as f32 / BASE;
         let (ox, oy) = ((w as f32 - BASE * unit) * 0.5, (h as f32 - BASE * unit) * 0.5);
         let at = |x: f32, y: f32| (ox + x * unit, oy + y * unit);
+        let area = super::inside(area, w, h);
         // SAFETY: GDI's work on the bitmap is done before ours.
         let _ = unsafe { GdiFlush() };
         let back = std::mem::take(&mut frame.back);
         let px = frame.pixels();
-        px.copy_from_slice(&back);
+        let [left, top, right, bottom] = area;
+        if area == [0, 0, w, h] {
+            px.copy_from_slice(&back);
+        } else {
+            for y in top..bottom {
+                let row = (y * w) as usize;
+                let (from, to) = (row + left as usize, row + right as usize);
+                px[from..to].copy_from_slice(&back[from..to]);
+            }
+        }
         frame.back = back;
         let px = frame.pixels();
         // The bar: the share made, or (before there is a count) a piece
         // that moves.
-        let (made, total) = (super::MADE.load(Ordering::Relaxed), super::TOTAL.load(Ordering::Relaxed));
-        let ready = super::ready_at().is_some();
         let ((x0, cy), (x1, _)) = (at(32.0, 436.0), at(448.0, 436.0));
         let r = (3.0 * unit).max(1.5);
         let (a, b) = (x0 + r, x1 - r);
         let paint = (tint::AMBER, tint::ROSE, a, b);
         capsule(px, w, h, a, b, cy, r, (tint::TRACK, tint::TRACK, a, b), 1.0);
-        if ready || total != 0 {
-            let share = if total == 0 { 1.0 } else { made as f32 / total.max(1) as f32 };
-            capsule(px, w, h, a, a + (b - a) * share.clamp(0.0, 1.0), cy, r, paint, 1.0);
-        } else {
-            let t = (opened.elapsed().as_secs_f32() * 0.7).fract() * 1.3 - 0.3;
-            let (s0, s1) = (t.clamp(0.0, 1.0), (t + 0.3).clamp(0.0, 1.0));
-            capsule(px, w, h, a + (b - a) * s0, a + (b - a) * s1, cy, r, paint, 0.9);
+        match view.bar {
+            super::Bar::Share(made, total) => {
+                let share = if total == 0 { 1.0 } else { made as f32 / total.max(1) as f32 };
+                capsule(px, w, h, a, a + (b - a) * share.clamp(0.0, 1.0), cy, r, paint, 1.0);
+            }
+            super::Bar::Moving(t) => {
+                let (s0, s1) = (t.clamp(0.0, 1.0), (t + 0.3).clamp(0.0, 1.0));
+                capsule(px, w, h, a + (b - a) * s0, a + (b - a) * s1, cy, r, paint, 0.9);
+            }
         }
-        edge(px, w, h);
+        edge(px, w, h, area);
         let dc = frame.dc;
         let line = |y: f32, half: f32| {
             let ((l, t), (rr, bb)) = (at(32.0, y - half), at(448.0, y + half));
             RECT { left: l as i32, top: t as i32, right: rr as i32, bottom: bb as i32 }
         };
-        let (said, count) = super::status();
-        text(dc, frame.fonts.title, tint::TEXT, said, line(414.0, 12.0), DT_LEFT | DT_END_ELLIPSIS);
-        text(dc, frame.fonts.count, tint::COUNT, &count, line(414.0, 12.0), DT_RIGHT);
-        if !ready {
-            if total != 0 {
-                let left = super::LEFT_S.load(Ordering::Relaxed);
-                let times = format!("{} · {}", super::says_left((left != u64::MAX).then_some(left)), super::says_elapsed(opened.elapsed().as_secs()));
-                text(dc, frame.fonts.small, tint::TEXT_2, &times, line(457.0, 10.0), DT_LEFT);
-            }
-            let skip = if super::PART.load(Ordering::Relaxed) == 2 { "splash.skip_part2" } else { "splash.skip" };
-            text(dc, frame.fonts.small, tint::DIM, larp_core::i18n::text(skip), line(457.0, 10.0), DT_RIGHT);
+        text(dc, frame.fonts.title, tint::TEXT, view.said, line(414.0, 12.0), DT_LEFT | DT_END_ELLIPSIS);
+        text(dc, frame.fonts.count, tint::COUNT, &view.count, line(414.0, 12.0), DT_RIGHT);
+        if let Some(times) = &view.times {
+            text(dc, frame.fonts.small, tint::TEXT_2, times, line(457.0, 10.0), DT_LEFT);
+        }
+        if let Some(skip) = view.skip {
+            text(dc, frame.fonts.small, tint::DIM, skip, line(457.0, 10.0), DT_RIGHT);
         }
         // SAFETY: GDI's text is in the bitmap before it is copied.
         let _ = unsafe { GdiFlush() };
+    }
+}
+
+/// The taskbar's buttons, by the shell's `ITaskbarList` (called by hand: no
+/// feature of the `windows` crate is needed). Made on the screen's thread
+/// when first needed, used there only, and let go at its end.
+mod taskbar {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+
+    /// A COM class or interface id (read by COM only).
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+
+    /// `CLSID_TaskbarList`, {56FDF344-FD6D-11D0-958A-006097C9A090}.
+    const CLASS: Guid = Guid(0x56FD_F344, 0xFD6D, 0x11D0, [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90]);
+    /// `IID_ITaskbarList`, {56FDF342-FD6D-11D0-958A-006097C9A090}.
+    const INTERFACE: Guid = Guid(0x56FD_F342, 0xFD6D, 0x11D0, [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90]);
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+
+    /// The first functions of `ITaskbarList`, in its order (`IUnknown`'s
+    /// three first); the rest are not used.
+    #[repr(C)]
+    struct Functions {
+        _query_interface: usize,
+        _add_ref: usize,
+        release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+        hr_init: unsafe extern "system" fn(this: *mut c_void) -> i32,
+        add_tab: unsafe extern "system" fn(this: *mut c_void, window: isize) -> i32,
+        delete_tab: unsafe extern "system" fn(this: *mut c_void, window: isize) -> i32,
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, model: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(class: *const Guid, outer: *mut c_void, context: u32, interface: *const Guid, object: *mut *mut c_void) -> i32;
+    }
+
+    thread_local! {
+        /// Whether this is the screen's thread, the only one that makes the object.
+        static HERE: Cell<bool> = const { Cell::new(false) };
+        /// Whether the object was asked for on this thread.
+        static TRIED: Cell<bool> = const { Cell::new(false) };
+        /// The object; null before it is made, or when it could not be.
+        static LIST: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
+        /// Whether COM was started here (and is to be ended).
+        static COM: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// This thread is the screen's.
+    pub(super) fn here() {
+        HERE.with(|h| h.set(true));
+    }
+
+    /// The functions of `object`.
+    ///
+    /// # Safety
+    /// `object` is a live `ITaskbarList`.
+    unsafe fn functions<'a>(object: *mut c_void) -> &'a Functions {
+        // SAFETY: a COM object starts with the address of its functions.
+        unsafe { &**object.cast::<*const Functions>() }
+    }
+
+    /// The object, made at the first call on the screen's thread; none on
+    /// another thread or if the shell gave none.
+    fn list() -> Option<*mut c_void> {
+        if !HERE.with(Cell::get) {
+            return None;
+        }
+        if !TRIED.with(|t| t.replace(true)) {
+            // SAFETY: COM on this thread (an apartment of its own: the screen's
+            // message loop serves it), then one object of the shell's, kept.
+            unsafe {
+                let started = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
+                COM.with(|c| c.set(started >= 0));
+                let mut object: *mut c_void = std::ptr::null_mut();
+                let made = CoCreateInstance(&CLASS, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &INTERFACE, &mut object);
+                if made < 0 || object.is_null() {
+                    tracing::warn!(result = format_args!("{made:#010x}"), "splash: no taskbar list: the screen and the game may each have a button");
+                } else {
+                    let init = (functions(object).hr_init)(object);
+                    if init < 0 {
+                        tracing::warn!(result = format_args!("{init:#010x}"), "splash: the taskbar list did not start: the screen and the game may each have a button");
+                        (functions(object).release)(object);
+                    } else {
+                        LIST.with(|l| l.set(object));
+                    }
+                }
+            }
+        }
+        let object = LIST.with(Cell::get);
+        (!object.is_null()).then_some(object)
+    }
+
+    /// Takes `window`'s taskbar button away; whether the taskbar did.
+    pub(super) fn take(window: isize) -> bool {
+        let Some(object) = list() else { return false };
+        // SAFETY: this thread's live object; a window that is gone is refused.
+        let result = unsafe { (functions(object).delete_tab)(object, window) };
+        result >= 0
+    }
+
+    /// Gives `window` its taskbar button again; whether the taskbar did.
+    pub(super) fn give(window: isize) -> bool {
+        let Some(object) = list() else { return false };
+        // SAFETY: this thread's live object; a window that is gone is refused.
+        let result = unsafe { (functions(object).add_tab)(object, window) };
+        result >= 0
+    }
+
+    /// Lets the object and COM go, at the end of the screen's thread.
+    pub(super) fn end() {
+        let object = LIST.with(|l| l.replace(std::ptr::null_mut()));
+        if !object.is_null() {
+            // SAFETY: our one reference to it.
+            unsafe { (functions(object).release)(object) };
+        }
+        if COM.with(|c| c.replace(false)) {
+            // SAFETY: once, for the start that succeeded on this thread.
+            unsafe { CoUninitialize() };
+        }
+        TRIED.with(|t| t.set(false));
     }
 }
 
@@ -1204,6 +2011,96 @@ mod tests {
         assert_eq!(eta(s(10), 1000, 2500), Some(25));
         assert_eq!(thousands(88_576), "88.576");
         assert_eq!(thousands(7), "7");
+    }
+
+    #[test]
+    fn one_taskbar_button_the_screens_while_it_covers_then_the_games() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut b = Buttons::new();
+        // No window of the game's yet: nothing to take (the screen's is the one button).
+        assert_eq!(b.tick(t0, &[], false, 0), ButtonWork::default());
+        // The game's window comes: its button goes at once...
+        assert_eq!(b.tick(ms(16), &[7], true, 0), ButtonWork { take: vec![7], raise: false });
+        // ...not at every tick...
+        assert!(b.tick(ms(32), &[7], false, 0).take.is_empty());
+        // ...again a little after (the taskbar adds it when the window is shown)...
+        assert_eq!(b.tick(ms(16 + 300), &[7], false, 0).take, [7]);
+        assert!(b.tick(ms(400), &[7], false, 0).take.is_empty());
+        // ...and every while in any case.
+        assert!(b.tick(ms(316 + 1499), &[7], false, 0).take.is_empty());
+        assert_eq!(b.tick(ms(316 + 1500), &[7], false, 0).take, [7]);
+        // The game's window put in front: the screen goes above it, its button is taken again.
+        assert_eq!(b.tick(ms(2000), &[7], false, 7), ButtonWork { take: vec![7], raise: true });
+        // Still in front: raised once.
+        assert!(!b.tick(ms(2016), &[7], false, 7).raise);
+        // Another program in front, then a window that is not the game's: nothing.
+        assert!(!b.tick(ms(2032), &[7], false, 99).raise);
+        assert!(!b.tick(ms(2048), &[7], false, 0).raise);
+        // A second window of the game's (the second part hides them all).
+        assert_eq!(b.tick(ms(2064), &[7, 8], true, 0).take, [7, 8]);
+        // The game is shown: every window whose button was taken gets it back, once.
+        assert_eq!(b.give_back(), Some(vec![7, 8]));
+        assert_eq!(b.give_back(), None);
+        // And nothing is taken afterwards.
+        assert_eq!(b.tick(ms(9000), &[7], true, 7), ButtonWork::default());
+    }
+
+    #[test]
+    fn a_window_with_a_button_that_comes_later_loses_it_at_once_and_only_those_get_one_back() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut b = Buttons::new();
+        // Window 8 hidden too, but never shown (or owned, or a tool window):
+        // left out of the list by `screen::buttons`; 7 is.
+        assert_eq!(b.tick(t0, &[7], true, 0).take, [7]);
+        assert!(b.tick(ms(16), &[7], false, 0).take.is_empty());
+        // 9 is shown later, with nothing asked: its button goes at this tick,
+        // not at the next while.
+        assert_eq!(b.tick(ms(32), &[7, 9], false, 0).take, [7, 9]);
+        assert!(b.tick(ms(48), &[7, 9], false, 0).take.is_empty());
+        // Given back: only what was taken (never 8, which had no button).
+        assert_eq!(b.give_back(), Some(vec![7, 9]));
+    }
+
+    #[test]
+    fn only_the_windows_the_taskbar_shows_by_themselves_have_a_button() {
+        let (tool, app, plain) = (TOOL_WINDOW, APP_WINDOW, 0x0000_0100); // WS_EX_WINDOWEDGE: no matter
+        // A plain top-level window shown: yes; not shown: no.
+        assert!(has_button(true, false, 0));
+        assert!(has_button(true, false, plain));
+        assert!(!has_button(false, false, 0));
+        // Owned, or a tool window: no...
+        assert!(!has_button(true, true, 0));
+        assert!(!has_button(true, false, tool));
+        // ...unless it asks for one.
+        assert!(has_button(true, true, app));
+        assert!(has_button(true, false, tool | app));
+        assert!(!has_button(false, false, app));
+    }
+
+    #[test]
+    fn a_screen_that_covered_no_window_still_gives_its_button_up() {
+        let mut b = Buttons::new();
+        // Shown before the game had a window (Esc, or nothing listed): nothing to
+        // give back, and the screen's own button goes all the same.
+        assert_eq!(b.give_back(), Some(Vec::new()));
+        assert_eq!(b.give_back(), None);
+    }
+
+    #[test]
+    fn the_screens_button_has_the_games_name_once_it_has_one() {
+        let mut b = Buttons::new();
+        assert_eq!(b.named(String::new()), None);
+        assert_eq!(b.named("   ".into()), None);
+        assert_eq!(b.named("Game".into()), Some("Game".into()));
+        // The same again: nothing to do.
+        assert_eq!(b.named("Game".into()), None);
+        assert_eq!(b.named("Game (DX12)".into()), Some("Game (DX12)".into()));
+        // The rates the engine adds to the game's window's text are left out.
+        assert_eq!(b.named("Game | larp 31 fps 32.1 ms/frame 4100 draws/frame".into()), Some("Game".into()));
+        assert_eq!(b.named("Game | larp 29 fps 34.0 ms/frame 3900 draws/frame".into()), None);
+        assert_eq!(b.named(" | larp 30 fps".into()), None);
     }
 
     #[test]
@@ -1262,6 +2159,166 @@ mod tests {
             "\"overlay.compiling_hint\": \"You can continue once the pipelines are compiled.\"",
         ] {
             assert!(en.contains(text), "en: {text}");
+        }
+    }
+
+    fn a_view(made: u64, total: u64, times: Option<&str>) -> View {
+        View {
+            said: "Carregando pipelines",
+            count: if total == 0 { String::new() } else { format!("{} / {}", thousands(made), thousands(total)) },
+            bar: if total == 0 { Bar::Moving(0.25) } else { Bar::Share(made, total) },
+            times: times.map(Into::into),
+            skip: Some("Esc: seguir sem esperar"),
+        }
+    }
+
+    #[test]
+    fn only_a_change_or_the_moving_bar_paints_again_and_never_past_30_a_second() {
+        let ms = Duration::from_millis;
+        let (a, b) = (a_view(100, 88_000, Some("1 min · 0:10")), a_view(140, 88_000, Some("1 min · 0:10")));
+        // Nothing painted yet: painted.
+        assert!(repaint_due(None, &a, ms(30)));
+        // The same as the last: not painted again (before: 33 times a second).
+        assert!(!repaint_due(Some(&a), &a, ms(30)));
+        assert!(!repaint_due(Some(&a), &a, ms(5000)));
+        // The count changed: painted, but not sooner than the gap.
+        assert!(repaint_due(Some(&a), &b, ms(30)));
+        assert!(!repaint_due(Some(&a), &b, ms(29)));
+        // The time gone by changed (once a second): painted.
+        let c = a_view(100, 88_000, Some("1 min · 0:11"));
+        assert!(repaint_due(Some(&a), &c, ms(40)));
+        // Before a count the bar moves: about 30 a second, as before.
+        let moving = a_view(0, 0, None);
+        assert!(repaint_due(Some(&moving), &moving, ms(30)));
+        assert!(!repaint_due(Some(&moving), &moving, ms(16)));
+        // Once the title has its input the bar is full and still.
+        let mut ready = a_view(88_000, 88_000, None);
+        ready.skip = None;
+        assert!(!repaint_due(Some(&ready), &ready.clone(), ms(100)));
+    }
+
+    #[test]
+    fn the_band_holds_the_text_and_the_bar_inside_the_window_and_little_else() {
+        for (w, h) in [(480, 480), (720, 720), (960, 960), (1920, 1080), (2560, 1600), (3840, 2160), (1080, 1920), (40, 40)] {
+            let [l, t, r, b] = band(w, h);
+            assert!(0 <= l && l < r && r <= w && 0 <= t && t < b && b <= h, "{w}x{h}: {l} {t} {r} {b}");
+            // As `screen::draw` lays it out: the text's lines and the bar with its soft edge.
+            let unit = w.min(h) as f32 / screen::BASE;
+            let (ox, oy) = ((w as f32 - screen::BASE * unit) * 0.5, (h as f32 - screen::BASE * unit) * 0.5);
+            let at = |x: f32, y: f32| (ox + x * unit, oy + y * unit);
+            for (y, half) in [(414.0, 12.0), (457.0, 10.0)] {
+                let ((tl, tt), (tr, tb)) = (at(32.0, y - half), at(448.0, y + half));
+                assert!(l <= tl as i32 && t <= tt as i32 && tr as i32 <= r && tb as i32 <= b, "{w}x{h}: line {y}");
+            }
+            let ((x0, cy), (x1, _)) = (at(32.0, 436.0), at(448.0, 436.0));
+            let rad = (3.0 * unit).max(1.5);
+            let (ya, yb) = (((cy - rad - 1.0).floor() as i32).max(0), ((cy + rad + 1.0).ceil() as i32).min(h));
+            let (xa, xb) = (((x0 - 1.0).floor() as i32).max(0), ((x1 + 1.0).ceil() as i32).min(w));
+            assert!(l <= xa && xb <= r && t <= ya && yb <= b, "{w}x{h}: bar");
+            // A small share of the window: no more the whole of it at each paint.
+            if w >= 480 {
+                let share = ((r - l) * (b - t)) as f32 / (w * h) as f32;
+                assert!(share < 0.2, "{w}x{h}: {share}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paint_draws_what_the_system_asks_and_the_band_together() {
+        let (w, h) = (720, 720);
+        let band = band(w, h);
+        // None asked (empty), or inside the band: the band.
+        assert_eq!(repainted([0, 0, 0, 0], w, h), band);
+        assert_eq!(repainted(band, w, h), band);
+        assert_eq!(repainted([band[0] + 5, band[1] + 5, band[0] + 9, band[1] + 9], w, h), band);
+        // All of it (shown again, a new size): all of it.
+        assert_eq!(repainted([0, 0, w, h], w, h), [0, 0, w, h]);
+        // A corner uncovered: the corner and the band in one rectangle.
+        assert_eq!(repainted([0, 0, 100, 50], w, h), [0, 0, band[2], band[3]]);
+        // Past the window: cut to it.
+        assert_eq!(repainted([-50, -50, w + 50, 10], w, h), [0, 0, w, band[3]]);
+        assert_eq!(inside([10, 10, 5, 5], w, h), [10, 10, 10, 10]);
+    }
+
+    #[test]
+    fn the_cost_of_painting_is_counted() {
+        let mut c = PaintCost::default();
+        assert_eq!(c.average_ms(), 0.0);
+        assert_eq!(c.per_second(Duration::ZERO), 0.0);
+        c.note(Duration::from_micros(500), 100, true, false);
+        c.note(Duration::from_micros(1500), 300, false, false);
+        c.note(Duration::from_micros(1000), 900, true, true);
+        assert_eq!((c.paints, c.whole, c.grown, c.pixels), (3, 2, 1, 1300));
+        assert!((c.average_ms() - 1.0).abs() < 1e-9);
+        assert!((c.per_second(Duration::from_secs(2)) - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn what_is_in_front_is_said_when_it_changes_with_the_rate_before() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut w = Watch::new();
+        assert_eq!(w.look(t0, Front::Screen, false, 0), Some(Change { front: Front::Screen, minimized: false, before: None }));
+        assert_eq!(w.look(s(1), Front::Screen, false, 500), None);
+        // Minimized after 10 s in front, 7,000 made meanwhile.
+        assert_eq!(
+            w.look(s(10), Front::Other, true, 7_000),
+            Some(Change { front: Front::Other, minimized: true, before: Some((Front::Screen, false, Duration::from_secs(10), 7_000)) })
+        );
+        let back = w.look(s(30), Front::Screen, false, 9_000).unwrap();
+        assert_eq!(back.before, Some((Front::Other, true, Duration::from_secs(20), 2_000)));
+        // Said a few dozen times at most.
+        let mut said = 3;
+        for i in 0..200u64 {
+            if w.look(s(31 + i), if i % 2 == 0 { Front::Game } else { Front::Screen }, false, 9_000).is_some() {
+                said += 1;
+            }
+        }
+        assert_eq!(said, Watch::MOST);
+    }
+
+    #[test]
+    fn the_switches_of_the_screen_read_as_written() {
+        assert!(!parse_keep_layered(None));
+        assert!(!parse_keep_layered(Some("")));
+        assert!(!parse_keep_layered(Some("fade")));
+        assert!(parse_keep_layered(Some("keep")));
+        assert!(parse_keep_layered(Some(" KEEP ")));
+        assert!(parse_keep_layered(Some("1")));
+        assert_eq!(parse_headroom(None), 0);
+        assert_eq!(parse_headroom(Some("0")), 0);
+        assert_eq!(parse_headroom(Some("off")), 0);
+        assert_eq!(parse_headroom(Some("on")), 2);
+        assert_eq!(parse_headroom(Some("1")), 1);
+        assert_eq!(parse_headroom(Some("3")), 2);
+        assert_eq!(parse_headroom(Some("99")), 2);
+        assert_eq!(parse_headroom(Some("muito")), 0);
+    }
+
+    /// Drawing only the band over the last frame gives the same pixels as
+    /// drawing the whole screen anew: the bar's soft edge and the frame line
+    /// are never mixed in twice, and nothing of the last count is left.
+    #[test]
+    fn drawing_the_band_alone_is_the_same_as_drawing_it_all() {
+        for (w, h) in [(720, 720), (1280, 720)] {
+            let before = a_view(1_000, 88_412, Some("2 min 10 s · 0:12"));
+            let after = a_view(52_300, 88_412, Some("1 min 00 s · 1:05"));
+            let whole = screen::render_steps(w, h, None, &[(after.clone(), None)]).expect("drawn");
+            let band = band(w, h);
+            let steps = screen::render_steps(w, h, None, &[(before.clone(), None), (after.clone(), Some(band))]).unwrap();
+            assert!(whole == steps, "{w}x{h}: the band alone");
+            // A strip at the top asked by the system too, the frame line in it.
+            let strip = repainted([0, 0, w, 12], w, h);
+            let steps = screen::render_steps(w, h, None, &[(before.clone(), None), (after.clone(), Some(strip))]).unwrap();
+            assert!(whole == steps, "{w}x{h}: a strip and the band");
+            // The moving bar, before a count, over the same.
+            let moving = a_view(0, 0, None);
+            let whole = screen::render_steps(w, h, None, &[(moving.clone(), None)]).unwrap();
+            let steps = screen::render_steps(w, h, None, &[(before, None), (moving, Some(band))]).unwrap();
+            assert!(whole == steps, "{w}x{h}: the moving bar");
+            // And something changed between the two counts (the test sees it).
+            let first = screen::render_steps(w, h, None, &[(a_view(1_000, 88_412, None), None)]).unwrap();
+            assert!(first != whole);
         }
     }
 

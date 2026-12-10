@@ -301,6 +301,7 @@ fn quad_report(frames: f64) {
 pub(crate) fn window_report(frames: f64) {
     split_report(frames);
     quad_report(frames);
+    fixed_report(frames);
     let views = UPLOAD_VIEWS[0].swap(0, Ordering::Relaxed);
     let bytes = UPLOAD_VIEWS[1].swap(0, Ordering::Relaxed);
     if views > 0 {
@@ -478,6 +479,12 @@ pub(crate) struct State {
     /// and on `clear`/`tables_done`/`drop`) to avoid cross-core atomic bouncing.
     drawn_local: u64,
     dispatched_local: u64,
+    /// Diagnostics: the fixed-function calls of the title's this list sent
+    /// to the host list (`[0..6]`) and skipped because the host list already
+    /// had the same value (`[6..12]`), by [`Fixed`]; flushed into
+    /// [`FIXED_CALLS`] with the counters above.
+    #[cfg(feature = "diagnostics")]
+    fixed_calls: [u32; 12],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -893,6 +900,8 @@ impl State {
             DISPATCHED.fetch_add(self.dispatched_local, Ordering::Relaxed);
             self.dispatched_local = 0;
         }
+        #[cfg(feature = "diagnostics")]
+        flush_fixed_calls(&mut self.fixed_calls);
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -1748,10 +1757,11 @@ const SWEEP_PASSES: usize = 16;
 
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
-struct Picked {
+/// (Generic over the copy for the tests: larpcity/larp 549b0df, #4178.)
+struct Picked<T = crate::shadow::Shadow> {
     /// The host copy the slot's view reads and the range `[from, to)` it
     /// reads there; none while its memory has no copy.
-    copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    copy: Option<(std::sync::Arc<T>, u64, u64)>,
     /// The title memory whose host copies decide `copy`
     /// (`descriptor::host::buffer_copy_watched`).
     watch: (u64, u64),
@@ -1759,11 +1769,23 @@ struct Picked {
     entry: Option<u32>,
 }
 
+impl<T> Picked<T> {
+    /// The same entry, watched memory, copy and range ([`Picks::update`]).
+    fn same(&self, other: &Self) -> bool {
+        self.entry == other.entry
+            && self.watch == other.watch
+            && match (&self.copy, &other.copy) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
+                _ => false,
+            }
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
-#[derive(Default)]
-struct Picks {
+struct Picks<T = crate::shadow::Shadow> {
     passes: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
@@ -1772,7 +1794,7 @@ struct Picks {
     /// Where the sweep's next share begins.
     #[cfg(feature = "diagnostics")]
     cursor: u32,
-    slots: crate::host::FastMap<u32, Picked>,
+    slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
@@ -1782,18 +1804,56 @@ struct Picks {
     /// refreshes each copy over the span its views cover, and working the
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span>,
+    spans: crate::host::FastMap<usize, Span<T>>,
     /// The slots whose view reads a copy.
     views: u32,
+    /// The `(copy, lowest beginning, highest end)` of every span, as the
+    /// last pass took them ([`Picks::published_spans`]): let go when a copy
+    /// comes or goes or a span's outer ends move, and made again at the next
+    /// pass; else taken as it is, not ~6,000 `Arc`s cloned and 12,000 maps
+    /// walked a frame. A pass that took the old one holds its own reference.
+    /// (larpcity/larp 549b0df #4178 and da95d17 #4726.)
+    published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+}
+
+impl<T> Default for Picks<T> {
+    fn default() -> Self {
+        Self {
+            passes: 0,
+            seq: 0,
+            ended: 0,
+            #[cfg(feature = "diagnostics")]
+            cursor: 0,
+            slots: Default::default(),
+            by_entry: Default::default(),
+            by_watch: Default::default(),
+            spans: Default::default(),
+            views: 0,
+            published: None,
+        }
+    }
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
-/// they cover is from the lowest beginning to the highest end.
-struct Span {
-    shadow: std::sync::Arc<crate::shadow::Shadow>,
+/// they cover is from the lowest beginning to the highest end (kept as
+/// `min_from` and `max_to`).
+struct Span<T = crate::shadow::Shadow> {
+    shadow: std::sync::Arc<T>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+    min_from: u64,
+    max_to: u64,
+}
+
+/// The pass of [`State::heap_buffers`] at `frame`, admitted once: `0` means
+/// no pass has run yet and `frame + 1` stamps `frame`, so arrivals out of
+/// order (`11, 10, 11`) cannot move the gate back and admit a frame again.
+/// (`saturating_add(1)` gives `u64::MAX - 1` and `u64::MAX` the same stamp,
+/// admitted once.) (larpcity/larp 549b0df, #4178.)
+fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -1817,8 +1877,8 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
     drop(gone);
 }
 
-impl Picks {
-    fn take(&mut self, slot: u32) -> Option<Picked> {
+impl<T> Picks<T> {
+    fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
@@ -1826,16 +1886,34 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
+                let mut from_removed = false;
+                if let Some(n) = span.from.get_mut(from) {
+                    *n -= 1;
+                    if *n == 0 {
+                        span.from.remove(from);
+                        from_removed = true;
+                    }
+                }
+                let mut to_removed = false;
+                if let Some(n) = span.to.get_mut(to) {
+                    *n -= 1;
+                    if *n == 0 {
+                        span.to.remove(to);
+                        to_removed = true;
                     }
                 }
                 if span.from.is_empty() {
                     self.spans.remove(&key);
+                    self.published = None;
+                } else {
+                    if from_removed && *from == span.min_from {
+                        span.min_from = span.from.keys().next().copied().unwrap_or(span.min_from);
+                        self.published = None;
+                    }
+                    if to_removed && *to == span.max_to {
+                        span.max_to = span.to.keys().next_back().copied().unwrap_or(span.max_to);
+                        self.published = None;
+                    }
                 }
                 self.views -= 1;
             }
@@ -1849,29 +1927,72 @@ impl Picks {
         Some(was)
     }
 
-    fn put(&mut self, slot: u32, picked: Picked) {
+    fn put(&mut self, slot: u32, picked: Picked<T>) {
         if let Some(entry) = picked.entry {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
-            });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            if let Some(span) = self.spans.get_mut(&key) {
+                *span.from.entry(*from).or_default() += 1;
+                *span.to.entry(*to).or_default() += 1;
+                if *from < span.min_from {
+                    span.min_from = *from;
+                    self.published = None;
+                }
+                if *to > span.max_to {
+                    span.max_to = *to;
+                    self.published = None;
+                }
+            } else {
+                let mut from_map = std::collections::BTreeMap::new();
+                from_map.insert(*from, 1);
+                let mut to_map = std::collections::BTreeMap::new();
+                to_map.insert(*to, 1);
+                self.spans.insert(
+                    key,
+                    Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
+                );
+                self.published = None;
+            }
             self.views += 1;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
     }
 
+    /// Makes `slot` what `now` is; nothing is taken or put where nothing
+    /// changed (most slots a pass looks at again).
+    fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
+        match (self.slots.get(&slot), now.as_ref()) {
+            (None, None) => return,
+            (Some(was), Some(next)) if was.same(next) => return,
+            _ => {}
+        }
+        self.take(slot);
+        if let Some(now) = now {
+            self.put(slot, now);
+        }
+    }
+
+    /// `(copy, lowest beginning, highest end)` of every span ([`Picks::published`]),
+    /// made again only where a copy came or went or a span's outer ends moved.
+    fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
+        let spans = &self.spans;
+        self.published
+            .get_or_insert_with(|| {
+                let built: Vec<_> =
+                    spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
+                std::sync::Arc::from(built)
+            })
+            .clone()
+    }
+
     /// What a look at a slot no event named found changed, as an index of
     /// [`HEAP_SWEEP_FOUND`]: `before` and `now` what was kept of the slot
     /// and what is, `alive` whether its record names a view now.
     #[cfg(feature = "diagnostics")]
-    fn unheard(before: Option<&Picked>, alive: bool, now: Option<&Picked>) -> Option<usize> {
+    fn unheard(before: Option<&Picked<T>>, alive: bool, now: Option<&Picked<T>>) -> Option<usize> {
         let had = before.and_then(|p| p.copy.as_ref());
         let has = now.and_then(|p| p.copy.as_ref());
         match (had, has) {
@@ -2177,6 +2298,106 @@ macro_rules! once {
     }};
 }
 
+// Ported from larpcity/larp adeaab5 and fe21e45 (#3844, GPL-3.0-or-later):
+// `names_the_same`, `sized_for` and their tests.
+
+/// Whether a list can be built from the list before it ([`State::stand`]):
+/// the layout, read now, names the same entries in the same order (each
+/// its index and class), and the list before holds a record for each. The
+/// last is the list's own invariant, and a list that breaks it is built
+/// whole: a build from it would read and write records it does not have.
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    entries.len() == before.len()
+        && records == entries.len()
+        && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+}
+
+/// Whether the words of the list before, and the places of their entries,
+/// are sized as a whole build sizes them for a table of `count` slots (a
+/// word and a place for each slot, one of each for an empty table). A build
+/// from the list before reads and writes both by an entry's index, so a
+/// list whose sizes are others is built whole, as one short of records is.
+fn sized_for(count: u32, words: usize, at: usize) -> bool {
+    words == count.max(1) as usize && at == words
+}
+
+/// Whether the vertex range `[first, first + count)` fits a buffer of `size`
+/// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
+/// `first + count` wraps, and a wrapped range would hand the GPU a tiny
+/// vertex span for a huge draw. (Ported from larpcity/larp fab4a9d.)
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    let last = u64::from(first) + u64::from(count);
+    match last.checked_mul(stride) {
+        Some(len) => len <= size,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod names_the_same_tests {
+    use super::{OWED, names_the_same, sized_for, vertices_fit};
+    use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
+
+    fn entry(k: u32, class: u32) -> u32 {
+        k | class << CLASS_SHIFT
+    }
+
+    #[test]
+    fn the_same_entries_with_a_record_each_carry() {
+        let now = [entry(0, SRV), entry(1, SRV), entry(4, UAV), entry(7, CBV)];
+        // (The list before keeps its entries' other bits: they are not the shape.)
+        let before = [entry(0, SRV) | OWED, entry(1, SRV), entry(4, UAV) | 1 << 30, entry(7, CBV)];
+        assert!(names_the_same(&now, &before, 4));
+        assert!(names_the_same(&[], &[], 0));
+    }
+
+    #[test]
+    fn another_index_class_or_length_does_not_carry() {
+        let now = [entry(0, SRV), entry(1, SRV)];
+        assert!(!names_the_same(&now, &[entry(0, SRV), entry(2, SRV)], 2));
+        assert!(!names_the_same(&now, &[entry(0, SRV), entry(1, UAV)], 2));
+        assert!(!names_the_same(&now, &[entry(0, SRV)], 2));
+    }
+
+    /// Issue 3844: seven entries and seven before them, with six records,
+    /// was built from the list before and wrote a seventh record.
+    #[test]
+    fn a_list_before_short_of_records_does_not_carry() {
+        let now: Vec<u32> = (0..7).map(|k| entry(k, SRV)).collect();
+        assert!(!names_the_same(&now, &now, 6));
+        assert!(!names_the_same(&now, &now, 8));
+        assert!(names_the_same(&now, &now, 7));
+    }
+
+    /// The words and the places are read and written by an entry's index
+    /// in the same build: a list before whose sizes are not a whole build's
+    /// for the table does not carry either.
+    #[test]
+    fn words_or_places_of_another_size_do_not_carry() {
+        assert!(sized_for(7, 7, 7));
+        assert!(sized_for(0, 1, 1));
+        assert!(!sized_for(7, 6, 6));
+        assert!(!sized_for(7, 8, 8));
+        assert!(!sized_for(7, 7, 6));
+        assert!(!sized_for(0, 0, 0));
+    }
+
+    /// The range guard's `first + count` was added in u32: a near-max `first`
+    /// plus a small `count` wraps to a small range (and panics in a debug
+    /// build). The helper adds in u64 and refuses.
+    #[test]
+    fn rectangles_vertices_fit_refuses_wrapping_range() {
+        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64, "the wrapped product fits the buffer");
+        assert!(!vertices_fit(first, count, stride, size), "a range that wraps in u32 must be refused");
+        // A well-formed draw keeps passing: no change in range.
+        assert!(vertices_fit(100, 300, 16, 6400));
+        assert!(!vertices_fit(100, 301, 16, 6400));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX));
+    }
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -2239,6 +2460,8 @@ impl State {
             staged_heap,
             drawn_local,
             dispatched_local,
+            #[cfg(feature = "diagnostics")]
+            fixed_calls,
             dynamic,
             held,
             live,
@@ -2309,6 +2532,8 @@ impl State {
             DISPATCHED.fetch_add(*dispatched_local, Ordering::Relaxed);
             *dispatched_local = 0;
         }
+        #[cfg(feature = "diagnostics")]
+        flush_fixed_calls(fixed_calls);
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -2374,24 +2599,44 @@ impl State {
         Some((buffer.clone(), offset + into, gpu + into, block.len - into))
     }
 
+    // Porte de larpcity/larp 54bf91a (#1557), GPL-3.0-or-later (via
+    // Androtim/MiniXS 06cd6bf, PR #486): a fixed-function value the host list
+    // already has is not set on it again. The cache is the title's state kept
+    // for [`State::replay`]: emptied by [`State::clear`] (list reset, a state
+    // taken back), and every host list that does not have it (a cut, NGX, the
+    // twin pass) is given all of it by [`State::set_again`], which never
+    // looks at the cache. `LARP_OPT_FIXED_STATE_DEDUP=0` sends every call.
+
+    /// Whether `topology` must be set on the host list: kept either way.
+    fn cache_topology(&mut self, topology: u32) -> bool {
+        let same = self.topology_set && self.topology == topology;
+        self.topology = topology;
+        self.topology_set = true;
+        self.fixed_send(Fixed::Topology, same)
+    }
+
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
-        self.topology = topology;
-        self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "topology: a console topology is drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        if self.cache_topology(topology) {
+            emit_topology(list, topology);
+        }
+    }
+
+    /// Whether a fixed-function call of kind `kind` goes to the host list:
+    /// not when it sets what the host list already has (`same`), unless the
+    /// dedup is switched off. Counted (diagnostics).
+    #[inline]
+    fn fixed_send(&mut self, kind: Fixed, same: bool) -> bool {
+        let send = !same || !crate::perf_flags::opt_fixed_state_dedup();
+        #[cfg(feature = "diagnostics")]
+        {
+            let at = kind as usize + if send { 0 } else { FIXED_KINDS };
+            self.fixed_calls[at] = self.fixed_calls[at].saturating_add(1);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = kind;
+        send
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2702,31 +2947,81 @@ impl State {
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
+    /// (An empty set is always sent: the cache cannot tell it from none.)
+    fn cache_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) -> bool {
+        let same = !self.viewports.is_empty() && viewports_eq(&self.viewports, viewports);
+        if !same {
+            self.viewports.clear();
+            self.viewports.extend_from_slice(viewports);
+        }
+        self.fixed_send(Fixed::Viewports, same)
+    }
+
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        self.viewports.clear();
-        self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        if self.cache_viewports(viewports) {
+            crate::draw::viewports(list, viewports);
+        }
+    }
+
+    fn cache_scissors(&mut self, rects: &[RECT]) -> bool {
+        let same = !self.scissors.is_empty() && rects_eq(&self.scissors, rects);
+        if !same {
+            self.scissors.clear();
+            self.scissors.extend_from_slice(rects);
+        }
+        self.fixed_send(Fixed::Scissors, same)
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        self.scissors.clear();
-        self.scissors.extend_from_slice(rects);
-        crate::draw::scissors(list, rects);
+        if self.cache_scissors(rects) {
+            crate::draw::scissors(list, rects);
+        }
+    }
+
+    /// (None, the host's default, is always sent.)
+    fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> bool {
+        let same = matches!((self.blend, factor), (Some(prev), Some(next)) if f32_array_eq(&prev, next));
+        self.blend = factor.copied();
+        self.fixed_send(Fixed::Blend, same)
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        if self.cache_blend_factor(factor) {
+            crate::draw::blend_factor(list, factor);
+        }
+    }
+
+    fn cache_stencil_ref(&mut self, reference: u32) -> bool {
+        let same = self.stencil == Some(reference);
+        self.stencil = Some(reference);
+        self.fixed_send(Fixed::Stencil, same)
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        if self.cache_stencil_ref(reference) {
+            crate::draw::stencil_ref(list, reference);
+        } else {
+            // FAVELA: the capture's ops keep a line for every set, as before the dedup: a list
+            // begun before the captured frame still shows the reference its draws use there.
+            #[cfg(feature = "diagnostics")]
+            crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x} (kept)"));
+        }
+    }
+
+    fn cache_depth_bounds(&mut self, min: f32, max: f32) -> bool {
+        let same = self.depth_bounds.is_some_and(|prev| f32_array_eq(&prev, &[min, max]));
+        self.depth_bounds = Some([min, max]);
+        self.fixed_send(Fixed::DepthBounds, same)
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        if self.cache_depth_bounds(min, max) {
+            crate::draw::depth_bounds(list, min, max);
+        } else {
+            // FAVELA: as in `set_stencil_ref`, the capture keeps the line.
+            #[cfg(feature = "diagnostics")]
+            crate::capture::op(std::ptr::from_ref(list) as usize, || format!("DEPTH BOUNDS {min}..{max} (kept)"));
+        }
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2763,7 +3058,10 @@ impl State {
     }
 
     /// The host list has none of the state the title set: the pipeline, root
-    /// signatures and heaps are set by the next bind, the rest here.
+    /// signatures and heaps are set by the next bind, the rest here, all of
+    /// it, straight onto the host list (never skipped by the cache of
+    /// [`State::set_topology`] and the others: this is what makes the cache
+    /// true of the new host list).
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -2774,7 +3072,7 @@ impl State {
             return;
         }
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            emit_topology(list, self.topology);
         }
         if self.targets_set {
             self.targets_viewed(list);
@@ -2788,8 +3086,7 @@ impl State {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -2878,6 +3175,11 @@ impl State {
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
             // does not read the dword.
+            return 0;
+        }
+        if kind == larp_shader::emit::sites::USER_RTAS_HEAP {
+            // A ray query traces a structure picked from the view heap (`crate::rt::heap_structures`
+            // keeps the heap's structure slots); the shader does not read the dword.
             return 0;
         }
         if kind == larp_shader::emit::sites::USER_POSITIONS {
@@ -3230,7 +3532,10 @@ impl State {
             }
             // FAVELA: with RT Cores, each program with rays once: on the cores (it traces host
             // structures) or emulated (it keeps its walks).
-            if stage.walks_listed || stage.root_srvs.iter().any(|&(s, _)| larp_shader::emit::sites::is_rtas_slot(s)) {
+            if stage.walks_listed
+                || stage.heap_structures
+                || stage.root_srvs.iter().any(|&(s, _)| larp_shader::emit::sites::is_rtas_slot(s))
+            {
                 crate::rt::ray_program(&stage.shader.hash, !stage.walks_listed);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
@@ -3704,9 +4009,18 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        // (larpcity/larp 549b0df, #4178: a gate that only moves forward, so
+        // recorders arriving out of order do not admit a frame again, and
+        // admitted passes one at a time through the refreshes, so a later
+        // frame's do not overtake an earlier one's.)
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+            return Some(gpu);
+        }
+        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        if !admit_heap_pass_frame(&FRAME, frame) {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -3801,7 +4115,6 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -3844,21 +4157,20 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
+                && let before = picks.slots.get(&index)
+                && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                 && !written
             {
                 // Named since the pass began, for the next pass: by a
                 // change of the copies of its memory, or by a release that
                 // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+                let watches = [before.map(|p| p.watch), now.as_ref().map(|p| p.watch)];
                 let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
                     let told = joined(told);
                     watches.iter().flatten().any(|watch| meets(&told, *watch))
                 });
-                let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
-                    before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
-                });
+                let released = crate::descriptor::ended_in(ended, ended_then)
+                    .is_none_or(|gone| before.and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry)));
                 if !changed && !released {
                     HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
                     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -3875,8 +4187,8 @@ impl State {
                         tracing::warn!(
                             slot = index,
                             found = WHAT[what],
-                            watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
-                            entry = ?before.as_ref().and_then(|p| p.entry),
+                            watched = ?before.map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
+                            entry = ?before.and_then(|p| p.entry),
                             view = %text,
                             "buffer views picked by index: the sweep found a slot changed that no event had named (the \
                              first 32 are said)"
@@ -3884,17 +4196,13 @@ impl State {
                     }
                 }
             }
-            if let Some(now) = now {
-                picks.put(index, now);
-            }
+            // Taken and put again only where it changed ([`Picks::update`]).
+            picks.update(index, now);
         }
-        // Per host copy, the span its picked views cover ([`Picks`]' own).
+        // Per host copy, the span its picked views cover ([`Picks`]' own,
+        // kept from pass to pass: [`Picks::published_spans`]).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let spans = picks.published_spans();
         drop(kept);
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
@@ -3903,26 +4211,18 @@ impl State {
         // remembered): streamed geometry then drew from stale buffers, and
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
-                    }
-                }
+        // costs some 30 ms a frame this way. At most one whole refresh of
+        // such a copy a frame, by the copy's own stamp (`Shadow::whole_due`:
+        // a copy made where one let go was has never been refreshed), not a
+        // map of every copy's number under one more lock (larpcity/larp
+        // 549b0df).
+        for (shadow, from, to) in spans.iter() {
+            if shadow.unwatched() && !shadow.whole_due(frame) {
+                continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        drop(_pass);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -5724,11 +6024,27 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
+            // larpcity/larp adeaab5 + fe21e45 (#3844): a list before short of
+            // a record, a word or a place for some entry is built whole (a
+            // build from it wrote past the end and ended the run).
+            if from_before
+                && built.entries.len() == built.before.len()
+                && (built.records.len() != built.entries.len()
+                    || !sized_for(count, built.words.len(), built.at.len()))
+            {
+                once!(
+                    entries = built.entries.len(),
+                    records = built.records.len(),
+                    words = built.words.len(),
+                    at = built.at.len(),
+                    count,
+                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
+                );
+            }
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && names_the_same(&built.entries, &built.before, built.records.len())
+                && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6698,7 +7014,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -7725,6 +8041,254 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+// Porte de larpcity/larp 54bf91a (#1557), GPL-3.0-or-later (via
+// Androtim/MiniXS 06cd6bf, PR #486): `emit_topology`, `f32_array_eq`,
+// `viewports_eq`, `rects_eq` and their tests; the counters are FAVELA's.
+
+/// The title's topology set on the host list (console-only ones as
+/// triangle lists, see [`crate::primitive`]).
+fn emit_topology(list: &HostList, topology: u32) {
+    let host = match topology {
+        RECTANGLES => 4,
+        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+            once!(topology, "topology: a console topology is drawn as a triangle list");
+            4
+        }
+        t => t,
+    };
+    // SAFETY: an open list.
+    unsafe {
+        list.list
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+    };
+}
+
+/// Bit for bit: -0.0 is not 0.0, and a NaN is the same NaN.
+fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
+fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
+}
+
+/// The fixed-function calls of the title's the cache of [`State`] looks at.
+#[derive(Clone, Copy)]
+enum Fixed {
+    Topology,
+    Viewports,
+    Scissors,
+    Blend,
+    Stencil,
+    DepthBounds,
+}
+
+#[cfg(feature = "diagnostics")]
+const FIXED_KINDS: usize = 6;
+
+/// Diagnostics: the fixed-function calls sent to host lists (`[0..6]`) and
+/// skipped (`[6..12]`) since the last report, by [`Fixed`].
+#[cfg(feature = "diagnostics")]
+static FIXED_CALLS: [AtomicU64; 2 * FIXED_KINDS] = [const { AtomicU64::new(0) }; 2 * FIXED_KINDS];
+
+#[cfg(feature = "diagnostics")]
+fn flush_fixed_calls(local: &mut [u32; 2 * FIXED_KINDS]) {
+    for (total, n) in FIXED_CALLS.iter().zip(local.iter_mut()) {
+        if *n != 0 {
+            total.fetch_add(u64::from(*n), Ordering::Relaxed);
+            *n = 0;
+        }
+    }
+}
+
+/// Diagnostics: the line of the fixed-function calls, per frame.
+#[cfg(feature = "diagnostics")]
+fn fixed_report(frames: f64) {
+    let n: [u64; 2 * FIXED_KINDS] = std::array::from_fn(|i| FIXED_CALLS[i].swap(0, Ordering::Relaxed));
+    let sent: u64 = n[..FIXED_KINDS].iter().sum();
+    let skipped: u64 = n[FIXED_KINDS..].iter().sum();
+    if sent + skipped == 0 {
+        return;
+    }
+    let f = |i: usize| n[i] as f64 / frames;
+    tracing::debug!(
+        "  fixed-function state, per frame: {:.1} calls sent to host lists, {:.1} skipped (the host list had the same \
+         value; dedup {}): topology {:.1}/{:.1}, viewports {:.1}/{:.1}, scissors {:.1}/{:.1}, blend factor \
+         {:.1}/{:.1}, stencil ref {:.1}/{:.1}, depth bounds {:.1}/{:.1} (sent/skipped; a list's counts are added when it \
+         is reset or has run)",
+        sent as f64 / frames,
+        skipped as f64 / frames,
+        if crate::perf_flags::opt_fixed_state_dedup() { "on" } else { "off, LARP_OPT_FIXED_STATE_DEDUP=0" },
+        f(0),
+        f(6),
+        f(1),
+        f(7),
+        f(2),
+        f(8),
+        f(3),
+        f(9),
+        f(4),
+        f(10),
+        f(5),
+        f(11),
+    );
+}
+
+#[cfg(test)]
+mod fixed_state_tests {
+    use super::*;
+
+    #[test]
+    fn f32_array_eq_is_bitwise_exact() {
+        assert!(f32_array_eq(&[0.0, 1.0, -0.0, 2.5], &[0.0, 1.0, -0.0, 2.5]));
+        assert!(!f32_array_eq(&[0.0, 1.0], &[-0.0, 1.0]));
+        assert!(f32_array_eq(&[f32::NAN], &[f32::NAN]));
+    }
+
+    #[test]
+    fn viewports_eq_checks_length_and_all_fields() {
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 3840.0,
+            Height: 2160.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert!(viewports_eq(&[vp], &[vp]));
+        assert!(!viewports_eq(&[vp], &[vp, vp]));
+        let mut neg_zero = vp;
+        neg_zero.TopLeftX = -0.0;
+        assert!(!viewports_eq(&[vp], &[neg_zero]));
+        let mut diff_depth = vp;
+        diff_depth.MaxDepth = 0.5;
+        assert!(!viewports_eq(&[vp], &[diff_depth]));
+    }
+
+    #[test]
+    fn empty_viewport_and_scissor_updates_are_never_suppressed() {
+        let mut state = State::default();
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rect = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+
+        // Empty cache + empty update must always emit (not suppressed).
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[]));
+
+        // Non-empty update emits once, then deduplicates.
+        assert!(state.cache_viewports(&[vp]));
+        assert!(!state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(!state.cache_scissors(&[rect]));
+
+        // Bitwise difference (-0.0 vs +0.0) must emit.
+        let mut neg_vp = vp;
+        neg_vp.TopLeftX = -0.0;
+        assert!(state.cache_viewports(&[neg_vp]));
+        assert!(!state.cache_viewports(&[neg_vp]));
+
+        // Explicit empty update after non-empty must emit, clear cache, and let next non-empty emit.
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[vp]));
+
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[rect]));
+    }
+
+    #[test]
+    fn pipeline_switch_and_clear_preserve_and_reset_cached_fixed_state() {
+        let mut state = State::default();
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rect = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let blend = [1.0, 0.5, 0.25, 1.0];
+
+        assert!(state.cache_topology(4));
+        assert!(state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(state.cache_blend_factor(Some(&blend)));
+        assert!(state.cache_stencil_ref(0x7F));
+        assert!(state.cache_depth_bounds(0.1, 0.9));
+
+        // Pipeline switch keeps fixed-function cache intact for subsequent deduplication.
+        state.set_pipeline(0xDEAD_BEEF as crate::object::This);
+        assert!(!state.cache_topology(4));
+        assert!(!state.cache_viewports(&[vp]));
+        assert!(!state.cache_scissors(&[rect]));
+        assert!(!state.cache_blend_factor(Some(&blend)));
+        assert!(!state.cache_stencil_ref(0x7F));
+        assert!(!state.cache_depth_bounds(0.1, 0.9));
+
+        // State::clear() (on list reset) invalidates every fixed-function cache entry.
+        state.clear();
+        assert!(state.cache_topology(4));
+        assert!(state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(state.cache_blend_factor(Some(&blend)));
+        assert!(state.cache_stencil_ref(0x7F));
+        assert!(state.cache_depth_bounds(0.1, 0.9));
+
+        // FAVELA: State::reset (the title's Reset) goes through clear().
+        assert!(!state.cache_topology(4));
+        state.reset(std::ptr::null());
+        assert!(state.cache_topology(4));
+    }
+
+    /// FAVELA: a changed value is sent and becomes the cache; going back to
+    /// the earlier one is sent again (the cache holds one value, not a set).
+    #[test]
+    fn a_change_and_a_change_back_are_both_sent() {
+        let mut state = State::default();
+        assert!(state.cache_topology(4));
+        assert!(state.cache_topology(5));
+        assert!(state.cache_topology(4));
+        assert!(!state.cache_topology(4));
+        assert!(state.cache_stencil_ref(1));
+        assert!(state.cache_stencil_ref(2));
+        assert!(state.cache_stencil_ref(1));
+        assert!(state.cache_blend_factor(Some(&[1.0; 4])));
+        assert!(state.cache_blend_factor(None));
+        assert!(state.cache_blend_factor(None));
+        assert!(state.cache_blend_factor(Some(&[1.0; 4])));
+        assert!(!state.cache_blend_factor(Some(&[1.0; 4])));
+        assert!(state.cache_depth_bounds(0.0, 1.0));
+        assert!(state.cache_depth_bounds(0.0, 0.5));
+        assert!(!state.cache_depth_bounds(0.0, 0.5));
+    }
+}
+
 #[cfg(test)]
 mod view_shaped_tests {
     use super::view_shaped;
@@ -7739,5 +8303,215 @@ mod view_shaped_tests {
         for size in [(640, 360), (1024, 1024), (2048, 2048), (4096, 2048), (8192, 2048), (2048, 4096), (1280, 0)] {
             assert!(!view_shaped(size), "{size:?}");
         }
+    }
+}
+
+/// Ported from larpcity/larp 549b0df (#4178) and da95d17 (#4726),
+/// GPL-3.0-or-later.
+#[cfg(test)]
+mod picks_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{Picked, Picks, admit_heap_pass_frame};
+
+    fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
+        let mut out: Vec<(u32, u64, u64)> =
+            picks.published_spans().iter().map(|(s, from, to)| (**s, *from, *to)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn expected_from_slots(picks: &Picks<u32>) -> Vec<(u32, u64, u64)> {
+        let mut by_id: std::collections::BTreeMap<u32, (u64, u64)> = Default::default();
+        for picked in picks.slots.values() {
+            if let Some((shadow, from, to)) = &picked.copy {
+                by_id
+                    .entry(**shadow)
+                    .and_modify(|(min_f, max_t)| {
+                        *min_f = (*min_f).min(*from);
+                        *max_t = (*max_t).max(*to);
+                    })
+                    .or_insert((*from, *to));
+            }
+        }
+        by_id.into_iter().map(|(id, (f, t))| (id, f, t)).collect()
+    }
+
+    #[test]
+    fn picks_cached_spans_skip_rebuild_on_unchanged_and_interior_updates() {
+        let mut picks = Picks::<u32>::default();
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+
+        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        picks.update(1, Some(Picked { copy: Some((a.clone(), 200, 400)), watch: (200, 400), entry: Some(11) }));
+        picks.update(2, Some(Picked { copy: Some((b.clone(), 0, 64)), watch: (0, 64), entry: None }));
+
+        let first = picks.published_spans();
+        assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
+        assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500), (2, 0, 64)]);
+
+        // The same again changes nothing, and keeps the very same snapshot.
+        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        picks.update(99, None);
+        let second = picks.published_spans();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // A range inside [100, 500) keeps the snapshot.
+        picks.update(1, Some(Picked { copy: Some((a.clone(), 250, 350)), watch: (250, 350), entry: Some(11) }));
+        let third = picks.published_spans();
+        assert!(Arc::ptr_eq(&first, &third));
+        assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
+
+        // Moving an outer end makes it again.
+        picks.update(1, Some(Picked { copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
+        let fourth = picks.published_spans();
+        assert!(!Arc::ptr_eq(&first, &fourth));
+        assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
+        assert_eq!(snap_sorted(&mut picks), vec![(1, 50, 600), (2, 0, 64)]);
+
+        // Taking the slot at the outer ends shrinks the span to slot 0's.
+        picks.update(1, None);
+        assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
+        assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500), (2, 0, 64)]);
+
+        // The last slot of copy `b` taken, `b` leaves the snapshot.
+        picks.update(2, None);
+        assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
+        assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500)]);
+        assert_eq!(picks.views, 1);
+
+        picks.update(0, None);
+        assert_eq!(snap_sorted(&mut picks), Vec::<(u32, u64, u64)>::new());
+        assert_eq!(picks.views, 0);
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch.is_empty());
+    }
+
+    #[test]
+    fn picks_cached_spans_match_recomputation_across_churn() {
+        let mut picks = Picks::<u32>::default();
+        let copies: Vec<Arc<u32>> = (0..8u32).map(Arc::new).collect();
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 32
+        };
+        for _ in 0..2_000 {
+            let slot = (next() % 64) as u32;
+            let op = next() % 5;
+            let now = if op == 0 {
+                None
+            } else if op == 1 {
+                Some(Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(slot % 16) })
+            } else {
+                let c = &copies[(next() % copies.len() as u64) as usize];
+                let from = (next() % 16) * 64;
+                let len = ((next() % 16) + 1) * 64;
+                Some(Picked {
+                    copy: Some((c.clone(), from, from + len)),
+                    watch: (from, from + len),
+                    entry: (next() % 2 == 0).then_some(slot % 16),
+                })
+            };
+            picks.update(slot, now);
+            assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
+        }
+    }
+
+    /// (da95d17, #4726.)
+    #[test]
+    fn invalidating_spans_releases_the_cache_reference_but_preserves_active_readers() {
+        let mut picks = Picks::<u32>::default();
+        let copy = Arc::new(1);
+        let weak = Arc::downgrade(&copy);
+        picks.update(0, Some(Picked { copy: Some((copy, 10, 20)), watch: (10, 20), entry: None }));
+
+        let reader = picks.published_spans();
+        picks.update(0, None);
+        assert_eq!(*reader[0].0, 1);
+        drop(reader);
+        assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
+    }
+
+    #[test]
+    fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
+        let gate = AtomicU64::new(0);
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| admit_heap_pass_frame(&gate, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(gate.load(Ordering::Relaxed), 13);
+
+        assert!(admit_heap_pass_frame(&gate, u64::MAX - 2));
+        assert_eq!(gate.load(Ordering::Acquire), u64::MAX - 1);
+        assert!(admit_heap_pass_frame(&gate, u64::MAX - 1));
+        assert_eq!(gate.load(Ordering::Acquire), u64::MAX);
+        assert!(!admit_heap_pass_frame(&gate, u64::MAX));
+        assert!(!admit_heap_pass_frame(&gate, 0));
+    }
+
+    #[test]
+    fn heap_pass_fast_path_and_gate_agree_at_saturation() {
+        let gate = AtomicU64::new(0);
+        let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
+
+        assert!(!fast_path(u64::MAX - 2));
+        assert!(admit_heap_pass_frame(&gate, u64::MAX - 2));
+        assert!(fast_path(u64::MAX - 2));
+
+        // Both recorders miss the fast path; by the time the earlier frame
+        // takes the lock, the later one was admitted.
+        assert!(!fast_path(u64::MAX - 1));
+        assert!(!fast_path(u64::MAX));
+        assert!(admit_heap_pass_frame(&gate, u64::MAX));
+        assert!(!admit_heap_pass_frame(&gate, u64::MAX - 1));
+
+        assert!(fast_path(u64::MAX - 2));
+        assert!(fast_path(u64::MAX - 1));
+        assert!(fast_path(u64::MAX));
+    }
+
+    #[test]
+    fn picked_same_and_unheard_check_slot_fields() {
+        let a1 = Arc::new(1u32);
+        let a2 = Arc::new(1u32);
+        let base = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
+        let identical = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
+        let diff_entry = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(8) };
+        let diff_watch = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x3000), entry: Some(7) };
+        let diff_arc = Picked { copy: Some((a2, 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
+        let diff_range = Picked { copy: Some((a1.clone(), 100, 256)), watch: (0x1000, 0x2000), entry: Some(7) };
+        let no_copy = Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(7) };
+
+        assert!(base.same(&identical));
+        assert!(!base.same(&diff_entry));
+        assert!(!base.same(&diff_watch));
+        assert!(!base.same(&diff_arc));
+        assert!(!base.same(&diff_range));
+        assert!(!base.same(&no_copy));
+
+        let mut picks = Picks::<u32>::default();
+        picks.update(3, Some(base));
+
+        #[cfg(feature = "diagnostics")]
+        {
+            assert_eq!(Picks::unheard(picks.slots.get(&3), true, Some(&identical)), None);
+            assert_eq!(Picks::unheard(picks.slots.get(&3), true, Some(&diff_arc)), Some(3));
+            assert_eq!(Picks::unheard(picks.slots.get(&3), true, Some(&diff_range)), Some(4));
+            assert_eq!(Picks::unheard(picks.slots.get(&3), true, Some(&no_copy)), Some(1));
+            assert_eq!(Picks::unheard(picks.slots.get(&3), false, None), Some(0));
+            assert_eq!(Picks::unheard(None, true, Some(&identical)), Some(2));
+        }
+
+        let snap = picks.published_spans();
+        picks.update(3, Some(identical));
+        assert!(Arc::ptr_eq(&snap, &picks.published_spans()));
+        picks.update(3, Some(diff_entry));
+        assert!(!picks.by_entry.contains(&(7, 3)));
+        assert!(picks.by_entry.contains(&(8, 3)));
+        let snap = picks.published_spans();
+        picks.update(3, Some(diff_range));
+        assert!(!Arc::ptr_eq(&snap, &picks.published_spans()));
     }
 }

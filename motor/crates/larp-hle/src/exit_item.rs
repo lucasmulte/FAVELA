@@ -63,6 +63,53 @@
 //! function called (some 480 bytes, to be read apart): what turns the game
 //! mode into the value passed, and what the function does of it.
 //!
+//! Second run with the player (10/12, FAVELA-22, `mode=One`): the place ran
+//! at each opening of the pause menu (five times), the title passed 0 in
+//! its low byte (story mode; the rest of `edx` is what was left of a stack
+//! address, 0x803feb00 and the like) and 1 was made of it, as on 09/12; the
+//! list (map, game, store, help, photo studio, settings) still had no exit
+//! item. What the probe's bytes say, read by hand:
+//! * the value is `setne` of the mode against story mode: 1 is the title's
+//!   own "not story", the mode where it shows the item by itself. So 1 is
+//!   the right side, and `show0`/`flip` would hide it;
+//! * the function called is `add rcx, 0Ch; mov r8d, 01C46AD2h; jmp
+//!   +0x23ad240`: one of a family of setters (+0x23ad320.. +0x23ad390, one
+//!   field each) of one byte of the title's data store `pause_menu`
+//!   (0x01C46AD2 is its hash). The value is stored and published, not
+//!   counted: what the page does of it is in the page's own description;
+//! * the "object" is that store's fields, no object of a class: the
+//!   "class" the log gave was its first eight bytes less the image's base.
+//!   Its bytes were the same on 09/12 and 10/12, run for run.
+//!
+//! So on both days the title was given the same; on 09/12 the player left
+//! by the item after a save in the "Jogo" page (the log's saves, then the
+//! exit event, 7 s later), and on 10/12 he looked for it in the list
+//! itself and did not open "Jogo". The item is most likely in that page,
+//! not in the list: no field of `pause_menu` adds a line to the list.
+//! Not proven: the common setter's body was not in the probe.
+//!
+//! What follows, from 10/12: a row of ours, "Sair do jogo", in
+//! Configurações > Tela > Motor FAVELA, which does not hang on any of this
+//! (`menu_jogo::rows`, on unless `LARP_MENU_JOGO_SAIR=0`; the same
+//! `end_title`, in two steps since a toggle has no box like this item's:
+//! on, off and on again within 5 s). This place stays as it was (`1` unless asked otherwise),
+//! and the log now says in one run what was open:
+//! * the sixteen bytes of `pause_menu`'s fields at each run logged, and the
+//!   title's low byte (the byte at +0xc is what the run before stored);
+//! * the probe (`LARP_EXIT_ITEM_PROBE=1`) also writes the common setter,
+//!   the setters around ours and the code after the call;
+//! * after each opening of the pause menu, for a while, each script event
+//!   not seen before in that opening (its four words), so the events of
+//!   the "Jogo" page and of its exit item are named; the exit event is
+//!   logged even in `watch`;
+//! * `flip` looks at the low byte alone (it looked at 32 bits, and the
+//!   stack's leftovers made it 0 always).
+//!
+//! From 10/12 (branch favela/sair-lista): an entry "Sair do jogo" of ours
+//! under "Configurações" in the pause menu's list is `crate::pause_sair`
+//! (`LARP_PAUSE_SAIR`); this module hands it each opening (the call above)
+//! and, once the entry is in the list, each script event.
+//!
 //! The addresses, bytes and the event's name are facts about the title,
 //! taken from the notes of XLauncher V3 (GPL-3.0) on the same build; no code
 //! of it is here.
@@ -72,8 +119,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// The value passed at `SHOWN` is made ours by [`install`]: the hook ends
 /// the title on its event.
 static SHOWN_BY_US: AtomicBool = AtomicBool::new(false);
-/// The title's image, for the log of [`shown_called`] (0 until installed).
-static BASE: AtomicU64 = AtomicU64::new(0);
 /// How often the title ran the call at `SHOWN`.
 static SHOWN_CALLS: AtomicU64 = AtomicU64::new(0);
 /// The title's value at the last of them, and one more (so 0 is "none yet").
@@ -98,12 +143,25 @@ const SHOWN: Site = Site { rva: 0x235_6cc2, bytes: &[0x44, 0x89, 0xF2, 0xE8, 0xB
 /// Of [`SHOWN`], where its call is, and the function it calls.
 const SHOWN_CALL: usize = SHOWN.rva + 3;
 const SHOWN_CALLEE: usize = 0x23a_d380;
+/// The field of `pause_menu` that function writes (its `add rcx, 0Ch`, read
+/// in the probe of 10/12).
+const SHOWN_FIELD: usize = 0xc;
 /// How many runs of the call are logged whatever the value, and how many
 /// more for a value that changed.
 const SHOWN_LOGGED: u64 = 32;
 const SHOWN_CHANGES: u64 = 64;
 /// At these many script events seen, the log says how often the call ran.
 const EVENTS_SAID: [u64; 4] = [200, 2_000, 20_000, 200_000];
+/// What else `LARP_EXIT_ITEM_PROBE=1` writes (10/12): the setters' common
+/// body, the setters around the one called, and the code after the call.
+const PROBE_MORE: [(&str, usize, usize); 3] =
+    [("the setters' common body", 0x23a_d240, 0x60), ("the setters around the one called", 0x23a_d320, 0x80), ("the code after the call", 0x235_6ce7, 0x80)];
+/// For how long after an opening of the pause menu (the call at [`SHOWN`])
+/// the script events are logged, each new set of words once; how many sets
+/// at most for each opening, and for how many openings.
+const EVENT_WINDOW_MS: u64 = 120_000;
+const EVENT_SETS: usize = 64;
+const EVENT_OPENINGS: u64 = 8;
 
 /// What is made of the value the title passes at [`SHOWN`]
 /// (`LARP_EXIT_ITEM`).
@@ -138,8 +196,9 @@ impl Mode {
             Mode::Off | Mode::Watch => None,
             Mode::One => Some(1),
             Mode::Zero => Some(0),
-            // (The low 32 bits are the argument.)
-            Mode::Flip => Some(u64::from(value as u32 == 0)),
+            // (The low byte is the argument: the title makes it with `setne`
+            // into a register whose other bytes are a stack address's.)
+            Mode::Flip => Some(u64::from(value as u8 == 0)),
         }
     }
 }
@@ -159,13 +218,42 @@ fn logged(n: u64, value: u64, last: Option<u64>, changes: &AtomicU64) -> bool {
 
 /// `bytes` as the log has them: two hex digits each, sixteen to a line,
 /// each line after the RVA of its first.
-fn hex(rva: usize, bytes: &[u8]) -> String {
+pub(crate) fn hex(rva: usize, bytes: &[u8]) -> String {
     bytes
         .chunks(16)
         .enumerate()
         .map(|(i, line)| format!("\n  +{:#09x}: {}", rva + 16 * i, line.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")))
         .collect()
 }
+/// Milliseconds since the first time this was asked, and one more (so 0 is
+/// "never" where it is kept).
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
+}
+
+/// Whether an event at `now` lies in the window after the opening at
+/// `opened` (both from [`now_ms`]; 0: none yet).
+fn in_window(now: u64, opened: u64) -> bool {
+    opened != 0 && now >= opened && now - opened <= EVENT_WINDOW_MS
+}
+
+/// The sets of words seen since an opening: whether `words` is new to
+/// `seen` (and kept there), while fewer than [`EVENT_SETS`] were.
+fn remember(seen: &mut Vec<[u32; EVENT_WORDS]>, words: [u32; EVENT_WORDS]) -> bool {
+    if seen.len() >= EVENT_SETS || seen.contains(&words) {
+        return false;
+    }
+    seen.push(words);
+    true
+}
+
+/// When the pause menu last opened ([`now_ms`]), and how many times.
+static OPENED_AT: AtomicU64 = AtomicU64::new(0);
+static OPENINGS: AtomicU64 = AtomicU64::new(0);
+/// The sets of words seen since the opening of that number.
+static EVENTS_SEEN: std::sync::Mutex<(u64, Vec<[u32; EVENT_WORDS]>)> = std::sync::Mutex::new((0, Vec::new()));
+
 /// `push rsi; push rdi; sub rsp, 0x38; lea rdi, [rsp+0x20]; mov rsi, rcx`.
 const EVENT: Site =
     Site { rva: 0x27d_d320, bytes: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8D, 0x7C, 0x24, 0x20, 0x48, 0x89, 0xCE], what: "the script events' dispatch" };
@@ -230,28 +318,37 @@ unsafe extern "C" fn shown_called(regs: *mut Regs) {
         regs.rdx = made;
     }
     let n = SHOWN_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    // (An opening of the pause menu: the events after it are logged.)
+    OPENED_AT.store(now_ms(), Ordering::Relaxed);
+    OPENINGS.store(n, Ordering::Relaxed);
+    // (The pause list's "Sair do jogo": what is around these fields, once,
+    // and the movies asked for after an opening, with the probe.)
+    crate::pause_sair::opened(object);
     let last = SHOWN_LAST.swap(title.wrapping_add(1), Ordering::Relaxed).checked_sub(1);
     static CHANGES: AtomicU64 = AtomicU64::new(0);
     if !logged(n, title, last, &CHANGES) {
         return;
     }
-    let base = BASE.load(Ordering::Relaxed);
-    // The object's class, by where its table of functions lies in the image.
-    // SAFETY: an object the title is calling a function on, read only if it
-    // can be a pointer.
-    let class = pointer_ok(object).then(|| unsafe { (object as *const u64).read_unaligned() }.wrapping_sub(base));
+    // The fields of the title's data store `pause_menu` the call is made on
+    // (at +0xc, the byte the run before stored; this run's is stored by the
+    // call, after us).
+    // SAFETY: the fields the title's setter is about to write one byte of
+    // (`add rcx, 0Ch`), read only if it can be a pointer.
+    let fields = pointer_ok(object).then(|| unsafe { (object as *const [u8; 16]).read_unaligned() });
     // SAFETY: a plain query.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     tracing::info!(
         run = n,
         thread,
         title = format_args!("{title:#x}"),
+        title_low = format_args!("{:#04x}", title as u8),
         made = format_args!("{:#x}", made.unwrap_or(title)),
         object = format_args!("{object:#x}"),
-        class = format_args!("{class:x?}"),
+        fields = format_args!("{fields:02x?}"),
+        stored_before = format_args!("{:x?}", fields.map(|f| f[SHOWN_FIELD])),
         r8 = format_args!("{:#x}", regs.r8),
         r9 = format_args!("{:#x}", regs.r9),
-        "exit item: the pause menu passed its value for the exit item"
+        "exit item: the pause menu passed its value for the exit item (fields: pause_menu's +0..+0xf before the call; stored_before: its +0xc, what the run before stored)"
     );
 }
 
@@ -268,8 +365,15 @@ unsafe extern "C" fn event_entered(regs: *mut Regs) {
             "exit item: script events seen so far, and how often the pause menu's call for its exit item ran"
         );
     }
-    // (With the item left hidden by us, nothing of the title's is changed.)
-    if !SHOWN_BY_US.load(Ordering::Relaxed) {
+    // (After an opening of the pause menu, its events are looked at even
+    // with the item left hidden by us: they are only read and logged.)
+    let opening = OPENINGS.load(Ordering::Relaxed);
+    let watching = opening != 0 && opening <= EVENT_OPENINGS && in_window(now_ms(), OPENED_AT.load(Ordering::Relaxed));
+    let ours = SHOWN_BY_US.load(Ordering::Relaxed);
+    // (The pause list's entry of ours, once in the list, is looked for in
+    // each event: `crate::pause_sair`.)
+    let listening = crate::pause_sair::listening();
+    if !ours && !watching && !listening {
         return;
     }
     // SAFETY: `callhook`'s saved registers; `rcx` is the function's first
@@ -282,6 +386,24 @@ unsafe extern "C" fn event_entered(regs: *mut Regs) {
     // channel and its event, sixteen bytes from 0x20 on, which the function
     // goes on to read.
     let words = unsafe { ((state as usize + EVENT_FROM) as *const [u32; EVENT_WORDS]).read_unaligned() };
+    if listening {
+        crate::pause_sair::event(&words);
+    }
+    // (Never waits: an event the lock is busy for is not logged.)
+    if watching && let Ok(mut seen) = EVENTS_SEEN.try_lock() {
+        if seen.0 != opening {
+            *seen = (opening, Vec::new());
+        }
+        if remember(&mut seen.1, words) {
+            tracing::info!(
+                opening,
+                set = seen.1.len(),
+                words = format_args!("{words:08x?}"),
+                exit = exit_at(&words).is_some(),
+                "exit item: a script event after the pause menu opened (each set of its four words once; the exit event is f352993a)"
+            );
+        }
+    }
     let Some(at) = exit_at(&words) else {
         return;
     };
@@ -290,8 +412,13 @@ unsafe extern "C" fn event_entered(regs: *mut Regs) {
         tracing::info!(
             shown_runs = SHOWN_CALLS.load(Ordering::Relaxed),
             word = format_args!("+{:#x}", EVENT_FROM + 4 * at),
-            "exit item: the player chose to leave the game in the pause menu"
+            acted = ours,
+            "exit item: the player chose to leave the game in the pause menu (the title's own item; acted=false: watch, nothing done)"
         );
+    }
+    // (In `watch` the title's own event is left to it.)
+    if !ours {
+        return;
     }
     // (Returns at once: the suspending, the wait for a save and the end are
     // on threads of their own. Later calls do nothing.)
@@ -329,14 +456,14 @@ pub unsafe fn install(base: usize) {
     // `LARP_EXIT_ITEM_PROBE=1`: the title's code around the two places of
     // the pause menu and at the function called, to the log, once.
     if std::env::var("LARP_EXIT_ITEM_PROBE").is_ok_and(|v| v.trim() == "1") {
-        for (what, rva, n) in [("around the pause menu's check and call", MODE_CHECK.rva - 0x80, 0xE0), ("the function called", SHOWN_CALLEE, 0x100)] {
+        let first = [("around the pause menu's check and call", MODE_CHECK.rva - 0x80, 0xE0), ("the function called", SHOWN_CALLEE, 0x100)];
+        for (what, rva, n) in first.into_iter().chain(PROBE_MORE) {
             match read(rva, n) {
                 Some(bytes) => tracing::info!("exit item: probe, {what}:{}", hex(rva, &bytes)),
                 None => tracing::warn!("exit item: probe, {what}: not in the image"),
             }
         }
     }
-    BASE.store(base as u64, Ordering::Relaxed);
     // The hook first: the item is not shown unless choosing it ends the
     // title; and the hook does nothing until the item is shown.
     // SAFETY: the caller's promise; whole instructions that name no address
@@ -483,8 +610,51 @@ mod tests {
         assert_eq!(Mode::Flip.made(0), Some(1));
         assert_eq!(Mode::Flip.made(1), Some(0));
         assert_eq!(Mode::Flip.made(0x1234), Some(0));
-        // (Only the low half is the argument: its high half is whatever was there.)
+        // (Only the low byte is the argument: the rest is whatever was there.)
         assert_eq!(Mode::Flip.made(0xFFFF_FFFF_0000_0000), Some(1));
+        // The title's values of 10/12: a stack address's leftovers over a 0.
+        for title in [0x803f_eb00u64, 0x801f_ee00, 0x807f_eb00, 0x805f_ec00] {
+            assert_eq!(Mode::Flip.made(title), Some(1), "{title:#x}");
+            assert_eq!(Mode::Flip.made(title | 1), Some(0), "{title:#x}");
+        }
+    }
+
+    #[test]
+    fn the_events_after_an_opening_are_logged_each_set_once_and_bounded() {
+        // The window: none before the first opening, then a while.
+        assert!(!in_window(5_000, 0));
+        assert!(in_window(1_000, 1_000));
+        assert!(in_window(1_000 + EVENT_WINDOW_MS, 1_000));
+        assert!(!in_window(1_001 + EVENT_WINDOW_MS, 1_000));
+        assert!(!in_window(999, 1_000), "an opening after the event");
+        assert!(now_ms() >= 1, "0 is never");
+        // Each set of words once, and so many at most.
+        let mut seen = Vec::new();
+        assert!(remember(&mut seen, [1, 2, 3, 4]));
+        assert!(!remember(&mut seen, [1, 2, 3, 4]));
+        assert!(remember(&mut seen, [1, 2, 3, 5]));
+        let more = (0..10 * EVENT_SETS as u32).filter(|i| remember(&mut seen, [0, 0, 0, 100 + i])).count();
+        assert_eq!(more, EVENT_SETS - 2);
+        assert_eq!(seen.len(), EVENT_SETS);
+        assert!(!remember(&mut seen, [9, 9, 9, 9]), "full");
+        // The exit event among them is told.
+        assert_eq!(exit_at(&[0x10, EXIT_GAME, 0, 0]), Some(1));
+        assert!(EVENT_OPENINGS >= 1 && EVENT_SETS >= 16);
+    }
+
+    #[test]
+    fn the_probe_s_more_places_are_the_ones_read_by_hand() {
+        // The setters around the one called hold it (16 bytes each).
+        let (_, setters, n) = PROBE_MORE[1];
+        assert!(setters <= SHOWN_CALLEE && SHOWN_CALLEE + 0x10 <= setters + n);
+        // The code after the call: after it, and on past the probe's first
+        // place (which ends 0x60 after the check).
+        let (_, after, n) = PROBE_MORE[2];
+        assert!(after > SHOWN_CALL + 5);
+        assert!(after + n > MODE_CHECK.rva + 0x60);
+        let (_, common, _) = PROBE_MORE[0];
+        assert!(common < SHOWN_CALLEE);
+        assert_eq!(SHOWN_FIELD, 0xc);
     }
 
     #[test]

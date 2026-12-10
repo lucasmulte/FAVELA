@@ -19,6 +19,7 @@
 //! (`larp_game::settings::When::Reset`).
 
 mod adopt;
+mod api;
 mod file;
 mod menu;
 
@@ -29,7 +30,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, input, is_open};
+pub use api::{Applies, Changed, RESTART_CODE, Refused, Row, apply_profile, chosen, profile, restart_now, restart_pending, row_of, rows, set, set_text};
+pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PIN, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, input, is_open};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -101,6 +103,7 @@ impl Opt {
                     Target::Upscaler | Target::FrameGenerator => {
                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                     }
+                    Target::DisplayMode => larp_core::i18n::text("menu.default.display_mode").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -204,6 +207,14 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     }
     // (the ray-tracing cores' choice is written `on`; `rt-cores` names it too)
     let value = if s.target == Target::HostRt && value.trim().eq_ignore_ascii_case("rt-cores") { "on" } else { value };
+    // FAVELA: the FPS counter's `full` (and its 2) of before, the whole panel
+    // from the start, is the small one: the whole one is F9's alone, for the
+    // session (`larp_gpu::overlay::perf`).
+    let value = if s.target == Target::FpsCounter && matches!(value.trim().to_ascii_lowercase().as_str(), "full" | "2") {
+        "small"
+    } else {
+        value
+    };
     if let Some(i) = s
         .choices
         .iter()
@@ -212,10 +223,26 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         return Some(Some(i));
     }
     let n = value.parse::<f64>().ok()?;
+    let n = if s.target == Target::FrameGeneration { legacy_frame_generation(n) } else { n };
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
         .map(Some)
+}
+
+/// FAVELA: frame generation's number in the settings file as it was meant
+/// when written: until 5x and 6x (whose counts are now 4 and 5) the numbers
+/// 4 and 5 were dynamic and NVIDIA's dynamic, now
+/// `larp_gpu::dlssfg::DYNAMIC` and `DYNAMIC_NVIDIA`. 5x and 6x are written
+/// by their words.
+fn legacy_frame_generation(n: f64) -> f64 {
+    if (n - 4.0).abs() < 1e-4 {
+        f64::from(larp_gpu::dlssfg::DYNAMIC)
+    } else if (n - 5.0).abs() < 1e-4 {
+        f64::from(larp_gpu::dlssfg::DYNAMIC_NVIDIA)
+    } else {
+        n
+    }
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -248,11 +275,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
-        Target::Borderless => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
+        // (no variable fixes it: `LARP_DISPLAY_MODE` is read by `larp_gpu::display_mode`)
+        Target::DisplayMode => larp_gpu::DisplayMode::of(&text).map(larp_gpu::DisplayMode::value),
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -270,18 +294,42 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("rt-cores") => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // FAVELA: `ngx` or `streamline` (also `sl`, as larpcity/larp reads
+        // `LARP_FG_BACKEND`), or 0 and 1.
+        Target::FrameGenerationBackend => backend_value(&text),
         // One of the option's own values, by its text.
         Target::Reflex | Target::FpsCounter | Target::Console | Target::NeuralRendering => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
+        // Off or on, by the text or as 0 and 1.
+        Target::AntiLag => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // Off, or one of the option's rates (0 is off).
+        Target::AntiLagMaxFps => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().and_then(|n| s.choices.iter().find(|c| c.value == n)).map(|c| c.value),
+        },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
+        // to each frame, 3 two, 4 three, 5 four, 6 five (the rate: 2x to
+        // 6x); `dynamic` (or `dyn`) as many as reach the target (FAVELA).
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
+            t if t.eq_ignore_ascii_case("dyn") => Some(f64::from(larp_gpu::dlssfg::DYNAMIC)),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // `monitor` (or 0), the monitor's refresh, or a rate from 30 to 1000
+        // (FAVELA).
+        Target::FrameGenerationTarget => match text.trim() {
+            t if t.eq_ignore_ascii_case("monitor") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (30.0..=1000.0).contains(v)).map(f64::round),
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
@@ -312,9 +360,25 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// FAVELA: the frame generation backend's value of a word (`LARP_FG_BACKEND`):
+/// 0 ours (`ngx`, `0`), 1 Streamline (`streamline`, `sl`, `1`). Read by
+/// `larp_gpu::slfg::backend_word`, the reader of the variable there, so the
+/// two never differ.
+fn backend_value(text: &str) -> Option<f64> {
+    larp_gpu::slfg::backend_word(Some(std::ffi::OsStr::new(text))).map(|streamline| if streamline { 1.0 } else { 0.0 })
+}
+
 /// Gives the layer the value of one of its own options that takes effect
-/// while the title runs (`None`: its default); nothing for the others.
+/// while the title runs (`None`: its default); nothing for the others. A
+/// change of this run (the menu, the settings' API).
 fn ours(target: Target, value: Option<f64>) {
+    ours_from(target, value, larp_gpu::DisplayFrom::Menu);
+}
+
+/// [`ours`], from `from`: the display mode takes the settings file's value at
+/// the start, or read again, otherwise than the menu's
+/// (`larp_gpu::display_mode`).
+fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
     use larp_gpu::reflex::{self, Mode};
     match target {
         Target::Reflex => reflex::set(match value {
@@ -322,16 +386,21 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::AntiLag => larp_gpu::antilag::set(value == Some(1.0)),
+        Target::AntiLagMaxFps => larp_gpu::antilag::set_max_fps(value.unwrap_or(0.0) as u32),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
+        Target::FrameGenerationTarget => larp_gpu::dlssfg::ask_target(value.unwrap_or(0.0) as u32),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Ambient => larp_gpu::ambient::ask(value),
-        Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
+        Target::DisplayMode => larp_gpu::ask_display_mode(value.and_then(larp_gpu::DisplayMode::of_value), from),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        // Taken when the host device is made (later: at the next start).
+        Target::FrameGenerationBackend => larp_gpu::slfg::ask_backend(value == Some(1.0)),
         Target::NeuralRendering => {}
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::Language => {
@@ -455,6 +524,15 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "dynamic" => Some("menu.choice.dynamic"),
+        "dynamic_nvidia" => Some("menu.choice.dynamic_nvidia"),
+        // (names, the same in every language)
+        "ngx" => return "NGX".to_owned(),
+        "streamline" => return "Streamline".to_owned(),
+        "monitor" => Some("menu.choice.monitor"),
+        "fullscreen" => Some("menu.choice.fullscreen"),
+        "borderless" => Some("menu.choice.borderless"),
+        "windowed" => Some("menu.choice.windowed"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -482,13 +560,17 @@ fn ray_status(def: &Setting, rays: bool) -> Option<&'static str> {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::AntiLag => larp_gpu::antilag::status(),
+        Target::AntiLagMaxFps => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+        Target::FrameGenerationTarget => larp_gpu::dlssfg::target_status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::Ambient => larp_gpu::ambient::status(),
-        Target::Borderless => larp_gpu::borderless_status(),
+        Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FrameGenerationBackend => larp_gpu::slfg::backend_status(),
         Target::NeuralRendering => larp_core::i18n::text(if larp_gpu::dlss::neural_rendering() {
             "status.dlss5_found"
         } else {
@@ -508,6 +590,12 @@ fn ours_status(target: Target) -> String {
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
 pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+
+/// The settings file's keys that are the F10 menu's own and no option of the
+/// title's: the pad's chord that opens it, and how long it is held (its
+/// Controle tab writes them, in their own section, `file::MENU_SECTION`), and
+/// the mods kept on top of the mods' tab.
+pub const MENU_KEYS: &[&str] = &[menu::CHORD_KEY, menu::HOLD_KEY, menu::FAVORITES_KEY];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -659,8 +747,117 @@ mod layer_tests {
             assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
+        // The menu's own keys too, and none is a layer's.
+        for key in super::MENU_KEYS {
+            assert!(SETTINGS.iter().all(|s| s.key != *key) && !LAYER_KEYS.contains(key), "{key}");
+            assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
+        }
+    }
+
+    /// AMD's Anti-Lag 2 (FAVELA): off unless asked for; what the launcher
+    /// writes (`anti_lag = on`, `anti_lag_max_fps = 60`) is read, by its
+    /// text or its number; a rate not offered is not.
+    #[test]
+    fn the_anti_lag_keys_are_read_as_the_launcher_writes_them() {
+        use larp_game::settings::{ANTI_LAG_KEY, ANTI_LAG_MAX_FPS_KEY, Setting, Target};
+        let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let value = |def: &Setting, text: &str| super::parse(def, text).map(|pick| pick.map(|i| def.choices[i].value));
+        let on = of(ANTI_LAG_KEY);
+        assert_eq!((on.target, on.target.layer_default()), (Target::AntiLag, Some("off")));
+        for (text, want) in [("on", 1.0), ("On", 1.0), ("1", 1.0), ("off", 0.0), ("0", 0.0)] {
+            assert_eq!(value(on, text), Some(Some(want)), "{text}");
+        }
+        assert_eq!(value(on, "default"), Some(None));
+        assert_eq!(value(on, "boost"), None);
+        let fps = of(ANTI_LAG_MAX_FPS_KEY);
+        assert_eq!((fps.target, fps.target.layer_default()), (Target::AntiLagMaxFps, Some("off")));
+        for (text, want) in [("off", 0.0), ("0", 0.0), ("60", 60.0), ("144", 144.0)] {
+            assert_eq!(value(fps, text), Some(Some(want)), "{text}");
+        }
+        assert_eq!(value(fps, "61"), None);
+        // (in the file beside Reflex, in the same section)
+        let mut file = file::File::parse("[picture]
+reflex = on
+");
+        file.set(on.key, "on", on.page);
+        file.set(fps.key, "60", fps.page);
+        let text = file.text();
+        assert_eq!(layer_value_in(&text, "reflex").as_deref(), Some("on"));
+        assert_eq!(layer_value_in(&text, ANTI_LAG_KEY).as_deref(), Some("on"));
+        assert_eq!(layer_value_in(&text, ANTI_LAG_MAX_FPS_KEY).as_deref(), Some("60"));
+        assert_eq!(on.page, of("reflex").page);
     }
 }
+
+/// FAVELA: a line of the settings file as [`load`] reads it: the old borderless switch
+/// (`borderless = on|off|default`, before the three display modes) as `display_mode` (on
+/// borderless, off windowed), unless the file has a `display_mode` line, which then is the only
+/// one read (`None`: the line is skipped). Every other line as it is.
+pub(super) fn legacy_entry<'a>(key: &'a str, value: &'a str, has_display_mode: bool) -> Option<(&'a str, &'a str)> {
+    use larp_game::settings::{DISPLAY_MODE_KEY, LEGACY_BORDERLESS_KEY};
+    if key != LEGACY_BORDERLESS_KEY {
+        return Some((key, value));
+    }
+    if has_display_mode {
+        return None;
+    }
+    let mode = match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" => "borderless",
+        "off" | "0" => "windowed",
+        "default" => "default",
+        // (not a value of either: said in the log as the line's)
+        _ => return Some((DISPLAY_MODE_KEY, value)),
+    };
+    Some((DISPLAY_MODE_KEY, mode))
+}
+
+#[cfg(test)]
+mod display_mode_tests {
+    use super::{SETTINGS, legacy_entry, parse};
+    use larp_game::settings::{DISPLAY_MODE_KEY, LEGACY_BORDERLESS_KEY, Target};
+    use larp_gpu::DisplayMode;
+
+    /// The option's three words are `larp_gpu::DisplayMode`'s, each with its number.
+    #[test]
+    fn the_display_modes_words_and_numbers_are_the_engines() {
+        let def = SETTINGS.iter().find(|s| s.key == DISPLAY_MODE_KEY).expect("the display mode's option");
+        assert_eq!(def.target, Target::DisplayMode);
+        assert!(def.env.is_none(), "the menu changes it whatever the launcher sent");
+        assert_eq!(def.choices.len(), 3);
+        for c in def.choices {
+            let mode = DisplayMode::of(c.text).expect(c.text);
+            assert_eq!(mode.word(), c.text);
+            assert_eq!(DisplayMode::of_value(c.value), Some(mode), "{}", c.text);
+        }
+        assert_eq!(parse(def, "Windowed").flatten().map(|i| def.choices[i].text), Some("windowed"));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert!(SETTINGS.iter().all(|s| s.key != LEGACY_BORDERLESS_KEY), "the old switch is no option of its own");
+    }
+
+    /// `borderless = on|off` of before is the display mode where the file has no `display_mode`.
+    #[test]
+    fn the_old_borderless_line_is_read_as_the_display_mode() {
+        let mode = |value: &'static str| legacy_entry(LEGACY_BORDERLESS_KEY, value, false);
+        assert_eq!(mode("on"), Some((DISPLAY_MODE_KEY, "borderless")));
+        assert_eq!(mode("ON"), Some((DISPLAY_MODE_KEY, "borderless")));
+        assert_eq!(mode("1"), Some((DISPLAY_MODE_KEY, "borderless")));
+        assert_eq!(mode("off"), Some((DISPLAY_MODE_KEY, "windowed")));
+        assert_eq!(mode(" 0 "), Some((DISPLAY_MODE_KEY, "windowed")));
+        assert_eq!(mode("default"), Some((DISPLAY_MODE_KEY, "default")));
+        assert_eq!(mode("maybe"), Some((DISPLAY_MODE_KEY, "maybe")));
+        // With a `display_mode` line the old one is not read; other lines are as they are.
+        assert_eq!(legacy_entry(LEGACY_BORDERLESS_KEY, "off", true), None);
+        assert_eq!(legacy_entry(DISPLAY_MODE_KEY, "fullscreen", true), Some((DISPLAY_MODE_KEY, "fullscreen")));
+        assert_eq!(legacy_entry("reflex", "on", false), Some(("reflex", "on")));
+        // Each is a value of the option.
+        let def = SETTINGS.iter().find(|s| s.key == DISPLAY_MODE_KEY).unwrap();
+        for value in ["on", "off", "default"] {
+            let (_, read) = mode(value).unwrap();
+            assert!(parse(def, read).is_some(), "{value}");
+        }
+    }
+}
+
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
@@ -734,12 +931,21 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    let has_display_mode = file.entries().any(|e| e.key == larp_game::settings::DISPLAY_MODE_KEY);
     for e in file.entries() {
-        // Read by `larp run` before the title starts.
-        if LAYER_KEYS.contains(&e.key) {
+        // Read by `larp run` before the title starts; the menu's own, by the menu.
+        // (And custom graphics kept through a change of console: `api`.)
+        if LAYER_KEYS.contains(&e.key)
+            || MENU_KEYS.contains(&e.key)
+            || e.key == larp_game::profiles::KEPT_KEY
+        {
             continue;
         }
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+        // FAVELA: the old borderless switch, read as the display mode.
+        let Some((key, value)) = legacy_entry(e.key, e.value, has_display_mode) else {
+            continue;
+        };
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -748,7 +954,7 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
-        match parse(o.def, e.value) {
+        match parse(o.def, value) {
             Some(pick) => o.wanted = pick,
             None => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
@@ -763,7 +969,7 @@ pub fn load(path: PathBuf) {
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
-            ours(o.def.target, o.written());
+            ours_from(o.def.target, o.written(), larp_gpu::DisplayFrom::Startup);
         }
     }
     let set: Vec<String> = opts
@@ -829,11 +1035,13 @@ pub fn load(path: PathBuf) {
             )
         );
     }
+    // (The menu's own keys: the pad's chord is set from here on.)
+    let menu_state = menu::Menu::from_file(&file);
     *state() = Some(State {
         path,
         file,
         opts,
-        menu: menu::Menu::default(),
+        menu: menu_state,
         manager: None,
         live: false,
         applied: false,
@@ -987,13 +1195,17 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
+            | Target::AntiLagMaxFps
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
             | Target::Ambient
-            | Target::Borderless
+            | Target::DisplayMode
             | Target::FrameGeneration
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
+            | Target::FrameGenerationBackend
             | Target::NeuralRendering
             | Target::TextureDetail
             | Target::FpsCounter
@@ -1032,13 +1244,17 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
+            | Target::AntiLagMaxFps
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
             | Target::Ambient
-            | Target::Borderless
+            | Target::DisplayMode
             | Target::FrameGeneration
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
+            | Target::FrameGenerationBackend
             | Target::NeuralRendering
             | Target::TextureDetail
             | Target::FpsCounter
@@ -1065,6 +1281,9 @@ pub unsafe fn applying(block: *mut u8) {
     let keep_taa = keep_game_taa();
     let rays = larp_gpu::host_ray_tracing();
     let mut ours = Vec::new();
+    // The title's own value of every option at its first apply, read before
+    // anything of ours goes in (`title_values_line`).
+    let mut own = Vec::new();
     // `LARP_SETTINGS_ADOPT=1` (`adopt`): what the player changed in the
     // title's own menu is taken, not undone. Without the switch every
     // verdict is as before: ours imposed, the title's own left.
@@ -1080,6 +1299,9 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            own.push((o.def.key, o.number(was)));
+        }
         let held = held_ray_option(o.def, rays);
         let want = held.or_else(|| effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa));
         let fixed = o.env.is_some() || held.is_some() || matches!(o.when(live), When::Start(_));
@@ -1173,7 +1395,18 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        println!("{}", title_values_line(&own));
     }
+}
+
+/// The line of the title's own value of every option at its first apply,
+/// `key=value` in the options' order, for a launcher to show as "the
+/// game's value". The separator is `", "`; a choice word may hold spaces
+/// ("ultra performance") but none holds the separator, so a reader splits
+/// on it. (Porte de larpcity/larp f69f15d, #4406.)
+fn title_values_line(pairs: &[(&str, String)]) -> String {
+    let list: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("settings       the title's own values: {}", list.join(", "))
 }
 
 /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -1325,5 +1558,131 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    /// The line of the title's own values: `key=value`, in order, split on
+    /// `", "`.
+    #[test]
+    fn title_values_line_lists_every_pair_in_order() {
+        let pairs = [
+            ("taa", "high".to_owned()),
+            ("resolution", "2560x1440".to_owned()),
+            ("upscaler", "ultra performance".to_owned()),
+        ];
+        assert_eq!(
+            super::title_values_line(&pairs),
+            "settings       the title's own values: taa=high, resolution=2560x1440, upscaler=ultra performance"
+        );
+        assert!(super::title_values_line(&[]).ends_with("values: "));
+    }
+}
+
+#[cfg(test)]
+mod frame_generation_tests {
+    use super::{SETTINGS, parse};
+
+    /// FAVELA: the file's words for dynamic frame generation and its target.
+    #[test]
+    fn dynamic_frame_generation_and_its_target_are_read() {
+        let fg = SETTINGS.iter().find(|s| s.key == "frame_generation").expect("frame_generation");
+        let value = |s: &larp_game::settings::Setting, text: &str| parse(s, text).and_then(|p| p).map(|i| s.choices[i].value);
+        assert_eq!(value(fg, "Dynamic"), Some(f64::from(larp_gpu::dlssfg::DYNAMIC)));
+        // (the fixed counts stay as they were; 5x and 6x are 4 and 5 generated)
+        for (text, v) in [("off", 0.0), ("2x", 1.0), ("3x", 2.0), ("4x", 3.0), ("5x", 4.0), ("6x", 5.0)] {
+            assert_eq!(value(fg, text), Some(v), "{text}");
+        }
+        let target = SETTINGS
+            .iter()
+            .find(|s| s.key == larp_game::settings::FRAME_GENERATION_TARGET_KEY)
+            .expect("frame_generation_target");
+        for (text, v) in [("monitor", 0.0), ("60", 60.0), ("90", 90.0), ("120", 120.0), ("144", 144.0), ("165", 165.0), ("240", 240.0)] {
+            assert_eq!(value(target, text), Some(v), "{text}");
+        }
+        assert_eq!(parse(target, "default"), Some(None));
+        assert_eq!(parse(target, "7"), None);
+    }
+
+    /// FAVELA: the FPS counter is off or the small one; the file's `full` of
+    /// before (the whole panel at every start) is read as the small one, and
+    /// no choice is the whole panel (F9's alone, for the session).
+    #[test]
+    fn the_fps_counters_full_is_read_as_small_and_no_choice_is_the_whole_panel() {
+        let fps = SETTINGS.iter().find(|s| s.key == "fps_counter").expect("fps_counter");
+        let text = |t: &str| parse(fps, t).map(|p| p.map(|i| fps.choices[i].text));
+        assert_eq!(fps.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "small"]);
+        assert_eq!(text("off"), Some(Some("off")));
+        assert_eq!(text("small"), Some(Some("small")));
+        assert_eq!(text("full"), Some(Some("small")), "the settings.ini of 10/12: small at start");
+        assert_eq!(text(" FULL "), Some(Some("small")));
+        assert_eq!(text("2"), Some(Some("small")));
+        assert_eq!(text("1"), Some(Some("small")));
+        assert_eq!(text("0"), Some(Some("off")));
+        assert_eq!(text("default"), Some(None));
+        assert_eq!(fps.target.layer_default(), Some("small"));
+        // The other options' `full` is theirs.
+        let texture = SETTINGS.iter().find(|s| s.target == larp_game::settings::Target::TextureDetail).expect("texture detail");
+        assert_eq!(parse(texture, "full").and_then(|p| p).map(|i| texture.choices[i].text), Some("full"));
+    }
+
+    /// FAVELA: 5x and 6x (RTX 50). The file's words keep their meaning (the
+    /// launcher writes them), and the numbers a file may hold from before 5x
+    /// and 6x keep theirs: 4 dynamic, 5 NVIDIA's dynamic.
+    #[test]
+    fn five_and_six_x_and_the_numbers_from_before_them() {
+        let fg = SETTINGS.iter().find(|s| s.key == "frame_generation").expect("frame_generation");
+        let word = |text: &str| parse(fg, text).and_then(|p| p).map(|i| fg.choices[i].text);
+        let value = |text: &str| parse(fg, text).and_then(|p| p).map(|i| fg.choices[i].value);
+        // Every word, any case, and what the layer is asked for with it.
+        for (text, v) in [
+            ("off", 0),
+            ("2x", 1),
+            ("3x", 2),
+            ("4x", 3),
+            ("5x", 4),
+            ("6x", 5),
+            ("dynamic", larp_gpu::dlssfg::DYNAMIC),
+            ("dynamic_nvidia", larp_gpu::dlssfg::DYNAMIC_NVIDIA),
+        ] {
+            assert_eq!(value(text), Some(f64::from(v)), "{text}");
+            assert_eq!(value(&text.to_ascii_uppercase()), Some(f64::from(v)), "{text}");
+            assert_eq!(word(text), Some(text), "the word written back is the same");
+        }
+        assert_eq!(parse(fg, "default"), Some(None));
+        assert_eq!(parse(fg, "7x"), None);
+        // The numbers of a file written before 5x and 6x: as they were meant.
+        for (number, meant) in [("0", "off"), ("1", "2x"), ("2", "3x"), ("3", "4x"), ("4", "dynamic"), ("5", "dynamic_nvidia")] {
+            assert_eq!(word(number), Some(meant), "{number}");
+        }
+        // And the new numbers of the two dynamic ones.
+        assert_eq!(word("100"), Some("dynamic"));
+        assert_eq!(word("101"), Some("dynamic_nvidia"));
+        assert_eq!(word("6"), None, "no count past 5x by number: 6x by its word");
+        // No dynamic value is a count, and no two choices share a value.
+        for c in fg.choices {
+            assert!(c.value <= 5.0 || c.text.starts_with("dynamic"), "{}", c.text);
+            assert_eq!(fg.choices.iter().filter(|d| d.value == c.value).count(), 1, "{}", c.text);
+        }
+    }
+
+    /// FAVELA: NVIDIA's own dynamic, and the backend that alone reaches it.
+    #[test]
+    fn nvidia_dynamic_and_the_streamline_backend_are_read() {
+        use larp_game::settings::{FRAME_GENERATION_BACKEND_KEY, Target, When};
+        let value = |s: &larp_game::settings::Setting, text: &str| parse(s, text).and_then(|p| p).map(|i| s.choices[i].value);
+        let fg = SETTINGS.iter().find(|s| s.key == "frame_generation").expect("frame_generation");
+        assert_eq!(value(fg, "dynamic_nvidia"), Some(f64::from(larp_gpu::dlssfg::DYNAMIC_NVIDIA)));
+        let backend = SETTINGS.iter().find(|s| s.key == FRAME_GENERATION_BACKEND_KEY).expect("frame_generation_backend");
+        assert_eq!(backend.target, Target::FrameGenerationBackend);
+        assert!(matches!(backend.when, When::Start(_)), "decided before the device is made");
+        assert_eq!(backend.env, Some("LARP_FG_BACKEND"));
+        assert_eq!(backend.target.layer_default(), Some("ngx"), "ours by default");
+        assert_eq!(parse(backend, "default"), Some(None));
+        assert_eq!(value(backend, "ngx"), Some(0.0));
+        assert_eq!(value(backend, "streamline"), Some(1.0));
+        assert_eq!(parse(backend, "sl"), None, "the file takes the option's words");
+        // The variable's words, as larpcity/larp's `LARP_FG_BACKEND`.
+        for (text, v) in [("sl", Some(1.0)), ("SL", Some(1.0)), (" streamline\r", Some(1.0)), ("1", Some(1.0)), ("ngx", Some(0.0)), ("0", Some(0.0)), ("dlss", None), ("", None)] {
+            assert_eq!(super::backend_value(text), v, "{text:?}");
+        }
     }
 }

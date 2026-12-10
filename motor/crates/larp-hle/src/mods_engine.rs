@@ -26,14 +26,23 @@
 //! [`crate::mods::Site`]), the orders come from the F10 menu, the queue's
 //! function is reached through the loader's detour.
 //!
+//! Some deeds take more than one call of ours: a vehicle whose model still
+//! loads, a teleport whose ground is not there yet, a weather to let go once
+//! there is a player again. Those wait in [`Pending`], each with its own
+//! [`Wait`] (how often it is tried, and for how long), and while any waits
+//! the call-ins wake for it as they do for an order. A deed that runs out
+//! of time, or whose player is gone, or that "all off" finds waiting, is
+//! given up with what it held given back (the model's request; the place
+//! the player was at).
+//!
 //! Story mode only. None of the title's cheat table is used (it marks the
 //! profile as having cheated): the functions are called themselves.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
-use crate::mods::{self, MODS, Order, Site};
+use crate::mods::{self, MODS, Order, Site, sites};
 
 /// `queue(phase, closure)`: the closure goes to the calling thread's task
 /// queue for `phase`, or runs at once when the thread is in that phase.
@@ -87,6 +96,243 @@ const SLOW: f32 = 0.3;
 /// The switches that are on are set again this often: a mission, or a new
 /// person after a death, undoes them.
 const AGAIN_MS: u64 = 1000;
+/// The most stars "one star more" sets: the title's own most ([`MOST_WANTED`],
+/// as `wanted.rs` reads levels up to it), which is not raised.
+const MOST_STARS: u32 = MOST_WANTED as u32;
+
+// Vehicles (XTrainerVI `xtvi-rt/src/engine.rs` `set_vehicle_damage_proof`,
+// `set_forward_speed`, `flip_upright`, and ReVIctory `title_cheats.rs`
+// `set_vehicle_godmode`; GPL-3.0-or-later: the places, the offsets and what
+// each function is for. Added for FAVELA on 2026-12-10.)
+/// In an entity: its kind (a byte), 2 for a vehicle.
+const ENTITY_KIND: usize = 0x30;
+const KIND_IS_VEHICLE: u8 = 2;
+/// The entities' component world (a pointer) the health component's maker
+/// takes (the same place in both sources).
+const ECS_WORLD: usize = 0x0AB5_6E30;
+/// In a vehicle's health component: the bits that make it take no damage.
+const VEHICLE_DAMAGE_PROOF: usize = 0x2B0;
+const DAMAGE_PROOF_ALL: u8 = 0b111;
+/// In an entity's table of functions: the one that turns it.
+const VTABLE_SET_HEADING: usize = 0x180;
+/// The speed the boost gives a vehicle along the way it faces, in m/s
+/// (about 160 km/h).
+const BOOST: f32 = 45.0;
+
+// The weather (XTrainerVI `engine.rs` `set_weather_now`, ReVIctory
+// `title_cheats.rs`; GPL-3.0-or-later).
+/// How many kinds of weather the title has (a `u32`), and the one held
+/// (an `i32`; -1 with the title's own cycle).
+const WEATHER_COUNT: usize = 0x0AB4_5E80;
+const WEATHER_FORCED: usize = 0x0AB4_61CC;
+/// The kinds "next weather" goes through, by the hash of their names: sunny,
+/// clear, misty, fog, clouds, overcast, dark overcast, drizzle, shower, rain,
+/// thunder, thunderstorm, hurricane, hail, sandstorm. One the title does
+/// not have is passed over.
+const WEATHERS: [u32; 15] = [
+    0x614A_1F91,
+    0x36A8_3D84,
+    0x5974_E8E5,
+    0xD61B_DE01,
+    0x30FD_AF5C,
+    0xBB89_8D2D,
+    0x19D4_F1D9,
+    0x995C_7F44,
+    0xE726_79D5,
+    0x54A6_9840,
+    0xB677_829F,
+    0x7C1C_4A13,
+    0x320D_0951,
+    0x75A9_E268,
+    0xB17F_6111,
+];
+
+// The pools of persons and of vehicles, and an entity (XTrainerVI
+// `xtvi-layout/src/game.rs` and `engine.rs` `clear_area`; GPL-3.0-or-later).
+const PED_POOL: usize = 0x0ABB_6918;
+const VEHICLE_POOL: usize = 0x0ABB_E8C8;
+/// In a pool: where its slots are, a slot's size, how many there are and
+/// how many are taken, the slots' flags (a `u32` each) and the bits of them
+/// that are all set in a slot that is taken.
+const POOL_STORAGE: usize = 0x00;
+const POOL_STRIDE: usize = 0x08;
+const POOL_CAPACITY: usize = 0x0C;
+const POOL_USED: usize = 0x10;
+const POOL_FLAGS: usize = 0x28;
+const POOL_LIVE_MASK: usize = 0x30;
+/// No pool of the title's is larger: one that says it is, is not read.
+const MOST_SLOTS: usize = 1 << 17;
+/// In an entity: its place (`f32` x, y, z within a cell, then the cell's
+/// x and y as `i16`; a cell is [`POSITION_CELL`] wide), and what it is of
+/// the world's population (bits 18 to 21: 1 to 5 is the street's own).
+const ENTITY_POSITION: usize = 0x70;
+const POSITION_CELL: f32 = 32.0;
+const ENTITY_POPULATION: usize = 0xE8;
+/// "Clear the area": how far, and the most taken away at one press (a
+/// person's removal does work at once, next to the title's own threads).
+const CLEAR_RADIUS: f32 = 60.0;
+const MOST_VEHICLES: usize = 30;
+const MOST_PEDS: usize = 10;
+
+// A vehicle from the factory (ReVIctory `spawn_vehicle_by_hash`;
+// GPL-3.0-or-later).
+/// A model's id that is no model's.
+const NO_MODEL: u32 = 0x3F_FFFF;
+/// In a model: what it is a model of (its low three bits; 5 a vehicle),
+/// and the bottom of its box.
+const MODEL_KIND: usize = 153;
+const KIND_VEHICLE: u64 = 5;
+const MODEL_BOTTOM: usize = 0x38;
+/// In a person: the way it faces, in the plane (two `f32`).
+const FORWARD: usize = 0x50;
+/// In an entity (a vehicle the factory made, the player's person): bit 0
+/// holds it still. (ReVIctory `title_cheats.rs` 28-29, `set_entity_frozen`,
+/// GPL-3.0-or-later; for a person not seen in the game yet. The byte is the
+/// low one of [`ENTITY_POPULATION`]'s word, whose bits 18 to 21 it leaves.)
+const ENTITY_FROZEN: usize = 0xE8;
+/// The vehicle's description for the factory: its size here (the larger of
+/// the two sources').
+const DESC_LEN: usize = 0x800;
+/// How far in front of the player the vehicle is put (nobody is seated).
+const AHEAD: f32 = 6.5;
+/// After a vehicle is asked of the factory, no other is for this long: the
+/// factory answers later, and two asked for at once stand in one place.
+const SPAWN_GAP_MS: u64 = 1500;
+/// The pool keeps more than this many slots free, or no vehicle is asked for.
+const SPARE_VEHICLES: u64 = 4;
+/// A model is waited for this long, looked at this often.
+const MODEL_WAIT_MS: u64 = 8000;
+const MODEL_STEP_MS: u64 = 250;
+/// The models "spawn a vehicle" goes through, by the 64-bit hash of their
+/// names: sanchez, ambulance, banshee, buffalo, dominator, coquette, sultan,
+/// granger, maverick. (The names are those of the scripthook-vi / modpapi
+/// name lists, CC BY 4.0; the first is also one of the title's own.) One the
+/// title does not have is passed over.
+const VEHICLES: [u64; 9] = [
+    0x10D3_23D5_55AC_74DB,
+    0x3B06_70BE_A710_2573,
+    0x4892_BE1F_9E76_DE37,
+    0x4A10_7770_FE63_D53A,
+    0x01A1_AE9A_B238_0F78,
+    0xEAAF_21F3_8026_627D,
+    0x17E4_7FD6_41C9_4862,
+    0x1226_EFAF_EE3C_CE80,
+    0x7261_F9EA_A39B_720E,
+];
+
+// Weapons (XTrainerVI `add_weapon_item` and its request's layout;
+// GPL-3.0-or-later).
+/// The registry of items (a pointer; 0 until loaded), and the value that
+/// says "no transaction".
+const ITEMDEF_REGISTRY: usize = 0x0ABB_75A0;
+const INV_TXN_NONE: usize = 0x0AB3_CD80;
+/// In an item's record: what kind of item; a weapon's.
+const ITEM_KIND: usize = 0x10;
+const KIND_WEAPON: u32 = 0xE68A_4A98;
+/// What the weapons' store gives for a weapon (`WeaponInfo_Find`) is an
+/// entry, its information a pointer in it; in the information, the kinds of
+/// rounds it takes (a pointer to a list of pointers) and how many there are
+/// (a `u16`); in a kind's record (a pointer, in each of the list's), its
+/// item's hash; in an item's record, its flags, whose bit 0 says it is
+/// never given. A weapon whose rounds are no item to give (one held in the
+/// hand, and the like) is asked for with none: the title refuses it with
+/// any. (ReVIctory `weapon_entry_ammo_info` and `is_grantable_ammo_item`,
+/// GPL-3.0-or-later; the title's own callers of `WeaponInfo_Find` go through
+/// the entry's 0x28 and test the count at 0x118 too.)
+const ENTRY_INFO: usize = 0x28;
+const INFO_AMMO_LIST: usize = 0x110;
+const INFO_AMMO_COUNT: usize = 0x118;
+const AMMO_META: usize = 0x28;
+const META_HASH: usize = 0x20;
+const ITEM_FLAGS: usize = 0x18;
+const ITEM_NOT_GIVEN: u64 = 1;
+/// The request to add a weapon: its size, and in it the weapon, why it is
+/// given (as one picked up), its rounds, and "any slot the title chooses".
+/// Nothing else of it is set: not what would draw the weapon, nor what
+/// would have it take the place of one carried.
+const WEAPON_REQUEST_LEN: usize = 0x90;
+const WEAPON_ANSWER_LEN: usize = 0x70;
+const REQUEST_WEAPON: usize = 0x64;
+const REQUEST_REASON: usize = 0x70;
+const REQUEST_ROUNDS: usize = 0x74;
+const REQUEST_SLOT: usize = 0x78;
+const REASON_PICKUP: u32 = 0xBC93_F7C8;
+const ANY_SLOT: u32 = 0xA121_2100;
+const ROUNDS: i32 = 250;
+/// What "give weapons" gives, by the hash of the item's name
+/// (`WEAPONSPEC_<kind>_DEFAULT`; the kinds' names are those of the
+/// scripthook-vi / modpapi name lists, CC BY 4.0): service pistol, hunting
+/// rifle, micro SMG, pump-action shotgun, carbine, hunter sniper rifle, bat,
+/// knife, grenade, molotov. One the title does not know, or will not let
+/// the player carry now, is passed over.
+const WEAPONS: [u32; 10] = [
+    0x6370_1876,
+    0x7708_0F3E,
+    0x241C_85A2,
+    0xF238_661C,
+    0x298D_4E30,
+    0x3DB0_3763,
+    0x29E4_8687,
+    0x6B99_2EEE,
+    0xC24E_18BF,
+    0x517A_B3F0,
+];
+/// Never given: the title's three hidden weapons, and the empty hands.
+const NEVER_GIVEN: [u32; 4] = [0x86C4_F67D, 0x0621_0773, 0x3858_6BE1, 0x5595_784F];
+
+// To the waypoint (XTrainerVI `teleport_to_waypoint` and `finish_teleport`;
+// GPL-3.0-or-later).
+/// The waypoints (a pointer), and in them the player's own: its blip (a
+/// pointer; 0 with none), whether it is set (a byte), and its x and y.
+const WAYPOINT_MGR: usize = 0x074F_C268;
+const WAYPOINT_BLIP: usize = 0x08;
+const WAYPOINT_X: usize = 0x14;
+const WAYPOINT_Y: usize = 0x18;
+const WAYPOINT_SET: usize = 0x2E;
+const WAYPOINT_LEN: usize = 0x30;
+/// No place of the title's world is farther than this from its middle.
+const FAR: f32 = 100_000.0;
+/// In an entity's table of functions: the one that moves it.
+const VTABLE_SET_POSITION: usize = 0x178;
+/// The player is held this far over the height map (or at the second
+/// height, where the map has none) while the ground loads; the ground is
+/// looked for from this far above that, and the player set this far above
+/// what is found.
+const HOLD_ABOVE: f32 = 10.0;
+const HOLD_BLIND: f32 = 1000.0;
+const PROBE_ABOVE: f32 = 50.0;
+const ABOVE_GROUND: f32 = 1.0;
+/// The ground is waited for this long, looked for this often.
+const TELEPORT_WAIT_MS: u64 = 5000;
+const TELEPORT_STEP_MS: u64 = 100;
+
+// Cutscenes (XTrainerVI `read_scenes`, `is_cutscene`, `skip_cutscenes`;
+// GPL-3.0-or-later).
+/// The scenes' manager (a pointer) and its lock.
+const ANIM_SCENE_MGR: usize = 0x0A9E_CAC8;
+const ANIM_SCENE_LOCK: usize = 0x0800_3018;
+/// In the manager: how many groups its map of scenes has (a `u32`), and
+/// the groups. A group: a byte for each of its slots (from 0x80 on the slot
+/// is empty), then the slots, each a scene's id (a `u32`) and, 8 bytes in,
+/// the scene.
+const SCENE_GROUP_COUNT: usize = 0x08;
+const SCENE_GROUPS: usize = 0x10;
+const GROUP_SLOTS: usize = 16;
+const GROUP_LEN: usize = GROUP_SLOTS + GROUP_SLOTS * 16;
+/// More groups than this is no map of scenes; no more scenes than this are
+/// taken from it.
+const MOST_GROUPS: usize = 64;
+const MOST_SCENES: usize = 32;
+/// In a scene: its definition, its state (6 starting, 7 leading in, 8
+/// playing), its flags (a byte) and in them "skipped already". In a
+/// definition: its flags (their low byte), and in them "can be skipped" and
+/// "is a cutscene".
+const SCENE_DEF: usize = 0x08;
+const SCENE_STATE: usize = 0x43C;
+const SCENE_FLAGS: usize = 0x496;
+const SCENE_SKIPPED: u8 = 0x40;
+const DEF_FLAGS: usize = 0x158;
+const DEF_CUTSCENE: u8 = 0x04 | 0x40;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TLS_BLOCK: OnceLock<fn() -> usize> = OnceLock::new();
@@ -96,6 +342,23 @@ static QUEUE_OK: AtomicBool = AtomicBool::new(false);
 static HANDED: AtomicBool = AtomicBool::new(false);
 /// When (in ms since the start) the switches are set again next.
 static AGAIN_AT: AtomicU64 = AtomicU64::new(0);
+/// Whether a closure's helpers are where build 1.0.2.1 has them: asked by
+/// what hands the title closures of its own (the vehicle factory's).
+static HELPERS_OK: AtomicBool = AtomicBool::new(false);
+/// Where in [`WEATHERS`] and in [`VEHICLES`] the last press stopped
+/// (`usize::MAX`: nowhere yet).
+static WEATHER_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static SPAWN_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// A weather of ours is held: "all off" lets it go.
+static WEATHER_HELD: AtomicBool = AtomicBool::new(false);
+/// When (in ms since the start) a vehicle was last asked of the factory; 0:
+/// never.
+static SPAWN_ASKED_MS: AtomicU64 = AtomicU64::new(0);
+/// The deeds that are not done yet.
+static PENDING: Mutex<Pending> =
+    Mutex::new(Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), proofed: Vec::new() });
+/// When (in ms since the start) the first of them is due; 0 with none.
+static PENDING_AT: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -121,6 +384,7 @@ pub fn start(base: usize, queue: bool, tls_block: fn() -> usize) -> bool {
     }
     let _ = TLS_BLOCK.set(tls_block);
     QUEUE_OK.store(queue && helpers, Ordering::Release);
+    HELPERS_OK.store(helpers, Ordering::Release);
     BASE.store(base, Ordering::Release);
     mods::set_wired(true);
     println!(
@@ -130,13 +394,25 @@ pub fn start(base: usize, queue: bool, tls_block: fn() -> usize) -> bool {
     true
 }
 
-/// Whether there is something to do now: an order, or switches due again.
+/// Whether there is something to do now: an order, switches due again, or
+/// a deed that is not done yet and is due its next try.
 fn wanted() -> bool {
-    mods::orders_wait() || (mods::any_on() && now_ms() >= AGAIN_AT.load(Ordering::Relaxed))
+    if mods::orders_wait() {
+        return true;
+    }
+    let (on, next) = (mods::any_on(), PENDING_AT.load(Ordering::Relaxed));
+    (on || next != 0) && due(now_ms(), on, AGAIN_AT.load(Ordering::Relaxed), next)
+}
+
+/// [`wanted`] without an order, at `now`: switches are on and due again at
+/// `again`, or the first of the deeds not done yet is due at `next` (0:
+/// there is none).
+fn due(now: u64, on: bool, again: u64, next: u64) -> bool {
+    (on && now >= again) || (next != 0 && now >= next)
 }
 
 /// In front of every call of the title's [`QUEUE`] function, on the calling
-/// thread. Costs two atomic loads unless there is something to do.
+/// thread. Costs three atomic loads unless there is something to do.
 pub fn queue_called() {
     if !QUEUE_OK.load(Ordering::Relaxed) || !wanted() {
         return;
@@ -239,37 +515,174 @@ extern "system" fn run(_capture: *const u32) {
 /// of the title's, where its functions may be called.
 fn carry_out() {
     let base = BASE.load(Ordering::Acquire);
-    AGAIN_AT.store(now_ms() + AGAIN_MS, Ordering::Relaxed);
+    let now = now_ms();
+    // (A deed that is not done yet wakes this more often than the switches
+    // are due: they are set again at their own pace only.)
+    let again = now >= AGAIN_AT.load(Ordering::Relaxed);
+    if again {
+        AGAIN_AT.store(now + AGAIN_MS, Ordering::Relaxed);
+    }
     let orders = mods::take_orders();
     // SAFETY: each function was compared with build 1.0.2.1's before its mod
     // could be switched ([`mods::press`] takes none that is not there), and
     // this is a thread of the title's in its own queue or tick.
     unsafe {
-        let Some(ped) = player(base) else {
-            if !orders.is_empty() {
-                println!("mods           no player yet (loading, or a menu): {} order(s) not carried out", orders.len());
-                mods::undo(&orders);
-            }
-            return;
-        };
+        let ped = player(base);
         for order in orders {
             let (i, on, once) = match order {
                 Order::Set(i, on) => (i, on, false),
                 Order::Do(i) => (i, true, true),
+                Order::LetGo => {
+                    let_go(base, ped, now);
+                    continue;
+                }
             };
             let key = MODS[i].key;
-            match apply(base, ped, key, on, once) {
-                Ok(()) => println!("mods           {key}: {}", if once { "done" } else if on { "on" } else { "off" }),
+            let done = set_or_do(base, ped, key, on, once);
+            match done {
+                Ok(()) => {
+                    println!("mods           {key}: {}", if once { "done" } else if on { "on" } else { "off" });
+                    if !once {
+                        // (Switched on, or off, now: an "off" that waited is no more.)
+                        pending().off.retain(|o| o.i != i);
+                    }
+                }
+                // A switch the menu set off stays off there: its "off" is tried again.
+                Err(why) if !on && !once => {
+                    println!("mods           {key}: not off yet ({why}); tried again");
+                    let mut p = pending();
+                    p.off.retain(|o| o.i != i);
+                    p.off.push(Off { i, next: now + AGAIN_MS, tries: u32::from(!only_waits(why)) });
+                    PENDING_AT.store(p.next(), Ordering::Relaxed);
+                }
                 Err(why) => {
                     println!("mods           {key}: not done ({why})");
                     mods::undo(&[order]);
                 }
             }
         }
-        for i in mods::switched_on() {
-            let _ = apply(base, ped, MODS[i].key, true, false);
+        pending_steps(base, ped, now);
+        if let Some(ped) = ped
+            && again
+        {
+            for i in mods::switched_on() {
+                let _ = apply(base, ped, MODS[i].key, true, false);
+            }
         }
     }
+}
+
+/// Why a mod of the player's person is not carried out with none.
+const NO_PLAYER: &str = "no player yet (loading, or a menu)";
+/// Why "slow motion" is not set while the title owns the time scale.
+const TIME_TAKEN: &str = "the title has the time scale now";
+/// A switch's "off" that failed for another reason than these is tried this
+/// many times at most (once every [`AGAIN_MS`]); then it is given up and
+/// the switch shows on again.
+const OFF_TRIES: u32 = 30;
+
+/// Whether an "off" that failed for `why` only waits for something that
+/// comes (a player, the time scale back): such a try is not counted.
+fn only_waits(why: &str) -> bool {
+    why == NO_PLAYER || why == TIME_TAKEN
+}
+
+/// Mod `key` on or off (`once`: done once), with the player's person `ped`
+/// if there is one: each where it can be.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player, if there is one.
+unsafe fn set_or_do(base: usize, ped: Option<usize>, key: &str, on: bool, once: bool) -> Result<(), &'static str> {
+    // SAFETY: as the caller says.
+    unsafe {
+        match ped {
+            _ if !needs_player(key) || (!on && !once && off_without_player(key)) => apply_anywhere(base, key, on),
+            Some(ped) => apply(base, ped, key, on, once),
+            None => Err(NO_PLAYER),
+        }
+    }
+}
+
+/// Whether mod `key` is of the player's person: one that is not is carried
+/// out with no player too (a cutscene may have none).
+fn needs_player(key: &str) -> bool {
+    key != "skip_cutscene"
+}
+
+/// Whether switch `key` is set off without the player's person: its "off"
+/// is the world's (the traffic, the time scale, the most stars), so a
+/// loading screen does not keep it on.
+fn off_without_player(key: &str) -> bool {
+    matches!(key, "no_traffic" | "slow_motion" | "never_wanted")
+}
+
+/// A mod that needs no player ([`needs_player`]), or a switch's "off" that
+/// needs none ([`off_without_player`]).
+///
+/// # Safety
+/// As [`apply`], without the player.
+unsafe fn apply_anywhere(base: usize, key: &str, on: bool) -> Result<(), &'static str> {
+    use mods::sites::*;
+    // SAFETY: as the caller says; each type is the function's, as XTrainerVI
+    // and ReVIctory call it.
+    unsafe {
+        match key {
+            "skip_cutscene" => skip_cutscene(base),
+            "no_traffic" if !on => {
+                command(base, &CMD_RESET_TRAFFIC, &[]);
+                command(base, &CMD_RESET_PARKED, &[]);
+                Ok(())
+            }
+            "slow_motion" if !on => {
+                if peek::<1>(base + TIME_WARP_BLOCKED) != Some(0) {
+                    return Err(TIME_TAKEN);
+                }
+                at::<extern "system" fn(f32)>(base, &TIME_SCALE_SET)(1.0);
+                Ok(())
+            }
+            "never_wanted" if !on => {
+                at::<extern "system" fn(i32)>(base, &WANTED_SET_MAX_LEVEL)(MOST_WANTED);
+                Ok(())
+            }
+            _ => Err("nothing carries this mod out yet"),
+        }
+    }
+}
+
+/// The "offs" that wait ([`Off`]), each tried if it is due: those that are
+/// done, or no longer wanted (the switch is on again), are gone after; one
+/// tried [`OFF_TRIES`] times is given up, and its switch shows on again.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn off_steps(base: usize, ped: Option<usize>, offs: Vec<Off>, now: u64) -> Vec<Off> {
+    let on = mods::switched_on();
+    let mut left = Vec::new();
+    for mut o in offs {
+        if on.contains(&o.i) {
+            continue;
+        }
+        if now < o.next {
+            left.push(o);
+            continue;
+        }
+        let key = MODS[o.i].key;
+        // SAFETY: as the caller says.
+        match unsafe { set_or_do(base, ped, key, false, false) } {
+            Ok(()) => println!("mods           {key}: off"),
+            Err(why) => {
+                o.tries += u32::from(!only_waits(why));
+                if o.tries >= OFF_TRIES {
+                    println!("mods           {key}: not off ({why}); given up, it shows on again");
+                    mods::undo(&[Order::Set(o.i, false)]);
+                } else {
+                    o.next = now + AGAIN_MS;
+                    left.push(o);
+                }
+            }
+        }
+    }
+    left
 }
 
 /// The local player's person, if there is one.
@@ -281,6 +694,916 @@ unsafe fn at<F: Copy>(base: usize, site: &Site) -> F {
     debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<usize>());
     // SAFETY: a function pointer type of the size of an address, by the caller.
     unsafe { std::mem::transmute_copy(&(base + site.rva)) }
+}
+
+/// Whether `p` could be a pointer of the title's at all: what the title
+/// gives as one is read (never called with, never written to) only if so.
+fn plausible(p: usize) -> bool {
+    (0x1_0000..0x7FFF_FFFF_0000).contains(&p)
+}
+
+/// The pointer at `address`, if it is readable and could be one.
+fn pointer(address: usize) -> Option<usize> {
+    peek::<8>(address).map(|p| p as usize).filter(|&p| plausible(p))
+}
+
+/// The `f32` at `address`, if it is readable.
+fn float(address: usize) -> Option<f32> {
+    peek::<4>(address).map(|bits| f32::from_bits(bits as u32))
+}
+
+/// `N` bytes of `bytes` from `offset` on.
+fn le<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+    std::array::from_fn(|k| bytes[offset + k])
+}
+
+/// Four floats as the title's functions take a vector: read with aligned moves.
+#[repr(C, align(16))]
+struct Float4([f32; 4]);
+
+/// A block of the title's, aligned as its own are.
+#[repr(C, align(16))]
+struct Block<const N: usize>([u8; N]);
+
+/// The next of `list` after place `after` (from the first, with none) that
+/// `fits`, going round once at most: its place. What "next weather" and
+/// "spawn a vehicle" choose with.
+fn next_of<T: Copy>(list: &[T], after: Option<usize>, mut fits: impl FnMut(T) -> bool) -> Option<usize> {
+    let first = after.map_or(0, |a| a.wrapping_add(1));
+    (0..list.len()).map(|step| first.wrapping_add(step) % list.len()).find(|&i| fits(list[i]))
+}
+
+/// How a deed that is not done at once is tried again: from `since`, every
+/// `every` ms, for `limit` ms at most. The clock is the caller's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wait {
+    since: u64,
+    next: u64,
+    every: u64,
+    limit: u64,
+}
+
+/// What a [`Wait`] says at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// Not due yet.
+    NotYet,
+    /// Due: try now.
+    Try,
+    /// Its time is over: give it up.
+    Late,
+}
+
+impl Wait {
+    fn new(now: u64, every: u64, limit: u64) -> Self {
+        Self { since: now, next: now + every, every, limit }
+    }
+
+    fn turn(&mut self, now: u64) -> Turn {
+        if now.saturating_sub(self.since) >= self.limit {
+            Turn::Late
+        } else if now < self.next {
+            Turn::NotYet
+        } else {
+            self.next = now + self.every;
+            Turn::Try
+        }
+    }
+}
+
+/// A vehicle whose model still loads: the request that keeps the model
+/// coming (ours until given back; boxed, so that it stays where the title
+/// was told it is), the model, and the player it is for.
+struct Spawn {
+    request: Box<Block<16>>,
+    model: u64,
+    id: u32,
+    ped: usize,
+    ped_id: u32,
+    wait: Wait,
+}
+
+/// A teleport whose ground is not there yet: the player (or its vehicle) held still
+/// ([`ENTITY_FROZEN`]) at `high` over (`x`, `y`), `back`, where it was, and
+/// whether it was held still before (then it is left so).
+struct Teleport {
+    ped: usize,
+    ped_id: u32,
+    /// What is moved: the player's person, or the vehicle it is in; its
+    /// entity id; and its own function for that (the person's, or the
+    /// vehicles').
+    mover: usize,
+    mover_id: u32,
+    by: Site,
+    x: f32,
+    y: f32,
+    high: f32,
+    back: [f32; 3],
+    was_frozen: bool,
+    wait: Wait,
+}
+
+/// A switch the menu set off (mod `i`) whose "off" could not be carried
+/// out yet: tried again at `next`, `tries` counted so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Off {
+    i: usize,
+    next: u64,
+    tries: u32,
+}
+
+/// The deeds that are not done yet: one of each kind at most, and the
+/// switches' "offs" that wait.
+struct Pending {
+    spawn: Option<Spawn>,
+    teleport: Option<Teleport>,
+    /// The weather we hold is to be let go, at this time or after it (once
+    /// there is a player).
+    weather: Option<u64>,
+    off: Vec<Off>,
+    /// The vehicles "indestructible vehicle" made so ([`vehicle_proof`]):
+    /// given their own proof bits back when it is switched off.
+    proofed: Vec<Proofed>,
+}
+
+/// A vehicle whose proof bits "indestructible vehicle" set: where it was,
+/// its entity id, and the proof bits it had of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Proofed {
+    vehicle: usize,
+    id: u32,
+    own: u8,
+}
+
+impl Pending {
+    /// When the first of them is due; 0 with none.
+    fn next(&self) -> u64 {
+        [self.spawn.as_ref().map(|s| s.wait.next), self.teleport.as_ref().map(|t| t.wait.next), self.weather]
+            .into_iter()
+            .chain(self.off.iter().map(|o| Some(o.next)))
+            .flatten()
+            .min()
+            .map_or(0, |due| due.max(1))
+    }
+}
+
+fn pending() -> MutexGuard<'static, Pending> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the player is still person `was`, with entity id `was_id`.
+fn same_player(ped: Option<usize>, was: usize, was_id: u32) -> bool {
+    ped == Some(was) && peek::<4>(was + ENTITY_ID) == Some(u64::from(was_id))
+}
+
+/// Whether what teleport `t` moves is still the player's: its person, and
+/// the vehicle it was in, if it was in one.
+fn still_there(base: usize, ped: Option<usize>, t: &Teleport) -> bool {
+    same_player(ped, t.ped, t.ped_id) && (t.mover == t.ped || peek::<8>(base + PLAYER_VEHICLE) == Some(t.mover as u64))
+}
+
+/// A teleport given up while not [`still_there`]: the vehicle it held still
+/// (the player left it, or was taken out of it, over the waypoint) is put
+/// back where it was and let move, if it is still that vehicle. The title
+/// never clears that byte of ours: left so, the vehicle would hang in the air
+/// for good. A person that is gone is left as the title leaves it.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn release_vehicle(base: usize, ped: Option<usize>, t: &Teleport) {
+    let same_vehicle = t.mover != t.ped
+        && ped.is_some()
+        && peek::<4>(t.mover + ENTITY_ID) == Some(u64::from(t.mover_id))
+        && peek::<1>(t.mover + ENTITY_KIND) == Some(u64::from(KIND_IS_VEHICLE));
+    if same_vehicle {
+        // SAFETY: as the caller says; the vehicle is the one the teleport
+        // moved (its id and its kind), whose own `SetPosition` was compared
+        // with build 1.0.2.1's when it was asked for.
+        unsafe { put_back(base, t) };
+        println!("mods           teleport_waypoint: the vehicle left over the waypoint is put back where it was");
+    }
+}
+
+/// The deeds that are not done yet, each tried if it is due: those that
+/// are done or given up are gone after.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player, if there is one.
+unsafe fn pending_steps(base: usize, ped: Option<usize>, now: u64) {
+    if PENDING_AT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // (Taken out while the title is called: no lock is held over its functions.)
+    let (spawn, teleport, weather, off) = {
+        let mut p = pending();
+        (p.spawn.take(), p.teleport.take(), p.weather.take(), std::mem::take(&mut p.off))
+    };
+    // SAFETY: as the caller says.
+    let (spawn, teleport, weather, off) = unsafe {
+        (
+            spawn.and_then(|s| spawn_step(base, ped, s, now)),
+            teleport.and_then(|t| teleport_step(base, ped, t, now)),
+            weather.and_then(|when| weather_step(base, ped, when, now)),
+            off_steps(base, ped, off, now),
+        )
+    };
+    let mut p = pending();
+    p.spawn = spawn;
+    p.teleport = teleport;
+    p.weather = weather;
+    // (Nothing else adds an "off" while the lock was let go: this is the
+    // only thread that carries orders out. Kept anyway, one per switch.)
+    for o in off {
+        if !p.off.iter().any(|q| q.i == o.i) {
+            p.off.push(o);
+        }
+    }
+    PENDING_AT.store(p.next(), Ordering::Relaxed);
+}
+
+/// The menu's "all off": a vehicle still loading is not made (its model's
+/// request is given back), a teleport waiting for its ground puts the
+/// player back where it was (or the vehicle it left, [`release_vehicle`]),
+/// a weather of ours is let go, and the vehicles made indestructible get
+/// their own proof bits back.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn let_go(base: usize, ped: Option<usize>, now: u64) {
+    let (spawn, teleport) = {
+        let mut p = pending();
+        if WEATHER_HELD.load(Ordering::Relaxed) {
+            p.weather = Some(now.max(1));
+        }
+        let taken = (p.spawn.take(), p.teleport.take());
+        PENDING_AT.store(p.next(), Ordering::Relaxed);
+        taken
+    };
+    // SAFETY: as the caller says; the request is the one the title was given.
+    unsafe {
+        if let Some(mut s) = spawn {
+            release_model(base, &mut s.request);
+            println!("mods           spawn_vehicle: given up (all off)");
+        }
+        if let Some(t) = teleport {
+            if still_there(base, ped, &t) {
+                put_back(base, &t);
+            } else {
+                release_vehicle(base, ped, &t);
+            }
+            println!("mods           teleport_waypoint: given up (all off); back where it was");
+        }
+        // The vehicles made indestructible get their own proof bits back (the
+        // switch's "off" did it already, unless it could not).
+        if ped.is_some() {
+            restore_proofed(base);
+        }
+    }
+}
+
+/// The weather we hold is let go, once it is `when` and there is a player.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn weather_step(base: usize, ped: Option<usize>, when: u64, now: u64) -> Option<u64> {
+    if now < when {
+        return Some(when);
+    }
+    if ped.is_none() {
+        return Some(now + AGAIN_MS);
+    }
+    // SAFETY: as the caller says; the function takes nothing.
+    unsafe { at::<extern "system" fn()>(base, &sites::WEATHER_CLEAR_PERSIST)() };
+    WEATHER_HELD.store(false, Ordering::Relaxed);
+    println!("mods           the weather held is let go (all off)");
+    None
+}
+
+/// What a script command of the title's is called with: its arguments and
+/// results in slots of 8 bytes (an integer, a bool or an `f32` in a slot's
+/// low bytes), and how many there are of each.
+#[repr(C)]
+struct Ctx {
+    args: *mut u64,
+    result: *mut u64,
+    arg_count: u32,
+    result_count: u32,
+}
+
+#[repr(C, align(16))]
+struct Slots<const N: usize>([u64; N]);
+
+/// Script command `site` of the title's, with `args`: what it gives back.
+/// The handler takes and leaves the title's script lock itself. (As
+/// XTrainerVI's `command.rs` calls one, GPL-3.0-or-later: a copy of the
+/// arguments aligned to 16, eight slots for results whether any is given
+/// or not, and a count of arguments that is never negative: with one that
+/// is, a handler writes its own name over the arguments and does nothing.)
+///
+/// # Safety
+/// As [`apply`]; `site` and its `_ID` are build 1.0.2.1's, and `args` are
+/// what that command takes.
+unsafe fn command(base: usize, site: &Site, args: &[u64]) -> [u64; 8] {
+    let mut copy = Slots([0u64; 32]);
+    let n = args.len().min(copy.0.len());
+    copy.0[..n].copy_from_slice(&args[..n]);
+    let mut result = Slots([0u64; 8]);
+    let mut ctx = Ctx { args: copy.0.as_mut_ptr(), result: result.0.as_mut_ptr(), arg_count: n as u32, result_count: 0 };
+    // SAFETY: as the caller says; the context and its two blocks live over the call.
+    unsafe { at::<extern "system" fn(*mut Ctx)>(base, site)(&mut ctx) };
+    result.0
+}
+
+/// The slots of the pool at `pool` that are taken: where each one's entity
+/// is. Empty where anything of the pool is not readable or not as a pool is.
+fn live_slots(read: mods::Read, pool: usize) -> Vec<usize> {
+    let number = |address: usize, n: usize| -> Option<usize> {
+        let mut bytes = [0u8; 8];
+        read(address, &mut bytes[..n]).then(|| u64::from_le_bytes(bytes) as usize)
+    };
+    let slots = || -> Option<Vec<usize>> {
+        let storage = number(pool + POOL_STORAGE, 8).filter(|&p| plausible(p))?;
+        let stride = number(pool + POOL_STRIDE, 4).filter(|s| (1..=0x1_0000).contains(s))?;
+        let capacity = number(pool + POOL_CAPACITY, 4).filter(|&c| c <= MOST_SLOTS)?;
+        let flags = number(pool + POOL_FLAGS, 8).filter(|&p| plausible(p))?;
+        // (No bit to look at would say every slot is taken.)
+        let mask = number(pool + POOL_LIVE_MASK, 4).filter(|&m| m != 0)? as u32;
+        let mut all = vec![0u8; capacity * 4];
+        if !read(flags, &mut all[..]) {
+            return None;
+        }
+        Some(
+            all.chunks_exact(4)
+                .enumerate()
+                .filter(|(_, f)| mask & !u32::from_le_bytes([f[0], f[1], f[2], f[3]]) == 0)
+                .map(|(i, _)| storage + stride * i)
+                .collect(),
+        )
+    };
+    if !plausible(pool) {
+        return Vec::new();
+    }
+    slots().unwrap_or_default()
+}
+
+/// Where in the world the entity at `entity` is, if that is readable.
+fn world_position(read: mods::Read, entity: usize) -> Option<[f32; 3]> {
+    let mut b = [0u8; 16];
+    if !read(entity + ENTITY_POSITION, &mut b) {
+        return None;
+    }
+    let within = |offset: usize| f32::from_le_bytes(le(&b, offset));
+    let cell = |offset: usize| f32::from(i16::from_le_bytes(le(&b, offset)));
+    let place = [within(0) + POSITION_CELL * cell(12), within(4) + POSITION_CELL * cell(14), within(8)];
+    place.iter().all(|c| c.is_finite()).then_some(place)
+}
+
+/// Whether an entity whose population word is `population` is the street's
+/// own (not a mission's, not the player's).
+fn is_ambient(population: u32) -> bool {
+    (1..=5).contains(&((population >> 18) & 0xF))
+}
+
+/// The street's own vehicles and persons within [`CLEAR_RADIUS`] of the
+/// player taken away, [`MOST_VEHICLES`] and [`MOST_PEDS`] at most: how many
+/// of each. Never the player, its vehicle, what a script owns, a vehicle
+/// with someone in it who is not the street's, a person the title says is
+/// not to be deleted; and nothing of which any of that cannot be read.
+/// (XTrainerVI's `clear_area`, GPL-3.0-or-later.)
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn clear_area(base: usize, ped: usize) -> Result<(usize, usize), &'static str> {
+    let centre = world_position(&mods::here, ped).ok_or("the character's place is not readable")?;
+    let near = |entity: usize| {
+        world_position(&mods::here, entity)
+            .is_some_and(|p| p.iter().zip(&centre).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() <= CLEAR_RADIUS * CLEAR_RADIUS)
+    };
+    let (mut vehicles, mut peds) = (0, 0);
+    // SAFETY: as the caller says; each entity is a taken slot of its pool,
+    // and what is read of it was readable just before.
+    unsafe {
+        let owner = at::<extern "system" fn(usize) -> usize>(base, &sites::ENTITY_SCRIPT_OWNER);
+        let ambient =
+            |entity: usize| peek::<4>(entity + ENTITY_POPULATION).is_some_and(|p| is_ambient(p as u32)) && owner(entity) == 0;
+        // (Its own vehicle not known: no vehicle is taken away.)
+        if let Some(keep) = peek::<8>(base + PLAYER_VEHICLE).map(|v| v as usize)
+            && let Some(pool) = pointer(base + VEHICLE_POOL)
+        {
+            let occupied = at::<extern "system" fn(u32) -> u8>(base, &sites::VEHICLE_NONRANDOM_OCCUPANT);
+            let delete = at::<extern "system" fn(usize, u32)>(base, &sites::VEHICLE_DELETE);
+            for vehicle in live_slots(&mods::here, pool) {
+                if vehicles == MOST_VEHICLES {
+                    break;
+                }
+                if vehicle == keep || vehicle == ped || !near(vehicle) || !ambient(vehicle) {
+                    continue;
+                }
+                let Some(id) = peek::<4>(vehicle + ENTITY_ID) else { continue };
+                if occupied(id as u32) == 0 {
+                    delete(vehicle, 0);
+                    vehicles += 1;
+                }
+            }
+        }
+        if let Some(pool) = pointer(base + PED_POOL) {
+            let deletable = at::<extern "system" fn(usize, u8, u8, u8, u8, u8, u8) -> u8>(base, &sites::PED_CAN_BE_DELETED);
+            let delete = at::<extern "system" fn(usize, u8)>(base, &sites::PED_DELETE);
+            for person in live_slots(&mods::here, pool) {
+                if peds == MOST_PEDS {
+                    break;
+                }
+                if person == ped || !near(person) || !ambient(person) {
+                    continue;
+                }
+                if deletable(person, 0, 0, 0, 0, 0, 0) != 0 {
+                    delete(person, 0);
+                    peds += 1;
+                }
+            }
+        }
+    }
+    Ok((vehicles, peds))
+}
+
+/// The model of hash `hash`, if the title has it and it is a vehicle's: the
+/// model, and its id.
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn model_of(base: usize, hash: u64) -> Option<(usize, u32)> {
+    let mut id = NO_MODEL;
+    // SAFETY: as the caller says; the id is written where it is told to.
+    let info = unsafe { at::<extern "system" fn(u64, *mut u32, u8) -> usize>(base, &sites::MODEL_LOOKUP)(hash, &mut id, 0) };
+    let id = id & NO_MODEL;
+    (plausible(info) && id != NO_MODEL && peek::<1>(info + MODEL_KIND).is_some_and(|kind| kind & 7 == KIND_VEHICLE))
+        .then_some((info, id))
+}
+
+/// Whether the pool of vehicles has room for one more, with slots to spare.
+fn room_for_vehicle(base: usize) -> bool {
+    pointer(base + VEHICLE_POOL)
+        .and_then(|pool| peek::<4>(pool + POOL_CAPACITY).zip(peek::<4>(pool + POOL_USED)))
+        .is_some_and(|(capacity, used)| capacity > used + SPARE_VEHICLES)
+}
+
+/// Whether the model `request` asks for is loaded.
+///
+/// # Safety
+/// As [`apply`]; `request` is one the title was given.
+unsafe fn model_loaded(base: usize, request: &Block<16>) -> bool {
+    // SAFETY: as the caller says.
+    unsafe { at::<extern "system" fn(*const u8) -> u8>(base, &sites::MODEL_REQUEST_LOADED)(request.0.as_ptr()) != 0 }
+}
+
+/// `request` given back to the title (an empty one is taken too).
+///
+/// # Safety
+/// As [`model_loaded`].
+unsafe fn release_model(base: usize, request: &mut Block<16>) {
+    // SAFETY: as the caller says.
+    unsafe { at::<extern "system" fn(*mut u8)>(base, &sites::MODEL_REQUEST_RELEASE)(request.0.as_mut_ptr()) }
+}
+
+/// `(x, y)` at length one; straight ahead where it has no length to speak of.
+fn unit(x: f32, y: f32) -> (f32, f32) {
+    let length = (x * x + y * y).sqrt();
+    if length.is_finite() && length > 0.01 { (x / length, y / length) } else { (0.0, 1.0) }
+}
+
+/// The height a vehicle is put at: on the ground the title gives at its
+/// place, if that is a height near the player's; else at the player's. The
+/// bottom of the model's box is under its middle by `bottom` (taken only
+/// within what a vehicle's can be).
+fn rest_height(ground: f32, player: f32, bottom: Option<f32>) -> f32 {
+    let bottom = bottom.filter(|b| (-5.0..=0.5).contains(b)).unwrap_or(-0.75);
+    if ground.is_finite() && (ground - player).abs() < 25.0 { ground - bottom + 0.12 } else { player - bottom + 0.25 }
+}
+
+/// The description of a vehicle for the factory, over what the title's own
+/// constructor left in `desc`: the model, what it is (kind 5, made by 7),
+/// its axes (right, forward, up) and its place, and the factory's switches.
+/// (The fields ReVIctory's `spawn_vehicle_by_hash` sets, GPL-3.0-or-later.)
+fn describe_vehicle(desc: &mut [u8; DESC_LEN], id: u32, (fx, fy): (f32, f32), [x, y, z]: [f32; 3]) {
+    desc[0x730..0x732].copy_from_slice(&0x10u16.to_le_bytes());
+    desc[0x630..0x634].copy_from_slice(&id.to_le_bytes());
+    desc[0x634..0x63C].copy_from_slice(&0x0000_0007_0000_0005u64.to_le_bytes());
+    let rows = [fy, -fx, 0.0, 0.0, fx, fy, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 0.0];
+    for (n, value) in rows.iter().enumerate() {
+        desc[0x650 + n * 4..][..4].copy_from_slice(&value.to_le_bytes());
+    }
+    for one in [0x691, 0x695, 0x696, 0x6C6] {
+        desc[one] = 1;
+    }
+    desc[0x6E0] = 6;
+}
+
+/// The vehicle's description, aligned as the title's is.
+#[repr(C, align(32))]
+struct Desc([u8; DESC_LEN]);
+
+/// A vehicle of model `model` (id `id`, loaded) asked of the title's
+/// factory, [`AHEAD`] of the player: the factory makes it and puts it in
+/// the world itself, later, and then calls [`on_spawned`]. Nobody is seated
+/// in it. (ReVIctory's `spawn_vehicle_by_hash`, GPL-3.0-or-later: the
+/// sequence of the title's own vehicle cheat, without the cheat.)
+///
+/// # Safety
+/// As [`apply`]; the model is loaded and its request still held; the
+/// closures' helpers are build 1.0.2.1's.
+unsafe fn create_vehicle(base: usize, ped: usize, model: u64, id: u32) -> Result<(), &'static str> {
+    // SAFETY: as the caller says; every block given to the title lives over
+    // the call it is given to, and the title copies the closures' capture.
+    unsafe {
+        if peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
+            return Err("the character is in a vehicle");
+        }
+        let Some((info, _)) = model_of(base, model).filter(|&(_, again)| again == id) else {
+            return Err("the vehicle's model is gone");
+        };
+        if !room_for_vehicle(base) {
+            return Err("no room for another vehicle");
+        }
+        let mut place = Float4([0.0; 4]);
+        at::<extern "system" fn(*mut Float4)>(base, &sites::PLAYER_WORLD_POS)(&mut place);
+        let [px, py, pz, _] = place.0;
+        if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
+            return Err("the character's place is not readable");
+        }
+        let (fx, fy) = unit(float(ped + FORWARD).unwrap_or(0.0), float(ped + FORWARD + 4).unwrap_or(0.0));
+        let (x, y) = (px + fx * AHEAD, py + fy * AHEAD);
+        let ground = at::<extern "system" fn(f32, f32) -> f32>(base, &sites::GROUND_Z_XY)(x, y);
+        let z = rest_height(ground, pz, float(info + MODEL_BOTTOM));
+
+        let mut desc = Desc([0; DESC_LEN]);
+        at::<extern "system" fn(*mut u8)>(base, &sites::VEH_PARAMS_CTOR)(desc.0.as_mut_ptr());
+        describe_vehicle(&mut desc.0, id, (fx, fy), [x, y, z]);
+        let d = desc.0.as_mut_ptr();
+
+        let (capture, zero) = (0u32, [0u64; 4]);
+        let closure = |invoke: usize| Closure {
+            data: (&capture as *const u32).cast(),
+            invoke,
+            manage: base + COPY_U32.rva,
+            finish: base + NOTHING.rva,
+        };
+        let (made, refused) = (closure(on_spawned as *const () as usize), closure(on_refused as *const () as usize));
+        let asked = at::<extern "system" fn(*const Closure, *const Closure, *mut u8, *const [u64; 4]) -> i32>(
+            base,
+            &sites::VEH_FACTORY_QUEUE,
+        )(&made, &refused, d, &zero);
+
+        // The description is taken apart at once, as the title's cheat does.
+        d.add(0x350).cast::<u64>().write_unaligned(0x16);
+        at::<extern "system" fn(*mut u8)>(base, &sites::VEH_PARAMS_SUB_DTOR)(d.add(0x280));
+        d.add(0x158).cast::<u64>().write_unaligned(0x10);
+        at::<extern "system" fn(usize)>(base, &sites::VEH_PARAMS_RELEASE)(d.add(0x130).cast::<usize>().read_unaligned());
+        if asked == -1 {
+            return Err("the title refused the vehicle here");
+        }
+        SPAWN_ASKED_MS.store(now_ms().max(1), Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Whether a vehicle asked of the factory at `asked` (0: never) is too
+/// recent at `now` for another ([`SPAWN_GAP_MS`]).
+fn spawn_too_soon(now: u64, asked: u64) -> bool {
+    asked != 0 && now < asked.saturating_add(SPAWN_GAP_MS)
+}
+
+/// Flags byte `flags` of an entity ([`ENTITY_FROZEN`]) with it held still,
+/// or let move; nothing else of it changes.
+fn frozen_byte(flags: u8, still: bool) -> u8 {
+    if still { flags | 1 } else { flags & !1 }
+}
+
+/// Entity `entity` held still, or let move: whether it was held still
+/// before; `None` (and nothing written) where the byte is not readable.
+///
+/// # Safety
+/// `entity` is a live entity of the title's (a vehicle, a person).
+unsafe fn hold_still(entity: usize, still: bool) -> Option<bool> {
+    let flags = peek::<1>(entity + ENTITY_FROZEN)? as u8;
+    // SAFETY: as the caller says, and this byte of it readable just now.
+    unsafe { ((entity + ENTITY_FROZEN) as *mut u8).write_volatile(frozen_byte(flags, still)) };
+    Some(flags & 1 != 0)
+}
+
+/// The factory's answer, on a thread of the title's: the vehicle is in the
+/// world. It is let move (the factory leaves it held still).
+extern "system" fn on_spawned(_capture: *const u32, _asked: i32, vehicle: usize) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: a vehicle the title has just made.
+        if plausible(vehicle) && unsafe { hold_still(vehicle, false) }.is_some() {
+            println!("mods           spawn_vehicle: the vehicle is in the world");
+        }
+    });
+}
+
+/// The factory's other answer: no vehicle.
+extern "system" fn on_refused(_capture: *const u32) {
+    let _ = std::panic::catch_unwind(|| println!("mods           spawn_vehicle: the title's factory made no vehicle"));
+}
+
+/// A vehicle whose model still loads, tried: made once the model is there,
+/// given up after [`MODEL_WAIT_MS`] or when its player is gone. Either way
+/// the model's request is given back.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn spawn_step(base: usize, ped: Option<usize>, mut s: Spawn, now: u64) -> Option<Spawn> {
+    // SAFETY: as the caller says; the request is the one the title was given.
+    unsafe {
+        if !same_player(ped, s.ped, s.ped_id) {
+            release_model(base, &mut s.request);
+            println!("mods           spawn_vehicle: given up (the character is gone)");
+            return None;
+        }
+        // On foot only, as when it was asked for: not in front of a car that drives.
+        if peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
+            release_model(base, &mut s.request);
+            println!("mods           spawn_vehicle: given up (the character is in a vehicle)");
+            return None;
+        }
+        // (Looked at once more when its time is over: the title may have
+        // stood still through the wait.)
+        match s.wait.turn(now) {
+            Turn::NotYet => Some(s),
+            Turn::Late if !model_loaded(base, &s.request) => {
+                release_model(base, &mut s.request);
+                println!("mods           spawn_vehicle: given up (the model did not load in {} s)", MODEL_WAIT_MS / 1000);
+                None
+            }
+            Turn::Try if !model_loaded(base, &s.request) => Some(s),
+            Turn::Try | Turn::Late => {
+                let made = create_vehicle(base, s.ped, s.model, s.id);
+                release_model(base, &mut s.request);
+                match made {
+                    Ok(()) => println!("mods           spawn_vehicle: asked of the title's factory"),
+                    Err(why) => println!("mods           spawn_vehicle: not done ({why})"),
+                }
+                None
+            }
+        }
+    }
+}
+
+/// The request to add weapon `hash` with `rounds` to an inventory, as one
+/// picked up, in whatever slot the title chooses. (The layout XTrainerVI's
+/// `add_weapon_item` fills, GPL-3.0-or-later.)
+fn weapon_request(hash: u32, rounds: i32) -> Block<WEAPON_REQUEST_LEN> {
+    let mut request = Block([0u8; WEAPON_REQUEST_LEN]);
+    request.0[REQUEST_WEAPON..][..4].copy_from_slice(&hash.to_le_bytes());
+    request.0[REQUEST_REASON..][..4].copy_from_slice(&REASON_PICKUP.to_le_bytes());
+    request.0[REQUEST_ROUNDS..][..4].copy_from_slice(&rounds.to_le_bytes());
+    request.0[REQUEST_SLOT..][..4].copy_from_slice(&ANY_SLOT.to_le_bytes());
+    request
+}
+
+/// The hash of the item of the first kind of rounds the weapon of entry
+/// `entry` (what `WeaponInfo_Find` gives) takes; `None` for one that takes
+/// none, or where it is not readable. (ReVIctory `weapon_entry_ammo_info`,
+/// GPL-3.0-or-later.)
+fn ammo_item(read: mods::Read, entry: usize) -> Option<u32> {
+    let pointer_at = |at: usize| -> Option<usize> {
+        let mut bytes = [0u8; 8];
+        read(at, &mut bytes).then(|| u64::from_le_bytes(bytes) as usize).filter(|&p| plausible(p))
+    };
+    let info = pointer_at(entry + ENTRY_INFO)?;
+    let mut count = [0u8; 2];
+    if !read(info + INFO_AMMO_COUNT, &mut count) || u16::from_le_bytes(count) == 0 {
+        return None;
+    }
+    let first = pointer_at(pointer_at(info + INFO_AMMO_LIST)?)?;
+    let meta = pointer_at(first + AMMO_META)?;
+    let mut hash = [0u8; 4];
+    read(meta + META_HASH, &mut hash).then(|| u32::from_le_bytes(hash)).filter(|&h| h != 0)
+}
+
+/// The player's own waypoint in the waypoints at `manager`: its x and y, if
+/// one is set.
+fn waypoint(read: mods::Read, manager: usize) -> Option<(f32, f32)> {
+    let mut slot = [0u8; WAYPOINT_LEN];
+    if !read(manager, &mut slot) {
+        return None;
+    }
+    if u64::from_le_bytes(le(&slot, WAYPOINT_BLIP)) == 0 && slot[WAYPOINT_SET] == 0 {
+        return None;
+    }
+    let (x, y) = (f32::from_le_bytes(le(&slot, WAYPOINT_X)), f32::from_le_bytes(le(&slot, WAYPOINT_Y)));
+    (x.is_finite() && y.is_finite() && x.abs() < FAR && y.abs() < FAR).then_some((x, y))
+}
+
+/// The height the player is held at while the ground under a waypoint
+/// loads, from what the height map says is there (0, or no number, where
+/// it says nothing).
+fn hold_height(map: f32) -> f32 {
+    if map.is_finite() && map != 0.0 && map.abs() < FAR { map + HOLD_ABOVE } else { HOLD_BLIND }
+}
+
+/// Entity `entity` to `place` in the world, at once, with its own function
+/// for it `by` (a person's, [`sites::ENTITY_SET_POSITION`]; a vehicle's,
+/// [`sites::VEHICLE_SET_POSITION`], which takes who is in it along).
+///
+/// # Safety
+/// As [`apply`]; `entity` is a live person or vehicle whose own function for
+/// it `by` is.
+unsafe fn set_position(base: usize, by: &Site, entity: usize, [x, y, z]: [f32; 3]) {
+    let place = Float4([x, y, z, 0.0]);
+    // SAFETY: as the caller says; both take the same (XTrainerVI calls both so).
+    unsafe { at::<extern "system" fn(usize, *const Float4, u8, u8, u8)>(base, by)(entity, &place, 1, 1, 1) };
+}
+
+/// A teleport whose ground is not there yet, tried: the ground's collision
+/// is asked for (a request lasts one update), the ground looked for, and
+/// the player set on it and let move; held still and up again where there
+/// is none yet; and put back where it was after [`TELEPORT_WAIT_MS`] (the
+/// sources let it fall then). (XTrainerVI's `finish_teleport`; held still
+/// as ReVIctory's waypoint teleport holds it, so that it does not fall and
+/// gather speed between two tries; both GPL-3.0-or-later.)
+///
+/// A player that is gone is left as the title leaves it: its person may be
+/// gone too, and one that is no longer the player's is not written to. A
+/// vehicle it held still that the player left is let go
+/// ([`release_vehicle`]).
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn teleport_step(base: usize, ped: Option<usize>, mut t: Teleport, now: u64) -> Option<Teleport> {
+    if !still_there(base, ped, &t) {
+        println!("mods           teleport_waypoint: given up (the character, or its vehicle, is gone)");
+        // SAFETY: as the caller says.
+        unsafe { release_vehicle(base, ped, &t) };
+        return None;
+    }
+    // SAFETY: as the caller says; the person is the live player, and each
+    // vector lives over the call it is given to.
+    unsafe {
+        let turn = t.wait.turn(now);
+        if turn == Turn::NotYet {
+            return Some(t);
+        }
+        // (Tried once more when its time is over: the title may have stood
+        // still through the wait.)
+        let held = Float4([t.x, t.y, t.high, 0.0]);
+        at::<extern "system" fn(*const Float4)>(base, &sites::COLLISION_REQUEST_AT)(&held);
+        let from = Float4([t.x, t.y, t.high + PROBE_ABOVE, 0.0]);
+        let (mut z, mut normal) = (0.0f32, Float4([0.0; 4]));
+        let found = at::<extern "system" fn(*const Float4, *mut f32, *mut Float4) -> u8>(base, &sites::GROUND_Z_PROBE)(
+            &from,
+            &mut z,
+            &mut normal,
+        );
+        if found != 0 && z.is_finite() && z.abs() < FAR {
+            set_position(base, &t.by, t.mover, [t.x, t.y, z + ABOVE_GROUND]);
+            let_move(&t);
+            println!("mods           teleport_waypoint: on the ground");
+            None
+        } else if turn == Turn::Late {
+            put_back(base, &t);
+            println!(
+                "mods           teleport_waypoint: the ground did not load in {} s; back where it was",
+                TELEPORT_WAIT_MS / 1000
+            );
+            None
+        } else {
+            // (Held still again first: ReVIctory does so at every try.)
+            hold_still(t.mover, true);
+            set_position(base, &t.by, t.mover, [t.x, t.y, t.high]);
+            Some(t)
+        }
+    }
+}
+
+/// The player of teleport `t` let move, unless it was held still before
+/// the teleport (then it is left so).
+///
+/// # Safety
+/// As [`set_position`], of the teleport's person.
+unsafe fn let_move(t: &Teleport) {
+    if !t.was_frozen {
+        // SAFETY: as the caller says.
+        unsafe { hold_still(t.mover, false) };
+    }
+}
+
+/// The player of teleport `t` back where it was, the ground's collision
+/// there asked for first: it may have been let go of meanwhile (the request
+/// is served at the title's next update, so this makes a fall less likely
+/// and not impossible).
+///
+/// # Safety
+/// As [`set_position`], of the teleport's person.
+unsafe fn put_back(base: usize, t: &Teleport) {
+    let [x, y, z] = t.back;
+    let there = Float4([x, y, z, 0.0]);
+    // SAFETY: as the caller says; the vector lives over the call.
+    unsafe {
+        at::<extern "system" fn(*const Float4)>(base, &sites::COLLISION_REQUEST_AT)(&there);
+        set_position(base, &t.by, t.mover, t.back);
+        let_move(t);
+    }
+}
+
+/// Whether a scene is a cutscene that plays and was not skipped: by its
+/// definition's flags, its state and its own flags.
+fn is_cutscene(def_flags: u8, state: u32, flags: u8) -> bool {
+    def_flags & DEF_CUTSCENE != 0 && (6..=8).contains(&state) && flags & SCENE_SKIPPED == 0
+}
+
+/// The ids of the cutscenes that play, of the scenes' manager at `manager`,
+/// into `into` ([`MOST_SCENES`] at most; `into` has room for them). Reads
+/// memory and nothing else: this runs with the manager's lock held.
+fn cutscene_ids(read: mods::Read, manager: usize, into: &mut Vec<u32>) {
+    let (mut count, mut groups) = ([0u8; 4], [0u8; 8]);
+    if !read(manager.wrapping_add(SCENE_GROUP_COUNT), &mut count) || !read(manager.wrapping_add(SCENE_GROUPS), &mut groups) {
+        return;
+    }
+    let (count, groups) = (u32::from_le_bytes(count) as usize, u64::from_le_bytes(groups) as usize);
+    if count > MOST_GROUPS || !plausible(groups) {
+        return;
+    }
+    for g in 0..count {
+        let mut group = [0u8; GROUP_LEN];
+        if !read(groups.wrapping_add(g * GROUP_LEN), &mut group) {
+            continue;
+        }
+        for slot in 0..GROUP_SLOTS {
+            if group[slot] >= 0x80 {
+                continue;
+            }
+            let entry = GROUP_SLOTS + slot * 16;
+            let id = u32::from_le_bytes(le(&group, entry));
+            let scene = u64::from_le_bytes(le(&group, entry + 8)) as usize;
+            let (mut def, mut state, mut flags, mut def_flags) = ([0u8; 8], [0u8; 4], [0u8; 1], [0u8; 1]);
+            if !plausible(scene)
+                || !read(scene + SCENE_DEF, &mut def)
+                || !read(scene + SCENE_STATE, &mut state)
+                || !read(scene + SCENE_FLAGS, &mut flags)
+            {
+                continue;
+            }
+            let def = u64::from_le_bytes(def) as usize;
+            if !plausible(def) || !read(def + DEF_FLAGS, &mut def_flags) {
+                continue;
+            }
+            if is_cutscene(def_flags[0], u32::from_le_bytes(state), flags[0]) && into.len() < MOST_SCENES && !into.contains(&id) {
+                into.push(id);
+            }
+        }
+    }
+}
+
+/// A scene by its id, as the title's functions take one.
+#[repr(C, align(16))]
+struct SceneRef([u32; 4]);
+
+/// The cutscenes that play are skipped, each only if the title itself says
+/// it can be (its definition lets it, its script has allowed it, it is not
+/// in its last seconds): with the command a mission's own script runs when
+/// the player holds the button. Nothing is forced: the scene's "the script
+/// allows the skip" is never written. (XTrainerVI's `skip_cutscenes`
+/// without its `force`, GPL-3.0-or-later.)
+///
+/// # Safety
+/// As [`apply`], without the player.
+unsafe fn skip_cutscene(base: usize) -> Result<(), &'static str> {
+    let Some(manager) = pointer(base + ANIM_SCENE_MGR) else {
+        return Err("no cutscene is playing");
+    };
+    let lock = base + ANIM_SCENE_LOCK;
+    let mut ids = Vec::with_capacity(MOST_SCENES);
+    let mut guard = 0usize;
+    // SAFETY: as the caller says. Between the lock's two calls memory is
+    // read and nothing else, and nothing leaves early: a panic of ours is
+    // caught, so that the lock is always left.
+    unsafe {
+        at::<extern "system" fn(*mut usize, usize)>(base, &sites::READ_LOCK_ENTER)(&mut guard, lock);
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cutscene_ids(&mods::here, manager, &mut ids)));
+        at::<extern "system" fn(usize)>(base, &sites::READ_LOCK_LEAVE)(lock);
+        if read.is_err() {
+            return Err("the title's scenes could not be read");
+        }
+        if ids.is_empty() {
+            return Err("no cutscene is playing");
+        }
+        let can = at::<extern "system" fn(*const SceneRef) -> u8>(base, &sites::ANIM_SCENE_CAN_SKIP);
+        let skip = at::<extern "system" fn(*const SceneRef)>(base, &sites::ANIM_SCENE_SKIP);
+        let mut skipped = 0;
+        for id in ids {
+            let scene = SceneRef([0, 0, id, 0]);
+            if can(&scene) != 0 {
+                skip(&scene);
+                skipped += 1;
+            }
+        }
+        if skipped == 0 {
+            return Err("the title does not let this cutscene be skipped yet");
+        }
+        println!("mods           skip_cutscene: {skipped} scene(s) skipped");
+    }
+    Ok(())
 }
 
 /// Mod `key` on or off (`once`: done once) for the player's person `ped`.
@@ -339,14 +1662,11 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
                 ((component + RUN_MULTIPLIER) as *mut f32).write_unaligned(if on { FAST_RUN } else { 1.0 });
             }
             "clear_wanted" => at::<extern "system" fn(usize, i32, u8, u8, u8)>(base, &SET_WANTED)(ped, 0, 1, 1, 1),
+            // (Its "off", and that of the two below, is [`apply_anywhere`]'s.)
+            "never_wanted" | "slow_motion" | "no_traffic" if !on => return apply_anywhere(base, key, on),
             "never_wanted" => {
-                let most = at::<extern "system" fn(i32)>(base, &WANTED_SET_MAX_LEVEL);
-                if on {
-                    at::<extern "system" fn(usize, i32, u8, u8, u8)>(base, &SET_WANTED)(ped, 0, 1, 1, 1);
-                    most(0);
-                } else {
-                    most(MOST_WANTED);
-                }
+                at::<extern "system" fn(usize, i32, u8, u8, u8)>(base, &SET_WANTED)(ped, 0, 1, 1, 1);
+                at::<extern "system" fn(i32)>(base, &WANTED_SET_MAX_LEVEL)(0);
             }
             "next_time" => {
                 let Some(hour) = peek::<4>(base + CLOCK_HOUR).map(|h| h as u32 as i32).filter(|h| (0..24).contains(h)) else {
@@ -356,9 +1676,9 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
             }
             "slow_motion" => {
                 if peek::<1>(base + TIME_WARP_BLOCKED) != Some(0) {
-                    return Err("the title has the time scale now");
+                    return Err(TIME_TAKEN);
                 }
-                at::<extern "system" fn(f32)>(base, &TIME_SCALE_SET)(if on { SLOW } else { 1.0 });
+                at::<extern "system" fn(f32)>(base, &TIME_SCALE_SET)(SLOW);
             }
             "repair_vehicle" => {
                 let Some(vehicle) = peek::<8>(base + PLAYER_VEHICLE).map(|v| v as usize).filter(|&v| v != 0) else {
@@ -366,11 +1686,399 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
                 };
                 at::<Ped>(base, &VEHICLE_REQUEST_FIX)(vehicle);
             }
+            // (XTrainerVI's `set_weather_now`, GPL-3.0-or-later: the kind's
+            // index, the forced one reset, then set now and held.)
+            "next_weather" => {
+                let Some(count) = peek::<4>(base + WEATHER_COUNT).filter(|c| (1..4096).contains(c)) else {
+                    return Err("the title has no weather table yet");
+                };
+                let held = peek::<4>(base + WEATHER_FORCED).map(|f| f as u32 as i32);
+                let index = at::<extern "system" fn(u32) -> i32>(base, &WEATHER_INDEX);
+                let after = Some(WEATHER_AT.load(Ordering::Relaxed)).filter(|&a| a < WEATHERS.len());
+                let fits = |hash: u32| {
+                    let kind = index(hash);
+                    kind >= 0 && (kind as u64) < count && Some(kind) != held
+                };
+                let Some(chosen) = next_of(&WEATHERS, after, fits) else {
+                    return Err("the title has none of the known weathers");
+                };
+                let kind = index(WEATHERS[chosen]);
+                if kind < 0 || kind as u64 >= count {
+                    return Err("the title has none of the known weathers");
+                }
+                at::<extern "system" fn(u8)>(base, &WEATHER_RESET_FORCED)(1);
+                at::<extern "system" fn(u32, u32)>(base, &WEATHER_SET_NOW_PERSIST)(kind as u32, 0);
+                WEATHER_AT.store(chosen, Ordering::Relaxed);
+                WEATHER_HELD.store(true, Ordering::Relaxed);
+                // (An "all off" still waiting to let the weather go would let this one go.)
+                pending().weather = None;
+                println!("mods           next_weather: the {}. of the known kinds (the title's kind {kind}), held", chosen + 1);
+            }
+            "natural_weather" => {
+                at::<extern "system" fn()>(base, &WEATHER_CLEAR_PERSIST)();
+                WEATHER_HELD.store(false, Ordering::Relaxed);
+            }
+            // (XTrainerVI's "no traffic", GPL-3.0-or-later: the density of
+            // the cars that drive and of those that park, held at nothing
+            // until reset. Cars already out drive on.)
+            "no_traffic" => {
+                let nothing = u64::from(0.0f32.to_bits());
+                command(base, &CMD_SET_TRAFFIC, &[nothing]);
+                command(base, &CMD_SET_PARKED, &[nothing]);
+            }
+            "clear_area" => {
+                let (vehicles, peds) = clear_area(base, ped)?;
+                println!("mods           clear_area: {vehicles} vehicle(s) and {peds} person(s) taken away");
+            }
+            "spawn_vehicle" => {
+                if !HELPERS_OK.load(Ordering::Acquire) {
+                    return Err("a closure's helpers are not where build 1.0.2.1 has them");
+                }
+                if pending().spawn.is_some() {
+                    return Err("a vehicle is on its way already");
+                }
+                if spawn_too_soon(now_ms(), SPAWN_ASKED_MS.load(Ordering::Relaxed)) {
+                    return Err("a vehicle was just asked for");
+                }
+                if peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
+                    return Err("the character is in a vehicle");
+                }
+                if !room_for_vehicle(base) {
+                    return Err("no room for another vehicle");
+                }
+                let after = Some(SPAWN_AT.load(Ordering::Relaxed)).filter(|&a| a < VEHICLES.len());
+                let Some(chosen) = next_of(&VEHICLES, after, |hash| model_of(base, hash).is_some()) else {
+                    return Err("this copy of the title has none of the known vehicles");
+                };
+                SPAWN_AT.store(chosen, Ordering::Relaxed);
+                let model = VEHICLES[chosen];
+                let Some((_, model_id)) = model_of(base, model) else {
+                    return Err("the vehicle's model is gone");
+                };
+                // The request is held until the vehicle is asked for (or given up).
+                let mut request = Box::new(Block([0u8; 16]));
+                at::<extern "system" fn(*mut u8, u32)>(base, &MODEL_REQUEST_BLOCKING)(request.0.as_mut_ptr(), model_id);
+                if model_loaded(base, &request) {
+                    let made = create_vehicle(base, ped, model, model_id);
+                    release_model(base, &mut request);
+                    made?;
+                    println!("mods           spawn_vehicle: the {}. of the known models, asked of the title's factory", chosen + 1);
+                } else {
+                    let mut p = pending();
+                    p.spawn = Some(Spawn {
+                        request,
+                        model,
+                        id: model_id,
+                        ped,
+                        ped_id: id,
+                        wait: Wait::new(now_ms(), MODEL_STEP_MS, MODEL_WAIT_MS),
+                    });
+                    PENDING_AT.store(p.next(), Ordering::Relaxed);
+                    println!(
+                        "mods           spawn_vehicle: the {}. of the known models loads (waited for up to {} s)",
+                        chosen + 1,
+                        MODEL_WAIT_MS / 1000
+                    );
+                }
+            }
+            // (XTrainerVI's `give_weapon` over a fixed list, GPL-3.0-or-later.
+            // Nothing is drawn: several draws in one tick end the title.)
+            "give_weapons" => {
+                let inventory = at::<extern "system" fn(u32) -> usize>(base, &INVENTORY_GET)(id);
+                if inventory == 0 {
+                    return Err("the character has no inventory");
+                }
+                let Some(registry) = pointer(base + ITEMDEF_REGISTRY) else {
+                    return Err("the title's items are not loaded yet");
+                };
+                let Some(none) = peek::<4>(base + INV_TXN_NONE).map(|n| n as u32) else {
+                    return Err("the title's inventories are not readable");
+                };
+                let find = at::<extern "system" fn(usize, u32) -> usize>(base, &ITEMDEF_FIND);
+                let info_of = at::<extern "system" fn(u32) -> usize>(base, &WEAPON_INFO_FIND);
+                let takes = at::<extern "system" fn(usize, usize, u8) -> u8>(base, &INV_CAN_ADD_WEAPON);
+                let add = at::<extern "system" fn(usize, *mut u32, *const u8, *mut u8)>(base, &INV_ADD_WEAPON);
+                let mut given = 0;
+                for hash in WEAPONS {
+                    if NEVER_GIVEN.contains(&hash) {
+                        continue;
+                    }
+                    // (Not an item of this title's, or not a weapon: passed over.)
+                    let record = find(registry, hash);
+                    if !plausible(record) || peek::<4>(record + ITEM_KIND) != Some(u64::from(KIND_WEAPON)) {
+                        continue;
+                    }
+                    // (Its data not loaded, or the title would not let it be carried now: passed over.)
+                    let info = info_of(hash);
+                    if !plausible(info) || takes(inventory + INVENTORY_QUERY, info, 0) == 0 {
+                        continue;
+                    }
+                    // Rounds only where they are an item the title gives (none for a bat).
+                    let gives_rounds = ammo_item(&mods::here, info).is_some_and(|ammo| {
+                        let item = find(registry, ammo);
+                        plausible(item) && peek::<1>(item + ITEM_FLAGS).is_some_and(|f| f & ITEM_NOT_GIVEN == 0)
+                    });
+                    let request = weapon_request(hash, if gives_rounds { ROUNDS } else { 0 });
+                    let mut answer = Block([0u8; WEAPON_ANSWER_LEN]);
+                    let mut transaction = none;
+                    add(inventory + INVENTORY_QUERY, &mut transaction, request.0.as_ptr(), answer.0.as_mut_ptr());
+                    if transaction != 0 && transaction != none {
+                        given += 1;
+                    }
+                }
+                if given == 0 {
+                    return Err("the title took none of the weapons here");
+                }
+                println!("mods           give_weapons: {given} weapon(s) asked for");
+            }
+            // (XTrainerVI's `teleport_to_waypoint`, GPL-3.0-or-later: held
+            // over the place until its ground is there. In a vehicle, the
+            // vehicle is moved, with who is in it, by its own function: the
+            // vehicles' `SetPosition`, in XTrainerVI and ReVIctory both.)
+            "teleport_waypoint" => {
+                if pending().teleport.is_some() {
+                    return Err("a teleport is under way already");
+                }
+                let (mover, by) = match peek::<8>(base + PLAYER_VEHICLE) {
+                    Some(0) => (ped, ENTITY_SET_POSITION),
+                    Some(_) if !mods::there(base, &VEHICLE_SET_POSITION) => {
+                        return Err("leave the vehicle first (this copy's vehicles are not moved as build 1.0.2.1's)");
+                    }
+                    Some(_) => match player_vehicle(base) {
+                        Some(vehicle) => (vehicle, VEHICLE_SET_POSITION),
+                        None => return Err("leave the vehicle first"),
+                    },
+                    None => return Err("the character's vehicle is not readable"),
+                };
+                let Some((x, y)) = pointer(base + WAYPOINT_MGR).and_then(|manager| waypoint(&mods::here, manager)) else {
+                    return Err("no waypoint on the map");
+                };
+                // Its own function for it is the one this build's persons (or vehicles) have.
+                if pointer(mover).and_then(|table| peek::<8>(table + VTABLE_SET_POSITION)) != Some((base + by.rva) as u64) {
+                    return Err("the character is not moved as build 1.0.2.1's is");
+                }
+                let Some(back) = world_position(&mods::here, mover) else {
+                    return Err("the character's place is not readable");
+                };
+                let Some(mover_id) = peek::<4>(mover + ENTITY_ID).map(|id| id as u32) else {
+                    return Err("the character's state is not readable");
+                };
+                // Held still while it waits over the place, as ReVIctory holds it: not
+                // let fall, and gather speed, between two tries.
+                let Some(was_frozen) = hold_still(mover, true) else {
+                    return Err("the character's state is not readable");
+                };
+                let high = hold_height(at::<extern "system" fn(f32, f32) -> f32>(base, &HEIGHTMAP_HEIGHT)(x, y));
+                set_position(base, &by, mover, [x, y, high]);
+                let mut p = pending();
+                p.teleport = Some(Teleport {
+                    ped,
+                    ped_id: id,
+                    mover,
+                    mover_id,
+                    by,
+                    x,
+                    y,
+                    high,
+                    back,
+                    was_frozen,
+                    wait: Wait::new(now_ms(), TELEPORT_STEP_MS, TELEPORT_WAIT_MS),
+                });
+                PENDING_AT.store(p.next(), Ordering::Relaxed);
+                println!(
+                    "mods           teleport_waypoint: over the waypoint; the ground is waited for (up to {} s)",
+                    TELEPORT_WAIT_MS / 1000
+                );
+            }
+            // (Healed as "heal" does, but never brought back from down: the
+            // switch keeps the health whole, once a second.)
+            "infinite_health" if !on => {}
+            "infinite_health" => {
+                let state = at::<extern "system" fn(u32) -> u8>(base, &PED_DEATH_STATE)(id);
+                if state >= DOWNED {
+                    return Err("the character is down");
+                }
+                let most = at::<extern "system" fn(usize) -> f32>(base, &PED_GET_MAX_HEALTH)(ped);
+                at::<extern "system" fn(usize, f32, u8)>(base, &PED_SET_HEALTH)(ped, most, 1);
+            }
+            // (XTrainerVI's `WANTED_SET_LEVEL` and ReVIctory's "clear wanted"
+            // call the same function: a level up to the title's most.)
+            "wanted_up" | "wanted_down" => {
+                let Some(level) = crate::wanted::level_now() else {
+                    return Err("the wanted level is not readable in this copy");
+                };
+                let to = if key == "wanted_up" {
+                    if mods::switched_on().iter().any(|&i| MODS[i].key == "never_wanted") {
+                        return Err("never wanted is on");
+                    }
+                    if level >= MOST_STARS {
+                        return Err("already at the most stars");
+                    }
+                    stars_up(level)
+                } else {
+                    stars_down(level).ok_or("no stars to take")?
+                };
+                at::<extern "system" fn(usize, i32, u8, u8, u8)>(base, &SET_WANTED)(ped, to as i32, 1, 1, 1);
+                println!("mods           {key}: {level} -> {to} star(s)");
+            }
+            // (Set on the vehicle the player is in, again every second: one
+            // left keeps it while the switch is on. Off: each vehicle it made
+            // so gets back the bits it had of its own, a mission's too.)
+            "vehicle_god" if !on => restore_proofed(base),
+            "vehicle_god" => {
+                if let Some(vehicle) = player_vehicle(base) {
+                    vehicle_proof(base, vehicle)?;
+                }
+            }
+            "vehicle_boost" => {
+                let Some(vehicle) = player_vehicle(base) else {
+                    return Err("the character is in no vehicle");
+                };
+                let vehicle_id = ((vehicle + ENTITY_ID) as *const u32).read_unaligned();
+                let physics = at::<extern "system" fn(u32) -> usize>(base, &PHYSICS_COMPONENT)(vehicle_id);
+                if !plausible(physics) {
+                    return Err("the vehicle has no physics now");
+                }
+                let Some(ahead) = facing(vehicle) else {
+                    return Err("the way the vehicle faces is not readable");
+                };
+                let speed = Float4([ahead[0] * BOOST, ahead[1] * BOOST, ahead[2] * BOOST, 0.0]);
+                at::<extern "system" fn(usize, *const Float4)>(base, &PHYSICS_SET_VELOCITY)(physics, &speed);
+            }
+            "flip_vehicle" => {
+                let Some(vehicle) = player_vehicle(base) else {
+                    return Err("the character is in no vehicle");
+                };
+                // Its own function for it is the one this build's vehicles have.
+                if pointer(vehicle).and_then(|table| peek::<8>(table + VTABLE_SET_HEADING)) != Some((base + CVEHICLE_SET_HEADING.rva) as u64) {
+                    return Err("the vehicle is not turned as build 1.0.2.1's are");
+                }
+                let (Some(fx), Some(fy)) = (float(vehicle + FORWARD), float(vehicle + FORWARD + 4)) else {
+                    return Err("the way the vehicle faces is not readable");
+                };
+                at::<extern "system" fn(usize, f32)>(base, &CVEHICLE_SET_HEADING)(vehicle, heading_of(fx, fy));
+                at::<extern "system" fn(usize)>(base, &VEHICLE_PLACE_ON_GROUND)(vehicle);
+            }
+            "skip_cutscene" => skip_cutscene(base)?,
             _ => return Err("nothing carries this mod out yet"),
         }
     }
     let _ = once;
     Ok(())
+}
+
+/// The stars "one star more" sets, from `level`.
+fn stars_up(level: u32) -> u32 {
+    (level + 1).min(MOST_STARS)
+}
+
+/// The stars "one star less" sets, from `level`: none with none.
+fn stars_down(level: u32) -> Option<u32> {
+    level.checked_sub(1)
+}
+
+/// The vehicle the player is in, if it is one (its kind) and readable.
+fn player_vehicle(base: usize) -> Option<usize> {
+    pointer(base + PLAYER_VEHICLE)
+        .filter(|&v| peek::<1>(v + ENTITY_KIND) == Some(u64::from(KIND_IS_VEHICLE)) && peek::<4>(v + ENTITY_ID).is_some())
+}
+
+/// A direction of length one, from what an entity has as the way it faces;
+/// none where it is no number or far from one long.
+fn unit3([x, y, z]: [f32; 3]) -> Option<[f32; 3]> {
+    let length = (x * x + y * y + z * z).sqrt();
+    (length.is_finite() && (0.5..2.0).contains(&length)).then(|| [x / length, y / length, z / length])
+}
+
+/// The way the entity at `entity` faces, of length one.
+fn facing(entity: usize) -> Option<[f32; 3]> {
+    unit3([float(entity + FORWARD)?, float(entity + FORWARD + 4)?, float(entity + FORWARD + 8)?])
+}
+
+/// The heading (radians) of a way facing (`fx`, `fy`) in the plane, as the
+/// title's `SetHeading` takes it (XTrainerVI's `heading_of`).
+fn heading_of(fx: f32, fy: f32) -> f32 {
+    let heading = (-fx).atan2(fy);
+    if heading.is_finite() { heading } else { 0.0 }
+}
+
+/// The vehicle at `vehicle` takes no damage: the proof bits of its health
+/// component (made where it has none yet). A vehicle whose bits this sets
+/// is kept in [`Pending::proofed`] with the bits it had of its own; one
+/// that had them all already (a mission's) is not ours, and left so.
+///
+/// # Safety
+/// As [`apply`]; `vehicle` is the player's live vehicle.
+unsafe fn vehicle_proof(base: usize, vehicle: usize) -> Result<(), &'static str> {
+    let id = peek::<4>(vehicle + ENTITY_ID).ok_or("the vehicle is not readable")? as u32;
+    // SAFETY: as the caller says; each type is the function's, as XTrainerVI
+    // and ReVIctory call it, and the byte is written only where it was read.
+    unsafe {
+        let Some(world) = pointer(base + ECS_WORLD) else {
+            return Err("the title's entities are not ready");
+        };
+        let component = at::<extern "system" fn(usize, usize) -> usize>(base, &sites::HEALTH_COMPONENT_CREATE)(world, vehicle);
+        if !plausible(component) {
+            return Err("the vehicle has no health component");
+        }
+        let Some(bits) = peek::<1>(component + VEHICLE_DAMAGE_PROOF).map(|b| b as u8) else {
+            return Err("the vehicle's health is not readable");
+        };
+        let want = bits | DAMAGE_PROOF_ALL;
+        if want != bits {
+            ((component + VEHICLE_DAMAGE_PROOF) as *mut u8).write_volatile(want);
+            note_proofed(&mut pending().proofed, Proofed { vehicle, id, own: bits & DAMAGE_PROOF_ALL });
+        }
+    }
+    Ok(())
+}
+
+/// `new` kept in `list` of the vehicles made indestructible, unless it is
+/// there already (then the bits it had first are kept).
+fn note_proofed(list: &mut Vec<Proofed>, new: Proofed) {
+    if !list.iter().any(|p| p.vehicle == new.vehicle && p.id == new.id) {
+        list.push(new);
+    }
+}
+
+/// A vehicle's proof byte `bits` with its own proof bits `own` back, and
+/// the rest of the byte as it is.
+fn proof_restored(bits: u8, own: u8) -> u8 {
+    (bits & !DAMAGE_PROOF_ALL) | (own & DAMAGE_PROOF_ALL)
+}
+
+/// "Indestructible vehicle" off: each vehicle it made so that is still that
+/// vehicle (its id, its kind) gets its own proof bits back; the list is
+/// emptied (one gone is forgotten).
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn restore_proofed(base: usize) {
+    // (Taken out while the title is called: no lock is held over its functions.)
+    let proofed = std::mem::take(&mut pending().proofed);
+    for p in proofed {
+        let same = peek::<4>(p.vehicle + ENTITY_ID) == Some(u64::from(p.id))
+            && peek::<1>(p.vehicle + ENTITY_KIND) == Some(u64::from(KIND_IS_VEHICLE));
+        if !same {
+            continue;
+        }
+        // SAFETY: as the caller says; the function's type is the one
+        // XTrainerVI and ReVIctory call it with, and the byte is written only
+        // where it was read.
+        unsafe {
+            let component = at::<extern "system" fn(u32) -> usize>(base, &sites::HEALTH_COMPONENT)(p.id);
+            if !plausible(component) {
+                continue;
+            }
+            let Some(bits) = peek::<1>(component + VEHICLE_DAMAGE_PROOF).map(|b| b as u8) else {
+                continue;
+            };
+            let want = proof_restored(bits, p.own);
+            if want != bits {
+                ((component + VEHICLE_DAMAGE_PROOF) as *mut u8).write_volatile(want);
+            }
+        }
+    }
 }
 
 /// The hour "next time of day" sets, from `hour`: the next of [`HOURS`].
@@ -452,7 +2160,7 @@ mod tests {
         assert!((5..=19).contains(&QUEUE_DISPLACED));
         // Every mod of the catalogue is one `apply` knows: none is refused for its name.
         // (No call is made: the title is not here.)
-        const KNOWN: [&str; 10] = [
+        const KNOWN: [&str; 24] = [
             "heal",
             "invincible",
             "infinite_ammo",
@@ -463,10 +2171,450 @@ mod tests {
             "next_time",
             "slow_motion",
             "repair_vehicle",
+            "next_weather",
+            "natural_weather",
+            "no_traffic",
+            "clear_area",
+            "spawn_vehicle",
+            "give_weapons",
+            "teleport_waypoint",
+            "skip_cutscene",
+            "infinite_health",
+            "wanted_up",
+            "wanted_down",
+            "vehicle_god",
+            "vehicle_boost",
+            "flip_vehicle",
         ];
-        for m in MODS {
-            assert!(KNOWN.contains(&m.key), "{} is carried out by nothing", m.key);
+        // In the menu's order.
+        assert!(MODS.iter().map(|m| m.key).eq(KNOWN));
+        // Only the cutscene's is carried out with no player.
+        assert_eq!(KNOWN.iter().filter(|key| !needs_player(key)).collect::<Vec<_>>(), [&"skip_cutscene"]);
+        // The world's switches are set off with no player too (a loading screen does not keep them on).
+        assert_eq!(
+            KNOWN.iter().filter(|key| off_without_player(key)).collect::<Vec<_>>(),
+            [&"never_wanted", &"slow_motion", &"no_traffic"]
+        );
+        for key in KNOWN.iter().filter(|key| off_without_player(key)) {
+            assert!(MODS.iter().any(|m| m.key == *key && m.kind == mods::Kind::Switch), "{key}");
         }
-        assert_eq!(MODS.len(), KNOWN.len());
+        // An "off" that waits for a player, or for the time scale, is not counted as a try; others are.
+        assert!(only_waits(NO_PLAYER) && only_waits(TIME_TAKEN));
+        assert!(!only_waits("the character has no inventory") && !only_waits(""));
+        assert!(OFF_TRIES > 1);
+        // What a switch does is undone by switching it off: the deeds are no switches.
+        for m in MODS.iter().filter(|m| m.kind == mods::Kind::Switch) {
+            assert!(!["next_weather", "clear_area", "spawn_vehicle", "give_weapons", "teleport_waypoint", "skip_cutscene"].contains(&m.key));
+        }
+    }
+
+    #[test]
+    fn the_new_deeds_numbers_stay_in_their_bounds() {
+        // Stars: one more up to the most, one less down to none.
+        assert_eq!(MOST_STARS, 6);
+        assert_eq!((stars_up(0), stars_up(4), stars_up(5), stars_up(6), stars_up(9)), (1, 5, 6, 6, 6));
+        assert_eq!((stars_down(0), stars_down(1), stars_down(5)), (None, Some(0), Some(4)));
+        // The way a vehicle faces, made one long; what is no way, none.
+        let way = unit3([0.0, 0.8, 0.0]).unwrap();
+        assert!((way[1] - 1.0).abs() < 1e-6 && way[0] == 0.0);
+        assert_eq!(unit3([0.0; 3]), None);
+        assert_eq!(unit3([f32::NAN, 1.0, 0.0]), None);
+        assert_eq!(unit3([10.0, 0.0, 0.0]), None);
+        // The heading: north 0, west (-x) a quarter turn one way, east the other.
+        assert_eq!(heading_of(0.0, 1.0), 0.0);
+        assert!((heading_of(-1.0, 0.0) - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((heading_of(1.0, 0.0) + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(heading_of(f32::NAN, 1.0), 0.0);
+        // The boost and the proof bits are what the sources say.
+        assert!(BOOST > 0.0 && BOOST < 100.0);
+        assert_eq!(DAMAGE_PROOF_ALL, 0b111);
+        // Off, a vehicle gets the proof bits it had of its own back, the rest of its byte as it is.
+        assert_eq!(proof_restored(0b1010_0111, 0b001), 0b1010_0001);
+        assert_eq!(proof_restored(0b0000_0111, 0), 0);
+        assert_eq!(proof_restored(0b0000_0111, 0b111), 0b111);
+        // A vehicle is kept once, with the bits it had first.
+        let mut list = Vec::new();
+        note_proofed(&mut list, Proofed { vehicle: 0x1000, id: 7, own: 0b010 });
+        note_proofed(&mut list, Proofed { vehicle: 0x1000, id: 7, own: 0b111 });
+        note_proofed(&mut list, Proofed { vehicle: 0x1000, id: 8, own: 0 });
+        assert_eq!(list, [Proofed { vehicle: 0x1000, id: 7, own: 0b010 }, Proofed { vehicle: 0x1000, id: 8, own: 0 }]);
+        // The vehicles' own mover is checked when a teleport in a vehicle is asked for, not in a
+        // mod's needs: on foot the teleport does without it.
+        assert!(MODS.iter().all(|m| m.needs.iter().all(|s| s.rva != sites::VEHICLE_SET_POSITION.rva)));
+        assert!(sites::VEHICLE_SET_POSITION.hash != 0 && sites::ENTITY_SET_POSITION.rva != sites::VEHICLE_SET_POSITION.rva);
+    }
+
+    #[test]
+    fn the_next_of_a_list_goes_round_past_what_does_not_fit() {
+        let list = [10u32, 20, 30, 40];
+        // From the first with nothing before; then on, and round.
+        assert_eq!(next_of(&list, None, |_| true), Some(0));
+        assert_eq!(next_of(&list, Some(0), |_| true), Some(1));
+        assert_eq!(next_of(&list, Some(3), |_| true), Some(0));
+        // What does not fit is passed over; the one before is the last tried.
+        assert_eq!(next_of(&list, Some(0), |v| v != 20 && v != 30), Some(3));
+        assert_eq!(next_of(&list, Some(1), |v| v == 20), Some(1));
+        assert_eq!(next_of(&list, Some(1), |_| false), None);
+        // Each is asked once at most.
+        let mut asked = 0;
+        assert_eq!(
+            next_of(&list, Some(2), |_| {
+                asked += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(asked, list.len());
+        assert_eq!(next_of(&[] as &[u32], None, |_| true), None);
+        assert_eq!(next_of(&list, Some(usize::MAX), |_| true), Some(0));
+        // The lists the mods go through: no kind or model twice, none that is no hash.
+        for (n, w) in WEATHERS.iter().enumerate() {
+            assert!(*w != 0 && !WEATHERS[..n].contains(w));
+        }
+        for (n, v) in VEHICLES.iter().enumerate() {
+            assert!(*v != 0 && !VEHICLES[..n].contains(v));
+        }
+    }
+
+    #[test]
+    fn a_deed_not_done_is_tried_again_until_its_time_is_over() {
+        // Tried every 250 ms from 1000 on, for 8 s.
+        let mut wait = Wait::new(1000, 250, 8000);
+        assert_eq!(wait.turn(1000), Turn::NotYet);
+        assert_eq!(wait.turn(1249), Turn::NotYet);
+        assert_eq!(wait.turn(1250), Turn::Try);
+        assert_eq!(wait.turn(1251), Turn::NotYet);
+        // A call that comes late is one try, and the next is counted from it.
+        assert_eq!(wait.turn(3000), Turn::Try);
+        assert_eq!(wait.next, 3250);
+        assert_eq!(wait.turn(3249), Turn::NotYet);
+        assert_eq!(wait.turn(8999), Turn::Try);
+        // Its time over: given up, and it stays so.
+        assert_eq!(wait.turn(9000), Turn::Late);
+        assert_eq!(wait.turn(9001), Turn::Late);
+        // A clock that went back gives up nothing.
+        assert_eq!(Wait::new(1000, 100, 5000).turn(0), Turn::NotYet);
+
+        // The call-ins wake for the first of the deeds not done yet, and for none with none.
+        let mut p = Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), proofed: Vec::new() };
+        assert_eq!(p.next(), 0);
+        p.teleport = Some(Teleport {
+            ped: 0x10_0000,
+            ped_id: 7,
+            mover: 0x10_0000,
+            mover_id: 7,
+            by: sites::ENTITY_SET_POSITION,
+            x: 1.0,
+            y: 2.0,
+            high: 60.0,
+            back: [0.0; 3],
+            was_frozen: false,
+            wait: Wait::new(2000, 100, 5000),
+        });
+        assert_eq!(p.next(), 2100);
+        p.spawn = Some(Spawn {
+            request: Box::new(Block([0; 16])),
+            model: VEHICLES[0],
+            id: 3,
+            ped: 0x10_0000,
+            ped_id: 7,
+            wait: Wait::new(1900, 250, 8000),
+        });
+        assert_eq!(p.next(), 2100);
+        p.weather = Some(1950);
+        assert_eq!(p.next(), 1950);
+        p.weather = Some(0);
+        assert_eq!(p.next(), 1);
+        p.weather = None;
+        p.teleport = None;
+        assert_eq!(p.next(), 2150);
+        // A switch's "off" that waits wakes them too.
+        p.off.push(Off { i: 0, next: 2120, tries: 0 });
+        p.off.push(Off { i: 1, next: 2500, tries: 3 });
+        assert_eq!(p.next(), 2120);
+        p.spawn = None;
+        p.off.remove(0);
+        assert_eq!(p.next(), 2500);
+        // With no order: switches due again, or a deed due its next try.
+        assert!(!due(5000, false, 0, 0));
+        assert!(due(5000, true, 5000, 0));
+        assert!(!due(4999, true, 5000, 0));
+        assert!(due(2150, false, 0, 2150));
+        assert!(!due(2149, false, 0, 2150));
+        assert!(due(2150, true, 9000, 2150));
+    }
+
+    #[test]
+    fn a_script_command_gets_its_arguments_in_slots() {
+        // The context is what the title's handlers take: two pointers and two counts, 0x18 bytes.
+        assert_eq!(std::mem::size_of::<Ctx>(), 0x18);
+        assert_eq!(std::mem::align_of::<Slots<32>>(), 16);
+        assert_eq!(std::mem::align_of::<Float4>(), 16);
+        assert_eq!(std::mem::align_of::<Block<16>>(), 16);
+        assert_eq!(std::mem::align_of::<SceneRef>(), 16);
+        assert_eq!((std::mem::size_of::<Desc>(), std::mem::align_of::<Desc>()), (DESC_LEN, 32));
+        // "No traffic" is a float of nothing in a slot's low bytes.
+        assert_eq!(u64::from(0.0f32.to_bits()), 0);
+        assert_eq!(u64::from(1.0f32.to_bits()), 0x3F80_0000);
+    }
+
+    #[test]
+    fn a_pool_gives_its_taken_slots_and_an_entity_its_place() {
+        const POOL: usize = 0x10_0000;
+        const STORAGE: usize = 0x20_0000;
+        const FLAGS: usize = 0x30_0000;
+        let pool = |storage: usize, stride: u32, capacity: u32, flags: usize, mask: u32| {
+            let mut bytes = vec![0u8; 0x38];
+            bytes[POOL_STORAGE..][..8].copy_from_slice(&(storage as u64).to_le_bytes());
+            bytes[POOL_STRIDE..][..4].copy_from_slice(&stride.to_le_bytes());
+            bytes[POOL_CAPACITY..][..4].copy_from_slice(&capacity.to_le_bytes());
+            bytes[POOL_FLAGS..][..8].copy_from_slice(&(flags as u64).to_le_bytes());
+            bytes[POOL_LIVE_MASK..][..4].copy_from_slice(&mask.to_le_bytes());
+            bytes
+        };
+        // Four slots of 0x100: the second free (the mask's bit not set in its flags), the others taken.
+        let flags: Vec<u8> = [0x80u32, 0x7F, 0xFF, 0x81].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let live = |p: Vec<u8>, f: Vec<u8>| {
+            let parts = [(POOL, p), (FLAGS, f)];
+            live_slots(&memory(&parts), POOL)
+        };
+        assert_eq!(live(pool(STORAGE, 0x100, 4, FLAGS, 0x80), flags.clone()), [STORAGE, STORAGE + 0x200, STORAGE + 0x300]);
+        // Flags not all readable, no mask, too many slots, no storage, no pool: nothing, so nothing is deleted.
+        assert!(live(pool(STORAGE, 0x100, 5, FLAGS, 0x80), flags.clone()).is_empty());
+        assert!(live(pool(STORAGE, 0x100, 4, FLAGS, 0), flags.clone()).is_empty());
+        assert!(live(pool(STORAGE, 0x100, (MOST_SLOTS + 1) as u32, FLAGS, 0x80), flags.clone()).is_empty());
+        assert!(live(pool(0, 0x100, 4, FLAGS, 0x80), flags.clone()).is_empty());
+        assert!(live(pool(STORAGE, 0, 4, FLAGS, 0x80), flags.clone()).is_empty());
+        assert!(live_slots(&|_, _| true, 0).is_empty());
+        assert!(live_slots(&|_, _| false, POOL).is_empty());
+
+        // An entity's place: within its cell, and the cell.
+        let entity = |x: f32, y: f32, z: f32, cx: i16, cy: i16| {
+            let mut bytes = vec![0u8; ENTITY_POSITION + 16];
+            bytes[ENTITY_POSITION..][..4].copy_from_slice(&x.to_le_bytes());
+            bytes[ENTITY_POSITION + 4..][..4].copy_from_slice(&y.to_le_bytes());
+            bytes[ENTITY_POSITION + 8..][..4].copy_from_slice(&z.to_le_bytes());
+            bytes[ENTITY_POSITION + 12..][..2].copy_from_slice(&cx.to_le_bytes());
+            bytes[ENTITY_POSITION + 14..][..2].copy_from_slice(&cy.to_le_bytes());
+            [(STORAGE, bytes)]
+        };
+        assert_eq!(world_position(&memory(&entity(1.5, 2.0, 30.0, 2, -3)), STORAGE), Some([65.5, -94.0, 30.0]));
+        assert_eq!(world_position(&memory(&entity(f32::NAN, 2.0, 30.0, 0, 0)), STORAGE), None);
+        assert_eq!(world_position(&|_, _| false, STORAGE), None);
+        // The street's own: population 1 to 5 in bits 18 to 21, whatever the other bits.
+        assert!(is_ambient(1 << 18) && is_ambient(5 << 18 | 1) && is_ambient(3 << 18 | 0xFFC0_0000));
+        assert!(!is_ambient(0) && !is_ambient(6 << 18) && !is_ambient(0xF << 18) && !is_ambient(0x3_FFFF));
+    }
+
+    #[test]
+    fn a_vehicle_is_described_in_front_of_the_player_and_on_the_ground() {
+        // Ahead is the way the person faces, at length one; straight ahead where it faces nowhere.
+        assert_eq!(unit(3.0, 4.0), (0.6, 0.8));
+        assert_eq!(unit(0.0, 0.0), (0.0, 1.0));
+        assert_eq!(unit(f32::NAN, 1.0), (0.0, 1.0));
+        // On the ground near the player's height; else at the player's. A box's bottom that is none is a usual one.
+        assert_eq!(rest_height(10.0, 11.0, Some(-0.5)), 10.0 + 0.5 + 0.12);
+        assert_eq!(rest_height(-200.0, 11.0, Some(-0.5)), 11.0 + 0.5 + 0.25);
+        assert_eq!(rest_height(f32::NAN, 11.0, None), 11.0 + 0.75 + 0.25);
+        assert_eq!(rest_height(10.0, 11.0, Some(40.0)), 10.0 + 0.75 + 0.12);
+        assert_eq!(rest_height(10.0, 11.0, Some(f32::NAN)), 10.0 + 0.75 + 0.12);
+
+        let mut desc = [0xEEu8; DESC_LEN];
+        describe_vehicle(&mut desc, 0x1234, (0.6, 0.8), [100.0, 200.0, 30.0]);
+        let f = |offset: usize| f32::from_le_bytes(le(&desc, offset));
+        assert_eq!(u16::from_le_bytes(le(&desc, 0x730)), 0x10);
+        assert_eq!(u32::from_le_bytes(le(&desc, 0x630)), 0x1234);
+        assert_eq!(u64::from_le_bytes(le(&desc, 0x634)), 0x0000_0007_0000_0005);
+        // Right, forward, up, place.
+        assert_eq!([f(0x650), f(0x654), f(0x658), f(0x65C)], [0.8, -0.6, 0.0, 0.0]);
+        assert_eq!([f(0x660), f(0x664), f(0x668), f(0x66C)], [0.6, 0.8, 0.0, 0.0]);
+        assert_eq!([f(0x670), f(0x674), f(0x678), f(0x67C)], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!([f(0x680), f(0x684), f(0x688), f(0x68C)], [100.0, 200.0, 30.0, 0.0]);
+        assert_eq!([desc[0x691], desc[0x695], desc[0x696], desc[0x6C6], desc[0x6E0]], [1, 1, 1, 1, 6]);
+        // What the title's constructor left elsewhere stays.
+        assert_eq!([desc[0], desc[0x62F], desc[0x63C], desc[0x690], desc[0x692], desc[0x732], desc[DESC_LEN - 1]], [0xEE; 7]);
+    }
+
+    #[test]
+    fn a_weapon_is_asked_for_as_one_picked_up_and_nothing_more() {
+        let request = weapon_request(0x6370_1876, ROUNDS);
+        assert_eq!(request.0.len(), 0x90);
+        assert_eq!(u32::from_le_bytes(le(&request.0, 0x64)), 0x6370_1876);
+        assert_eq!(u32::from_le_bytes(le(&request.0, 0x70)), 0xBC93_F7C8);
+        assert_eq!(i32::from_le_bytes(le(&request.0, 0x74)), 250);
+        assert_eq!(u32::from_le_bytes(le(&request.0, 0x78)), 0xA121_2100);
+        // Nothing else is set: not the draw (0x28, 0x2C), not "in place of the one carried" (0x7C), not 0x81.
+        let set = 0x64..0x68;
+        let set2 = 0x70..0x7C;
+        assert!(request.0.iter().enumerate().all(|(n, b)| *b == 0 || set.contains(&n) || set2.contains(&n)));
+        // What is held in the hand gets no rounds.
+        assert_eq!(i32::from_le_bytes(le(&weapon_request(0x29E4_8687, 0).0, 0x74)), 0);
+        // The hidden three and the empty hands are in no list of ours; no weapon twice.
+        for (n, w) in WEAPONS.iter().enumerate() {
+            assert!(*w != 0 && !NEVER_GIVEN.contains(w) && !WEAPONS[..n].contains(w), "{w:#x}");
+        }
+        assert_eq!(NEVER_GIVEN, [0x86C4_F67D, 0x0621_0773, 0x3858_6BE1, 0x5595_784F]);
+    }
+
+    #[test]
+    fn a_weapons_rounds_are_found_through_its_entrys_information() {
+        const ENTRY: usize = 0x10_0000;
+        const INFO: usize = 0x20_0000;
+        const LIST: usize = 0x30_0000;
+        const KIND: usize = 0x40_0000;
+        const META: usize = 0x50_0000;
+        // entry -> information (+0x28); information: list (+0x110), count (+0x118);
+        // list[0] -> kind; kind -> record (+0x28); record: item's hash (+0x20).
+        let parts = |count: u16, hash: u32, info_at: u64| {
+            let mut entry = vec![0u8; 0x30];
+            entry[ENTRY_INFO..][..8].copy_from_slice(&info_at.to_le_bytes());
+            // (What the code before read, the data at +0x10, is not taken.)
+            entry[0x10..][..8].copy_from_slice(&0x60_0000u64.to_le_bytes());
+            let mut info = vec![0u8; 0x120];
+            info[INFO_AMMO_LIST..][..8].copy_from_slice(&(LIST as u64).to_le_bytes());
+            info[INFO_AMMO_COUNT..][..2].copy_from_slice(&count.to_le_bytes());
+            let list = (KIND as u64).to_le_bytes().to_vec();
+            let mut kind = vec![0u8; 0x30];
+            kind[AMMO_META..][..8].copy_from_slice(&(META as u64).to_le_bytes());
+            let mut meta = vec![0u8; 0x24];
+            meta[META_HASH..][..4].copy_from_slice(&hash.to_le_bytes());
+            vec![(ENTRY, entry), (INFO, info), (LIST, list), (KIND, kind), (META, meta)]
+        };
+        let ammo = |p: Vec<(usize, Vec<u8>)>| ammo_item(&memory(&p), ENTRY);
+        assert_eq!(ammo(parts(1, 0xABCD_1234, INFO as u64)), Some(0xABCD_1234));
+        assert_eq!(ammo(parts(3, 0x1111_2222, INFO as u64)), Some(0x1111_2222));
+        // None taken (a bat, a knife); no item's hash; no information; memory not there.
+        assert_eq!(ammo(parts(0, 0xABCD_1234, INFO as u64)), None);
+        assert_eq!(ammo(parts(1, 0, INFO as u64)), None);
+        assert_eq!(ammo(parts(1, 0xABCD_1234, 0)), None);
+        assert_eq!(ammo(parts(1, 0xABCD_1234, 8)), None);
+        assert_eq!(ammo_item(&|_, _| false, ENTRY), None);
+        let mut no_list = parts(1, 0xABCD_1234, INFO as u64);
+        no_list.retain(|(at, _)| *at != LIST);
+        assert_eq!(ammo(no_list), None);
+    }
+
+    #[test]
+    fn a_vehicle_is_not_asked_for_twice_at_once_and_a_frozen_entity_keeps_its_other_bits() {
+        // Never asked: any time; asked: not within the gap, then again.
+        assert!(!spawn_too_soon(0, 0) && !spawn_too_soon(5, 0));
+        assert!(spawn_too_soon(100, 100) && spawn_too_soon(100 + SPAWN_GAP_MS - 1, 100));
+        assert!(!spawn_too_soon(100 + SPAWN_GAP_MS, 100));
+        // Bit 0 only: held still, let move; the rest of the byte as it was.
+        assert_eq!(frozen_byte(0x00, true), 0x01);
+        assert_eq!(frozen_byte(0xFE, true), 0xFF);
+        assert_eq!(frozen_byte(0x81, false), 0x80);
+        assert_eq!(frozen_byte(0x7F, false), 0x7E);
+        assert_eq!(frozen_byte(0x41, true), 0x41);
+        assert_eq!(frozen_byte(0x40, false), 0x40);
+    }
+
+    #[test]
+    fn the_waypoint_is_read_only_where_one_is_set() {
+        const MGR: usize = 0x10_0000;
+        let manager = |blip: u64, set: u8, x: f32, y: f32| {
+            let mut bytes = vec![0u8; WAYPOINT_LEN];
+            bytes[WAYPOINT_BLIP..][..8].copy_from_slice(&blip.to_le_bytes());
+            bytes[WAYPOINT_SET] = set;
+            bytes[WAYPOINT_X..][..4].copy_from_slice(&x.to_le_bytes());
+            bytes[WAYPOINT_Y..][..4].copy_from_slice(&y.to_le_bytes());
+            [(MGR, bytes)]
+        };
+        let read = |parts: [(usize, Vec<u8>); 1]| waypoint(&memory(&parts), MGR);
+        // Its blip, or its flag: one is enough.
+        assert_eq!(read(manager(0x5000, 0, -812.5, 2040.25)), Some((-812.5, 2040.25)));
+        assert_eq!(read(manager(0, 1, 3.0, 4.0)), Some((3.0, 4.0)));
+        // None set; a place that is no place; memory that is not there.
+        assert_eq!(read(manager(0, 0, 3.0, 4.0)), None);
+        assert_eq!(read(manager(0x5000, 1, f32::NAN, 4.0)), None);
+        assert_eq!(read(manager(0x5000, 1, 3.0, f32::INFINITY)), None);
+        assert_eq!(read(manager(0x5000, 1, 3.0e7, 4.0)), None);
+        assert_eq!(waypoint(&|_, _| false, MGR), None);
+        // Held over what the height map says; high up where it says nothing.
+        assert_eq!(hold_height(35.0), 45.0);
+        assert_eq!(hold_height(-3.0), 7.0);
+        assert_eq!(hold_height(0.0), HOLD_BLIND);
+        assert_eq!(hold_height(f32::NAN), HOLD_BLIND);
+        assert_eq!(hold_height(f32::INFINITY), HOLD_BLIND);
+    }
+
+    #[test]
+    fn only_a_cutscene_that_plays_and_was_not_skipped_is_asked_about() {
+        // A cutscene or a scene that can be skipped, starting, leading in or playing, not skipped yet.
+        assert!(is_cutscene(0x40, 8, 0) && is_cutscene(0x04, 6, 0x20) && is_cutscene(0x44, 7, 0));
+        // Not a cutscene; not playing; skipped already.
+        assert!(!is_cutscene(0x00, 8, 0) && !is_cutscene(0xBB, 8, 0));
+        assert!(!is_cutscene(0x40, 5, 0) && !is_cutscene(0x40, 9, 0) && !is_cutscene(0x40, 0, 0));
+        assert!(!is_cutscene(0x40, 8, 0x40) && !is_cutscene(0x44, 8, 0x60));
+
+        const MGR: usize = 0x10_0000;
+        const GROUPS: usize = 0x20_0000;
+        const SCENES: usize = 0x30_0000;
+        const DEFS: usize = 0x40_0000;
+        // Scene `n` at SCENES + n * 0x1000, its definition at DEFS + n * 0x1000.
+        let scene = |n: usize, state: u32, flags: u8, def_flags: u8| {
+            let mut s = vec![0u8; 0x500];
+            s[SCENE_DEF..][..8].copy_from_slice(&((DEFS + n * 0x1000) as u64).to_le_bytes());
+            s[SCENE_STATE..][..4].copy_from_slice(&state.to_le_bytes());
+            s[SCENE_FLAGS] = flags;
+            let mut d = vec![0u8; 0x200];
+            d[DEF_FLAGS] = def_flags;
+            [(SCENES + n * 0x1000, s), (DEFS + n * 0x1000, d)]
+        };
+        // Two groups: every slot empty but those given as (group, slot, id, scene).
+        let map = |groups: u32, slots: &[(usize, usize, u32, usize)]| {
+            let mut m = vec![0u8; 0x18];
+            m[SCENE_GROUP_COUNT..][..4].copy_from_slice(&groups.to_le_bytes());
+            m[SCENE_GROUPS..][..8].copy_from_slice(&(GROUPS as u64).to_le_bytes());
+            let mut g = vec![0u8; 2 * GROUP_LEN];
+            for group in 0..2 {
+                g[group * GROUP_LEN..][..GROUP_SLOTS].fill(0x80);
+            }
+            for &(group, slot, id, scene) in slots {
+                let entry = group * GROUP_LEN + GROUP_SLOTS + slot * 16;
+                g[group * GROUP_LEN + slot] = 0x11;
+                g[entry..][..4].copy_from_slice(&id.to_le_bytes());
+                g[entry + 8..][..8].copy_from_slice(&(scene as u64).to_le_bytes());
+            }
+            [(MGR, m), (GROUPS, g)]
+        };
+        let ids = |parts: Vec<(usize, Vec<u8>)>| {
+            let mut ids = Vec::with_capacity(MOST_SCENES);
+            cutscene_ids(&memory(&parts), MGR, &mut ids);
+            ids
+        };
+        let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
+        parts.extend(scene(0, 8, 0x20, 0x44)); // a cutscene, playing
+        parts.extend(scene(1, 8, 0, 0x00)); // a scene of the street's
+        parts.extend(scene(2, 8, 0x40, 0x44)); // skipped already
+        parts.extend(scene(3, 3, 0, 0x44)); // not playing
+        parts.extend(scene(4, 6, 0, 0x04)); // can be skipped, starting
+        let slots = [
+            (0, 0, 100, SCENES),
+            (0, 5, 101, SCENES + 0x1000),
+            (0, 15, 102, SCENES + 0x2000),
+            (1, 1, 103, SCENES + 0x3000),
+            (1, 15, 104, SCENES + 0x4000),
+            (1, 2, 105, 0x50_0000), // a scene that is not readable
+            (1, 3, 106, 8),         // a scene that is no pointer
+        ];
+        let with = |groups: u32, slots: &[(usize, usize, u32, usize)]| {
+            let mut all = parts.clone();
+            all.extend(map(groups, slots));
+            ids(all)
+        };
+        assert_eq!(with(2, &slots), [100, 104]);
+        // Only the groups the map says it has; a map that says too many is none.
+        assert_eq!(with(1, &slots), [100]);
+        assert!(with(0, &slots).is_empty());
+        assert!(with(MOST_GROUPS as u32 + 1, &slots).is_empty());
+        // The same scene twice is asked about once.
+        assert_eq!(with(2, &[(0, 0, 100, SCENES), (1, 0, 100, SCENES)]), [100]);
+        // No more than there is room for; and memory that is not there is no scene.
+        let many: Vec<_> = (0..2).flat_map(|g| (0..GROUP_SLOTS).map(move |s| (g, s, (g * 16 + s) as u32, SCENES))).collect();
+        assert_eq!(with(2, &many[..]).len(), MOST_SCENES);
+        let mut none = Vec::new();
+        cutscene_ids(&|_, _| false, MGR, &mut none);
+        assert!(none.is_empty());
     }
 }

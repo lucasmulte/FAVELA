@@ -1174,6 +1174,31 @@ impl AudioMixUnlock {
     }
 }
 
+/// The audio mixer's per-group output step and what the DualSense's audio
+/// reads with it (`larp_hle` `gameinput::haptics`, `apps/larp` `hooks.rs`
+/// `dualsense_audio`; the offsets are the GPL-3 forks', larpcity-larp
+/// 076ed5d and Darner, for this build).
+#[derive(Debug, Clone, Copy)]
+pub struct MixOutput {
+    /// The step (`rcx` the mix group), run on the title's mixer thread once
+    /// a frame for each live group, after the frame's mix and effects.
+    pub step: Function,
+    /// Offset in the image of the mix group manager pointer (+0x14 the
+    /// group count, +0x18 the groups, 0x820 bytes each).
+    pub manager: usize,
+    /// Offset in the image of the `PadHaptics` group's index (u16, a field
+    /// of the audio engine object).
+    pub pad_haptics_id: usize,
+}
+
+/// The title's fence wait and its default comparison helper (larpcity/larp
+/// 25234f6, #4477).
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1210,6 +1235,7 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1264,6 +1290,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub mix_output: Option<MixOutput>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1281,6 +1308,14 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -1964,6 +1999,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
+    mix_output: Some(MixOutput {
+        // push rsi, rdi, rbx; sub rsp, 0A0h; mov rsi, [rcx+7B0h].
+        step: Function {
+            rva: 0x4E5_9960,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xB1, 0xB0, 0x07, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        manager: 0xA92_4088,
+        pad_haptics_id: 0xAA3_6944,
     }),
 }];
 

@@ -134,6 +134,12 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
 /// The arena's start and length, from [`open`].
 static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+/// The pool budget [`lower_budget`] gave the title (0: the title's stands),
+/// and whether the launch asked for it (`--stream-budget`) or it is the
+/// one for this card's memory: for the performance panel's `Stream` row
+/// ([`effective_budget`]).
+static LOWERED: AtomicU64 = AtomicU64::new(0);
+static LOWERED_BY_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The length of the reservation [`open`] was given, which the title is told as its windows'
 /// size (the arena is its whole 64 KiB pages).
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
@@ -245,6 +251,8 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    LOWERED_BY_LAUNCH.store(ASKED.load(Relaxed) & !0xFFFF != 0, Relaxed);
+    LOWERED.store(asked, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -254,6 +262,56 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+// Porte de Androtim/MiniXS 20fa26a (PR #497, de CaullenOmdahl PR #495/#496)
+// e 49aed73 (PR #502), GPL-3.0-or-later: the pool budget in effect and
+// whose it is, for the performance panel's `Stream` row. FAVELA: read from
+// what [`lower_budget`] did, the title's own read from its image.
+
+/// Whose pool budget is in effect ([`effective_budget`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BudgetSource {
+    /// The title's own: nothing lowered it.
+    Title,
+    /// Lowered for this card's memory ([`auto_stream_budget`]).
+    Auto,
+    /// Lowered to what the launch asked for (`--stream-budget`).
+    Set,
+}
+
+/// The streamed pool's budget in effect and whose it is; none before the
+/// arena is open.
+pub(crate) fn effective_budget() -> Option<(u64, BudgetSource)> {
+    let lowered = LOWERED.load(Relaxed);
+    if lowered != 0 {
+        let source = if LOWERED_BY_LAUNCH.load(Relaxed) { BudgetSource::Set } else { BudgetSource::Auto };
+        return Some((lowered, source));
+    }
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let t = TITLE.get()?;
+    // SAFETY: the title's pool budget, eight bytes in its mapped image (as
+    // [`lower_budget`] reads it), set by its init before the arena opened.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    (own != 0).then_some((own, BudgetSource::Title))
+}
+
+/// A pool budget as the `Stream` row gives it: GB with a decimal from
+/// 1 GB on, else MB, and whose it is.
+pub(crate) fn format_stream_budget(bytes: u64, source: BudgetSource) -> String {
+    let size = if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / f64::from(1u32 << 30))
+    } else {
+        format!("{} MB", bytes >> 20)
+    };
+    let whose = match source {
+        BudgetSource::Title => "title",
+        BudgetSource::Auto => "auto",
+        BudgetSource::Set => "set",
+    };
+    format!("{size} ({whose})")
 }
 
 /// The arena `[base, base + len)` was reserved (in place of

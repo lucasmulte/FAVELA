@@ -33,6 +33,13 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD's low latency mode, Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1
+    /// on. With Reflex also on, one of the two runs, by the card
+    /// (`larp_gpu::antilag::choose`).
+    AntiLag,
+    /// The frame rate AMD's driver holds the game under while Anti-Lag 2
+    /// is on (`larp_gpu::antilag::set_max_fps`): 0 no limit.
+    AntiLagMaxFps,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -43,14 +50,30 @@ pub enum Target {
     Exposure,
     /// FAVELA's ambient light (`larp_gpu::ambient`): its strength, 0 off.
     Ambient,
-    /// The window as a borderless one over its monitor (`larp_gpu::host::ask_borderless`):
-    /// 0 off, 1 on.
-    Borderless,
+    /// FAVELA: how the game's window sits on the screen (`larp_gpu::display_mode`): 0 full
+    /// screen, 1 a borderless window over its monitor, 2 a window with its frame. Until the
+    /// three modes it was the borderless switch (`borderless = on|off`), still read
+    /// ([`LEGACY_BORDERLESS_KEY`]).
+    DisplayMode,
     /// The pictures frame generation makes to each of the title's frames
-    /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
+    /// (`larp_gpu::dlssfg`): 0 none, 1 to 5 (2x to 6x); 100 dynamic (FAVELA:
+    /// as many as bring the pictures shown to [`Target::FrameGenerationTarget`],
+    /// `larp_gpu::dlssfg::DYNAMIC`), 101 NVIDIA's dynamic
+    /// (`larp_gpu::dlssfg::DYNAMIC_NVIDIA`). Until 5x and 6x, 4 and 5 were
+    /// the two dynamic ones: the settings file's number 4 or 5 is still read
+    /// as them (`larp_hle::settings`); its words are as they were.
     FrameGeneration,
+    /// FAVELA: the frame rate dynamic frame generation aims at
+    /// (`larp_gpu::dlssfg::ask_target`): 0 the monitor's refresh, else 30 to
+    /// 1000 frames a second.
+    FrameGenerationTarget,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// FAVELA: how DLSS frame generation reaches the driver
+    /// (`larp_gpu::slfg::ask_backend`): 0 the layer's own NGX path, 1 NVIDIA
+    /// Streamline (which alone gives NVIDIA's own dynamic, 101 of
+    /// [`Target::FrameGeneration`]). Taken once, before the device is made.
+    FrameGenerationBackend,
     /// FAVELA: DLSS 5, NVIDIA's neural rendering (`larp_gpu::dlss::neural_rendering`):
     /// 0 off, the only value until NVIDIA publishes its plugin.
     NeuralRendering,
@@ -61,7 +84,7 @@ pub enum Target {
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
     /// The performance panel in the corner (`larp_gpu::overlay::perf`): 0
-    /// none, 1 the small one, 2 the whole one.
+    /// none, 1 the small one. The whole one is F9's alone, for the session.
     FpsCounter,
     /// The console the title sees (`larp_gpu::console`): 0 Series X, 1
     /// Series S. `larp run` reads it before the title starts.
@@ -88,10 +111,14 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Ambient => Some("1.3"),
-            Target::Borderless => Some("as the window is (Alt+Enter switches)"),
+            Target::DisplayMode => Some("the launcher's, else fullscreen"),
             Target::Reflex => Some("on"),
+            Target::AntiLag => Some("off"),
+            Target::AntiLagMaxFps => Some("off"),
             Target::FrameGeneration => Some("off"),
+            Target::FrameGenerationTarget => Some("monitor"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerationBackend => Some("ngx"),
             Target::NeuralRendering => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::Language => Some("English"),
@@ -108,13 +135,17 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
+            | Target::AntiLagMaxFps
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
             | Target::Ambient
-            | Target::Borderless
+            | Target::DisplayMode
             | Target::FrameGeneration
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
+            | Target::FrameGenerationBackend
             | Target::NeuralRendering
             | Target::TextureDetail
             | Target::FpsCounter
@@ -229,6 +260,33 @@ pub const CONSOLE_KEY: &str = "console";
 /// The key of the option of the host's ray tracing, read as early.
 pub const HOST_RT_KEY: &str = "host_rt";
 
+/// The keys of AMD's Anti-Lag 2 and of its frame limit (the launcher
+/// writes them: `anti_lag = on`, `anti_lag_max_fps = 60`).
+pub const ANTI_LAG_KEY: &str = "anti_lag";
+pub const ANTI_LAG_MAX_FPS_KEY: &str = "anti_lag_max_fps";
+
+/// FAVELA: the key of the display mode (`larp_gpu::display_mode`), and the key of the switch it
+/// replaced (`borderless = on|off`), read as `display_mode` where the file has no line of that
+/// (on borderless, off windowed).
+pub const DISPLAY_MODE_KEY: &str = "display_mode";
+pub const LEGACY_BORDERLESS_KEY: &str = "borderless";
+
+/// FAVELA: the key of dynamic frame generation's target.
+pub const FRAME_GENERATION_TARGET_KEY: &str = "frame_generation_target";
+
+/// FAVELA: the key of the frame generation backend (`ngx` or `streamline`),
+/// and why it waits for the next start.
+pub const FRAME_GENERATION_BACKEND_KEY: &str = "frame_generation_backend";
+pub const FRAME_GENERATION_BACKEND_WHEN: &str = "Streamline is loaded before the device is made, once, at start";
+
+/// When `rt_local_shadows` reaches the picture once its programs translate (larpcity
+/// f6ce6b9): not at once, though the title takes the value while it runs. Its row keeps
+/// [`When::Now`] while it is in [`HELD_WITH_RAYS_TOO`] (held at "low" at every start, so a
+/// change waits for no start); this is its `when` from then on, and the reason wants a key of
+/// its own in `file::localize_start_reason` (larp-hle) and the locales then.
+pub const RT_LOCAL_SHADOWS_WHEN: When =
+    When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again");
+
 /// The title's options that need rays, with the value each is held at while the host traces
 /// none ([`HOST_RT_KEY`]): the least the title takes. What the settings file says of them
 /// stays written, for when it does.
@@ -299,9 +357,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "fps_counter",
         page: Page::Picture,
         label: "FPS counter",
-        about: "The panel in the corner: off, small (the rate alone) or full (memory and graph). F9 switches it too.",
+        about: "The small counter in the corner (the rate and the frame time): on or off. F9 shows the whole panel (memory and graph) for this session only; it never opens by itself at start.",
         target: Target::FpsCounter,
-        choices: &[c("off", 0.0), c("small", 1.0), c("full", 2.0)],
+        // (the whole panel is F9's alone, for the session: no choice keeps
+        // it; an old `full` in the file is read as `small`, `parse`)
+        choices: &[c("off", 0.0), c("small", 1.0)],
         when: When::Now,
         env: None,
     },
@@ -439,24 +499,74 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_AMBIENT"),
     },
     Setting {
-        key: "borderless",
+        key: DISPLAY_MODE_KEY,
         page: Page::Picture,
-        label: "Borderless fullscreen",
-        about: "The window as a borderless one over its whole monitor (on), or a window with its frame (off). Alt+Enter switches too.",
-        target: Target::Borderless,
-        choices: &[c("off", 0.0), c("on", 1.0)],
+        label: "Display mode",
+        about: "Full screen: the whole monitor, over the taskbar. Borderless window: the same place, but other windows can stay over it. Windowed: a window with its frame. Default: what the launcher chose (full screen without it). Alt+Enter switches between the mode and a window.",
+        target: Target::DisplayMode,
+        // (the numbers are `larp_gpu::DisplayMode::value`'s; the words its own and the launcher's)
+        choices: &[c("fullscreen", 0.0), c("borderless", 1.0), c("windowed", 2.0)],
         when: When::Now,
-        env: Some("LARP_BORDERLESS"),
+        // (none: the launcher's `LARP_DISPLAY_MODE` is the start's, and the menu still changes it)
+        env: None,
     },
     Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x, as far as the card gives: 5x and 6x need an RTX 50 and a recent driver; FSR makes one), or dynamic: as many as reach the target below. Dynamic NVIDIA is NVIDIA's own (Streamline backend, driver 595.41 or later; else ours). Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        // (5x and 6x: 4 and 5 generated; dynamic, 100: `larp_gpu::dlssfg::DYNAMIC`;
+        // dynamic_nvidia, 101: `larp_gpu::dlssfg::DYNAMIC_NVIDIA`. The words are the
+        // file's and the launcher's: never renamed. 4 and 5 were the dynamic
+        // ones until 5x and 6x, `larp_hle::settings::legacy_frame_generation`.)
+        choices: &[
+            c("off", 0.0),
+            c("2x", 1.0),
+            c("3x", 2.0),
+            c("4x", 3.0),
+            c("5x", 4.0),
+            c("6x", 5.0),
+            c("dynamic", 100.0),
+            c("dynamic_nvidia", 101.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
+    },
+    Setting {
+        key: FRAME_GENERATION_TARGET_KEY,
+        page: Page::Picture,
+        label: "Dynamic target",
+        about: "The frame rate dynamic frame generation aims at: the monitor's refresh, or a rate. It generates the fewest pictures that reach it, from what the game makes.",
+        target: Target::FrameGenerationTarget,
+        // (`LARP_FRAME_GENERATION_TARGET` takes any rate from 30 to 1000 too)
+        choices: &[
+            c("monitor", 0.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("45", 45.0),
+            c("50", 50.0),
+            c("60", 60.0),
+            c("72", 72.0),
+            c("75", 75.0),
+            c("90", 90.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("170", 170.0),
+            c("175", 175.0),
+            c("180", 180.0),
+            c("200", 200.0),
+            c("240", 240.0),
+            c("280", 280.0),
+            c("300", 300.0),
+            c("360", 360.0),
+            c("480", 480.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FRAME_GENERATION_TARGET"),
     },
     Setting {
         key: "frame_generator",
@@ -467,6 +577,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: FRAME_GENERATION_BACKEND_KEY,
+        page: Page::Picture,
+        label: "Frame generation backend",
+        about: "How DLSS frame generation runs: the layer's own (ngx), or through NVIDIA Streamline, which alone gives NVIDIA's own Dynamic Multi Frame Generation (frame generation: dynamic_nvidia). Streamline paces the frames itself; FSR frame generation does not run with it.",
+        target: Target::FrameGenerationBackend,
+        choices: &[c("ngx", 0.0), c("streamline", 1.0)],
+        when: When::Start(FRAME_GENERATION_BACKEND_WHEN),
+        env: Some("LARP_FG_BACKEND"),
     },
     Setting {
         key: "dlss5",
@@ -487,6 +607,38 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: ANTI_LAG_KEY,
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "AMD's driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD Radeon RX 5000 and newer, Adrenalin 24.7.1 or later. With NVIDIA Reflex on too, Reflex runs on NVIDIA cards and Anti-Lag 2 on AMD ones.",
+        target: Target::AntiLag,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_ANTI_LAG"),
+    },
+    Setting {
+        key: ANTI_LAG_MAX_FPS_KEY,
+        page: Page::Picture,
+        label: "Anti-Lag 2 frame limit",
+        about: "A frame rate AMD's driver holds the game under while Anti-Lag 2 is on. Off: no limit.",
+        target: Target::AntiLagMaxFps,
+        choices: &[
+            c("off", 0.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("45", 45.0),
+            c("60", 60.0),
+            c("72", 72.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("240", 240.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_ANTI_LAG_MAX_FPS"),
     },
     Setting {
         key: "texture_detail",
@@ -643,6 +795,18 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    // Upstream (larpcity f6ce6b9): When::Start, not When::Now: the title's
+    // set takes the field (it is not on the title's restart list, so no
+    // frame reset is asked for), but the picture keeps the old level until
+    // the renderer's resources are made again. Seen on an RTX 5080: ultra
+    // set in the menu left the shadows as they were, ultra from the start
+    // drew them blocky.
+    // FAVELA: When::Now while the option is in HELD_WITH_RAYS_TOO: the title
+    // gets "low" at every start whatever the file says, so a change waits for
+    // no start, and When::Start would have the F10 menu count it as waiting,
+    // offer a restart that changes nothing and hide why it stays at low. It
+    // becomes RT_LOCAL_SHADOWS_WHEN when it leaves that list
+    // (when_tests::ray_traced_local_shadows_wait_for_a_start_only_once_free).
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
@@ -677,3 +841,25 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod when_tests {
+    use super::{HELD_WITH_RAYS_TOO, RT_LOCAL_SHADOWS_WHEN, SETTINGS, When};
+
+    #[test]
+    fn ray_traced_local_shadows_wait_for_a_start_only_once_free() {
+        // Upstream (larpcity f6ce6b9): a change made in the menu did not
+        // reach the picture until a restart (or another row's frame reset),
+        // so the menu must not say "at once" for it. FAVELA: while the
+        // option is held at "low" with the host's rays too, nothing reaches
+        // the picture at any start, and a start waited for is one that
+        // changes nothing; once it is free, the upstream's `when`.
+        let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
+        if HELD_WITH_RAYS_TOO.contains(&s.key) {
+            assert_eq!(s.when, When::Now);
+        } else {
+            assert_eq!(s.when, RT_LOCAL_SHADOWS_WHEN);
+        }
+        assert!(matches!(RT_LOCAL_SHADOWS_WHEN, When::Start(_)));
+    }
+}

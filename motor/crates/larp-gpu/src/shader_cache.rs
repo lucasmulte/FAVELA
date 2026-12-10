@@ -40,6 +40,129 @@ pub fn use_shader_cache(dir: PathBuf) {
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
+//~ ray tracing
+
+/// `f`, with every translation it makes on this thread in the walks form of a program with a
+/// walk (`larp_shader::emit::sites::keeping_walks`): no `find` and no plan, so fast, and keyed
+/// and kept as where walks are kept (one entry with a run without rays).
+pub(crate) fn walks_form<R>(f: impl FnOnce() -> R) -> R {
+    larp_shader::emit::sites::keeping_walks(f)
+}
+
+/// Translations of the queries form of a program with a walk made on a title thread
+/// ([`TitleSide`]): to stay 0 (said in the "host pipelines: all made" line).
+pub(crate) static QUERIES_ON_TITLE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread is the title's, asking for a host pipeline ([`TitleSide`]).
+    static TITLE_SIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as the title's while it lives (put back as it was on drop, a panic
+/// too): a translation of the queries form of a program with a walk made here is counted
+/// ([`QUERIES_ON_TITLE`]) and said, as it must never be.
+pub(crate) struct TitleSide(bool);
+
+impl TitleSide {
+    pub(crate) fn new() -> Self {
+        TitleSide(TITLE_SIDE.replace(true))
+    }
+}
+
+impl Drop for TitleSide {
+    fn drop(&mut self) {
+        TITLE_SIDE.set(self.0);
+    }
+}
+
+/// Whether this thread is marked the title's ([`TitleSide`]).
+pub(crate) fn title_side() -> bool {
+    TITLE_SIDE.get()
+}
+
+/// Before a translation of `container` that was not in the cache: counted and said if it is
+/// the queries form of a program with a walk on a title thread (in the walks form
+/// `sites::walker` is false: `keeping_walks`).
+fn queries_on_title(container: &[u8]) {
+    if title_side() && larp_shader::emit::sites::walker(container) {
+        let n = QUERIES_ON_TITLE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::error!(
+                translations = n,
+                "ray tracing: a program with a walk translated with its queries on the title's thread (never meant to be)"
+            );
+        }
+    }
+}
+
+/// The error of a translation made past the room of its lane conditions, which is not kept
+/// ([`Translate::convert`]): the translation is handed back all the same ([`cached`]).
+const NOT_KEPT: &str = "translated past the room of its lane conditions: not kept";
+
+/// What became of a translation just made on this thread, as to keeping it ([`made_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// Kept, as any translation.
+    Kept,
+    /// Its lane conditions ran past the room of a program of many walks, and it has its
+    /// queries all the same: not written (another run may make it otherwise), nothing in its
+    /// place.
+    NotKept,
+    /// It fell back to its walks past that room (`LARP_RT_LANES_SECONDS`, `LARP_RT_LANES_MB`):
+    /// not written; in its place the marker that says so, with the room ([`fell_back`]), so
+    /// that later runs with the same room take its walks at once ([`cached_with`]). The time
+    /// is the wall clock's, so a busy machine can mark a program a quiet one would fit; the
+    /// marker stands until the room, the translator or the cache changes (a second more in
+    /// `LARP_RT_LANES_SECONDS` tries every marked program's queries again).
+    FellBack,
+}
+
+/// [`Made`] of the translation just made on this thread (taken: also called before it, to
+/// clear what an earlier one left): `larp_shader::emit::sites::take_room_ran_out` and
+/// `larp_shader::emit::with_queries`.
+fn made_now() -> Made {
+    made_of(larp_shader::emit::sites::take_room_ran_out(), larp_shader::emit::with_queries())
+}
+
+/// [`Made`] of a translation whose lane conditions ran past the room of a program of many
+/// walks (`ran_out`) or not, made with its queries (`queries`) or not.
+fn made_of(ran_out: bool, queries: bool) -> Made {
+    match (ran_out, queries) {
+        (false, _) => Made::Kept,
+        (true, true) => Made::NotKept,
+        (true, false) => Made::FellBack,
+    }
+}
+
+/// The first bytes of the marker of a translation that fell back to its walks past the room
+/// of its lane conditions ([`fell_back`]); never those of a translation ([`MAGIC`]).
+const FELL_BACK: &[u8; 4] = b"VSHW";
+
+/// The marker kept in place of a translation of the queries form of a program with a walk
+/// that fell back to its walks past the room of its lane conditions, `room` (seconds, MB:
+/// `larp_shader::emit::sites::lanes_room`): [`FELL_BACK`], the two numbers, and what it means
+/// in words. The key of such a program has the room too (`sites::feed`), so with another room
+/// it is not even looked at; the room in it is checked all the same ([`marked_room`]).
+fn fell_back(room: (u64, u64)) -> Vec<u8> {
+    let mut out = FELL_BACK.to_vec();
+    out.extend(room.0.to_le_bytes());
+    out.extend(room.1.to_le_bytes());
+    out.extend(format!("fell back past the limits ({} s, {} MB)", room.0, room.1).bytes());
+    out
+}
+
+/// The room of a marker ([`fell_back`]); `None` for anything else (a translation).
+fn marked_room(bytes: &[u8]) -> Option<(u64, u64)> {
+    let rest = bytes.strip_prefix(FELL_BACK)?;
+    let seconds = u64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
+    let mb = u64::from_le_bytes(rest.get(8..16)?.try_into().ok()?);
+    Some((seconds, mb))
+}
+
+/// The walks form of a program to take where its marker says its queries fell back with the
+/// room of this run ([`cached_with`]).
+type Walks<'a> = Option<&'a dyn Fn() -> Result<HostShader, String>>;
+//~ end
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
@@ -162,6 +285,16 @@ struct Translate<F> {
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+//~ ray tracing
+    /// A translation made but not written ([`Translate::made`]), for [`cached`] to hand back.
+    held: std::sync::Mutex<Option<HostShader>>,
+    /// What became of the translation just made on this thread ([`made_now`]); taken before
+    /// it too, to clear it.
+    made: fn() -> Made,
+    /// The room of lane conditions of this run, for the marker of one that fell back
+    /// ([`fell_back`]).
+    room: (u64, u64),
+//~ end
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -174,7 +307,27 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
+//~ ray tracing
+        let _ = (self.made)();
+        queries_on_title(&input[KEYED..]);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        // (past the room of its lane conditions: never written, handed back by `cached`; with
+        // its queries, nothing in its place, so the next run translates it again; fallen back
+        // to its walks, the marker that says so with the room)
+        match (self.made)() {
+            Made::Kept => {}
+            Made::NotKept => {
+                *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+                anyhow::bail!(NOT_KEPT);
+            }
+            Made::FellBack => {
+                *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+                return Ok(fell_back(self.room));
+            }
+        }
+//~ was
+//        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+//~ end
         let _zone = larp_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
@@ -200,21 +353,126 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+//~ ray tracing
+    let room = larp_shader::emit::sites::lanes_room();
+    // (where the marker of a fallback past this room stands for the queries form: the walks
+    // form, keyed and kept as where walks are kept, `walks_form`; no marker is ever there)
+    let walks = || {
+        walks_form(|| {
+            cached_with(
+                cache,
+                id,
+                build,
+                wave32,
+                larp_shader::emit::differs_by_diagnostics(container),
+                &larp_shader::emit::rules_for(container),
+                container,
+                &translate,
+                made_now,
+                room,
+                None,
+            )
+        })
+    };
+    cached_with(cache, id, build, wave32, diagnostics, rules, container, &translate, made_now, room, Some(&walks))
+}
+
+/// [`cached`], with `made` saying what became of a translation just made ([`made_now`]),
+/// `room` the room of lane conditions of this run (`larp_shader::emit::sites::lanes_room`),
+/// and `walks` what to take where the entry is the marker of a fallback past that room
+/// ([`fell_back`]; `None`: translated again).
+#[allow(clippy::too_many_arguments)]
+fn cached_with(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    made: fn() -> Made,
+    room: (u64, u64),
+    walks: Walks<'_>,
+) -> Result<HostShader, String> {
+//~ end
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
         translate,
         ran: AtomicBool::new(false),
+//~ ray tracing
+        held: std::sync::Mutex::new(None),
+        made,
+        room,
+//~ end
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+//~ ray tracing
+        let looked = cache.get_or_convert(&converter, &input);
+        let held = converter.held.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let path = match looked {
+            Ok(path) => match held {
+                // (translated, and the marker of a fallback past the room written in its
+                // place: [`Translate::convert`])
+                Some(shader) => {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        path = %path.display(),
+                        seconds = room.0,
+                        mb = room.1,
+                        "shader cache: translated with its walks past the room of its lane conditions; marked \
+                         so, later runs with this room (LARP_RT_LANES_SECONDS, LARP_RT_LANES_MB) take its walks \
+                         at once (another room tries its queries again)"
+                    );
+                    return Ok(shader);
+                }
+                None => path,
+            },
+            // (translated, and not written: [`Translate::convert`])
+            Err(e) => match held {
+                Some(shader) => {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!("shader cache: {NOT_KEPT}");
+                    return Ok(shader);
+                }
+                None => return Err(format!("{e:#}")),
+            },
         };
+        let bytes = {
+            let _zone = larp_tracy::zone!("shader cache: read");
+            std::fs::read(&path).ok()
+        };
+        // The marker of a fallback past the room: with this run's room, the walks form at
+        // once (no attempt at the queries); with another (or nothing to take), translated
+        // again.
+        if let Some(marked) = bytes.as_deref().and_then(marked_room) {
+            if let (true, Some(walks)) = (marked == room, walks) {
+                tracing::debug!(
+                    path = %path.display(),
+                    seconds = room.0,
+                    mb = room.1,
+                    "shader cache: its queries fell back past this room before; its walks at once"
+                );
+                // (said where its rays are bound, `rt::ray_program`: nothing else says why)
+                larp_shader::emit::sites::note_fell_back(container, room);
+                return walks();
+            }
+            tracing::debug!(path = %path.display(), ?marked, ?room, "shader cache: a fallback past another room, translated again");
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let read = bytes.and_then(|b| decode(&b));
+//~ was
+//        let path = cache
+//            .get_or_convert(&converter, &input)
+//            .map_err(|e| format!("{e:#}"))?;
+//        let read = {
+//            let _zone = larp_tracy::zone!("shader cache: read");
+//            std::fs::read(&path).ok().and_then(|b| decode(&b))
+//        };
+//~ end
         if let Some(shader) = read {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
@@ -566,3 +824,321 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }
+//~ ray tracing
+
+/// A translation past the room of its lane conditions is never written: one with its queries
+/// leaves nothing in its place, one fallen back to its walks the marker that says so, which
+/// later lookups with the same room take as the walks form. Every other one is written and
+/// read as before.
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn stub(tag: u8) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn kept() -> Made {
+        Made::Kept
+    }
+
+    fn not_kept() -> Made {
+        Made::NotKept
+    }
+
+    fn fell() -> Made {
+        Made::FellBack
+    }
+
+    /// The room by default (`LARP_RT_LANES_SECONDS`, `LARP_RT_LANES_MB`).
+    const ROOM: (u64, u64) = (60, 4096);
+
+    /// An empty cache of its own.
+    fn cache(name: &str) -> (Cache, std::path::PathBuf) {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-shader-{name}-{}-{unique}", std::process::id()));
+        (Cache::open(&dir).expect("open the cache"), dir)
+    }
+
+    /// The files under `dir` (entries; no temporary one is left).
+    fn files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).expect("read the cache").flatten() {
+                let path = e.path();
+                if path.is_dir() { dirs.push(path) } else { out.push(path) }
+            }
+        }
+        out
+    }
+
+    /// Looks `container` up with `rules` and `room`, translating it to `stub(tag)` (counted in
+    /// `translated`), `made` saying what became of it, `walks` what to take for a marker.
+    #[allow(clippy::too_many_arguments)]
+    fn look_with(
+        cache: &Cache,
+        rules: &[u8; 32],
+        container: &[u8],
+        tag: u8,
+        made: fn() -> Made,
+        translated: &AtomicUsize,
+        room: (u64, u64),
+        walks: Walks<'_>,
+    ) -> HostShader {
+        cached_with(cache, "shader.dxil", &[0xBB; 32], true, false, rules, container, |_| {
+            translated.fetch_add(1, Ordering::Relaxed);
+            Ok(stub(tag))
+        }, made, room, walks)
+        .expect("the lookup")
+    }
+
+    /// [`look_with`] the room by default and no walks form to take.
+    fn look(cache: &Cache, rules: &[u8; 32], container: &[u8], tag: u8, made: fn() -> Made, translated: &AtomicUsize) -> HostShader {
+        look_with(cache, rules, container, tag, made, translated, ROOM, None)
+    }
+
+    /// The key `cached_with` gives `container` with `rules`.
+    fn entry(cache: &Cache, rules: &[u8; 32], container: &[u8]) -> std::path::PathBuf {
+        let input = [&[0xBB; 32][..], &[1], &[0], &rules[..], container].concat();
+        let converter = Translate {
+            id: "shader.dxil",
+            translate: |_: &[u8]| -> Result<HostShader, String> { Ok(stub(0)) },
+            ran: AtomicBool::new(false),
+            held: std::sync::Mutex::new(None),
+            made: kept,
+            room: ROOM,
+        };
+        cache.path_for(&larp_pipeline::CacheKey::new(&converter, &input))
+    }
+
+    /// What the two signals of a translation just made say of keeping it.
+    #[test]
+    fn made_is_kept_unless_the_room_ran_out() {
+        assert_eq!(made_of(false, false), Made::Kept, "with its walks, within its room (or no walk)");
+        assert_eq!(made_of(false, true), Made::Kept, "with its queries, within its room");
+        assert_eq!(made_of(true, true), Made::NotKept, "with its queries past the room");
+        assert_eq!(made_of(true, false), Made::FellBack, "fell back to its walks past the room");
+        // (nothing translated on this thread: kept, and taken)
+        assert_eq!(made_now(), Made::Kept);
+    }
+
+    #[test]
+    fn a_translation_with_its_queries_past_the_lanes_room_is_not_written() {
+        let (cache, dir) = cache("unkept");
+        let made = AtomicUsize::new(0);
+        let got = look(&cache, &[7; 32], b"queries", 1, not_kept, &made);
+        assert_eq!(got.dxil, stub(1).dxil, "handed back all the same");
+        assert!(files(&dir).is_empty(), "nothing written");
+        // (the next lookup translates again)
+        let got = look(&cache, &[7; 32], b"queries", 1, not_kept, &made);
+        assert_eq!(got.dxil, stub(1).dxil);
+        assert_eq!(made.load(Ordering::Relaxed), 2);
+        assert!(files(&dir).is_empty());
+        std::fs::remove_dir_all(dir).expect("remove the cache");
+    }
+
+    #[test]
+    fn the_walks_form_is_kept_when_the_queries_form_is_not() {
+        let (cache, dir) = cache("walks-kept");
+        let (walks, queries) = ([1u8; 32], [2u8; 32]);
+        let made = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        for _ in 0..2 {
+            assert_eq!(look(&cache, &walks, b"walker", 1, kept, &made[0]).dxil, stub(1).dxil);
+            assert_eq!(look(&cache, &queries, b"walker", 2, not_kept, &made[1]).dxil, stub(2).dxil);
+        }
+        assert_eq!(made[0].load(Ordering::Relaxed), 1, "the walks form from the disk the second time");
+        assert_eq!(made[1].load(Ordering::Relaxed), 2, "the queries form translated each time");
+        assert_eq!(files(&dir).len(), 1);
+        std::fs::remove_dir_all(dir).expect("remove the cache");
+    }
+
+    /// (rule 3: what is within its room is written as before, byte for byte, and read back
+    /// from the disk; no walks form is ever taken for it)
+    #[test]
+    fn a_translation_within_its_room_is_written_as_before() {
+        let (cache, dir) = cache("kept");
+        let made = AtomicUsize::new(0);
+        let never = || -> Result<HostShader, String> { panic!("no marker: never the walks form") };
+        assert_eq!(look_with(&cache, &[3; 32], b"plain", 3, kept, &made, ROOM, Some(&never)).dxil, stub(3).dxil);
+        let written = files(&dir);
+        assert_eq!(written.len(), 1);
+        assert_eq!(std::fs::read(&written[0]).expect("the entry"), encode(&stub(3)));
+        // (as `cached` names it: the same key as before)
+        assert_eq!(entry(&cache, &[3; 32], b"plain"), written[0]);
+        assert_eq!(look_with(&cache, &[3; 32], b"plain", 3, kept, &made, ROOM, Some(&never)).dxil, stub(3).dxil);
+        // (and with another room: a translation is no marker)
+        assert_eq!(look_with(&cache, &[3; 32], b"plain", 3, kept, &made, (5, 64), Some(&never)).dxil, stub(3).dxil);
+        assert_eq!(made.load(Ordering::Relaxed), 1, "from the disk after the first time");
+        std::fs::remove_dir_all(dir).expect("remove the cache");
+    }
+
+    #[test]
+    fn a_translation_that_fails_is_still_an_error() {
+        let (cache, dir) = cache("fails");
+        for made in [kept as fn() -> Made, not_kept, fell] {
+            let got = cached_with(&cache, "shader.dxil", &[0xBB; 32], true, false, &[4; 32], b"bad", |_| Err("no".into()), made, ROOM, None);
+            assert!(got.is_err());
+        }
+        assert!(files(&dir).is_empty());
+        std::fs::remove_dir_all(dir).expect("remove the cache");
+    }
+
+    /// A marker is never read as a translation, nor a translation as a marker.
+    #[test]
+    fn the_marker_says_its_room_and_nothing_else() {
+        let marker = fell_back((60, 4096));
+        assert_eq!(marked_room(&marker), Some((60, 4096)));
+        assert!(decode(&marker).is_none());
+        assert!(String::from_utf8_lossy(&marker).contains("fell back past the limits (60 s, 4096 MB)"));
+        assert_eq!(marked_room(&fell_back((7, 9))), Some((7, 9)));
+        assert_eq!(marked_room(&encode(&stub(1))), None);
+        assert_eq!(marked_room(&marker[..12]), None, "cut short");
+        assert_eq!(marked_room(b""), None);
+    }
+
+    /// The translation of the queries form that fell back to its walks past the room: handed
+    /// back, and the marker with the room written in its place (not the translation).
+    #[test]
+    fn a_fallback_past_the_lanes_room_is_marked() {
+        let (cache, dir) = cache("marked");
+        let made = AtomicUsize::new(0);
+        let got = look(&cache, &[7; 32], b"walker", 5, fell, &made);
+        assert_eq!(got.dxil, stub(5).dxil, "handed back all the same");
+        let written = files(&dir);
+        assert_eq!(written, [entry(&cache, &[7; 32], b"walker")], "under its own key");
+        let bytes = std::fs::read(&written[0]).expect("the marker");
+        assert_eq!(bytes, fell_back(ROOM));
+        assert!(decode(&bytes).is_none(), "no translation was written");
+        std::fs::remove_dir_all(dir).expect("remove the cache");
+    }
+
+    /// With the room it was marked with, a later lookup makes no attempt at the queries: the
+    /// walks form is taken at once, the marker left as it is.
+    #[test]
+    fn the_marker_is_honoured_with_the_same_room() {
+        let (cache, dir) = cache("honoured");
+        let made = AtomicUsize::new(0);
+        look(&cache, &[7; 32], b"walker", 5, fell, &made);
+        let took = AtomicUsize::new(0);
+        let walks = || -> Result<HostShader, String> {
+            took.fetch_add(1, Ordering::Relaxed);
+            Ok(stub(9))
+        };
+        for _ in 0..2 {
+            let got = look_with(&cache, &[7; 32], b"walker", 5, fell, &made, ROOM, Some(&walks));
+            assert_eq!(got.dxil, stub(9).dxil, "the walks form");
+        }
+        assert_eq!(made.load(Ordering::Relaxed), 1, "no translation attempted after the first");
+        assert_eq!(took.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read(entry(&cache, &[7; 32], b"walker")).expect("the marker"), fell_back(ROOM));
+        // (an error of the walks form is the lookup's)
+        let failing = || -> Result<HostShader, String> { Err("the walks did not translate".into()) };
+        let got = cached_with(&cache, "shader.dxil", &[0xBB; 32], true, false, &[7; 32], b"walker", |_| Ok(stub(5)), fell, ROOM, Some(&failing));
+        assert_eq!(got.err().as_deref(), Some("the walks did not translate"));
+        std::fs::remove_dir_all(dir).expect("remove the cache");
+    }
+
+    /// With another room (either number), the marker is not taken: the queries are tried
+    /// again, and what that gives is kept as it says (a translation, or a marker of the new
+    /// room). Without a walks form to take, a marker is translated again too.
+    #[test]
+    fn the_marker_is_ignored_when_the_room_differs() {
+        let never = || -> Result<HostShader, String> { panic!("another room: never the walks form") };
+        for other in [(30, 4096), (60, 2048), (0, 4096)] {
+            let (cache, dir) = cache("other-room");
+            let made = AtomicUsize::new(0);
+            look(&cache, &[7; 32], b"walker", 5, fell, &made);
+            // (within the other room it translates with its queries: written as any)
+            let got = look_with(&cache, &[7; 32], b"walker", 6, kept, &made, other, Some(&never));
+            assert_eq!(got.dxil, stub(6).dxil, "{other:?}");
+            assert_eq!(made.load(Ordering::Relaxed), 2, "{other:?}: tried again");
+            let path = entry(&cache, &[7; 32], b"walker");
+            assert_eq!(std::fs::read(&path).expect("the entry"), encode(&stub(6)), "{other:?}");
+            // (fallen back again with the other room: the marker of that room)
+            std::fs::write(&path, fell_back(ROOM)).expect("the marker back");
+            look_with(&cache, &[7; 32], b"walker", 7, fell, &made, other, Some(&never));
+            assert_eq!(std::fs::read(&path).expect("the marker"), fell_back(other), "{other:?}");
+            assert_eq!(made.load(Ordering::Relaxed), 3, "{other:?}");
+            std::fs::remove_dir_all(dir).expect("remove the cache");
+        }
+        let (cache, dir) = cache("no-walks");
+        let made = AtomicUsize::new(0);
+        look(&cache, &[7; 32], b"walker", 5, fell, &made);
+        assert_eq!(look(&cache, &[7; 32], b"walker", 8, kept, &made).dxil, stub(8).dxil);
+        assert_eq!(made.load(Ordering::Relaxed), 2);
+        std::fs::remove_dir_all(dir).expect("remove the cache");
+    }
+
+    /// What `cached` itself takes for a marker of this run's room: the walks form, looked up
+    /// as where walks are kept (`walks_form`: the key without the program's rules of rays,
+    /// here those of no rules) and kept there, so the next lookup reads it from the disk.
+    #[test]
+    fn cached_takes_the_walks_form_under_its_own_key() {
+        let (cache, dir) = cache("cached-walks");
+        let container: &[u8] = b"no container";
+        let queries = entry(&cache, &[7; 32], container);
+        std::fs::create_dir_all(queries.parent().expect("its folder")).expect("the folder");
+        std::fs::write(&queries, fell_back(larp_shader::emit::sites::lanes_room())).expect("the marker");
+        let made = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let got = cached(&cache, "shader.dxil", &[0xBB; 32], true, false, &[7; 32], container, |_| {
+                // (translated in the walks form, `walks_form`, never the queries: the marker)
+                assert!(larp_shader::emit::sites::keeps_walks(), "the walks form");
+                made.fetch_add(1, Ordering::Relaxed);
+                Ok(stub(4))
+            });
+            assert!(!larp_shader::emit::sites::keeps_walks(), "only while it translates");
+            assert_eq!(got.expect("the lookup").dxil, stub(4).dxil);
+        }
+        assert_eq!(made.load(Ordering::Relaxed), 1, "the walks form translated once, then from the disk");
+        let walks = entry(&cache, &larp_shader::emit::rules_for(container), container);
+        assert_ne!(walks, queries);
+        assert_eq!(std::fs::read(&walks).expect("the walks form"), encode(&stub(4)));
+        assert_eq!(std::fs::read(&queries).expect("the marker"), fell_back(larp_shader::emit::sites::lanes_room()));
+        std::fs::remove_dir_all(dir).expect("remove the cache");
+    }
+
+    #[test]
+    fn the_title_side_is_marked_while_it_lives() {
+        assert!(!title_side());
+        {
+            let _title = TitleSide::new();
+            assert!(title_side());
+            {
+                let _again = TitleSide::new();
+            }
+            assert!(title_side(), "an inner mark puts back what was");
+            assert!(!std::thread::spawn(title_side).join().expect("another thread"));
+        }
+        assert!(!title_side());
+        let panicked = std::panic::catch_unwind(|| {
+            let _title = TitleSide::new();
+            panic!("a title thread that panics");
+        });
+        assert!(panicked.is_err());
+        assert!(!title_side());
+        // (no walker where rays are off: nothing counted)
+        let _title = TitleSide::new();
+        let before = QUERIES_ON_TITLE.load(Ordering::Relaxed);
+        queries_on_title(b"not a container");
+        assert_eq!(QUERIES_ON_TITLE.load(Ordering::Relaxed), before);
+    }
+}
+//~ end

@@ -320,6 +320,9 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Lane pairs of a group with group memory of its own: the dword past it that the host
+    /// waves count themselves with ([`Shader::pair_lanes`]).
+    pub pair_slot: Option<u32>,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -417,6 +420,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            pair_slot: None,
             lds: None,
             main,
             entry,
@@ -431,13 +435,21 @@ impl Shader {
     /// their console wave's number behind a group barrier of `mode` in the entry block.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        // (group memory of the program's own: only with a dword reserved past it for the count)
+        let own = self.pair_slot.is_some() && self.lds_dwords > 0;
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
+            (Some(g), Some(64), None) if g % 64 == 0 && (own && g > 64 || self.lds_dwords == 0 && self.lds.is_none()) => g,
             _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
         };
         let counter = if group > 64 {
-            self.lds_dwords = 1;
-            Some((self.lds(), 0, mode))
+            let slot = match self.pair_slot {
+                Some(slot) if own => slot,
+                _ => {
+                    self.lds_dwords = 1;
+                    0
+                }
+            };
+            Some((self.lds(), slot, mode))
         } else {
             None
         };

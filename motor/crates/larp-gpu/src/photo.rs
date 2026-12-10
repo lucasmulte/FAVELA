@@ -1,22 +1,39 @@
-//! The photo of a save: a small JPEG of the picture the title presents when a
-//! save is confirmed, for the launcher to show beside the slot.
+//! Photos of the picture the title presents: the photo of a save, a small JPEG
+//! taken when a save is confirmed, for the launcher to show beside the slot;
+//! and the photos the title takes itself (its photo mode's "save photo",
+//! `XAppCaptureTakeScreenshot`), the whole picture, for the launcher's gallery.
 //!
-//! The saves' module (`larp-hle`, `xgamesave`) asks with [`request`]; the next
-//! frame presented is copied on the card into a readback buffer, as a frame
-//! saved for `LARP_CAPTURE` is (`crate::capture`; frame generation steps aside
-//! for that one frame and it is presented the old way), and the rest is done
-//! by a thread of its own: the rows are mapped, made small (480 wide, the
-//! shape of the picture kept), encoded ([`jpeg`]) and written to a temporary
-//! file renamed into place. The title waits for none of it.
+//! The saves' module (`larp-hle`, `xgamesave`) asks with [`request`], the
+//! capture module (`display`) with [`request_with`] and [`Options::GALLERY`];
+//! the next frame presented is copied on the card into a readback buffer, as a
+//! frame saved for `LARP_CAPTURE` is (`crate::capture`; frame generation steps
+//! aside for that one frame and it is presented the old way), and the rest is
+//! done by a thread of its own: the rows are mapped, made small (480 wide, the
+//! shape of the picture kept) unless the whole picture is asked for, encoded
+//! ([`jpeg`]) and written to a temporary file renamed into place. The title
+//! waits for none of it. One frame serves every request waiting for it.
 //!
 //! No request outlives [`GIVE_UP`]: if no frame comes (a menu with no present,
 //! a picture in a format not read) the photo is not taken, and the log says so.
+//!
+//! A save's photo whose frame shows no picture of the game (one flat colour or
+//! black: the title's own save screen, when the player saves from the pause
+//! menu) is not kept: it is asked again for a later frame, at most once every
+//! [`AGAIN_EVERY`] (a frame read back is one frame generation steps aside for),
+//! for up to [`AGAIN_FOR`]. Something stands in for it at once, on the first
+//! such frame, so that the save has a photo whatever comes after (the engine
+//! ended or killed while the menu is up): the last good photo of a save this
+//! process wrote, its `.json` saying `"de_antes":true`, or with none the frame
+//! found, as it was. A later frame with a picture of the game is written over
+//! it; if none comes in that time, the stand-in stays. A save's photo asked
+//! again is dropped once a newer save's photo is asked for, waiting or being
+//! written; only the newest is asked again.
 
 mod jpeg;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -25,21 +42,155 @@ use windows::Win32::Graphics::Direct3D12::*;
 const GIVE_UP: Duration = Duration::from_secs(20);
 /// The picture's width: 480 (480 by 270 for a 16 by 9 picture).
 const WIDTH: u32 = 480;
-const QUALITY: u32 = 85;
 /// How many photos stay in a folder: the newest by name's version number.
 const KEPT: usize = 40;
+/// A save's photo that found no picture of the game is read again no sooner than this.
+const AGAIN_EVERY: Duration = Duration::from_secs(2);
+/// A save's photo that found no picture of the game is asked again for this
+/// long after it was first asked for; then its stand-in stays.
+const AGAIN_FOR: Duration = Duration::from_secs(10 * 60);
+/// A pixel this near the picture's mean colour, on each of red, green and
+/// blue, is of that colour.
+const NEAR: i32 = 12;
+/// The share (in hundredths) of the pixels of one colour that makes a picture flat.
+const ONE_COLOUR: usize = 97;
+/// A picture whose brightness (luma, 0 to 255) varies less than this (its
+/// standard deviation) is flat.
+const EVEN: f64 = 6.0;
+/// A pixel this bright (luma) or less is black.
+const DARK: u32 = 16;
+/// The share (in hundredths) of black pixels that makes a picture black.
+const BLACK: usize = 98;
+
+/// How a photo is made and kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The picture at its own size, not made [`WIDTH`] wide.
+    pub full_size: bool,
+    /// The folder keeps only its [`KEPT`] newest photos (`v<N>.jpg`) after this one is written.
+    pub trimmed: bool,
+    /// A request with these options replaces one with the same options still waiting.
+    pub replaces: bool,
+    /// The JPEG's quality, 1 to 100.
+    pub quality: u32,
+    /// What the photo is of, for the log.
+    pub of: &'static str,
+    /// A frame showing no picture of the game (one flat colour, or black) is
+    /// not kept: something stands in for it, and the photo is asked again for
+    /// a later frame (see the module's notes).
+    pub needs_game: bool,
+}
+
+impl Options {
+    /// The photo of a save: 480 wide, quality 85, its folder trimmed to the
+    /// newest; a new one replaces one still waiting; taken again while the
+    /// frame shows no picture of the game.
+    pub const SAVE: Options = Options { full_size: false, trimmed: true, replaces: true, quality: 85, of: "the save", needs_game: true };
+    /// A photo the title takes: the whole picture, quality 92, never removed;
+    /// each one asked for is taken, of whatever frame comes.
+    pub const GALLERY: Options = Options { full_size: true, trimmed: false, replaces: false, quality: 92, of: "the game", needs_game: false };
+}
+
+/// The one line of JSON kept beside a photo, made when the photo's size
+/// (width, height, in pixels) is known: made again for a save's photo written
+/// over its stand-in.
+pub type Describe = Box<dyn Fn(u32, u32) -> String + Send>;
+
+/// A photo made: the JPEG, its width and height.
+type Made = (Vec<u8>, u32, u32);
+
+/// A photo asked for and not yet taken.
+struct Pending {
+    path: PathBuf,
+    asked: Instant,
+    meta: Option<Describe>,
+    options: Options,
+    /// Once a frame showing no picture of the game was read for it (and its
+    /// stand-in written): when a frame may be read for it again.
+    again: Option<Instant>,
+    /// Its number among the requests that replace ([`NEWEST`]); 0 for the others.
+    number: u64,
+}
+
+impl Pending {
+    fn new(path: PathBuf, meta: Option<Describe>, options: Options) -> Pending {
+        Pending { path, asked: Instant::now(), meta, options, again: None, number: 0 }
+    }
+}
 
 static WANT: AtomicBool = AtomicBool::new(false);
-/// The photo's place, when it was asked, and the text of the `.json` kept beside it (one line).
-static PENDING: Mutex<Option<(PathBuf, Instant, Option<String>)>> = Mutex::new(None);
+/// The number of the newest request that replaces (a save's photo): one asked
+/// again with an older number is dropped, whether the newer one waits or is
+/// being written.
+static NEWEST: AtomicU64 = AtomicU64::new(0);
+static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+/// The photos whose frame was read back and whose files are not yet written.
+static WRITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The last good photo of a save this process wrote: its path, width and height.
+static LAST_GOOD: Mutex<Option<(PathBuf, u32, u32)>> = Mutex::new(None);
+
+fn pending() -> std::sync::MutexGuard<'static, Vec<Pending>> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn writing() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    WRITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn last_good() -> std::sync::MutexGuard<'static, Option<(PathBuf, u32, u32)>> {
+    LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The photo at `path` is not being written any more (once, if it was).
+fn done_with(path: &Path) {
+    let mut writing = writing();
+    if let Some(at) = writing.iter().position(|w| w == path) {
+        writing.remove(at);
+    }
+}
 
 /// A photo of the next frame presented is to be saved at `path` (a `.jpg`; its
 /// folder is made), and `meta` (one line of JSON) beside it as `<name>.json`,
 /// the same name with the extension changed: what the launcher matches the photo
-/// to the save by. A request still waiting is replaced by this one.
+/// to the save by. A save's photo still waiting is replaced by this one.
 pub fn request(path: PathBuf, meta: Option<String>) {
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, Instant::now(), meta));
+    request_with(path, meta.map(|m| Box::new(move |_, _| m.clone()) as Describe), Options::SAVE);
+}
+
+/// As [`request`], made and kept as `options` say, the `.json` (if any) made
+/// by `meta` from the photo's size.
+pub fn request_with(path: PathBuf, meta: Option<Describe>, options: Options) {
+    let mut waiting = pending();
+    let mut p = Pending::new(path, meta, options);
+    if options.replaces {
+        waiting.retain(|p| p.options != options);
+        // Under the requests' lock: numbered in the order they wait.
+        p.number = NEWEST.fetch_add(1, Ordering::AcqRel) + 1;
+    }
+    waiting.push(p);
     WANT.store(true, Ordering::Release);
+}
+
+/// Where a photo still to come stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Asked for: waiting for a frame to be presented (by the title's thread
+    /// that presents, which a caller waiting for it may be holding up).
+    Asked,
+    /// Its frame read back: the file being written, on a thread of its own.
+    Writing,
+}
+
+/// Where the photo at `path` stands; none if it is not still to come (written,
+/// given up, or never asked for).
+pub fn stage(path: &Path) -> Option<Stage> {
+    let waiting = pending();
+    if waiting.iter().any(|p| p.path == path) {
+        return Some(Stage::Asked);
+    }
+    // Looked at under the requests' lock: `take` moves a photo from them to
+    // these under it, so a photo is never seen in neither.
+    writing().iter().any(|p| p == path).then_some(Stage::Writing)
 }
 
 /// Whether the frame being presented is to be read back for a photo. Called
@@ -48,20 +199,119 @@ pub(crate) fn wanted() -> bool {
     if !WANT.load(Ordering::Acquire) {
         return false;
     }
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    match pending.as_ref() {
-        Some((_, at, _)) if at.elapsed() < GIVE_UP => true,
-        Some((path, ..)) => {
-            tracing::warn!(path = %path.display(), "photo: no frame came in {} s: no photo of this save", GIVE_UP.as_secs());
-            *pending = None;
-            WANT.store(false, Ordering::Release);
-            false
-        }
-        None => {
-            WANT.store(false, Ordering::Release);
-            false
+    let now = Instant::now();
+    let mut waiting = pending();
+    let mut read = false;
+    for p in std::mem::take(&mut *waiting) {
+        match turn(p.asked, p.again, now) {
+            Turn::Read => {
+                read = true;
+                waiting.push(p);
+            }
+            Turn::Wait => waiting.push(p),
+            Turn::Over if p.again.is_some() => {
+                tracing::info!(
+                    path = %p.path.display(),
+                    "photo: no frame with a picture of the game came for the save in {} s: its stand-in stays",
+                    AGAIN_FOR.as_secs()
+                );
+            }
+            Turn::Over => {
+                tracing::warn!(path = %p.path.display(), "photo: no frame came in {} s: no photo of {}", GIVE_UP.as_secs(), p.options.of);
+            }
         }
     }
+    if waiting.is_empty() {
+        WANT.store(false, Ordering::Release);
+    }
+    read
+}
+
+/// What a photo waiting is to do on a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// The frame is read back for it.
+    Read,
+    /// Not this frame: a frame showing no picture of the game was read for it
+    /// less than [`AGAIN_EVERY`] ago.
+    Wait,
+    /// Its time is over: [`GIVE_UP`] with no frame, or [`AGAIN_FOR`] with
+    /// frames showing no picture of the game.
+    Over,
+}
+
+/// The turn at `now` of a photo asked for at `asked`, to be read again from
+/// `again` if a frame showing no picture of the game was read for it.
+fn turn(asked: Instant, again: Option<Instant>, now: Instant) -> Turn {
+    let age = now.saturating_duration_since(asked);
+    match again {
+        None if age < GIVE_UP => Turn::Read,
+        None => Turn::Over,
+        Some(_) if age >= AGAIN_FOR => Turn::Over,
+        Some(at) if now >= at => Turn::Read,
+        Some(_) => Turn::Wait,
+    }
+}
+
+/// When a photo asked for at `asked`, whose frame read at `now` showed no
+/// picture of the game, may be read again: none if its time is over.
+fn again_at(asked: Instant, now: Instant) -> Option<Instant> {
+    (now.saturating_duration_since(asked) < AGAIN_FOR).then(|| now + AGAIN_EVERY)
+}
+
+/// What became of a save's photo whose frame showed no picture of the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requeued {
+    /// Waiting again, to be read [`AGAIN_EVERY`] later.
+    Again,
+    /// Dropped: a newer one that replaces it was asked for.
+    Newer,
+    /// Dropped: its time is over.
+    Over,
+}
+
+/// Puts `p`, whose frame read at `now` showed no picture of the game, back
+/// among the `waiting`, unless a newer one that replaces it was asked for
+/// (`newest` is the number of the newest, [`NEWEST`]; waiting or being written
+/// alike) or its time is over.
+fn requeue(waiting: &mut Vec<Pending>, mut p: Pending, now: Instant, newest: u64) -> Requeued {
+    if p.options.replaces && p.number != newest {
+        return Requeued::Newer;
+    }
+    match again_at(p.asked, now) {
+        Some(at) => {
+            p.again = Some(at);
+            waiting.push(p);
+            Requeued::Again
+        }
+        None => Requeued::Over,
+    }
+}
+
+/// Whether `rgb` (8-bit red, green, blue) shows no picture of the game: nearly
+/// all of it one colour (the title's flat save screen), its brightness nearly
+/// even, or nearly all of it black.
+fn no_picture(rgb: &[u8]) -> bool {
+    let n = rgb.len() / 3;
+    if n == 0 {
+        return false;
+    }
+    let luma = |p: &[u8]| (77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2])) >> 8;
+    let (mut sum, mut luma_sum, mut luma_squares, mut dark) = ([0u64; 3], 0u64, 0u64, 0usize);
+    for p in rgb.chunks_exact(3) {
+        for (s, &c) in sum.iter_mut().zip(p) {
+            *s += u64::from(c);
+        }
+        let y = luma(p);
+        luma_sum += u64::from(y);
+        luma_squares += u64::from(y * y);
+        dark += usize::from(y <= DARK);
+    }
+    let mean = sum.map(|s| ((s + n as u64 / 2) / n as u64) as i32);
+    let near = rgb.chunks_exact(3).filter(|p| p.iter().zip(mean).all(|(&c, m)| (i32::from(c) - m).abs() <= NEAR)).count();
+    let mean_luma = luma_sum as f64 / n as f64;
+    let deviation = (luma_squares as f64 / n as f64 - mean_luma * mean_luma).max(0.0).sqrt();
+    near * 100 >= n * ONE_COLOUR || deviation < EVEN || dark * 100 >= n * BLACK
 }
 
 /// How the pixels of a readback row are laid out.
@@ -151,17 +401,53 @@ fn small(rows: &[u8], pitch: usize, width: usize, height: usize, kind: Pixels, o
     out
 }
 
-/// The picture (`width` by `height`, rows `pitch` apart) as the JPEG of a photo,
-/// with its size: none for a size of zero.
-fn photo_of(rows: &[u8], pitch: usize, width: u32, height: u32, kind: Pixels) -> Option<Vec<u8>> {
+/// The picture (`width` by `height`, rows `pitch` apart) as the JPEG of a photo
+/// made as `options` say, with the photo's width and height: none for a size
+/// of zero. (The frame's thread makes it in two steps, [`picture_of`] then
+/// [`encode`], to look at the pixels between them.)
+#[cfg(test)]
+fn photo_of(rows: &[u8], pitch: usize, width: u32, height: u32, kind: Pixels, options: &Options) -> Option<Made> {
+    let (rgb, out_w, out_h) = picture_of(rows, pitch, width, height, kind, options)?;
+    encode(&rgb, out_w, out_h, options)
+}
+
+/// The pixels of the photo as [`photo_of`] makes it, before it is encoded:
+/// 8-bit RGB, with its width and height.
+fn picture_of(rows: &[u8], pitch: usize, width: u32, height: u32, kind: Pixels, options: &Options) -> Option<Made> {
     if width == 0 || height == 0 || rows.len() < pitch * (height as usize - 1) + width as usize * kind.bytes() {
         return None;
     }
-    let out_w = WIDTH.min(width);
-    let out_h = ((u64::from(out_w) * u64::from(height) / u64::from(width)) as u32).max(1);
-    let rgb = small(rows, pitch, width as usize, height as usize, kind, out_w as usize, out_h as usize);
-    let jpeg = jpeg::encode(&rgb, out_w, out_h, QUALITY);
-    (!jpeg.is_empty()).then_some(jpeg)
+    let (out_w, out_h) = if options.full_size {
+        (width, height)
+    } else {
+        let out_w = WIDTH.min(width);
+        (out_w, ((u64::from(out_w) * u64::from(height) / u64::from(width)) as u32).max(1))
+    };
+    let rgb = if (out_w, out_h) == (width, height) {
+        whole(rows, pitch, width as usize, height as usize, kind)
+    } else {
+        small(rows, pitch, width as usize, height as usize, kind, out_w as usize, out_h as usize)
+    };
+    Some((rgb, out_w, out_h))
+}
+
+/// `rgb` (`width` by `height`) as the JPEG of a photo made as `options` say.
+fn encode(rgb: &[u8], width: u32, height: u32, options: &Options) -> Option<Made> {
+    let jpeg = jpeg::encode(rgb, width, height, options.quality);
+    (!jpeg.is_empty()).then_some((jpeg, width, height))
+}
+
+/// `rows` (`pitch` bytes apart, `width` by `height` pixels of `kind`) as 8-bit
+/// RGB at their own size.
+fn whole(rows: &[u8], pitch: usize, width: usize, height: usize, kind: Pixels) -> Vec<u8> {
+    let step = kind.bytes();
+    let mut out = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for p in rows[y * pitch..][..width * step].chunks_exact(step) {
+            out.extend(kind.rgb(p));
+        }
+    }
+    out
 }
 
 /// Writes `bytes` to `path`: a temporary beside it, then a rename.
@@ -202,58 +488,226 @@ fn prune(folder: &Path) {
 /// The frame's readback (`buffer`, copied and finished: the submission is
 /// waited for) is the photo asked for: taken in hand by a thread of its own.
 pub(crate) fn take(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
-    let Some((path, asked, meta)) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    WANT.store(false, Ordering::Release);
+    let asked: Vec<Pending> = {
+        let mut waiting = pending();
+        // Those whose turn it is not (asked again later, or over, for `wanted`) stay.
+        let now = Instant::now();
+        let (asked, later): (Vec<Pending>, Vec<Pending>) =
+            std::mem::take(&mut *waiting).into_iter().partition(|p| turn(p.asked, p.again, now) == Turn::Read);
+        *waiting = later;
+        WANT.store(!waiting.is_empty(), Ordering::Release);
+        writing().extend(asked.iter().map(|p| p.path.clone()));
+        asked
+    };
+    if asked.is_empty() {
+        return;
+    }
     let f = footprint.Footprint;
     let Some(kind) = Pixels::of(f.Format.0) else {
         static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(format = f.Format.0, "photo: no photo; the picture is in a format not read (said once)");
+        for p in &asked {
+            // A save's photo is said once; each photo the title takes is.
+            if !p.options.trimmed || !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(path = %p.path.display(), format = f.Format.0, "photo: no photo of {}; the picture is in a format not read", p.options.of);
+            }
         }
+        done_writing(&asked);
         return;
     };
+    let paths: Vec<PathBuf> = asked.iter().map(|p| p.path.clone()).collect();
     let (buffer, f) = (buffer.clone(), f);
     let work = move || {
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy finished before this was called; the mapping spans the footprint's rows.
-        let jpeg = unsafe {
+        let pictures: Vec<Option<Made>> = unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_err() {
-                tracing::warn!(path = %path.display(), "photo: the picture could not be read");
+                for p in &asked {
+                    tracing::warn!(path = %p.path.display(), "photo: the picture could not be read");
+                }
+                done_writing(&asked);
                 return;
             }
             let len = f.RowPitch as usize * f.Height as usize;
             let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-            let jpeg = photo_of(rows, f.RowPitch as usize, f.Width, f.Height, kind);
+            let pictures = asked.iter().map(|p| picture_of(rows, f.RowPitch as usize, f.Width, f.Height, kind, &p.options)).collect();
             buffer.Unmap(0, None);
-            jpeg
+            pictures
         };
-        let Some(jpeg) = jpeg else {
-            tracing::warn!(path = %path.display(), "photo: the picture could not be made small");
-            return;
-        };
-        match write(&path, &jpeg) {
-            Ok(()) => {
-                // The `.json` after the picture, in the same way: whole or not there.
-                if let Some(meta) = &meta
-                    && let Err(e) = write_as(&path.with_extension("json"), "json.new", meta.as_bytes())
-                {
-                    tracing::warn!(path = %path.display(), %e, "photo: the .json beside it was not written");
+        for (p, picture) in asked.into_iter().zip(pictures) {
+            let flat = p.options.needs_game && picture.as_ref().is_some_and(|(rgb, ..)| no_picture(rgb));
+            let photo = picture.and_then(|(rgb, width, height)| encode(&rgb, width, height, &p.options));
+            match photo {
+                Some(photo) if flat => again(p, photo),
+                photo => {
+                    let path = p.path.clone();
+                    save(p, photo);
+                    done_with(&path);
                 }
-                tracing::info!(
-                path = %path.display(),
-                bytes = jpeg.len(),
-                after_ms = asked.elapsed().as_millis() as u64,
-                "photo: of the save"
-                );
             }
-            Err(e) => tracing::warn!(path = %path.display(), %e, "photo: not written"),
-        }
-        if let Some(folder) = path.parent() {
-            prune(folder);
         }
     };
     if let Err(e) = std::thread::Builder::new().name("favela-photo".into()).spawn(work) {
         tracing::warn!(%e, "photo: no thread for it");
+        writing().retain(|w| !paths.contains(w));
+    }
+}
+
+/// The photos of `asked` are not being written any more.
+fn done_writing(asked: &[Pending]) {
+    writing().retain(|w| !asked.iter().any(|p| &p.path == w));
+}
+
+/// Writes the photo `p` asked for (`photo`: the JPEG and its size, none if it
+/// could not be made), the `.json` beside it, and trims its folder if asked to.
+fn save(p: Pending, photo: Option<Made>) {
+    let Pending { path, asked, meta, options, .. } = p;
+    let Some((jpeg, width, height)) = photo else {
+        tracing::warn!(path = %path.display(), "photo: no photo of {}: the picture could not be made", options.of);
+        return;
+    };
+    match put(&path, &jpeg, meta.map(|meta| meta(width, height))) {
+        Ok(()) => {
+            if options.needs_game {
+                *last_good() = Some((path.clone(), width, height));
+            }
+            tracing::info!(
+                path = %path.display(),
+                bytes = jpeg.len(),
+                width,
+                height,
+                after_ms = asked.elapsed().as_millis() as u64,
+                "photo: of {}",
+                options.of
+            );
+        }
+        Err(e) => tracing::warn!(path = %path.display(), %e, "photo: not written"),
+    }
+    if options.trimmed
+        && let Some(folder) = path.parent()
+    {
+        prune(folder);
+    }
+}
+
+/// Writes `jpeg` at `path`, then `json` (if any) beside it, each whole or not there.
+fn put(path: &Path, jpeg: &[u8], json: Option<String>) -> std::io::Result<()> {
+    write(path, jpeg)?;
+    // The `.json` after the picture, in the same way: whole or not there.
+    if let Some(json) = json
+        && let Err(e) = write_as(&path.with_extension("json"), "json.new", json.as_bytes())
+    {
+        tracing::warn!(path = %path.display(), %e, "photo: the .json beside it was not written");
+    }
+    Ok(())
+}
+
+/// A save's photo `p` whose frame showed no picture of the game (`photo`, made
+/// of it): on the first such frame something stands in for it at once
+/// ([`stand_in`]), so that the save has a photo whatever becomes of the
+/// engine; then it is asked again for a later frame, unless a newer save's
+/// photo was asked for or its time is over (the stand-in stays).
+fn again(p: Pending, photo: Made) {
+    let path = p.path.clone();
+    if p.again.is_none() {
+        stand_in(&p, &photo, last_good().clone());
+    }
+    let requeued = {
+        let mut waiting = pending();
+        // Read under the requests' lock, which `request_with` numbers them under.
+        let requeued = requeue(&mut waiting, p, Instant::now(), NEWEST.load(Ordering::Acquire));
+        if !waiting.is_empty() {
+            WANT.store(true, Ordering::Release);
+        }
+        // Under the requests' lock, as in `take`: never seen in neither.
+        done_with(&path);
+        requeued
+    };
+    match requeued {
+        Requeued::Again => {}
+        Requeued::Newer => tracing::debug!(path = %path.display(), "photo: a newer save's photo was asked for: this one is not asked again; its stand-in stays"),
+        Requeued::Over => tracing::info!(
+            path = %path.display(),
+            "photo: no frame with a picture of the game came for the save in {} s: its stand-in stays",
+            AGAIN_FOR.as_secs()
+        ),
+    }
+}
+
+/// What stood in for a save's photo whose frame showed no picture of the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoodIn {
+    /// The last good photo of a save, copied, its `.json` saying `"de_antes":true`.
+    Before,
+    /// The frame found, written as it was.
+    Flat,
+    /// Nothing written.
+    Nothing,
+}
+
+/// Writes what stands in for `p`, a save's photo whose frame showed no picture
+/// of the game (`flat`, made of it), until a frame with one comes: `before`
+/// (the last good photo of a save, its path, width and height) copied to its
+/// path, its `.json` saying `"de_antes":true`; if there is none (or it cannot
+/// be read, or it is this very photo), `flat` as it was. Says which in one
+/// line of the log.
+fn stand_in(p: &Pending, flat: &Made, before: Option<(PathBuf, u32, u32)>) -> StoodIn {
+    let path = &p.path;
+    let from = before.filter(|(old, ..)| old != path).and_then(|(old, width, height)| Some((std::fs::read(&old).ok()?, old, width, height)));
+    let stood = match from {
+        Some((jpeg, old, width, height)) => {
+            let json = p.meta.as_ref().map_or_else(|| from_before("{}"), |meta| from_before(&meta(width, height)));
+            match put(path, &jpeg, Some(json)) {
+                Ok(()) => {
+                    tracing::info!(
+                        path = %path.display(),
+                        from = %old.display(),
+                        "photo: the frame shows no picture of the game (a menu's screen?): the last good photo of a save stands in for the save's; asked again every {} s for up to {} s",
+                        AGAIN_EVERY.as_secs(),
+                        AGAIN_FOR.as_secs()
+                    );
+                    StoodIn::Before
+                }
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), %e, "photo: not written");
+                    StoodIn::Nothing
+                }
+            }
+        }
+        None => {
+            let (jpeg, width, height) = flat;
+            match put(path, jpeg, p.meta.as_ref().map(|meta| meta(*width, *height))) {
+                Ok(()) => {
+                    tracing::info!(
+                        path = %path.display(),
+                        "photo: the frame shows no picture of the game (a menu's screen?), and no good photo of a save is from before it: the frame found stands in for the save's; asked again every {} s for up to {} s",
+                        AGAIN_EVERY.as_secs(),
+                        AGAIN_FOR.as_secs()
+                    );
+                    StoodIn::Flat
+                }
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), %e, "photo: not written");
+                    StoodIn::Nothing
+                }
+            }
+        }
+    };
+    if stood != StoodIn::Nothing
+        && p.options.trimmed
+        && let Some(folder) = path.parent()
+    {
+        prune(folder);
+    }
+    stood
+}
+
+/// `meta` (one JSON object) saying `"de_antes":true` too: the photo is one
+/// from before the save. Anything not an object is replaced.
+fn from_before(meta: &str) -> String {
+    match meta.trim_end().strip_suffix('}').map(str::trim_end) {
+        Some(head) if head.ends_with('{') => format!("{head}\"de_antes\":true}}"),
+        Some(head) if head.trim_start().starts_with('{') => format!("{head}, \"de_antes\":true}}"),
+        _ => "{\"de_antes\":true}".to_owned(),
     }
 }
 
@@ -299,7 +753,8 @@ mod tests {
                 rows[y * pitch + x * 4..][..4].copy_from_slice(&[255, 255, 255, 255]);
             }
         }
-        let jpeg = photo_of(&rows, pitch, w as u32, h as u32, Pixels::Bgra8).unwrap();
+        let (jpeg, out_w, out_h) = photo_of(&rows, pitch, w as u32, h as u32, Pixels::Bgra8, &Options::SAVE).unwrap();
+        assert_eq!((out_w, out_h), (480, 270));
         let at = jpeg.windows(2).position(|p| p == [0xff, 0xc0]).unwrap();
         assert_eq!(u16::from_be_bytes([jpeg[at + 5], jpeg[at + 6]]), 270);
         assert_eq!(u16::from_be_bytes([jpeg[at + 7], jpeg[at + 8]]), 480);
@@ -307,14 +762,62 @@ mod tests {
         assert_eq!(small.len(), 480 * 270 * 3);
         assert_eq!(&small[..3], &[0, 0, 0]);
         assert_eq!(&small[(479 * 3)..(479 * 3 + 3)], &[255, 255, 255]);
-        assert!(photo_of(&rows[..100], pitch, w as u32, h as u32, Pixels::Bgra8).is_none());
-        assert!(photo_of(&rows, pitch, 0, 10, Pixels::Bgra8).is_none());
+        assert!(photo_of(&rows[..100], pitch, w as u32, h as u32, Pixels::Bgra8, &Options::SAVE).is_none());
+        assert!(photo_of(&rows, pitch, 0, 10, Pixels::Bgra8, &Options::SAVE).is_none());
+    }
+
+    #[test]
+    fn a_photo_of_the_game_keeps_the_whole_picture() {
+        // 1000 by 600 (BGRA, rows padded): the left half black, the right white.
+        let (w, h) = (1000usize, 600usize);
+        let pitch = w * 4 + 96;
+        let mut rows = vec![0u8; pitch * h];
+        for y in 0..h {
+            for x in w / 2..w {
+                rows[y * pitch + x * 4..][..4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let (jpeg, out_w, out_h) = photo_of(&rows, pitch, w as u32, h as u32, Pixels::Bgra8, &Options::GALLERY).unwrap();
+        assert_eq!((out_w, out_h), (1000, 600), "no picture made small");
+        let at = jpeg.windows(2).position(|p| p == [0xff, 0xc0]).unwrap();
+        assert_eq!(u16::from_be_bytes([jpeg[at + 5], jpeg[at + 6]]), 600);
+        assert_eq!(u16::from_be_bytes([jpeg[at + 7], jpeg[at + 8]]), 1000);
+        let rgb = whole(&rows, pitch, w, h, Pixels::Bgra8);
+        assert_eq!(rgb.len(), w * h * 3);
+        assert_eq!(&rgb[..3], &[0, 0, 0]);
+        assert_eq!(&rgb[(w - 1) * 3..w * 3], &[255, 255, 255]);
+        assert_eq!(rgb, small(&rows, pitch, w, h, Pixels::Bgra8, w, h), "the same pixels as a picture made its own size");
+        // The options of a save are what they were.
+        assert_eq!((Options::SAVE.full_size, Options::SAVE.trimmed, Options::SAVE.replaces, Options::SAVE.quality), (false, true, true, 85));
+        assert_eq!((Options::GALLERY.full_size, Options::GALLERY.trimmed, Options::GALLERY.replaces, Options::GALLERY.quality), (true, false, false, 92));
+        assert!(Options::SAVE.needs_game && !Options::GALLERY.needs_game, "only a save's photo is taken again");
+    }
+
+    #[test]
+    fn a_photo_of_the_game_is_written_with_its_json_and_nothing_is_removed() {
+        let folder = std::env::temp_dir().join(format!("larp-photo-gallery-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
+        for n in 1..=KEPT as u64 + 5 {
+            write(&folder.join(format!("v{n}.jpg")), b"x").unwrap();
+        }
+        let path = folder.join("foto-20261209-153000.jpg");
+        let meta: Describe = Box::new(|w, h| format!("{{\"largura\":{w},\"altura\":{h}}}"));
+        save(Pending::new(path.clone(), Some(meta), Options::GALLERY), Some((b"jpeg".to_vec(), 1920, 1080)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"jpeg");
+        assert_eq!(std::fs::read_to_string(path.with_extension("json")).unwrap(), "{\"largura\":1920,\"altura\":1080}");
+        let names: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.iter().filter(|n| n.starts_with('v')).count(), KEPT + 5, "no photo removed: {names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".new")), "{names:?}");
+        // None made: nothing written.
+        let none = folder.join("foto-20261209-153001.jpg");
+        save(Pending::new(none.clone(), None, Options::GALLERY), None);
+        assert!(!none.exists());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
     fn a_small_picture_is_not_made_larger() {
         let rows = vec![200u8; 64 * 4 * 36];
-        let jpeg = photo_of(&rows, 64 * 4, 64, 36, Pixels::Rgba8).unwrap();
+        let (jpeg, ..) = photo_of(&rows, 64 * 4, 64, 36, Pixels::Rgba8, &Options::SAVE).unwrap();
         let at = jpeg.windows(2).position(|p| p == [0xff, 0xc0]).unwrap();
         assert_eq!(u16::from_be_bytes([jpeg[at + 7], jpeg[at + 8]]), 64);
     }
@@ -344,11 +847,241 @@ mod tests {
     fn a_request_is_asked_once_and_dropped_when_no_frame_comes() {
         // (One test with the statics: the others do not touch them.)
         assert!(!wanted());
-        request(std::env::temp_dir().join("larp-photo-never.jpg"), None);
+        let (save_a, save_b) = (std::env::temp_dir().join("larp-photo-never.jpg"), std::env::temp_dir().join("larp-photo-never-2.jpg"));
+        request(save_a.clone(), None);
         assert!(wanted());
         assert!(wanted(), "the same answer until a frame takes it");
-        *PENDING.lock().unwrap() = Some((std::env::temp_dir().join("old.jpg"), Instant::now().checked_sub(GIVE_UP + Duration::from_secs(1)).unwrap(), None));
+        assert_eq!(stage(&save_a), Some(Stage::Asked));
+        // A save's photo replaces the one waiting; the game's are each kept, beside it.
+        request(save_b.clone(), Some("{}".into()));
+        let (game_a, game_b) = (std::env::temp_dir().join("foto-a.jpg"), std::env::temp_dir().join("foto-b.jpg"));
+        request_with(game_a.clone(), None, Options::GALLERY);
+        request_with(game_b.clone(), None, Options::GALLERY);
+        let paths: Vec<PathBuf> = pending().iter().map(|p| p.path.clone()).collect();
+        assert_eq!(paths, [save_b.clone(), game_a.clone(), game_b.clone()]);
+        assert_eq!([stage(&save_a), stage(&save_b), stage(&game_b)], [None, Some(Stage::Asked), Some(Stage::Asked)]);
+        // Too old: dropped, all of them.
+        for p in pending().iter_mut() {
+            p.asked = Instant::now().checked_sub(GIVE_UP + Duration::from_secs(1)).unwrap();
+        }
         assert!(!wanted());
-        assert!(PENDING.lock().unwrap().is_none());
+        assert!(pending().is_empty());
+        assert_eq!(stage(&game_a), None);
+        // Read back: being written, until the file is.
+        writing().push(game_a.clone());
+        assert_eq!(stage(&game_a), Some(Stage::Writing));
+        writing().retain(|w| w != &game_a);
+        assert_eq!(stage(&game_a), None);
+        // A save's photo asked again (its frame showed no picture of the game):
+        // no frame read for it before its time, still waiting meanwhile.
+        request(save_a.clone(), None);
+        pending()[0].again = Some(Instant::now() + Duration::from_secs(60));
+        assert!(!wanted(), "no frame read before its time");
+        assert_eq!(stage(&save_a), Some(Stage::Asked), "still waiting");
+        pending()[0].again = Some(Instant::now());
+        assert!(wanted(), "read when its time comes");
+        // A newer save's photo replaces it, as one waiting, and is the newest.
+        let older = pending()[0].number;
+        request(save_b.clone(), None);
+        let paths: Vec<PathBuf> = pending().iter().map(|p| p.path.clone()).collect();
+        assert_eq!(paths, [save_b.clone()]);
+        assert_eq!(pending()[0].number, older + 1);
+        assert_eq!(NEWEST.load(Ordering::Acquire), older + 1);
+        request_with(game_a.clone(), None, Options::GALLERY);
+        assert_eq!(pending()[1].number, 0, "a photo of the game is not numbered");
+        assert_eq!(NEWEST.load(Ordering::Acquire), older + 1);
+        pending().clear();
+        assert!(!wanted());
+    }
+
+    /// `width` by `height` 8-bit RGB, each pixel `at(x, y)`.
+    fn picture(width: usize, height: usize, at: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+        (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).flat_map(|(x, y)| at(x, y)).collect()
+    }
+
+    /// A number from 0 to 255 that looks random, the same for the same `x`, `y`, `seed`.
+    fn noise(x: usize, y: usize, seed: usize) -> u8 {
+        let mut h = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77) ^ (seed as u32).wrapping_mul(0xc2b2_ae3d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2c1b_3c6d);
+        h ^= h >> 12;
+        (h & 0xff) as u8
+    }
+
+    #[test]
+    fn a_frame_with_no_picture_of_the_game_is_told_from_the_game() {
+        // The thresholds against the photos of a real run: the title's save
+        // screen (one purple, 67 43 79: every pixel near the mean, a deviation
+        // of 0) and 44 photos of the street by day and night (a deviation of 21
+        // or more, at most 38 in 100 pixels near the mean, at most 69 in 100 black).
+        let (w, h) = (480, 270);
+        let purple = |_, _| [67, 43, 79];
+        assert!(no_picture(&picture(w, h, purple)), "the save screen");
+        let grainy = |x, y| [67u8, 43, 79].map(|c| c + noise(x, y, 1) % 9 - 4);
+        assert!(no_picture(&picture(w, h, grainy)), "the save screen, as a JPEG gives it back");
+        let shaded = |x: usize, y: usize| {
+            let edge = ((x as i32 - 240).abs() / 30 + (y as i32 - 135).abs() / 20) as u8;
+            [67u8, 43, 79].map(|c| c - edge.min(10))
+        };
+        assert!(no_picture(&picture(w, h, shaded)), "a menu's screen darker at its edges");
+        let spinner = |x: usize, y: usize| if (420..450).contains(&x) && (220..250).contains(&y) { [255, 255, 255] } else { [0, 0, 0] };
+        assert!(no_picture(&picture(w, h, spinner)), "black, a small mark turning in a corner");
+        let dim = |x, y| [noise(x, y, 2) % 12; 3];
+        assert!(no_picture(&picture(w, h, dim)), "nearly black");
+        // The street by day: a sky, walls of many colours, the road.
+        let day = |x: usize, y: usize| match y {
+            0..90 => [120 + (y / 3) as u8, 160 + (y / 4) as u8, 220 - (y / 5) as u8],
+            90..200 => {
+                let wall = x / 40 + y / 55 * 12;
+                [noise(wall, 0, 3) / 2 + 60, noise(wall, 0, 4) / 2 + 50, noise(wall, 0, 5) / 2 + 40].map(|c| c.saturating_add(noise(x, y, 6) % 16))
+            }
+            _ => [70u8, 68, 66].map(|c| c + noise(x, y, 7) % 20),
+        };
+        assert!(!no_picture(&picture(w, h, day)), "the street by day");
+        // The street by night (as the darkest photo of the run): most of it
+        // nearly black, lamps and lit walls below.
+        let night = |x: usize, y: usize| match y {
+            0..185 => [4 + noise(x, y, 8) % 10, 3 + noise(x, y, 9) % 9, 2 + noise(x, y, 10) % 8],
+            _ => {
+                let lit = 40 + (x as u32 * 120 / 480) as u8;
+                [lit, lit - 10, lit - 25].map(|c| c.saturating_add(noise(x, y, 11) % 30))
+            }
+        };
+        assert!(!no_picture(&picture(w, h, night)), "the street by night");
+        let half = |x: usize, _| if x < 240 { [10, 10, 10] } else { [200, 200, 200] };
+        assert!(!no_picture(&picture(w, h, half)), "two halves");
+        // The way a frame goes: 1920 by 1080 (BGRA) made 480 wide, then looked at.
+        let (fw, fh) = (1920usize, 1080usize);
+        let screen: Vec<u8> = (0..fw * fh).flat_map(|_| [79u8, 43, 67, 255]).collect();
+        let (rgb, out_w, out_h) = picture_of(&screen, fw * 4, fw as u32, fh as u32, Pixels::Bgra8, &Options::SAVE).unwrap();
+        assert_eq!((out_w, out_h), (480, 270));
+        assert!(no_picture(&rgb));
+        let street: Vec<u8> = (0..fh).flat_map(|y| (0..fw).map(move |x| (x, y))).flat_map(|(x, y)| {
+            let [r, g, b] = day(x / 4, y / 4);
+            [b, g, r, 255]
+        }).collect();
+        let (rgb, ..) = picture_of(&street, fw * 4, fw as u32, fh as u32, Pixels::Bgra8, &Options::SAVE).unwrap();
+        assert!(!no_picture(&rgb));
+        assert!(!no_picture(&[]), "no pixels: nothing to tell");
+    }
+
+    #[test]
+    fn a_save_photo_is_asked_again_every_two_seconds_for_ten_minutes() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Not yet served: read on the next frame, given up after `GIVE_UP`.
+        assert_eq!(turn(t0, None, t0), Turn::Read);
+        assert_eq!(turn(t0, None, t0 + GIVE_UP), Turn::Over);
+        // A frame every 16 ms for 30 s, every one of them the save screen:
+        // read once every 2 s, never more often.
+        let (mut again, mut reads) = (None, Vec::new());
+        for ms in (0..30_000).step_by(16) {
+            match turn(t0, again, at(ms)) {
+                Turn::Read => {
+                    reads.push(ms);
+                    again = again_at(t0, at(ms));
+                }
+                Turn::Wait => {}
+                Turn::Over => panic!("over at {ms} ms"),
+            }
+        }
+        assert_eq!(reads.len(), 15, "{reads:?}");
+        assert!(reads.windows(2).all(|r| (2000..2016).contains(&(r[1] - r[0]))), "{reads:?}");
+        // Asked again: not given up after `GIVE_UP`, but after `AGAIN_FOR`.
+        assert_eq!(turn(t0, Some(at(30_000)), at(25_000)), Turn::Wait);
+        assert_eq!(turn(t0, Some(at(599_000)), at(599_000)), Turn::Read);
+        assert_eq!(turn(t0, Some(at(700_000)), t0 + AGAIN_FOR), Turn::Over);
+        assert_eq!(turn(t0, Some(at(500_000)), t0 + AGAIN_FOR), Turn::Over);
+        assert_eq!(again_at(t0, at(599_000)), Some(at(601_000)));
+        assert_eq!(again_at(t0, t0 + AGAIN_FOR), None);
+        // Put back: to be read again 2 s later.
+        let now = Instant::now();
+        let save = |name: &str, number: u64| {
+            let mut p = Pending::new(name.into(), None, Options::SAVE);
+            p.number = number;
+            p
+        };
+        let paths = |waiting: &[Pending]| waiting.iter().map(|p| p.path.clone()).collect::<Vec<PathBuf>>();
+        let mut waiting = Vec::new();
+        assert_eq!(requeue(&mut waiting, save("v8.jpg", 1), now, 1), Requeued::Again);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].again, Some(now + AGAIN_EVERY));
+        // A newer save's photo asked for (waiting, or being written): this one dropped.
+        let mut waiting = vec![save("v9.jpg", 2)];
+        assert_eq!(requeue(&mut waiting, save("v8.jpg", 1), now, 2), Requeued::Newer);
+        assert_eq!(paths(&waiting), [PathBuf::from("v9.jpg")]);
+        let mut waiting = Vec::new();
+        assert_eq!(requeue(&mut waiting, save("v8.jpg", 1), now, 2), Requeued::Newer);
+        assert!(waiting.is_empty());
+        // Both being written, their frames the save screen, put back in either
+        // order: the newer one stays, never the older.
+        for newer_first in [false, true] {
+            let mut waiting = Vec::new();
+            let (older, newer) = (save("v8.jpg", 1), save("v9.jpg", 2));
+            let order = if newer_first { [newer, older] } else { [older, newer] };
+            let ways: Vec<Requeued> = order.into_iter().map(|p| requeue(&mut waiting, p, now, 2)).collect();
+            assert_eq!(paths(&waiting), [PathBuf::from("v9.jpg")], "newer first: {newer_first}");
+            assert_eq!(ways, if newer_first { [Requeued::Again, Requeued::Newer] } else { [Requeued::Newer, Requeued::Again] });
+        }
+        // A photo of the game waiting does not replace it.
+        let mut waiting = vec![Pending::new("foto.jpg".into(), None, Options::GALLERY)];
+        assert_eq!(requeue(&mut waiting, save("v8.jpg", 1), now, 1), Requeued::Again);
+        assert_eq!(waiting.len(), 2);
+        // Its time over: dropped (its stand-in stays).
+        let mut old = save("v8.jpg", 1);
+        old.asked = now.checked_sub(AGAIN_FOR).unwrap();
+        let mut waiting = Vec::new();
+        assert_eq!(requeue(&mut waiting, old, now, 1), Requeued::Over);
+        assert!(waiting.is_empty());
+    }
+
+    #[test]
+    fn with_no_picture_of_the_game_the_last_good_photo_stands_in() {
+        let folder = std::env::temp_dir().join(format!("larp-photo-before-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
+        let meta = || -> Option<Describe> { Some(Box::new(|_, _| "{\"unix\": 1796747999, \"pct\": 10.89}".to_owned())) };
+        let flat: Made = (b"flat".to_vec(), 480, 270);
+        let asked = |path: &Path, meta: Option<Describe>| Pending::new(path.to_path_buf(), meta, Options::SAVE);
+        // A good photo of a save, written: the one to stand in.
+        let good = folder.join("SARC0015").join("v375.jpg");
+        save(Pending::new(good.clone(), meta(), Options::SAVE), Some((b"street".to_vec(), 480, 270)));
+        assert_eq!(*last_good(), Some((good.clone(), 480, 270)));
+        let before = Some((good.clone(), 480, 270));
+        let v8 = folder.join("SARC0000").join("v8.jpg");
+        let p = asked(&v8, meta());
+        assert_eq!(stand_in(&p, &flat, before.clone()), StoodIn::Before);
+        assert_eq!(std::fs::read(&v8).unwrap(), b"street");
+        assert_eq!(std::fs::read_to_string(v8.with_extension("json")).unwrap(), "{\"unix\": 1796747999, \"pct\": 10.89, \"de_antes\":true}");
+        // Then a frame with a picture of the game: written over the stand-in,
+        // its `.json` as any save's (the meta made again).
+        save(p, Some((b"menu gone".to_vec(), 480, 270)));
+        assert_eq!(std::fs::read(&v8).unwrap(), b"menu gone");
+        assert_eq!(std::fs::read_to_string(v8.with_extension("json")).unwrap(), "{\"unix\": 1796747999, \"pct\": 10.89}");
+        assert_eq!(*last_good(), Some((v8.clone(), 480, 270)));
+        let v9 = folder.join("SARC0000").join("v9.jpg");
+        assert_eq!(stand_in(&asked(&v9, None), &flat, before.clone()), StoodIn::Before);
+        assert_eq!(std::fs::read_to_string(v9.with_extension("json")).unwrap(), "{\"de_antes\":true}");
+        // None before: the frame found, as it was.
+        let v10 = folder.join("SARC0000").join("v10.jpg");
+        assert_eq!(stand_in(&asked(&v10, meta()), &flat, None), StoodIn::Flat);
+        assert_eq!(std::fs::read(&v10).unwrap(), b"flat");
+        assert_eq!(std::fs::read_to_string(v10.with_extension("json")).unwrap(), "{\"unix\": 1796747999, \"pct\": 10.89}");
+        // The one before gone (trimmed away), or the very photo: the frame found.
+        let v11 = folder.join("SARC0000").join("v11.jpg");
+        assert_eq!(stand_in(&asked(&v11, None), &flat, Some((folder.join("gone.jpg"), 480, 270))), StoodIn::Flat);
+        assert_eq!(std::fs::read(&v11).unwrap(), b"flat");
+        assert_eq!(stand_in(&asked(&good, None), &flat, before.clone()), StoodIn::Flat);
+        // Nowhere to write it: nothing.
+        let blocked = folder.join("SARC0000").join("v8.jpg").join("v12.jpg");
+        assert_eq!(stand_in(&asked(&blocked, None), &flat, None), StoodIn::Nothing);
+        assert!(!blocked.exists());
+        // A photo of the game is never one to stand in.
+        save(Pending::new(folder.join("foto.jpg"), None, Options::GALLERY), Some((b"game".to_vec(), 1920, 1080)));
+        assert_eq!(*last_good(), Some((v8.clone(), 480, 270)));
+        let names: Vec<String> = std::fs::read_dir(folder.join("SARC0000")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.ends_with(".new")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(from_before("{}"), "{\"de_antes\":true}");
+        assert_eq!(from_before("{\"unix\": 1}\n"), "{\"unix\": 1, \"de_antes\":true}");
+        assert_eq!(from_before("not json"), "{\"de_antes\":true}");
     }
 }

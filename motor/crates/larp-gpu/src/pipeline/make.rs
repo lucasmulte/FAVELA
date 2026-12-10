@@ -35,7 +35,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -77,6 +77,15 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Its shaders that walk structures where walks are ray queries
+    /// (`larp_shader::emit::sites::walker`), by place: looked at once, by
+    /// the first thread that asks ([`Pending::walking`]).
+    walker: OnceLock<Vec<usize>>,
+    /// Its host pipeline with the walks kept (its shaders' walks twins,
+    /// [`twin_of`]), made on the title's thread that asked while a worker
+    /// makes the one with the queries in `made` ([`Pending::walks`]); only
+    /// with `LARP_RT_WALKER_FIRST=1` ([`walks_first`]).
+    walks: OnceLock<Option<HostPipeline>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -102,6 +111,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            walker: OnceLock::new(),
+            walks: OnceLock::new(),
         }
     }
 
@@ -123,6 +134,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            walker: OnceLock::new(),
+            walks: OnceLock::new(),
         }
     }
 
@@ -209,7 +222,17 @@ impl Pending {
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
+            let queries = made.is_some();
             let _ = self.made.set(made);
+            // A walker whose dispatches ran with its walks meanwhile ([`ready`]).
+            if self.walks.get().is_some() {
+                tracing::info!(
+                    shaders = ?self.shaders,
+                    made = queries,
+                    "ray tracing: its pipeline with the queries is made; dispatches take it from now on (else its \
+                     walks)"
+                );
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -253,6 +276,104 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container (never freed), and the low bit for a quad mask
+    /// variant's pixel stage, which is a program of its own. (larpcity/larp
+    /// 1243a7b, #4434.)
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
+    }
+
+    /// Its shaders that walk structures where walks are ray queries
+    /// (`larp_shader::emit::sites::walker`; with rays off, none), by place.
+    /// Looked at once, on the thread that asks first (outside the queue's
+    /// lock: [`claim`] looks before it takes it).
+    fn walking(&self) -> &[usize] {
+        self.walker.get_or_init(|| {
+            self.shaders
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| larp_shader::emit::sites::walker(&s.container))
+                .map(|(i, _)| i)
+                .collect()
+        })
+    }
+
+    /// Whether one of its shaders walks ([`Pending::walking`]).
+    fn walker(&self) -> bool {
+        !self.walking().is_empty()
+    }
+
+    /// Whether making it would translate the queries of a shader of it
+    /// that walks ([`Pending::walking`]): a translation the pipeline binds
+    /// (for a pixel stage of a quad mask variant, its variant's too) is not
+    /// made yet. Such a pipeline is never made on a title thread ([`claim`],
+    /// [`ready`]). One whose walkers are translated (a pipeline made before
+    /// and released, another with the same shaders) is made as any other:
+    /// nothing of theirs is translated again.
+    fn queries_untranslated(&self) -> bool {
+        let quad = self.base.is_some();
+        self.walking()
+            .iter()
+            .filter_map(|&i| self.shaders.get(i))
+            .any(|s| s.translated.get().is_none() || (quad && s.stage == "pixel" && s.quad.get().is_none()))
+    }
+
+    /// Its host pipeline with the walks kept, made at the first ask on the
+    /// asking thread: its shaders' walks twins ([`twin_of`]) translated
+    /// with the walks (`shader_cache::walks_form`: no `find`, no plan, the
+    /// key of a run without rays), then the host pipeline made outside that,
+    /// so that its stages say they bind the walks (`walks_listed`). `None`
+    /// if it is left out or cannot be made so.
+    fn walks(&self, frame: u64) -> Option<&HostPipeline> {
+        self.walks
+            .get_or_init(|| {
+                if left_out(&self.shaders).is_some() {
+                    return None;
+                }
+                let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+                // (the watchdog is fed meanwhile: [`feeder`])
+                let _making = WalksNow::new();
+                let began = Instant::now();
+                let quad = self.base.is_some();
+                let graphics = match &self.base {
+                    None => self.graphics.as_deref(),
+                    Some(base) => base.graphics.as_deref(),
+                };
+                let walking = self.walking();
+                let shaders: Vec<Arc<Shader>> =
+                    self.shaders.iter().enumerate().map(|(i, s)| twin_of(s, walking.contains(&i))).collect();
+                for (twin, s) in shaders.iter().zip(&self.shaders) {
+                    if !Arc::ptr_eq(twin, s) {
+                        crate::shader_cache::walks_form(|| {
+                            translate_twin(
+                                quad,
+                                || {
+                                    let _ = twin.translated();
+                                },
+                                || {
+                                    let _ = twin.quad_translated();
+                                },
+                            )
+                        });
+                    }
+                }
+                let made = HostPipeline::new(&shaders, graphics, quad);
+                WALKS_FIRST.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    shaders = ?self.shaders,
+                    ms = began.elapsed().as_millis() as u64,
+                    made = made.is_some(),
+                    "ray tracing: dispatched with its walks until a worker has made its pipeline with the queries"
+                );
+                made
+            })
+            .as_ref()
     }
 
 
@@ -497,6 +618,18 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Microseconds title threads spent in [`ready`] waiting for pipelines not
+/// made yet, since the start (all threads together): the performance
+/// panel's `Limit` row says "Shaders" only when draws wait, not while the
+/// workers make pipelines no draw waits for (FAVELA, from the idea of
+/// Androtim/MiniXS 49aed73, PR #502).
+static TITLE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// [`TITLE_WAIT_US`].
+pub(crate) fn title_wait_us() -> u64 {
+    TITLE_WAIT_US.load(Ordering::Relaxed)
+}
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
@@ -512,13 +645,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             first_ask(p, crate::frame::current());
         }
-        return made.as_ref();
+        // (with `LARP_RT_WALKER_FIRST=1`, a walker whose pipeline with the
+        // queries could not be made keeps its walks; otherwise, and for any
+        // other, `made` as it is)
+        return pick(Some(made), || walks_taken(walks_first(), || p.walker()), || p.walks(crate::frame::current()))
+            .used();
     }
     let frame = crate::frame::current();
     first_ask(p, frame);
+    // (a translation of a walker's queries on this thread is counted and
+    // said: never meant to be, `shader_cache::QUERIES_ON_TITLE`)
+    let _title = crate::shader_cache::TitleSide::new();
     if p.made.get().is_none() {
-        start(p, REQUESTED);
-        match budgeted_wait(
+        let how = budgeted_wait(
             p.lasting(),
             p.base.is_some(),
             // `LARP_PIPELINE_WAIT_REPEAT=1`: the budget holds for every ask
@@ -526,7 +665,30 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             p.dropped_once.load(Ordering::Relaxed) && !pipeline_wait_repeats(),
             pipeline_wait_budget(),
             quad_variants_wait(),
-        ) {
+        );
+        // A walker's queries are never translated on the title's thread
+        // (they can take a minute): a worker makes them, ahead of the queue
+        // and raised, and the title waits for it below, where it is never
+        // claimed ([`claim`]) and nothing of the walker is translated here:
+        // no frame without its rays. With `LARP_RT_WALKER_FIRST=1`
+        // ([`walks_first`]) its dispatches run with its walks meanwhile
+        // ([`Pending::walks`]; `made` set is the swap), or wait below if
+        // those cannot be made. A quad mask variant drawn with its base
+        // meanwhile is left so ([`walkers_way`]).
+        if walkers_way(how, || p.queries_untranslated()) {
+            start(p, REQUESTED);
+            boost_maker(p);
+            if walks_first() {
+                match pick(p.made.get(), || true, || p.walks(frame)) {
+                    Pick::Use(made) => return Some(made),
+                    Pick::Nothing => return None,
+                    Pick::Wait => {}
+                }
+            }
+        }
+        start(p, REQUESTED);
+        let waiting_since = Instant::now();
+        match how {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
                 // back to the already-compiled `base` pipeline while workers compile
@@ -553,8 +715,189 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
+        TITLE_WAIT_US.fetch_add(waiting_since.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
-    p.made.get()?.as_ref()
+    pick(Some(p.made.get()?), || walks_taken(walks_first(), || p.walker()), || p.walks(frame)).used()
+}
+
+/// Whether a pipeline made as none ([`pick`]) may take its walks: only with
+/// `LARP_RT_WALKER_FIRST=1` (`first`, [`walks_first`]) and for a walker
+/// (`walker`, asked only then). Otherwise nothing of a walker is translated
+/// on the title's thread, and it has no pipeline, as before.
+fn walks_taken(first: bool, walker: impl FnOnce() -> bool) -> bool {
+    first && walker()
+}
+
+/// What [`ready`] hands a draw or dispatch.
+#[derive(Debug, PartialEq, Eq)]
+enum Pick<'a, T> {
+    /// This pipeline.
+    Use(&'a T),
+    /// None yet: wait for it as for any.
+    Wait,
+    /// None: it cannot be made.
+    Nothing,
+}
+
+impl<'a, T> Pick<'a, T> {
+    /// The pipeline to use now, if any.
+    fn used(self) -> Option<&'a T> {
+        match self {
+            Pick::Use(made) => Some(made),
+            Pick::Wait | Pick::Nothing => None,
+        }
+    }
+}
+
+/// The pipeline for a draw or dispatch: `made`, the one made with the
+/// queries if it is (`None`: being made; `Some(None)`: it cannot be); else,
+/// for a walker (`walker`, asked only then), its walks (`walks`, asked only
+/// for a walker without a pipeline made), if they can be made. A pipeline
+/// without a walk has what it had before there was any of this.
+fn pick<'a, T>(
+    made: Option<&'a Option<T>>,
+    walker: impl FnOnce() -> bool,
+    walks: impl FnOnce() -> Option<&'a T>,
+) -> Pick<'a, T> {
+    match made {
+        Some(Some(made)) => Pick::Use(made),
+        Some(None) => {
+            if walker() {
+                walks().map_or(Pick::Nothing, Pick::Use)
+            } else {
+                Pick::Nothing
+            }
+        }
+        None => {
+            if walker() {
+                walks().map_or(Pick::Wait, Pick::Use)
+            } else {
+                Pick::Wait
+            }
+        }
+    }
+}
+
+/// Whether [`ready`] takes a walker's way for a pipeline not made yet
+/// (`untranslated`: [`Pending::queries_untranslated`], asked only then):
+/// any but a quad mask variant left to its base for now
+/// ([`BudgetedWait::SkipQuadVariant`]), which waits for nothing and whose
+/// draws take the base's pipeline (with its queries once made), as before.
+fn walkers_way(wait: BudgetedWait, untranslated: impl FnOnce() -> bool) -> bool {
+    wait != BudgetedWait::SkipQuadVariant && untranslated()
+}
+
+/// `LARP_RT_WALKER_FIRST=1` (off unless set; option A): the draws and
+/// dispatches of a walker whose pipeline with the queries is not made yet
+/// run with its walks meanwhile ([`Pending::walks`], made on the asking
+/// thread in the walks form: no `find`, no plan), and take the one with the
+/// queries once a worker has made it (the swap). With RT Cores the walks
+/// trace nothing (nothing builds the console's structures,
+/// `crate::rt::RtMode`): its rays are missing until the swap.
+///
+/// Off (option B, the default): they wait for the pipeline with the
+/// queries, made by a worker (never claimed, [`claim`]; nothing of the
+/// walker is translated on the title's thread), so no frame lacks its rays.
+/// That holds the title for as long as the worker takes (up to
+/// `LARP_RT_LANES_SECONDS` for a program of many walks, at once where a
+/// fallback past that room is marked in the shader cache) where its
+/// watchdog is fed ([`waits_for_all`]); elsewhere the waits are the
+/// frame's ([`wait`], [`wait_lasting`]) and a dispatch not made by then is
+/// dropped, as any: so without the heartbeat each frame spends its wait
+/// budget (500 ms, all threads together) on such a walker until a worker
+/// has made it, as on any compute pipeline a worker makes (slow frames for
+/// up to `LARP_RT_LANES_SECONDS`, not a stuck title; before, a graphics
+/// walker was made on the title's thread, holding it for that time). A
+/// walker whose pipeline with the queries cannot be made has none, as
+/// before.
+fn walks_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_walks_first(std::env::var("LARP_RT_WALKER_FIRST").ok().as_deref());
+        tracing::info!(
+            on,
+            "ray tracing: a program with a walk runs with its walks until a worker has made its queries \
+             (LARP_RT_WALKER_FIRST=1); otherwise it waits for them"
+        );
+        on
+    })
+}
+
+fn parse_walks_first(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// What [`Pending::walks`] translates of a walks twin, in the walks form:
+/// always its own translation (`plain`; the vertex or mesh stage of a quad
+/// mask variant binds it, and the variant's pixel stage made for a pipeline
+/// without one is made from it, `super::quad_mask_stage`), and for a quad
+/// mask variant (`quad`) its variant too (`quad_variant`; none but a pixel
+/// program's). What the host pipeline asks of the twin then is made, never
+/// translated outside the walks form.
+fn translate_twin(quad: bool, plain: impl FnOnce(), quad_variant: impl FnOnce()) {
+    plain();
+    if quad {
+        quad_variant();
+    }
+}
+
+/// The walks twin of `s` if it walks (`walks`: where walks are ray queries,
+/// [`Pending::walking`]): the same stage, hash and container, with a
+/// translation of its own ([`Pending::walks`] makes it with the walks
+/// kept), so that the stage of the pipeline with the walks binds what that
+/// translation binds and never asks for the shader's own (its queries,
+/// which a worker translates). One per shader for the run. Any other
+/// shader: itself.
+fn twin_of(s: &Arc<Shader>, walks: bool) -> Arc<Shader> {
+    if !walks {
+        return s.clone();
+    }
+    // (by the shader's address, the shader kept with its twin: never let go,
+    // so the address names no other)
+    type Twins = HashMap<usize, (Arc<Shader>, Arc<Shader>)>;
+    static TWINS: Mutex<Option<Twins>> = Mutex::new(None);
+    let mut twins = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+    twins
+        .get_or_insert_with(HashMap::new)
+        .entry(Arc::as_ptr(s) as usize)
+        .or_insert_with(|| {
+            let twin = Arc::new(Shader {
+                stage: s.stage,
+                hash: s.hash.clone(),
+                container: s.container.clone(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                ambient: OnceLock::new(),
+            });
+            (s.clone(), twin)
+        })
+        .1
+        .clone()
+}
+
+/// Host pipelines made with the walks for a dispatch while a worker made
+/// the one with the queries ([`Pending::walks`]).
+static WALKS_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// Title threads making a pipeline with the walks now ([`Pending::walks`]):
+/// the watchdog is fed meanwhile ([`feeder`]).
+static WALKS_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// Counted in [`WALKS_NOW`] while it lives.
+struct WalksNow;
+
+impl WalksNow {
+    fn new() -> Self {
+        WALKS_NOW.fetch_add(1, Ordering::Relaxed);
+        feeder();
+        WalksNow
+    }
+}
+
+impl Drop for WalksNow {
+    fn drop(&mut self) {
+        WALKS_NOW.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Notes the first draw or dispatch that asks for `p`, for the next start:
@@ -581,7 +924,7 @@ fn first_ask(p: &Pending, frame: u64) -> bool {
 /// (`can`, asked only then). A worker makes it then, ahead of the queue,
 /// and nothing waits.
 pub(crate) fn left_for_later(p: &Arc<Pending>, can: impl FnOnce() -> bool) -> bool {
-    if p.made.get().is_some() || p.lasting() || !can() {
+    if p.made.get().is_some() || p.lasting() || p.queries_untranslated() || !can() {
         return false;
     }
     if first_ask(p, crate::frame::current()) {
@@ -958,6 +1301,7 @@ fn feeder() {
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
+                        || WALKS_NOW.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
                 {
@@ -1037,6 +1381,12 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    // A walker's queries are a worker's to translate, never a title
+    // thread's ([`ready`]): it is waited for. (Looked at before the lock:
+    // the first look parses its containers.)
+    if p.queries_untranslated() {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
@@ -1485,7 +1835,18 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
+    if world_cap().is_some() {
+        // The cap is lifted ([`in_world`]): workers it left waiting take
+        // the queue now. Set under the queue's lock, which a worker holds
+        // from its look at the cap to its wait: none misses it.
+        {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            AT_PHASES.store(true, Ordering::Relaxed);
+        }
+        AVAILABLE.notify_all();
+    } else {
+        AT_PHASES.store(true, Ordering::Relaxed);
+    }
     // FAVELA: a first opening's second batch (tens of thousands) has the
     // splash screen again, with its count, as the first part had.
     if waiting >= SECOND_BATCH_FROM {
@@ -1718,6 +2079,13 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
+/// whose new shaders no other worker is compiling: a material's variants
+/// run to more than 64 in the world's load (a model of the queue over its
+/// 22,882 pipelines left 441 such starts at 64, 4 at 256). (larpcity/larp
+/// 1243a7b, #4434.)
+const GRAPHICS_SCAN: usize = 256;
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -1726,6 +2094,15 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
+    /// Workers making a pipeline nothing asked for, taken under the world's
+    /// cap ([`world_cap_now`]): until they pop again ([`Queue::done`]).
+    capped: Vec<usize>,
 }
 
 impl Queue {
@@ -1734,7 +2111,16 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
+            capped: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last (or leaves).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
+        self.capped.retain(|&w| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1756,24 +2142,79 @@ impl Queue {
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
-    /// by it ([`Pending::maker`]) under the queue's lock.
+    /// by it ([`Pending::maker`]) under the queue's lock. (The workers take
+    /// through [`Queue::pop_capped`].)
+    #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_capped(worker, None).map(|(p, _)| p)
+    }
+
+    /// [`Queue::pop`], with at most `cap` workers making a pipeline nothing
+    /// asked for (`None`: no cap): one a draw asked for is taken whatever
+    /// the cap, so the cap never holds back what a draw waits for. With
+    /// whether it was taken under the cap.
+    fn pop_capped(&mut self, worker: usize, cap: Option<usize>) -> Option<(Arc<Pending>, bool)> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
+        let (p, capped) = match requested {
+            Some(p) => (p, false),
+            None => {
+                if cap.is_some_and(|cap| self.capped.len() >= cap) {
+                    return None;
+                }
+                // A queued entry can have been asked for since, and claimed.
+                let p = std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
+                    .or_else(|| self.pop_graphics())?;
+                (p, cap.is_some())
+            }
+        };
+        if capped {
+            self.capped.push(worker);
+        }
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
-        Some(p)
+        Some((p, capped))
+    }
+
+    /// The first queued graphics pipeline none of whose shaders another
+    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
+    /// the front; else the front one. The host driver compiles each new
+    /// shader at the pipeline it first comes with and reuses it whatever
+    /// the partner or state (NVIDIA, cold cache: 5.0 s for a pipeline with
+    /// a new mesh and pixel shader, 37 ms with both compiled), and the title
+    /// creates a material's variants one after another. Taken in order, 12
+    /// workers started 5,943 of the world load's 22,882 pipelines while one
+    /// of their shaders was being compiled elsewhere, and the driver compiled
+    /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
+    /// with this (larpcity/larp 1243a7b, #4434, measured there).
+    /// Only the order changes, never what is made.
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1789,7 +2230,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            // (no worker: a walker's queries are made on a thread of their
+            // own, never on what may be a title thread; [`ready`] waits for
+            // it meanwhile, or runs it with its walks, [`walks_first`])
+            let made = p.clone();
+            make_off_title(p.queries_untranslated(), move || made.make());
         }
         return;
     }
@@ -1802,14 +2247,125 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+/// Makes a pipeline where there is no worker ([`start`]): here, as before,
+/// unless it would translate a walker's queries (`walker`), which are made
+/// on a thread of their own (here only if none can be started: said).
+fn make_off_title(walker: bool, make: impl FnOnce() + Send + 'static) {
+    if !walker {
+        make();
+        return;
+    }
+    let make = Arc::new(Mutex::new(Some(make)));
+    let theirs = make.clone();
+    let spawned = std::thread::Builder::new().name("larp-pipelines-walker".into()).spawn(move || {
+        let taken = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(make) = taken {
+            make();
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "ray tracing: no thread to make a walker's queries on, made here");
+        let taken = make.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(make) = taken {
+            make();
+        }
+    }
+}
+
+/// The next pipeline for worker `worker`, and whether it was taken under
+/// the world's cap ([`world_cap_now`]).
+fn next(worker: usize) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        let had_capped = queue.capped.contains(&worker);
+        if let Some((p, capped)) = queue.pop_capped(worker, world_cap_now()) {
+            // Its place under the cap is free: a worker the cap left
+            // waiting may take one now.
+            if had_capped && !capped {
+                AVAILABLE.notify_one();
+            }
+            return (p, capped);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+// The world's cap (`LARP_PIPELINE_WORLD_CAP`): adapted from Androtim/MiniXS
+// 2bf3d24 (#465), b33d725 (#501) and c7ae275 (#490),
+// crates/larp-gpu/src/pipeline/make.rs (`in_world_worker_cap`,
+// `set_worker_priority`), GPL-3.0-or-later. There a worker past the cap
+// parks whatever is queued; here the cap is on what is taken, and only on
+// pipelines nothing asked for, so a draw's ask is never parked behind it.
+
+/// `LARP_PIPELINE_WORLD_CAP`: with the title in its world
+/// ([`in_world_now`]), at most this many workers make pipelines nothing
+/// asked for (the earlier runs' list, the title's creations not drawn yet,
+/// quad mask variants), at the lowest priority; the rest take only what a
+/// draw asks for, at their usual priority and boost. Off by default: a
+/// worker of the cap at the lowest priority can hold what a draw's pipeline
+/// waits for (a shader both use, translated once on whichever thread comes
+/// first; the driver's compiler), which no boost reaches.
+fn world_cap() -> Option<usize> {
+    static CAP: OnceLock<Option<usize>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let raw = std::env::var("LARP_PIPELINE_WORLD_CAP").ok();
+        let cap = parse_world_cap(raw.as_deref(), logical);
+        if let Some(cap) = cap {
+            tracing::info!(
+                cap,
+                logical,
+                "pipelines (LARP_PIPELINE_WORLD_CAP): in the world, at most this many workers make pipelines nothing asked for, at the lowest priority"
+            );
+        } else if raw.as_deref().is_some_and(|v| !v.trim().is_empty() && !is_off(v)) {
+            tracing::warn!(value = raw.as_deref().unwrap_or(""), "pipelines: LARP_PIPELINE_WORLD_CAP not understood, no cap");
+        }
+        cap
+    })
+}
+
+fn is_off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "no" | "false")
+}
+
+/// The value of `LARP_PIPELINE_WORLD_CAP`: unset, empty, `0`/`off`: no cap;
+/// `on`: [`default_world_cap`]; a number: that many (1 to 32).
+fn parse_world_cap(value: Option<&str>, logical: usize) -> Option<usize> {
+    let value = value.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty())?;
+    if is_off(&value) {
+        return None;
+    }
+    match value.as_str() {
+        "on" | "yes" | "true" => Some(default_world_cap(logical)),
+        n => n.parse::<usize>().ok().filter(|&n| n > 0).map(|n| n.min(32)),
+    }
+}
+
+/// The cap with `LARP_PIPELINE_WORLD_CAP=on`: a sixth of the logical
+/// processors, 1 to 3 (MiniXS b33d725).
+fn default_world_cap(logical: usize) -> usize {
+    (logical / 6).clamp(1, 3)
+}
+
+/// Whether the title is in its world: its render phases are built
+/// ([`wait_until_all_made`] returned), it is not building them again and
+/// not held at its menu. Before that, and whenever the title waits for
+/// every queued pipeline, there is no cap.
+fn in_world(hold: bool, at_phases: bool, phases_done: bool) -> bool {
+    phases_done && !hold && !at_phases
+}
+
+fn in_world_now() -> bool {
+    in_world(
+        HOLD.load(Ordering::Relaxed),
+        AT_PHASES.load(Ordering::Relaxed),
+        PHASES_DONE.load(Ordering::Relaxed),
+    )
+}
+
+/// The world's cap now ([`world_cap`]): `None` outside the world.
+fn world_cap_now() -> Option<usize> {
+    world_cap().filter(|_| in_world_now())
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -1926,14 +2482,21 @@ fn workers() -> bool {
                         (Some(lock), Some(mark)) => (lock, mark),
                         _ => (&spare.0, &spare.1),
                     };
-                    let mut raised: Option<bool> = None;
+                    let mut raised: Option<OwnPriority> = None;
+                    // The cores it leaves to the PC now ([`apply_headroom`]).
+                    let mut headroom = 0usize;
                     loop {
                         if leaves(i, steady, holding_input()) {
+                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                            if world_cap().is_some() {
+                                // (its place under the world's cap, if it had one)
+                                AVAILABLE.notify_one();
+                            }
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let (p, capped) = next(i);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -1945,12 +2508,21 @@ fn workers() -> bool {
                         }
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]); not over a raise
-                        // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(holding_input(), raise_in_hold());
-                        raised = set_own_priority(lock, mark, raised, want, |normal| {
-                            set_own_thread_priority(normal);
+                        // little to do ([`raise_in_hold`]); the lowest for one
+                        // taken under the world's cap ([`world_cap`]); not
+                        // over a raise a waiter made meanwhile
+                        // ([`set_own_priority`]).
+                        let want = own_priority(raised_now(holding_input(), raise_in_hold()), capped);
+                        raised = set_own_priority(lock, mark, raised, want, |level| {
+                            set_own_thread_level(level);
                         });
+                        // Fewer cores while the loading screen is in front, if
+                        // asked; never for a pipeline a draw waits for (raised
+                        // for it, at its pop or by the waiter meanwhile): that
+                        // one keeps every core, the wait being what slows the
+                        // load most.
+                        let waited = mark.load(Ordering::Acquire) == BOOST_RAISED;
+                        headroom = apply_headroom(headroom, if waited { 0 } else { HEADROOM.load(Ordering::Relaxed) });
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
@@ -2003,6 +2575,140 @@ fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
     holding && raise_in_hold
 }
 
+/// The cores the workers leave to the rest of the PC now ([`set_headroom`]):
+/// 0 for none.
+static HEADROOM: AtomicUsize = AtomicUsize::new(0);
+
+/// While the loading screen is in front (`on`), the workers leave `cores`
+/// of the fastest cores to the rest of the PC (the desktop, the mouse):
+/// each sets its own CPU sets before its next pipeline ([`apply_headroom`]),
+/// a soft affinity the system may still pass over. Off, they have every
+/// core again. Off unless `LARP_SPLASH_HEADROOM` asks (`crate::splash`);
+/// never a lower priority or an efficiency mode, which would slow the load
+/// as minimizing the screen does.
+pub(super) fn set_headroom(on: bool, cores: usize) {
+    let want = if on { cores } else { 0 };
+    if HEADROOM.swap(want, Ordering::Relaxed) != want {
+        tracing::info!(cores = want, "host pipeline workers: cores left to the PC while the loading screen is in front (0: every core is theirs again)");
+    }
+}
+
+/// One logical processor in the system's CPU sets (`GetSystemCpuSetInformation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CpuSet {
+    id: u32,
+    group: u16,
+    /// Its core in its group (`CoreIndex`): the same for a core's two threads.
+    core: u8,
+    /// `EfficiencyClass`: higher is faster (the performance cores of a hybrid processor).
+    class: u8,
+}
+
+/// The CPU sets in `bytes` as `GetSystemCpuSetInformation` writes them:
+/// records of their own size (`Size`, `Type`; for type 0, `Id` at 8,
+/// `Group` at 12, `CoreIndex` at 15, `EfficiencyClass` at 18). Pure.
+fn parse_cpu_sets(bytes: &[u8]) -> Vec<CpuSet> {
+    let u32_at = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let mut sets = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = u32_at(at) as usize;
+        if size < 8 || at + size > bytes.len() {
+            break;
+        }
+        if u32_at(at + 4) == 0 && size >= 19 {
+            sets.push(CpuSet {
+                id: u32_at(at + 8),
+                group: u16::from_le_bytes([bytes[at + 12], bytes[at + 13]]),
+                core: bytes[at + 15],
+                class: bytes[at + 18],
+            });
+        }
+        at += size;
+    }
+    sets
+}
+
+/// The CPU sets a worker keeps when it leaves `cores` cores to the rest of
+/// the PC: all but those of the last `cores` of the fastest cores (the
+/// highest efficiency class: the performance cores of a hybrid processor;
+/// any core of another), both threads of each. Never more than a quarter
+/// of the fastest cores nor an eighth of all of them, so the load is never
+/// slowed much and the workers keep most of the fastest: 2 on a 275HX
+/// (8P+16E), at most 1 on 8 to 15 cores, none on fewer. None when there is
+/// nothing to leave. Pure.
+fn headroom_sets(sets: &[CpuSet], cores: usize) -> Option<Vec<u32>> {
+    if cores == 0 {
+        return None;
+    }
+    let mut all: Vec<(u16, u8)> = sets.iter().map(|s| (s.group, s.core)).collect();
+    all.sort_unstable();
+    all.dedup();
+    let fastest = sets.iter().map(|s| s.class).max()?;
+    let mut fast: Vec<(u16, u8)> = sets.iter().filter(|s| s.class == fastest).map(|s| (s.group, s.core)).collect();
+    fast.sort_unstable();
+    fast.dedup();
+    let cores = cores.min(fast.len() / 4).min(all.len() / 8);
+    if cores == 0 || all.len() < cores + 2 {
+        return None;
+    }
+    let left: Vec<(u16, u8)> = fast.iter().rev().take(cores).copied().collect();
+    let keep: Vec<u32> = sets.iter().filter(|s| !left.contains(&(s.group, s.core))).map(|s| s.id).collect();
+    (!keep.is_empty()).then_some(keep)
+}
+
+/// The system's CPU sets, read once; none if they could not be.
+fn cpu_sets() -> Option<&'static [CpuSet]> {
+    static SETS: OnceLock<Option<Vec<CpuSet>>> = OnceLock::new();
+    SETS.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::GetSystemCpuSetInformation;
+        let mut length = 0u32;
+        // SAFETY: asks only for the length (no buffer).
+        unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut length, std::ptr::null_mut(), 0) };
+        if length == 0 || length > 1 << 20 {
+            return None;
+        }
+        // (In u64s: the records are aligned as the system wants them.)
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+        let mut written = 0u32;
+        // SAFETY: a buffer of at least `length` bytes, its length given.
+        let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), length, &mut written, std::ptr::null_mut(), 0) } != 0;
+        if !ok {
+            return None;
+        }
+        let bytes: Vec<u8> = buffer.iter().flat_map(|w| w.to_le_bytes()).take(written.min(length) as usize).collect();
+        let sets = parse_cpu_sets(&bytes);
+        tracing::info!(
+            sets = sets.len(),
+            classes = ?sets.iter().map(|s| s.class).collect::<BTreeSet<_>>(),
+            "host pipeline workers: the processor's CPU sets (for the cores left while the loading screen is in front)"
+        );
+        Some(sets)
+    })
+    .as_deref()
+}
+
+/// Sets the calling worker's CPU sets for `want` cores left (from
+/// [`HEADROOM`]) if it changed since `applied` (the count it had): all but
+/// the cores left ([`headroom_sets`]), or any core again. The count it has
+/// now.
+fn apply_headroom(applied: usize, want: usize) -> usize {
+    if want == applied {
+        return applied;
+    }
+    let ids = if want == 0 { Some(Vec::new()) } else { cpu_sets().and_then(|sets| headroom_sets(sets, want)) };
+    // Nothing to leave on this processor: as it is.
+    let Some(ids) = ids else { return want };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let list = if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() };
+    // SAFETY: our own thread's pseudo handle and a list of its length (none: any core).
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), list, ids.len() as u32) } != 0;
+    if !ok {
+        tracing::debug!(cores = want, "host pipeline workers: a worker's CPU sets were not set");
+    }
+    want
+}
+
 // Worker boosts: ported from larpcity ecbd66eb (GPL-3.0-or-later,
 // Dr.Jumbled), the boost part only (the warm manifest, the seeded catalog
 // and the root signature cache are left out).
@@ -2046,13 +2752,45 @@ fn worker_id(i: usize) -> u32 {
     u32::try_from(i + 1).unwrap_or(u32::MAX)
 }
 
+/// A worker's own priority for the pipeline it makes ([`own_priority`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnPriority {
+    /// One taken under the world's cap ([`world_cap`]).
+    Lowest,
+    BelowNormal,
+    /// While the title is held at its menu, if asked ([`raised_now`]).
+    Normal,
+}
+
+/// A worker's own priority: normal if raised ([`raised_now`]), the lowest
+/// for a pipeline taken under the world's cap, else below normal.
+fn own_priority(raised: bool, capped: bool) -> OwnPriority {
+    if raised {
+        OwnPriority::Normal
+    } else if capped {
+        OwnPriority::Lowest
+    } else {
+        OwnPriority::BelowNormal
+    }
+}
+
 /// Sets the calling worker's own priority: normal, or below normal.
 /// Whether it was set.
 fn set_own_thread_priority(normal: bool) -> bool {
+    set_own_thread_level(if normal { OwnPriority::Normal } else { OwnPriority::BelowNormal })
+}
+
+/// Sets the calling worker's own priority. Whether it was set.
+fn set_own_thread_level(level: OwnPriority) -> bool {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+        THREAD_PRIORITY_NORMAL,
     };
-    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    let priority = match level {
+        OwnPriority::Lowest => THREAD_PRIORITY_LOWEST,
+        OwnPriority::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
+        OwnPriority::Normal => THREAD_PRIORITY_NORMAL,
+    };
     // SAFETY: a plain call on our own thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
@@ -2136,7 +2874,7 @@ fn raise_marked(
 /// worker sets it again before its next pipeline. Waiters only raise; only
 /// the worker lowers itself. Its lock (`lock`) is taken only when
 /// `mark != BOOST_NONE`.
-fn after_made(lock: &Mutex<()>, mark: &AtomicU8, raised: Option<bool>) -> Option<bool> {
+fn after_made<T: Copy>(lock: &Mutex<()>, mark: &AtomicU8, raised: Option<T>) -> Option<T> {
     if mark.load(Ordering::SeqCst) == BOOST_NONE {
         return raised;
     }
@@ -2149,13 +2887,13 @@ fn after_made(lock: &Mutex<()>, mark: &AtomicU8, raised: Option<bool>) -> Option
 /// waiter raised it (`mark`): raised, it stays so until [`after_made`].
 /// The priority it knows then. Under its lock (`lock`) only to change it,
 /// so no waiter's raise falls between the look at the mark and the change.
-fn set_own_priority(
+fn set_own_priority<T: Copy + PartialEq>(
     lock: &Mutex<()>,
     mark: &AtomicU8,
-    raised: Option<bool>,
-    want: bool,
-    set: impl FnOnce(bool),
-) -> Option<bool> {
+    raised: Option<T>,
+    want: T,
+    set: impl FnOnce(T),
+) -> Option<T> {
     if raised == Some(want) {
         return raised;
     }
@@ -2252,6 +2990,8 @@ fn say_drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+            made_with_walks_first = WALKS_FIRST.load(Ordering::Relaxed),
+            queries_translated_by_title_threads = crate::shader_cache::QUERIES_ON_TITLE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
@@ -2344,6 +3084,90 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A CPU set record as `GetSystemCpuSetInformation` writes it (32 bytes).
+    fn cpu_set_record(id: u32, group: u16, logical: u8, core: u8, class: u8) -> Vec<u8> {
+        let mut r = vec![0u8; 32];
+        r[0..4].copy_from_slice(&32u32.to_le_bytes());
+        r[4..8].copy_from_slice(&0u32.to_le_bytes());
+        r[8..12].copy_from_slice(&id.to_le_bytes());
+        r[12..14].copy_from_slice(&group.to_le_bytes());
+        r[14] = logical;
+        r[15] = core;
+        r[18] = class;
+        r
+    }
+
+    /// A Core Ultra 9 275HX as the system lists it: 8 performance cores
+    /// (class 1, one thread each) then 16 efficiency cores (class 0).
+    fn arrow_lake() -> Vec<CpuSet> {
+        let mut bytes = Vec::new();
+        for i in 0..24u8 {
+            bytes.extend(cpu_set_record(256 + u32::from(i), 0, i, i, u8::from(i < 8)));
+        }
+        parse_cpu_sets(&bytes)
+    }
+
+    #[test]
+    fn the_cpu_sets_are_read_as_the_system_writes_them() {
+        let sets = arrow_lake();
+        assert_eq!(sets.len(), 24);
+        assert_eq!(sets[0], CpuSet { id: 256, group: 0, core: 0, class: 1 });
+        assert_eq!(sets[23], CpuSet { id: 279, group: 0, core: 23, class: 0 });
+        // A record of another type is passed over, a cut one ends the list.
+        let mut bytes = cpu_set_record(300, 0, 0, 0, 0);
+        bytes[4] = 1;
+        bytes.extend(cpu_set_record(301, 0, 1, 1, 0));
+        bytes.extend(&cpu_set_record(302, 0, 2, 2, 0)[..20]);
+        assert_eq!(parse_cpu_sets(&bytes).iter().map(|s| s.id).collect::<Vec<_>>(), [301]);
+        assert!(parse_cpu_sets(&[0u8; 7]).is_empty());
+        assert!(parse_cpu_sets(&[0u8; 64]).is_empty());
+    }
+
+    #[test]
+    fn the_workers_leave_the_last_performance_cores_and_keep_the_rest() {
+        let sets = arrow_lake();
+        // Two performance cores left: 22 of 24 kept, the efficiency cores all.
+        let keep = headroom_sets(&sets, 2).unwrap();
+        assert_eq!(keep.len(), 22);
+        assert!(!keep.contains(&(256 + 6)) && !keep.contains(&(256 + 7)));
+        assert!(keep.contains(&256) && keep.contains(&(256 + 5)) && keep.contains(&(256 + 8)) && keep.contains(&(256 + 23)));
+        // None asked: nothing to set.
+        assert_eq!(headroom_sets(&sets, 0), None);
+        // More asked: never more than a quarter of the performance cores
+        // (never all of them, never the efficiency cores alone).
+        assert_eq!(headroom_sets(&sets, 8).unwrap(), headroom_sets(&sets, 2).unwrap());
+        // A processor of one kind, 8 cores of two threads each: only the
+        // last core (an eighth of them), both its threads.
+        let processor = |cores: u8| {
+            let mut bytes = Vec::new();
+            for i in 0..cores * 2 {
+                bytes.extend(cpu_set_record(u32::from(i), 0, i, i / 2 * 2, 0));
+            }
+            parse_cpu_sets(&bytes)
+        };
+        assert_eq!(headroom_sets(&processor(8), 2).unwrap(), (0..14).collect::<Vec<u32>>());
+        // 16 such cores: the two last.
+        assert_eq!(headroom_sets(&processor(16), 2).unwrap(), (0..28).collect::<Vec<u32>>());
+        // 4 or 6 cores: none left (the load would be a third slower or more).
+        assert_eq!(headroom_sets(&processor(4), 2), None);
+        assert_eq!(headroom_sets(&processor(6), 2), None);
+        // A hybrid of 6 performance and 8 efficiency cores: one performance core.
+        let mut bytes = Vec::new();
+        for i in 0..14u8 {
+            bytes.extend(cpu_set_record(u32::from(i), 0, i, i, u8::from(i < 6)));
+        }
+        let keep = headroom_sets(&parse_cpu_sets(&bytes), 2).unwrap();
+        assert_eq!(keep.len(), 13);
+        assert!(!keep.contains(&5) && keep.contains(&4) && keep.contains(&13));
+        // Too few cores to leave any.
+        let mut bytes = Vec::new();
+        for i in 0..3u8 {
+            bytes.extend(cpu_set_record(u32::from(i), 0, i, i, 0));
+        }
+        assert_eq!(headroom_sets(&parse_cpu_sets(&bytes), 2), None);
+        assert_eq!(headroom_sets(&[], 2), None);
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
@@ -2535,6 +3359,58 @@ mod tests {
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
+    fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            ambient: OnceLock::new(),
+        })
+    }
+
+    /// What worker `worker` pops, by its shaders' names.
+    fn took(queue: &mut Queue, worker: usize) -> String {
+        let p = queue.pop(worker).expect("a pipeline queued");
+        p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    /// (larpcity/larp 1243a7b, #4434.)
+    #[test]
+    fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] = ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
+        for p in [&a1, &a2, &b1, &c1] {
+            queue.push(p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // One asked for by a draw goes first all the same.
+        let asked = of(&m1, &pe);
+        queue.push(&asked, REQUESTED);
+        assert_eq!(took(&mut queue, 2), "m1+pe");
+        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        assert_eq!(took(&mut queue, 1), "m3+pd");
+        // With none to pass to, the front one is made anyway.
+        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
+        queue.push(&e1, QUEUED);
+        queue.push(&e2, QUEUED);
+        assert_eq!(took(&mut queue, 0), "m4+pf");
+        assert_eq!(took(&mut queue, 1), "m4+pg");
+        assert!(queue.pop(2).is_none());
+        // A quad mask variant shares its base's mesh program, not its pixel one.
+        let quad = Pending::quad_of(&a1);
+        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
+        assert_eq!(base[0], variant[0]);
+        assert_ne!(base[1], variant[1]);
+    }
+
     #[test]
     fn queue_passes_over_one_a_title_thread_claimed() {
         let mut queue = Queue::new();
@@ -2543,6 +3419,193 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn a_walker_is_never_claimed_by_a_title_thread() {
+        let mut queue = Queue::new();
+        let w = pending("compute", "walker", 4);
+        let _ = w.walker.set(vec![0]);
+        assert!(w.walker() && w.queries_untranslated());
+        assert_eq!(queue.push(&w, REQUESTED), Some(true));
+        assert!(!claim(&w), "a title thread never makes a walker");
+        assert_eq!(w.queue_state.load(Ordering::Relaxed), REQUESTED);
+        // (a worker takes it, and is its maker)
+        assert_eq!(drained(&mut queue), ["walker"]);
+        assert_eq!(w.maker.load(Ordering::Relaxed), worker_id(0));
+    }
+
+    #[test]
+    fn a_program_without_a_walk_is_claimed_as_before() {
+        // (not looked at, and looked at: no walk)
+        let [unknown, plain] = [pending("compute", "unknown", 4), pending("vertex", "plain", 4)];
+        let _ = plain.walker.set(Vec::new());
+        for p in [&unknown, &plain] {
+            let mut queue = Queue::new();
+            queue.push(p, REQUESTED);
+            assert!(claim(p));
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+            assert!(drained(&mut queue).is_empty(), "passed over once claimed");
+        }
+        // (no container with a node test: no walker, rays or not; looked at by the claim)
+        assert_eq!(unknown.walker.get(), Some(&Vec::new()));
+        assert!(!unknown.walker() && !unknown.queries_untranslated());
+    }
+
+    /// A walker whose shaders are translated already (a pipeline made before and released,
+    /// another with its shaders) translates nothing when made: claimed and made as any other,
+    /// with its queries at once, not with its walks.
+    #[test]
+    fn a_walker_with_its_queries_translated_is_made_as_any_other() {
+        let mut queue = Queue::new();
+        let w = pending("compute", "translated", 4);
+        let _ = w.walker.set(vec![0]);
+        queue.push(&w, REQUESTED);
+        assert!(!claim(&w));
+        let _ = w.shaders[0].translated.set(None);
+        assert!(!w.queries_untranslated());
+        assert!(claim(&w));
+        assert_eq!(w.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(drained(&mut queue).is_empty());
+    }
+
+    /// The quad mask variant of a walker binds its pixel program's variant: untranslated
+    /// until that is made too. Its vertex stage binds the plain translation alone.
+    #[test]
+    fn a_quad_variant_of_a_walker_needs_its_variants_translation() {
+        let ps = pending("pixel", "ps", 4);
+        let variant = Arc::new(Pending::quad_of(&ps));
+        let _ = variant.walker.set(vec![0]);
+        let _ = ps.walker.set(vec![0]);
+        assert!(variant.queries_untranslated() && ps.queries_untranslated());
+        let _ = ps.shaders[0].translated.set(None);
+        assert!(!ps.queries_untranslated());
+        assert!(variant.queries_untranslated(), "its variant is not made yet");
+        assert!(!claim(&variant));
+        let _ = ps.shaders[0].quad.set(None);
+        assert!(!variant.queries_untranslated());
+
+        let vs = pending("vertex", "vs", 4);
+        let variant = Arc::new(Pending::quad_of(&vs));
+        let _ = variant.walker.set(vec![0]);
+        assert!(variant.queries_untranslated());
+        let _ = vs.shaders[0].translated.set(None);
+        assert!(!variant.queries_untranslated(), "a vertex stage has no variant");
+    }
+
+    /// A quad mask variant left to its base ([`BudgetedWait::SkipQuadVariant`]) takes no
+    /// walker's way (not even looked at): its draws take the base's pipeline, as before.
+    /// Any other pipeline not made does, if its queries are not translated.
+    #[test]
+    fn a_quad_variant_left_to_its_base_takes_no_walkers_way() {
+        fn not_asked() -> bool {
+            panic!("a variant left to its base is not looked at")
+        }
+        assert!(!walkers_way(BudgetedWait::SkipQuadVariant, not_asked));
+        for wait in [BudgetedWait::DefaultPath, BudgetedWait::Wait(Duration::from_millis(5))] {
+            assert!(walkers_way(wait, || true), "{wait:?}");
+            assert!(!walkers_way(wait, || false), "{wait:?}");
+        }
+    }
+
+    /// A twin made for the walks has its own translation made in the walks form, whatever
+    /// the pipeline: a vertex or mesh stage of a quad mask variant binds it too.
+    #[test]
+    fn the_walks_twin_is_translated_whole() {
+        for quad in [false, true] {
+            let done = std::cell::RefCell::new(Vec::new());
+            translate_twin(quad, || done.borrow_mut().push("plain"), || done.borrow_mut().push("quad"));
+            let expected: &[&str] = if quad { &["plain", "quad"] } else { &["plain"] };
+            assert_eq!(done.into_inner(), expected, "quad {quad}");
+        }
+    }
+
+    /// Option B unless `LARP_RT_WALKER_FIRST=1` asks for A.
+    #[test]
+    fn walks_first_only_if_asked() {
+        assert!(!parse_walks_first(None));
+        assert!(!parse_walks_first(Some("0")));
+        assert!(!parse_walks_first(Some("")));
+        assert!(!parse_walks_first(Some("yes")));
+        assert!(parse_walks_first(Some("1")));
+        assert!(parse_walks_first(Some(" 1 ")));
+    }
+
+    /// Option B (the default): a walker never takes its walks, so nothing of it is made on
+    /// the title's thread; it waits for its pipeline with the queries, and one made as none
+    /// is none, as before. Whether it walks is not even looked at.
+    #[test]
+    fn by_default_a_walker_waits_for_its_queries() {
+        fn not_asked() -> bool {
+            panic!("whether it walks is not looked at without LARP_RT_WALKER_FIRST")
+        }
+        fn never<'a>() -> Option<&'a u32> {
+            panic!("no walks form without LARP_RT_WALKER_FIRST")
+        }
+        assert!(!walks_taken(false, not_asked));
+        assert!(walks_taken(true, || true));
+        assert!(!walks_taken(true, || false));
+        let queries = 1u32;
+        assert_eq!(pick(None, || walks_taken(false, not_asked), never), Pick::Wait);
+        assert_eq!(pick::<u32>(Some(&None), || walks_taken(false, not_asked), never), Pick::Nothing);
+        assert_eq!(pick(Some(&Some(queries)), || walks_taken(false, not_asked), never), Pick::Use(&queries));
+    }
+
+    /// Option A (`LARP_RT_WALKER_FIRST=1`, where `walker` says true for a walker).
+    #[test]
+    fn a_walker_runs_with_its_walks_until_its_queries_are_made() {
+        let (queries, walks) = (1u32, 2u32);
+        fn never<'a>() -> Option<&'a u32> {
+            panic!("the walks are made only for a walker without its queries")
+        }
+        fn not_asked() -> bool {
+            panic!("whether it walks is asked only without its queries")
+        }
+        // Made with the queries: that one, walker or not, nothing else looked at.
+        assert_eq!(pick(Some(&Some(queries)), not_asked, never), Pick::Use(&queries));
+        // Being made: a walker runs with its walks, any other waits as before.
+        assert_eq!(pick(None, || true, || Some(&walks)), Pick::Use(&walks));
+        assert_eq!(pick(None, || false, never), Pick::Wait);
+        // Its walks not made: it waits (never claimed, [`claim`]).
+        assert_eq!(pick::<u32>(None, || true, || None), Pick::Wait);
+        // Its queries cannot be made: a walker keeps its walks, any other has none.
+        assert_eq!(pick(Some(&None), || true, || Some(&walks)), Pick::Use(&walks));
+        assert_eq!(pick::<u32>(Some(&None), || true, || None), Pick::Nothing);
+        assert_eq!(pick(Some(&None), || false, never), Pick::Nothing);
+        assert_eq!(Pick::Use(&walks).used(), Some(&walks));
+        assert_eq!(Pick::<'_, u32>::Wait.used(), None);
+        assert_eq!(Pick::<'_, u32>::Nothing.used(), None);
+    }
+
+    /// Without workers a pipeline is made where it is asked for, as before, unless it would
+    /// translate a walker's queries: those are made on a thread of their own.
+    #[test]
+    fn without_workers_a_walker_is_made_off_the_asking_thread() {
+        let here = std::thread::current().id();
+        let ran = Arc::new(Mutex::new(None));
+        let theirs = ran.clone();
+        make_off_title(false, move || *theirs.lock().unwrap() = Some(std::thread::current().id()));
+        assert_eq!(*ran.lock().unwrap(), Some(here), "made here before it returned");
+        let (tx, rx) = std::sync::mpsc::channel();
+        make_off_title(true, move || tx.send(std::thread::current().id()).unwrap());
+        let there = rx.recv_timeout(Duration::from_secs(30)).expect("made");
+        assert_ne!(there, here);
+    }
+
+    #[test]
+    fn a_walks_twin_is_one_per_shader_and_leaves_the_shader_untranslated() {
+        let p = pending("compute", "twinned", 6);
+        let s = &p.shaders[0];
+        // Without a walk: the shader itself.
+        assert!(Arc::ptr_eq(&twin_of(s, false), s));
+        let twin = twin_of(s, true);
+        assert!(!Arc::ptr_eq(&twin, s));
+        assert_eq!((twin.stage, twin.hash.as_str(), &twin.container), (s.stage, s.hash.as_str(), &s.container));
+        assert!(Arc::ptr_eq(&twin_of(s, true), &twin), "one for the run");
+        assert!(twin.translated.get().is_none() && twin.quad.get().is_none());
+        assert!(s.translated.get().is_none() && s.quad.get().is_none());
+        // (no walk where rays are off, as in these tests)
+        assert!(p.walking().is_empty());
     }
 
     #[test]
@@ -2591,6 +3654,81 @@ mod tests {
         assert!(long_in_play(Duration::from_secs(5), false));
         assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
         assert!(!long_in_play(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn world_cap_is_off_unless_set() {
+        assert_eq!(parse_world_cap(None, 32), None);
+        assert_eq!(parse_world_cap(Some(""), 32), None);
+        assert_eq!(parse_world_cap(Some(" 0 "), 32), None);
+        assert_eq!(parse_world_cap(Some("off"), 32), None);
+        assert_eq!(parse_world_cap(Some("nonsense"), 32), None);
+        assert_eq!(parse_world_cap(Some("ON"), 32), Some(3));
+        assert_eq!(parse_world_cap(Some("on"), 12), Some(2));
+        assert_eq!(parse_world_cap(Some("1"), 32), Some(1));
+        assert_eq!(parse_world_cap(Some("4"), 32), Some(4));
+        assert_eq!(parse_world_cap(Some("99"), 32), Some(32));
+    }
+
+    /// (The cap of MiniXS b33d725's `in_world_worker_cap` tests.)
+    #[test]
+    fn default_world_cap_is_a_sixth_of_the_logical_processors_one_to_three() {
+        assert_eq!(default_world_cap(1), 1);
+        assert_eq!(default_world_cap(8), 1);
+        assert_eq!(default_world_cap(11), 1);
+        assert_eq!(default_world_cap(12), 2);
+        assert_eq!(default_world_cap(18), 3);
+        assert_eq!(default_world_cap(32), 3);
+        assert_eq!(default_world_cap(64), 3);
+    }
+
+    #[test]
+    fn the_world_is_after_the_phases_and_not_while_held_or_at_them() {
+        assert!(in_world(false, false, true));
+        assert!(!in_world(false, false, false));
+        assert!(!in_world(true, false, true));
+        assert!(!in_world(false, true, true));
+    }
+
+    #[test]
+    fn world_cap_never_holds_back_what_a_draw_asked_for() {
+        let mut queue = Queue::new();
+        let [s1, s2, s3, asked] =
+            [pending("vertex", "s1", 10), pending("compute", "s2", 10), pending("vertex", "s3", 10), pending("vertex", "asked", 10)];
+        for p in [&s1, &s2, &s3] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        // Worker 0 takes one nothing asked for: the cap of 1 is full.
+        let (first, capped) = queue.pop_capped(0, Some(1)).expect("queued");
+        assert!(capped);
+        assert_eq!(first.shaders[0].hash, "s2");
+        assert!(queue.pop_capped(1, Some(1)).is_none(), "the cap is full");
+        // A draw asks: any worker takes it, cap or not, and not as capped.
+        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+        let (taken, capped) = queue.pop_capped(1, Some(1)).expect("asked for");
+        assert!(!capped);
+        assert_eq!(taken.shaders[0].hash, "asked");
+        // Worker 0 done: its place is free for the next.
+        assert!(queue.pop_capped(2, Some(1)).is_none(), "worker 0 still holds the place");
+        let (next, capped) = queue.pop_capped(0, Some(1)).expect("queued");
+        assert!(capped);
+        assert_eq!(next.shaders[0].hash, "s1");
+        // A worker leaving frees its place too.
+        queue.done(0);
+        assert_eq!(queue.capped, Vec::<usize>::new());
+        // No cap: as `pop`, nothing counted.
+        let (last, capped) = queue.pop_capped(3, None).expect("queued");
+        assert!(!capped);
+        assert_eq!(last.shaders[0].hash, "s3");
+        assert!(queue.capped.is_empty());
+    }
+
+    #[test]
+    fn a_worker_is_lowest_only_for_a_capped_pipeline_and_raised_wins() {
+        assert_eq!(own_priority(false, false), OwnPriority::BelowNormal);
+        assert_eq!(own_priority(false, true), OwnPriority::Lowest);
+        assert_eq!(own_priority(true, false), OwnPriority::Normal);
+        assert_eq!(own_priority(true, true), OwnPriority::Normal);
     }
 
     #[test]

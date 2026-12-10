@@ -42,7 +42,8 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 2. Edit any key or sensitivity value and restart the game.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-To replace in-game Xbox controller icons with PC Keyboard key caps, set in `Larp\bin\launch.ps1`:
+With `LARP_PROMPTS=auto` (the default) the prompts follow the device you touch last, the ones already on screen included: key caps after a key, a mouse click or a deliberate move of a physical mouse (in menus too; motion a remapper or Steam Input injects does not count); PlayStation symbols after a DualSense/DS4 (USB or Bluetooth); Xbox pictures after another pad. System shortcuts (Alt+Tab, Win+G) and F6, `[` and `]` do not switch.
+To always show PC Keyboard key caps instead, set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```

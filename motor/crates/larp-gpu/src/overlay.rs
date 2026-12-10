@@ -179,6 +179,58 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
+/// The widest a notice of ours is ([`notice_at_top`]), in columns.
+const NOTICE_COLUMNS: u16 = 76;
+
+/// The panel of a notice: `lines`, the first as its title, each cut at
+/// [`NOTICE_COLUMNS`] less the margin of a column on each side.
+fn notice_panel(lines: &[&str]) -> Panel {
+    let most = usize::from(NOTICE_COLUMNS) - 2;
+    let cut = |line: &str| -> String {
+        let mut width = 0;
+        line.chars()
+            .take_while(|c| {
+                width += larp_core::i18n::char_width(*c);
+                width <= most
+            })
+            .collect()
+    };
+    let rows: Vec<Row> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| Row {
+            band: if i == 0 { Band::Title } else { Band::Plain },
+            spans: vec![Span { column: 1, text: cut(line), tone: if i == 0 { Tone::Heading } else { Tone::Text } }],
+        })
+        .collect();
+    let widest = rows.iter().flat_map(|r| &r.spans).map(|s| larp_core::i18n::display_width(&s.text)).max().unwrap_or(0);
+    Panel { columns: (widest as u16).saturating_add(2).min(NOTICE_COLUMNS), rows }
+}
+
+/// FAVELA (10/12/2026): a notice of ours over the game, in the middle of
+/// the top, for `for_ms`; then taken away unless another panel was shown
+/// there since (the pipelines' progress shares the place). The pause
+/// menu's "Sair do jogo" asks for its confirmation with it.
+pub fn notice_at_top(lines: &[&str], for_ms: u64) {
+    let panel = notice_panel(lines);
+    let slot = &SLOTS[Place::Top as usize];
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        slot.shown.store(true, Ordering::Release);
+        SHOWN.store(true, Ordering::Release);
+    }
+    let _ = std::thread::Builder::new().name("favela-notice".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(for_ms));
+        // (The panel's lock first, as `put` takes them.)
+        let panel = SLOTS[Place::Top as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+        if panel.as_ref().is_some_and(|(n, _)| *n == number) {
+            take_away(Place::Top);
+        }
+    });
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
@@ -823,6 +875,21 @@ mod tests {
                 ],
             }],
         }
+    }
+
+    #[test]
+    fn a_notice_is_its_lines_the_first_a_title_and_never_too_wide() {
+        let panel = notice_panel(&["Sair do jogo", "Escolha de novo em até 5 s."]);
+        assert_eq!(panel.rows.len(), 2);
+        assert_eq!(panel.rows[0].band, Band::Title);
+        assert_eq!(panel.rows[1].band, Band::Plain);
+        assert_eq!(panel.rows[1].spans[0].text, "Escolha de novo em até 5 s.");
+        assert_eq!(panel.columns, 27 + 2, "the widest line and a column on each side");
+        let long = "x".repeat(200);
+        let panel = notice_panel(&[&long]);
+        assert_eq!(panel.columns, NOTICE_COLUMNS);
+        assert_eq!(panel.rows[0].spans[0].text.len(), usize::from(NOTICE_COLUMNS) - 2);
+        assert_eq!(notice_panel(&[]).rows.len(), 0);
     }
 
     #[test]

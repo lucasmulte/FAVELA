@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use crate::gfx10::{Fields, NULL, Operand, Sdwa, Valu};
 use crate::ir::{EXEC, Exit, Inst, Program, VCC};
 
-/// Lanes of a wave (the sites are read for wave32).
+/// Lanes of a wave (a wave64 program's runs keep its lanes from 32 on out of EXEC:
+/// [`Machine::wave64`]).
 pub(super) const LANES: usize = 32;
 
 /// A dword with its mark.
@@ -50,6 +51,10 @@ pub(super) struct Machine {
     pub scc: Word,
     pub v: Vec<[Word; LANES]>,
     lds: HashMap<u32, Word>,
+    /// A wave64 program's machine: still [`LANES`] lanes, the others (32 to 63) never in EXEC.
+    /// EXEC is the pair from `s[EXEC]` on, its high dword held at a known 0 ([`Machine::of`]);
+    /// a run that would set a lane there stops. Lane masks are pairs, a compare's high dword 0.
+    pub wave64: bool,
 }
 
 fn float(v: u32) -> f32 {
@@ -57,13 +62,35 @@ fn float(v: u32) -> f32 {
 }
 
 impl Machine {
+    /// A wave32 program's machine.
+    #[allow(dead_code)]
     pub(super) fn new() -> Self {
+        Self::of(false)
+    }
+
+    /// The machine of a wave32 or a wave64 program.
+    pub(super) fn of(wave64: bool) -> Self {
         let unknown = Word { v: 0x5A5A_5A5A, mark: TITLE };
-        Machine { s: vec![unknown; 256], scc: unknown, v: vec![[unknown; LANES]; 256], lds: HashMap::new() }
+        let mut m = Machine { s: vec![unknown; 256], scc: unknown, v: vec![[unknown; LANES]; 256], lds: HashMap::new(), wave64 };
+        if wave64 {
+            m.s[usize::from(EXEC) + 1] = word(0);
+        }
+        m
     }
 
     pub(super) fn exec(&self) -> u32 {
         self.s[usize::from(EXEC)].v
+    }
+
+    /// The lane mask from `s[r]` on as a test for no lane reads it: its dword, or both dwords
+    /// of a wave64 program's pair OR'd together, with their marks.
+    fn any(&self, r: u8) -> Word {
+        let lo = self.s[usize::from(r)];
+        if !self.wave64 {
+            return lo;
+        }
+        let hi = self.s[usize::from(r) + 1];
+        Word { v: lo.v | hi.v, mark: lo.mark | hi.mark }
     }
 
     fn special(&self, code: u8) -> Word {
@@ -80,8 +107,8 @@ impl Machine {
             246 => word(4f32.to_bits()),
             247 => word((-4f32).to_bits()),
             248 => word(0x3E22_F983),
-            251 => empty(self.s[usize::from(VCC)]),
-            252 => empty(self.s[usize::from(EXEC)]),
+            251 => empty(self.any(VCC)),
+            252 => empty(self.any(EXEC)),
             253 => self.scc,
             _ => Word { v: 0, mark: TITLE },
         }
@@ -192,10 +219,10 @@ impl Machine {
                     let (w, want) = match last {
                         "s_cbranch_scc0" => (self.scc, false),
                         "s_cbranch_scc1" => (self.scc, true),
-                        "s_cbranch_vccz" => (self.s[usize::from(VCC)], false),
-                        "s_cbranch_vccnz" => (self.s[usize::from(VCC)], true),
-                        "s_cbranch_execz" => (self.s[usize::from(EXEC)], false),
-                        "s_cbranch_execnz" => (self.s[usize::from(EXEC)], true),
+                        "s_cbranch_vccz" => (self.any(VCC), false),
+                        "s_cbranch_vccnz" => (self.any(VCC), true),
+                        "s_cbranch_execz" => (self.any(EXEC), false),
+                        "s_cbranch_execnz" => (self.any(EXEC), true),
                         _ => return Err(Stop { why: format!("a branch {last}"), at }),
                     };
                     if w.mark & TITLE != 0 {
@@ -217,7 +244,14 @@ impl Machine {
         let name = inst.name();
         let at = |what: &str| format!("{what} at {:#x} ({name})", inst.machine.offset);
         let ended = |m: &Self| {
-            if m.s[usize::from(EXEC)].mark & TITLE != 0 { Err(at("EXEC from a value of the title")) } else { Ok(()) }
+            let high = if m.wave64 { m.s[usize::from(EXEC) + 1] } else { word(0) };
+            if (m.s[usize::from(EXEC)].mark | high.mark) & TITLE != 0 {
+                Err(at("EXEC from a value of the title"))
+            } else if high != word(0) {
+                Err(at("EXEC with lanes past the 32 the machine runs"))
+            } else {
+                Ok(())
+            }
         };
         match &inst.fields {
             Fields::Sopp { .. } => {
@@ -442,6 +476,35 @@ impl Machine {
             self.scc = Word { v: u32::from(v != 0), mark: w.mark };
             return Some(());
         }
+        // The same of a wave64 program's EXEC pair: each dword from its own (the source read
+        // before anything is written, as it may be the destination).
+        if self.wave64
+            && let Some(op) = name.strip_suffix("_saveexec_b64").or_else(|| name.strip_suffix("_wrexec_b64"))
+        {
+            let f: fn(u32, u32) -> u32 = match op {
+                "s_and" => |a, e| a & e,
+                "s_or" => |a, e| a | e,
+                "s_xor" => |a, e| a ^ e,
+                "s_andn2" => |a, e| a & !e,
+                "s_andn1" => |a, e| !a & e,
+                "s_orn2" => |a, e| a | !e,
+                "s_orn1" => |a, e| !a | e,
+                _ => return None,
+            };
+            let (s, d) = (src.first()?, dst?);
+            let old = [self.s[usize::from(EXEC)], self.s[usize::from(EXEC) + 1]];
+            let new = [0, 1].map(|k| {
+                let a = self.read(s, 0, k);
+                Word { v: f(a.v, old[usize::from(k)].v), mark: a.mark | old[usize::from(k)].mark }
+            });
+            let kept = if name.ends_with("_wrexec_b64") { new } else { old };
+            self.set_s(d, 0, kept[0]);
+            self.set_s(d, 1, kept[1]);
+            self.s[usize::from(EXEC)] = new[0];
+            self.s[usize::from(EXEC) + 1] = new[1];
+            self.scc = Word { v: u32::from(new[0].v | new[1].v != 0), mark: new[0].mark | new[1].mark };
+            return Some(());
+        }
         // Compares.
         let cmp = |op: &str, a: u32, b: u32| -> Option<bool> {
             let (x, y) = (a as i32, b as i32);
@@ -481,6 +544,59 @@ impl Machine {
             return Some(());
         }
         // 64-bit forms.
+        if self.wave64 {
+            // (a wave64 program's lane masks: each dword of a bitwise result with the marks of
+            // its own dwords, so that an unknown high dword leaves the low one known; and a
+            // known 0 makes the dword of an AND, or of an ANDN2 as its first operand, a known 0
+            // whatever the other holds: `s_and_b64 exec, exec, s[a:a+1]` keeps EXEC's high
+            // dword 0 with `s[a+1]` unknown)
+            let f: Option<fn(u32, u32) -> u32> = match name {
+                "s_mov_b64" => Some(|a, _| a),
+                "s_not_b64" => Some(|a, _| !a),
+                "s_and_b64" => Some(|a, b| a & b),
+                "s_or_b64" => Some(|a, b| a | b),
+                "s_xor_b64" => Some(|a, b| a ^ b),
+                "s_andn2_b64" => Some(|a, b| a & !b),
+                "s_orn2_b64" => Some(|a, b| a | !b),
+                "s_nand_b64" => Some(|a, b| !(a & b)),
+                "s_nor_b64" => Some(|a, b| !(a | b)),
+                "s_xnor_b64" => Some(|a, b| !(a ^ b)),
+                _ => None,
+            };
+            if let Some(f) = f {
+                let one = matches!(name, "s_mov_b64" | "s_not_b64");
+                let (a, b) = (src.first()?, if one { None } else { Some(src.get(1)?) });
+                let r = [0, 1].map(|k| {
+                    let (x, y) = (self.read(a, 0, k), b.map_or(Word::default(), |b| self.read(b, 0, k)));
+                    let zero = match name {
+                        "s_and_b64" => x == word(0) || y == word(0),
+                        "s_andn2_b64" => x == word(0),
+                        _ => false,
+                    };
+                    if zero {
+                        return word(0);
+                    }
+                    Word { v: f(x.v, y.v), mark: x.mark | y.mark }
+                });
+                self.set_s(dst?, 0, r[0]);
+                self.set_s(dst?, 1, r[1]);
+                if name != "s_mov_b64" {
+                    self.scc = Word { v: u32::from(r[0].v | r[1].v != 0), mark: r[0].mark | r[1].mark };
+                }
+                return Some(());
+            }
+            // (a count of a mask's lanes, or its first lane)
+            if matches!(name, "s_bcnt1_i32_b64" | "s_ff1_i32_b64") {
+                let (x, mx) = self.wide(src.first()?, 0);
+                if name == "s_bcnt1_i32_b64" {
+                    self.set_s(dst?, 0, Word { v: x.count_ones(), mark: mx });
+                    self.scc = Word { v: u32::from(x != 0), mark: mx };
+                } else {
+                    self.set_s(dst?, 0, Word { v: if x == 0 { u32::MAX } else { x.trailing_zeros() }, mark: mx });
+                }
+                return Some(());
+            }
+        }
         let (x, mx) = self.wide(src.first()?, 0);
         let (v, scc, mark) = match name {
             "s_mov_b64" => (x, false, mx),
@@ -528,7 +644,12 @@ impl Machine {
                 if l.mark & TITLE != 0 {
                     return None;
                 }
-                let lane = l.v as usize & 31;
+                // (a wave64 program's lanes from 32 on are not the machine's)
+                let lane = match self.wave64 {
+                    false => l.v as usize & 31,
+                    true if l.v & 63 < 32 => (l.v & 31) as usize,
+                    true => return None,
+                };
                 match *f.dst.as_ref()? {
                     Operand::Vector { reg, .. } if name == "v_writelane_b32" => {
                         self.v[usize::from(reg)][lane] = self.read(&f.src[0], 0, 0);
@@ -554,10 +675,18 @@ impl Machine {
                 w.v |= u32::from(c) << lane;
                 w.mark |= m;
             }
+            // (a mask pair's high dword: lanes 32 to 63, never in EXEC, are 0 in it)
+            let pair = f.dst.as_ref().is_some_and(|d| dwords(d) == 2);
             if x {
                 self.s[usize::from(EXEC)] = w;
+                if pair {
+                    self.s[usize::from(EXEC) + 1] = word(0);
+                }
             } else {
                 self.set_s(f.dst.as_ref()?, 0, w);
+                if pair {
+                    self.set_s(f.dst.as_ref()?, 1, word(0));
+                }
             }
             return Some(());
         }
@@ -577,6 +706,9 @@ impl Machine {
         }
         if let Some(c) = &f.carry {
             self.set_s(c, 0, carry);
+            if matches!(c, Operand::Scalar { dwords: 2, .. }) {
+                self.set_s(c, 1, word(0));
+            }
         }
         Some(())
     }

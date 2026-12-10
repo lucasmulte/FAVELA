@@ -1244,15 +1244,26 @@ impl Module {
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
                         let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
+                        // A signaling NaN's bits stay an integer bitcast: a float
+                        // constant of them may come out quieted (larpcity/larp
+                        // c63f598, #3883; the 16-bit form is ours).
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                                Some(self.f32(bits as u32))
+                                let b32 = bits as u32;
+                                if b32 & 0x7fc0_0000 == 0x7f80_0000 && b32 & 0x003f_ffff != 0 {
+                                    return None;
+                                }
+                                Some(self.f32(b32))
                             }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
                             }
                             Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
-                                Some(self.f16(bits as u16))
+                                let b16 = bits as u16;
+                                if b16 & 0x7e00 == 0x7c00 && b16 & 0x01ff != 0 {
+                                    return None;
+                                }
+                                Some(self.f16(b16))
                             }
                             Const::Half(bits) if self.int_bits(ty) == Some(16) => {
                                 Some(self.int_const(ty, i64::from(bits as i16)))
@@ -4441,5 +4452,39 @@ mod tests {
             })
             .collect();
         assert_eq!(m.int_k(sink_b_args[1]), Some((1, 0)));
+    }
+
+    /// A bitcast of an integer constant with a signaling NaN's bits stays an
+    /// instruction (larpcity/larp c63f598, #3883; the 16-bit form is ours); other
+    /// bits, a quiet NaN's and infinity's among them, fold to a float constant.
+    #[test]
+    fn bitcast_of_a_signaling_nan_constant_is_not_folded() {
+        let mut m = Module::default();
+        let i16_ty = m.int(16);
+        let (f32_ty, f16_ty) = (m.float(), m.half());
+        let b0 = m.new_block();
+        let fold = |m: &mut Module, x: V, ty: Ty| {
+            let V::Inst(i) = m.cast(b0, Cast::Bitcast, x, ty) else { unreachable!() };
+            let mut changed = false;
+            m.simplify(i, &mut changed)
+        };
+        for bits in [0x7f80_0001u32, 0x7fbf_ffff, 0xff80_0001] {
+            let x = m.i32(bits);
+            assert_eq!(fold(&mut m, x, f32_ty), None, "{bits:#x}");
+        }
+        for bits in [0x7fc0_0001u32, 0x7f80_0000, 0x3f80_0000, 0] {
+            let x = m.i32(bits);
+            let want = m.f32(bits);
+            assert_eq!(fold(&mut m, x, f32_ty), Some(want), "{bits:#x}");
+        }
+        for bits in [0x7c01u16, 0x7dff, 0xfc01] {
+            let x = m.int_const(i16_ty, i64::from(bits as i16));
+            assert_eq!(fold(&mut m, x, f16_ty), None, "{bits:#x}");
+        }
+        for bits in [0x7e01u16, 0x7c00, 0x3c00] {
+            let x = m.int_const(i16_ty, i64::from(bits as i16));
+            let want = m.f16(bits);
+            assert_eq!(fold(&mut m, x, f16_ty), Some(want), "{bits:#x}");
+        }
     }
 }

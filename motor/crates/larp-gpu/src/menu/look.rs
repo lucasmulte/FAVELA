@@ -13,7 +13,7 @@ use egui::{
     pos2, vec2,
 };
 
-use super::{Hint, ICONS, Icon, Screen, Shown, Toast};
+use super::{Hint, ICON_STAND_IN, ICONS, Icon, Screen, Shown, Toast};
 use crate::overlay::Tone;
 
 /// The kit's colours.
@@ -111,7 +111,10 @@ impl Art {
             LOGO => "logo-menu.png",
             icon => ICONS[icon - FIRST_ICON],
         };
-        let pictures = std::array::from_fn(|at| dir.and_then(|d| file(&d.join(name(at)))).and_then(png));
+        // (An icon the kit does not have: its stand-in's file.)
+        let stand_in = |at: usize| ICON_STAND_IN.iter().find(|(i, _)| icon(*i) == at).map(|(_, name)| *name);
+        let read = |d: &Path, at: usize| file(&d.join(name(at))).or_else(|| stand_in(at).and_then(|n| file(&d.join(n))));
+        let pictures = std::array::from_fn(|at| dir.and_then(|d| read(d, at)).and_then(png));
         Art { types, pictures }
     }
 
@@ -371,6 +374,8 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
     // The tab's options, rolling with the chosen one, which shows what it
     // does, how it stands and when a change takes effect.
     const GAP: f32 = 6.0;
+    // (A group's name over its lines: lower than a line.)
+    const HEADER: f32 = 28.0;
     let list = Rect::from_min_max(pos2(body.min.x + side + 18.0, body.min.y), body.max);
     let wide = list.width() - 12.0;
     let chosen = screen.lines.get(screen.at).map(|line| {
@@ -380,8 +385,20 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
         [part(&line.about, 14.0, colour::TEXT_2), part(&line.status, 14.0, colour::FOCUS), part(&line.seal, 13.0, of(line.tone))]
     });
     let more: f32 = chosen.iter().flatten().flatten().map(|g| g.size().y + 4.0).sum();
-    let heights: Vec<f32> =
-        (0..screen.lines.len()).map(|at| if at == screen.at && more > 0.0 { 46.0 + more } else { 40.0 }).collect();
+    let heights: Vec<f32> = screen
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(at, line)| {
+            if line.header {
+                HEADER
+            } else if at == screen.at && more > 0.0 {
+                46.0 + more
+            } else {
+                40.0
+            }
+        })
+        .collect();
     let first = first_shown(&heights, GAP, screen.at, list.height());
     let mut y = list.min.y;
     let mut last = first;
@@ -391,6 +408,12 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
             break;
         }
         last = at + 1;
+        if line.header {
+            // A group's name: in the kit's amber, no box, never chosen.
+            p.text(pos2(row.min.x + 6.0, row.max.y - 9.0), Align2::LEFT_CENTER, &line.label, text(15.0), colour::AMBER);
+            y += heights[at] + GAP;
+            continue;
+        }
         let here = at == screen.at;
         p.rect_filled(row, ROUND, if here { colour::SURFACE } else { colour::SURFACE.gamma_multiply(0.45) });
         if here {

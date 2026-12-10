@@ -48,6 +48,22 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether a fixed-function call of the title's (topology, viewports,
+/// scissors, blend factor, stencil ref, depth bounds) that sets what the host
+/// list already has is skipped (larpcity/larp 54bf91a, #1557).
+#[inline]
+pub(crate) fn opt_fixed_state_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_FIXED_STATE_DEDUP", "fixed-function state dedup")
+}
+
+/// Whether to install the title's native fence wait detour on supported
+/// builds (larpcity/larp 25234f6, #4477).
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
+}
+
 /// FAVELA: unlike the flags above this one is OFF unless asked for
 /// (`LARP_OPT_SKIP_UNTOUCHED_LISTS=1`): a list left out of its submission
 /// that held work the layer did not note would lose that work.

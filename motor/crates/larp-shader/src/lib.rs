@@ -128,6 +128,7 @@ pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/opt/opt_tests.rs"),
         include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/defrag_tests.rs"),
         include_str!("emit/float_forms_tests.rs"),
         include_str!("emit/opt_validate.rs"),
         include_str!("resource/movrel_tests.rs"),

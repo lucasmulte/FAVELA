@@ -4,11 +4,15 @@
 //! into it with nothing pressed.
 //!
 //! When: A is held for [`HOLD`] on the pads the title sees, only while
-//! - the opening is over: an opening scene (one the title's own
-//!   `-skipToIIS` plays through, bit 0 of the scene's byte +0x7c) has played
-//!   and none has for [`QUIET`] (`scene_update`, from the title's scene
-//!   playback update, hooked in `apps/larp`). The opening is never cut: a
-//!   press while it plays could skip it;
+//! - the game's own picture has been up for [`SETTLE`] (its window in front,
+//!   our loading screen gone): its start screen has come;
+//! - no opening scene plays: none (one the title's own `-skipToIIS` plays
+//!   through, bit 0 of the scene's byte +0x7c) has updated for [`QUIET`]
+//!   (`scene_update`, from the title's scene playback update, hooked in
+//!   `apps/larp`). The opening is never cut: a press while it plays could
+//!   skip it. In this title the start screen comes BEFORE the opening (the
+//!   opening plays after the press, then a loading screen): waiting for the
+//!   opening first, as this did until 09/12, never pressed at all;
 //! - the start has not been taken: the title has not begun to build its
 //!   render phases (`start_taken`, from `frame_render_phases_create`, which
 //!   follows the start press) and no game tick has run (`in_game`);
@@ -16,14 +20,19 @@
 //!   hold the input, the game's window is in front, and the player has
 //!   pressed nothing for [`PLAYER_QUIET`]; a player who presses anything once
 //!   the opening is over is left to it for the rest of the run;
-//! - at most [`MOST`] presses, [`RETRY`] apart: one the title missed while
-//!   its screen was still coming up is pressed again, long after (the start
-//!   screen goes to a loading screen for some 10 s before the render phases
-//!   are built, measured 09/12, so a second press never lands on a menu).
+//! - at most [`MOST`] presses, [`RETRY`] apart, and none once an opening
+//!   scene has played after a press of ours (the press was taken; a pause
+//!   between two scenes of the opening is no start screen): a second press is
+//!   only for a first one the title missed while its screen was still coming
+//!   up, and comes long after (the way from the start screen to the render
+//!   phases took some 39 s on 09/12's log).
 //!
-//! The opening's quiet is counted only while the window is in front: a title
-//! held back (minimized, another window in front) is not taken for one whose
-//! opening is over.
+//! "In front" here means a window of the game is up on the screen, in
+//! front or behind another program's window, but not minimized (09/12: the
+//! press goes to the title's own pads only, and a player who looked at
+//! another window while the game loaded was left at the start screen). The
+//! opening's quiet is counted only while it is up: a minimized title is held
+//! back and not taken for one whose opening is over.
 //!
 //! Without the scene hook (another build of the title) nothing is pressed:
 //! the start screen cannot be told from the opening then.
@@ -38,13 +47,18 @@ use std::time::{Duration, Instant};
 
 /// How long each press is held.
 pub(super) const HOLD: Duration = Duration::from_millis(150);
-/// No opening scene for this long: the opening is over.
+/// No opening scene for this long: none plays now.
 pub(super) const QUIET: Duration = Duration::from_secs(2);
+/// The game's picture up (window in front, input not held) for this long:
+/// its start screen has come up and can take a press.
+pub(super) const SETTLE: Duration = Duration::from_secs(5);
 /// The player pressed nothing for this long.
 pub(super) const PLAYER_QUIET: Duration = Duration::from_secs(3);
 /// Between two presses: longer than the start screen's way to the render
-/// phases (a loading screen, some 10 s on 09/12's log).
-pub(super) const RETRY: Duration = Duration::from_secs(20);
+/// phases (the input free at 07:50:06.7, render phases at 07:50:45.8 in the
+/// log of 09/12 08:44, some 39 s), so a second press is only for a first one
+/// the title missed. An opening scene after a press of ours ends it all.
+pub(super) const RETRY: Duration = Duration::from_secs(45);
 /// Presses at most, per run.
 pub(super) const MOST: u32 = 2;
 
@@ -53,6 +67,9 @@ pub(super) const MOST: u32 = 2;
 pub(super) struct Seen {
     /// Since the last opening scene's update; `None`: none yet.
     pub(super) scene_ago: Option<Duration>,
+    /// Since the game's picture came up with the input free (window in front,
+    /// no menu, no loading screen of ours); `None`: not up now.
+    pub(super) ready_ago: Option<Duration>,
     /// The start was taken (render phases begun) or the game ticks.
     pub(super) started: bool,
     /// The F10 menu is open, or our loading screen holds the input.
@@ -61,6 +78,8 @@ pub(super) struct Seen {
     pub(super) player_ago: Option<Duration>,
     /// Presses made.
     pub(super) presses: u32,
+    /// An opening scene played after a press of ours: the press was taken.
+    pub(super) answered: bool,
     /// Since the last press began; `None`: none yet.
     pub(super) press_ago: Option<Duration>,
 }
@@ -87,13 +106,14 @@ pub(super) fn decide(s: Seen) -> Act {
     if s.press_ago.is_some_and(|ago| ago < HOLD) {
         return if s.held { Act::Wait } else { Act::Hold };
     }
-    if s.presses >= MOST {
+    if s.answered || s.presses >= MOST {
         return Act::Done;
     }
-    let opening_over = s.scene_ago.is_some_and(|ago| ago >= QUIET);
+    let settled = s.ready_ago.is_some_and(|ago| ago >= SETTLE);
+    let opening_plays = s.scene_ago.is_some_and(|ago| ago < QUIET);
     let player_away = s.player_ago.is_none_or(|ago| ago >= PLAYER_QUIET);
     let rested = s.press_ago.is_none_or(|ago| ago >= RETRY);
-    if opening_over && player_away && rested && !s.held { Act::Press } else { Act::Wait }
+    if settled && !opening_plays && player_away && rested && !s.held { Act::Press } else { Act::Wait }
 }
 
 /// Whether `LARP_AUTO_START=1`, read once.
@@ -101,6 +121,13 @@ fn asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("LARP_AUTO_START").is_some_and(|v| v == "1");
+        if on && SCENES_HOOKED.load(Ordering::Relaxed) {
+            tracing::info!(
+                settle_s = SETTLE.as_secs(),
+                most = MOST,
+                "LARP_AUTO_START: on: A at the start screen once the game's picture is up and no opening scene plays"
+            );
+        }
         if on && !SCENES_HOOKED.load(Ordering::Relaxed) {
             tracing::warn!(
                 "LARP_AUTO_START=1: the title's scene playback is not hooked for this build: the start screen cannot be told from the opening, and nothing is pressed"
@@ -112,6 +139,9 @@ fn asked() -> bool {
 
 /// The scene playback update is hooked (`apps/larp`).
 static SCENES_HOOKED: AtomicBool = AtomicBool::new(false);
+/// Polls with the game's picture up and nothing pressed yet (some 8 ms
+/// apart): for the one "why" line.
+static STARTED_POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The start was taken or the game ticks: nothing more, ever.
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Nothing more this run (started, the presses made, or the player took
@@ -120,12 +150,30 @@ static DONE: AtomicBool = AtomicBool::new(false);
 
 struct State {
     scene_at: Option<Instant>,
+    /// When the game's picture came up with the input free (reset when the
+    /// window goes back or the input is held).
+    ready_at: Option<Instant>,
+    /// An opening scene played after a press of ours.
+    answered: bool,
+    /// The player pressed at the last poll (a press counts when it begins).
+    player_was: bool,
+    /// The reason for waiting was said once.
+    told_wait: bool,
     player_at: Option<Instant>,
     press_at: Option<Instant>,
     presses: u32,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { scene_at: None, player_at: None, press_at: None, presses: 0 });
+static STATE: Mutex<State> = Mutex::new(State {
+    scene_at: None,
+    ready_at: None,
+    answered: false,
+    player_was: false,
+    told_wait: false,
+    player_at: None,
+    press_at: None,
+    presses: 0,
+});
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -141,7 +189,17 @@ pub fn scenes_hooked() {
 /// plays: one lock only for an opening scene.
 pub fn scene_update(opening: bool) {
     if opening && !STARTED.load(Ordering::Relaxed) {
-        state().scene_at = Some(Instant::now());
+        let mut s = state();
+        if s.scene_at.is_none() {
+            tracing::info!(after_press = s.press_at.is_some(), "LARP_AUTO_START: the first opening scene plays");
+        }
+        s.scene_at = Some(Instant::now());
+        // Here, not by comparing times: the window-behind rule below moves
+        // `scene_at`. An opening scene after our press: the press was taken.
+        if s.press_at.is_some() && !s.answered {
+            s.answered = true;
+            tracing::info!(presses = s.presses, "LARP_AUTO_START: the opening began after the press; nothing more is pressed");
+        }
     }
 }
 
@@ -169,7 +227,7 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
     if DONE.load(Ordering::Relaxed) || !asked() || !SCENES_HOOKED.load(Ordering::Relaxed) {
         return 0;
     }
-    let held = !front || crate::settings::is_open() || larp_gpu::pipeline::holding_input();
+    let held = !front || crate::settings::is_open() || larp_gpu::pipeline::holding_input() || larp_gpu::splash::covering();
     let now = Instant::now();
     let mut s = state();
     // The window not in front: the title may be held back mid-opening, so
@@ -177,9 +235,23 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
     if !front && s.scene_at.is_some() {
         s.scene_at = Some(now);
     }
+    // The game's picture with the input free: counted from when it came up.
+    if held {
+        s.ready_at = None;
+    } else if s.ready_at.is_none() {
+        s.ready_at = Some(now);
+    }
+    // A press counts when it begins: a key held (or held by another
+    // program) is one press, not one at every poll.
+    let player_began = player && !s.player_was;
+    s.player_was = player;
+    let player = player_began;
     if player {
-        // Once the opening is over, a player who presses is left to it.
-        if s.scene_at.is_some_and(|at| now - at >= QUIET) && s.press_at.is_none_or(|at| now - at >= HOLD) {
+        // Once the start screen has settled (no opening scene playing), a
+        // player who presses is left to it.
+        let settled = s.ready_at.is_some_and(|at| now - at >= SETTLE);
+        let opening_plays = s.scene_at.is_some_and(|at| now - at < QUIET);
+        if settled && !opening_plays && s.press_at.is_none_or(|at| now - at >= HOLD) {
             DONE.store(true, Ordering::Relaxed);
             tracing::info!("LARP_AUTO_START: the player pressed at the start screen; left to them");
             return 0;
@@ -188,12 +260,33 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
     }
     let seen = Seen {
         scene_ago: s.scene_at.map(|at| now - at),
+        ready_ago: s.ready_at.map(|at| now - at),
         started: STARTED.load(Ordering::Relaxed),
         held,
         player_ago: s.player_at.map(|at| now - at),
         presses: s.presses,
+        answered: s.answered,
         press_ago: s.press_at.map(|at| now - at),
     };
+    // Waiting with the picture long up: why, said once (to tell from the log
+    // why the start screen was not answered).
+    // Counted only once our loading screen is gone, so the line says the
+    // reason at the start screen, not "loading".
+    if !s.told_wait && s.presses == 0 && !larp_gpu::splash::covering() && !larp_gpu::pipeline::holding_input() {
+        // Some 10 s of polls (8 ms apart) with the game's picture up.
+        let waited = STARTED_POLLS.fetch_add(1, Ordering::Relaxed) >= 1_250;
+        if waited && decide(seen) == Act::Wait {
+            s.told_wait = true;
+            tracing::info!(
+                front,
+                menu = crate::settings::is_open(),
+                scene_ago_ms = seen.scene_ago.map(|d| d.as_millis() as u64),
+                ready_ago_ms = seen.ready_ago.map(|d| d.as_millis() as u64),
+                player_ago_ms = seen.player_ago.map(|d| d.as_millis() as u64),
+                "LARP_AUTO_START: waiting at the start; why"
+            );
+        }
+    }
     match decide(seen) {
         Act::Hold => super::A,
         Act::Press => {
@@ -216,22 +309,28 @@ mod tests {
 
     const S: fn(u64) -> Option<Duration> = |ms| Some(Duration::from_millis(ms));
 
+    /// This title's start screen: its picture up for a while, no opening
+    /// scene yet (the opening comes after the press).
     fn at_start_screen() -> Seen {
-        Seen { scene_ago: S(5_000), ..Seen::default() }
+        Seen { ready_ago: S(6_000), ..Seen::default() }
     }
 
     #[test]
-    fn the_start_screen_is_pressed_once_the_opening_is_quiet() {
+    fn the_start_screen_is_pressed_once_the_picture_has_settled() {
         assert_eq!(decide(at_start_screen()), Act::Press);
+        // With an opening scene long gone too (a title whose opening came first).
+        assert_eq!(decide(Seen { scene_ago: S(5_000), ..at_start_screen() }), Act::Press);
     }
 
     #[test]
-    fn nothing_during_the_opening_or_before_it() {
-        // No opening scene yet (the title still loads, or the hook found none).
+    fn nothing_before_the_picture_settles_or_while_an_opening_scene_plays() {
+        // Nothing up yet (still loading, our loading screen, window behind).
         assert_eq!(decide(Seen::default()), Act::Wait);
-        // An opening scene a moment ago: it still plays.
-        assert_eq!(decide(Seen { scene_ago: S(500), ..Seen::default() }), Act::Wait);
-        assert_eq!(decide(Seen { scene_ago: S(1_999), ..Seen::default() }), Act::Wait);
+        assert_eq!(decide(Seen { ready_ago: S(4_999), ..Seen::default() }), Act::Wait);
+        // An opening scene a moment ago: it still plays, never cut.
+        assert_eq!(decide(Seen { scene_ago: S(500), ..at_start_screen() }), Act::Wait);
+        assert_eq!(decide(Seen { scene_ago: S(1_999), ..at_start_screen() }), Act::Wait);
+        assert_eq!(decide(Seen { scene_ago: S(2_000), ..at_start_screen() }), Act::Press);
     }
 
     #[test]
@@ -254,8 +353,14 @@ mod tests {
         // after a taken start (some 10 s) never gets a second press.
         assert_eq!(decide(Seen { presses: 1, press_ago: S(200), ..at_start_screen() }), Act::Wait);
         assert_eq!(decide(Seen { presses: 1, press_ago: S(12_000), ..at_start_screen() }), Act::Wait);
-        assert_eq!(decide(Seen { presses: 1, press_ago: S(20_000), ..at_start_screen() }), Act::Press);
-        // No third.
+        assert_eq!(decide(Seen { presses: 1, press_ago: S(20_000), ..at_start_screen() }), Act::Wait);
+        assert_eq!(decide(Seen { presses: 1, press_ago: S(45_000), ..at_start_screen() }), Act::Press);
+        // Not while the opening the press began plays.
+        assert_eq!(decide(Seen { presses: 1, press_ago: S(50_000), scene_ago: S(100), ..at_start_screen() }), Act::Wait);
+        // An opening scene came after our press: the press was taken, never again
+        // (a pause between two scenes of the opening is not a start screen).
+        assert_eq!(decide(Seen { presses: 1, press_ago: S(50_000), scene_ago: S(5_000), answered: true, ..at_start_screen() }), Act::Done);
+        // No more than MOST.
         assert_eq!(decide(Seen { presses: MOST, press_ago: S(40_000), ..at_start_screen() }), Act::Done);
     }
 

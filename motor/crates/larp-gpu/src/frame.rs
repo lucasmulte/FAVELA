@@ -34,6 +34,11 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// The clock's interval in microseconds (0 before the first is set or
+/// ticked), kept beside [`CLOCK`] for the performance panel's `Limit` row
+/// ([`cap_fps`]) without its lock. (Porte de Androtim/MiniXS 49aed73,
+/// PR #502, GPL-3.0-or-later.)
+static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -75,12 +80,25 @@ pub(crate) extern "system" fn set_interval(
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
+    let mut guard = clock();
+    INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
+    *guard = Some(Clock {
         start: Instant::now(),
         interval,
         first,
     });
     S_OK
+}
+
+fn interval_us_to_fps(us: u64) -> Option<f32> {
+    (us > 0).then(|| 1_000_000.0 / us as f32)
+}
+
+/// The rate the clock ticks at, frames per second (`None` before the title
+/// set an interval or waited for a tick): the most the title's frames can
+/// begin at.
+pub(crate) fn cap_fps() -> Option<f32> {
+    interval_us_to_fps(INTERVAL_US.load(Ordering::Relaxed))
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
@@ -117,10 +135,13 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
+    let c = clock.get_or_insert_with(|| {
+        INTERVAL_US.store(SIXTIETH.as_micros() as u64, Ordering::Relaxed);
+        Clock {
+            start: Instant::now(),
+            interval: SIXTIETH,
+            first: 0,
+        }
     });
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
@@ -240,4 +261,18 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::interval_us_to_fps;
+
+    #[test]
+    fn interval_us_to_fps_maps_common_caps_and_zero() {
+        assert_eq!(interval_us_to_fps(0), None);
+        let fps_60 = interval_us_to_fps(16_667).unwrap();
+        assert!((fps_60 - 60.0).abs() < 0.05);
+        let fps_30 = interval_us_to_fps(33_333).unwrap();
+        assert!((fps_30 - 30.0).abs() < 0.05);
+    }
 }

@@ -582,3 +582,31 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+/// `PARKED`'s contract on our tree: decoding takes parked codes only in scalar ALU moves, but a
+/// built program's instruction renamed into them in a VALU field (as `emit::sites` does for the
+/// ray tracing's replays) still gives them as operands. If `operand_reads` were narrowed to the
+/// decoding's rule it would give nothing here, without a word.
+#[test]
+fn operand_reads_takes_a_parked_code_in_a_renamed_valu_field() {
+    // v_cmp_gt_u32 vcc, s0, v0 (VOPC: the scalar operand is a VALU field)
+    let p = built(&[0x7D88_0000]);
+    let mut inst = instructions(&p, "v_cmp_gt_u32")[0].clone();
+    assert!(operand_reads(&p, &inst).contains(&Reg::S(0)));
+    let Fields::Valu(v) = &mut inst.fields else {
+        panic!("a VALU instruction");
+    };
+    let at = v
+        .src
+        .iter()
+        .position(|o| matches!(o, Operand::Scalar { code: 0, .. }))
+        .expect("s0 as a source");
+    v.src[at] = Operand::Scalar { code: PARKED, dwords: 1 };
+    let ops = operand_reads(&p, &inst);
+    assert!(ops.contains(&Reg::S(PARKED)), "{ops:?}");
+    assert!(!ops.contains(&Reg::S(0)), "{ops:?}");
+    assert!(ops.contains(&Reg::V(0)), "{ops:?}");
+    // the decoding's rule refuses the same field
+    let lanes = 1 + u8::from(p.wave64);
+    assert!(effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs, false).is_err());
+}

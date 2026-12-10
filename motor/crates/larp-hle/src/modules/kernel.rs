@@ -237,6 +237,8 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    // FAVELA: Streamline shut down first, where it came in (nothing otherwise).
+    larp_gpu::slfg::shutdown();
     host::exit(code)
 }
 
@@ -451,6 +453,75 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
+// SetThreadPriority do título: portado de Androtim/MiniXS 2bf3d24 (#465) e
+// b33d725 (#501), arquivo crates/larp-hle/src/modules/kernel.rs,
+// GPL-3.0-or-later (cadeia de crédito no NOTICE do MiniXS: gamingwithhomie/larp
+// e larpcity/larp). Adaptado: por padrão nada é limitado (o MiniXS limita a
+// 1); só registra cada par "pedido -> dado" distinto uma vez. A trava
+// `LARP_TITLE_PRIORITY_MAX` é opt-in, e os modos de fundo
+// (THREAD_MODE_BACKGROUND_*) passam sempre intactos.
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
+
+/// `LARP_TITLE_PRIORITY_MAX`: unset, empty, `off`/`none` or not a number:
+/// no cap (the title's value is passed through); a number: the highest
+/// priority the title is given, held to `-1..=2`.
+fn parse_title_priority_max(raw: Option<&str>) -> Option<i32> {
+    let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if matches!(s.to_ascii_lowercase().as_str(), "off" | "none") {
+        return None;
+    }
+    match s.parse::<i32>() {
+        Ok(cap) => Some(cap.clamp(-1, 2)),
+        Err(_) => {
+            tracing::warn!(value = s, "LARP_TITLE_PRIORITY_MAX: not a number; no cap");
+            None
+        }
+    }
+}
+
+fn title_priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| parse_title_priority_max(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref()))
+}
+
+/// The priority the title gets for `asked`: under a cap, at most the cap;
+/// time-critical and the background modes are never touched.
+fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
+    if matches!(asked, THREAD_PRIORITY_TIME_CRITICAL | THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END) {
+        return asked;
+    }
+    match max {
+        Some(cap) => asked.min(cap),
+        None => asked,
+    }
+}
+
+/// The title's `SetThreadPriority`: passed to the host, each distinct
+/// "asked -> given" logged once (whether the title puts threads above
+/// normal, which would take cores from our recording threads); with
+/// `LARP_TITLE_PRIORITY_MAX` set, capped.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let max = title_priority_max();
+    let given = clamped_title_priority(priority, max);
+    static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&(priority, given)) {
+            seen.push((priority, given));
+            tracing::info!(
+                asked = priority,
+                given,
+                max = ?max,
+                from = %host::callers(),
+                "title: SetThreadPriority {priority} -> {given}"
+            );
+        }
+    }
+    host::set_thread_priority(thread, given)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -483,6 +554,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(SetThreadPriority),
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
@@ -505,7 +577,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, TerminateProcess};
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -589,6 +661,11 @@ mod host {
         unsafe { TerminateProcess(process, code) }
     }
 
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        // SAFETY: see above.
+        unsafe { SetThreadPriority(thread, priority) }
+    }
+
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
@@ -627,5 +704,46 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Testes do MiniXS 2bf3d24/b33d725, com o padrão nosso (sem trava).
+    #[test]
+    fn title_priority_max_is_off_unless_a_number_is_given() {
+        assert_eq!(parse_title_priority_max(None), None);
+        assert_eq!(parse_title_priority_max(Some("")), None);
+        assert_eq!(parse_title_priority_max(Some("  ")), None);
+        assert_eq!(parse_title_priority_max(Some("-1")), Some(-1));
+        assert_eq!(parse_title_priority_max(Some("-5")), Some(-1));
+        assert_eq!(parse_title_priority_max(Some("0")), Some(0));
+        assert_eq!(parse_title_priority_max(Some(" 1 ")), Some(1));
+        assert_eq!(parse_title_priority_max(Some("2")), Some(2));
+        assert_eq!(parse_title_priority_max(Some("9")), Some(2));
+        assert_eq!(parse_title_priority_max(Some("off")), None);
+        assert_eq!(parse_title_priority_max(Some(" NONE ")), None);
+        assert_eq!(parse_title_priority_max(Some("invalid")), None);
+    }
+
+    #[test]
+    fn clamped_title_priority_caps_only_when_asked_and_keeps_special_values() {
+        // No cap (the default): everything passes through.
+        for asked in [-15, -2, -1, 0, 1, 2, 15, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END] {
+            assert_eq!(clamped_title_priority(asked, None), asked);
+        }
+        assert_eq!(clamped_title_priority(2, Some(1)), 1);
+        assert_eq!(clamped_title_priority(1, Some(1)), 1);
+        assert_eq!(clamped_title_priority(0, Some(1)), 0);
+        assert_eq!(clamped_title_priority(-1, Some(1)), -1);
+        assert_eq!(clamped_title_priority(2, Some(0)), 0);
+        assert_eq!(clamped_title_priority(1, Some(0)), 0);
+        assert_eq!(clamped_title_priority(2, Some(-1)), -1);
+        assert_eq!(clamped_title_priority(-2, Some(-1)), -2);
+        assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(-1)), 15);
+        assert_eq!(clamped_title_priority(THREAD_MODE_BACKGROUND_BEGIN, Some(0)), THREAD_MODE_BACKGROUND_BEGIN);
+        assert_eq!(clamped_title_priority(THREAD_MODE_BACKGROUND_END, Some(0)), THREAD_MODE_BACKGROUND_END);
     }
 }

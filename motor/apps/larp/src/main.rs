@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod header;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -22,7 +23,7 @@ mod translate;
 mod ultrawide;
 mod ziplogs;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -219,9 +220,11 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // The log's first lines: which build this is and what it runs on
+            // (larpcity/larp 6bb0147).
+            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             if execute {
                 advisor::check();
-                mods::load_mfg();
                 mods::load_mods();
             }
             run::run(
@@ -256,6 +259,82 @@ fn main() -> Result<()> {
     }
 }
 
+/// `larp run`'s options in words, for the log's `launch` line: the ones
+/// given, without the title's path or its arguments' text. From
+/// larpcity/larp 6bb0147 (GPL-3.0-or-later).
+fn run_options(
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Option<Console>,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+    title_args: usize,
+) -> String {
+    let mut options = Vec::new();
+    match console {
+        Some(Console::SeriesX) => options.push("--console series-x".to_owned()),
+        Some(Console::SeriesS) => options.push("--console series-s".to_owned()),
+        None => options.push("no --console (the settings menu's choice, else Series X)".to_owned()),
+    }
+    if execute {
+        options.push("--execute".to_owned());
+    }
+    if strict {
+        options.push("--strict".to_owned());
+    }
+    if matches!(unimplemented, Unimplemented::Zero) {
+        options.push("--unimplemented zero".to_owned());
+    }
+    if let Some(mb) = stream_budget {
+        options.push(format!("--stream-budget {mb}"));
+    }
+    if let Some(mb) = card_budget {
+        options.push(format!("--card-budget {mb}"));
+    }
+    if title_args > 0 {
+        options.push(format!("{title_args} arguments for the title"));
+    }
+    options.join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn run_options_are_said_without_the_titles_path() {
+    assert_eq!(
+        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
+        "--console series-s --execute --card-budget 6144"
+    );
+    assert_eq!(
+        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
+        "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
+    );
+}
+
+/// The title's profile folder under the data directory and its saves and
+/// storage folders, from its manifest; `None` without a title id. From
+/// larpcity/larp dfbf34e (#4221), GPL-3.0-or-later.
+fn title_profile_paths(data_dir: &Path, manifest: &str) -> Option<(u32, PathBuf, PathBuf, PathBuf)> {
+    let title_id = larp_hle::runtime::Title::from_manifest(manifest).id;
+    (title_id != 0).then(|| {
+        let profile = data_dir.join(format!("{title_id:08X}"));
+        (title_id, profile.clone(), profile.join("saves"), profile.join("storage"))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn config_resolves_title_specific_save_and_storage_paths() {
+    let data_dir = PathBuf::from("data");
+    let manifest = "<Game><TitleId>7952987A</TitleId></Game>";
+    let (title_id, profile, saves, storage) = title_profile_paths(&data_dir, manifest).expect("manifest has a title id");
+    assert_eq!(title_id, 0x7952_987A);
+    assert_eq!(profile, data_dir.join("7952987A"));
+    assert_eq!(saves, profile.join("saves"));
+    assert_eq!(storage, profile.join("storage"));
+    assert!(title_profile_paths(Path::new("data"), "<Game/>").is_none());
+}
+
 fn show_config() -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let game = match &cfg.game_dir {
@@ -269,6 +348,19 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    let title_paths = cfg
+        .game_dir
+        .as_deref()
+        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+        .and_then(|manifest| title_profile_paths(&cfg.data_dir, &manifest));
+    if let Some((title_id, profile, saves, storage)) = title_paths {
+        println!("title_id    : {title_id:08X}");
+        println!("profile_dir : {}", profile.display());
+        println!("saves_dir   : {}", saves.display());
+        println!("storage_dir : {}", storage.display());
+    } else {
+        println!("save_paths  : (unresolved; LARP_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)");
+    }
     for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");

@@ -87,6 +87,7 @@ const SCOPED: &[&str] = &[
 const AUX: &[&str] = &[
     "emit/bitcode/opt/opt_tests.rs",
     "emit/buffer_tests.rs",
+    "emit/defrag_tests.rs",
     "emit/float_forms_tests.rs",
     "emit/opt_validate.rs",
     "resource/movrel_tests.rs",
@@ -202,6 +203,7 @@ fn core_reaches_scoped_only_at_known_sites() {
                 || trimmed.contains("alike::")
                 || trimmed.contains("rayquery::")
                 || trimmed.contains("self.synthetic(")
+                || trimmed.contains("self.heap_structure_view(")
                 || trimmed.contains("find::")
                 || trimmed.contains("run::")
                 || trimmed.contains("mod find;")
@@ -222,6 +224,9 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
         ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
+        // (true only for a load a site's synthetic names: only programs `sites::feed` keys have
+        // them, and only with `LARP_RT_HEAP`, which `feed` keys on too)
+        ("emit/lower.rs", "if self.heap_structure_view(inst.machine.offset) && !self.read_as_numbers(site, inst) {"),
         ("emit/sites.rs", "mod find;"),
         ("emit/sites.rs", "mod run;"),
         ("emit/sites.rs", "let sites = match find::find(p) {"),
@@ -263,5 +268,5 @@ fn core_reaches_scoped_only_at_known_sites() {
     };
     assert_eq!(exports("emit/alike.rs"), ["struct Alike", "fn holds", "fn branches_around", "fn find"]);
     assert_eq!(exports("emit/own_bits.rs"), ["struct OwnBits", "fn find"]);
-    assert_eq!(exports("emit/rayquery.rs"), ["struct OpenQuery", "fn synthetic"]);
+    assert_eq!(exports("emit/rayquery.rs"), ["struct OpenQuery", "fn synthetic", "fn heap_structure_view"]);
 }

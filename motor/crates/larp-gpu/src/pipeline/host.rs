@@ -493,7 +493,9 @@ impl Plan {
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
-            structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            // (or structures picked from the view heap, `sites::USER_RTAS_HEAP`)
+            structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s))
+                || host.user_data.iter().any(|u| u.root == RootType::Other(sites::USER_RTAS_HEAP)),
             biased,
             structure_user,
             table_used,
@@ -634,15 +636,22 @@ impl HostPipeline {
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
+            // (a translation whose queries trace structures picked from the view heap: the host
+            // keeps the heap's structure slots its own, as for a replacement that does)
+            let heap_rays = t
+                .user_data
+                .iter()
+                .any(|u| u.root == larp_shader::RootType::Other(larp_shader::emit::sites::USER_RTAS_HEAP));
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                walks_listed: !heap_rays
+                    && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && larp_shader::emit::sites::walker(&shader.container),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: heap_rays || crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 plan: Plan::of(translated),
             };

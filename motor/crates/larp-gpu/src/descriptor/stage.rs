@@ -452,6 +452,16 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            // A slot given back names no resource of the set's any more: its
+            // descriptor is made null (and its shift cleared) while the set
+            // still holds the resources. Per-frame views describe placed
+            // memory inline; their title object is never needed.
+            // (larpcity/larp 3fe1d51, #5145.)
+            for f in &framed {
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
+            }
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
@@ -793,6 +803,20 @@ pub(crate) struct Kept {
     texture: Option<super::host::TextureUse>,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            // `Staged::drop` gives the slot back to other threads and retires
+            // the resource: its descriptor is made null first, while both are
+            // still ours. (larpcity/larp 3fe1d51, #5145.)
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at

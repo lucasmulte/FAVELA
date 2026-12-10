@@ -276,9 +276,13 @@ pub(super) fn merged(disk: &str, changes: &[Change]) -> String {
 /// where a line's value is none of the option's (it is left as it is).
 pub(super) fn picks(file: &file::File) -> Vec<Option<Pick>> {
     let mut picks: Vec<Option<Pick>> = vec![Some(None); SETTINGS.len()];
+    // FAVELA: the old borderless line read as `display_mode`, as `super::load` reads it (else the
+    // first look would take the file's `default` for a change and undo the start's mode).
+    let has_display_mode = file.entries().any(|e| e.key == larp_game::settings::DISPLAY_MODE_KEY);
     for e in file.entries() {
-        if let Some(i) = SETTINGS.iter().position(|s| s.key == e.key) {
-            picks[i] = super::parse(&SETTINGS[i], e.value);
+        let Some((key, value)) = super::legacy_entry(e.key, e.value, has_display_mode) else { continue };
+        if let Some(i) = SETTINGS.iter().position(|s| s.key == key) {
+            picks[i] = super::parse(&SETTINGS[i], value);
         }
     }
     picks
@@ -374,11 +378,13 @@ fn look() {
     debug_assert_eq!(verdict, Look::Take);
     // What is adopted goes into the file as the option is NOW: the F10 menu
     // may have changed it again since (it writes the file itself then).
+    // (A line that is no option, which a change of console set and a failed
+    // writing gave back, is written as it was.)
     let dirty: Vec<Change> = dirty
         .into_iter()
-        .filter_map(|(key, _, page)| {
-            let o = s.opts.iter().find(|o| o.def.key == key)?;
-            Some((key, o.wanted.map_or("default", |i| o.def.choices[i].text), page))
+        .map(|(key, text, page)| match s.opts.iter().find(|o| o.def.key == key) {
+            Some(o) => (key, o.wanted.map_or("default", |i| o.def.choices[i].text), page),
+            None => (key, text, page),
         })
         .collect();
     // What the file has that we do not, if the file changed (the first look,
@@ -386,17 +392,30 @@ fn look() {
     // file), then what is adopted into the file.
     let outside = disk.is_some() && disk != seen;
     let base = disk.unwrap_or_else(|| s.file.text());
+    let mut dirty = dirty;
+    let adopted = dirty.len();
     if outside {
         let keys: Vec<&str> = dirty.iter().map(|change| change.0).collect();
-        read_again(s, &file::File::parse(&base), &keys);
+        // (What another console took along goes into the file as what is
+        // adopted does.)
+        let followed = read_again(s, &file::File::parse(&base), &keys);
+        dirty.extend(followed);
     }
     let text = if dirty.is_empty() { base } else { merged(&base, &dirty) };
     if !dirty.is_empty() {
         static WARNED: AtomicBool = AtomicBool::new(false);
         match super::save(&s.path, &text) {
             Ok(()) => {
-                let keys: Vec<String> = dirty.iter().map(|(key, text, _)| format!("{key}={text}")).collect();
-                println!("settings       adopted from the title's menu and written to {}: {}", s.path.display(), keys.join(", "));
+                let said = |changes: &[Change]| changes.iter().map(|(key, text, _)| format!("{key}={text}")).collect::<Vec<_>>().join(", ");
+                let (from_menu, along) = dirty.split_at(adopted);
+                let mut what = Vec::new();
+                if !from_menu.is_empty() {
+                    what.push(format!("adopted from the title's menu: {}", said(from_menu)));
+                }
+                if !along.is_empty() {
+                    what.push(format!("taken along with the console read from the disk: {}", said(along)));
+                }
+                println!("settings       written to {}: {}", s.path.display(), what.join("; "));
                 WARNED.store(false, Ordering::Relaxed);
             }
             Err(e) => {
@@ -421,7 +440,18 @@ fn look() {
 /// its note of a restart and its drawing. Not the keys in `but` (adopted
 /// since, and not in the file yet), and not what the environment fixes
 /// (only the file's value is noted, as the menu refuses those).
-fn read_again(s: &mut State, file: &file::File, but: &[&str]) {
+///
+/// If the console changed and no quality option with it (a console written
+/// alone: by hand, or a launcher that does not carry the preset; the
+/// launcher of 09/12 writes the preset's lines with the console), the
+/// graphics preset follows it as in the F10 menu: the lines that sets are
+/// given back, to be written into the file. Only when adopting
+/// (`LARP_SETTINGS_ADOPT=1`): watching writes nothing, and what the
+/// launcher (which watches) wrote stays as it wrote it.
+fn read_again(s: &mut State, file: &file::File, but: &[&str]) -> Vec<Change> {
+    let was_series_s = super::api::series_s(s);
+    let quality = larp_game::profiles::quality_keys();
+    let mut quality_changed = false;
     let live = s.live;
     let mut taken = Vec::new();
     let mut upscaler = false;
@@ -438,7 +468,7 @@ fn read_again(s: &mut State, file: &file::File, but: &[&str]) {
             match o.when(live) {
                 When::Now | When::Reset if !o.def.target.in_block() => {
                     o.running = pick;
-                    super::ours(o.def.target, pick.map(|i| o.def.choices[i].value));
+                    super::ours_from(o.def.target, pick.map(|i| o.def.choices[i].value), larp_gpu::DisplayFrom::Watch);
                     "at once, by the layer"
                 }
                 When::Now | When::Reset => {
@@ -450,8 +480,21 @@ fn read_again(s: &mut State, file: &file::File, but: &[&str]) {
             }
         };
         upscaler |= o.def.target == Target::Upscaler && o.env.is_none();
+        quality_changed |= quality.contains(&o.def.key);
         taken.push(format!("{} {} -> {} ({when})", o.def.key, was, o.text(pick)));
     }
+    // (Watching writes nothing: the launcher, which watches, writes the
+    // preset's lines with the console itself.)
+    let (followed, set) = if watching() || quality_changed || super::api::series_s(s) == was_series_s {
+        (larp_game::profiles::Follow::Same, Vec::new())
+    } else {
+        // The file's own lines (`profile`, the custom kept) as the disk has
+        // them, not as they were: what came from outside with the console
+        // is what is followed. (`look` takes the file from the disk after
+        // this anyway.)
+        s.file = file.clone();
+        super::api::follow_console_in(s, was_series_s)
+    };
     // (As the F10 menu does: another upscaler asks the title's TAA again.)
     if upscaler
         && live
@@ -464,8 +507,9 @@ fn read_again(s: &mut State, file: &file::File, but: &[&str]) {
         QUEUED.store(true, Ordering::Release);
     }
     if !taken.is_empty() {
-        println!("settings       {} changed on the disk: {}", s.path.display(), taken.join(", "));
+        println!("settings       {} changed on the disk: {}{}", s.path.display(), taken.join(", "), super::api::follow_said(followed));
     }
+    set
 }
 
 #[cfg(test)]
@@ -612,6 +656,19 @@ mod tests {
         // A value that is none of the option's leaves it as it is.
         let bad = format!("{} = surely-not-a-value-of-it\n", def.key);
         assert_eq!(super::picks(&file::File::parse(&bad))[at], None);
+    }
+
+    /// FAVELA: a file with only the old `borderless` line reads again as the start read it.
+    #[test]
+    fn the_old_borderless_line_reads_again_as_the_display_mode() {
+        use larp_game::settings::DISPLAY_MODE_KEY;
+        let (at, def) = SETTINGS.iter().enumerate().find(|(_, s)| s.key == DISPLAY_MODE_KEY).expect("the display mode's option");
+        let windowed = def.choices.iter().position(|c| c.text == "windowed").expect("windowed");
+        let borderless = def.choices.iter().position(|c| c.text == "borderless").expect("borderless");
+        assert_eq!(picks(&file::File::parse("borderless = off\n"))[at], Some(Some(windowed)));
+        assert_eq!(picks(&file::File::parse("borderless = on\n"))[at], Some(Some(borderless)));
+        // With a `display_mode` line, the old one is not read.
+        assert_eq!(picks(&file::File::parse("display_mode = borderless\nborderless = off\n"))[at], Some(Some(borderless)));
     }
 
     /// The choice the start reads for `text` (the first of that text).

@@ -1785,7 +1785,7 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
 
 /// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made
 /// while the host side was not ready, dispatches of programs that read heap structures, those
-/// dispatched while no slot showed a structure.
+/// dropped because no slot showed a structure.
 const H_RETIRED: usize = 0;
 const H_RUN: usize = 1;
 const H_UNREADY: usize = 2;
@@ -1831,6 +1831,28 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         crate::host::retire(old);
     }
     Some(resource)
+}
+
+/// Writes at `at` (a host view heap's slot) a structure view of our empty top level: the slot
+/// where programs that pick a structure from the view heap trace an index past the title's
+/// slots (`larp_shader::emit::sites::empty_structure_slot`, `descriptor/host.rs`
+/// `show_empty_structures`). False before [`Ready`] is made (nothing written).
+pub(crate) fn show_empty(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let Some(r) = made() else { return false };
+    let Some(host) = host() else { return false };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: r.empty_gpu },
+        },
+    };
+    // SAFETY: a slot of our heap; a structure view names no resource (the empty top level is
+    // `Ready`'s, held for the process's life).
+    unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+    crate::shows::wrote(at, None, "as the empty structure's view");
+    true
 }
 
 /// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
@@ -1920,11 +1942,31 @@ impl Drop for Remake {
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
-/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
-/// dispatch is dropped (counted for `hash`).
+/// (an in-place rebuild changes what a top level holds). An index past the title's slots
+/// traces the empty structure's slot of the view heap (`show_empty`): written here in every
+/// view heap that does not hold it yet (`descriptor/host.rs` `show_empty_structures`). False
+/// before [`Ready`] is made, while a view heap's empty structure's slot is not written, and
+/// while no heap slot shows a structure: the dispatch is dropped (counted for `hash`). A query
+/// of such a program would read a slot that holds no structure view (a null view, or another
+/// view of the title's): undefined (a device removal or a hang), not a miss.
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if made().is_none() {
         count(hash, P_DROPPED);
+        return false;
+    }
+    // (`Ready` is made: every listed slot is written now, unless a heap's is not the one the
+    // translator was told, which is never written)
+    if !crate::descriptor::host::show_empty_structures() {
+        count(hash, P_DROPPED);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                hash,
+                "host ray tracing: a program that picks structures from the view heap is bound while a view heap's \
+                 empty structure's slot is not written: its dispatches are dropped (an index past the title's slots \
+                 would read no structure there)"
+            );
+        });
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
@@ -1981,14 +2023,17 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     }
     if shown == 0 {
         H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
+        count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
                 hash,
-                "host ray tracing: a program that picks structures from the view heap is dispatched while no heap slot \
-                 shows a structure: a slot its records name holds no structure view of the layer's"
+                "host ray tracing: a program that picks structures from the view heap is bound while no heap slot \
+                 shows a structure: its dispatches are dropped until one does (a query on a slot that holds no \
+                 structure view is undefined)"
             );
         });
+        return false;
     }
     true
 }
@@ -5378,13 +5423,33 @@ fn mode_of(env: Option<&str>, file: RtMode) -> RtMode {
     env.and_then(RtMode::of).unwrap_or(file)
 }
 
-/// The programs with rays bound so far, each with whether its rays are on the cores.
-static RAY_PROGRAMS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+/// The programs with rays bound so far, each with whether its rays are on the cores (as bound
+/// last) and the forms said of it so far (1: emulated, 2: on the cores; [`ray_bound`]).
+static RAY_PROGRAMS: Mutex<Vec<(String, bool, u8)>> = Mutex::new(Vec::new());
 
-/// FAVELA, with [`RtMode::RtCores`]: the first bind of a program with rays says whether they are
-/// on the ray-tracing cores (its translation traces host structures) or emulated (it keeps
-/// its walks: why, as its translation in this run said, `larp_shader::emit::sites::why`), and
-/// how many of the programs with rays bound so far are on the cores.
+/// A bind of `hash` (`on_cores` or not) among `programs` ([`RAY_PROGRAMS`]): counted as bound
+/// last; whether to say it, the first bind of each form only (a program bound in both forms,
+/// a quad mask variant's and its base's, says each once, not at every swap).
+fn ray_bound(programs: &mut Vec<(String, bool, u8)>, hash: &str, on_cores: bool) -> bool {
+    let form = if on_cores { 2 } else { 1 };
+    match programs.iter_mut().find(|p| p.0 == hash) {
+        Some(p) => {
+            let said = p.2 & form != 0;
+            (p.1, p.2) = (on_cores, p.2 | form);
+            !said
+        }
+        None => {
+            programs.push((hash.to_owned(), on_cores, form));
+            true
+        }
+    }
+}
+
+/// FAVELA, with [`RtMode::RtCores`]: the first bind of a program with rays (and the first in
+/// the other form, [`ray_bound`]) says whether they are on the ray-tracing cores (its translation traces host
+/// structures) or emulated (it keeps its walks: why, as its translation in this run said,
+/// `larp_shader::emit::sites::why`), and how many of the programs with rays bound so far are
+/// on the cores, each in the form bound last.
 pub(crate) fn ray_program(hash: &str, on_cores: bool) {
     // (the mode stands from the device on; a bind does not read the environment)
     static CORES: OnceLock<bool> = OnceLock::new();
@@ -5392,10 +5457,11 @@ pub(crate) fn ray_program(hash: &str, on_cores: bool) {
         return;
     }
     let mut programs = RAY_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-    if programs.iter().any(|p| p.0 == hash) {
+    // (counted as the form bound last: a walker bound with its walks first and its queries
+    // once a worker made them, `LARP_RT_WALKER_FIRST=1`, is on the cores from then on)
+    if !ray_bound(&mut programs, hash, on_cores) {
         return;
     }
-    programs.push((hash.to_owned(), on_cores));
     if on_cores {
         tracing::info!(hash, "ray tracing: RT Cores");
     } else {
@@ -5407,6 +5473,31 @@ pub(crate) fn ray_program(hash: &str, on_cores: bool) {
     }
     let cores = programs.iter().filter(|p| p.1).count();
     tracing::info!("ray tracing: {cores} de {} programas de raio nos RT Cores", programs.len());
+}
+
+#[cfg(test)]
+mod ray_bound_tests {
+    use super::ray_bound;
+
+    /// Counted as bound last; each form of a program said once, however often it swaps.
+    #[test]
+    fn each_form_is_said_once_and_counted_as_bound_last() {
+        let mut programs = Vec::new();
+        let cores = |p: &Vec<(String, bool, u8)>| p.iter().filter(|p| p.1).count();
+        assert!(ray_bound(&mut programs, "a", false), "first bind");
+        assert!(!ray_bound(&mut programs, "a", false), "the same form again");
+        assert_eq!(cores(&programs), 0);
+        assert!(ray_bound(&mut programs, "a", true), "the other form, first time");
+        assert_eq!(cores(&programs), 1);
+        for _ in 0..3 {
+            assert!(!ray_bound(&mut programs, "a", false), "swapped back: not said again");
+            assert_eq!(cores(&programs), 0, "counted as bound last");
+            assert!(!ray_bound(&mut programs, "a", true));
+            assert_eq!(cores(&programs), 1);
+        }
+        assert!(ray_bound(&mut programs, "b", true), "another program");
+        assert_eq!((cores(&programs), programs.len()), (2, 2));
+    }
 }
 
 /// Whether `device`'s shaders trace their rays on the host ([`asked`], and the tier it takes):

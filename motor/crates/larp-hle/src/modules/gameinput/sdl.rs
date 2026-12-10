@@ -18,6 +18,12 @@
 //! the edge lines ([`super::Packets`]): it rises by more than one between
 //! two polls when the pad changed more than once between them.
 //!
+//! FAVELA: each pad says whether it is a PlayStation pad (Sony's vendor id,
+//! SDL's gamepad type, or its name: `device::sdl_playstation`), so that a
+//! DualSense or DualShock 4 read here, over USB or Bluetooth, picks the
+//! PlayStation button pictures and any other pad the Xbox ones
+//! (`super::last_used`).
+//!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
@@ -26,6 +32,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +43,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, device, host, lock, mnk, note_used,
+    now, pad_in_use,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -132,6 +140,8 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -207,6 +217,10 @@ unsafe fn text(s: *const c_char) -> String {
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
+    /// SDL's id of the pad, so that another pad in the slot is seen anew.
+    id: u32,
+    /// A DualSense, DualShock 4 or other PlayStation pad.
+    playstation: bool,
     state: PadState,
     /// What is down, in [`Packets`]' layout.
     down: u32,
@@ -226,10 +240,58 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    /// Each slot's pad (SDL's id) at the last poll, for the device in use.
+    watch: [Option<(u32, device::PadWatch)>; PADS],
+    /// When a PlayStation pad was last used (`pad_in_use`).
+    playstation_used: Option<u64>,
+}
+
+impl Sdl {
+    /// Which device the player uses, by what each pad shows at this poll:
+    /// a PlayStation pad, or another; a virtual Xbox copy of a PlayStation
+    /// pad (Steam Input, DS4Windows) that moves with it is not another.
+    fn notice(&mut self, pads: &[Option<Snapshot>; PADS]) {
+        let (mut playstation, mut other, mut playstation_stirred) = (false, false, false);
+        for (watch, pad) in self.watch.iter_mut().zip(pads) {
+            let Some(pad) = pad else {
+                *watch = None;
+                continue;
+            };
+            if !matches!(watch, Some((id, _)) if *id == pad.id) {
+                *watch = Some((pad.id, device::PadWatch::default()));
+            }
+            let Some((_, seen)) = watch else {
+                continue;
+            };
+            let read = seen.read(&pad.state);
+            if read.stirred {
+                device::pad_stirred(now());
+                mnk::pad_used();
+                playstation_stirred |= pad.playstation;
+            }
+            if read.used {
+                *(if pad.playstation { &mut playstation } else { &mut other }) = true;
+            }
+        }
+        let now_ms = now() / 1000;
+        // While the PlayStation pad is in hand, a virtual copy of it moving
+        // too is not another pad.
+        if playstation_stirred {
+            self.playstation_used = Some(now_ms);
+        }
+        if let Some(used) = pad_in_use(playstation, other, now_ms, &mut self.playstation_used) {
+            note_used(used);
+        }
+    }
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
+        // Every slot at once, at the first slot's read of each poll.
+        if slot == 0 {
+            let pads = *lock(&self.shared.pads);
+            self.notice(&pads);
+        }
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
             return None;
@@ -247,6 +309,15 @@ impl Source for Sdl {
         let shared = self.shared.clone();
         Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
     }
+}
+
+/// FAVELA: the PlayStation pads open in SDL now (`device::sdl_playstation`).
+static PLAYSTATION_LISTED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether SDL has a PlayStation pad open, over USB or Bluetooth
+/// (`super::playstation_pad_present`).
+pub(super) fn playstation_listed() -> bool {
+    PLAYSTATION_LISTED.load(Ordering::Relaxed) != 0
 }
 
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
@@ -270,6 +341,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                watch: [None; PADS],
+                playstation_used: None,
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -318,6 +391,8 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    /// A PlayStation pad (`device::sdl_playstation`).
+    playstation: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -431,7 +506,8 @@ impl Thread<'_> {
         self.rumble();
     }
 
-    /// Closes the pads that went, opens those that came.
+    /// Closes the pads that went, opens those that came; counts the
+    /// PlayStation pads open ([`PLAYSTATION_LISTED`]).
     fn plug(&mut self) {
         let Some(listed) = self.api.gamepads() else {
             return;
@@ -445,6 +521,9 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            if pad.playstation {
+                PLAYSTATION_LISTED.fetch_sub(1, Ordering::Relaxed);
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -471,17 +550,27 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: an open gamepad.
+            let (vendor, kind) =
+                unsafe { ((self.api.get_gamepad_vendor)(gamepad), (self.api.get_gamepad_type)(gamepad)) };
+            let playstation = device::sdl_playstation(vendor, kind, &name);
+            tracing::info!(slot, vendor = %format!("{vendor:04x}"), kind, playstation, "host pads: connected: {name}");
+            if playstation {
+                PLAYSTATION_LISTED.fetch_add(1, Ordering::Relaxed);
+            }
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                playstation,
                 raw,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                id,
+                playstation,
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
@@ -501,6 +590,8 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
+                    id: pad.id,
+                    playstation: pad.playstation,
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
@@ -557,6 +648,9 @@ impl Thread<'_> {
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
+            if pad.playstation {
+                PLAYSTATION_LISTED.fetch_sub(1, Ordering::Relaxed);
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }

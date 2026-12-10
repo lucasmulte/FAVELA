@@ -38,10 +38,13 @@ pub enum Icon {
     Screen,
     /// The mods of the story mode.
     Mods,
+    /// The pad's chord that opens the menu.
+    Controle,
 }
 
-/// The icons' files, in [`Icon`]'s order.
-const ICONS: [&str; 10] = [
+/// The icons' files, in [`Icon`]'s order. One the folder does not have is
+/// looked for under its stand-in's name ([`ICON_STAND_IN`]).
+const ICONS: [&str; 11] = [
     "ic-upscaling-64.png",
     "ic-imagem-64.png",
     "ic-motores-64.png",
@@ -52,7 +55,12 @@ const ICONS: [&str; 10] = [
     "ic-desempenho-64.png",
     "ic-medidores-64.png",
     "ic-trapacas-64.png",
+    "ic-controle-64.png",
 ];
+
+/// The kit's file drawn for an icon whose own file is not there: the
+/// Controle tab's has none yet in the launcher's kit.
+pub(crate) const ICON_STAND_IN: [(Icon, &str); 1] = [(Icon::Controle, "ic-medidores-64.png")];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
@@ -73,6 +81,9 @@ pub struct Line {
     /// When a change takes effect.
     pub seal: String,
     pub tone: Tone,
+    /// A group's name over the lines below it (the mods' tab): drawn plain,
+    /// never chosen.
+    pub header: bool,
 }
 
 /// What the menu shows.
@@ -353,6 +364,9 @@ fn plain(screen: &Screen) -> Panel {
     let top = (screen.at + 1).saturating_sub(PLAIN_LINES);
     for slot in 0..PLAIN_LINES {
         let spans = screen.lines.get(top + slot).map_or_else(Vec::new, |line| {
+            if line.header {
+                return vec![span(1, &line.label, Tone::Heading)];
+            }
             let value = if line.choosing { format!("< {} >", line.value) } else { line.value.clone() };
             vec![span(2, &line.label, Tone::Text), span(42, &value, Tone::Value), span(68, &line.seal, line.tone)]
         });
@@ -403,11 +417,13 @@ pub(crate) mod tests {
             status: "DLSS funcionando.".into(),
             seal: "na hora".into(),
             tone: Tone::Now,
+            header: false,
         };
         Screen {
             title: "Ajustes no jogo".into(),
             tabs: [
                 ("Mods", Icon::Mods),
+                ("Controle", Icon::Controle),
                 ("NVIDIA e DLSS", Icon::Upscaling),
                 ("Imagem", Icon::Image),
                 ("Luz e sombras", Icon::Light),
@@ -420,7 +436,7 @@ pub(crate) mod tests {
             ]
             .map(|(name, icon)| Tab { name: name.into(), icon })
             .into(),
-            tab: 1,
+            tab: 2,
             lines: (0..n).map(line).collect(),
             at,
             note: Some(("Reiniciar agora? F12 ou △ de novo confirma.".into(), Tone::Later)),
@@ -438,6 +454,7 @@ pub(crate) mod tests {
             status: status.into(),
             seal: String::new(),
             tone,
+            header: false,
         };
         let ready = "Pronto.";
         let mut s = screen(0, 1);
@@ -454,8 +471,18 @@ pub(crate) mod tests {
             line("Avançar a hora", "fazer", "Passa para a manhã, o meio-dia, o entardecer ou a meia-noite.", ready, Tone::Now),
             line("Câmera lenta", "desligado", "O mundo anda a um terço da velocidade.", ready, Tone::Now),
             line("Consertar o veículo", "fazer", "Conserta e limpa o veículo em que você está.", "Este jogo não é a versão 1.0.2.1: função desligada.", Tone::Fixed),
+            line("Próximo clima", "fazer", "Passa para o próximo tipo de clima e o mantém. Pode atrapalhar uma missão em andamento.", ready, Tone::Now),
+            line("Clima natural", "fazer", "Solta o clima preso: o ciclo do próprio jogo volta a valer.", ready, Tone::Now),
+            line("Sem trânsito", "desligado", "Não entram carros novos nas ruas. Pode atrapalhar uma missão que precise de trânsito.", ready, Tone::Now),
+            line("Limpar a área", "fazer", "Tira até 30 carros e 10 pessoas a até 60 m. Pode atrapalhar uma missão em andamento.", ready, Tone::Now),
+            line("Gerar veículo", "fazer", "Põe um veículo à sua frente, um modelo diferente a cada aperto.", ready, Tone::Now),
+            line("Dar armas", "fazer", "Dá um conjunto de armas com munição. Elas ficam no save.", ready, Tone::Now),
+            line("Ir ao marcador", "fazer", "Leva você, a pé, até o marcador do mapa. Pode fazer falhar uma missão.", ready, Tone::Now),
+            line("Pular a cena", "fazer", "Pula a cena que está passando, só onde o próprio jogo deixa pular.", ready, Tone::Now),
         ];
-        s.at = 1;
+        // (a group's name on top, as the tab has them)
+        s.lines.insert(0, Line { header: true, ..line("★ Favoritos", "", "", "", Tone::Heading) });
+        s.at = 2;
         s.note = None;
         s.hints = "↑↓ mover    ✕ ligar ou fazer    □ desligar tudo    L1/R1 aba    ○ fechar".into();
         s

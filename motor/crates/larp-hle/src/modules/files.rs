@@ -207,6 +207,22 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     Some(rewrite_with_root(root, is_verbatim, tail))
 }
 
+/// The host path, NUL-terminated, for a title path opened only to read: the
+/// file of a mod that is on, when one has this path of the game folder
+/// (`G:`, [`super::mod_overlay`]), else as [`translate`].
+pub(crate) fn translate_read(path: &[u16]) -> Option<Vec<u16>> {
+    let rest = path.strip_prefix(&VERBATIM[..]).unwrap_or(path);
+    if let [letter, colon, tail @ ..] = rest
+        && *colon == u16::from(b':')
+        && (*letter == u16::from(b'G') || *letter == u16::from(b'g'))
+        && is_mounted(usize::from(b'G' - b'A'))
+        && let Some(host) = super::mod_overlay::lookup(tail)
+    {
+        return Some(host);
+    }
+    translate(path)
+}
+
 /// A title's wide path: the host path when it is on a virtual drive, else
 /// the title's own pointer.
 struct Wide(*const u16, Option<Vec<u16>>);
@@ -218,6 +234,15 @@ impl Wide {
 }
 
 fn wide(path: *const u16) -> Wide {
+    wide_with(path, false)
+}
+
+/// [`wide`] for a path opened only to read: a mod's file may answer.
+fn wide_read(path: *const u16) -> Wide {
+    wide_with(path, true)
+}
+
+fn wide_with(path: *const u16, read: bool) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
@@ -226,7 +251,7 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    let host = translate(path_slice);
+    let host = if read { translate_read(path_slice) } else { translate(path_slice) };
     trace(path_slice, host.as_deref());
     Wide(path, host)
 }
@@ -243,6 +268,15 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
 fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+    narrow_with(path, false)
+}
+
+/// [`narrow`] for a path opened only to read: a mod's file may answer.
+fn narrow_read(path: *const c_char) -> Option<Vec<u16>> {
+    narrow_with(path, true)
+}
+
+fn narrow_with(path: *const c_char, read: bool) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
@@ -265,9 +299,60 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
         wide
     };
-    let host = translate(&wide);
+    let host = if read { translate_read(&wide) } else { translate(&wide) };
     trace(&wide, host.as_deref());
     host
+}
+
+/// Whether a `CreateFile*` call only reads an existing file (or only asks
+/// about it): no right to write, delete or change it, no creating or
+/// truncating, no delete on close. Only such a call may get a mod's file.
+fn opens_to_read(access: u32, disposition: u32, flags: u32) -> bool {
+    // GENERIC_WRITE, GENERIC_ALL, MAXIMUM_ALLOWED, DELETE, WRITE_DAC,
+    // WRITE_OWNER, FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA,
+    // FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES.
+    const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 0x0200_0000 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x2 | 0x4 | 0x10 | 0x40 | 0x100;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    access & WRITES == 0 && disposition == OPEN_EXISTING && flags & FILE_FLAG_DELETE_ON_CLOSE == 0
+}
+
+/// Whether a CRT mode string (`"rb"`, `"r, ccs=UTF-8"`) only reads: `r`
+/// and then only letters that do not write or delete (`b t c n S R T N`
+/// and spaces). `+`, `w`, `a`, `x`, `D` (delete on close) and any unknown
+/// letter say no.
+fn mode_reads(mode: &[u16]) -> bool {
+    let mut head = mode
+        .iter()
+        .copied()
+        .take_while(|&c| c != 0 && c != u16::from(b','))
+        .skip_while(|&c| c == u16::from(b' '));
+    head.next() == Some(u16::from(b'r'))
+        && head.all(|c| matches!(u8::try_from(c), Ok(b'b' | b't' | b'c' | b'n' | b'S' | b'R' | b'T' | b'N' | b' ')))
+}
+
+/// [`mode_reads`] for a narrow mode string.
+fn narrow_mode_reads(mode: *const c_char) -> bool {
+    !mode.is_null() && mode_reads(&widen(mode))
+}
+
+/// [`mode_reads`] for a wide mode string.
+fn wide_mode_reads(mode: *const u16) -> bool {
+    if mode.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes a NUL-terminated mode string.
+    let mode = unsafe {
+        let len = (0..).take_while(|&i| *mode.add(i) != 0).count();
+        std::slice::from_raw_parts(mode, len)
+    };
+    mode_reads(mode)
+}
+
+/// Whether `_open` flags only read (no `_O_WRONLY`, `_O_RDWR`, `_O_APPEND`,
+/// `_O_CREAT`, `_O_TRUNC`, `_O_TEMPORARY`).
+fn open_flags_read(flags: i32) -> bool {
+    flags & (0x1 | 0x2 | 0x8 | 0x100 | 0x200 | 0x40) == 0
 }
 
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
@@ -294,7 +379,7 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    let p = wide(path);
+    let p = if opens_to_read(access, disposition, flags) { wide_read(path) } else { wide(path) };
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -315,7 +400,8 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    let host = if opens_to_read(access, disposition, flags) { narrow_read(path) } else { narrow(path) };
+    match host {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -349,7 +435,14 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
-    let p = wide(path);
+    // CREATEFILE2_EXTENDED_PARAMETERS: dwSize, dwFileAttributes, dwFileFlags, ...
+    let flags = if params.is_null() {
+        0
+    } else {
+        // SAFETY: the title passes the parameters it says, at least 12 bytes.
+        unsafe { params.cast::<u32>().add(2).read_unaligned() }
+    };
+    let p = if opens_to_read(access, disposition, flags) { wide_read(path) } else { wide(path) };
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -389,7 +482,7 @@ pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> 
 }
 
 pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
-    match narrow(path) {
+    match narrow_read(path) {
         Some(p) => {
             host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
                 p.as_ptr(),
@@ -416,7 +509,7 @@ pub extern "system" fn GetFileAttributesExW(
     level: i32,
     info: *mut c_void,
 ) -> i32 {
-    let p = wide(path);
+    let p = wide_read(path);
     host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
         p.ptr(),
         level,
@@ -425,7 +518,7 @@ pub extern "system" fn GetFileAttributesExW(
 }
 
 pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
-    let p = wide(path);
+    let p = wide_read(path);
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
@@ -526,12 +619,12 @@ pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
 // The C runtime (ucrtbase, which the title's CRT imports bind to).
 
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
-    let p = wide(path);
+    let p = if wide_mode_reads(mode) { wide_read(path) } else { wide(path) };
     host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
 }
 
 pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
-    let p = wide(path);
+    let p = if wide_mode_reads(mode) { wide_read(path) } else { wide(path) };
     host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
         out,
         p.ptr(),
@@ -540,7 +633,7 @@ pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) 
 }
 
 pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
-    let p = wide(path);
+    let p = if wide_mode_reads(mode) { wide_read(path) } else { wide(path) };
     host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
         p.ptr(),
         mode,
@@ -605,6 +698,13 @@ pub extern "system" fn ReadFile(
     done
 }
 
+/// The bytes a `fread` of `count` items of `size` asks for, or `None`
+/// where the product overflows `usize`. (Porte de larpcity/larp f42ed23,
+/// #4945.)
+fn fread_total(size: usize, count: usize) -> Option<usize> {
+    size.checked_mul(count)
+}
+
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
 /// faulting into the guard. So the bytes are read beside, a chunk at a time
@@ -614,7 +714,14 @@ pub extern "system" fn ReadFile(
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    let total = size.saturating_mul(count);
+    // An overflowing request goes to the CRT as-is, like the null-buffer
+    // case below, never through the chunked copy with a saturated total:
+    // saturating to `usize::MAX` would stream the whole file past the
+    // caller's buffer where the CRT's own arithmetic wraps instead. Every
+    // request that fits keeps the read beside.
+    let Some(total) = fread_total(size, count) else {
+        return read(buffer, size, count, stream);
+    };
     if buffer.is_null() || total == 0 {
         // The CRT's own checks and answer (EINVAL, or nothing to read).
         return read(buffer, size, count, stream);
@@ -643,7 +750,8 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
-    match narrow(path) {
+    let host = if narrow_mode_reads(mode) { narrow_read(path) } else { narrow(path) };
+    match host {
         Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
             p.as_ptr(),
             widen(mode).as_ptr(),
@@ -657,7 +765,8 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
 }
 
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
-    match narrow(path) {
+    let host = if narrow_mode_reads(mode) { narrow_read(path) } else { narrow(path) };
+    match host {
         Some(p) => {
             host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
                 out,
@@ -676,7 +785,8 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
 /// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
-    match narrow(path) {
+    let host = if open_flags_read(flags) { narrow_read(path) } else { narrow(path) };
+    match host {
         Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
             p.as_ptr(),
             flags,
@@ -690,7 +800,7 @@ pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
 
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
-    let p = wide(path);
+    let p = if open_flags_read(flags) { wide_read(path) } else { wide(path) };
     host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
         p.ptr(),
         flags,
@@ -699,12 +809,12 @@ pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
-    let p = wide(path);
+    let p = wide_read(path);
     host!("ucrtbase.dll", "_wstat64": extern "C" fn(*const u16, *mut c_void) -> i32)(p.ptr(), stat)
 }
 
 pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
-    match narrow(path) {
+    match narrow_read(path) {
         Some(p) => {
             host!("ucrtbase.dll", "_wstat64i32": extern "C" fn(*const u16, *mut c_void) -> i32)(
                 p.as_ptr(),
@@ -745,8 +855,13 @@ const FIOPEN: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z";
 const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
 
 /// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
+/// Whether an `ios_base::openmode` only reads (`in`, no `out`, `app`, `trunc`).
+fn ios_mode_reads(mode: i32) -> bool {
+    mode & 0x1 != 0 && mode & (0x2 | 0x8 | 0x10) == 0
+}
+
 extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
-    let p = wide(path);
+    let p = if ios_mode_reads(mode) { wide_read(path) } else { wide(path) };
     host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
         p.ptr(),
         mode,
@@ -756,7 +871,8 @@ extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File 
 
 /// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
-    match narrow(path) {
+    let host = if ios_mode_reads(mode) { narrow_read(path) } else { narrow(path) };
+    match host {
         Some(p) => {
             host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
                 p.as_ptr(),
@@ -833,6 +949,26 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_reads_may_get_a_mods_file() {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        assert!(opens_to_read(GENERIC_READ, 3, 0x80));
+        assert!(opens_to_read(0, 3, 0), "asking about a file reads nothing");
+        assert!(!opens_to_read(GENERIC_READ | 0x4000_0000, 3, 0), "write");
+        assert!(!opens_to_read(GENERIC_READ | 0x0001_0000, 3, 0), "delete");
+        assert!(!opens_to_read(GENERIC_READ, 2, 0), "create always");
+        assert!(!opens_to_read(GENERIC_READ, 4, 0), "open always may create");
+        assert!(!opens_to_read(GENERIC_READ, 5, 0), "truncate");
+        assert!(!opens_to_read(GENERIC_READ, 3, 0x0400_0000), "delete on close");
+        let m = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(mode_reads(&m("rb")) && mode_reads(&m("r")) && mode_reads(&m("rt, ccs=UTF-8")));
+        assert!(!mode_reads(&m("r+b")) && !mode_reads(&m("wb")) && !mode_reads(&m("a")) && !mode_reads(&m("")));
+        assert!(!mode_reads(&m("rbD")) && !mode_reads(&m("rD, ccs=UTF-8")) && !mode_reads(&m("rb +")), "delete on close or a late +");
+        assert!(mode_reads(&m(" rb")) && mode_reads(&m("rbS")));
+        assert!(open_flags_read(0x8000) && !open_flags_read(0x8001) && !open_flags_read(0x8100));
+        assert!(ios_mode_reads(0x1 | 0x20) && !ios_mode_reads(0x2) && !ios_mode_reads(0x1 | 0x2) && !ios_mode_reads(0x20));
+    }
 
     fn utf16(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -1021,5 +1157,13 @@ mod tests {
             new_unmounted_a.as_secs_f64() * 1e3,
             old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn an_overflowing_fread_request_has_no_total() {
+        assert_eq!(super::fread_total(4, 1024), Some(4096));
+        assert_eq!(super::fread_total(0, usize::MAX), Some(0));
+        assert_eq!(super::fread_total(usize::MAX, 2), None);
+        assert_eq!(super::fread_total(usize::MAX / 2 + 1, 2), None);
     }
 }

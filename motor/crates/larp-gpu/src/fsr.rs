@@ -390,6 +390,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
+            // As DLSS's (`crate::dlss::sanitize_scalars`, from Androtim/MiniXS c7ae275, PR
+            // #490): a NaN or an infinity, a pre-exposure not above zero or a negative frame
+            // time never reaches the runtime. Valid values pass untouched.
+            d.jitter = crate::dlss::sanitize_jitter(title.jitter);
+            d.vectors_scale = crate::dlss::sanitize_fsr_mv_scale(title.vectors_scale);
+            (d.pre_exposure, d.frame_ms) = crate::dlss::sanitize_scalars(title.pre_exposure, title.frame_ms);
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {

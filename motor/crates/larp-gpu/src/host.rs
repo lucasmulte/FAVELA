@@ -2117,6 +2117,12 @@ fn create() -> windows::core::Result<Host> {
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
+        // FAVELA: Streamline, only when asked for (`frame_generation_backend =
+        // streamline`, `LARP_FG_BACKEND`): loaded before the device. Not
+        // asked, nothing of it is loaded or run (larpcity/larp b82c6f8a8f).
+        if crate::slfg::backend_streamline() {
+            crate::slfg::init();
+        }
         let device = create_host_device()?;
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
@@ -2144,10 +2150,15 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        // With Streamline's frame generation the direct queue is made through
+        // its device proxy (the native queue behind it is ours to submit on).
+        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+            Some(queue) => queue,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::compute_type(),
             ..Default::default()
@@ -2168,6 +2179,7 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        say_card(adapter.as_ref());
         // The first root signatures on the device: the places of the title's
         // static samplers.
         let nvidia = native && adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de);
@@ -2240,6 +2252,77 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it. From larpcity/larp 6bb0147
+/// (GPL-3.0-or-later).
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = match driver {
+        Some(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            if vendor == 0x10de {
+                // NVIDIA's public number: the last digit of the third part
+                // and the fourth (as `Host::nvidia_driver_version`).
+                let public = (part(16) % 10) * 10_000 + part(0);
+                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
+            }
+            text
+        }
+        None => "driver version not given by the system".to_owned(),
+    };
+    let budget = match budget_mb {
+        Some(mb) => format!("the system's budget for this process {mb} MB"),
+        None => "budget not given by the system".to_owned(),
+    };
+    format!(
+        "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
+    )
+}
+
+/// Says [`card_line`] for the host device's adapter in the log's summary
+/// lines.
+fn say_card(adapter: Option<&IDXGIAdapter3>) {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    let line = adapter.and_then(|adapter| unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let budget = adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+            .is_ok()
+            .then_some(own.Budget >> 20);
+        Some(card_line(
+            name.trim(),
+            desc.VendorId,
+            desc.DeviceId,
+            driver,
+            (desc.DedicatedVideoMemory >> 20) as u64,
+            budget,
+        ))
+    });
+    let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
+    println!("{line}");
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(
+        card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
+        "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \
+         591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB"
+    );
+    assert_eq!(
+        card_line("AMD Radeon RX 7800 XT", 0x1002, 0x747e, None, 16_368, None),
+        "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
+         16368 MB of its own memory, budget not given by the system"
+    )
 }
 
 /// Selects the first high-performance hardware D3D12 adapter that supports
@@ -3148,9 +3231,160 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+///
+/// Unset (or `0`/`off`/`false`/`no`), it is off: no mark is read or written, so
+/// an ordinary start or a measured one never pays for it by surprise. Only
+/// `auto` turns it on for the one start after a run whose device was removed
+/// without it ([`DRED_MARK`] under `%LOCALAPPDATA%\FAVELA`), and the frame line
+/// and the F3 panel then say so ([`dred_by_mark`]). The mark is spent by the
+/// start that reads it, so it never turns into a loop. Any other value: on.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| {
+        let env = dred_env();
+        let (on, by_mark) = dred_decide(env.as_deref(), dred_mark().as_deref());
+        if by_mark {
+            DRED_BY_MARK.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                "device-removed data: on for this start only (LARP_D3D12_DRED=auto), as the last run's device \
+                 was removed without it; every draw is named for it, so this start's frame times are not \
+                 comparable"
+            );
+        }
+        on
+    })
+}
+
+/// Set by [`dred_on`] when the mark of the last removal turned it on.
+static DRED_BY_MARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether device-removed data is on for this start by the mark of the last
+/// removal (`LARP_D3D12_DRED=auto`): the frame line and the F3 panel say so, as
+/// its markers and names cost CPU time a measurement must not count.
+pub(crate) fn dred_by_mark() -> bool {
+    dred_on() && DRED_BY_MARK.load(Ordering::Relaxed)
+}
+
+// Ported from Androtim/MiniXS 2bf3d24 (PR #465), crates/larp-gpu/src/host.rs (GPL-3.0-or-later;
+// credit there to RicerBoy/DropItLikeItsHot): DRED for the next start after a removal without it.
+// FAVELA: opt-in (`LARP_D3D12_DRED=auto`; upstream honours the mark by default); the mark lives
+// under %LOCALAPPDATA%\FAVELA (not the pipeline cache) and is removed by the start that reads
+// it; a mark that cannot be removed is not honoured.
+
+/// The file whose presence enables device-removed data for the next start ([`dred_on`]).
+const DRED_MARK: &str = "dred-next-start";
+
+/// `%LOCALAPPDATA%\FAVELA\dred-next-start`.
+fn dred_mark() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|l| std::path::PathBuf::from(l).join("FAVELA").join(DRED_MARK))
+}
+
+fn dred_env() -> Option<String> {
+    std::env::var_os("LARP_D3D12_DRED").map(|v| v.to_string_lossy().into_owned())
+}
+
+fn dred_explicitly_off(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+}
+
+/// `LARP_D3D12_DRED=auto`: the only setting that reads or writes the mark.
+fn dred_auto(env: Option<&str>) -> bool {
+    env.is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+}
+
+/// [`dred_on`] from `LARP_D3D12_DRED` (`env`) and the mark of a removal without it.
+fn dred_wanted(env: Option<&str>, marked: bool) -> bool {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        None => false,
+        Some(v) if dred_auto(Some(v)) => marked,
+        Some(v) => !dred_explicitly_off(v),
+    }
+}
+
+/// [`dred_on`]'s choice, and whether the mark at `mark` made it. Only with `auto` is the mark
+/// looked at: it is removed first (one start only); one that cannot be removed counts as none.
+fn dred_decide(env: Option<&str>, mark: Option<&std::path::Path>) -> (bool, bool) {
+    let auto = dred_auto(env);
+    let marked = auto && mark.is_some_and(|m| m.is_file() && std::fs::remove_file(m).is_ok());
+    let on = dred_wanted(env, marked);
+    (on, on && auto)
+}
+
+/// The device was removed with device-removed data off: with `LARP_D3D12_DRED=auto`, DRED is
+/// scheduled for the next start ([`dred_on`]); otherwise nothing is written.
+fn dred_next_start() -> &'static str {
+    dred_schedule(dred_env().as_deref(), dred_mark().as_deref())
+}
+
+fn dred_schedule(env: Option<&str>, mark: Option<&std::path::Path>) -> &'static str {
+    if env.is_some_and(dred_explicitly_off) {
+        return "; no breadcrumbs (device-removed data off by LARP_D3D12_DRED)";
+    }
+    if !dred_auto(env) {
+        return "; no breadcrumbs (device-removed data was off: LARP_D3D12_DRED=1 turns it on, \
+                =auto for the next start after a removal)";
+    }
+    let written = mark.map(|m| {
+        if let Some(folder) = m.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(m, b"")
+    });
+    match written {
+        Some(Ok(())) => {
+            "; no breadcrumbs (device-removed data was off: LARP_D3D12_DRED=auto turns it on for the next start; =1 always)"
+        }
+        _ => "; no breadcrumbs (device-removed data was off: LARP_D3D12_DRED=1 turns it on)",
+    }
+}
+
+#[cfg(test)]
+mod dred_mark_tests {
+    use super::{dred_decide, dred_schedule, dred_wanted};
+
+    /// From MiniXS's test, with FAVELA's opt-in: without `auto` the mark does nothing.
+    #[test]
+    fn device_removed_data_follows_switch_and_mark() {
+        assert!(dred_wanted(Some("1"), false));
+        assert!(!dred_wanted(Some("0"), true));
+        assert!(!dred_wanted(Some("off"), true));
+        assert!(!dred_wanted(Some(""), true));
+        assert!(!dred_wanted(None, true));
+        assert!(!dred_wanted(None, false));
+        assert!(dred_wanted(Some("auto"), true));
+        assert!(dred_wanted(Some(" AUTO "), true));
+        assert!(!dred_wanted(Some("auto"), false));
+    }
+
+    /// FAVELA: unset, `0` and `1` never write nor read the mark (an ordinary or a measured start
+    /// is not slowed by the last run's removal); with `auto` it turns DRED on for one start only.
+    /// Only a temp folder is touched.
+    #[test]
+    fn the_mark_is_good_for_one_start() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-dred-{}-{unique}", std::process::id()));
+        let mark = root.join("FAVELA").join(super::DRED_MARK);
+        // Unset: no mark is written.
+        assert!(dred_schedule(None, Some(&mark)).contains("=auto"));
+        assert!(!mark.exists(), "unset writes no mark");
+        assert!(dred_schedule(Some("0"), Some(&mark)).contains("off by"));
+        assert!(!mark.exists(), "=0 writes no mark");
+        // `auto`: written, honoured once, spent.
+        assert!(dred_schedule(Some("auto"), Some(&mark)).contains("next start"));
+        assert!(mark.is_file(), "the folder is made");
+        assert_eq!(dred_decide(None, Some(&mark)), (false, false), "unset does not honour it");
+        assert_eq!(dred_decide(Some("0"), Some(&mark)), (false, false), "nor does =0");
+        assert_eq!(dred_decide(Some("1"), Some(&mark)), (true, false), "=1 is on by itself");
+        assert!(mark.is_file(), "and none of them spends it");
+        assert_eq!(dred_decide(Some("auto"), Some(&mark)), (true, true));
+        assert!(!mark.exists(), "spent by the start that read it");
+        assert_eq!(dred_decide(Some("auto"), Some(&mark)), (false, false), "and only that one");
+        assert_eq!(dred_decide(Some("1"), None), (true, false));
+        assert_eq!(dred_decide(None, None), (false, false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -5077,8 +5311,9 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it (a reference held:
+    /// larpcity 6e1c82a #3033).
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -5117,16 +5352,36 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
-    written: Vec::new(),
-    by_copy: Vec::new(),
-    lists: 0,
-    settling: false,
-    poke: false,
-    landed: Vec::new(),
-    in_hand: Vec::new(),
-});
+impl Line {
+    const fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        }
+    }
+
+    // Porte de larpcity/larp 6e1c82a (#3033), GPL-3.0-or-later: o sinal
+    // adiado segura a fence até ser posto ou descartado.
+    fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
+        if self.line.is_empty() && !self.settling {
+            return false;
+        }
+        self.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+        true
+    }
+}
+
+fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
+    crate::fence::set(fence.as_this(), value);
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -6134,15 +6389,14 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    if !line.push_signal(fence, value) {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6150,6 +6404,78 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
+}
+
+#[cfg(test)]
+mod late_signal_tests {
+    // Porte de larpcity/larp 6e1c82a (#3033), GPL-3.0-or-later.
+    use super::{Late, Line, settle_late_signal};
+    use crate::object::{self, S_OK, This};
+
+    #[test]
+    fn late_signal_retains_fence_until_settled_or_dropped() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let refs = |obj: This| -> u32 {
+            object::add_ref(obj);
+            release_com(obj)
+        };
+
+        let mut line = Line::new();
+        let f1 = make_fence(0);
+        let f2 = make_fence(0);
+        let f3 = make_fence(0);
+
+        // Idle line does not enqueue or retain.
+        assert!(!line.push_signal(f1, 7));
+        assert_eq!(refs(f1), 1);
+
+        // While a flight is settling, late signals retain their fence.
+        line.settling = true;
+        assert!(line.push_signal(f1, 7));
+        assert_eq!(refs(f1), 2);
+        assert!(line.push_signal(f2, 9));
+        assert_eq!(refs(f2), 2);
+
+        // Title releases f1 before settle: the deferred Late::Signal keeps it alive.
+        assert_eq!(release_com(f1), 1);
+        assert_eq!(crate::fence::value(f1), 0);
+
+        // Settle both signals: f1 is written safely then freed on drop; f2 reaches 9 and drops to 1.
+        for item in line.line.drain(..) {
+            match item {
+                Late::Signal(fence, value) => settle_late_signal(fence, value),
+                _ => unreachable!("only Late::Signal items queued"),
+            }
+        }
+        assert_eq!(crate::fence::value(f2), 9);
+        assert_eq!(refs(f2), 1);
+        assert_eq!(release_com(f2), 0);
+
+        // Dropping an unsettled Late::Signal also releases its fence reference.
+        assert!(line.push_signal(f3, 11));
+        assert_eq!(refs(f3), 2);
+        line.line.clear();
+        assert_eq!(refs(f3), 1);
+        assert_eq!(release_com(f3), 0);
+    }
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -9494,7 +9820,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => settle_late_signal(fence, value),
             }
         }
         if last > 0 {
@@ -10150,14 +10476,24 @@ impl Host {
 
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
-    /// it so far, and signals `fence` with `value` behind it. The list
-    /// reads the texture the title presents and textures of the caller's
+    /// it so far (and `behind`, a fence of the caller's signalled on another
+    /// queue, at its value), and signals `fence` with `value` behind it. The
+    /// list reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
-    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
+    pub(crate) fn run_own(
+        &self,
+        list: &ID3D12CommandList,
+        behind: Option<(&ID3D12Fence, u64)>,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        // SAFETY: a closed list, our queue and the caller's fences.
         unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+            if let Some((other, at)) = behind {
+                self.queues[crate::queues::GRAPHICS].Wait(other, at)?;
+            }
+            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.clone())]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
@@ -10976,6 +11312,16 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        let mut text = self.dred_output(runs);
+        // Off: with `LARP_D3D12_DRED=auto` the next start has it, once (`dred_on`); else a hint.
+        if !dred_on() {
+            text.push_str(dred_next_start());
+        }
+        text
+    }
+
+    /// [`Host::removal_data`] from the runtime's device-removed data.
+    fn dred_output(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
@@ -10988,9 +11334,18 @@ impl Host {
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let raw = fault.PageFaultVA;
+                // What we name is matched against the address the GPU used:
+                // Intel's runtime hands it back cut to 48 bits (larpcity/larp
+                // 0e5d599, #2484).
+                let va = sign_extended_fault(raw).unwrap_or(raw);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
+                text.push_str(&format!("; page fault at {raw:#x}"));
+                if va != raw {
+                    text.push_str(&format!(
+                        " (read as {va:#x}: the runtime gave the address without its sign-extended top 16 bits)"
+                    ));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -11242,6 +11597,12 @@ impl Host {
 }
 
 impl HostList {
+    /// FAVELA: the list's kind (`crate::allocators::DIRECT` or `COMPUTE`),
+    /// for `crate::dlssfg`'s copies of Streamline's inputs.
+    pub(crate) fn kind(&self) -> usize {
+        self.alloc_kind
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -13849,6 +14210,38 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
+/// frame generation owns it (`crate::slfg::buffers`), or where the layer's
+/// own is asked for and `LARP_FG_BUFFERS` says how many ([`fg_buffers`]).
+fn buffers() -> u32 {
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else if let Some(n) = fg_buffers()
+        && crate::dlssfg::asked_any()
+    {
+        n
+    } else {
+        BUFFERS
+    }
+}
+
+/// FAVELA (10/12): `LARP_FG_BUFFERS=2..8` (unset: [`BUFFERS`] as before), the
+/// swap chain's back buffers while the layer's own frame generation is asked
+/// for: its pictures are presented two to six times a frame of the title,
+/// and with two buffers a `Present` waits for one sooner. Taken at the
+/// present after frame generation is asked for or let go, as a change of
+/// size is (the buffers made again).
+fn fg_buffers() -> Option<u32> {
+    static N: OnceLock<Option<u32>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("LARP_FG_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n));
+        if let Some(n) = n {
+            tracing::info!(buffers = n, "swap chain: {n} back buffers while the layer's frame generation is asked for (LARP_FG_BUFFERS)");
+        }
+        n
+    })
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -13864,6 +14257,47 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
+/// FAVELA: Streamline's end at the title's exit (`crate::slfg::shutdown`):
+/// with no present under way (the presenter's lock, waited for a while),
+/// `off` turns DLSS-G off and says whether it was on (then presented once,
+/// where the off takes hold), the swap chain (Streamline's proxy) is let go,
+/// and `then` runs before the lock is let go. Where no present ends in time
+/// (or this thread is the one presenting), nothing is done.
+pub(crate) fn streamline_exit(off: impl FnOnce() -> bool, then: impl FnOnce()) {
+    let Some(host) = host() else {
+        then();
+        return;
+    };
+    let mut presenter = None;
+    for _ in 0..50 {
+        match host.presenter.try_lock() {
+            Ok(held) => {
+                presenter = Some(held);
+                break;
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                presenter = Some(e.into_inner());
+                break;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    let Some(mut presenter) = presenter else {
+        tracing::warn!("Streamline: a present is still under way at the title's exit; Streamline is left as it is");
+        return;
+    };
+    if let Some(p) = presenter.as_ref() {
+        settle_now(WHY_SYNC);
+        if off() {
+            // SAFETY: the swap chain's own back buffer, presented again.
+            let _ = unsafe { p.swap_chain.Present(0, present_flags()) };
+            settle_now(WHY_SYNC);
+        }
+    }
+    *presenter = None;
+    then();
+}
+
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
@@ -13873,6 +14307,8 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// Its back buffers ([`buffers`]).
+    buffers: u32,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -14076,6 +14512,12 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        // FAVELA (10/12): where frame generation's CPU time went
+        // (`crate::dlssfg::spans_line`), and with `LARP_SUBMIT_STAGES=1` the
+        // stages of the submissions (`crate::submitzones::stages_line`), over
+        // the same frames.
+        let fg = crate::dlssfg::spans_line(frames);
+        let stages = crate::submitzones::stages_line(frames);
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -14167,7 +14609,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -14233,6 +14675,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::reflex::line();
+            crate::antilag::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -14332,11 +14775,17 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            if !stages.is_empty() {
+                tracing::info!("{stages}");
+            }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{dred}{fg}",
                 making = crate::pipeline::making(),
+                // FAVELA: a start that `LARP_D3D12_DRED=auto` turned DRED on for (`dred_by_mark`)
+                // names every draw: its frame times are not to be compared.
+                dred = if dred_by_mark() { "; DRED on by the mark of the last removal (not comparable)" } else { "" },
             );
             crate::cardzones::report();
             crate::shadow::memory_line();
@@ -14359,17 +14808,15 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+        // FAVELA (09/12, the user): the window says only "FAVELA", not the title's own name
+        // ("Americas") nor "larp" and the counters (the F9 meter shows the frame rate).
+        // Written once; the log keeps the counters.
+        if self.caption.is_some() {
+            return;
         }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let _ = (fps, ms, draws);
+        let mut text: Vec<u16> = "FAVELA".encode_utf16().collect();
+        self.caption = Some(text.clone());
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -14471,6 +14918,16 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::presentqueue::idle_if_in_use();
+            // FAVELA: DLSS-G off before the swap chain goes (taken at a
+            // present; the window is gone, so its result does not matter).
+            if crate::slfg::resizing()
+                && let Some(p) = presenter.as_ref()
+            {
+                // SAFETY: the swap chain's own back buffer, presented again.
+                let _ = unsafe { p.swap_chain.Present(0, present_flags()) };
+                settle_now(WHY_SYNC);
+            }
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -14486,23 +14943,37 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        let buffers = buffers();
+        // (A count of buffers that changed is taken only with
+        // `LARP_FG_BUFFERS`: without it, as before, only a size or format.)
+        let recount = fg_buffers().is_some() && p.buffers != buffers;
+        if (p.width, p.height, p.format) != (width, height, format) || recount {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::presentqueue::idle_if_in_use();
+            // FAVELA: DLSS-G's off takes hold at a present (Streamline's
+            // guide, 6.0 and 12.0): one before the buffers are made again,
+            // so that Streamline's pacer no longer presents.
+            if crate::slfg::resizing() {
+                // SAFETY: the swap chain's own back buffer, presented again.
+                let _ = unsafe { p.swap_chain.Present(0, present_flags()) };
+                settle_now(WHY_SYNC);
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
+                    (p.width, p.height, p.format, p.buffers) = (width, height, format, buffers);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
                         height,
                         format = format.0,
+                        buffers,
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
@@ -14520,7 +14991,12 @@ impl Host {
         let photo = crate::photo::wanted();
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || photo;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        // Streamline's frame generation (`crate::slfg`): the swap chain is
+        // its own and generates at our present; larp's own stays out.
+        let streamline = crate::slfg::live();
+        if !streamline
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+        {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -14552,6 +15028,13 @@ impl Host {
             };
             copy.reset();
             let list = &copy.list;
+            // FAVELA: with the swap chain on a queue of its own
+            // (`crate::presentqueue`): the copy into its buffer is behind the
+            // presents made there so far, on the card.
+            let own_queue = crate::presentqueue::in_use();
+            if let Some(q) = own_queue {
+                q.graphics_behind(&self.queues[crate::queues::GRAPHICS]);
+            }
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
@@ -14638,7 +15121,21 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                if streamline {
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                }
+                // On the swap chain's own queue: behind the copy, then a
+                // signal for what writes its buffers next.
+                if let Some(q) = own_queue {
+                    q.behind_graphics(&self.queues[crate::queues::GRAPHICS]);
+                }
                 presented(p.swap_chain.Present(0, present_flags()));
+                if let Some(q) = own_queue {
+                    q.presented();
+                }
+                if streamline {
+                    crate::slfg::after_present();
+                }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -14685,14 +15182,38 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // With Streamline's frame generation: through its factory proxy
+            // and on its queue proxy, so the swap chain is its proxy.
+            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+            });
+            crate::presentqueue::set_in_use(false);
+            let swap_chain = match proxied {
+                Some(Ok(swap_chain)) => {
+                    crate::slfg::swap_chain_made(true, None);
+                    swap_chain
+                }
+                Some(Err(e)) => {
+                    crate::slfg::swap_chain_made(false, Some(&e));
+                    factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?
+                }
+                // FAVELA: on a queue of its own where asked
+                // (`crate::presentqueue`), else on the graphics queue.
+                None => {
+                    let own = if crate::presentqueue::wanted() { crate::presentqueue::make(&self.device) } else { None };
+                    let queue = own.map_or(&self.queues[crate::queues::GRAPHICS], |q| &q.queue);
+                    let made = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+                    crate::presentqueue::set_in_use(own.is_some());
+                    made
+                }
+            };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -14707,29 +15228,9 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("LARP_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
-            }
+            // FAVELA: the display mode (`LARP_DISPLAY_MODE`, `crate::display_mode`), posted to
+            // the window's own thread (never waited on from here).
+            crate::display_mode::swap_chain_made(hwnd.0 as isize);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -14745,6 +15246,7 @@ impl Host {
                 width,
                 height,
                 format,
+                buffers: desc.BufferCount,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -14786,6 +15288,11 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`SHOWN_IN`]'s window as a number (`crate::display_mode`); 0 before there is one.
+pub(crate) fn shown_in() -> isize {
+    SHOWN_IN.load(Ordering::Acquire) as isize
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -14841,6 +15348,38 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
         }
         (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
     }
+}
+
+/// FAVELA: the refresh rate of the monitor the picture's window is on (the
+/// nearest, where it is on none), as Windows has it now; `None` before there
+/// is a window or where it is not known. By the window's monitor, not the
+/// swap chain's output: on a laptop whose card has no output of its own
+/// (Optimus) the swap chain names none. The calls may wait on the driver:
+/// never on the title's present (`crate::dlssfg` asks on its own thread).
+pub(crate) fn shown_monitor_hz() -> Option<f64> {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MONITORINFOEXW, MonitorFromWindow,
+    };
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: plain queries of a window of this process and the monitor it
+    // is on; `info` is a MONITORINFOEXW whose size says so, and its device
+    // name is ended by a 0 within its 32 (checked).
+    let found = unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        !monitor.is_invalid()
+            && GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()).as_bool()
+            && info.szDevice.contains(&0)
+            && EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
+    };
+    // (0 and 1 are the display's default rate, not a rate)
+    (found && mode.dmDisplayFrequency > 1).then_some(f64::from(mode.dmDisplayFrequency))
 }
 
 /// The result of a swap chain's Present: one other than plain success is
@@ -14947,6 +15486,12 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// The host adapter's PCI vendor id (`0x10de` NVIDIA, `0x1002` AMD),
+    /// where it can be asked.
+    pub(crate) fn vendor(&self) -> Option<u32> {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| d.VendorId)
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
@@ -15374,6 +15919,60 @@ fn last_notes(runs: &[&HostList]) -> String {
     text
 }
 
+// Ported from larpcity/larp 0e5d599 (#2484), crates/larp-gpu/src/host.rs (GPL-3.0-or-later).
+/// The address a device-removed page fault really was at, when the
+/// runtime reports it cut to 48 bits: bit 47 set and nothing above it.
+/// Intel's runtime gives `0xb80210040000` for an allocation it lists at
+/// `0xffffb80210040000` (#2246). No host hands out GPU addresses past
+/// 128 TiB without the sign-extended top bits, so such a value is always the
+/// cut form; anything else is the address as it is (`None`).
+fn sign_extended_fault(va: u64) -> Option<u64> {
+    (va >> 47 == 1).then_some(va | 0xffff_0000_0000_0000)
+}
+
+#[cfg(test)]
+mod fault_address_tests {
+    use super::*;
+
+    #[test]
+    fn a_fault_cut_to_48_bits_reads_as_the_sign_extended_address() {
+        // The B580 report in #2246: DRED lists the allocation at the full
+        // address and gives the fault without its top 16 bits.
+        assert_eq!(
+            sign_extended_fault(0xb802_1004_0000),
+            Some(0xffff_b802_1004_0000)
+        );
+        assert_eq!(
+            sign_extended_fault(0x8000_0000_0000),
+            Some(0xffff_8000_0000_0000)
+        );
+        assert_eq!(sign_extended_fault(0xffff_ffff_ffff), Some(u64::MAX));
+    }
+
+    #[test]
+    fn other_faults_are_taken_as_they_are() {
+        // Below bit 47 (NVIDIA, AMD), already sign-extended, or past
+        // 48 bits without the extension: nothing to undo.
+        for va in [
+            0x1_2345_6000,
+            0x7fff_ffff_ffff,
+            0xffff_b802_1004_0000,
+            0x1_8000_0000_0000,
+        ] {
+            assert_eq!(sign_extended_fault(va), None, "{va:#x}");
+        }
+    }
+
+    #[test]
+    fn the_extended_fault_lands_inside_the_source_it_was_cut_from() {
+        let source = (0xffff_b802_1000_0000, 0x10_0000);
+        let raw = 0xb802_1004_0000;
+        assert!(fault_in(raw, source).ends_with("below its source)"));
+        let va = sign_extended_fault(raw).unwrap_or(raw);
+        assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
@@ -15500,167 +16099,12 @@ extern "system" fn window_proc(
 }
 
 /// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter in
-/// the window the picture is shown in, which then goes no further. The key
-/// switches that window between how it was and a borderless window over
-/// its monitor ([`switch_borderless`]). The swap chain is not touched: its
-/// buffers keep the title's size and stretch to the window, as they do to
-/// a window of any size, so neither the copy into them nor frame
-/// generation (made for the picture's size) is told anything.
-/// Private message posted from the render thread to switch `hwnd` to
-/// borderless fullscreen safely on its own Win32 message-loop thread.
-const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
-
+/// ours), before anything else sees `message`: true if it is the layer's
+/// own and goes no further. FAVELA: the display mode's (`crate::display_mode`):
+/// its private message, Alt+Enter (between the mode and a window with its
+/// frame), and the window's changes of place, only looked at.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    // The startup display mode (`LARP_DISPLAY_MODE`): borderless once, on the window's thread.
-    if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
-        }
-        return true;
-    }
-    // The menu's borderless option ([`ask_borderless`]): taken up on the window's own
-    // thread, at any message of the window shown in (the option posts one).
-    if hwnd as usize != 0 && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) && !SWITCHING.load(Ordering::Relaxed) {
-        let asked = BORDERLESS_ASKED.load(Ordering::Relaxed);
-        if asked != 0 && (asked == 2) != BORDERLESS_NOW.load(Ordering::Relaxed) {
-            switch_borderless(HWND(hwnd));
-        }
-    }
-    // Alt held: bit 29 of the key's flags.
-    const ALT: isize = 1 << 29;
-    // The key was already down: a repeat.
-    const REPEAT: isize = 1 << 30;
-    const VK_RETURN: usize = 0x0D;
-    let enter = match message {
-        WM_SYSKEYDOWN => wparam == VK_RETURN,
-        // The character the key makes, which the default procedure would
-        // turn into the window menu's key.
-        WM_SYSCHAR => wparam == usize::from(b'\r'),
-        _ => false,
-    };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
-        return false;
-    }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd));
-        // Alt+Enter wins over the menu's choice until the menu changes it again.
-        let now = BORDERLESS_NOW.load(Ordering::Relaxed);
-        if BORDERLESS_ASKED.load(Ordering::Relaxed) != 0 {
-            BORDERLESS_ASKED.store(if now { 2 } else { 1 }, Ordering::Relaxed);
-        }
-    }
-    true
-}
-
-/// Whether the window shown in is borderless over its monitor now.
-static BORDERLESS_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// What the menu asks: 0 nothing (the window stays as Alt+Enter leaves it), 1 a window
-/// with its frame, 2 borderless.
-static BORDERLESS_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// [`switch_borderless`] is running: the messages it sends the window take nothing up.
-static SWITCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The menu's borderless option (`None`: its default, the window as it is). Taken up on
-/// the window's thread at its next message, which this posts.
-pub fn ask_borderless(on: Option<bool>) {
-    BORDERLESS_ASKED.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
-    let shown = SHOWN_IN.load(Ordering::Acquire);
-    if shown != 0 {
-        // SAFETY: a plain post to the window; a window gone makes it fail, nothing else.
-        let _ = unsafe { PostMessageW(Some(HWND(shown as *mut _)), WM_NULL, WPARAM(0), LPARAM(0)) };
-    }
-}
-
-/// The menu's line for the borderless option.
-pub fn borderless_status() -> String {
-    if BORDERLESS_NOW.load(Ordering::Relaxed) { "Borderless over the monitor.".to_owned() } else { "A window with its frame.".to_owned() }
-}
-
-/// How a window was before [`switch_borderless`] made it cover its monitor.
-struct Windowed {
-    hwnd: usize,
-    style: isize,
-    ex_style: isize,
-    placement: WINDOWPLACEMENT,
-}
-
-// SAFETY: a window's handle as a number and plain values.
-unsafe impl Send for Windowed {}
-
-static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
-
-/// Makes `hwnd` a borderless window over the monitor it is on, or, if it
-/// is one, puts back its frame, place and size. On the window's thread.
-/// Ends [`SWITCHING`] however [`switch_borderless`] returns.
-struct Switched;
-impl Drop for Switched {
-    fn drop(&mut self) {
-        SWITCHING.store(false, Ordering::Relaxed);
-    }
-}
-
-fn switch_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    SWITCHING.store(true, Ordering::Relaxed);
-    let _done = Switched;
-    // Not held while the window is moved: that sends it messages.
-    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    // SAFETY: our caller's window, on its own thread; plain calls on it.
-    unsafe {
-        if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
-            let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
-            BORDERLESS_NOW.store(false, Ordering::Relaxed);
-            tracing::debug!("Alt+Enter: the window is back as it was");
-            return;
-        }
-        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
-            return;
-        }
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
-        let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            m.left,
-            m.top,
-            m.right - m.left,
-            m.bottom - m.top,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
-        BORDERLESS_NOW.store(true, Ordering::Relaxed);
-        tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
-        );
-    }
+    crate::display_mode::message(hwnd as isize, message, wparam, lparam)
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
@@ -15700,6 +16144,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         )
         .inspect(|hwnd| {
             crate::splash::hide(hwnd.0 as isize);
+            // The game's icon, not the blank one of a class without any.
+            crate::icon::put_on(hwnd.0 as isize);
             let _ = ShowWindow(*hwnd, SW_SHOW);
         })
     }

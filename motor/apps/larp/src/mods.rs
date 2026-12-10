@@ -1,20 +1,13 @@
-//! Native mod DLL/ASI loader and MFG Unlocker loader for `larp`.
+//! Native mod DLL/ASI loader for `larp`.
 //!
-//! - `LARP_MFG_UNLOCKER=1` or `LARP_MFG_UNLOCKER_DLL=<path>`: loads MFG Unlocker (`winmm.dll`)
-//!   before the D3D12 device or Streamline initializes, unlocking DLSS Frame Generation / MFG
-//!   on RTX 30-series GPUs.
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!
+//! FAVELA: the inherited MFG Unlocker loader (`LARP_MFG_UNLOCKER`, `LARP_MFG_UNLOCKER_DLL`) is
+//! gone: house rule keeps MFG Unlocker out.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-static MFG_LOADED: AtomicBool = AtomicBool::new(false);
-
-pub fn mfg_loaded() -> bool {
-    MFG_LOADED.load(Ordering::Relaxed)
-}
 
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
@@ -35,56 +28,6 @@ fn load_library(path: &Path) -> Result<(), u32> {
 #[cfg(not(windows))]
 fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
-}
-
-fn find_mfg_dll() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return Some(explicit);
-    }
-    let enabled = std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1");
-    if !enabled {
-        return None;
-    }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            candidates.push(bin_dir.join("mfg").join("winmm.dll"));
-            if let Some(root) = bin_dir.parent() {
-                candidates.push(root.join("mfg").join("winmm.dll"));
-            }
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push(local.join("larp").join("mfg").join("winmm.dll"));
-        candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.
-pub fn load_mfg() {
-    let Some(dll) = find_mfg_dll() else {
-        if std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1") {
-            tracing::warn!(
-                "LARP_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\larp\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
-            );
-        }
-        return;
-    };
-    match load_library(&dll) {
-        Ok(()) => {
-            MFG_LOADED.store(true, Ordering::Relaxed);
-            tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
-        }
-        Err(code) => {
-            tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
-            eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
-        }
-    }
 }
 
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\larp\mods`.

@@ -97,6 +97,13 @@ pub struct Bools {
     overflow: bool,
     /// The nodes it may hold.
     limit: usize,
+    /// When it stops taking nodes once it holds as many as the second, if ever
+    /// ([`Self::until`]).
+    deadline: Option<(std::time::Instant, usize)>,
+    /// Whether it overflowed for its deadline ([`Self::late`]).
+    late: bool,
+    /// The results its memo keeps at most ([`Self::remember`]).
+    results: usize,
 }
 //~ was
 //    overflow: bool,
@@ -137,6 +144,10 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+//~ ray tracing
+/// Nodes made between two looks at a table's deadline ([`Bools::until`]).
+const DEADLINE_EVERY: usize = 1 << 16;
+//~ end
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -164,6 +175,9 @@ impl Bools {
 //~ ray tracing
             overflow: false,
             limit: MAX_NODES,
+            deadline: None,
+            late: false,
+            results: usize::MAX,
 //~ was
 //            overflow: false,
 //~ end
@@ -192,6 +206,9 @@ impl Bools {
 //~ ray tracing
             overflow: self.overflow,
             limit: self.limit,
+            deadline: self.deadline,
+            late: self.late,
+            results: self.results,
 //~ was
 //            overflow: self.overflow,
 //~ end
@@ -265,7 +282,7 @@ impl Bools {
             return b;
         }
 //~ ray tracing
-        if self.nodes.len() >= self.limit {
+        if self.nodes.len() >= self.limit || self.past_deadline(self.nodes.len()) {
 //~ was
 //        if self.nodes.len() >= MAX_NODES {
 //~ end
@@ -306,7 +323,19 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
+//~ ray tracing
+        // (a memo of more results than it may keep starts anew: it only saves work, the nodes
+        // are the same; and work that makes no node still looks at the deadline)
+        if self.memo.len() >= self.results {
+            self.memo.clear();
+        }
+        if self.past_deadline(self.memo.len()) {
+            self.overflow = true;
+        }
         self.memo.insert((f, g, h), r);
+//~ was
+//        self.memo.insert((f, g, h), r);
+//~ end
         r
     }
 
@@ -478,6 +507,47 @@ impl Bools {
     /// Lets it hold `limit` nodes.
     pub(crate) fn allow(&mut self, limit: usize) {
         self.limit = limit;
+    }
+
+    /// Has it, once it holds `from` nodes, take no more work from `at` on: it overflows
+    /// ([`Self::overflowed`]) at the first [`DEADLINE_EVERY`]th node or memo result made
+    /// past both. Below `from` nodes it is as without a deadline.
+    pub(crate) fn until(&mut self, at: std::time::Instant, from: usize) {
+        self.deadline = Some((at, from));
+    }
+
+    /// Has its memo of results keep at most `results` of them (more: it starts anew).
+    pub(crate) fn remember(&mut self, results: usize) {
+        self.results = results;
+    }
+
+    /// Whether it overflowed because its deadline passed ([`Self::until`]), not for its nodes.
+    pub(crate) fn late(&self) -> bool {
+        self.late
+    }
+
+    /// The nodes it holds.
+    pub(crate) fn size(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether a table with a deadline is past it, `n` the count of what is being made (nodes
+    /// or memo results): looked at once every [`DEADLINE_EVERY`] of them, only once it holds
+    /// the nodes the deadline starts from and has not overflowed for its nodes; for good once
+    /// it was.
+    fn past_deadline(&mut self, n: usize) -> bool {
+        let Some((at, from)) = self.deadline else {
+            return false;
+        };
+        if !self.late
+            && !self.overflow
+            && self.nodes.len() >= from
+            && n % DEADLINE_EVERY == 0
+            && std::time::Instant::now() >= at
+        {
+            self.late = true;
+        }
+        self.late
     }
 //~ was
 //    pub(crate) fn overflowed(&self) -> bool {
@@ -1784,3 +1854,140 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
         None => Ok(()),
     }
 }
+//~ ray tracing
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// `n` distinct nodes, each its own variable.
+    fn fill(b: &mut Bools, n: u32) {
+        for v in 0..n {
+            b.mk(v, Bool::FALSE, Bool::TRUE);
+        }
+    }
+
+    /// A table past its deadline overflows at the next [`DEADLINE_EVERY`]th node, and for good;
+    /// one without a deadline, or before it, does not.
+    #[test]
+    fn a_deadline_overflows_the_table() {
+        let mut b = Bools::new();
+        b.allow(1 << 24);
+        fill(&mut b, 3 * DEADLINE_EVERY as u32);
+        assert!(!b.overflowed() && !b.late(), "no deadline");
+
+        let mut b = Bools::new();
+        b.allow(1 << 24);
+        b.until(Instant::now() + Duration::from_secs(3600), 0);
+        fill(&mut b, 3 * DEADLINE_EVERY as u32);
+        assert!(!b.overflowed(), "before the deadline");
+
+        let mut b = Bools::new();
+        b.allow(1 << 24);
+        b.until(Instant::now(), 0);
+        fill(&mut b, 3 * DEADLINE_EVERY as u32);
+        assert!(b.overflowed() && b.late(), "past the deadline");
+        // (it stops at the first look, and takes no node after)
+        assert_eq!(b.size(), DEADLINE_EVERY);
+        assert_eq!(b.mk(u32::MAX - 1, Bool::FALSE, Bool::TRUE), Bool::FALSE);
+        assert_eq!(b.size(), DEADLINE_EVERY);
+        // (a copy keeps it)
+        assert!(b.same_nodes().late());
+    }
+
+    /// A deadline counts only once the table holds the nodes it starts from: below them a table
+    /// past it is as one without (so a program that fits the old room is as before).
+    #[test]
+    fn a_deadline_waits_for_its_nodes() {
+        let mut b = Bools::new();
+        b.allow(1 << 24);
+        b.until(Instant::now(), 1 << 24);
+        fill(&mut b, 3 * DEADLINE_EVERY as u32);
+        assert!(!b.overflowed() && !b.late(), "below the nodes it starts from");
+        assert_eq!(b.size(), 2 + 3 * DEADLINE_EVERY);
+
+        let mut b = Bools::new();
+        b.allow(1 << 24);
+        b.until(Instant::now(), 2 * DEADLINE_EVERY);
+        fill(&mut b, 3 * DEADLINE_EVERY as u32);
+        assert!(b.overflowed() && b.late(), "past them");
+        assert_eq!(b.size(), 2 * DEADLINE_EVERY);
+    }
+
+    /// Work that makes no node (results already in the table) looks at the deadline too, at
+    /// every [`DEADLINE_EVERY`]th result its memo keeps.
+    #[test]
+    fn a_deadline_stops_work_without_new_nodes() {
+        let mut b = Bools::new();
+        b.allow(1 << 24);
+        let n = DEADLINE_EVERY as u32;
+        let not: Vec<Bool> = (0..n)
+            .map(|v| {
+                let x = b.mk(v, Bool::FALSE, Bool::TRUE);
+                b.not(x)
+            })
+            .collect();
+        let size = b.size();
+        b.until(Instant::now(), 0);
+        for (v, &x) in not.iter().enumerate() {
+            // (not not x: x, a node it has)
+            let r = b.not(x);
+            if b.overflowed() {
+                break;
+            }
+            assert_eq!(r, b.mk(v as u32, Bool::FALSE, Bool::TRUE));
+        }
+        assert!(b.overflowed() && b.late());
+        assert_eq!(b.size(), size);
+    }
+
+    /// A table that fills up overflows as before, and is not late, even once past its deadline.
+    #[test]
+    fn a_full_table_is_not_late() {
+        let mut b = Bools::new();
+        b.allow(1000);
+        b.until(Instant::now() + Duration::from_secs(3600), 0);
+        fill(&mut b, 2000);
+        assert!(b.overflowed() && !b.late());
+        assert_eq!(b.size(), 1000);
+
+        let mut b = Bools::new();
+        b.allow(1000);
+        fill(&mut b, 2000);
+        b.until(Instant::now(), 0);
+        fill(&mut b, 3 * DEADLINE_EVERY as u32);
+        assert!(b.overflowed() && !b.late());
+    }
+
+    /// A memo that may keep few results makes the same nodes, and keeps no more than it may.
+    #[test]
+    fn a_small_memo_makes_the_same_nodes() {
+        let build = |b: &mut Bools| {
+            let x: Vec<Bool> = (0..48).map(|v| b.mk(v, Bool::FALSE, Bool::TRUE)).collect();
+            let mut out = Vec::new();
+            for round in 0..3 {
+                let mut acc = Bool::FALSE;
+                for w in x.windows(3) {
+                    let t = b.and(w[0], w[(round + 1) % 3]);
+                    let t = b.or(t, w[2]);
+                    let nw = b.not(w[round % 3]);
+                    let u = b.and(acc, nw);
+                    acc = b.or(u, t);
+                    out.push(acc);
+                }
+            }
+            out
+        };
+        let mut all = Bools::new();
+        all.allow(1 << 24);
+        let mut few = Bools::new();
+        few.allow(1 << 24);
+        few.remember(8);
+        assert_eq!(build(&mut all), build(&mut few));
+        assert_eq!(all.nodes, few.nodes);
+        assert!(few.memo.len() <= 8 && all.memo.len() > 8, "{} {}", few.memo.len(), all.memo.len());
+        assert!(!few.overflowed() && !all.overflowed());
+    }
+}
+//~ end

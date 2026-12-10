@@ -102,11 +102,12 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
-/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
+/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` on, in
+/// the switch words of `larp_core::switch`: `set LARP_CARD_TIMES=0 && ...`
+/// stores `"0 "`, which is off).
 pub fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
 }
 
 /// Whether lists take timestamps at all in this run.

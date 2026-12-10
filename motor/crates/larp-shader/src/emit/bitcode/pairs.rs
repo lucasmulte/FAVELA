@@ -289,13 +289,48 @@ impl Module {
             }
         }
 
+        // Blocks every console wave of the group runs, once each time: on every path from the
+        // entry to the end of the program, and in no loop. A barrier elsewhere could be passed
+        // by one wave and not by the other.
+        let every_wave = |b: usize| {
+            let mut x = 0;
+            let on_every_path = loop {
+                if x == b {
+                    break true;
+                }
+                let next = ipdom[x];
+                if next >= n || next == x {
+                    break false;
+                }
+                x = next;
+            };
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = successors(self.blocks[b].term).to_vec();
+            let mut again = false;
+            while let Some(y) = stack.pop() {
+                if y == b {
+                    again = true;
+                    break;
+                }
+                if !std::mem::replace(&mut seen[y], true) {
+                    stack.extend(successors(self.blocks[y].term).iter().copied());
+                }
+            }
+            on_every_path && !again
+        };
         // what the rewrite cannot carry
         let mut ballots: HashSet<u32> = HashSet::new();
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
-                if matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
-                    return Err(MEMORY);
+                if let Op::Store(ptr, _) | Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, ..) = inst.op {
+                    // (group memory, with the group's own: each lane does it for itself, in
+                    // turn; any other memory is the thread's, which its two lanes would share)
+                    let shared = counter.is_some()
+                        && matches!(self.types[self.type_of(ptr).0 as usize], TypeDef::Ptr(_, 3));
+                    if !shared {
+                        return Err(MEMORY);
+                    }
                 }
                 let Some(code) = self.dx_code(i) else { continue };
                 // (whatever else asks which lanes run it)
@@ -306,6 +341,9 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
+                    // a barrier of the group: where every thread of it comes, once each time
+                    // (the console's `s_barrier`, with the waves' LDS accesses ordered by it)
+                    BARRIER if counter.is_some() && head[b].is_none() && every_wave(b) => {}
                     BARRIER => return Err(MEMORY),
                     THREAD_ID | THREAD_ID_IN_GROUP | WAVE_IS_FIRST_LANE | WAVE_LANE_COUNT | WAVE_ALL_EQUAL | QUAD_READ_AT
                     | QUAD_OP | WAVE_ALL_BIT_COUNT | WAVE_PREFIX_BIT_COUNT => return Err(NOT_KNOWN),
@@ -675,6 +713,10 @@ impl Pairing<'_> {
     fn inst(&mut self, i: u32, out: &mut Vec<u32>) -> Result<(), Why> {
         let inst = self.m.insts[i as usize].clone();
         let code = self.m.dx_code(i);
+        if code == Some(BARRIER) {
+            out.push(i); // once: a barrier is the group's, not the lane's
+            return Ok(());
+        }
         if let (Some(WAVE_LANE_INDEX | FLAT_THREAD_ID), _) = (code, &inst.op) {
             return Ok(()); // named before (`map`)
         }

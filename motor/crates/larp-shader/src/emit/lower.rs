@@ -1162,6 +1162,13 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
             }
         }
         for (i, inst) in block.insts.iter().enumerate() {
+//~ ray tracing
+            // (a host ray query's instruction decodes with no operands: what it gives is each
+            // lane's own)
+            if super::sites::Synthetic::of(&inst.machine).is_some() {
+                continue;
+            }
+//~ end
             let name = inst.name();
             let ops: Vec<Operand> = match &inst.fields {
                 Fields::Valu(v)
@@ -3252,6 +3259,12 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+            }
+            // lane pairs of a group with group memory of its own: a dword past it for the host
+            // waves to count themselves with (`Shader::pair_lanes`)
+            if LANE_PAIRS.get() && wave == 64 && group > 64 && s.lds_dwords > 0 {
+                s.pair_slot = Some(s.lds_dwords);
+                s.lds_dwords += 1;
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
@@ -9519,6 +9532,18 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+//~ ray tracing
+            // A structure view the queries pick from the view heap: what read its words went with
+            // the walks and the root loads (`sites::heap_views`), and each query makes its handle
+            // from the load's own operands. Its dwords have no value.
+            if self.heap_structure_view(inst.machine.offset) && !self.read_as_numbers(site, inst) {
+                for w in &inst.writes {
+                    self.vals.insert(w.1, Val::Missing(OTHER));
+                    self.stale.insert(w.1);
+                }
+                return Ok(());
+            }
+//~ end
             // An image the program only measures (it reads the size bits of a descriptor
             // nothing samples): eight dwords are an image descriptor, taken here as 2D. Only
             // for programs refused otherwise ([`with_measured_descriptors`]).
@@ -13808,9 +13833,34 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // Ported from larpcity/larp 255bede (#4584, GPL-3.0-or-later):
+                    // omod, then clamp, before the one rounding to 16 bits (as
+                    // `valu16_op` does); op_sel[3] picks the destination half and
+                    // the other half is kept.
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // (Only VOP3 has 16-bit interpolations; no panic otherwise.)
+                    let (omod, clamp, high) = match &inst.fields {
+                        Fields::Valu(v) => (v.omod, v.clamp, v.opsel >> 3 & 1 != 0),
+                        _ => (0, false, false),
+                    };
+                    if omod != 0 {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod & 3)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        f = self.s.m.bin(c, Bin::Mul, f, k);
+                    }
+                    if clamp {
+                        // (7: Saturate)
+                        f = self.unary(7, f);
+                    }
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    if !high {
+                        // The low half: the shared write below, keeping the
+                        // emitted bytes (and so drivers' caches) as before.
+                        self.low_half(inst, reg, lo)
+                    } else {
+                        // A pixel interpolates in every lane; guards only hide inactive ones.
+                        return self.write_half(inst, lo, None);
+                    }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -16544,5 +16594,115 @@ mod rcp_tests {
         let a = 1.5 * 2.0f32.powi(125);
         let r = rounded(a) + 1;
         assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+}
+
+/// `v_interp_p2_f16`'s VOP3 fields (op_sel[3], clamp, omod), after larpcity/larp
+/// 255bede (#4584, GPL-3.0-or-later); the tests are ours, on whole DXIL modules.
+#[cfg(test)]
+mod interp_f16_tests {
+    use super::super::container::SigElement;
+    use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the
+    /// perspective center: i and j in v0 and v1) into a half of v3, whose old value
+    /// is v1, and writes v3 to its target.
+    fn emit(opsel: u8, clamp: bool, omod: u8) -> Vec<u8> {
+        // v_mov_b32 v3, v1
+        // v_interp_p1ll_f16 v2, v0, attr0.x
+        // v_interp_p2_f16 v3, v1, attr0.x, v2 (op_sel, clamp, omod)
+        // exp mrt0 v3, v3, v3, v3 done vm
+        let mut words = vec![vop1(0x001, 3, 256 + 1)];
+        words.extend_from_slice(&vop3(0x342, 2, 0, 256, 0));
+        let mut p2 = vop3(0x35a, 3, 0, 256 + 1, 256 + 2);
+        p2[0] |= u32::from(clamp) << 15 | u32::from(opsel & 0xF) << 11;
+        p2[1] |= u32::from(omod & 3) << 27;
+        words.extend_from_slice(&p2);
+        words.extend_from_slice(&[0xF800_180F, 0x0303_0303, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 1,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                // PERSP_CENTER_ENA: i and j in v0 and v1.
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let element = |name: &str, kind, interp, usage| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![element("TEXCOORD", 0, 2, 1)],
+            outputs: vec![element("SV_Target", 16, 0, 15)],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    #[test]
+    fn interp_p2_f16_fields_change_the_program_and_the_plain_form_is_stable() {
+        let plain = emit(0, false, 0);
+        // The same instruction translates alike (the plain form is the title's).
+        assert_eq!(plain, emit(0, false, 0));
+        // op_sel[3] (the high half), clamp and omod each change the program; they
+        // used to be ignored, so every form translated as the plain one.
+        let high = emit(8, false, 0);
+        let clamped = emit(0, true, 0);
+        let doubled = emit(0, false, 1);
+        let both = emit(8, true, 0);
+        for (what, d) in [("op_sel[3]", &high), ("clamp", &clamped), ("omod", &doubled), ("both", &both)] {
+            assert_ne!(&plain, d, "{what} changes nothing");
+        }
+        assert_ne!(high, both, "clamp with op_sel[3] changes nothing");
+        assert_ne!(clamped, both, "op_sel[3] with clamp changes nothing");
     }
 }

@@ -5,7 +5,9 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
+//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max; a constant t
+//!            min below +0 or -0 is traced as +0, and with LARP_RT_TMIN_CLAMP=1 a t min from a
+//!            register too, max(t min, +0) <= t max: larpcity/larp 67f33f4, #3586, [`TminClamp`]):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
@@ -60,8 +62,35 @@ struct Ray {
     origin: [V; 3],
     direction: [V; 3],
     tmin: V,
+    /// How [`valid_ray`] takes t min.
+    clamp: TminClamp,
     /// As dwords: origin, direction, t min, t max.
     ray: [V; 8],
+}
+
+/// How a site's t min is traced ([`valid_ray`]). D3D12 wants 0 <= TMin <= TMax; the console's
+/// walk takes t in [t min, t max] with any t min (from a register: what it holds). Ported from
+/// larpcity/larp 67f33f4 (#3586, GPL-3.0-or-later; cafeoh/PoPoGH), split here: a constant is
+/// made +0 where it is not +0 or more ([`const_tmin`]), always; a register's is clamped only
+/// with `LARP_RT_TMIN_CLAMP=1` ([`sites::tmin_clamp_on`]). The census of the title's walks
+/// (370 sites): every constant t min +0, none negative, -0 or NaN; 291 from registers, none
+/// provably negative (02737aba's, an f16 from a buffer, unknown). So by default every site
+/// traces what it did before, in the very code it had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TminClamp {
+    /// As given, in the code there was before the clamp: a constant of +0 or more (or one
+    /// [`const_tmin`] made +0), and a register's without [`sites::tmin_clamp_on`].
+    No,
+    /// A register's with [`sites::tmin_clamp_on`]: below +0 (-0, negative, a negative
+    /// denormal) traced and compared as +0, at run time; a NaN is not valid, as before.
+    Select,
+    /// A constant NaN: compared as given, so the ray is not valid and not traced (a miss):
+    /// the validity there was before, kept as a choice. What the console's walk makes of it
+    /// is not known: its test of t against t min may be any `v_cmp_*_f32` (`sites/find.rs`),
+    /// an unordered compare or a rejection too, under which a NaN lets hits through; the
+    /// census saw no NaN constant. +0 where a trace or a sample takes it (never a NaN for
+    /// the driver).
+    NotANumber,
 }
 
 /// The query of a site with a candidate body, from its trace at E to its committed hit at
@@ -126,7 +155,75 @@ impl<'a> Lower<'a> {
             Kind::Committed => self.ray_committed(inst, b, i, s, site),
 //~ ray tracing
             Kind::Load => self.ray_load(inst, b, i, s),
+            Kind::Keep | Kind::Need | Kind::Patch => self.replay_step(inst, b, i, s),
 //~ end
+        }
+    }
+
+    /// A step of a read repaired by replay (`sites::repair`), in every lane: [`Kind::Keep`]
+    /// copies a register; [`Kind::Need`] sets SCC, for the whole wave, to whether some lane
+    /// the read takes holds what the query left (the shadow not 0): of a lane that runs the
+    /// read, its quad's four lanes (a quad read) or any lane (a read across the wave);
+    /// [`Kind::Patch`] puts the copy's register where the shadow says, and clears the shadow.
+    fn replay_step(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
+        let [x, y, z] = s.regs.ok_or("a replay step without its registers")?;
+        let zero = self.s.m.i32(0);
+        match s.kind {
+            Kind::Keep => {
+                let v = self.lane_value(inst, x);
+                self.write_placed(inst, Reg::V(y), v, None);
+            }
+            Kind::Need => {
+                let quad = y == 0;
+                self.cross_lane(quad)?;
+                let at = match self.guard(b, i)? {
+                    Some(g) => g,
+                    None => self.s.m.bool(true),
+                };
+                let shadow = self.lane_value(inst, x);
+                let c = self.cur;
+                let stale = self.s.m.cmp(c, pred::NE, shadow, zero);
+                let near = if quad {
+                    // (whether a lane of this lane's quad runs the read)
+                    let at = self.s.m.cast(c, Cast::ZExt, at, self.s.t.i32);
+                    let lane = self.lane_index();
+                    let not3 = self.s.m.i32(!3);
+                    let first = self.s.m.bin(c, Bin::And, lane, not3);
+                    let mut any = self.s.m.bool(false);
+                    for k in 0..4 {
+                        let k = self.s.m.i32(k);
+                        let from = self.s.m.bin(c, Bin::Or, first, k);
+                        let there = self.read_lane(at, from);
+                        let there = self.s.m.cmp(c, pred::NE, there, zero);
+                        any = self.s.m.bin(c, Bin::Or, any, there);
+                    }
+                    any
+                } else {
+                    self.s.op(c, "waveAnyTrue", Attr::NoUnwind, self.s.t.i1, 113, &[at])
+                };
+                let need = self.s.m.bin(c, Bin::And, stale, near);
+                let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, self.s.t.i1, 113, &[need]);
+                self.set(inst.write(Reg::Scc), super::Val::Bit(some));
+            }
+            Kind::Patch => {
+                let (old, new, shadow) = (self.lane_value(inst, x), self.lane_value(inst, y), self.lane_value(inst, z));
+                let c = self.cur;
+                let stale = self.s.m.cmp(c, pred::NE, shadow, zero);
+                let v = self.s.m.select(c, stale, new, old);
+                self.write_placed(inst, Reg::V(x), v, None);
+                self.write_placed(inst, Reg::V(z), zero, None);
+            }
+            _ => return Err("not a replay step"),
+        }
+        Ok(())
+    }
+
+    /// VGPR `r` as `inst` reads it, as an i32; 0 where it has no value (as the lanes outside a
+    /// guard keep it).
+    fn lane_value(&mut self, inst: &Inst, r: u8) -> V {
+        match inst.read(Reg::V(r)).map(|v| self.i32_of(v)) {
+            Some(Ok(x)) => x,
+            _ => self.s.m.i32(0),
         }
     }
 
@@ -151,13 +248,13 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, clamp, ray: _ } = self.site_ray(inst, s, site)?;
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -231,32 +328,50 @@ impl<'a> Lower<'a> {
 //    /// The structure site `s` traces against and its ray, as `inst` (at E) reads them.
 //~ end
     fn site_ray(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site) -> Result<Ray, Why> {
-        let k = sites::view_slot(s.site).ok_or("a ray-query site not in the table")?;
-        if k >= u32::from(RTAS_VIEWS) {
-            return Err("more structure views in a program than structure slots");
-        }
-        // The structure the site's view names: the host's, bound at `t<SLOT_RTAS + k>`; the
-        // user-data dword tells the host which view that is.
 //~ ray tracing
-        let (slot, dword) = self.rtas_view(site.view)?;
-        if self.rtas_view(site.same)? != (slot, dword) {
-            return Err("two structure views taken for one");
-        }
+        let handle = match site.view_at {
+            // (a view picked from the view heap: the structure in the slot it reads)
+            sites::ViewAt::Heap { .. } => self.heap_rtas(site.view)?,
+            sites::ViewAt::Table => {
+                let k = sites::view_slot(s.site).ok_or("a ray-query site not in the table")?;
+                if k >= u32::from(RTAS_VIEWS) {
+                    return Err("more structure views in a program than structure slots");
+                }
+                // The structure the site's view names: the host's, bound at `t<SLOT_RTAS + k>`; the
+                // user-data dword tells the host which view that is.
+                let (slot, dword) = self.rtas_view(site.view)?;
+                if self.rtas_view(site.same)? != (slot, dword) {
+                    return Err("two structure views taken for one");
+                }
+                self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
+                self.s.rtas_handle(SLOT_RTAS + k as u8)
+            }
+        };
 //~ was
+//        let k = sites::view_slot(s.site).ok_or("a ray-query site not in the table")?;
+//        if k >= u32::from(RTAS_VIEWS) {
+//            return Err("more structure views in a program than structure slots");
+//        }
+//        // The structure the site's view names: the host's, bound at `t<SLOT_RTAS + k>`; the
+//        // user-data dword tells the host which view that is.
 //        let (slot, dword) = self.rtas_view(site.view)?;
+//        self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
+//        let handle = self.s.rtas_handle(SLOT_RTAS + k as u8);
 //~ end
-        self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
-        let handle = self.s.rtas_handle(SLOT_RTAS + k as u8);
         let mut bits = Vec::with_capacity(8);
         for &r in &site.ray {
             let v = inst.read(Reg::V(r)).ok_or("an unread ray register")?;
             bits.push(self.i32_of(v)?);
         }
-        let tmin_bits = match site.tmin {
-            Tmin::Const(f) => self.s.m.i32(f.to_bits()),
+        let (tmin_bits, clamp) = match site.tmin {
+            Tmin::Const(f) => {
+                let (f, clamp) = const_tmin(f);
+                (self.s.m.i32(f.to_bits()), clamp)
+            }
             Tmin::Reg { reg, .. } => {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread t min register")?;
-                self.i32_of(v)?
+                let clamp = if sites::tmin_clamp_on() { TminClamp::Select } else { TminClamp::No };
+                (self.i32_of(v)?, clamp)
             }
         };
         bits.push(tmin_bits);
@@ -267,6 +382,7 @@ impl<'a> Lower<'a> {
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
             tmin: x[7],
+            clamp,
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })
@@ -274,9 +390,9 @@ impl<'a> Lower<'a> {
 
     /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
 //~ ray tracing
-    /// ([`valid_ray`].)
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
-        valid_ray(&mut self.s, self.cur, tmin, tmax, origin, direction)
+    /// ([`valid_ray`]: the validity and the t min to trace with.)
+    fn ray_valid(&mut self, tmin: V, clamp: TminClamp, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+        valid_ray(&mut self.s, self.cur, tmin, clamp, tmax, origin, direction)
     }
 //~ was
 //    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
@@ -308,17 +424,88 @@ impl<'a> Lower<'a> {
         }
         Ok((rp.slot, a.offset / 4))
     }
+//~ ray tracing
+
+    /// The structure a site picks from the view heap ([`sites::ViewAt::Heap`]): a handle from the
+    /// heap (`CreateHandleFromHeap`, SM 6.6) at the slot the view load at `offset` reads, its
+    /// address over 32 with the heap's base taken as 0, as the lowering takes a view the code
+    /// picks from the heap ([`Self::heap_index`]), annotated as a ray-tracing structure, in the
+    /// current block. An index at or past the end of the title's slots (where the lowering's
+    /// clamp sends it to the null `Texture2D` view there), or of the heap where only that limit
+    /// is set, is the slot of the host's empty top level instead
+    /// ([`sites::empty_structure_slot`]): its rays miss. The host keeps in each slot where the
+    /// title put a structure's view a view of the host's own top level of that structure, made
+    /// at the title's slot (`larp-gpu` `rt::show`, `rt::heap_structures`); the user-data dword
+    /// of kind [`sites::USER_RTAS_HEAP`] tells it the program traces one (the shader does not
+    /// read it). The load dominates E, which makes the handle ([`sites`]' `heap_views`), so its
+    /// operands hold there.
+    fn heap_rtas(&mut self, offset: usize) -> Result<V, Why> {
+        let mut at = self.x.p.blocks.iter().enumerate().flat_map(|(b, block)| {
+            block.insts.iter().enumerate().filter(|(_, i)| i.machine.offset == offset).map(move |(i, _)| (b, i))
+        });
+        let (Some(at), None) = (at.next(), at.next()) else {
+            return Err("a structure view picked from the heap loaded at more than one place");
+        };
+        let a = self.scalar.get(&at).copied().ok_or("an untracked structure view load")?;
+        if self.x.native.layout.get(a.param).map(|p| p.root) != Some(RootType::ResourceHeap) {
+            return Err("a structure view not picked from the view heap");
+        }
+        let index = self.heap_index(at, 0, false)?;
+        // (`heap_index` clamps the index to the title's end, so below it exactly where it was;
+        // with no title's end it is not clamped, and `heap_handle` clamps it to the heap's null slot)
+        let end = match crate::emit::view_title_limit() {
+            0 => crate::emit::view_heap_limit(),
+            end => end,
+        };
+        let index = if end == 0 {
+            index
+        } else {
+            let empty = sites::empty_structure_slot();
+            if empty == 0 {
+                return Err("a structure view picked from the heap, and no slot of the host's empty structure told");
+            }
+            let c = self.cur;
+            let end = self.s.m.i32(end);
+            let inside = self.s.m.cmp(c, pred::IULT, index, end);
+            let empty = self.s.m.i32(empty);
+            self.s.m.select(c, inside, index, empty)
+        };
+        self.host_word(RootType::Other(sites::USER_RTAS_HEAP), 0, 0);
+        let c = self.cur;
+        // (the index is the wave's, an SGPR, but in a waterfall loop's load at the first lane's
+        // place: each lane's own, as [`Self::handle`] takes it)
+        let per_lane = self.x.res.waterfall.loads.contains(&at);
+        let h = self.s.heap_handle(c, index, false, per_lane, (16, 0));
+        self.s.flags |= super::super::shader::flags::RAYTRACING_TIER_1_1;
+        Ok(h)
+    }
+
+    /// Whether the scalar load at `offset` is the view load of a site whose structure is picked
+    /// from the view heap, in a program whose walks are host ray queries.
+    pub(super) fn heap_structure_view(&self, offset: usize) -> bool {
+        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            sites::Synthetic::of(&i.machine).is_some_and(|s| {
+                matches!(s.kind, Kind::Trace | Kind::Query)
+                    && sites::site(s.site).is_some_and(|site| site.view == offset && site.view_at != sites::ViewAt::Table)
+            })
+        })
+    }
+//~ end
 
     /// A site with a candidate body, at E: allocates its query and traces the ray in the
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, clamp, mut ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp, tmax, origin, direction);
+        if clamp != TminClamp::No {
+            // (the samples keep the t min traced with)
+            ray[6] = self.as_int(tmin);
+        }
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -526,6 +713,7 @@ impl<'a> Lower<'a> {
                     self.as_int(if meaning == Meaning::BaryI { bi } else { bj })
                 }
                 Meaning::Zero => zero,
+                Meaning::Const(k) => self.s.m.i32(k),
 //~ ray tracing
                 Meaning::CommittedTOrEntry | Meaning::NearestOther => {
                     return Err("a candidate register the query cannot give");
@@ -649,7 +837,7 @@ impl<'a> Lower<'a> {
                 Meaning::NearestOther => {
                     self.ray_queries.get(&s.site).and_then(|q| q.other).ok_or("the hits of the other facing not followed")?
                 }
-                Meaning::T => return Err("an output the committed hit cannot give"),
+                Meaning::T | Meaning::Const(_) => return Err("an output the committed hit cannot give"),
 //~ was
 //                Meaning::T => return Err("an output the committed hit cannot give"),
 //~ end
@@ -807,15 +995,54 @@ fn made_corner(s: &mut Shader, role: u8) -> [V; 3] {
     xyz.map(|w| s.m.i32(w))
 }
 
+/// A constant t min as traced, and how ([`TminClamp`]): +0 or more as given; -0 or below +0
+/// (a negative denormal, -inf) as +0; a NaN as given, [`TminClamp::NotANumber`]. -0 is +0 to
+/// the walk's tests too; a negative one would let the walk take a t below +0, which D3D12's
+/// TraceRayInline does not (the census saw none).
+fn const_tmin(f: f32) -> (f32, TminClamp) {
+    if f.is_nan() {
+        (f, TminClamp::NotANumber)
+    } else if tmin_may_be_negative(f) {
+        (0.0, TminClamp::No)
+    } else {
+        (f, TminClamp::No)
+    }
+}
+
+/// Whether a constant t min is not one of +0 or more (-0, negative, NaN): what 67f33f4 clamps.
+fn tmin_may_be_negative(f: f32) -> bool {
+    !(f >= 0.0 && !f.is_sign_negative())
+}
+
 /// Whether a ray is valid, in block `c`: t min <= t max and every input ordered (a NaN
-/// anywhere, or t min past t max, is a miss: the query is not traced).
-fn valid_ray(s: &mut Shader, c: usize, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
-    let mut valid = s.m.cmp(c, pred::OLE, tmin, tmax);
+/// anywhere, or t min past t max, is a miss: the query is not traced); and the t min to
+/// trace with ([`TminClamp`]: as given but with `Select`, and +0 for a constant NaN).
+///
+/// With [`TminClamp::Select`], a t min below +0 (-0, negative, a negative denormal) is traced
+/// from +0 and compared as +0. Ported from larpcity/larp 67f33f4 (#3586, GPL-3.0-or-later;
+/// cafeoh/PoPoGH): `fcmp ogt` and a `select`, not `FMax`, so every driver gives +0 (some give
+/// -0 for `FMax(0, -0)`). With [`TminClamp::No`], the code there was before it.
+fn valid_ray(s: &mut Shader, c: usize, tmin: V, clamp: TminClamp, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+    let (mut valid, traced) = match clamp {
+        TminClamp::No => (s.m.cmp(c, pred::OLE, tmin, tmax), tmin),
+        TminClamp::Select => {
+            let ordered = s.m.cmp(c, pred::ORD, tmin, tmin);
+            let zero = s.m.f32(0);
+            let positive = s.m.cmp(c, pred::OGT, tmin, zero);
+            let clamped = s.m.select(c, positive, tmin, zero);
+            let in_order = s.m.cmp(c, pred::OLE, clamped, tmax);
+            (s.m.bin(c, Bin::And, ordered, in_order), clamped)
+        }
+        TminClamp::NotANumber => {
+            let valid = s.m.cmp(c, pred::OLE, tmin, tmax);
+            (valid, s.m.f32(0))
+        }
+    };
     for &v in origin.iter().chain(&direction) {
         let ordered = s.m.cmp(c, pred::ORD, v, v);
         valid = s.m.bin(c, Bin::And, valid, ordered);
     }
-    valid
+    (valid, traced)
 }
 
 /// Dwords of a record of [`probe`].
@@ -857,7 +1084,8 @@ pub(in crate::emit) fn probe(pool_bytes: u32) -> Vec<u8> {
     let int = |s: &mut Shader, b: usize, v: V| s.m.cast(b, Cast::Bitcast, v, i32t);
     let (origin, tmin, direction, tmax) = ([w[0], w[1], w[2]], w[3], [w[4], w[5], w[6]], w[7]);
     let (flags, mask) = (int(&mut s, c, w[8]), int(&mut s, c, w[9]));
-    let valid = valid_ray(&mut s, c, tmin, tmax, origin, direction);
+    // (the card test's rays as given: no clamp)
+    let (valid, tmin) = valid_ray(&mut s, c, tmin, TminClamp::No, tmax, origin, direction);
     let [trace, walk, commit, done, miss, join] = [0; 6].map(|_| s.m.new_block());
     s.m.terminate(c, Term::CondBr(valid, trace, miss));
     let fixed = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
@@ -1021,3 +1249,77 @@ fn pool_vertex(s: &mut Shader, block: usize, size: V, array: u8, ids: [V; 3], ro
     (join, out)
 }
 //~ end
+
+// Tests ported from larpcity/larp 67f33f4 (#3586, GPL-3.0-or-later; cafeoh/PoPoGH), adapted
+// to the split of [`TminClamp`].
+#[cfg(test)]
+mod tmin_tests {
+    use super::{Shader, Term, TminClamp, const_tmin, tmin_may_be_negative, valid_ray};
+
+    #[test]
+    fn only_a_constant_t_min_of_plus_zero_or_more_goes_unclamped() {
+        for f in [0.0f32, 1e-3, 1.0, f32::MIN_POSITIVE, f32::INFINITY] {
+            assert!(!tmin_may_be_negative(f), "{f}");
+            let (t, clamp) = const_tmin(f);
+            assert_eq!((t.to_bits(), clamp), (f.to_bits(), TminClamp::No), "{f}");
+        }
+        for f in [-0.0f32, -1e-3, -f32::MIN_POSITIVE, -1e-45, f32::NEG_INFINITY] {
+            assert!(tmin_may_be_negative(f), "{f}");
+            let (t, clamp) = const_tmin(f);
+            assert_eq!((t.to_bits(), clamp), (0, TminClamp::No), "{f}: traced as +0");
+        }
+        assert!(tmin_may_be_negative(f32::NAN));
+        let (t, clamp) = const_tmin(f32::NAN);
+        assert!(t.is_nan(), "a NaN compared as given: not valid");
+        assert_eq!(clamp, TminClamp::NotANumber);
+    }
+
+    #[test]
+    fn the_clamp_traces_a_new_t_min_and_no_clamp_the_given_one() {
+        let mut s = Shader::new(false);
+        let c = s.entry;
+        let f32t = s.t.f32;
+        let [tmin, tmax, o0, o1, o2, d0, d1, d2] = [0; 8].map(|_| s.m.undef(f32t));
+        let (_, kept) = valid_ray(&mut s, c, tmin, TminClamp::No, tmax, [o0, o1, o2], [d0, d1, d2]);
+        assert_eq!(kept, tmin);
+        let (_, clamped) = valid_ray(&mut s, c, tmin, TminClamp::Select, tmax, [o0, o1, o2], [d0, d1, d2]);
+        assert_ne!(clamped, tmin);
+        assert_eq!(s.m.type_of(clamped), f32t);
+        let nan = s.m.f32(f32::NAN.to_bits());
+        let (_, zero) = valid_ray(&mut s, c, nan, TminClamp::NotANumber, tmax, [o0, o1, o2], [d0, d1, d2]);
+        assert_eq!(zero, s.m.f32(0), "a constant NaN traced as +0");
+    }
+
+    /// The validity of a ray of a constant NaN t min, written out (a branch on it in a
+    /// module of nothing else), and the t min traced: `clamp`'s, and the module's +0 and NaN.
+    fn nan_ray(clamp: TminClamp) -> (Vec<u8>, super::V, super::V, super::V) {
+        let mut s = Shader::new(false);
+        let c = s.entry;
+        let f32t = s.t.f32;
+        let [tmax, o0, o1, o2, d0, d1, d2] = [0; 7].map(|_| s.m.undef(f32t));
+        let nan = s.m.f32(f32::NAN.to_bits());
+        let (valid, traced) = valid_ray(&mut s, c, nan, clamp, tmax, [o0, o1, o2], [d0, d1, d2]);
+        // (the +0 NotANumber makes, made by the others too: the same constants in each)
+        let zero = s.m.f32(0);
+        let (yes, no) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(c, Term::CondBr(valid, yes, no));
+        s.m.terminate(yes, Term::Ret);
+        s.m.terminate(no, Term::Ret);
+        (s.m.write(), traced, zero, nan)
+    }
+
+    /// A constant NaN t min keeps the validity there was before the clamp: the very
+    /// instructions [`TminClamp::No`] writes for it (`OLE` of the NaN and t max, so not valid,
+    /// not traced), not the clamp's (whose `ORD` would say the same, but whose compare of a
+    /// +0 would not); only the t min traced differs, +0 for the driver.
+    #[test]
+    fn a_constant_nan_t_min_is_as_valid_as_before() {
+        let (before, traced, _, nan) = nan_ray(TminClamp::No);
+        assert_eq!(traced, nan);
+        let (not_a_number, traced, zero, _) = nan_ray(TminClamp::NotANumber);
+        assert_eq!(traced, zero, "traced as +0");
+        assert_eq!(not_a_number, before, "the validity of a constant NaN: the compare there was");
+        let (select, ..) = nan_ray(TminClamp::Select);
+        assert_ne!(select, before, "the clamp's compares are others");
+    }
+}

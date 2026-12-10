@@ -225,6 +225,17 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
+                    // One of the title's known ones (#81): counted, and said in one line for all
+                    // (larpcity/larp 5dcff1e).
+                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                        tracing::debug!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
+                        );
+                        known::met();
+                    }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -629,6 +640,12 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// Microseconds title threads have waited for pipelines not made yet, since
+/// the start (`make::title_wait_us`).
+pub(crate) fn title_wait_us() -> u64 {
+    make::title_wait_us()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]
@@ -975,6 +992,7 @@ pub(crate) mod samplers;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod known;
 mod make;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -997,6 +1015,13 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+
+/// While the loading screen is in front (`on`), the pipeline workers leave
+/// `cores` of the fastest cores to the rest of the PC; off, they have every
+/// core again (`make::set_headroom`, `crate::splash`).
+pub(crate) fn leave_cores(on: bool, cores: usize) {
+    make::set_headroom(on, cores);
+}
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.

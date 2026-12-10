@@ -113,6 +113,19 @@ fn stepped(inst: &Inst) -> Option<(Value, u32)> {
     (step != 0).then_some((*from, step))
 }
 
+//~ ray tracing
+/// What a loop that counts to a literal counts ([`Counted::count`]): the join, its value in
+/// the first pass and its step from pass to pass, and the passes the loop makes each time it
+/// is entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Count {
+    pub(super) join: Value,
+    pub(super) start: u32,
+    pub(super) step: u32,
+    pub(super) passes: u32,
+}
+
+//~ end
 /// A program's values by the instruction that makes each.
 pub(super) struct Counted<'a> {
     p: &'a Program,
@@ -231,4 +244,73 @@ impl<'a> Counted<'a> {
         }
         None
     }
+//~ ray tracing
+
+    /// [`Self::passes`], with the join that counts, its start and its step (the same shape,
+    /// read the same way).
+    pub(super) fn count(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<Count> {
+        let h = &self.p.blocks[header];
+        let mut latches = h.preds.iter().enumerate().filter(|&(_, &q)| back(q));
+        let (at, &latch) = latches.next()?;
+        if latches.next().is_some() {
+            return None;
+        }
+        let l = &self.p.blocks[latch];
+        let Exit::Branch { taken, not_taken } = l.exit else { return None };
+        if (taken == header) == (not_taken == header) {
+            return None;
+        }
+        let branch = l.insts.last()?;
+        let on = match branch.name() {
+            "s_cbranch_scc1" => true,
+            "s_cbranch_scc0" => false,
+            _ => return None,
+        };
+        let stays = on == (taken == header);
+        let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
+        let (rel, signed, k, tested) = compare(self.inst(scc)?)?;
+        let (join, ahead) = self.plus(tested);
+        let join = h.phis.iter().find(|f| f.value == join)?;
+        if join.args.len() != h.preds.len() {
+            return None;
+        }
+        let (mut start, mut step) = (None, 0);
+        for (i, &arg) in join.args.iter().enumerate() {
+            if i == at {
+                let (from, by) = self.plus(arg);
+                if from != join.value || by == 0 {
+                    return None;
+                }
+                step = by;
+            } else {
+                let c = self.constant(arg)?;
+                if start.is_some_and(|s| s != c) {
+                    return None;
+                }
+                start = Some(c);
+            }
+        }
+        let start = start?;
+        let mut c = start;
+        for n in 1..=FOLLOWED {
+            if holds(rel, signed, c.wrapping_add(ahead), k) != stays {
+                return Some(Count { join: join.value, start, step, passes: n });
+            }
+            c = c.wrapping_add(step);
+        }
+        None
+    }
+
+    /// What SCC value `scc` is in pass `n` (from 0) of the loop whose count is `c`, where a
+    /// compare of the join plus a constant with a constant makes it (the join is
+    /// `start + n * step` in that pass); `None` where something else makes it.
+    pub(super) fn scc_in_pass(&self, c: &Count, scc: Value, n: u32) -> Option<bool> {
+        let (rel, signed, k, tested) = compare(self.inst(scc)?)?;
+        let (join, ahead) = self.plus(tested);
+        if join != c.join || n >= c.passes {
+            return None;
+        }
+        Some(holds(rel, signed, c.start.wrapping_add(c.step.wrapping_mul(n)).wrapping_add(ahead), k))
+    }
+//~ end
 }

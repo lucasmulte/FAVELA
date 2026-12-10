@@ -12,7 +12,11 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -87,6 +91,81 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// FAVELA (10/12): with [`stages_timed`], the stage of `Host::submit`
+    /// this thread is in and since when.
+    static TIMED: Cell<Option<(u8, Instant)>> = const { Cell::new(None) };
+}
+
+/// FAVELA (10/12): the stages of `Host::submit`, from [`Place::Lock`] to
+/// [`Place::Sync`], timed in any build where `LARP_SUBMIT_STAGES=1` (off
+/// unless set; read once): the sum of each over the submissions of a frame
+/// goes on a line of its own next to the frame line ([`stages_line`]), so
+/// that a change of the frame line's "preparing" (`AskOnce` to `CardBefore`,
+/// less the settles inside them) says which stage it came from. Settles and
+/// waits inside a stage are its time here; a submission made inside another
+/// counts in its own stages, not in the outer one's.
+fn stages_timed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_STAGES").is_ok_and(|v| v.trim() == "1"))
+}
+
+const STAGES: usize = Place::Sync as usize + 1;
+
+const STAGE_NAMES: [&str; STAGES] = [
+    "lock",
+    "plan",
+    "late_blocked",
+    "sweep",
+    "begin (make_waiting, order, object_send)",
+    "write-watch asking",
+    "steps",
+    "preludes",
+    "flushes",
+    "snapshots",
+    "pieces_send",
+    "texture_send",
+    "small_send (signal_copies, sparse, inline copies)",
+    "card_before (sends_signal)",
+    "execute and signal",
+    "after the send",
+    "waited-for",
+];
+
+static STAGE_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Adds what this thread spent in its stage until `now`, and goes on in
+/// `next` (none: the submission is over).
+fn stage_to(next: Option<u8>, now: Instant) {
+    TIMED.with(|t| {
+        let Some((stage, since)) = t.get() else { return };
+        if let Some(sum) = STAGE_US.get(usize::from(stage)) {
+            sum.fetch_add(now.saturating_duration_since(since).as_micros() as u64, Relaxed);
+        }
+        t.set(next.map(|n| (n, now)));
+    });
+}
+
+/// The stages' times since the last call, per frame of `frames` (ms), as a
+/// line; empty unless [`stages_timed`].
+pub(crate) fn stages_line(frames: f64) -> String {
+    if !stages_timed() {
+        return String::new();
+    }
+    let us: [u64; STAGES] = std::array::from_fn(|i| STAGE_US[i].swap(0, Relaxed));
+    let submissions = SUBMISSIONS.swap(0, Relaxed);
+    stages_text(frames, &us, submissions)
+}
+
+fn stages_text(frames: f64, us: &[u64; STAGES], submissions: u64) -> String {
+    let frames = frames.max(1.0);
+    let parts: Vec<String> =
+        STAGE_NAMES.iter().zip(us).map(|(name, &us)| format!("{name} {:.2}", us as f64 / 1e3 / frames)).collect();
+    format!(
+        "submission stages per frame, ms (LARP_SUBMIT_STAGES): {:.1} submissions; {}",
+        submissions as f64 / frames,
+        parts.join(", ")
+    )
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +208,47 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// A submission timed ([`stages_timed`]): the timed stage it interrupted.
+    timed: Option<Option<(u8, Instant)>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: None }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = stages_timed().then(|| {
+        SUBMISSIONS.fetch_add(1, Relaxed);
+        let now = Instant::now();
+        let outer = TIMED.with(Cell::get);
+        // The outer submission's stage stops here; this one's lock begins.
+        stage_to(None, now);
+        TIMED.with(|t| t.set(Some((Place::Lock as u8, now))));
+        outer
+    });
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some(outer) = self.timed.take() {
+            // This submission's last stage; the outer one's goes on from now.
+            let now = Instant::now();
+            stage_to(None, now);
+            TIMED.with(|t| t.set(outer.map(|(stage, _)| (stage, now))));
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +263,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if stages_timed() {
+        stage_to(Some(place as u8), Instant::now());
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +291,39 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stages_line_names_each_stage_of_a_submission_per_frame() {
+        assert_eq!(STAGE_NAMES[Place::Lock as usize], "lock");
+        assert!(STAGE_NAMES[Place::CardBefore as usize].starts_with("card_before"));
+        assert_eq!(STAGE_NAMES[Place::Sync as usize], "waited-for");
+        let mut us = [0; STAGES];
+        us[Place::SmallSend as usize] = 12_000;
+        us[Place::Begin as usize] = 3_000;
+        let line = stages_text(4.0, &us, 400);
+        assert!(line.contains("100.0 submissions"), "{line}");
+        assert!(line.contains("small_send (signal_copies, sparse, inline copies) 3.00"), "{line}");
+        assert!(line.contains("begin (make_waiting, order, object_send) 0.75"), "{line}");
+        assert!(line.contains("lock 0.00"), "{line}");
+    }
+
+    #[test]
+    fn a_submission_inside_another_is_timed_in_its_own_stages() {
+        // (On this thread only: the sums are shared, so only what the
+        // thread-local stage says is looked at.)
+        let t0 = Instant::now();
+        TIMED.with(|t| t.set(Some((Place::Steps as u8, t0))));
+        stage_to(Some(Place::Flush as u8), t0 + std::time::Duration::from_millis(2));
+        assert_eq!(TIMED.with(Cell::get).map(|(s, _)| s), Some(Place::Flush as u8));
+        stage_to(None, t0 + std::time::Duration::from_millis(3));
+        assert!(TIMED.with(Cell::get).is_none());
+        // Outside a submission a stage is not taken up.
+        stage_to(Some(Place::Most as u8), t0);
+        assert!(TIMED.with(Cell::get).is_none());
+    }
 }

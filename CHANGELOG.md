@@ -2,6 +2,32 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.4
+
+Lançador 0.6.4 + motor FAVELA-24. Você precisa da sua própria cópia do jogo e da sua própria tabela BCPack; nada de nenhum jogo vem junto.
+
+**Quem tem a 0.6.3:** baixe e rode este instalador **uma vez**. A partir da 0.6.4 o lançador procura as atualizações aqui e atualiza com um clique, sem login.
+
+### Imagem e desempenho
+- **Ray tracing nos RT Cores**: todos os programas de raio do jogo rodam nos núcleos de RT da placa.
+- **Geração de quadros**: 2x a 6x (6x e 5x nas RTX 50), **Dinâmico (FAVELA)** e **Dinâmico (NVIDIA)**, com alvo de FPS. O Dinâmico (NVIDIA) é o mais leve para o processador.
+- **Predefinições**: Baixo, Médio, Alto e Ultra, para Series X e Series S. O Ultra não tem mais as listras em superfícies que refletem.
+- **FSR 4 / 3.1** (AMD), **Anti-Lag 2** (AMD), **Reflex** (NVIDIA) e **HDR**.
+- Telinha de carregamento mais leve: o mouse não fica mais lento com ela na frente.
+
+### Tela e controles
+- **Tela cheia** por padrão, **Janela sem borda** ou **Janela**.
+- **DualSense** (USB e Bluetooth): gatilhos adaptativos, luz, vibração HD e alto-falante.
+- Ícones de botões que **trocam sozinhos** entre PlayStation, Xbox e teclado conforme o que você usa.
+- **Teclado e mouse** como no PC.
+- **Menu F10** pelo controle (△ + ↑, configurável), com **mods** do modo história (favoritos no topo) e opções.
+
+### Jogo
+- Entra direto na introdução, sem a tela "aperte X".
+- Fotos do modo foto salvas e na aba **Fotos** do lançador; aba **Mods**.
+- Opções do Motor FAVELA no menu do jogo (Configurações → Tela) e **Sair do jogo** com segurança (espera o save).
+- Saves mais resistentes: novas tentativas quando o Windows segura o arquivo e o último save completo nunca é trocado por um pela metade.
+
 ## 0.6.3 (primeira publicação / first public release)
 
 Lançador 0.6.3 + motor FAVELA-12. Você precisa da sua própria cópia do jogo e da sua própria tabela BCPack; nada de nenhum jogo vem junto.

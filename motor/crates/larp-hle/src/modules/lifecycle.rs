@@ -308,6 +308,7 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    game_icon(hwnd, parent);
     behind_splash(hwnd, parent, show);
     hwnd
 }
@@ -336,6 +337,7 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd);
+    game_icon(hwnd, parent);
     behind_splash(hwnd, parent, show);
     hwnd
 }
@@ -398,6 +400,14 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// FAVELA: the game's own icon (`larp_gpu::icon`) on a top-level window of
+/// the title's, in place of the blank one of a class without any.
+fn game_icon(hwnd: HWND, parent: HWND) {
+    if !hwnd.is_null() && parent.is_null() {
+        crate::icon::put_on(hwnd as isize);
+    }
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -426,6 +436,9 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
             mnk::on_raw_input(lparam);
             return Some(0);
         }
+        // Let go (menus, the map): only whether the player took the mouse;
+        // the title sees the message as before.
+        wm::WM_INPUT => mnk::on_raw_input_released(lparam),
         wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
             // SAFETY: plain cursor calls on the window's thread.
             unsafe {
@@ -532,13 +545,20 @@ extern "system" fn window_proc(
     }
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether final shutdown has started, including the title's suspend
+/// callbacks (larpcity/larp 948acdd, #4447).
+pub fn title_ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
+
 /// Suspends the title as the console does when it ends it, waits for a save
 /// being written ([`saves_settle`]), runs `then` (once), then ends the
 /// process with code 0. Returns at once; later calls do nothing. Every end
 /// the player asks for comes here: the window's close button and Alt+F4,
 /// and the title's own exit item in the pause menu (`crate::exit_item`).
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }

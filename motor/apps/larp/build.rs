@@ -26,8 +26,51 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+/// The commit the program is built from, for the first line of its log
+/// (`src/header.rs`): `LARP_COMMIT` where the build sets it (a source
+/// archive has no repository), else what git says of the checkout, with
+/// `-dirty` when tracked files differ from it. "unknown" without either.
+/// From larpcity/larp 6bb0147 (GPL-3.0-or-later).
+fn source_commit() {
+    println!("cargo:rerun-if-env-changed=LARP_COMMIT");
+    println!("cargo:rerun-if-env-changed=LARP_BUILD");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    };
+    // A commit or a checkout moves HEAD's log (a linked worktree has its own).
+    // FAVELA: and the index (a `git add` or a commit) and the code that goes into the program,
+    // so that an edit not yet committed runs this again and gets its `-dirty`; with HEAD's
+    // files alone, a build after such an edit kept the clean commit of the build before.
+    // Cargo checks a folder by the modification times of everything under it (about 13 MB of
+    // sources here; dxc below skips by modification time, so a run costs little).
+    for file in ["HEAD", "logs/HEAD", "index"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) {
+        let root = manifest.join("..").join("..");
+        for path in [manifest.join("src"), manifest.join("Cargo.toml"), root.join("crates"), root.join("Cargo.toml"), root.join("Cargo.lock")] {
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
+    let commit = std::env::var("LARP_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
+        let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
+        let dirty = Command::new("git").args(["diff", "--quiet", "HEAD"]).status().is_ok_and(|s| !s.success());
+        Some(if dirty { format!("{commit}-dirty") } else { commit })
+    });
+    let commit = commit.unwrap_or_else(|| "unknown".to_owned());
+    let commit: String = commit.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
+    println!("cargo:rustc-env=LARP_COMMIT_BUILT={commit}");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    source_commit();
     // FAVELA: the two exports only when asked (`FAVELA_AGILITY=1`): with them the D3D12 loader
     // makes no device unless the Agility SDK's files lie in `D3D12\` beside the program.
     println!("cargo:rerun-if-env-changed=FAVELA_AGILITY");

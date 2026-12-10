@@ -133,7 +133,7 @@ pub(super) unsafe fn install(base: usize) {
         rva.checked_add(n).is_some_and(|end| end <= size).then(|| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec())
     };
     let (mut same, mut differ, mut outside, mut dumped) = (0, 0, 0, 0);
-    for item in super::probe_table::ITEMS {
+    for item in super::probe_table::ITEMS.iter().chain(super::probe_more::ITEMS) {
         match look(item, base, &read) {
             Seen::Same => same += 1,
             Seen::Differs(found) => {

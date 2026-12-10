@@ -4,6 +4,7 @@
 
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
+#[derive(Clone)]
 pub(super) struct File {
     lines: Vec<String>,
 }
@@ -26,6 +27,10 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     let value = value.split([';', '#']).next().unwrap_or("");
     Some((key.trim(), value.trim()))
 }
+
+/// The section of the menu's own keys (`super::MENU_KEYS`): the pad's chord
+/// that opens it, the mods kept on top.
+pub(super) const MENU_SECTION: &str = "menu";
 
 /// The section a page's options are in.
 pub(super) fn section(page: Page) -> &'static str {
@@ -69,6 +74,12 @@ impl File {
     /// not have goes at the end of its section, a section it does not have
     /// at the end of the file.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
+        self.set_in(key, value, section(page));
+    }
+
+    /// [`File::set`] for a key of section `section` (the menu's own keys,
+    /// [`MENU_SECTION`]).
+    pub(super) fn set_in(&mut self, key: &str, value: &str, section: &str) {
         let line = format!("{key} = {value}");
         if let Some(i) = self
             .lines
@@ -78,7 +89,7 @@ impl File {
             self.lines[i] = line;
             return;
         }
-        let header = format!("[{}]", section(page));
+        let header = format!("[{section}]");
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
                 // After the section's last entry, or its header.
@@ -159,6 +170,7 @@ fn localize_start_reason(why: &str) -> &str {
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "the title asks which console it runs on once, at start" => "setting.start_reason.console",
         "the shaders are made with or without rays once, at start" => "setting.start_reason.host_rt",
+        larp_game::settings::FRAME_GENERATION_BACKEND_WHEN => "setting.start_reason.fg_backend",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -215,6 +227,26 @@ pub(super) fn default_text() -> String {
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
          keep_graphics_pipelines = default\n",
     );
+    // The menu's own keys (`super::MENU_KEYS`), written by the menu.
+    out.push_str(
+        "\n; The F10 menu's own keys: its Controle tab writes them.\n\
+         [menu]\n\
+         \n\
+         ; The buttons of a pad held together that open and close the menu (F10 always does): their names\n\
+         ; joined with `+` (menu, view, a, b, x, y, up, down, left, right, lb, rb, ls, rs, lt, rt; and the\n\
+         ; PlayStation's options, create, cross, circle, square, triangle, l1, r1, l3, r3, l2, r2), or off.\n\
+         ; Values: default (view+menu), off, two or three buttons. Takes effect at once.\n\
+         menu_chord = default\n\
+         \n\
+         ; How long the chord is held before the menu opens, in milliseconds.\n\
+         ; Values: default (300), 0 to 5000. Takes effect at once.\n\
+         menu_chord_hold = default\n\
+         \n\
+         ; The mods kept on top of the menu's mods tab, by their keys, in their order (the menu pins and\n\
+         ; unpins them with R3 or Insert).\n\
+         ; Values: default, off (none), mods' keys joined with `,`. Takes effect at once.\n\
+         mods_favorites = default\n",
+    );
     out
 }
 
@@ -233,5 +265,21 @@ mod tests {
 
         let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
         assert_eq!(commented.strays().count(), 0);
+    }
+
+    #[test]
+    fn a_key_of_the_menus_own_goes_to_its_section_and_stays_there() {
+        let mut file = File::parse("[picture]\nreflex = on\n");
+        file.set_in("menu_chord", "y+up", MENU_SECTION);
+        assert_eq!(file.text(), "[picture]\nreflex = on\n\n[menu]\nmenu_chord = y+up\n");
+        file.set_in("menu_chord", "off", MENU_SECTION);
+        file.set_in("menu_chord_hold", "600", MENU_SECTION);
+        file.set("reflex", "off", Page::Picture);
+        assert_eq!(file.text(), "[picture]\nreflex = off\n\n[menu]\nmenu_chord = off\nmenu_chord_hold = 600\n");
+        // The file written when there is none has the section, each key at default.
+        let default = File::parse(&default_text());
+        for key in ["menu_chord", "menu_chord_hold", "mods_favorites"] {
+            assert!(default.entries().any(|e| e.key == key && e.value == "default"), "{key}");
+        }
     }
 }
