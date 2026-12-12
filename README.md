@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.9" src="https://img.shields.io/badge/vers%C3%A3o-0.6.9-107c10">
+  <img alt="Versão de teste 0.6.10" src="https://img.shields.io/badge/vers%C3%A3o%20de%20teste-0.6.10-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
@@ -78,9 +78,7 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 
 <a id="instalar"></a>
 
-| | | | |
-|:-:|:-:|:-:|:-:|
-| <img src="docs/img/passo1-baixar.png" alt="1. Baixe o instalador"> | <img src="docs/img/passo2-instalar.png" alt="2. Instale o FAVELA"> | <img src="docs/img/passo3-jogo.png" alt="3. Escolha o SEU jogo"> | <img src="docs/img/passo4-jogar.png" alt="4. Prepare uma vez e jogue"> |
+<p align="center"><img src="docs/img/instalacao-favela.png" alt="Quatro passos: baixar, instalar, escolher o jogo e jogar" width="100%"></p>
 
 1. **Baixe** `FAVELA-Setup-<versão>.exe` na [página de versões](https://github.com/lucasmulte/FAVELA/releases/latest) e, se quiser, confira o SHA-256 com o `SHA256SUMS.txt` da mesma página. O Windows pode avisar porque o instalador não é assinado digitalmente: escolha *Mais informações > Executar assim mesmo*.
 2. **Instale.** Não precisa de administrador.
@@ -90,6 +88,8 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 6. Escolha a **predefinição** (Baixo, Médio, Alto ou Ultra) e clique em **JOGAR**.
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
+
+**Versão de teste 0.6.10:** inclui o lançador e o motor FAVELA-26. Conforme as notas da versão, o instalador foi compilado, mas ainda não foi validado interativamente com o jogo; a atualização automática estável permanece na versão anterior. Consulte sempre as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.10).
 
 ### Como instalar a sua tabela BCPack
 
