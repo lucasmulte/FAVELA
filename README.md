@@ -32,6 +32,28 @@ O FAVELA tem duas partes:
 
 <p align="center"><img src="docs/img/como-funciona.png" alt="Como funciona: o seu jogo, o FAVELA, a sua placa, a sua tela" width="100%"></p>
 
+## Como o ray tracing chega à placa
+
+<p align="center"><img src="docs/img/ray-tracing-favela.png" alt="Ilustração da tradução gráfica até a GPU, com raios e geometria da cena" width="100%"></p>
+<p align="center"><img alt="NVIDIA RTX" src="https://img.shields.io/badge/NVIDIA-RTX-76B900?logo=nvidia&logoColor=white"> <img alt="AMD Radeon" src="https://img.shields.io/badge/AMD-Radeon-ED1C24?logo=amd&logoColor=white"> <img alt="DirectX Raytracing" src="https://img.shields.io/badge/DirectX-Raytracing-3276b1"></p>
+
+O jogo usa CPU **e** GPU no console. No PC, o FAVELA prepara e traduz os pedidos gráficos para o DirectX 12; o driver então os executa na GPU. O processador continua responsável por parte do trabalho e da tradução.
+
+```mermaid
+flowchart LR
+  J["Jogo<br/>pedidos gráficos"] --> F["FAVELA<br/>tradução de comandos e shaders"]
+  F --> B["Geometria e estruturas<br/>de aceleração BVH"]
+  B --> D["DirectX 12 + DXR 1.1<br/>driver da placa"]
+  D --> N["NVIDIA RTX<br/>RT Cores"]
+  D --> A["AMD Radeon compatível<br/>Ray Accelerators"]
+  N --> I["Imagem na tela"]
+  A --> I
+```
+
+Para o caminho de ray tracing do motor, as chamadas de construção de estruturas são adaptadas para estruturas do DirectX no PC; os shaders traduzidos podem consultar essas estruturas. Isso permite que o driver utilize a aceleração disponível na placa compatível. RT Cores e Ray Accelerators aceleram partes do trabalho de interseção; shaders, CPU e outras unidades da GPU continuam participando. O uso de DXR por si só não demonstra 100% de ocupação dessas unidades.
+
+O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD requer validação específica:** a disponibilidade de DXR depende da placa e do driver, e o desempenho e a fidelidade podem variar. Os trechos técnicos estão em [`rt.rs`](motor/crates/larp-gpu/src/rt.rs) e [`bvh.rs`](motor/crates/larp-gpu/src/bvh.rs). Para a API e o hardware, veja a [especificação DXR da Microsoft](https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html), a [descrição dos RT Cores da NVIDIA](https://developer.nvidia.com/blog/nvidia-turing-architecture-in-depth/) e a [documentação DirectX 12 Ultimate da AMD](https://gpuopen.com/directx12-ultimate/).
+
 <p align="center">
   <a href="docs/img/lancador-inicio.png"><img src="docs/img/lancador-inicio.png" width="32%"></a>
   <a href="docs/img/lancador-jogar.png"><img src="docs/img/lancador-jogar.png" width="32%"></a>
