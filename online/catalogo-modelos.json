@@ -1,0 +1,34 @@
+{
+    "formato":  1,
+    "modelos":  [
+                    {
+                        "id":  "sixm",
+                        "nome":  "sixm",
+                        "tipos":  [
+                                      "Online",
+                                      "Coop"
+                                  ],
+                        "origem":  "traidy2222/sixm",
+                        "licenca":  "GPL-3.0-or-later",
+                        "conexao":  "sixm",
+                        "recomendada":  "p11.185-favela3",
+                        "versoes":  [
+                                        {
+                                            "id":  "p11.185-favela3",
+                                            "upstream":  "bd3e0d003d766bb87c0675f3f86ee6738d07dfdb",
+                                            "upstream_tag":  null,
+                                            "protocolo":  11,
+                                            "build":  185,
+                                            "patch":  "favela3",
+                                            "data":  "2026-12-13",
+                                            "pacote":  "https://github.com/lucasmulte/FAVELA/releases/download/sixm-p11.185-favela3/sixm-p11.185-favela3.zip",
+                                            "sha256":  "1dd37cdcbce58154e4a7467af8795bfc975d68ebfb0e5600761cc3e1f4586f69",
+                                            "jogos_sha256":  [
+                                                                 "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
+                                                             ],
+                                            "auditoria":  "AUDITORIA-atual.txt"
+                                        }
+                                    ]
+                    }
+                ]
+}
