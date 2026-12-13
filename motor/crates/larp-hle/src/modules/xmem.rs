@@ -1203,6 +1203,9 @@ const VIEW_MOST: usize = 64 * PAGE;
 fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
     let fresh = (base, base + len);
     let mut joined = 0;
+    // The neighbours lifted below (start, length, what they show): put back
+    // if the joined view cannot be mapped.
+    let mut lifted: [Option<(usize, usize, Slice)>; 2] = [None, None];
     if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
         && at + size == base
         && size + len <= VIEW_MOST
@@ -1210,6 +1213,7 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         && s.index + size / PAGE == slice.index
     {
         let (size, s) = (*size, s.clone());
+        lifted[0] = Some((at, size, s.clone()));
         lift(physical, at);
         (base, len, slice) = (at, len + size, s);
         joined += 1;
@@ -1219,8 +1223,9 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index == slice.index + len / PAGE
     {
-        let size = *size;
-        lift(physical, base + len);
+        let (at, size, s) = (base + len, *size, s.clone());
+        lifted[1] = Some((at, size, s));
+        lift(physical, at);
         len += size;
         joined += 1;
     }
@@ -1229,7 +1234,48 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         // One placeholder under the view to be: `map` then maps at once.
         join(physical, base, len);
     }
-    map(physical, base, len, slice, fresh)
+    if map(physical, base, len, slice, fresh) {
+        return true;
+    }
+    // Port of skuza-oss/vodka#1393 (pLexiiCoGrapher), GPL-3.0: the joined
+    // view failed (the commit limit, `MapViewOfFile3`), and the neighbours
+    // lifted for it, memory the title held a moment ago, are mapped again,
+    // or its next access there faults. FAVELA: page by page where `map`'s
+    // own page-by-page fallback already mapped some of them again.
+    for (at, size, s) in lifted.into_iter().flatten() {
+        restore_lifted(physical, at, size, &s);
+    }
+    false
+}
+
+/// The runs of pages of `[at, at + size)` (a neighbour [`map_joined`]
+/// lifted, showing `slice` on) that no view covers now, mapped again as
+/// they were: nothing in them is new to the title.
+fn restore_lifted(physical: &mut Physical, at: usize, size: usize, slice: &Slice) {
+    let covered = |physical: &Physical, page: usize| {
+        physical.views.range(..=page).next_back().is_some_and(|(&v_at, &(v_size, _))| v_at + v_size > page)
+    };
+    let pages = size / PAGE;
+    let mut k = 0;
+    while k < pages {
+        if covered(physical, at + k * PAGE) {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < pages && !covered(physical, at + k * PAGE) {
+            k += 1;
+        }
+        let (from, len) = (at + first * PAGE, (k - first) * PAGE);
+        let part = Slice { section: slice.section.clone(), index: slice.index + first };
+        if !map(physical, from, len, part, (from, from)) {
+            tracing::warn!(
+                address = format_args!("{from:#x}"),
+                len,
+                "physical pages: a neighbour lifted for a view that failed is not mapped again"
+            );
+        }
+    }
 }
 
 /// The bytes a mapping of `[from, to)` changes with the neighbours
@@ -1684,6 +1730,115 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod low_window_tests {
     use super::*;
+
+    /// Port of skuza-oss/vodka#1393 (pLexiiCoGrapher), GPL-3.0: a page that
+    /// would join the view before it, past the end of their one-page
+    /// section, lifts that view and fails; the view and its bytes are back.
+    #[test]
+    fn failed_map_joined_restores_lifted_neighbour_view() {
+        // SAFETY: reserves a placeholder of our own.
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: a section of our own, one page, committed whole.
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0, PAGE as u32, std::ptr::null())
+        };
+        assert!(!handle.is_null());
+        let section = Arc::new(Section(
+            handle,
+            vec![std::sync::atomic::AtomicU64::new(1)].into(),
+            PAGE,
+            Mutex::new(Places::default()),
+            true,
+        ));
+        let mut physical = Physical::default();
+        physical.placeholders.one(base, 2 * PAGE);
+        assert!(map(&mut physical, base, PAGE, Slice { section: Arc::clone(&section), index: 0 }, (base, base + PAGE)));
+        // SAFETY: the view just mapped, read-write.
+        unsafe { (base as *mut u32).write(0xCAFE_BABE) };
+        assert!(!map_joined(&mut physical, base + PAGE, PAGE, Slice { section: Arc::clone(&section), index: 1 }));
+        assert!(physical.views.contains_key(&base), "the neighbour's view is mapped again");
+        // SAFETY: the view mapped again, of the same section.
+        assert_eq!(unsafe { (base as *const u32).read() }, 0xCAFE_BABE);
+        lift(&mut physical, base);
+        join(&mut physical, base, 2 * PAGE);
+        // SAFETY: our reservation, a placeholder again.
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+    }
+
+    /// FAVELA, after skuza-oss/vodka#1393: the neighbour lifted is the view
+    /// after the page, and the page cannot be mapped (another view is there),
+    /// so `map`'s page-by-page fallback stops at the page before reaching the
+    /// neighbour: only the restore maps it again. (In the PR's test the
+    /// fallback maps the neighbour before the page that fails.)
+    #[test]
+    fn failed_map_joined_restores_the_lifted_view_after_it() {
+        // SAFETY: reserves a placeholder of our own.
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: splits our placeholder in two of a page each.
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }, 0);
+        // SAFETY: sections of our own, committed whole.
+        let (other, handle) = unsafe {
+            (
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0, PAGE as u32, std::ptr::null()),
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0, 2 * PAGE as u32, std::ptr::null()),
+            )
+        };
+        assert!(!other.is_null() && !handle.is_null());
+        // A view `physical` does not know of over the first page: nothing maps there.
+        // SAFETY: replaces our first placeholder.
+        let alien = unsafe {
+            MapViewOfFile3(other, GetCurrentProcess(), base as *const c_void, 0, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0)
+        };
+        assert_eq!(alien.Value as usize, base);
+        let section = Arc::new(Section(
+            handle,
+            vec![std::sync::atomic::AtomicU64::new(3)].into(),
+            2 * PAGE,
+            Mutex::new(Places::default()),
+            true,
+        ));
+        let mut physical = Physical::default();
+        physical.placeholders.one(base + PAGE, PAGE);
+        let after = base + PAGE;
+        assert!(map(&mut physical, after, PAGE, Slice { section: Arc::clone(&section), index: 1 }, (after, after + PAGE)));
+        // SAFETY: the view just mapped, read-write.
+        unsafe { (after as *mut u32).write(0xCAFE_BABE) };
+        assert!(!map_joined(&mut physical, base, PAGE, Slice { section: Arc::clone(&section), index: 0 }));
+        assert_eq!(physical.views.get(&after).map(|v| v.0), Some(PAGE), "the neighbour's view is mapped again");
+        assert!(!physical.views.contains_key(&base));
+        // SAFETY: the view mapped again, of the same section.
+        assert_eq!(unsafe { (after as *const u32).read() }, 0xCAFE_BABE);
+        lift(&mut physical, after);
+        // SAFETY: the view of ours, back to a placeholder; then our two placeholders.
+        unsafe {
+            assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), alien, MEM_PRESERVE_PLACEHOLDER), 0);
+            CloseHandle(other);
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(after as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
 
     /// The kept stretch hands the title's heap one placeholder of its size
     /// below 4 GiB, once.

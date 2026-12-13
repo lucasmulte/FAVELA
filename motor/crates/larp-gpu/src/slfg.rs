@@ -10,7 +10,10 @@
 //! The backend is chosen once, before the host device is made
 //! ([`backend_streamline`]): `LARP_FG_BACKEND=streamline` (or `sl`; `ngx`
 //! keeps ours), else the settings file's `frame_generation_backend =
-//! streamline` ([`ask_backend`]). Then:
+//! streamline` ([`ask_backend`]). FAVELA (13/12): with
+//! `LARP_FG_BACKEND_LIVE=1` Streamline is loaded at the start with either
+//! choice and a change while the game runs makes the swap chain again
+//! ([`live_switch`], [`swap_due`]). Then:
 //!
 //! - `streamline`: Streamline's `sl.interposer.dll` and its plugins
 //!   (`sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `sl.common.dll`,
@@ -127,14 +130,121 @@ const NVIDIA: u32 = 0x10de;
 
 /// FAVELA: asks for the Streamline backend (true) or ours (false), from the
 /// settings (`frame_generation_backend`). Taken when the host device is made;
-/// asked later, at the next start.
+/// asked later, at the next start, or (with [`live_switch`]) at the next
+/// present ([`swap_due`]).
 pub fn ask_backend(streamline: bool) {
     ASK_BACKEND.store(streamline, Release);
+    if DECIDED.get().is_some() {
+        LIVE_WANT.store(if streamline { LIVE_STREAMLINE } else { LIVE_NGX }, Release);
+    }
+}
+
+/// FAVELA (13/12): `LARP_FG_BACKEND_LIVE=1` (off by default): the backend
+/// changes while the game runs. Streamline is loaded and given the device at
+/// the start whichever backend the settings name ([`preload`]: an NVIDIA card
+/// and Streamline's files there), and a change of `frame_generation_backend`
+/// makes the swap chain again at the next present, through Streamline's
+/// factory proxy or without it (`crate::host`, [`swap_due`]). Off, nothing
+/// of this runs and the backend is the start's, as before.
+pub fn live_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FG_BACKEND_LIVE"))
+}
+
+/// A change of the backend after the host device was made ([`ask_backend`]):
+/// none, ours, Streamline.
+static LIVE_WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(LIVE_NONE);
+const LIVE_NONE: u8 = 0;
+const LIVE_NGX: u8 = 1;
+const LIVE_STREAMLINE: u8 = 2;
+
+/// FAVELA (13/12): with [`live_switch`] and ours chosen at the start:
+/// Streamline loaded all the same, for a change later (an NVIDIA card and
+/// Streamline's files there). Decided once, at the host device's making;
+/// false without the switch (nothing is looked at then).
+pub(crate) fn preload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !live_switch() || backend_streamline() {
+            return false;
+        }
+        let nvidia = first_card().is_some_and(|desc| desc.VendorId == NVIDIA);
+        let files = nvidia && find_runtime().inspect_err(|missing| tracing::info!(target: "larp_gpu::host", "LARP_FG_BACKEND_LIVE=1: Streamline is not loaded: {missing}; the backend changes at the next start")).is_ok();
+        if files {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "frame generation: Streamline loaded at the start with the ngx backend, for a change while the game runs \
+                 (LARP_FG_BACKEND_LIVE=1); its swap chain is made only when frame_generation_backend = streamline"
+            );
+        } else if !nvidia {
+            tracing::info!(target: "larp_gpu::host", "LARP_FG_BACKEND_LIVE=1: the first card is not NVIDIA's; Streamline is not loaded");
+        }
+        files
+    })
+}
+
+/// FAVELA (13/12): the backend as asked now: the start's, or with
+/// [`live_switch`] the last change since (`LARP_FG_BACKEND` fixes it: the
+/// menu changes nothing then).
+fn streamline_now() -> bool {
+    backend_now(DECIDED.get().copied().unwrap_or(false), live_switch(), LIVE_WANT.load(Acquire))
+}
+
+/// [`streamline_now`] of the start's backend, the switch and the last change.
+fn backend_now(start: bool, switch: bool, want: u8) -> bool {
+    match want {
+        _ if !switch => start,
+        LIVE_NGX => false,
+        LIVE_STREAMLINE => true,
+        _ => start,
+    }
+}
+
+/// FAVELA (13/12): whether the backend changes while the game runs in this
+/// run ([`live_switch`] and Streamline given the device; before the device is
+/// made, the switch alone): the settings take `frame_generation_backend` at
+/// once then (`larp_hle::settings`), else at the next start.
+pub fn backend_live() -> bool {
+    live_switch() && (DECIDED.get().is_none() || (INITIALIZED.load(Acquire) && FG_READY.load(Acquire)))
+}
+
+/// The swap chain made now is to be Streamline's proxy: the device was
+/// handed over, and (with [`live_switch`]) Streamline is the backend asked
+/// for now. Without the switch, as before: whenever the device was handed over.
+pub(crate) fn wants_proxy() -> bool {
+    FG_READY.load(Acquire) && (!live_switch() || streamline_now())
+}
+
+/// FAVELA (13/12): with [`live_switch`], whether the swap chain (Streamline's
+/// proxy where `proxied`) is to be made again for the backend asked now; the
+/// caller (`crate::host`'s present) lets it go between two presents and makes
+/// the other. Never without the switch.
+pub(crate) fn swap_due(proxied: bool) -> bool {
+    live_switch() && due(INITIALIZED.load(Acquire) && FG_READY.load(Acquire), streamline_now(), proxied)
+}
+
+/// [`swap_due`] with the switch on: Streamline in and given the device, the
+/// backend asked now, and whether the swap chain is its proxy.
+fn due(streamline_in: bool, streamline_now: bool, proxied: bool) -> bool {
+    streamline_in && streamline_now != proxied
+}
+
+/// FAVELA (13/12): the swap chain was made without Streamline's proxy (ours
+/// asked for, [`swap_due`]): DLSS-G is not on its presents.
+pub(crate) fn swap_chain_native() {
+    SWAP_CHAIN_PROXIED.store(false, Release);
 }
 
 /// FAVELA: for the settings menu: how the backend stands against what was
 /// asked; empty when this run has what was asked.
 pub fn backend_status() -> String {
+    if backend_live() && DECIDED.get().is_some() {
+        // (Taken at the next present: what the menu says of it is Streamline's own status.)
+        return match (streamline_now(), WHY_NOT.get()) {
+            (true, Some(why)) => larp_core::i18n::format("status.sl_not_in", &[why]),
+            _ => String::new(),
+        };
+    }
     let asked = ASK_BACKEND.load(Acquire) || DEFAULTED.load(Acquire);
     match DECIDED.get() {
         Some(&run) if run != asked => larp_core::i18n::text("status.taken_next_start").to_owned(),
@@ -202,9 +312,9 @@ pub fn backend_word(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 }
 
 /// The backend was chosen and this run took it (the choice is not frozen
-/// by the call).
+/// by the call). FAVELA (13/12): with [`live_switch`], the backend asked now.
 fn chosen_streamline() -> bool {
-    DECIDED.get().copied().unwrap_or(false)
+    streamline_now()
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -285,7 +395,9 @@ pub(crate) fn live() -> bool {
 }
 
 /// The device was handed to Streamline for frame generation (its swap chain
-/// is made through it when the presenter is made).
+/// is made through it when the presenter is made). FAVELA (13/12): the
+/// host asks [`wants_proxy`] now; kept for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ready() -> bool {
     FG_READY.load(Acquire)
 }
@@ -557,7 +669,8 @@ fn log_dlssg_folder(dir: &Path, dlss_dir: Option<&Path>) {
 pub(crate) fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if !backend_streamline() {
+        // (FAVELA: or loaded for a change while the game runs, [`preload`].)
+        if !backend_streamline() && !preload() {
             return;
         }
         match load_and_init() {
@@ -1115,7 +1228,9 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
 /// Streamline's proxy of `factory` and its proxy of the direct queue, for
 /// the swap chain; `None` where frame generation through it is not ready.
 pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
-    if !FG_READY.load(Acquire) {
+    // (FAVELA: with `LARP_FG_BACKEND_LIVE=1` and ours asked for now, none:
+    // the swap chain is made without the proxy, [`wants_proxy`].)
+    if !wants_proxy() {
         return None;
     }
     let sl = SL.get()?;
@@ -1340,7 +1455,22 @@ fn tag_frame(
             return false;
         }
     }
-    let constants = f.constants(sizes_changed);
+    // FAVELA (13/12): where the picture is in the back buffer: the title's
+    // cinema bars (`LARP_FG_BARS=1`, with the depth, motion vectors and camera
+    // of that part) inside the window's bars (port of larpcity/larp#5190), or
+    // none (`crate::bars::for_streamline`).
+    let (back, crop, hud_part) = crate::bars::for_streamline(size, f.render, f.vectors_size);
+    let back = back.or_else(|| BACK_TAGGED.load(Relaxed).then_some(crate::bars::Rect::whole(size)));
+    let back_changed = {
+        let mut last = LAST_BACK.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *last != back;
+        *last = back;
+        changed
+    };
+    let mut constants = f.constants(sizes_changed || back_changed);
+    if let Some(crop) = &crop {
+        constants = cropped(constants, crop, f.vectors_size);
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, viewport) };
     if code != 0 {
@@ -1351,12 +1481,20 @@ fn tag_frame(
     let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
     let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
     let mut hud = hudless.map(|t| abi::Resource::texture(t.as_raw(), HUDLESS_STATE));
+    let (depth_extent, vectors_extent) = match &crop {
+        Some(c) => (extent(c.depth), extent(c.vectors)),
+        None => (abi::Extent::sized(f.render), abi::Extent::sized(f.vectors_size)),
+    };
+    // The colour without the interface has the back buffer's subrect too
+    // (the DLSS-G guide, 5.1) where it is laid out as the back buffer (the
+    // title's bars without the window's); else the whole texture, as before.
+    let hud_extent = hud_part.map_or(abi::Extent::sized(size), extent);
     let mut tags = vec![
-        abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, lifecycle, abi::Extent::sized(f.render)),
-        abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, lifecycle, abi::Extent::sized(f.vectors_size)),
+        abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, lifecycle, depth_extent),
+        abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, lifecycle, vectors_extent),
     ];
     match hud.as_mut() {
-        Some(hud) => tags.push(abi::ResourceTag::new(hud, abi::BUFFER_HUDLESS_COLOR, lifecycle, abi::Extent::sized(size))),
+        Some(hud) => tags.push(abi::ResourceTag::new(hud, abi::BUFFER_HUDLESS_COLOR, lifecycle, hud_extent)),
         // A frame without it: none, not an earlier frame's.
         None if hudless_on() => tags.push(abi::ResourceTag::new(
             std::ptr::null_mut(),
@@ -1366,6 +1504,12 @@ fn tag_frame(
         )),
         None => {}
     }
+    // The back buffer with no resource, only its subrect (from
+    // larpcity/larp#5190, 8f2fc9392a and e3bf5308, GPL-3.0): once told, told
+    // at every frame after, the whole buffer where there are no bars.
+    if let Some(back) = back {
+        tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, extent(back)));
+    }
     let raw_list = list.map_or(std::ptr::null_mut(), |l| l.as_raw());
     // SAFETY: tags of live textures of ours in their state of rest; with a
     // list, an open one of ours that runs before this present, else the
@@ -1374,6 +1518,12 @@ fn tag_frame(
     if code != 0 {
         once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
         return false;
+    }
+    if let Some(back) = back {
+        BACK_TAGGED.store(true, Relaxed);
+        if back_changed {
+            say_back(back, size, crop.as_ref(), f);
+        }
     }
     once!(
         info,
@@ -1390,9 +1540,73 @@ fn tag_frame(
         mvec_invalid = constants.motion_vectors_invalid_value,
         lifecycle = if list.is_some() { "eOnlyValidNow on the present's list" } else { "eValidUntilPresent" },
         hudless = hudless.is_some(),
+        back_buffer_subrect = ?back,
         "Streamline: the first frame with depth and motion vectors tagged"
     );
     true
+}
+
+/// FAVELA (13/12): the back buffer's subrect was told to DLSS-G at least once
+/// in this run: it is told at every tagged frame after (the whole buffer
+/// without bars), and taken back with the other tags.
+static BACK_TAGGED: AtomicBool = AtomicBool::new(false);
+/// The subrect told last ([`tag_frame`]): a change starts DLSS-G's history anew.
+static LAST_BACK: Mutex<Option<crate::bars::Rect>> = Mutex::new(None);
+/// Changes of the subrect told, for the proof line's pace.
+static BACK_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+fn extent(r: crate::bars::Rect) -> abi::Extent {
+    abi::Extent { top: r.top, left: r.left, width: r.width, height: r.height }
+}
+
+/// FAVELA (13/12): Streamline's `constants` made those of the picture inside
+/// the title's bars (`crate::bars::Crop`): its clip space, field of view and
+/// aspect, and the motion vectors' scale over its extent (Streamline turns
+/// the scale into pixels with the extent's size: its DLSS plugin's
+/// `mvecScale * renderWidth`, the colour's extent width), for motion
+/// vectors of `vectors` pixels.
+fn cropped(mut constants: abi::Constants, crop: &crate::bars::Crop, vectors: [u32; 2]) -> abi::Constants {
+    constants.camera_view_to_clip = crop.to_clip(&constants.camera_view_to_clip);
+    constants.clip_to_camera_view = crop.from_clip(&constants.clip_to_camera_view);
+    constants.clip_to_prev_clip = crop.clip_to_clip(&constants.clip_to_prev_clip);
+    constants.prev_clip_to_clip = crop.clip_to_clip(&constants.prev_clip_to_clip);
+    constants.camera_fov = crop.fov(constants.camera_fov);
+    constants.camera_aspect_ratio = crop.aspect(constants.camera_aspect_ratio);
+    let part = [crop.vectors.width, crop.vectors.height];
+    constants.mvec_scale = [0, 1].map(|i| constants.mvec_scale[i] * vectors[i] as f32 / part[i].max(1) as f32);
+    constants
+}
+
+/// FAVELA (13/12): the proof line of a subrect told (`larp_gpu::host`): the
+/// first twenty changes, then one in a hundred.
+fn say_back(back: crate::bars::Rect, size: [u32; 2], crop: Option<&crate::bars::Crop>, f: &crate::dlssfg::ForStreamline) {
+    let n = BACK_CHANGES.fetch_add(1, Relaxed) + 1;
+    if n > 20 && !n.is_multiple_of(100) {
+        return;
+    }
+    let [w, h] = size;
+    match crop {
+        Some(c) => tracing::info!(
+            target: "larp_gpu::host",
+            "Streamline: cinema bars: back buffer subrect {back} of {w}x{h} tagged for DLSS-G, depth {} of {}x{}, motion \
+             vectors {} of {}x{} (LARP_FG_BARS=1, change {n})",
+            c.depth,
+            f.render[0],
+            f.render[1],
+            c.vectors,
+            f.vectors_size[0],
+            f.vectors_size[1]
+        ),
+        None if back == crate::bars::Rect::whole(size) => tracing::info!(
+            target: "larp_gpu::host",
+            "Streamline: back buffer subrect whole again ({w}x{h}): no bars (change {n})"
+        ),
+        None => tracing::info!(
+            target: "larp_gpu::host",
+            "Streamline: the window's bars: back buffer subrect {back} of {w}x{h} tagged for DLSS-G (port of \
+             larpcity/larp#5190, LARP_SL_WINDOW_BARS=0 turns it off; change {n})"
+        ),
+    }
 }
 
 /// FAVELA (halo test, 12/12), with [`tag_now`]: on `list`, the present's
@@ -1489,10 +1703,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     if !tagged && state.on() {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        // (The colour without the interface only where it is tagged at all.)
-        let tags = &tags[..if hudless_on() { 3 } else { 2 }];
+        // (The colour without the interface only where it is tagged at all;
+        // FAVELA: the back buffer's subrect where it was told, larpcity/larp#5190.)
+        let tags: Vec<abi::ResourceTag> = [
+            Some(abi::BUFFER_DEPTH),
+            Some(abi::BUFFER_MOTION_VECTORS),
+            hudless_on().then_some(abi::BUFFER_HUDLESS_COLOR),
+            BACK_TAGGED.load(Relaxed).then_some(abi::BUFFER_BACKBUFFER),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)))
+        .collect();
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
@@ -1773,12 +1995,46 @@ pub(crate) fn resizing() -> bool {
     true
 }
 
+/// FAVELA (13/12, `LARP_FG_BACKEND_LIVE=1`): before Streamline's swap chain
+/// (its proxy) is let go for ours (`crate::host`'s present, [`swap_due`]):
+/// as [`resizing`], and DLSS-G's resources let go also where they were kept
+/// through an off of a moment (`DLSSG_RETAIN_RESOURCES_WHEN_OFF`), and the
+/// input copies tagged last let go (behind what was sent so far): ours runs
+/// until the backend changes back, and nothing of Streamline's would hold
+/// them meanwhile. Whether DLSS-G was given an off (the caller presents once).
+pub(crate) fn leaving() -> bool {
+    if !live() {
+        return false;
+    }
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return false };
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = state.as_mut() else { return false };
+    s.fail_status = 0;
+    s.previous_sizes = None;
+    s.pending = None;
+    for old in s.kept.drain(..) {
+        crate::host::retire_submitted(old);
+    }
+    if !s.on() && !s.retained {
+        return false;
+    }
+    let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    // SAFETY: filled options.
+    unsafe { set_options(&viewport, &options) };
+    s.given = Some(Choice::OFF);
+    s.retained = false;
+    FG_PER.store(1, Relaxed);
+    true
+}
+
 /// FAVELA: at the title's exit, where Streamline came in: with no present
 /// under way, DLSS-G off (taken at one more present), the swap chain (its
 /// proxy) let go, and `slShutdown` (the guide's manual hooking, 3.0), once.
 /// Nothing in a run without the Streamline backend.
 pub fn shutdown() {
-    if !chosen_streamline() || !INITIALIZED.load(Acquire) {
+    // (FAVELA: whichever backend runs now, where Streamline came in: [`preload`] too.)
+    if !INITIALIZED.load(Acquire) {
         return;
     }
     let Some(sl) = SL.get() else { return };
@@ -2128,5 +2384,29 @@ mod tests {
     fn a_missing_file_names_where_it_was_looked_for() {
         let missing = MissingFile { file: "sl.dlss_g.dll", searched: vec![PathBuf::from(r"C:\x\streamline")] };
         assert_eq!(missing.to_string(), r"no sl.dlss_g.dll (looked in C:\x\streamline)");
+    }
+
+    /// FAVELA (13/12, `LARP_FG_BACKEND_LIVE`): without the switch the backend
+    /// is the start's whatever the menu says later; with it, the last change.
+    #[test]
+    fn the_backend_now_is_the_starts_without_the_live_switch() {
+        for start in [false, true] {
+            for want in [LIVE_NONE, LIVE_NGX, LIVE_STREAMLINE] {
+                assert_eq!(backend_now(start, false, want), start, "switch off: the start's");
+            }
+            assert_eq!(backend_now(start, true, LIVE_NONE), start, "no change yet: the start's");
+            assert!(!backend_now(start, true, LIVE_NGX));
+            assert!(backend_now(start, true, LIVE_STREAMLINE));
+        }
+    }
+
+    /// FAVELA (13/12): the swap chain is made again only where Streamline is
+    /// in and the swap chain is not of the backend asked.
+    #[test]
+    fn the_swap_chain_is_made_again_only_for_the_other_backend() {
+        assert!(due(true, true, false), "to Streamline: the proxy is made");
+        assert!(due(true, false, true), "to ours: made without the proxy");
+        assert!(!due(true, true, true) && !due(true, false, false), "as asked: kept");
+        assert!(!due(false, true, false), "Streamline not in: nothing changes");
     }
 }

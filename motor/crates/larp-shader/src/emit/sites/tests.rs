@@ -1232,12 +1232,13 @@ mod wave64 {
     /// host of 32-lane waves; the wave64 and wave32 programs alike): its length and BLAKE3.
     /// These pin the bytes, so a change of the lowering elsewhere moves them too: then capture
     /// them again at that change's parent (with `LARP_RT_TMIN_CLAMP` off), as these were.
-    const TODAY_PLUS_ZERO: (usize, &str) = (3948, "a657d9dee08468bdb5e279719b69e43ef1e2f0285660e08fe1acbc70af4cdddd");
-    const TODAY_REGISTER: (usize, &str) = (4004, "e0c285a59a58fdff62a1c370c6afd3fe0877667776c0d36bc66c7b40d580381b");
+    // (recaptured 13/12 for the translator batch: larpcity/larp #5478 passes and the rest)
+    const TODAY_PLUS_ZERO: (usize, &str) = (3988, "0c9438629fdf48d3b3c62d5bb18053b38e8f0bb9adf2028de55d07d78ddf45a4");
+    const TODAY_REGISTER: (usize, &str) = (4044, "6c57a61acea268aa0753efd082d3c58222a155dbed8fd48b90731f62815e4a83");
     const TODAY_NAN: (usize, &str) = (3968, "c74bc2616c9879830129e7835fc2e0d9df7e04f534b492028989c4d5cbcdc942");
     /// The same of the `lean` sites ([`LEAN`], `ray_query`'s form), captured likewise.
-    const TODAY_LEAN_PLUS_ZERO: (usize, &str) = (3692, "4bf630ef055dacb9707e7ab40f71b92453bdeb1ffd459ab656f7468415e18f05");
-    const TODAY_LEAN_REGISTER: (usize, &str) = (3748, "4d47058535a17bad384bc7581fb8ec82b47a6718bbac63ea1c9987858a14e36c");
+    const TODAY_LEAN_PLUS_ZERO: (usize, &str) = (3728, "df5cd9fe8fa9e41878a785cd9ab0091ce6be19eeda3cb07f978bbb1fb8d740c5");
+    const TODAY_LEAN_REGISTER: (usize, &str) = (3784, "0edb9dd3ba29d929a18f56c7ca9d0267f62034fcb20d81e9bb2a23d9d7ea7841");
 
     fn length_and_hash(d: &[u8]) -> (usize, String) {
         (d.len(), blake3::hash(d).to_hex().to_string())

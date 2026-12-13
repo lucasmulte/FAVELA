@@ -103,8 +103,9 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
-    /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// One or more phis whose incoming value has no DXIL form were read: redo with them
+    /// missing (all of one pass at once, larpcity/larp #3426).
+    Retry(Vec<(Value, Why)>),
     /// Branches a stripped form left out (by block) with a meeting of the group behind
     /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
     /// and those behind which lanes may not leave loops on their own ([`Lower::exit`]);
@@ -123,8 +124,12 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
+            Err(Stop::Retry(more)) => {
+                let before = bad.len();
+                for (v, why) in more {
+                    bad.entry(v).or_insert(why);
+                }
+                if bad.len() == before {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
@@ -809,6 +814,69 @@ pub(super) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
     )
 }
 
+// From larpcity/larp PR #3265 (GPL-3.0-or-later).
+/// The post-dominators of the blocks of a control-flow graph given by each block's successors:
+/// a block's are itself and the blocks every path from it to an exit (a block without a
+/// successor) passes. A block with no path to an exit keeps them all. [`branch_regions`] takes
+/// them on the structured graph and `inner_lane_branches` on the program's own, whose edges
+/// differ where branches are made wave-wide.
+pub(super) struct PostDominators {
+    /// `u64`s per block's row.
+    words: usize,
+    /// Row `b`, bit `x`: `x` post-dominates `b`.
+    bits: Vec<u64>,
+}
+
+impl PostDominators {
+    /// Those of the `n` blocks `0..n`, `succ(b)` giving block `b`'s successors.
+    pub(super) fn of<I: IntoIterator<Item = usize>>(n: usize, mut succ: impl FnMut(usize) -> I) -> Self {
+        // (the successors flat: block `b`'s are `to[start[b]..start[b + 1]]`)
+        let mut start = Vec::with_capacity(n + 1);
+        let mut to = Vec::with_capacity(2 * n);
+        for b in 0..n {
+            start.push(to.len());
+            to.extend(succ(b));
+        }
+        start.push(to.len());
+        let words = n.div_ceil(64);
+        let mut bits = vec![u64::MAX; n * words];
+        for b in (0..n).filter(|&b| start[b] == start[b + 1]) {
+            let row = &mut bits[b * words..(b + 1) * words];
+            row.fill(0);
+            row[b / 64] = 1u64 << (b % 64);
+        }
+        // (the meet of the successors' rows until none changes)
+        let mut scratch = vec![0u64; words];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n).rev() {
+                let Some((&first, rest)) = to[start[b]..start[b + 1]].split_first() else {
+                    continue;
+                };
+                scratch.copy_from_slice(&bits[first * words..(first + 1) * words]);
+                for &t in rest {
+                    for (x, &y) in scratch.iter_mut().zip(&bits[t * words..(t + 1) * words]) {
+                        *x &= y;
+                    }
+                }
+                scratch[b / 64] |= 1u64 << (b % 64);
+                let row = &mut bits[b * words..(b + 1) * words];
+                if row != scratch.as_slice() {
+                    row.copy_from_slice(&scratch);
+                    changed = true;
+                }
+            }
+        }
+        Self { words, bits }
+    }
+
+    /// Whether `x` post-dominates `b`.
+    pub(super) fn post(&self, b: usize, x: usize) -> bool {
+        self.bits[b * self.words + x / 64] >> (x % 64) & 1 == 1
+    }
+}
+
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
 pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
@@ -1081,6 +1149,53 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
     out.sort_unstable();
     out.dedup();
     Some(out)
+}
+
+// Ported from larpcity/larp PR #4114 (GPL-3.0-or-later), fixes its issue #6112.
+/// A conditional scalar assignment is one assignment per console wave, not per
+/// thread. Select the whole-wave branch when a live numeric scalar joins the
+/// bypass edge. Mask registers are represented separately by structurisation.
+pub(super) fn escaping_execz_branches(program: &Program, structured: &Structured) -> HashSet<usize> {
+    let mut branches = HashSet::new();
+    for (guard, block) in program.blocks.iter().enumerate() {
+        let Exit::Branch { taken, not_taken } = block.exit else { continue };
+        if !block.insts.last().is_some_and(|inst| inst.name() == "s_cbranch_execz") { continue; }
+        let arm = &program.blocks[not_taken];
+        if arm.preds != [guard] || arm.exit != Exit::Jump(taken) { continue; }
+        let join = &program.blocks[taken];
+        let Some(edge) = join.preds.iter().position(|&pred| pred == not_taken) else { continue };
+        let Some(restore) = join.insts.first() else { continue };
+        if !matches!(restore.name(), "s_mov_b32" | "s_mov_b64" | "s_or_b32" | "s_or_b64")
+            || restore.write(Reg::S(EXEC)).is_none() { continue; }
+        if join.phis.iter().any(|phi| matches!(phi.reg, Reg::S(0..=105))
+            && !structured.masks.contains_key(&phi.value) && !structured.highs.contains_key(&phi.value)
+            && arm.insts.iter().any(|inst| matches!(inst.fields, Fields::Sop { .. }) && inst.write(phi.reg) == Some(phi.args[edge]))
+            && join.insts.iter().skip(1).any(|inst| matches!(&inst.fields, Fields::Valu(valu) if valu.src.iter().any(|operand| matches!(operand, Operand::Scalar { code, .. } if Reg::S(*code) == phi.reg))) && inst.read(phi.reg) == Some(phi.value))) {
+            branches.insert(guard);
+        }
+    }
+    branches
+}
+
+/// Each recognized scalar join has a single-block arm that falls through to its
+/// join. A barrier in that arm could be missed by another guest wave. With a
+/// loop or indirect exit we also cannot exclude a later visit to a barrier
+/// (including one in a loop header); leave such barrier programs out of this path.
+pub(super) fn unsafe_scalar_widening(p: &Program, wide: &HashSet<usize>) -> bool {
+    let barrier = |b: &crate::ir::Block| b.insts.iter().any(|i| i.name() == "s_barrier");
+    if !p.blocks.iter().any(barrier) { return false; }
+    if wide.iter().any(|&b| {
+        !matches!(p.blocks[b].exit, Exit::Branch { not_taken, .. } if !barrier(&p.blocks[not_taken]))
+    }) || p.blocks.iter().any(|block| block.exit == Exit::Indirect) { return true; }
+
+    // Rewrites may append blocks. Reverse postorder, unlike storage order, is
+    // topological on an acyclic CFG: an edge to an already visited block is a cycle.
+    let mut seen = vec![false; p.blocks.len()];
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        seen[b] = true;
+        if p.blocks[b].exit.successors().iter().any(|&next| seen[next]) { return true; }
+    }
+    false
 }
 
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
@@ -3029,6 +3144,32 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
     db_shader_control & DEPTH_BEFORE_SHADER != 0
         && db_shader_control & EXPORTS == 0
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+}
+
+/// `LARP_FMA_SPLIT` (FAVELA port of skuza-oss/vodka PR #1225, GPL-3.0-or-later; the idea of
+/// splitting comes from the bandaid larp fork): the console's fused f32 multiply-adds
+/// (`v_fma_f32`, `v_fmaak_f32`, `v_fmamk_f32`, `v_fmac_f32`) as a separate multiply and add with
+/// no `fast` flags, which nothing here or in the driver may fuse, instead of DXIL `FMad`. The tiled
+/// shadow programs rebuild a normal from the difference of nearly equal products, which under
+/// `FMad` on NVIDIA shadows sunlit faces in hard 16x16 squares. 1 (unset): only in those
+/// programs (`by_hash::tiled_shadow`); 2 (`all`): every program, as the vodka PR does; 0 (`0`):
+/// never, the translation before. The value is in the translator's key (`crate::SWITCHES`).
+pub(super) fn fma_split() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FMA_SPLIT").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("all") | Some("2") => 2,
+        _ => 1,
+    })
+}
+
+/// Whether [`fma_split`] applies to the program being emitted on this thread.
+fn split_fma_here() -> bool {
+    match fma_split() {
+        0 => false,
+        1 => super::by_hash::tiled_shadow(),
+        _ => true,
+    }
 }
 
 impl<'a> Lower<'a> {
@@ -5474,6 +5615,22 @@ impl<'a> Lower<'a> {
         if super::rdna_float() & super::rdna::MAX_MIN != 0 {
             return r;
         }
+        // larpcity/larp #5478 (GPL-3.0-or-later): no fix-up where -0 and +0 cannot meet:
+        // the same operand twice, either a constant that is no zero (normal, infinite or
+        // no number), or both provably without the sign bit.
+        let nonzero_const = |x: V| {
+            self.s
+                .m
+                .float_k(x)
+                .is_some_and(|k| k.is_normal() || k.is_infinite() || k.is_nan())
+        };
+        if a == b
+            || nonzero_const(a)
+            || nonzero_const(b)
+            || (self.s.m.is_provably_nonneg_f32(a, 4) && self.s.m.is_provably_nonneg_f32(b, 4))
+        {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5485,6 +5642,17 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, op, ia, ib);
         let signed = self.as_float(sign);
         self.s.m.select(c, zeros, signed, r)
+    }
+
+    /// A fused multiply-add of the console: [`Self::fmad`], or with [`split_fma_here`] a multiply
+    /// and an add without flags (the optimizer here has no contraction, and DXIL without `fast`
+    /// flags lets no driver fuse them).
+    fn fused(&mut self, a: V, b: V, c: V) -> V {
+        if !split_fma_here() {
+            return self.fmad(a, b, c);
+        }
+        let m = self.s.m.bin(self.cur, Bin::Mul, a, b);
+        self.s.m.bin(self.cur, Bin::Add, m, c)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -5737,6 +5905,12 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
             }
         }
+        if !rtz {
+            // larpcity/larp #3825 (AritoUser's form from #3299, GPL-3.0-or-later): to nearest
+            // even without the bit path. The nearest-even branches below are kept as the
+            // reference this conversion-free form must match; `rne_tests` compares them.
+            return self.f16_bits_rne(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5807,6 +5981,65 @@ impl<'a> Lower<'a> {
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
     }
+
+    /// [`Self::f16_bits`] to nearest even, on every host, with no conversion instruction
+    /// (17 DXIL operations against the bit path's 42; issue 3299). `s = |f| + C` with
+    /// `C = 2^(max(e, -14) + 13)` stays in C's binade, where one f32 ULP is one f16 ULP at
+    /// f's exponent (2^-24 in the f16 denormal range) and C is an even multiple of it, so
+    /// the `fadd` rounds |f| to the f16 grid, ties to even. Inside one binade the bits are
+    /// affine in the value, and so are the f16 bits: with `n` the biased exponent, at least
+    /// 113, `half = bits(s) - bits(C) + (n - 113) * 2^10`. f16 denormals (`n = 113`) are
+    /// `bits(s) - bits(C)`; the carry out of the binade is the next exponent, and |f|
+    /// clamped to 65520 carries to infinity (the clamp also takes infinity and NaN there).
+    /// An f32 denormal that the `fadd` flushes reads as zero, which is its f16 result too.
+    /// It needs only a correctly rounded `fadd`, as the pre-round of #2575 does. The same
+    /// bits as the bit path for all 2^32 inputs on the CPU (with and without FTZ) and on an
+    /// RTX 5070 Ti (driver 610.88); `rne_tests` checks the model below.
+    fn f16_bits_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let i32t = self.s.t.i32;
+        let x = self.as_int(f);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let top = k(self, 0x477F_F000);
+        let ac = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, top]); // UMin
+        let k23 = k(self, 23);
+        let n = self.s.m.bin(c, Bin::LShr, ac, k23);
+        let lo = k(self, 113);
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, lo]); // UMax
+        let cb = self.s.m.bin(c, Bin::Shl, n, k23);
+        let k13 = k(self, 13 << 23);
+        let cb = self.s.m.bin(c, Bin::Add, cb, k13);
+        let (af, cf) = (self.as_float(ac), self.as_float(cb));
+        // This add must stay a plain, flagless fadd: fast-math flags or a
+        // (a + C) - C fold would break the exact rounding below.
+        let s = self.s.m.bin(c, Bin::Add, af, cf);
+        let s = self.as_int(s);
+        let step = k(self, F16_RNE_STEP);
+        let h = self.s.m.bin(c, Bin::Mul, n, step);
+        let h = self.s.m.bin(c, Bin::Add, h, s);
+        // A NaN keeps the top of its payload, quieted: ((a >> 13) | 0x200) - 0x38000 is
+        // 0x7E00 | a[22:13]. Both arms carry +K, taken off with the sign below.
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let k13 = k(self, 13);
+        let p = self.s.m.bin(c, Bin::LShr, a, k13);
+        let quiet = k(self, 0x200);
+        let p = self.s.m.bin(c, Bin::Or, p, quiet);
+        let nk = k(self, F16_RNE_K.wrapping_sub(0x38000));
+        let nan = self.s.m.bin(c, Bin::Add, p, nk);
+        let h = self.s.m.select(c, is_nan, nan, h);
+        // The half is below 0x8000, so its sign is added.
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sm = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, sm);
+        let mk = k(self, F16_RNE_K.wrapping_neg());
+        let sign = self.s.m.bin(c, Bin::Add, sign, mk);
+        self.s.m.bin(c, Bin::Add, h, sign)
+    }
+
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
     /// top bit when `signed`; widths from 32 on take every bit. A signed
@@ -6030,7 +6263,20 @@ impl<'a> Lower<'a> {
         if elide {
             return self.s.m.bin_flags(c, Bin::Mul, a, b, fm);
         }
+        // larpcity/larp #5478 (GPL-3.0-or-later): a constant zero factor gives +0 whatever
+        // the other is; two factors provably finite and without the sign bit give the plain
+        // product (no infinity or no number to meet a zero, and no -0).
+        if [a, b].iter().any(|&x| self.s.m.float_k(x).is_some_and(|k| k == 0.0)) {
+            return self.s.m.f32(0);
+        }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if self.s.m.is_provably_finite_f32(a, 6)
+            && self.s.m.is_provably_finite_f32(b, 6)
+            && self.s.m.is_provably_nonneg_f32(a, 6)
+            && self.s.m.is_provably_nonneg_f32(b, 6)
+        {
+            return m;
+        }
         let zero = self.s.m.f32(0);
         if Self::legacy_zero_sign(super::rdna_float()) {
             // The hardware's zero kept: +0 exactly where a factor is 0. A factor that
@@ -11393,9 +11639,8 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
+                let r = self.fused(a, bb, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -11562,7 +11807,8 @@ impl<'a> Lower<'a> {
                 };
                 let fm = super::fast_math();
                 let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => self.fused(a, bb, acc),
+                    "v_mac_f32" if split_fma_here() => self.fused(a, bb, acc),
                     "v_mac_f32" => {
                         if super::rdna_float() & super::rdna::FMAD != 0 {
                             self.fmad(a, bb, acc)
@@ -11580,7 +11826,7 @@ impl<'a> Lower<'a> {
                 let fm = super::fast_math();
                 let r = if name == "v_mad_legacy_f32" {
                     self.legacy_mad(inst, a, bb, cc)
-                } else if super::rdna_float() & super::rdna::FMAD != 0 {
+                } else if super::rdna_float() & super::rdna::FMAD != 0 && !split_fma_here() {
                     self.fmad(a, bb, cc)
                 } else {
                     let m = self.s.m.bin_flags(c, Bin::Mul, a, bb, fm);
@@ -13427,6 +13673,31 @@ impl<'a> Lower<'a> {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                // larpcity/larp #5449 (GPL-3.0-or-later): an all-ones mask (`-1`) in a mesh
+                // shader is the console lane itself, without the bit count.
+                if self.s.mesh.is_some()
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
+                {
+                    let c = self.cur;
+                    let lane = self.console_lane();
+                    if !self.x.native.wave64 {
+                        return Ok(if name == "v_mbcnt_lo_u32_b32" {
+                            self.s.m.bin(c, Bin::Add, lane, b)
+                        } else {
+                            b
+                        });
+                    }
+                    let k32 = self.s.m.i32(32);
+                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                    let count = if name == "v_mbcnt_lo_u32_b32" {
+                        self.s.m.select(c, low, lane, k32)
+                    } else {
+                        let zero = self.s.m.i32(0);
+                        let high = self.s.m.bin(c, Bin::Sub, lane, k32);
+                        self.s.m.select(c, low, zero, high)
+                    };
+                    return Ok(self.s.m.bin(c, Bin::Add, count, b));
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 if self.mask_data == MaskData::Host {
@@ -14478,6 +14749,76 @@ impl<'a> Lower<'a> {
                         let k26 = self.s.m.i32(26);
                         os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                     }
+                }
+            }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
+            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction
+            // (Mesa's RADV reads the bit so, commit 58f25098); the host's (D3D's) truncates. PC
+            // RDNA2 (gfx1036) point samples read back a grid of 1/256 of a texel, D3D's 8 subtexel
+            // bits: (5 - 1/128) / 32 reads texel 4 there, which a 1/64 grid would round to 5. On
+            // NVIDIA, u = n * (1 / w) a few ULPs above an edge reads the texel before it, where the
+            // console rounds to the one after.
+            //
+            // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (each entry says which of its
+            // samples read at edges and what the texel before breaks), the coordinates move up by
+            // 1/512 of a texel of the level the host reads, half that grid step. That moves only
+            // coordinates within 1/512 of a texel below an edge, which a rounding grid of 1/256 or
+            // coarser sends to the texel after it; a coordinate further below reads what it read
+            // before. Every other program truncates as the host does: the grid of the console's own
+            // part is not measured. Unnormalised coordinates, implicit levels, gathers, and
+            // samplers from the heap or chosen by control flow are left alone.
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && kind != 5
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. It is level 0, with nothing to compute, when the
+                // sampler's levels are 0 to 0 (as without a mip filter) or for `_lz` with no
+                // bias up and no least level above 0.
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    // The sampler's bounds are nonnegative, so conversion floors the level.
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
                 }
             }
             let mut args = vec![h, sh];
@@ -16199,8 +16540,15 @@ impl<'a> Lower<'a> {
         // edge taken for dead may be live.
         if marked.is_some_and(|n| n != self.read_phis.len()) {
             let live = self.live_edges();
-            if let Some(&(v, _, why)) = zeroed.iter().find(|z| live.contains(&(z.0, z.1))) {
-                return Err(Stop::Retry(v, why));
+            let mut retries: Vec<(Value, Why)> = Vec::new();
+            let mut seen_retry: HashSet<Value> = HashSet::new();
+            for &(v, edge, why) in &zeroed {
+                if live.contains(&(v, edge)) && seen_retry.insert(v) {
+                    retries.push((v, why));
+                }
+            }
+            if !retries.is_empty() {
+                return Err(Stop::Retry(retries));
             }
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
@@ -16266,6 +16614,9 @@ impl<'a> Lower<'a> {
         // is never read.
         let live = self.live_edges();
         marked.get_or_insert(self.read_phis.len());
+        // larpcity/larp #3426 (GPL-3.0-or-later): every phi that fails in this pass is
+        // named at once, so the lowering is redone once for all of them.
+        let mut retries: Vec<(Value, Why)> = Vec::new();
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -16281,6 +16632,7 @@ impl<'a> Lower<'a> {
                     .iter()
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
+            let mut retry: Option<Why> = None;
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -16314,7 +16666,10 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                retry = Some(why);
+                                break;
+                            }
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -16333,24 +16688,33 @@ impl<'a> Lower<'a> {
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {
+                            // Widening needs the other predecessors even when an
+                            // earlier phi already forced this attempt to be discarded.
                             for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
                                 need(other);
                             }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
+                            retry = Some(LANE_MASK);
+                            break;
                         }
                         match self.scc_some(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                retry = Some(why);
+                                break;
+                            }
                         }
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        retry = Some("an SCC joined with SGPR values");
+                        break;
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        retry = Some(why);
+                        break;
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        retry = Some("a join of mismatched values");
+                        break;
                     }
                     (val, _) => {
                         zeroed.push((
@@ -16371,7 +16735,16 @@ impl<'a> Lower<'a> {
                 };
                 incoming.push((x, qb));
             }
-            self.s.m.set_phi(v, incoming);
+            if let Some(why) = retry {
+                retries.push((phi.value, why));
+                continue;
+            }
+            if retries.is_empty() {
+                self.s.m.set_phi(v, incoming);
+            }
+        }
+        if !retries.is_empty() {
+            return Err(Stop::Retry(retries));
         }
         for (v, b, i) in std::mem::take(&mut self.free_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -16494,6 +16867,104 @@ const RCP_QUANTIZERS: &[&str] = &[
     "v_cvt_flr_i32_f32",
     "v_cvt_rpi_i32_f32",
 ];
+
+/// [`Lower::f16_bits_rne`]: `n * STEP + bits(s)` is `bits(s) - n * 2^23 + n * 2^10`.
+const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
+/// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
+const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
+
+/// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
+#[cfg(test)]
+pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
+    let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
+    let a = x & 0x7FFF_FFFF;
+    let ac = a.min(0x477F_F000);
+    let n = (ac >> 23).max(113);
+    let cb = (n << 23).wrapping_add(13 << 23);
+    let s = flush((f32::from_bits(flush(ac)) + f32::from_bits(cb)).to_bits());
+    let h = n.wrapping_mul(F16_RNE_STEP).wrapping_add(s);
+    let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
+    let h = if a > 0x7F80_0000 { nan } else { h };
+    h.wrapping_add(((x >> 16) & 0x8000).wrapping_add(F16_RNE_K.wrapping_neg()))
+}
+
+#[cfg(test)]
+mod rne_tests {
+    use super::f16_bits_rne_model;
+
+    /// The bit path of `Lower::f16_bits` to nearest even, op for op.
+    fn bit_path(x: u32) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let lsb = (rebased >> 13) & 1;
+        let normal = rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13;
+        let normal = if normal >= 0x7C00 { 0x7C00 } else { normal };
+        let normal = if a == 0x7F80_0000 { 0x7C00 } else { normal };
+        let e = a >> 23;
+        let s = 126u32.wrapping_sub(e).min(31);
+        let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
+        let q = mant >> s;
+        let s1 = s.wrapping_sub(1) & 31;
+        let half = (mant >> s1) & 1;
+        let rest = u32::from(mant & ((1u32 << s1).wrapping_sub(1)) != 0);
+        let den = q.wrapping_add(half & (rest | (q & 1)));
+        let r = if a < 0x3880_0000 { den } else { normal };
+        let r = if a > 0x7F80_0000 { ((a >> 13) & 0x3FF) | 0x7E00 } else { r };
+        r | sign
+    }
+
+    #[test]
+    fn rounding_in_the_binade_of_c_gives_the_bit_paths_halves() {
+        // Every sign, exponent and top 7 mantissa bits, with the low 16 bits at each
+        // multiple of 0x1000 and its neighbours: every f16 tie and its two sides in the
+        // normal range (bit 12), all ties of the denormal range (bits 13 and up), the
+        // overflow edge 0x477FF000, infinity and NaN payloads. (All 2^32 inputs were checked
+        // the same way outside the test, with and without FTZ, and on an RTX 5070 Ti.)
+        let mut checked = 0u64;
+        for hi in 0u32..1 << 16 {
+            for m in 0u32..16 {
+                for d in [-1i32, 0, 1] {
+                    let x = (hi << 16).wrapping_add((m << 12).wrapping_add_signed(d) & 0xFFFF);
+                    let want = bit_path(x);
+                    for ftz in [false, true] {
+                        let got = f16_bits_rne_model(x, ftz);
+                        assert_eq!(got, want, "{x:#010x} (ftz {ftz}): {got:#06x}, want {want:#06x}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 3 << 20);
+    }
+}
+
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
+/// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
+/// filter or none (word 2, bits 26-27): a linear one blends two levels, and the move is sized
+/// for one.
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
+// FAVELA: the vodka PR's test of the moved coordinates needs image-program helpers this tree
+// does not have; the sampler words it tells apart are checked here.
+#[cfg(test)]
+mod point_rounds_tests {
+    use super::point_rounds;
+
+    #[test]
+    fn only_rounding_point_samplers_round() {
+        let clamp = 2 | 2 << 3 | 2 << 6;
+        assert!(point_rounds(clamp, 0), "rounding point sampler");
+        assert!(point_rounds(clamp, 1 << 26), "point mip filter");
+        assert!(!point_rounds(clamp | 1 << 27, 0), "truncating sampler");
+        assert!(!point_rounds(clamp, 1 << 20), "linear magnification");
+        assert!(!point_rounds(clamp, 1 << 22), "linear minification");
+        assert!(!point_rounds(clamp, 2 << 26), "linear mip filter");
+    }
+}
 
 /// The most [`RCP_CARRIERS`] a reciprocal may pass through to a rounding and be corrected.
 const RCP_QUANT_DEPTH: u32 = 1;

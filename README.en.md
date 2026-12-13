@@ -8,10 +8,10 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Bring your own game" src="https://img.shields.io/badge/bring%20your%20own-game-f0a060">
   <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue">
-  <img alt="Version 0.6.11" src="https://img.shields.io/badge/version-0.6.11-107c10">
+  <img alt="Version 0.6.12" src="https://img.shields.io/badge/version-0.6.12-107c10">
 </p>
 
-<p align="center"><a href="README.md">Português</a> · <b>English</b> · <a href="#install">Install</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="#privacy">Privacy</a> · <a href="CREDITOS.md">Credits</a></p>
+<p align="center"><a href="README.md">Português</a> · <b>English</b> · <a href="#install">Install</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="docs/FAQ.md">Common questions</a> · <a href="#privacy">Privacy</a> · <a href="CREDITOS.md">Credits</a></p>
 
 <h3 align="center">FAVELA runs YOUR OWN copy of an Xbox Series X game on a Windows 11 PC — with ray tracing, DLSS and frame generation.</h3>
 
@@ -48,14 +48,14 @@
 2. **Install** (no administrator needed).
 3. **Pick your game** (FAVELA looks for it by itself on first start).
 4. **Install your BCPack table** with the launcher's **Choose my BCPack file…** button (see [How to install your BCPack table](#bcpack-table)).
-5. **DLSS / FSR:** in the **DLSS** tab, download the official libraries (NVIDIA or AMD), signature-checked.
-6. Choose a **preset** (Xbox 360, Minimum · Xbox One, Low, Medium, High or Ultra) and press **PLAY**.
+5. **DLSS / FSR:** AMD's **FSR** now comes with the installer (since 0.6.12). For **DLSS**, download NVIDIA's official libraries in the **DLSS** tab, signature-checked; the same tab updates FSR.
+6. Choose a **preset** (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Medium, Xbox Series X High, PS5 Pro or PC), or let the **Set up for my PC** button choose, and press **PLAY**.
 
 **Updates:** when a new version comes out, the launcher tells you and updates with **one click**.
 
-On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster.
+On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **In 0.6.12 the shader translator changed, so after updating this preparation runs once more.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
 
-**Version 0.6.11:** launcher 0.6.11 and engine FAVELA-28: −1.6 ms a frame measured in game (copies on the copy queue), full opening (the screen covers both shader batches), trees fixed, phone calls on the DualSense speaker and the preset's detail distance kept. See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.11) and the [CHANGELOG](CHANGELOG.md).
+**Version 0.6.12:** launcher 0.6.12 and engine FAVELA-29: ported image fixes (shadows, black water at GI Ultra, clouds), DLAA on the Series S, 16:10 and 1600x900 outputs, console-named presets up to PS5 Pro and PC, an F10 menu that applies without Enter, extreme mods and a small mods window, a new Online screen with separate saves and ping, FSR included, a first-run guide, Prepare the PC, Prepare the game now, Set up for my PC, Go back to the previous version and automatic reports with your consent. **Much of it is new and still little tested in game**, and this version promises no ms gains (the week's measured gain, −1.6 ms, already shipped in 0.6.11). See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.12) and the [CHANGELOG](CHANGELOG.md).
 
 ### How to install your BCPack table
 
@@ -76,10 +76,13 @@ To do it by hand instead: create the folder `%LOCALAPPDATA%\FAVELA\bcpack\` and 
 
 - **Ray tracing on the RT Cores**; **DLSS** (Quality, DLAA and more), **frame generation 2x–6x** (5x/6x on RTX 50), **dynamic (NVIDIA)** and **dynamic (FAVELA)** with an FPS target, **Reflex**.
 - **AMD:** **FSR 4** (RX 9000) and **FSR 3.1** with frame generation, **Anti-Lag 2**.
-- **HDR**, **full screen**, borderless or windowed; **presets** Xbox 360 and Minimum · Xbox One (for weak PCs), Low/Medium/High/Ultra with the **Series X** or **Series S** look; crowd and traffic density.
+- **HDR**, **full screen**, borderless or windowed; console-named **presets** Xbox 360 < Xbox One < Xbox Series S < Xbox Series X Medium < Xbox Series X High < PS5 Pro < PC (and Custom) with the **Series X** or **Series S** look; **Set up for my PC** chooses for you; crowd and traffic density.
+- **Outputs** 16:9, ultrawide, **16:10** (2560x1600, 1920x1200, 1680x1050, 1280x800) and 1600x900; **DLAA on the Series S** up to 1440 lines.
 - **Mechanics** (F10): first person, field of view, vehicle camera auto-center and no cinema bars, all off by default; **Native** without AI (the game's TAA at 100%) apart from DLAA; **Reflex 2** experimental.
 - **Controls:** DualSense with adaptive triggers, light bar, HD haptics and speaker (USB and Bluetooth); button prompts that **switch by themselves** between PlayStation, Xbox and keyboard; PC-style keyboard and mouse.
-- **F10 menu** (or **△ + ↑** on the pad): engine options and **story-mode mods**, with favourites.
+- **F10 menu** (or **△ + ↑** on the pad): engine options that **apply with the arrows, no Enter**, the preset at the top and small white marks of whose each option is; **story-mode mods** (wanted level, weather, hour, any vehicle and more) and **extreme mods** (become another person or an animal, size, swap the car), with favourites and a **small mods window** over the game.
+- **Online and co-op:** a simple Online screen, separate saves for Single, Multiplayer and Co-op, servers' ping and region, a **Network** tab in the F10 menu.
+- **Launcher:** first-run guide (with **Skip**), **Prepare the PC** (NVIDIA shader memory and other settings, with Undo), option **previews** made on your PC, **FSR included**, **Go back to the previous version**, and one language for the launcher, the F10 menu and the game.
 - **Saves with photo and percentage**, restore points and **Undo**; saves protected against crashes mid-save; **photo mode** gallery; achievements; file mods; a safe **Exit game** in the game's own menu.
 
 ## Performance
@@ -92,12 +95,12 @@ On the test PC (RTX 5090 Laptop), 4K with DLSS: about **30 fps** of game frames 
 
 <a id="privacy"></a>
 
-Optional "online now" counter (random id only), optional community FPS (off by default), crash report **only on your click** (shown in full first, no saves, your name replaced by `<user>`). Updates and GitHub lookups only read public data. FAVELA **never** sends your saves.
+Optional "online now" counter (random id only), optional community FPS (off by default). **Game logs, with your consent** (asked at install or on first start): at the end of each game the technical log goes to the project **already cleaned**, with no user name, PC name, folders, IP, e-mail, saves, game files or BCPack table; games with a problem become a report on the project's GitHub with nothing personal, the rest only count per day; logs are deleted after 30 to 60 days; turn it off in **Settings → Launcher → Send logs**. **Report a problem** shows exactly what goes before sending, needs no GitHub account and keeps a copy on your Desktop. Updates and GitHub lookups only read public data. FAVELA **never** sends your saves. More in the [common questions](docs/FAQ.md).
 
 ## Credits and licences
 
 - **Engine:** GPL-3.0-or-later, built from community free-software projects (credits in [CREDITOS.md](CREDITOS.md)); the source matching the installer is in [`motor/`](motor/) (commit in [`motor/LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md)).
-- **NVIDIA** (Streamline, DLSS, frame generation, Reflex) and **AMD** (FidelityFX): official components under their own licences, downloaded from the official repositories.
+- **NVIDIA** (Streamline, DLSS, frame generation, Reflex) and **AMD** (FidelityFX): official components under their own licences. The DLSS DLLs are downloaded from NVIDIA's official repository; AMD's FSR ships with the installer, as AMD's licence allows.
 - **Manrope** font: SIL OFL 1.1.
 
 ## Legal notice

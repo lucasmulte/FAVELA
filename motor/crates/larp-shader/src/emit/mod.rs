@@ -109,7 +109,7 @@ mod defrag_tests;
 #[cfg(test)]
 mod float_forms_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, shadow_pairs};
 pub mod sites;
 mod container;
 mod counted;
@@ -469,6 +469,28 @@ pub fn fast_math() -> u8 {
 
 /// Whether to use the 43-instruction software nearest-even f32->f16 conversion (`LARP_F16_NEAREST=1`)
 /// instead of hardware 1-instruction `dx.op.legacyF32ToF16` / SM 6.2 `fptrunc` (default: false).
+/// What `LARP_FMA_SPLIT` gives (skuza-oss/vodka #1225): `"tiled shadows"` (unset), `"all"`
+/// or `"off"`, for the proof line of the translator's switches.
+pub fn fma_split_mode() -> &'static str {
+    match lower::fma_split() {
+        0 => "off",
+        1 => "tiled shadows",
+        _ => "all",
+    }
+}
+
+/// Whether `LARP_FOG_TILE_BOUNDS` is on (larpcity/larp #2998 via vodka #1225).
+pub fn fog_tile_bounds() -> bool {
+    by_hash::fog_tile_bounds()
+}
+
+/// Whether `LARP_WATER_RESOLVE` is on (skuza-oss/vodka #533, Nerr/larp-nerr f73e22b): the water
+/// reflections' temporal resolve at full resolution, in its program (`by_hash`) and its dispatch
+/// (`larp-gpu` `draw.rs`).
+pub fn water_resolve() -> bool {
+    by_hash::water_resolve()
+}
+
 pub fn f16_nearest() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -925,6 +947,30 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     ir::with_gone(by_hash::stripped_gone(c), || {
+        // larpcity/larp #4114 (GPL-3.0-or-later): a forward entry EXECZ guarding a single
+        // group barrier has both sides meet at the barrier, and tests the same EXEC again
+        // after it ([`ir::reconverge_entry_barrier`]).
+        let rewritten = (native.stage == HwStage::Cs)
+            .then(|| ir::reconverge_entry_barrier(p))
+            .flatten()
+            .and_then(|program| {
+                // Splitting a scalar assignment and its use at the barrier hides
+                // the original join. Test the same EXEC wave-wide on both sides
+                // of the meeting, which every thread reaches unconditionally.
+                let structured = if lower::escaping_execz_branches(p, st).contains(&0) {
+                    let ir::Exit::Branch { taken: meeting, .. } = program.blocks[0].exit else { return None };
+                    structure::structure_wide(&program, &[0, meeting].into_iter().collect()).ok()?
+                } else {
+                    structure::structure(&program).ok()?
+                };
+                let tracked = resource::track(&program, &native.layout, native.stage, Some(&structured)).ok()?;
+                let raised = io::raise(&program, native).ok()?;
+                Some((program, structured, raised, tracked))
+            });
+        let (p, st, io, res) = match rewritten.as_ref() {
+            Some((program, structured, raised, tracked)) => (program, structured, raised, tracked),
+            None => (p, st, io, res),
+        };
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -956,6 +1002,38 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // larpcity/larp #4114 (GPL-3.0-or-later): a conditional scalar assignment is one per
+    // console wave, not per thread: the whole-wave branch where a live numeric scalar joins
+    // an EXECZ bypass edge ([`lower::escaping_execz_branches`]), unless a group barrier could
+    // be bypassed.
+    if let crate::native::StageIo::Cs(compute) = native.io {
+        let mut wide = lower::escaping_execz_branches(p, st);
+        wide.extend(st.wide.iter().copied());
+        if !wide.is_empty() {
+            // A branch inherited from st.wide need not have the single-block
+            // arm of a scalar join. Check its entire region.
+            if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
+                && (barrier_in_wide(p, st, &wide) || lower::unsafe_scalar_widening(p, &wide))
+            {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a wave-wide EXECZ branch can bypass a group barrier" });
+            }
+            if native.wave64
+                && host_uses_wave32()
+                && compute.threads.iter().product::<u32>() > 64
+                && wide.iter().any(|&block| block != 0)
+                && lower::branch_regions(st, true)
+                    .is_none_or(|regions| regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block])))
+            {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a split-wave scalar vote without group convergence" });
+            }
+            let exact = structure::structure_wide(p, &wide)?;
+            let tracked = resource::track(p, &native.layout, native.stage, Some(&exact))?;
+//~ ray tracing
+            FORM.set(("wave-wide EXECZ scalar joins (#4114)", Fit::Exact));
+//~ end
+            return emit_program(c, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1258,6 +1336,62 @@ fn emit_forms(
 //~ end
 }
 
+/// Whether a group barrier (`s_barrier`) is in a widened branch's region or its loop header
+/// reached again from that region. With an indirect exit, any group barrier is considered
+/// guarded. (larpcity/larp, GPL-3.0-or-later, as #4114 uses it.)
+fn barrier_in_wide(p: &ir::Program, st: &structure::Structured, wide: &std::collections::HashSet<usize>) -> bool {
+    let barrier = |blk: &ir::Block| blk.insts.iter().any(|i| i.name() == "s_barrier");
+    if wide.is_empty() || !p.blocks.iter().any(barrier) {
+        return false;
+    }
+    let Some(regions) = lower::branch_regions(st, true) else {
+        return true;
+    };
+    let can_reach = |starts: &[usize], target: usize| -> bool {
+        let mut seen = vec![false; st.exits.len()];
+        let mut stack = Vec::new();
+        for &from in starts {
+            match st.exits.get(from) {
+                Some(&structure::LaneExit::Jump(t)) => stack.push(t),
+                Some(&structure::LaneExit::Branch { taken, not_taken, .. }) => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                Some(&structure::LaneExit::Indirect) => return true,
+                _ => {}
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == target || u >= seen.len() {
+                return true;
+            }
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            match st.exits[u] {
+                structure::LaneExit::Jump(t) => stack.push(t),
+                structure::LaneExit::Branch { taken, not_taken, .. } => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                structure::LaneExit::Indirect => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    regions.into_iter().filter(|(b, _)| wide.contains(b)).any(|(d, region)| {
+        region.iter().enumerate().any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
+            || (p.blocks.get(d).is_some_and(barrier)
+                && (region.get(d).copied().unwrap_or(true) || {
+                    let starts: Vec<usize> =
+                        (0..st.exits.len()).filter(|&b| b == d || region.get(b).copied().unwrap_or(true)).collect();
+                    can_reach(&starts, d)
+                }))
+    })
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -1297,16 +1431,34 @@ fn widen(
     } else {
         None
     };
+    // larpcity/larp #3265 (GPL-3.0-or-later): the first stuck round also widens the inner
+    // lane-mask branches ([`inner_lane_branches`]) as a guess, on trial in the next round:
+    // kept if it translates, else dropped and that round made again without it. The same
+    // translation, in fewer rounds.
+    let mut may_guess = true;
+    let mut guessed: Vec<usize> = Vec::new();
     loop {
-        let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
-        let tracked;
-        let res = match &per_lane {
-            Some(res) => res,
-            None => {
-                tracked = resource::track(p, &native.layout, native.stage, Some(&st))?;
-                &tracked
+        let made = structure::structure_wide(p, &wide).and_then(|st| {
+            let tracked = match &per_lane {
+                Some(_) => None,
+                None => Some(resource::track(p, &native.layout, native.stage, Some(&st))?),
+            };
+            Ok((st, tracked))
+        });
+        let (st, tracked) = match made {
+            Ok(made) => made,
+            Err(_) if !guessed.is_empty() => {
+                // (the passes refused the round with the guess: again without it)
+                let trial = std::mem::take(&mut guessed);
+                wide.retain(|b| !trial.contains(b));
+                continue;
             }
+            Err(e) => return Err(e),
+        };
+        let io = io::raise(p, native)?;
+        let res = match (&per_lane, &tracked) {
+            (Some(res), _) | (None, Some(res)) => res,
+            (None, None) => unreachable!("tracked when there is no per-lane form"),
         };
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, res);
@@ -1316,6 +1468,11 @@ fn widen(
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
+        if !guessed.is_empty() && (stuck || r.is_err()) {
+            let trial = std::mem::take(&mut guessed);
+            wide.retain(|b| !trial.contains(b));
+            continue;
+        }
         if !stuck {
             // The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
@@ -1324,6 +1481,12 @@ fn widen(
             if lower::made_on() && r.is_ok() {
                 let escapes = lower::scalar_escapes(p, &st);
                 if escapes.is_none_or(|e| !e.is_empty()) {
+                    // A speculative widening can also fail the final scalar check.
+                    if !guessed.is_empty() {
+                        let trial = std::mem::take(&mut guessed);
+                        wide.retain(|b| !trial.contains(b));
+                        continue;
+                    }
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a scalar written where some lanes run, read where the others run",
@@ -1332,20 +1495,88 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|b| !wide.contains(b))
-            .collect();
+        let around = lower::branches_around_of(p, &st, res, &needs).unwrap_or_default();
+        let more: Vec<usize> = around.iter().copied().filter(|b| !wide.contains(b)).collect();
 //~ ray tracing
         let more = widenable(p, more);
 //~ end
         if more.is_empty() {
             return r;
         }
+        if std::mem::take(&mut may_guess) {
+            guessed = inner_lane_branches(p, &st, &around, &needs);
+            guessed.retain(|b| !wide.contains(b));
+//~ ray tracing
+            guessed = widenable(p, guessed);
+//~ end
+        }
         wide.extend(more);
+        wide.extend(guessed.iter().copied());
     }
 }
+
+/// The branches on a lane mask (`s_cbranch_execz`, `execnz`, `vccz`, `vccnz`) inside the
+/// region of a branch of `around` (per-lane branches of `st` about to be taken wave-wide,
+/// [`lower::lane_regions`]) whose own region in `p`'s control flow (the blocks reached from
+/// the branch before its immediate post-dominator) holds a block of `needs`: those that
+/// [`widen`]'s later rounds may find per-lane, one ring at a time.
+fn inner_lane_branches(
+    p: &ir::Program,
+    st: &structure::Structured,
+    around: &[usize],
+    needs: &[usize],
+) -> Vec<usize> {
+    let regions = lower::lane_regions(st).unwrap_or_default();
+    let inside = |d: usize| {
+        regions
+            .iter()
+            .any(|(a, r)| around.contains(a) && r.get(d).copied().unwrap_or(false))
+    };
+    let lane_mask = |d: usize| {
+        matches!(p.blocks[d].exit, ir::Exit::Branch { .. })
+            && matches!(
+                p.blocks[d].insts.last().map(|i| i.name()),
+                Some("s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz")
+            )
+    };
+    let candidates: Vec<usize> = (0..p.blocks.len())
+        .filter(|&d| !around.contains(&d) && lane_mask(d) && inside(d))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // (on `p`'s own control flow: the regions of `st` above are on the structured graph, whose
+    // edges differ where branches are wide)
+    let n = p.blocks.len();
+    let pdom = lower::PostDominators::of(n, |b| p.blocks[b].exit.successors());
+
+    candidates
+        .into_iter()
+        .filter(|&d| {
+            // the immediate post-dominator: the strict one every other strict one post-dominates
+            // (none for a block with no path to an exit, which keeps the full set: its walk is
+            // bounded by `seen` alone and can only guess more, which the trial round covers)
+            let strict: Vec<usize> = (0..n).filter(|&x| x != d && pdom.post(d, x)).collect();
+            let ipdom = strict
+                .iter()
+                .copied()
+                .find(|&x| strict.iter().all(|&y| y == x || pdom.post(x, y)));
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = p.blocks[d].exit.successors().iter().copied().collect();
+            while let Some(b) = stack.pop() {
+                if Some(b) == ipdom || b == d || std::mem::replace(&mut seen[b], true) {
+                    continue;
+                }
+                if needs.contains(&b) {
+                    return true;
+                }
+                stack.extend(p.blocks[b].exit.successors().iter().copied());
+            }
+            false
+        })
+        .collect()
+}
+
 //~ ray tracing
 
 /// Of the blocks `more` whose branches [`widen`] would take wave-wide, those it may: not the

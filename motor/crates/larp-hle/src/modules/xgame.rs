@@ -76,6 +76,12 @@ extern "system" fn launch_new_game(
 ) {
     let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
     tracing::info!(exe, args, "XLaunchNewGame: relaunching");
+    // FAVELA: the launcher's preparation of the shaders never starts a second engine, hidden
+    // and unknown to the launcher (`larp_gpu::prep_only`): what is made is kept, and it ends.
+    if larp_gpu::prep_only::on() {
+        tracing::warn!(target: "larp_gpu::host", "prep-only: the title relaunched itself; not followed");
+        larp_gpu::prep_only::fail(larp_gpu::prep_only::ERROR, "the title relaunched itself");
+    }
     let current = runtime::main_image()
         .and_then(runtime::image_path)
         .unwrap_or_default();

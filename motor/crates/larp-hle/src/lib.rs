@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 mod audio_class;
+mod quiet_audio;
 pub mod exit_item;
 pub mod firstperson;
 pub mod mechanics;
@@ -37,9 +38,17 @@ mod host;
 pub mod modules;
 pub mod mods;
 pub mod mods_engine;
+pub mod mods_janela;
+pub mod mods_peds;
+pub mod mods_prova;
+pub mod mods_script;
+pub mod mods_vehicles;
+pub mod natives;
 pub mod mousehook;
+pub mod online;
 pub mod pause_sair;
 pub mod population;
+pub mod preview_capture;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
@@ -59,6 +68,7 @@ pub use larp_gpu::icon;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::slfg;
 pub use larp_gpu::splash;
+pub use larp_gpu::{prep, prep_only};
 pub use larp_gpu::console;
 pub use larp_gpu::{RtMode, ask_host_ray_tracing, host_ray_tracing, host_ray_tracing_mode};
 pub use larp_gpu::{HostCheck, check_host_device};
@@ -85,6 +95,7 @@ pub use larp_gpu::pieces;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
+pub use larp_gpu::texjobs;
 pub use larp_gpu::wcheap;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};

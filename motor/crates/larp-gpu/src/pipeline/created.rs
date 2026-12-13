@@ -623,6 +623,12 @@ pub fn configure_shader_heap(mb: Option<u32>) {
     }
 }
 
+/// [`SHADER_HEAP_MB`] as said by [`configure_shader_heap`]: `None` if it was never said (no
+/// query of the NVIDIA profile in this process), `Some(None)` if the profile does not set it.
+pub(crate) fn shader_heap_mb() -> Option<Option<u32>> {
+    SHADER_HEAP_MB.get().copied()
+}
+
 /// How many of the pipelines earlier runs drew with are kept: what
 /// `LARP_KEEP_DRAWN` (`value`) says; else [`KEEP_DRAWN`] for each 512 MiB
 /// of the driver's shader memory (`heap_mb`, set by `larp nv-profile`: 5,000

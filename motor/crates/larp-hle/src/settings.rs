@@ -31,7 +31,7 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, Mechanic, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use api::{Applies, Changed, RESTART_CODE, Refused, Row, apply_profile, chosen, profile, restart_now, restart_pending, row_of, rows, set, set_text};
-pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PIN, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, input, is_open};
+pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PIN, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, graphics_keys, input, is_open};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -67,8 +67,10 @@ impl Opt {
 
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
+    /// FAVELA (13/12): an option that waits for a start takes hold while the
+    /// title runs where its switch is on ([`promoted`]).
     fn when(&self, live: bool) -> When {
-        match self.def.when {
+        match promoted(self.def) {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -133,6 +135,65 @@ impl Opt {
         let t = format!("{v:.3}");
         t.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// FAVELA (13/12): the options that wait for the next start but take hold
+/// while the title runs where a switch of their own is on (off by default),
+/// and the switch (`docs/f10-inventario.md`, its test).
+pub const LIVE_SWITCHES: &[(&str, &str)] = &[
+    (larp_game::settings::FRAME_GENERATION_BACKEND_KEY, "LARP_FG_BACKEND_LIVE"),
+    (REFLECTION_KEY, "LARP_REFLECTION_LIVE"),
+];
+
+/// The key of the title's reflection quality ([`reflection_live`]).
+const REFLECTION_KEY: &str = "reflection_quality";
+
+/// FAVELA (13/12): `LARP_REFLECTION_LIVE=1` (off by default): the reflection
+/// quality takes hold while the game runs, by the title's frame reset, as the
+/// other qualities the title keeps apart (larpcity/larp's `When::Reset`), not
+/// at the next start (vodka ad61e457, issue #931: one crash reported after
+/// low to ultra during play, on a Series S with little commit memory left;
+/// ultra to high and back worked in the next session). Read once.
+fn reflection_live() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_REFLECTION_LIVE");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "settings: reflection_quality takes hold while the game runs, by the title's frame reset (LARP_REFLECTION_LIVE=1; \
+                 off, at the next start: vodka #931)"
+            );
+        }
+        on
+    })
+}
+
+/// FAVELA (13/12): when a change of `def` takes hold by its kind, with the
+/// switches of [`LIVE_SWITCHES`]: the frame generation backend at once where
+/// it changes while the game runs in this run (`larp_gpu::slfg::backend_live`),
+/// the reflection quality by the title's frame reset ([`reflection_live`]);
+/// every other option, and these with their switch off, as its row says.
+pub(crate) fn promoted(def: &Setting) -> When {
+    let backend = def.target == Target::FrameGenerationBackend && larp_gpu::slfg::backend_live();
+    let reflection = def.key == REFLECTION_KEY && reflection_live();
+    promoted_by(def, backend, reflection)
+}
+
+/// [`promoted`] of whether the backend changes while the game runs and the
+/// reflection quality's switch is on.
+fn promoted_by(def: &Setting, backend_live: bool, reflection_live: bool) -> When {
+    match def.when {
+        When::Start(_) if def.target == Target::FrameGenerationBackend && backend_live => When::Now,
+        When::Start(_) if def.key == REFLECTION_KEY && reflection_live => When::Reset,
+        w => w,
+    }
+}
+
+/// FAVELA (13/12): whether a change of the option of `key` waits for the next
+/// start in this run ([`promoted`]): for the title's own menu's labels.
+pub fn at_start(key: &str) -> bool {
+    SETTINGS.iter().any(|d| d.key == key && matches!(promoted(d), When::Start(_)))
 }
 
 struct State {
@@ -265,6 +326,16 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     } else {
         value
     };
+    // FAVELA (13/12): the limit on the processor as `60` or `60%` too, taken up to the next
+    // one offered (`larp_gpu::prep::cpu_limit_of`).
+    let limit;
+    let value = match value.trim().trim_end_matches('%').trim().parse::<u32>() {
+        Ok(n) if s.target == Target::PrepCpuLimit => {
+            limit = format!("{}%", larp_gpu::prep::cpu_limit_of(n));
+            limit.as_str()
+        }
+        _ => value,
+    };
     if let Some(i) = s
         .choices
         .iter()
@@ -351,6 +422,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Reflex | Target::FpsCounter | Target::Console | Target::NeuralRendering => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
+        // FAVELA: `50%` or `50`, taken to the nearest offered at or above it.
+        Target::PrepCpuLimit => text
+            .trim()
+            .trim_end_matches('%')
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .map(|n| f64::from(larp_gpu::prep::cpu_limit_of(n))),
         // FAVELA: off (also `default`, 0) or on (1).
         Target::FrameWarp => larp_gpu::framewarp::word(&text).map(f64::from),
         // Off or on, by the text or as 0 and 1.
@@ -512,6 +591,7 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
             larp_core::i18n::set_language(tag);
         }
         Target::FpsCounter => larp_gpu::overlay::perf::set(value.map(|v| v as u32)),
+        Target::PrepCpuLimit => larp_gpu::prep::set_cpu_limit(value.map_or(100, |v| v as u32)),
         // The console and the host's ray tracing are read once, before the title starts
         // ([`console`], [`host_rt`]).
         Target::Console | Target::HostRt | Target::Field { .. } | Target::OutputSize { .. } => {}
@@ -704,6 +784,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::Language
         | Target::FpsCounter
+        | Target::PrepCpuLimit
         | Target::Console
         | Target::HostRt
         | Target::Field { .. }
@@ -1033,6 +1114,25 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// FAVELA (13/12): the limit on the processor the user chose on the splash screen
+/// (`larp_gpu::prep::choose_cpu_limit`), `pct` percent: the menu's option takes it and the
+/// file keeps it for the next openings.
+fn save_prep_cpu_limit(pct: u8) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::PrepCpuLimit) else { return };
+    let text = format!("{pct}%");
+    let Some(i) = s.opts[o].def.choices.iter().position(|c| c.text == text) else { return };
+    s.opts[o].wanted = Some(i);
+    s.opts[o].running = Some(i);
+    let (key, page) = (s.opts[o].def.key, s.opts[o].def.page);
+    s.file.set(key, &text, page);
+    match save(&s.path, &s.file.text()) {
+        Ok(()) => tracing::info!(target: "larp_gpu::host", "settings: {key} = {text} written to {} (the splash screen's button)", s.path.display()),
+        Err(e) => tracing::warn!("settings: {key} = {text} not written to {} ({e})", s.path.display()),
+    }
+}
+
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -1191,6 +1291,92 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    // FAVELA (13/12): a limit on the processor chosen on the splash screen is written here.
+    larp_gpu::prep::on_cpu_limit_chosen(save_prep_cpu_limit);
+    // FAVELA (13/12): the launcher's previews, taken in the game if asked (LARP_PREVIEW_CAPTURE).
+    crate::preview_capture::start();
+    // FAVELA 13/12: the preset the file is when the game starts, said in one
+    // line: what the launcher chose is what the game runs (the proof of the
+    // launcher-to-game way).
+    tracing::info!(target: "larp_gpu::host", "settings: quality preset in the file at start: {}", api::profile().map_or("custom", |p| p.name()));
+}
+
+/// FAVELA 13/12: the title's own language (its texts and subtitles), as a
+/// Windows locale name, from the settings file's `language` (or
+/// `LARP_LANGUAGE`): what the layer's menu speaks, and what the launcher
+/// writes as its own (pt-BR or en). `None`: not set (or `auto`), Windows'
+/// own answers. Read by the title once, at its start
+/// (`modules::kernel::GetUserDefaultLocaleName`).
+pub fn title_locale() -> Option<&'static str> {
+    let guard = state();
+    let o = guard.as_ref()?.opts.iter().find(|o| o.def.target == Target::Language)?;
+    let v = o.written()?;
+    if v < 0.0 {
+        return None;
+    }
+    locale_of(o.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4)?.text)
+}
+
+/// A `language` choice's Windows locale name (the title's own list of
+/// languages takes these).
+fn locale_of(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "en" => "en-US",
+        "pt-BR" => "pt-BR",
+        "de" => "de-DE",
+        "fr" => "fr-FR",
+        "pl" => "pl-PL",
+        "tr" => "tr-TR",
+        "zh-CN" => "zh-CN",
+        "zh-TW" => "zh-TW",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod title_locale_tests {
+    #[test]
+    fn every_language_choice_has_a_locale_name() {
+        let language = larp_game::settings::SETTINGS.iter().find(|s| s.key == "language").expect("the option");
+        for c in language.choices {
+            assert!(super::locale_of(c.text).is_some(), "{}", c.text);
+        }
+        assert_eq!(super::locale_of("en"), Some("en-US"));
+        assert_eq!(super::locale_of("pt-BR"), Some("pt-BR"));
+        assert_eq!(super::locale_of("xx"), None);
+    }
+}
+
+/// The variable of the preset probe (13/12, a test only, off by default):
+/// a preset's name (`xbox360` .. `extreme`), applied once the title's
+/// settings manager is hooked and 30 s have passed, through the same
+/// [`apply_profile`] the title's menu calls when a preset is picked there:
+/// the game-to-launcher way of the preset, proven without a keyboard.
+pub const PROFILE_PROBE_ENV: &str = "LARP_PROFILE_PROBE";
+
+/// Starts the preset probe if [`PROFILE_PROBE_ENV`] names a preset (once).
+fn profile_probe() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Ok(name) = std::env::var(PROFILE_PROBE_ENV) else { return };
+    let Some(profile) = larp_game::profiles::Profile::of(&name) else {
+        tracing::warn!(target: "larp_gpu::host", "settings: {PROFILE_PROBE_ENV}={name} names no preset");
+        return;
+    };
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("profile-probe".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        match apply_profile(profile) {
+            Ok((changed, left)) => tracing::info!(
+                target: "larp_gpu::host",
+                "settings: {PROFILE_PROBE_ENV}: preset {} applied as the menu does ({changed} options changed, {left} left); the file is now {}",
+                profile.name(),
+                api::profile().map_or("custom", |p| p.name())
+            ),
+            Err(why) => tracing::warn!(target: "larp_gpu::host", "settings: {PROFILE_PROBE_ENV}: preset {} refused: {why:?}", profile.name()),
+        }
+    });
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -1201,6 +1387,7 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
         s.manager = Some(manager);
         s.live = live;
     }
+    profile_probe();
     #[cfg(feature = "diagnostics")]
     if live {
         let _ = count::TABLE.set(manager);
@@ -1536,11 +1723,36 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::Mechanic(_)
             | Target::FpsCounter
+            | Target::PrepCpuLimit
             | Target::Console
             | Target::HostRt
             | Target::Language => None,
         }
     }
+}
+
+/// FAVELA: the title's interface pool was grown for its 4K interface plane
+/// at 3840x2160 (`LARP_UI_PLANE_4K=1` with frame generation asked at
+/// startup: `apps/larp` hooks' `ui_plane_4k`), so the plane may be on at
+/// that size too. Port of skuza-oss/vodka#1402 part 1 (vht24531, bdd815f),
+/// GPL-3.0.
+static UI_PLANE_4K: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// FAVELA: `LARP_UI_PLANE_4K=1` was asked, and whether the title's 4K
+/// interface pool now holds the plane's two buffers too (`on`); call before
+/// the title's first settings apply. Told to `larp_gpu` for its proof line.
+pub fn ui_plane_4k(on: bool) {
+    UI_PLANE_4K.store(on, std::sync::atomic::Ordering::Relaxed);
+    larp_gpu::ui_plane_4k(on);
+}
+
+/// Whether the title's separate interface plane (+0x638, at 3840x2160 in
+/// +0x63C/+0x640) is turned on for output `(w, h)`: below 4K at 16:9, and
+/// at 4K only where its pool was grown for it (`reserved_4k`; vodka#1402's
+/// `separate_ui`). Not for other shapes, which the ultrawide patches scale.
+fn ui_plane_on((w, h): (u32, u32), reserved_4k: bool) -> bool {
+    let non_16_9 = h > 0 && ((f64::from(w) / f64::from(h)) - (16.0 / 9.0)).abs() > 0.02;
+    if (w, h) == (3840, 2160) { reserved_4k } else { !non_16_9 }
 }
 
 /// Puts an option's value into a settings block; nothing for one of the
@@ -1562,8 +1774,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 // For non-16:9 ultrawide outputs (e.g. 3440x1440), keep the single-plane UI so
                 // the ultrawide UI-root scaling patches preserve native 21:9 HUD proportions.
-                let is_non_16_9 = h > 0 && ((f64::from(w) / f64::from(h)) - (16.0 / 9.0)).abs() > 0.02;
-                if (w, h) != (3840, 2160) && !is_non_16_9 {
+                // FAVELA: at 4K too where `LARP_UI_PLANE_4K` grew its pool (vodka#1402), so
+                // frame generation gets the colour without the interface (`larp_gpu` hudless).
+                if ui_plane_on((w, h), UI_PLANE_4K.load(std::sync::atomic::Ordering::Relaxed)) {
                     write(block, 0x638, Kind::Bool, 1.0);
                     write(block, 0x63C, Kind::U32, 3840.0);
                     write(block, 0x640, Kind::U32, 2160.0);
@@ -1590,6 +1803,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::Mechanic(_)
             | Target::FpsCounter
+            | Target::PrepCpuLimit
             | Target::Console
             | Target::HostRt
             | Target::Language => {}
@@ -1903,6 +2117,28 @@ fn thread() -> String {
 }
 
 #[cfg(test)]
+mod ui_plane_tests {
+    use super::ui_plane_on;
+
+    /// After skuza-oss/vodka#1402 (`separate_ui_requires_a_confirmed_extra_budget_at_4k`).
+    #[test]
+    fn the_4k_interface_plane_needs_its_grown_pool() {
+        assert!(ui_plane_on((3840, 2160), true));
+        assert!(!ui_plane_on((3840, 2160), false));
+        assert!(ui_plane_on((2560, 1440), false));
+        assert!(ui_plane_on((1920, 1080), false));
+        assert!(!ui_plane_on((3440, 1440), false));
+        assert!(!ui_plane_on((3440, 1440), true));
+        // FAVELA 13/12: 1600x900 as any 16:9 size below 4K; 16:10 as the
+        // ultrawide sizes (one plane, its UI root scaled by `apps/larp`).
+        assert!(ui_plane_on((1600, 900), false));
+        for size in [(2560, 1600), (1920, 1200), (1680, 1050), (1280, 800)] {
+            assert!(!ui_plane_on(size, false), "{size:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::effective_block_value;
 
@@ -1935,6 +2171,28 @@ mod tests {
             "settings       the title's own values: taa=high, resolution=2560x1440, upscaler=ultra performance"
         );
         assert!(super::title_values_line(&[]).ends_with("values: "));
+    }
+
+    /// FAVELA (13/12): the options of `LIVE_SWITCHES` wait for the next start
+    /// by their rows and with their switch off; on, the backend takes hold at
+    /// once and the reflections by the title's frame reset; nothing else moves.
+    #[test]
+    fn the_live_switches_promote_their_own_option_alone() {
+        use super::{LIVE_SWITCHES, SETTINGS, promoted_by};
+        use larp_game::settings::When;
+        let def = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the option is there");
+        for &(key, switch) in LIVE_SWITCHES {
+            assert!(matches!(def(key).when, When::Start(_)), "{key} waits for a start by its row");
+            assert!(matches!(promoted_by(def(key), false, false), When::Start(_)), "{key} with {switch} off");
+            assert!(switch.starts_with("LARP_") && switch.ends_with("_LIVE"), "{switch}");
+        }
+        assert_eq!(promoted_by(def("frame_generation_backend"), true, false), When::Now);
+        assert!(matches!(promoted_by(def("frame_generation_backend"), false, true), When::Start(_)));
+        assert_eq!(promoted_by(def("reflection_quality"), false, true), When::Reset);
+        assert!(matches!(promoted_by(def("reflection_quality"), true, false), When::Start(_)));
+        for other in SETTINGS.iter().filter(|s| !LIVE_SWITCHES.iter().any(|&(k, _)| k == s.key)) {
+            assert_eq!(promoted_by(other, true, true), other.when, "{}", other.key);
+        }
     }
 }
 
@@ -2188,6 +2446,31 @@ mod lod_hold_tests {
         assert_eq!(want_after_apply(None), 0, "default asks for nothing");
         assert_eq!(want_after_apply(Some(lod_choice("1"))), 1.0f32.to_bits());
         assert_eq!(want_after_apply(Some(lod_choice("4"))), 4.0f32.to_bits(), "the cap is the hold's, not the want's");
+    }
+
+    /// FAVELA 13/12: `prep_cpu_limit` is read from the file (`80%`, or `80`; a number between
+    /// them goes up to the next offered), set at the start, and what the splash screen's
+    /// button chooses is written back for the next openings.
+    #[test]
+    fn prep_cpu_limit_is_read_set_and_written_back() {
+        let _globals = test_globals();
+        let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == larp_game::settings::PREP_CPU_LIMIT_KEY).unwrap();
+        assert_eq!(crate::settings::parse(def, "80%"), Some(Some(1)));
+        assert_eq!(crate::settings::parse(def, "90"), Some(Some(2)));
+        assert_eq!(crate::settings::parse(def, "60%"), Some(Some(1)));
+        assert_eq!(crate::settings::parse(def, "100%"), Some(Some(3)));
+        let dir = std::env::temp_dir().join(format!("favela-prep-cpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, format!("[{}]\nprep_cpu_limit = 80%\n", crate::settings::file::section(def.page))).unwrap();
+        crate::settings::load(path.clone());
+        assert_eq!(larp_gpu::prep::cpu_limit(), 80, "set at the start");
+        crate::settings::save_prep_cpu_limit(50);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.lines().any(|l| l.replace(' ', "") == "prep_cpu_limit=50%"), "{text}");
+        crate::settings::state().take();
+        larp_gpu::prep::set_cpu_limit(100);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Sets made by the fake manager's set ([`fake_set`]).

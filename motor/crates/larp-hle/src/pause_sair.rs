@@ -964,6 +964,9 @@ pub(crate) fn opened(fields: u64) {
             owner_dump(fields);
         }
     }
+    if tree_level() >= 2 && n <= 2 {
+        data_scan(n);
+    }
     if n <= 8 {
         tracing::info!(
             opening = n,
@@ -1342,10 +1345,20 @@ pub unsafe fn install(base: usize) {
 // of entries, should no pointer lead up). Nothing is written, every read is
 // of committed readable pages asked first.
 
-/// `LARP_PAUSE_SAIR_ARVORE=1`.
+/// `LARP_PAUSE_SAIR_ARVORE=1` (probe 5) or `2` (probes 5 and 6).
 fn tree_asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_PAUSE_SAIR_ARVORE").is_ok_and(|v| v.trim() == "1"))
+    tree_level() >= 1
+}
+
+/// What `LARP_PAUSE_SAIR_ARVORE` asks for: 0 nothing, 1 probe 5, 2 probes 5
+/// and 6.
+fn tree_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("LARP_PAUSE_SAIR_ARVORE").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
 }
 
 /// A text object hands the lookup its table at this offset, and keeps its
@@ -1616,6 +1629,9 @@ fn tree_dump(opening: u64, objects: &[usize; 6]) {
         common = common.len(),
         "pause exit: tree, places reached from three names or more (the list's widget or its array of entries; steps: from each name, 0 not reached; the way from Configurações's object, pointer by pointer):{lines}"
     );
+    if tree_level() >= 2 {
+        runs_dump(opening, &hits, &mut regions);
+    }
     let lines: String = hits.iter().map(|(at, which)| format!("\n  {at:#x} -> {}", WHICH[*which])).collect();
     tracing::info!(
         opening,
@@ -1623,6 +1639,217 @@ fn tree_dump(opening: u64, objects: &[usize; 6]) {
         ms = started.elapsed().as_millis() as u64,
         "pause exit: tree, words near the objects that point at them (several close together: the list's array of entries):{lines}"
     );
+}
+
+// ------------------------------------------- the list's data (probe 6, 13/12)
+
+// The run of 13/12/2026 (probe 5, `integ\medir-menujogo\logs\P1.log`): the
+// six names' text objects are pointed at by words 0x58 apart, in the list's
+// order (Mapa at 0x1385760e8 ... Configurações at 0x1385762a0): the list's
+// entries, made by then (the widgets). An entry of ours made by the title is
+// to be asked for where the list is still data: the six text keys (Mapa
+// 0x8860e613, Jogo 0xa08abcf1, Loja 0x487e79d9, Ajuda 0x0d50921b, Estúdio
+// de fotos 0x343aa933, Configurações 0x2226fb22) close together in the
+// title's memory, as the title's data read from its archives keeps them.
+//
+// `LARP_PAUSE_SAIR_ARVORE=2`: probe 5, and at the first two openings of the
+// pause menu (before the list asks for its texts) every committed readable
+// page of the process that is not the image and not write-combined or
+// uncached is searched for Configurações's key, and each place with four of
+// the six keys or more within 0x800 bytes is dumped (0x100 before the first
+// to 0x100 after the last), with the words in the dump that point into the
+// image; and, at the dump of probe 5, each run of four or more of the words
+// that point at the names' objects, the same distance apart and in the
+// list's order, is dumped with what is around it, and the words that point
+// at its start (the array's owner) are looked for within 64 MB. Read only;
+// the search stops after 4 s.
+
+/// The six names' text keys, in the list's order (the run of 13/12/2026).
+const LIST_KEYS: [u32; 6] = [0x8860_e613, 0xa08a_bcf1, 0x487e_79d9, 0x0d50_921b, 0x343a_a933, 0x2226_fb22];
+/// How near the six keys are to be to one another, and how many of them.
+const DATA_NEAR: usize = 0x800;
+const DATA_KEYS_LEAST: usize = 4;
+/// The most places dumped, the most bytes each, and how long the search may take.
+const DATA_MOST: usize = 12;
+const DATA_DUMP_MOST: usize = 0xC00;
+const DATA_SECONDS: u64 = 4;
+
+/// Of `words` (4-byte, from `at`), the keys of [`LIST_KEYS`] within
+/// [`DATA_NEAR`] of index `i`: which of the six, and the least and the most
+/// address among them.
+fn keys_near(words: &[u32], at: usize, i: usize) -> (u8, usize, usize) {
+    let from = i.saturating_sub(DATA_NEAR / 4);
+    let to = (i + DATA_NEAR / 4).min(words.len());
+    let (mut found, mut least, mut most) = (0u8, usize::MAX, 0usize);
+    for (j, w) in words[from..to].iter().enumerate() {
+        if let Some(k) = LIST_KEYS.iter().position(|key| key == w) {
+            found |= 1 << k;
+            let addr = at + 4 * (from + j);
+            least = least.min(addr);
+            most = most.max(addr);
+        }
+    }
+    (found, least, most)
+}
+
+/// Probe 6, the data: see the section's head.
+fn data_scan(opening: u64) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    let started = std::time::Instant::now();
+    let (mut here, mut scanned, mut regions) = (0x1_0000usize, 0u64, 0u32);
+    let mut places: Vec<(usize, usize, u8)> = Vec::new();
+    let mut stopped = "";
+    while here < 0x7FFF_FFFF_0000 {
+        if started.elapsed().as_secs() >= DATA_SECONDS {
+            stopped = "time";
+            break;
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(here as *const _, &mut info, std::mem::size_of_val(&info)) } == 0 {
+            break;
+        }
+        let start = info.BaseAddress as usize;
+        let end = start.saturating_add(info.RegionSize);
+        let plain = info.Protect & (0x200 | 0x400) == 0;
+        let ours = base != 0 && start < base + size && end > base;
+        if info.State == MEM_COMMIT && info.Type != MEM_IMAGE && readable_protect(info.Protect) && plain && !ours && info.RegionSize <= (1 << 30) {
+            regions += 1;
+            scanned += info.RegionSize as u64;
+            // SAFETY: a committed readable region, just asked, aligned to a page.
+            let words = unsafe { std::slice::from_raw_parts(start as *const u32, info.RegionSize / 4) };
+            let mut i = 0;
+            while i < words.len() {
+                if words[i] == LIST_KEYS[5] {
+                    let (found, least, most) = keys_near(words, start, i);
+                    if found.count_ones() as usize >= DATA_KEYS_LEAST && !places.iter().any(|(l, m, _)| least <= *m && most >= *l) {
+                        places.push((least, most, found));
+                        if places.len() >= DATA_MOST {
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if places.len() >= DATA_MOST {
+                stopped = "most places";
+                break;
+            }
+        }
+        if end <= here {
+            break;
+        }
+        here = end;
+    }
+    tracing::info!(
+        opening,
+        places = places.len(),
+        regions,
+        scanned_mb = scanned >> 20,
+        ms = started.elapsed().as_millis() as u64,
+        stopped,
+        "pause exit: data, places in the title's memory with four of the list's six text keys or more close together (probe 6, LARP_PAUSE_SAIR_ARVORE=2)"
+    );
+    for (n, (least, most, found)) in places.iter().enumerate() {
+        let from = least.saturating_sub(0x100) & !0xf;
+        let len = (most + 0x100 - from).min(DATA_DUMP_MOST);
+        let Some(bytes) = copy_of(from, len) else { continue };
+        let names: Vec<&str> = (0..6).filter(|k| found & (1 << k) != 0).map(|k| WHICH[k]).collect();
+        let keys: String = (0..6)
+            .filter_map(|k| {
+                bytes.chunks_exact(4).position(|w| u32::from_le_bytes(w.try_into().expect("4 bytes")) == LIST_KEYS[k]).map(|i| format!(" {}@+{:#x}", WHICH[k], 4 * i))
+            })
+            .collect();
+        let pointers: String = image_pointers(&bytes, base, size).iter().take(48).map(|(at, rva)| format!("\n  +{at:#05x} -> +{rva:#x}")).collect();
+        tracing::info!(
+            opening,
+            place = n,
+            at = format_args!("{from:#x}"),
+            names = ?names,
+            "pause exit: data, a place of the list's keys (offsets from at:{keys}):{}\n  words that point into the image:{pointers}",
+            hex(0, &bytes)
+        );
+    }
+}
+
+/// Probe 6, the widgets: the runs among `hits` (the words that point at the
+/// names' objects) of four or more, the same distance apart and in the
+/// list's order; each dumped with what is around it, and the words within
+/// 64 MB that point at its start looked for (see the section's head).
+fn runs_dump(opening: u64, hits: &[(usize, usize)], regions: &mut Regions) {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    let mut sorted = hits.to_vec();
+    sorted.sort_unstable();
+    let mut runs: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut i = 0;
+    while i + 1 < sorted.len() {
+        let stride = sorted[i + 1].0.wrapping_sub(sorted[i].0);
+        let mut j = i + 1;
+        while j < sorted.len() && sorted[j].0.wrapping_sub(sorted[j - 1].0) == stride && sorted[j].1 == sorted[j - 1].1 + 1 && (0x10..=0x400).contains(&stride) {
+            j += 1;
+        }
+        if j - i >= 4 {
+            runs.push(sorted[i..j].to_vec());
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    for run in runs.iter().take(4) {
+        let first = run[0].0;
+        let last = run[run.len() - 1].0;
+        let stride = run[1].0 - first;
+        let from = first.saturating_sub(stride + 0x80) & !0xf;
+        let len = (last + 2 * stride + 0x80 - from).min(DATA_DUMP_MOST);
+        let names: Vec<&str> = run.iter().map(|(_, w)| WHICH[*w]).collect();
+        let dump = copy_of(from, len).map(|b| {
+            let pointers: String = image_pointers(&b, base, size).iter().take(48).map(|(at, rva)| format!("\n  +{at:#05x} -> +{rva:#x}")).collect();
+            format!("{}\n  words that point into the image:{pointers}", hex(0, &b))
+        });
+        // The words that hold an address from a stride before the first
+        // name's word up to it (the array's start, whatever the word's place
+        // in an entry), or just past the last entry (its end).
+        let starts: Vec<usize> = (0..=stride / 8).map(|k| first - 8 * k).collect();
+        let ends: Vec<usize> = (1..=stride / 8).map(|k| last + 8 * k).collect();
+        let mut owners: Vec<String> = Vec::new();
+        let window_from = first.saturating_sub(64 << 20) & !0xfff;
+        let window_to = first.saturating_add(64 << 20);
+        let mut here = window_from;
+        while here < window_to && owners.len() < 24 {
+            let n = regions.readable(here, (window_to - here).min(1 << 20)) & !7;
+            if n == 0 {
+                here = (here | 0xfff) + 1;
+                continue;
+            }
+            // SAFETY: readable, just asked.
+            let words = unsafe { std::slice::from_raw_parts(here as *const u64, n / 8) };
+            for (k, &w) in words.iter().enumerate() {
+                let w = w as usize;
+                let at = here + 8 * k;
+                if (at < from || at >= from + len) && (starts.contains(&w) || ends.contains(&w)) {
+                    let around = copy_of(at.saturating_sub(0x20), 0x60).map(|b| hex(0, &b)).unwrap_or_default();
+                    let what = if starts.contains(&w) { format!("start - {:#x}", first - w) } else { format!("end + {:#x}", w - last) };
+                    owners.push(format!("\n  {at:#x} holds {w:#x} ({what}); from 0x20 before it:{around}"));
+                    if owners.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+            here += n;
+        }
+        tracing::info!(
+            opening,
+            first = format_args!("{first:#x}"),
+            stride = format_args!("{stride:#x}"),
+            names = ?names,
+            at = format_args!("{from:#x}"),
+            "pause exit: tree, a run of the list's entries (probe 6): the bytes from at:{}\n  words within 64 MB that point at its start or just past its end:{}",
+            dump.unwrap_or_else(|| " (not readable)".to_owned()),
+            owners.concat()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2008,6 +2235,24 @@ mod tests {
         assert_eq!(rva_in(base + size, base, size), None);
         assert_eq!(rva_in(base, 0, size), None);
         drop(heap);
+    }
+
+    #[test]
+    fn the_data_probe_finds_the_keys_close_together() {
+        let mut words = vec![0u32; 0x400];
+        for (i, k) in LIST_KEYS.iter().enumerate() {
+            words[0x100 + 6 * i] = *k;
+        }
+        let at = 0x10_0000;
+        let (found, least, most) = keys_near(&words, at, 0x100 + 30);
+        assert_eq!(found, 0b11_1111);
+        assert_eq!((least, most), (at + 4 * 0x100, at + 4 * (0x100 + 30)));
+        // Far apart: not near.
+        let mut far = vec![0u32; 0x2000];
+        far[0] = LIST_KEYS[0];
+        far[0x1fff] = LIST_KEYS[5];
+        assert_eq!(keys_near(&far, at, 0x1fff).0, 0b10_0000);
+        assert_eq!(tree_level(), 0, "the tests' environment has no LARP_PAUSE_SAIR_ARVORE");
     }
 
     #[test]

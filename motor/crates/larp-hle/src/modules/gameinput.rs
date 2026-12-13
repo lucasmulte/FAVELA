@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod autostart;
 pub mod chord;
+pub mod hold;
 mod device;
 pub mod haptics;
 pub mod mnk;
@@ -462,6 +463,56 @@ fn menu_input(mut pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Opti
     }
 }
 
+/// The small window of mods' share of a poll (`crate::mods_janela`), after
+/// the menu's: while it takes the input the title gets pads at rest and no
+/// keys; else it only takes its own key (or the pad's buttons that open it).
+fn window_input((mut pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    use crate::mods_janela as window;
+    // View/Select or Menu/Start held alone (the window's choice): held back
+    // from the title while it may become the shortcut, a tap given on.
+    let (alone, hold_ms) = window::pad_hold();
+    let button = match alone {
+        window::HOLD_VIEW => VIEW,
+        window::HOLD_MENU => MENU,
+        _ => 0,
+    };
+    let made = hold::filter(&mut pads, button, hold_ms);
+    const BUTTONS: [(u32, u32); 9] = [
+        (A, window::PAD_A),
+        (B, window::PAD_B),
+        (X, window::PAD_X),
+        (UP, window::PAD_UP),
+        (DOWN, window::PAD_DOWN),
+        (LEFT, window::PAD_LEFT),
+        (RIGHT, window::PAD_RIGHT),
+        (RIGHT_SHOULDER, window::PAD_RB),
+        (LEFT_SHOULDER, window::PAD_LB),
+    ];
+    let mut held = 0;
+    for pad in pads.iter().flatten() {
+        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, b)| all | b);
+        for (on, b) in [
+            (pad.left_y > 0.5, window::PAD_UP),
+            (pad.left_y < -0.5, window::PAD_DOWN),
+            (pad.left_x < -0.5, window::PAD_LEFT),
+            (pad.left_x > 0.5, window::PAD_RIGHT),
+        ] {
+            if on {
+                held |= b;
+            }
+        }
+    }
+    if made {
+        held |= window::PAD_HOLD;
+    }
+    let typed: Vec<(u8, u32)> = keys.iter().map(|k| (k.virtual_key, k.code_point)).collect();
+    if window::input(&typed, held) {
+        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
+    } else {
+        (pads, keys)
+    }
+}
+
 /// While the layer makes the title's pipelines the title gets pads at
 /// rest and no keys (`larp_gpu::pipeline::holding_input`): it stands at
 /// its menu, and its world starts with a press made after the last
@@ -804,7 +855,7 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (pads, keys) = held_at_menu(window_input(menu_input(pads, perf_key(keys))));
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -854,6 +905,9 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // FAVELA: in the launcher's preparation of the shaders (`larp_gpu::prep_only`) the title
+        // hears nobody: the pads there are, at rest, and no key; only the start screen's press.
+        let (pads, keys) = neutral_in_prep_only(larp_gpu::prep_only::on(), pads, keys);
         let any_pad = pads.iter().any(Option::is_some);
         HOST_PAD_CONNECTED.store(any_pad, Ordering::Relaxed);
         HOST_PADS_LISTED.store(true, Ordering::Relaxed);
@@ -908,7 +962,10 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, tapping && pad.is_some(), now);
-            let keys = PadState { buttons: keys.buttons | auto, ..keys };
+            // FAVELA (13/12): the previews' capture nudges the right stick a moment before each
+            // option it photographs, to keep the title's idle camera away (`crate::preview_capture`).
+            let nudge = crate::preview_capture::nudge();
+            let keys = PadState { buttons: keys.buttons | auto, right_x: if nudge != 0.0 { nudge } else { keys.right_x }, ..keys };
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -963,6 +1020,16 @@ impl State {
             );
         }
     }
+}
+
+/// FAVELA: what the title hears in the launcher's preparation of the shaders (`prep_only`):
+/// the pads connected, at rest, and no key; else what there is.
+fn neutral_in_prep_only(
+    prep_only: bool,
+    pads: [Option<PadState>; PADS],
+    keys: Vec<KeyState>,
+) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    if prep_only { (pads.map(|p| p.map(|_| PadState::default())), Vec::new()) } else { (pads, keys) }
 }
 
 /// The host's input: pads from SDL when it starts, else from XInput; the
@@ -1972,5 +2039,26 @@ mod used_tests {
         assert_eq!(pad_in_use(false, true, 1100, &mut last), None);
         // Another pad, picked up later.
         assert_eq!(pad_in_use(false, true, 1600, &mut last), Some(Used::Pad));
+    }
+}
+
+#[cfg(test)]
+mod prep_only_tests {
+    use super::*;
+
+    /// FAVELA: in the launcher's preparation of the shaders the title hears nobody: the pads
+    /// stay connected, at rest, and no key reaches it; outside it everything does.
+    #[test]
+    fn the_title_hears_nobody_in_the_preparation() {
+        let pressed = PadState { buttons: A | MENU, left_x: 0.5, right_trigger: 1.0, ..PadState::default() };
+        let key = KeyState { virtual_key: 0x41, ..KeyState::default() };
+        let pads: [Option<PadState>; PADS] = std::array::from_fn(|i| (i == 0).then_some(pressed));
+        let (quiet, keys) = neutral_in_prep_only(true, pads, vec![key]);
+        assert_eq!(quiet[0], Some(PadState::default()), "connected, at rest");
+        assert!(quiet[1..].iter().all(Option::is_none));
+        assert!(keys.is_empty());
+        let (as_is, keys) = neutral_in_prep_only(false, pads, vec![key]);
+        assert_eq!(as_is, pads);
+        assert_eq!(keys, vec![key]);
     }
 }

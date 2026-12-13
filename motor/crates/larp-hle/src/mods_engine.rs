@@ -125,27 +125,18 @@ const BOOST: f32 = 45.0;
 /// (an `i32`; -1 with the title's own cycle).
 const WEATHER_COUNT: usize = 0x0AB4_5E80;
 const WEATHER_FORCED: usize = 0x0AB4_61CC;
-/// The kinds "next weather" goes through, by the hash of their names: sunny,
-/// clear, misty, fog, clouds, overcast, dark overcast, drizzle, shower, rain,
-/// thunder, thunderstorm, hurricane, hail, sandstorm. One the title does
-/// not have is passed over.
-const WEATHERS: [u32; 15] = [
-    0x614A_1F91,
-    0x36A8_3D84,
-    0x5974_E8E5,
-    0xD61B_DE01,
-    0x30FD_AF5C,
-    0xBB89_8D2D,
-    0x19D4_F1D9,
-    0x995C_7F44,
-    0xE726_79D5,
-    0x54A6_9840,
-    0xB677_829F,
-    0x7C1C_4A13,
-    0x320D_0951,
-    0x75A9_E268,
-    0xB17F_6111,
-];
+/// The kinds "next weather" goes through, by the hash of their names, in
+/// the menu's order ([`mods::WEATHERS`]). One the title does not have is
+/// passed over.
+const WEATHERS: [u32; 15] = {
+    let mut all = [0u32; 15];
+    let mut i = 0;
+    while i < 15 {
+        all[i] = mods::WEATHERS[i].1;
+        i += 1;
+    }
+    all
+};
 
 // The pools of persons and of vehicles, and an entity (XTrainerVI
 // `xtvi-layout/src/game.rs` and `engine.rs` `clear_area`; GPL-3.0-or-later).
@@ -356,7 +347,7 @@ static WEATHER_HELD: AtomicBool = AtomicBool::new(false);
 static SPAWN_ASKED_MS: AtomicU64 = AtomicU64::new(0);
 /// The deeds that are not done yet.
 static PENDING: Mutex<Pending> =
-    Mutex::new(Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), proofed: Vec::new() });
+    Mutex::new(Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), enter: None, proofed: Vec::new() });
 /// When (in ms since the start) the first of them is due; 0 with none.
 static PENDING_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -387,17 +378,21 @@ pub fn start(base: usize, queue: bool, tls_block: fn() -> usize) -> bool {
     HELPERS_OK.store(helpers, Ordering::Release);
     BASE.store(base, Ordering::Release);
     mods::set_wired(true);
+    // SAFETY: called while the image is installed, before any title thread
+    // runs (`apps/larp` `hooks::mods`).
+    unsafe { crate::mods_script::install(base, tls_block) };
     println!(
         "mods           orders are carried out {}",
         if queue { "in the title's task queue 4 (its own cheats' queue)" } else { "at the title's game tick (LARP_MODS_TICK=1)" }
     );
+    crate::mods_prova::start();
     true
 }
 
 /// Whether there is something to do now: an order, switches due again, or
 /// a deed that is not done yet and is due its next try.
 fn wanted() -> bool {
-    if mods::orders_wait() {
+    if mods::orders_wait() || sized() || becoming() {
         return true;
     }
     let (on, next) = (mods::any_on(), PENDING_AT.load(Ordering::Relaxed));
@@ -536,12 +531,32 @@ fn carry_out() {
                     let_go(base, ped, now);
                     continue;
                 }
+                Order::Pick(i, value) => {
+                    let key = MODS[i].key;
+                    match pick(base, ped, key, value) {
+                        Ok(()) => {
+                            println!("mods           {key}: done ({value:#x})");
+                            mods::report(key, true, "done");
+                        }
+                        Err(why) => {
+                            println!("mods           {key}: not done ({why})");
+                            mods::report(key, false, why);
+                        }
+                    }
+                    continue;
+                }
+                Order::Observe(with_natives) => {
+                    observe(base, ped, with_natives);
+                    continue;
+                }
             };
             let key = MODS[i].key;
             let done = set_or_do(base, ped, key, on, once);
             match done {
                 Ok(()) => {
-                    println!("mods           {key}: {}", if once { "done" } else if on { "on" } else { "off" });
+                    let said = if once { "done" } else if on { "on" } else { "off" };
+                    println!("mods           {key}: {said}");
+                    mods::report(key, true, said);
                     if !once {
                         // (Switched on, or off, now: an "off" that waited is no more.)
                         pending().off.retain(|o| o.i != i);
@@ -550,6 +565,7 @@ fn carry_out() {
                 // A switch the menu set off stays off there: its "off" is tried again.
                 Err(why) if !on && !once => {
                     println!("mods           {key}: not off yet ({why}); tried again");
+                    mods::report(key, false, why);
                     let mut p = pending();
                     p.off.retain(|o| o.i != i);
                     p.off.push(Off { i, next: now + AGAIN_MS, tries: u32::from(!only_waits(why)) });
@@ -557,11 +573,16 @@ fn carry_out() {
                 }
                 Err(why) => {
                     println!("mods           {key}: not done ({why})");
+                    mods::report(key, false, why);
                     mods::undo(&[order]);
                 }
             }
         }
         pending_steps(base, ped, now);
+        become_step(base, ped, now);
+        if sized() {
+            keep_size(ped);
+        }
         if let Some(ped) = ped
             && again
         {
@@ -821,6 +842,8 @@ struct Pending {
     /// there is a player).
     weather: Option<u64>,
     off: Vec<Off>,
+    /// The player to be put in the vehicle `spawn_model` made.
+    enter: Option<Enter>,
     /// The vehicles "indestructible vehicle" made so ([`vehicle_proof`]):
     /// given their own proof bits back when it is switched off.
     proofed: Vec<Proofed>,
@@ -838,7 +861,12 @@ struct Proofed {
 impl Pending {
     /// When the first of them is due; 0 with none.
     fn next(&self) -> u64 {
-        [self.spawn.as_ref().map(|s| s.wait.next), self.teleport.as_ref().map(|t| t.wait.next), self.weather]
+        [
+            self.spawn.as_ref().map(|s| s.wait.next),
+            self.teleport.as_ref().map(|t| t.wait.next),
+            self.weather,
+            self.enter.as_ref().map(|e| e.wait.next),
+        ]
             .into_iter()
             .chain(self.off.iter().map(|o| Some(o.next)))
             .flatten()
@@ -894,23 +922,28 @@ unsafe fn pending_steps(base: usize, ped: Option<usize>, now: u64) {
         return;
     }
     // (Taken out while the title is called: no lock is held over its functions.)
-    let (spawn, teleport, weather, off) = {
+    let (spawn, teleport, weather, off, enter) = {
         let mut p = pending();
-        (p.spawn.take(), p.teleport.take(), p.weather.take(), std::mem::take(&mut p.off))
+        (p.spawn.take(), p.teleport.take(), p.weather.take(), std::mem::take(&mut p.off), p.enter.take())
     };
     // SAFETY: as the caller says.
-    let (spawn, teleport, weather, off) = unsafe {
+    let (spawn, teleport, weather, off, enter) = unsafe {
         (
             spawn.and_then(|s| spawn_step(base, ped, s, now)),
             teleport.and_then(|t| teleport_step(base, ped, t, now)),
             weather.and_then(|when| weather_step(base, ped, when, now)),
             off_steps(base, ped, off, now),
+            enter.and_then(|e| enter_step(base, ped, e, now)),
         )
     };
     let mut p = pending();
     p.spawn = spawn;
     p.teleport = teleport;
     p.weather = weather;
+    // (The factory may have answered meanwhile: its newer vehicle is the one.)
+    if p.enter.is_none() {
+        p.enter = enter;
+    }
     // (Nothing else adds an "off" while the lock was let go: this is the
     // only thread that carries orders out. Kept anyway, one per switch.)
     for o in off {
@@ -955,8 +988,22 @@ unsafe fn let_go(base: usize, ped: Option<usize>, now: u64) {
         }
         // The vehicles made indestructible get their own proof bits back (the
         // switch's "off" did it already, unless it could not).
-        if ped.is_some() {
+        if let Some(ped) = ped {
             restore_proofed(base);
+            // (The extreme tab: its own size, and itself again.)
+            if SIZE.swap(0x3F80_0000, Ordering::Relaxed) != 0x3F80_0000 {
+                SIZED.store(true, Ordering::Relaxed);
+            }
+            if BONE_SIZED.load(Ordering::Relaxed) {
+                post_bone_size(1.0);
+            }
+            let own = ORIGINAL_MODEL.load(Ordering::Relaxed);
+            if own != 0 && TRANSFORMED.load(Ordering::Relaxed) && !becoming() {
+                match start_become(base, ped, own) {
+                    Ok(()) => println!("mods           become: back to itself (all off)"),
+                    Err(why) => println!("mods           become: not back to itself ({why})"),
+                }
+            }
         }
     }
 }
@@ -1212,10 +1259,26 @@ struct Desc([u8; DESC_LEN]);
 /// As [`apply`]; the model is loaded and its request still held; the
 /// closures' helpers are build 1.0.2.1's.
 unsafe fn create_vehicle(base: usize, ped: usize, model: u64, id: u32) -> Result<(), &'static str> {
+    // SAFETY: as the caller says.
+    unsafe { create_vehicle_at(base, ped, model, id, None) }
+}
+
+/// As [`create_vehicle`], at `place` (where, and the way it faces) if
+/// given: then also while the player is in a vehicle (one made beside it).
+///
+/// # Safety
+/// As [`create_vehicle`].
+unsafe fn create_vehicle_at(
+    base: usize,
+    ped: usize,
+    model: u64,
+    id: u32,
+    place: Option<([f32; 3], (f32, f32))>,
+) -> Result<(), &'static str> {
     // SAFETY: as the caller says; every block given to the title lives over
     // the call it is given to, and the title copies the closures' capture.
     unsafe {
-        if peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
+        if place.is_none() && peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
             return Err("the character is in a vehicle");
         }
         let Some((info, _)) = model_of(base, model).filter(|&(_, again)| again == id) else {
@@ -1224,14 +1287,19 @@ unsafe fn create_vehicle(base: usize, ped: usize, model: u64, id: u32) -> Result
         if !room_for_vehicle(base) {
             return Err("no room for another vehicle");
         }
-        let mut place = Float4([0.0; 4]);
-        at::<extern "system" fn(*mut Float4)>(base, &sites::PLAYER_WORLD_POS)(&mut place);
-        let [px, py, pz, _] = place.0;
+        let mut here = Float4([0.0; 4]);
+        at::<extern "system" fn(*mut Float4)>(base, &sites::PLAYER_WORLD_POS)(&mut here);
+        let [px, py, pz, _] = here.0;
         if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
             return Err("the character's place is not readable");
         }
-        let (fx, fy) = unit(float(ped + FORWARD).unwrap_or(0.0), float(ped + FORWARD + 4).unwrap_or(0.0));
-        let (x, y) = (px + fx * AHEAD, py + fy * AHEAD);
+        let ((x, y), (fx, fy)) = match place {
+            Some(([x, y, _], facing)) => ((x, y), facing),
+            None => {
+                let (fx, fy) = unit(float(ped + FORWARD).unwrap_or(0.0), float(ped + FORWARD + 4).unwrap_or(0.0));
+                ((px + fx * AHEAD, py + fy * AHEAD), (fx, fy))
+            }
+        };
         let ground = at::<extern "system" fn(f32, f32) -> f32>(base, &sites::GROUND_Z_XY)(x, y);
         let z = rest_height(ground, pz, float(info + MODEL_BOTTOM));
 
@@ -1297,13 +1365,18 @@ extern "system" fn on_spawned(_capture: *const u32, _asked: i32, vehicle: usize)
         // SAFETY: a vehicle the title has just made.
         if plausible(vehicle) && unsafe { hold_still(vehicle, false) }.is_some() {
             println!("mods           spawn_vehicle: the vehicle is in the world");
+            spawned(vehicle);
         }
     });
 }
 
 /// The factory's other answer: no vehicle.
 extern "system" fn on_refused(_capture: *const u32) {
-    let _ = std::panic::catch_unwind(|| println!("mods           spawn_vehicle: the title's factory made no vehicle"));
+    let _ = std::panic::catch_unwind(|| {
+        ENTER_MODEL.store(0, Ordering::Relaxed);
+        ENTER_REPLACES.lock().unwrap_or_else(|e| e.into_inner()).take();
+        println!("mods           spawn_vehicle: the title's factory made no vehicle");
+    });
 }
 
 /// A vehicle whose model still loads, tried: made once the model is there,
@@ -1312,17 +1385,41 @@ extern "system" fn on_refused(_capture: *const u32) {
 ///
 /// # Safety
 /// As [`pending_steps`].
-unsafe fn spawn_step(base: usize, ped: Option<usize>, mut s: Spawn, now: u64) -> Option<Spawn> {
+unsafe fn spawn_step(base: usize, ped: Option<usize>, s: Spawn, now: u64) -> Option<Spawn> {
+    // SAFETY: as the caller says.
+    let left = unsafe { spawn_try(base, ped, s, now) };
+    // (Given up: no vehicle comes for `spawn_model` to put the player in.)
+    if left.is_none() && pending_spawn_failed() {
+        ENTER_MODEL.store(0, Ordering::Relaxed);
+    }
+    left
+}
+
+/// Whether the last try of a vehicle that loaded asked nothing of the factory.
+fn pending_spawn_failed() -> bool {
+    SPAWN_FAILED.swap(false, Ordering::Relaxed)
+}
+
+/// The last [`spawn_try`] gave its vehicle up without asking the factory.
+static SPAWN_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// [`spawn_step`]'s try.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn spawn_try(base: usize, ped: Option<usize>, mut s: Spawn, now: u64) -> Option<Spawn> {
     // SAFETY: as the caller says; the request is the one the title was given.
     unsafe {
         if !same_player(ped, s.ped, s.ped_id) {
             release_model(base, &mut s.request);
+            SPAWN_FAILED.store(true, Ordering::Relaxed);
             println!("mods           spawn_vehicle: given up (the character is gone)");
             return None;
         }
         // On foot only, as when it was asked for: not in front of a car that drives.
         if peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
             release_model(base, &mut s.request);
+            SPAWN_FAILED.store(true, Ordering::Relaxed);
             println!("mods           spawn_vehicle: given up (the character is in a vehicle)");
             return None;
         }
@@ -1332,6 +1429,7 @@ unsafe fn spawn_step(base: usize, ped: Option<usize>, mut s: Spawn, now: u64) ->
             Turn::NotYet => Some(s),
             Turn::Late if !model_loaded(base, &s.request) => {
                 release_model(base, &mut s.request);
+                SPAWN_FAILED.store(true, Ordering::Relaxed);
                 println!("mods           spawn_vehicle: given up (the model did not load in {} s)", MODEL_WAIT_MS / 1000);
                 None
             }
@@ -1341,7 +1439,10 @@ unsafe fn spawn_step(base: usize, ped: Option<usize>, mut s: Spawn, now: u64) ->
                 release_model(base, &mut s.request);
                 match made {
                     Ok(()) => println!("mods           spawn_vehicle: asked of the title's factory"),
-                    Err(why) => println!("mods           spawn_vehicle: not done ({why})"),
+                    Err(why) => {
+                        SPAWN_FAILED.store(true, Ordering::Relaxed);
+                        println!("mods           spawn_vehicle: not done ({why})")
+                    }
                 }
                 None
             }
@@ -1459,6 +1560,7 @@ unsafe fn teleport_step(base: usize, ped: Option<usize>, mut t: Teleport, now: u
             set_position(base, &t.by, t.mover, [t.x, t.y, z + ABOVE_GROUND]);
             let_move(&t);
             println!("mods           teleport_waypoint: on the ground");
+            mods::report("teleport_waypoint", true, "on the ground");
             None
         } else if turn == Turn::Late {
             put_back(base, &t);
@@ -1633,9 +1735,110 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
             }
             "invincible" => {
                 let set = at::<extern "system" fn(usize, i32, f32)>(base, &PED_SET_DAMAGE_MULTIPLIER);
+                // (Off: the kinds a protection still takes away stay away.)
+                let kept: Vec<i32> =
+                    if on { Vec::new() } else { mods::PROOF_KINDS.iter().filter(|(k, _)| mods::is_on(k)).map(|&(_, kind)| kind).collect() };
                 for kind in 0..DAMAGE_KINDS {
-                    set(ped, kind, if on { 0.0 } else { 1.0 });
+                    set(ped, kind, if on || kept.contains(&kind) { 0.0 } else { 1.0 });
                 }
+            }
+            // (FAVELA 2026-12-13: one kind of damage taken away, as "invincible"
+            // takes all; while it is on, "off" leaves the kind to it.)
+            proof if proof_kind(proof).is_some() => {
+                let kind = proof_kind(proof).unwrap_or(0);
+                if !on && mods::is_on("invincible") {
+                    return Ok(());
+                }
+                at::<extern "system" fn(usize, i32, f32)>(base, &PED_SET_DAMAGE_MULTIPLIER)(ped, kind, if on { 0.0 } else { 1.0 });
+            }
+            "freeze_time" if !on => FROZEN_AT.store(NOT_FROZEN, Ordering::Relaxed),
+            "freeze_time" => {
+                let mut held = FROZEN_AT.load(Ordering::Relaxed);
+                if held == NOT_FROZEN {
+                    let Some(hour) = peek::<4>(base + CLOCK_HOUR).map(|h| h as u32).filter(|h| *h < 24) else {
+                        return Err("the clock is not readable");
+                    };
+                    // (The minutes, read beside the hour where they are a number of minutes; else the
+                    // hour's start. Read only: no script command is called before the test run's last part.)
+                    let minutes = peek::<4>(base + CLOCK_HOUR + 4).map(|m| m as u32).filter(|m| *m < 60).unwrap_or(0);
+                    held = hour * 60 + minutes;
+                    FROZEN_AT.store(held, Ordering::Relaxed);
+                    println!("mods           freeze_time: held at {:02}:{:02}", held / 60, held % 60);
+                }
+                at::<extern "system" fn(i32, i32, i32)>(base, &CLOCK_SET_TIME)((held / 60) as i32, (held % 60) as i32, 0);
+            }
+            // (M2: the title's script commands, found by their own hash, [`crate::natives`].)
+            "no_ragdoll" => {
+                let me = player_ref(base, ped)?;
+                invoke(base, "SET_PED_CAN_RAGDOLL", &[me[0], me[1], u64::from(!on)])?;
+            }
+            "invisible" => {
+                let me = player_ref(base, ped)?;
+                invoke(base, "SET_ENTITY_VISIBLE", &[me[0], me[1], u64::from(!on)])?;
+            }
+            "police_ignore" => {
+                let me = player_ref(base, ped)?;
+                invoke(base, "SET_POLICE_IGNORE_PLAYER", &[me[0], me[1], u64::from(on)])?;
+            }
+            "everyone_ignore" => {
+                let me = player_ref(base, ped)?;
+                invoke(base, "SET_EVERYONE_IGNORE_PLAYER", &[me[0], me[1], u64::from(on)])?;
+            }
+            "seatbelt" => {
+                let me = player_ref(base, ped)?;
+                invoke(base, "SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE", &[me[0], me[1], u64::from(on)])?;
+            }
+            "tyres_proof" => {
+                // (Set on the vehicle the player is in, again every second, as "indestructible vehicle".)
+                if let Some(v) = vehicle_ref(base)? {
+                    invoke(base, "SET_VEHICLE_TYRES_CAN_BURST", &[v[0], v[1], u64::from(!on)])?;
+                }
+            }
+            "vehicle_fix_full" => {
+                let v = vehicle_ref(base)?.ok_or("the character is in no vehicle")?;
+                invoke(base, "SET_VEHICLE_FIXED", &[v[0], v[1]])?;
+                invoke(base, "SET_VEHICLE_DIRT_LEVEL", &[v[0], v[1], u64::from(0.0f32.to_bits())])?;
+            }
+            // (The extreme tab, FAVELA 2026-12-13.)
+            "become_original" => {
+                let own = ORIGINAL_MODEL.load(Ordering::Relaxed);
+                if own == 0 || !TRANSFORMED.load(Ordering::Relaxed) {
+                    return Err("the player is itself already");
+                }
+                start_become(base, ped, own)?;
+            }
+            "vehicle_jump" => {
+                let Some(vehicle) = player_vehicle(base) else {
+                    return Err("the character is in no vehicle");
+                };
+                let vehicle_id = ((vehicle + ENTITY_ID) as *const u32).read_unaligned();
+                let physics = at::<extern "system" fn(u32) -> usize>(base, &PHYSICS_COMPONENT)(vehicle_id);
+                if !plausible(physics) {
+                    return Err("the vehicle has no physics now");
+                }
+                let (fx, fy) = unit(float(vehicle + FORWARD).unwrap_or(0.0), float(vehicle + FORWARD + 4).unwrap_or(0.0));
+                let speed = Float4([fx * JUMP_AHEAD, fy * JUMP_AHEAD, JUMP_UP, 0.0]);
+                at::<extern "system" fn(usize, *const Float4)>(base, &PHYSICS_SET_VELOCITY)(physics, &speed);
+            }
+            "vehicle_no_gravity" => {
+                // (Set on the vehicle the player is in, again every second.)
+                if let Some(v) = vehicle_ref(base)? {
+                    invoke(base, "SET_VEHICLE_GRAVITY", &[v[0], v[1], u64::from(!on)])?;
+                }
+            }
+            "ghost" => {
+                let me = player_ref(base, ped)?;
+                invoke(base, "SET_ENTITY_VISIBLE", &[me[0], me[1], u64::from(!on)])?;
+                invoke(base, "SET_EVERYONE_IGNORE_PLAYER", &[me[0], me[1], u64::from(on)])?;
+                invoke(base, "SET_POLICE_IGNORE_PLAYER", &[me[0], me[1], u64::from(on)])?;
+            }
+            "enter_last_vehicle" => {
+                let me = player_ref(base, ped)?;
+                let r = invoke(base, "GET_PLAYERS_LAST_VEHICLE", &[])?;
+                if r[0] == 0 && r[1] == 0 {
+                    return Err("the character has no last vehicle");
+                }
+                invoke(base, "SET_PED_INTO_VEHICLE", &[me[0], me[1], r[0], r[1], DRIVER_SEAT])?;
             }
             "infinite_ammo" => {
                 let inventory = at::<extern "system" fn(u32) -> usize>(base, &INVENTORY_GET)(id);
@@ -1836,59 +2039,10 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
             // vehicle is moved, with who is in it, by its own function: the
             // vehicles' `SetPosition`, in XTrainerVI and ReVIctory both.)
             "teleport_waypoint" => {
-                if pending().teleport.is_some() {
-                    return Err("a teleport is under way already");
-                }
-                let (mover, by) = match peek::<8>(base + PLAYER_VEHICLE) {
-                    Some(0) => (ped, ENTITY_SET_POSITION),
-                    Some(_) if !mods::there(base, &VEHICLE_SET_POSITION) => {
-                        return Err("leave the vehicle first (this copy's vehicles are not moved as build 1.0.2.1's)");
-                    }
-                    Some(_) => match player_vehicle(base) {
-                        Some(vehicle) => (vehicle, VEHICLE_SET_POSITION),
-                        None => return Err("leave the vehicle first"),
-                    },
-                    None => return Err("the character's vehicle is not readable"),
-                };
                 let Some((x, y)) = pointer(base + WAYPOINT_MGR).and_then(|manager| waypoint(&mods::here, manager)) else {
                     return Err("no waypoint on the map");
                 };
-                // Its own function for it is the one this build's persons (or vehicles) have.
-                if pointer(mover).and_then(|table| peek::<8>(table + VTABLE_SET_POSITION)) != Some((base + by.rva) as u64) {
-                    return Err("the character is not moved as build 1.0.2.1's is");
-                }
-                let Some(back) = world_position(&mods::here, mover) else {
-                    return Err("the character's place is not readable");
-                };
-                let Some(mover_id) = peek::<4>(mover + ENTITY_ID).map(|id| id as u32) else {
-                    return Err("the character's state is not readable");
-                };
-                // Held still while it waits over the place, as ReVIctory holds it: not
-                // let fall, and gather speed, between two tries.
-                let Some(was_frozen) = hold_still(mover, true) else {
-                    return Err("the character's state is not readable");
-                };
-                let high = hold_height(at::<extern "system" fn(f32, f32) -> f32>(base, &HEIGHTMAP_HEIGHT)(x, y));
-                set_position(base, &by, mover, [x, y, high]);
-                let mut p = pending();
-                p.teleport = Some(Teleport {
-                    ped,
-                    ped_id: id,
-                    mover,
-                    mover_id,
-                    by,
-                    x,
-                    y,
-                    high,
-                    back,
-                    was_frozen,
-                    wait: Wait::new(now_ms(), TELEPORT_STEP_MS, TELEPORT_WAIT_MS),
-                });
-                PENDING_AT.store(p.next(), Ordering::Relaxed);
-                println!(
-                    "mods           teleport_waypoint: over the waypoint; the ground is waited for (up to {} s)",
-                    TELEPORT_WAIT_MS / 1000
-                );
+                start_teleport(base, ped, id, x, y)?;
             }
             // (Healed as "heal" does, but never brought back from down: the
             // switch keeps the health whole, once a second.)
@@ -2091,6 +2245,1170 @@ fn next_hour(hour: i32) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// FAVELA 2026-12-13 (M1-M3): values chosen in the menu, the title's script
+// commands, places kept, a vehicle of any model with the player in it, and
+// what the test run looks at.
+
+/// The kind of damage protection `key` takes away ([`mods::PROOF_KINDS`]).
+fn proof_kind(key: &str) -> Option<i32> {
+    mods::PROOF_KINDS.iter().find(|(k, _)| *k == key).map(|&(_, kind)| kind)
+}
+
+/// The time "freeze time" holds, in minutes since midnight; [`NOT_FROZEN`]: none.
+static FROZEN_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(NOT_FROZEN);
+const NOT_FROZEN: u32 = u32::MAX;
+/// The driver's seat, as `SET_PED_INTO_VEHICLE` takes it.
+const DRIVER_SEAT: u64 = -1i64 as u64;
+/// What `GET_CLOSEST_VEHICLE` is asked to look at (any vehicle, empty or not).
+const CLOSEST_ANY: u64 = 70;
+/// How far from where the factory put it a vehicle made is looked for.
+const CLOSEST_WITHIN: f32 = 8.0;
+/// How long after the factory's answer the player is put in its vehicle,
+/// and how long that is tried for.
+const ENTER_AFTER_MS: u64 = 300;
+const ENTER_WAIT_MS: u64 = 4000;
+
+/// The places "save place" kept (x, y, z), for this run.
+static PLACES: Mutex<[Option<[f32; 3]>; mods::PLACES as usize]> = Mutex::new([None; mods::PLACES as usize]);
+
+/// Script command `name` of the title's with `args` (in cells), through its
+/// handler as [`crate::natives`] found it: what it gives back.
+///
+/// # Safety
+/// As [`apply`]; `args` are what the command takes (its references live).
+pub(crate) unsafe fn invoke(base: usize, name: &str, args: &[u64]) -> Result<[u64; 8], &'static str> {
+    let Some(n) = crate::natives::native(name) else { return Err("no such script command") };
+    let Some(rva) = crate::natives::handler(name) else { return Err("this copy of the title has no such script command") };
+    if args.len() != n.args as usize {
+        return Err("the script command takes other arguments");
+    }
+    let mut copy = Slots([0u64; 32]);
+    copy.0[..args.len()].copy_from_slice(args);
+    let mut result = Slots([0u64; 8]);
+    let mut ctx = Ctx { args: copy.0.as_mut_ptr(), result: result.0.as_mut_ptr(), arg_count: n.args, result_count: 0 };
+    // SAFETY: as the caller says; the handler was found by its own hash and
+    // begins as handlers do; the context and its blocks live over the call.
+    unsafe {
+        let handler: extern "system" fn(*mut Ctx) = std::mem::transmute(base + rva);
+        handler(&mut ctx);
+    }
+    Ok(result.0)
+}
+
+/// The player's reference as the script commands take it (two cells), kept
+/// while the player is the same person: asked of the title once for it,
+/// not at every call (references are of a pool that can run out).
+static PLAYER_REF: Mutex<Option<(usize, u32, [u64; 2])>> = Mutex::new(None);
+/// The reference of the vehicle the player is in, kept while it is the same.
+static VEHICLE_REF: Mutex<Option<(usize, u32, [u64; 2])>> = Mutex::new(None);
+
+/// The player's reference.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player.
+unsafe fn player_ref(base: usize, ped: usize) -> Result<[u64; 2], &'static str> {
+    let id = peek::<4>(ped + ENTITY_ID).ok_or("the character's state is not readable")? as u32;
+    let mut kept = PLAYER_REF.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((p, i, r)) = *kept
+        && p == ped
+        && i == id
+    {
+        return Ok(r);
+    }
+    // SAFETY: as the caller says; the command takes nothing.
+    let r = unsafe { invoke(base, "PLAYER_PED_ID", &[]) }?;
+    let r = [r[0], r[1]];
+    if r == [0, 0] {
+        return Err("the title gave the player no reference");
+    }
+    println!("mods           natives: the player's reference is {:#x}:{:#x}", r[0], r[1]);
+    *kept = Some((ped, id, r));
+    Ok(r)
+}
+
+/// The reference of the vehicle the player is in; none on foot.
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn vehicle_ref(base: usize) -> Result<Option<[u64; 2]>, &'static str> {
+    let Some(vehicle) = player_vehicle(base) else { return Ok(None) };
+    let id = peek::<4>(vehicle + ENTITY_ID).ok_or("the vehicle's state is not readable")? as u32;
+    let mut kept = VEHICLE_REF.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((v, i, r)) = *kept
+        && v == vehicle
+        && i == id
+    {
+        return Ok(Some(r));
+    }
+    // SAFETY: as the caller says; the command takes nothing.
+    let r = unsafe { invoke(base, "GET_PLAYERS_LAST_VEHICLE", &[]) }?;
+    let r = [r[0], r[1]];
+    if r == [0, 0] {
+        return Err("the title gave the vehicle no reference");
+    }
+    *kept = Some((vehicle, id, r));
+    Ok(Some(r))
+}
+
+/// A vector as the script commands take it: x and y in one cell, z in the next.
+fn vector_cells([x, y, z]: [f32; 3]) -> [u64; 2] {
+    [u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32, u64::from(z.to_bits())]
+}
+
+/// A vector as the script commands give it back.
+fn cells_vector(c: &[u64]) -> [f32; 3] {
+    [f32::from_bits(c[0] as u32), f32::from_bits((c[0] >> 32) as u32), f32::from_bits(c[1] as u32)]
+}
+
+/// The weather of hash `hash` set now and held. (XTrainerVI's
+/// `set_weather_now`, GPL-3.0-or-later: the kind's index, the forced one
+/// reset, then set now and held.)
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn set_weather(base: usize, hash: u32) -> Result<i32, &'static str> {
+    let Some(count) = peek::<4>(base + WEATHER_COUNT).filter(|c| (1..4096).contains(c)) else {
+        return Err("the title has no weather table yet");
+    };
+    // SAFETY: as the caller says.
+    unsafe {
+        let kind = at::<extern "system" fn(u32) -> i32>(base, &sites::WEATHER_INDEX)(hash);
+        if kind < 0 || kind as u64 >= count {
+            return Err("the title has no such weather");
+        }
+        at::<extern "system" fn(u8)>(base, &sites::WEATHER_RESET_FORCED)(1);
+        at::<extern "system" fn(u32, u32)>(base, &sites::WEATHER_SET_NOW_PERSIST)(kind as u32, 0);
+        WEATHER_HELD.store(true, Ordering::Relaxed);
+        pending().weather = None;
+        Ok(kind)
+    }
+}
+
+/// A teleport to (`x`, `y`) started: the player (or the vehicle it is in)
+/// held over the place until the ground is there ([`teleport_step`]).
+/// (XTrainerVI's `teleport_to_waypoint`, GPL-3.0-or-later; in a vehicle,
+/// the vehicle is moved with who is in it, by its own function, as in
+/// XTrainerVI and ReVIctory.)
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player, `id` its entity id.
+unsafe fn start_teleport(base: usize, ped: usize, id: u32, x: f32, y: f32) -> Result<(), &'static str> {
+    use mods::sites::*;
+    if pending().teleport.is_some() {
+        return Err("a teleport is under way already");
+    }
+    let (mover, by) = match peek::<8>(base + PLAYER_VEHICLE) {
+        Some(0) => (ped, ENTITY_SET_POSITION),
+        Some(_) if !mods::there(base, &VEHICLE_SET_POSITION) => {
+            return Err("leave the vehicle first (this copy's vehicles are not moved as build 1.0.2.1's)");
+        }
+        Some(_) => match player_vehicle(base) {
+            Some(vehicle) => (vehicle, VEHICLE_SET_POSITION),
+            None => return Err("leave the vehicle first"),
+        },
+        None => return Err("the character's vehicle is not readable"),
+    };
+    // Its own function for it is the one this build's persons (or vehicles) have.
+    if pointer(mover).and_then(|table| peek::<8>(table + VTABLE_SET_POSITION)) != Some((base + by.rva) as u64) {
+        return Err("the character is not moved as build 1.0.2.1's is");
+    }
+    let Some(back) = world_position(&mods::here, mover) else {
+        return Err("the character's place is not readable");
+    };
+    let Some(mover_id) = peek::<4>(mover + ENTITY_ID).map(|id| id as u32) else {
+        return Err("the character's state is not readable");
+    };
+    // SAFETY: as the caller says.
+    unsafe {
+        // Held still while it waits over the place, as ReVIctory holds it: not
+        // let fall, and gather speed, between two tries.
+        let Some(was_frozen) = hold_still(mover, true) else {
+            return Err("the character's state is not readable");
+        };
+        let high = hold_height(at::<extern "system" fn(f32, f32) -> f32>(base, &HEIGHTMAP_HEIGHT)(x, y));
+        set_position(base, &by, mover, [x, y, high]);
+        let mut p = pending();
+        p.teleport = Some(Teleport {
+            ped,
+            ped_id: id,
+            mover,
+            mover_id,
+            by,
+            x,
+            y,
+            high,
+            back,
+            was_frozen,
+            wait: Wait::new(now_ms(), TELEPORT_STEP_MS, TELEPORT_WAIT_MS),
+        });
+        PENDING_AT.store(p.next(), Ordering::Relaxed);
+    }
+    println!("mods           teleport: over ({x:.0}, {y:.0}); the ground is waited for (up to {} s)", TELEPORT_WAIT_MS / 1000);
+    Ok(())
+}
+
+/// Mod `key` with the value chosen, `value` ([`mods::choice_value`]), with
+/// the player's person `ped` if there is one.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player, if there is one.
+unsafe fn pick(base: usize, ped: Option<usize>, key: &str, value: u64) -> Result<(), &'static str> {
+    use mods::sites::*;
+    let ped = ped.ok_or(NO_PLAYER)?;
+    let id = peek::<4>(ped + ENTITY_ID).ok_or("the character's state is not readable")? as u32;
+    let at_most = |list: usize| -> Result<usize, &'static str> {
+        usize::try_from(value).ok().filter(|v| *v < list).ok_or("no such value")
+    };
+    // SAFETY: as the caller says; each type is the function's.
+    unsafe {
+        match key {
+            "wanted_level" => {
+                let level = at_most(MOST_STARS as usize + 1)? as i32;
+                if level > 0 && mods::is_on("never_wanted") {
+                    return Err("never wanted is on");
+                }
+                at::<extern "system" fn(usize, i32, u8, u8, u8)>(base, &SET_WANTED)(ped, level, 1, 1, 1);
+            }
+            "weather_pick" => {
+                let (name, hash) = mods::WEATHERS[at_most(mods::WEATHERS.len())?];
+                let kind = set_weather(base, hash)?;
+                println!("mods           weather_pick: {name} (the title's kind {kind}), held");
+            }
+            "hour_pick" => {
+                let hour = at_most(24)? as i32;
+                at::<extern "system" fn(i32, i32, i32)>(base, &CLOCK_SET_TIME)(hour, 0, 0);
+                if FROZEN_AT.load(Ordering::Relaxed) != NOT_FROZEN {
+                    FROZEN_AT.store(hour as u32 * 60, Ordering::Relaxed);
+                }
+            }
+            "game_speed" => {
+                let speed = mods::SPEEDS[at_most(mods::SPEEDS.len())?];
+                if mods::is_on("slow_motion") {
+                    return Err("slow motion is on");
+                }
+                if peek::<1>(base + TIME_WARP_BLOCKED) != Some(0) {
+                    return Err(TIME_TAKEN);
+                }
+                at::<extern "system" fn(f32)>(base, &TIME_SCALE_SET)(speed);
+            }
+            "save_place" => {
+                let slot = (value as usize).checked_sub(1).filter(|s| *s < mods::PLACES as usize).ok_or("no such place")?;
+                let here = world_position(&mods::here, player_vehicle(base).unwrap_or(ped)).ok_or("the character's place is not readable")?;
+                PLACES.lock().unwrap_or_else(|e| e.into_inner())[slot] = Some(here);
+                println!("mods           save_place: place {} is ({:.1}, {:.1}, {:.1})", slot + 1, here[0], here[1], here[2]);
+            }
+            "go_place" => {
+                let slot = (value as usize).checked_sub(1).filter(|s| *s < mods::PLACES as usize).ok_or("no such place")?;
+                let Some([x, y, _]) = PLACES.lock().unwrap_or_else(|e| e.into_inner())[slot] else {
+                    return Err("nothing kept in that place yet");
+                };
+                start_teleport(base, ped, id, x, y)?;
+            }
+            "vehicle_power" => {
+                let percent = mods::POWERS[at_most(mods::POWERS.len())?];
+                let v = vehicle_ref(base)?.ok_or("the character is in no vehicle")?;
+                invoke(base, "MODIFY_VEHICLE_TOP_SPEED", &[v[0], v[1], u64::from(percent.to_bits())])?;
+            }
+            "engine" => {
+                let on = at_most(2)? == 0;
+                let v = vehicle_ref(base)?.ok_or("the character is in no vehicle")?;
+                invoke(base, "SET_VEHICLE_ENGINE_ON", &[v[0], v[1], u64::from(on), 1, 0])?;
+            }
+            "spawn_model" => spawn_model(base, ped, id, value)?,
+            "add_vehicle" => spawn_model_with(base, ped, id, value, false, None)?,
+            "swap_vehicle" => {
+                let old = player_vehicle(base).ok_or("the character is in no vehicle")?;
+                let old_id = peek::<4>(old + ENTITY_ID).ok_or("the vehicle's state is not readable")? as u32;
+                let place = beside(old).ok_or("the vehicle's place is not readable")?;
+                spawn_model_with(base, ped, id, value, true, Some((place, (old, old_id))))?;
+            }
+            "become" => start_become(base, ped, value)?,
+            "spawn_ped" => start_spawn_ped(base, ped, value)?,
+            "player_size" => {
+                let size = mods::SIZES[at_most(mods::SIZES.len())?];
+                if size_way() == SIZE_BY_AXES && axes_of(&mods::here, ped).is_none() {
+                    return Err("the character's axes are not where they are looked for");
+                }
+                SIZE.store(size.to_bits(), Ordering::Relaxed);
+                // (Back to its own size: set once more at the next turn, then left alone.)
+                SIZED.store(true, Ordering::Relaxed);
+                println!("mods           player_size: {:.0}% (made by {})", size * 100.0, size_way_name());
+                post_size();
+                post_bone_size(size);
+            }
+            _ => return Err("nothing carries this mod out yet"),
+        }
+    }
+    Ok(())
+}
+
+/// The player is put in the vehicle the factory made for `spawn_model`
+/// (by the title's script commands), once it is there: what is waited for.
+#[derive(Debug, Clone, Copy)]
+struct Enter {
+    model: u64,
+    vehicle: usize,
+    vehicle_id: u32,
+    /// The vehicle the player left for this one (`swap_vehicle`): taken
+    /// away once the player is in the new one, unless a script owns it.
+    replaces: Option<(usize, u32)>,
+    wait: Wait,
+}
+
+/// The vehicle `spawn_model` asked for, waiting for the factory's answer:
+/// its model (0: none waits).
+static ENTER_MODEL: AtomicU64 = AtomicU64::new(0);
+/// The vehicle `swap_vehicle` replaces, while its new one is waited for.
+static ENTER_REPLACES: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+
+/// A vehicle of model `model` (a key of [`crate::mods_vehicles`]) asked of
+/// the title's factory, ahead of the player, as `spawn_vehicle` asks for
+/// one of its own; the player is put in it after, where the script commands
+/// for that are found.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player, `id` its entity id.
+unsafe fn spawn_model(base: usize, ped: usize, id: u32, model: u64) -> Result<(), &'static str> {
+    // SAFETY: as the caller says.
+    unsafe { spawn_model_with(base, ped, id, model, true, None) }
+}
+
+/// As [`spawn_model`]: the player put in it if `enter`; at `place` (beside
+/// the vehicle `replaces`, which is taken away after) if given.
+///
+/// # Safety
+/// As [`spawn_model`].
+unsafe fn spawn_model_with(
+    base: usize,
+    ped: usize,
+    id: u32,
+    model: u64,
+    enter: bool,
+    swap: Option<(([f32; 3], (f32, f32)), (usize, u32))>,
+) -> Result<(), &'static str> {
+    use mods::sites::*;
+    if !HELPERS_OK.load(Ordering::Acquire) {
+        return Err("a closure's helpers are not where build 1.0.2.1 has them");
+    }
+    if pending().spawn.is_some() {
+        return Err("a vehicle is on its way already");
+    }
+    if spawn_too_soon(now_ms(), SPAWN_ASKED_MS.load(Ordering::Relaxed)) {
+        return Err("a vehicle was just asked for");
+    }
+    if swap.is_none() && peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
+        return Err("the character is in a vehicle");
+    }
+    if !room_for_vehicle(base) {
+        return Err("no room for another vehicle");
+    }
+    // SAFETY: as the caller says.
+    unsafe {
+        let Some((_, model_id)) = model_of(base, model) else {
+            return Err("this copy of the title has no such vehicle");
+        };
+        let into = enter && mods::SPAWN_INTO.iter().all(|n| crate::natives::handler(n).is_some());
+        if swap.is_some() && !into {
+            return Err("this copy cannot put the player in the new vehicle");
+        }
+        *ENTER_REPLACES.lock().unwrap_or_else(|e| e.into_inner()) = swap.map(|(_, old)| old);
+        let mut request = Box::new(Block([0u8; 16]));
+        at::<extern "system" fn(*mut u8, u32)>(base, &MODEL_REQUEST_BLOCKING)(request.0.as_mut_ptr(), model_id);
+        if into {
+            ENTER_MODEL.store(model, Ordering::Relaxed);
+        }
+        if model_loaded(base, &request) || swap.is_some() {
+            // (A swap does not wait for its model over several tries: the model is
+            // asked for blockingly, and a model not there yet is refused.)
+            if !model_loaded(base, &request) {
+                release_model(base, &mut request);
+                ENTER_MODEL.store(0, Ordering::Relaxed);
+                ENTER_REPLACES.lock().unwrap_or_else(|e| e.into_inner()).take();
+                return Err("the vehicle's model is still loading: press again in a moment");
+            }
+            let made = create_vehicle_at(base, ped, model, model_id, swap.map(|(place, _)| place));
+            release_model(base, &mut request);
+            if made.is_err() {
+                ENTER_MODEL.store(0, Ordering::Relaxed);
+                ENTER_REPLACES.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+            made?;
+            println!("mods           spawn_model: {model:#018x} asked of the title's factory");
+        } else {
+            let mut p = pending();
+            p.spawn = Some(Spawn { request, model, id: model_id, ped, ped_id: id, wait: Wait::new(now_ms(), MODEL_STEP_MS, MODEL_WAIT_MS) });
+            PENDING_AT.store(p.next(), Ordering::Relaxed);
+            println!("mods           spawn_model: {model:#018x} loads (waited for up to {} s)", MODEL_WAIT_MS / 1000);
+        }
+    }
+    Ok(())
+}
+
+/// The factory made `vehicle` (on a thread of the title's): if
+/// `spawn_model` waits for it, the player is to be put in it.
+fn spawned(vehicle: usize) {
+    let model = ENTER_MODEL.swap(0, Ordering::Relaxed);
+    if model == 0 {
+        return;
+    }
+    let Some(vehicle_id) = peek::<4>(vehicle + ENTITY_ID).map(|i| i as u32) else { return };
+    let now = now_ms();
+    let replaces = ENTER_REPLACES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut p = pending();
+    p.enter = Some(Enter {
+        model,
+        vehicle,
+        vehicle_id,
+        replaces,
+        wait: Wait { since: now, next: now + ENTER_AFTER_MS, every: ENTER_AFTER_MS, limit: ENTER_WAIT_MS },
+    });
+    PENDING_AT.store(p.next(), Ordering::Relaxed);
+}
+
+/// The player put in the vehicle `spawn_model` made: its reference looked
+/// for where it is, by its model, then the player seated as its driver.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn enter_step(base: usize, ped: Option<usize>, mut e: Enter, now: u64) -> Option<Enter> {
+    match e.wait.turn(now) {
+        Turn::NotYet => return Some(e),
+        Turn::Late => {
+            println!("mods           spawn_model: the player was not put in the vehicle in {} s", ENTER_WAIT_MS / 1000);
+            return None;
+        }
+        Turn::Try => {}
+    }
+    let Some(ped) = ped else { return Some(e) };
+    if peek::<4>(e.vehicle + ENTITY_ID) != Some(u64::from(e.vehicle_id)) {
+        println!("mods           spawn_model: the vehicle made is gone");
+        return None;
+    }
+    if peek::<8>(base + PLAYER_VEHICLE).is_some_and(|v| v as usize == e.vehicle) {
+        println!("mods           spawn_model: the player is in the vehicle");
+        // SAFETY: as the caller says.
+        unsafe { take_replaced(base, e.replaces) };
+        return None;
+    }
+    let Some(place) = world_position(&mods::here, e.vehicle) else { return Some(e) };
+    // SAFETY: as the caller says; the references are the title's own, just given.
+    let done = unsafe {
+        (|| -> Result<(), &'static str> {
+            let me = player_ref(base, ped)?;
+            let [a, b] = vector_cells(place);
+            let v = invoke(base, "GET_CLOSEST_VEHICLE", &[a, b, u64::from(CLOSEST_WITHIN.to_bits()), e.model, CLOSEST_ANY])?;
+            if v[0] == 0 && v[1] == 0 {
+                return Err("the title found no such vehicle there yet");
+            }
+            invoke(base, "SET_PED_INTO_VEHICLE", &[me[0], me[1], v[0], v[1], DRIVER_SEAT])?;
+            Ok(())
+        })()
+    };
+    match done {
+        Ok(()) => {
+            println!("mods           spawn_model: the player is put in the vehicle");
+            mods::report("spawn_model", true, "the player is in the vehicle");
+            // SAFETY: as the caller says.
+            unsafe { take_replaced(base, e.replaces) };
+            None
+        }
+        Err(why) => {
+            println!("mods           spawn_model: not in the vehicle yet ({why})");
+            Some(e)
+        }
+    }
+}
+
+/// Whether the title has a player now (memory only: for the test run).
+pub fn player_present() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: memory is only read.
+    base != 0 && unsafe { player(base) }.is_some()
+}
+
+/// The pool at `pool`'s slots taken and its slots, if readable.
+fn pool_use(pool: Option<usize>) -> Option<(u64, u64)> {
+    let pool = pool?;
+    peek::<4>(pool + POOL_USED).zip(peek::<4>(pool + POOL_CAPACITY))
+}
+
+/// How the player, the world and the mods stand, in one line of the log:
+/// what the test run reads a mod's effect from. Memory, and the title's
+/// functions that only read; the script commands too with `with_natives`.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player, if there is one.
+unsafe fn observe(base: usize, ped: Option<usize>, with_natives: bool) {
+    let mut line = String::from("mods           observe:");
+    let Some(ped) = ped else {
+        println!("{line} no player");
+        return;
+    };
+    use std::fmt::Write;
+    // SAFETY: as the caller says.
+    unsafe {
+        let most = at::<extern "system" fn(usize) -> f32>(base, &sites::PED_GET_MAX_HEALTH)(ped);
+        let _ = write!(line, " max_health={most:.0}");
+        let id = peek::<4>(ped + ENTITY_ID).unwrap_or(0) as u32;
+        let state = at::<extern "system" fn(u32) -> u8>(base, &sites::PED_DEATH_STATE)(id);
+        let _ = write!(line, " death_state={state}");
+        if let Some(p) = world_position(&mods::here, ped) {
+            let _ = write!(line, " pos=({:.1},{:.1},{:.1})", p[0], p[1], p[2]);
+        }
+        let _ = write!(line, " wanted={:?}", crate::wanted::level_now());
+        let _ = write!(line, " hour={:?}", peek::<4>(base + CLOCK_HOUR).map(|h| h as u32));
+        let _ = write!(line, " weather_forced={:?}", peek::<4>(base + WEATHER_FORCED).map(|f| f as u32 as i32));
+        let _ = write!(line, " time_warp_blocked={:?}", peek::<1>(base + TIME_WARP_BLOCKED));
+        let vehicle = player_vehicle(base);
+        let _ = write!(line, " vehicle={}", vehicle.map_or("none".to_owned(), |v| format!("{v:#x}")));
+        if let Some((used, cap)) = pool_use(pointer(base + VEHICLE_POOL)) {
+            let _ = write!(line, " vehicles={used}/{cap}");
+        }
+        if let Some((used, cap)) = pool_use(pointer(base + PED_POOL)) {
+            let _ = write!(line, " persons={used}/{cap}");
+        }
+        let run = at::<extern "system" fn(u32) -> usize>(base, &sites::PED_COMPONENT_51)(id);
+        if plausible(run) {
+            let _ = write!(line, " run={:?}", float(run + RUN_MULTIPLIER));
+        }
+        let c15 = at::<extern "system" fn(usize) -> usize>(base, &sites::PED_COMPONENT_15)(ped);
+        if plausible(c15) {
+            let _ = write!(line, " infinite_clip={:?}", peek::<4>(c15 + COMPONENT_15_FLAGS).map(|f| f as u32 & INFINITE_CLIP != 0));
+        }
+        if let Some(v) = vehicle {
+            let _ = write!(line, " vehicle_proof={:?}", peek::<1>(v + VEHICLE_DAMAGE_PROOF).map(|b| b as u8 & DAMAGE_PROOF_ALL));
+        }
+        if let Some(rows) = axes_of(&mods::here, ped) {
+            let l = rows[0].iter().map(|c| c * c).sum::<f32>().sqrt();
+            let _ = write!(line, " size={l:.2}");
+        }
+        let _ = write!(line, " transformed={}", transformed());
+        let on: Vec<&str> = mods::switched_on().iter().map(|&i| MODS[i].key).collect();
+        let _ = write!(line, " on=[{}]", on.join(","));
+        if with_natives {
+            match player_ref(base, ped) {
+                Err(why) => {
+                    let _ = write!(line, " | natives: {why}");
+                }
+                Ok(me) => {
+                    let _ = write!(line, " | natives:");
+                    let one = |name: &str, args: &[u64]| invoke(base, name, args).ok();
+                    if let Some(h) = one("GET_ENTITY_HEALTH", &[me[0], me[1]]) {
+                        let _ = write!(line, " health={}", h[0] as u32 as i32);
+                    }
+                    if let Some(h) = one("GET_ENTITY_MAX_HEALTH", &[me[0], me[1], 0]) {
+                        let _ = write!(line, " max={}", h[0] as u32 as i32);
+                    }
+                    if let Some(w) = one("GET_PLAYER_WANTED_LEVEL", &[me[0], me[1]]) {
+                        let _ = write!(line, " wanted={}", w[0] as u32 as i32);
+                    }
+                    if let (Some(h), Some(m)) = (one("GET_CLOCK_HOURS", &[]), one("GET_CLOCK_MINUTES", &[])) {
+                        let _ = write!(line, " clock={:02}:{:02}", h[0] as u32, m[0] as u32);
+                    }
+                    if let Some(t) = one("GET_GAME_TIMER", &[]) {
+                        let _ = write!(line, " timer={}", t[0] as u32);
+                    }
+                    if let Some(c) = one("GET_ENTITY_COORDS", &[me[0], me[1], 1]) {
+                        let p = cells_vector(&c);
+                        let _ = write!(line, " coords=({:.1},{:.1},{:.1})", p[0], p[1], p[2]);
+                    }
+                    if let Some(s) = one("GET_ENTITY_SPEED", &[me[0], me[1]]) {
+                        let _ = write!(line, " speed={:.1}", f32::from_bits(s[0] as u32));
+                    }
+                    if let Some(i) = one("IS_PED_IN_ANY_VEHICLE", &[me[0], me[1], 0, 0, 0]) {
+                        let _ = write!(line, " in_vehicle={}", i[0] as u8);
+                    }
+                    if let Ok(Some(v)) = vehicle_ref(base) {
+                        if let Some(e) = one("GET_VEHICLE_ENGINE_HEALTH", &[v[0], v[1]]) {
+                            let _ = write!(line, " engine={:.0}", f32::from_bits(e[0] as u32));
+                        }
+                        if let Some(m) = one("GET_ENTITY_MODEL", &[v[0], v[1]]) {
+                            let _ = write!(line, " model={:#018x}", m[0]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{line}");
+}
+
+// ---------------------------------------------------------------------------
+// FAVELA 2026-12-13: the extreme tab. Becoming someone else (the title's
+// script commands: the model asked for, then the player's model changed),
+// the player's size (its own axes scaled, again at every turn), a vehicle
+// swapped for another.
+
+/// The player's model before it first became someone else; 0: it has not.
+static ORIGINAL_MODEL: AtomicU64 = AtomicU64::new(0);
+/// The size the player is held at, as the bits of an `f32` (1.0: none).
+static SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// The size was other than 1.0 at the last turn (so it is put back once).
+static SIZED: AtomicBool = AtomicBool::new(false);
+/// How long a model to become is waited for, and how often it is looked at.
+const BECOME_WAIT_MS: u64 = 10_000;
+const BECOME_STEP_MS: u64 = 200;
+/// Where an entity's axes are (right, forward, up), four floats each; its
+/// place follows ([`ENTITY_POSITION`]).
+const AXES: usize = 0x40;
+/// The upward push of `vehicle_jump`, and the push along the way it faces.
+const JUMP_UP: f32 = 12.0;
+const JUMP_AHEAD: f32 = 18.0;
+/// How far beside the player's vehicle the one swapped for it is made.
+const SWAP_BESIDE: f32 = 4.5;
+
+/// A model to become that still loads.
+#[derive(Debug, Clone, Copy)]
+struct Become {
+    model: u64,
+    wait: Wait,
+}
+
+static BECOMING: Mutex<Option<Become>> = Mutex::new(None);
+/// [`BECOMING`] has one: what the call-ins wake for, without the lock.
+static BECOME_WAITS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player is held at a size other than its own.
+fn sized() -> bool {
+    SIZE.load(Ordering::Relaxed) != 0x3F80_0000 || SIZED.load(Ordering::Relaxed)
+}
+
+/// Whether a model is waited for to become.
+fn becoming() -> bool {
+    BECOME_WAITS.load(Ordering::Relaxed)
+}
+
+/// The player becomes the person (or animal) of model `model`: the model is
+/// asked for, and the player's model changed once it is loaded
+/// ([`become_step`]). The player's own model is kept the first time.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player.
+unsafe fn start_become(base: usize, ped: usize, model: u64) -> Result<(), &'static str> {
+    if peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
+        return Err("leave the vehicle first");
+    }
+    if crate::mods_script::ready() {
+        return post_become(model);
+    }
+    if becoming() {
+        return Err("a model is loading already");
+    }
+    // SAFETY: as the caller says; each command takes these cells.
+    unsafe {
+        let me = player_ref(base, ped)?;
+        if ORIGINAL_MODEL.load(Ordering::Relaxed) == 0 {
+            let own = invoke(base, "GET_ENTITY_MODEL", &[me[0], me[1]])?[0];
+            if own == 0 {
+                return Err("the player's own model is not readable");
+            }
+            ORIGINAL_MODEL.store(own, Ordering::Relaxed);
+            println!("mods           become: the player's own model is {own:#018x}");
+        }
+        if invoke(base, "IS_MODEL_VALID", &[model])?[0] as u8 == 0 {
+            return Err("this copy of the title has no such model");
+        }
+        invoke(base, "REQUEST_MODEL", &[model, 0])?;
+    }
+    *BECOMING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Become { model, wait: Wait::new(now_ms(), BECOME_STEP_MS, BECOME_WAIT_MS) });
+    BECOME_WAITS.store(true, Ordering::Relaxed);
+    println!("mods           become: {model:#018x} asked for (waited for up to {} s)", BECOME_WAIT_MS / 1000);
+    Ok(())
+}
+
+/// A model to become, tried: the player's model changed once it is loaded,
+/// given up after [`BECOME_WAIT_MS`]. Either way the request is let go.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn become_step(base: usize, ped: Option<usize>, now: u64) {
+    if !becoming() {
+        return;
+    }
+    let Some(mut b) = *BECOMING.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let turn = b.wait.turn(now);
+    if turn == Turn::NotYet {
+        *BECOMING.lock().unwrap_or_else(|e| e.into_inner()) = Some(b);
+        return;
+    }
+    // SAFETY: as the caller says.
+    let left = unsafe {
+        (|| -> Result<bool, &'static str> {
+            let loaded = invoke(base, "HAS_MODEL_LOADED", &[b.model])?[0] as u8 != 0;
+            if !loaded {
+                if turn == Turn::Late {
+                    invoke(base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[b.model])?;
+                    return Err("the model did not load");
+                }
+                return Ok(true);
+            }
+            if ped.is_none() {
+                return Ok(turn != Turn::Late);
+            }
+            let player = invoke(base, "GET_PLAYER_INDEX", &[])?[0];
+            invoke(base, "SET_PLAYER_MODEL", &[player, b.model, 0])?;
+            invoke(base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[b.model])?;
+            TRANSFORMED.store(b.model != ORIGINAL_MODEL.load(Ordering::Relaxed), Ordering::Relaxed);
+            mods::report("become", true, "the player is someone else now (do not save)");
+            println!(
+                "mods           become: the player is {:#018x} now{}",
+                b.model,
+                if b.model == ORIGINAL_MODEL.load(Ordering::Relaxed) {
+                    " (its own again)"
+                } else {
+                    "; do not save until it is itself again (Mods extremos: back to yourself)"
+                }
+            );
+            Ok(false)
+        })()
+    };
+    let keep = match left {
+        Ok(wait) => wait,
+        Err(why) => {
+            println!("mods           become: given up ({why})");
+            mods::report("become", false, why);
+            false
+        }
+    };
+    *BECOMING.lock().unwrap_or_else(|e| e.into_inner()) = keep.then_some(b);
+    BECOME_WAITS.store(keep, Ordering::Relaxed);
+}
+
+/// Whether the player is someone else now (its model is not its own).
+pub fn transformed() -> bool {
+    ORIGINAL_MODEL.load(Ordering::Relaxed) != 0 && TRANSFORMED.load(Ordering::Relaxed)
+}
+
+/// The player became another model and has not come back yet.
+static TRANSFORMED: AtomicBool = AtomicBool::new(false);
+
+/// The axes of the entity at `entity`, if they are a frame: three of one
+/// length (that length within what a size can be), at right angles.
+fn axes_of(read: mods::Read, entity: usize) -> Option<[[f32; 3]; 3]> {
+    let mut b = [0u8; 48];
+    if !read(entity + AXES, &mut b) {
+        return None;
+    }
+    let row = |r: usize| -> [f32; 3] { std::array::from_fn(|k| f32::from_le_bytes(le(&b, r * 16 + k * 4))) };
+    let rows = [row(0), row(1), row(2)];
+    let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let dot = |a: [f32; 3], c: [f32; 3]| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+    let l = len(rows[0]);
+    let frame = l.is_finite()
+        && (0.02..=10.0).contains(&l)
+        && rows.iter().all(|r| (len(*r) - l).abs() <= 0.03 * l)
+        && dot(rows[0], rows[1]).abs() <= 0.03 * l * l
+        && dot(rows[0], rows[2]).abs() <= 0.03 * l * l
+        && dot(rows[1], rows[2]).abs() <= 0.03 * l * l;
+    frame.then_some(rows)
+}
+
+/// The entity at `entity` at size `size`: its axes made that long, the way
+/// it faces kept. False where its axes are no frame (nothing is written).
+///
+/// # Safety
+/// `entity` is a live entity of the title's.
+unsafe fn set_size(entity: usize, size: f32) -> bool {
+    let Some(rows) = axes_of(&mods::here, entity) else { return false };
+    for (r, v) in rows.iter().enumerate() {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let to = [v[0] / l * size, v[1] / l * size, v[2] / l * size];
+        for (k, c) in to.iter().enumerate() {
+            // SAFETY: as the caller says; these floats were readable just now.
+            unsafe { ((entity + AXES + r * 16 + k * 4) as *mut f32).write_volatile(*c) };
+        }
+    }
+    true
+}
+
+/// The player held at its size, at every turn (the title sets its axes
+/// again as it moves); once more at its own size when that is chosen again.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player, if there is one.
+unsafe fn keep_size(ped: Option<usize>) {
+    if size_way() == SIZE_BY_BONE {
+        SIZED.store(false, Ordering::Relaxed);
+        return;
+    }
+    let size = f32::from_bits(SIZE.load(Ordering::Relaxed));
+    let Some(ped) = ped else { return };
+    // SAFETY: as the caller says.
+    let done = unsafe { set_size(ped, size) };
+    SIZED.store(done && size != 1.0, Ordering::Relaxed);
+    if !done && size != 1.0 {
+        // (Said once: the axes are not a frame where they are looked for.)
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            println!("mods           player_size: the character's axes are not where they are looked for; nothing written");
+        }
+    }
+}
+
+/// How long a person to be made is waited for: for a script that may own
+/// it, and for the title to make it; how often a refusal is asked again.
+const PERSON_OWNER_MS: u64 = 10_000;
+const PERSON_MAKE_MS: u64 = 15_000;
+const PERSON_TRIES: u32 = 20;
+/// How far ahead of the player a person is made.
+const PERSON_AHEAD: f32 = 4.0;
+/// How often a job that waits for a model looks again.
+const LOOK_AGAIN_MS: u64 = 100;
+
+/// Becoming the person (or animal) of model `model` on the script executor
+/// ([`crate::mods_script`]): the model asked for, then the player's model
+/// changed once it is loaded, all with a script's context on the thread.
+fn post_become(model: u64) -> Result<(), &'static str> {
+    if crate::mods_script::waits("become") {
+        return Err("a model is loading already");
+    }
+    let mut asked: Option<u64> = None;
+    let mut looked = 0u64;
+    crate::mods_script::post(
+        "become",
+        Box::new(move |t| {
+            if asked.is_some() && t.now.saturating_sub(looked) < LOOK_AGAIN_MS {
+                return false;
+            }
+            looked = t.now;
+            // SAFETY: a job of the script executor, on its thread.
+            unsafe { become_job(t, model, &mut asked) }
+        }),
+    )?;
+    println!("mods           become: {model:#018x} handed to the script executor");
+    Ok(())
+}
+
+/// One turn of [`post_become`]'s job: true once it is over.
+///
+/// # Safety
+/// A job of the script executor, on its thread.
+unsafe fn become_job(t: &crate::mods_script::Tick, model: u64, asked: &mut Option<u64>) -> bool {
+    let base = t.base;
+    let Some(ped) = (unsafe { player(base) }) else {
+        // (No player now: a loading; waited for as long as the model is.)
+        return asked.is_some_and(|a| t.now.saturating_sub(a) > BECOME_WAIT_MS);
+    };
+    // SAFETY: as the caller says; each command takes these cells.
+    let turn = unsafe {
+        (|| -> Result<bool, &'static str> {
+            let Some(when) = *asked else {
+                let me = player_ref(base, ped)?;
+                if ORIGINAL_MODEL.load(Ordering::Relaxed) == 0 {
+                    let own = invoke(base, "GET_ENTITY_MODEL", &[me[0], me[1]])?[0];
+                    if own == 0 {
+                        return Err("the player's own model is not readable");
+                    }
+                    ORIGINAL_MODEL.store(own, Ordering::Relaxed);
+                    println!("mods           become: the player's own model is {own:#018x}");
+                }
+                if invoke(base, "IS_MODEL_VALID", &[model])?[0] as u8 == 0 {
+                    return Err("this copy of the title has no such model");
+                }
+                invoke(base, "REQUEST_MODEL", &[model, 0])?;
+                *asked = Some(t.now);
+                println!(
+                    "mods           become: {model:#018x} asked for on script thread {:#x} (owner {})",
+                    t.thread,
+                    crate::mods_script::owner(base)
+                );
+                return Ok(false);
+            };
+            if invoke(base, "HAS_MODEL_LOADED", &[model])?[0] as u8 == 0 {
+                if t.now.saturating_sub(when) > BECOME_WAIT_MS {
+                    invoke(base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[model])?;
+                    return Err("the model did not load");
+                }
+                return Ok(false);
+            }
+            let player_index = invoke(base, "GET_PLAYER_INDEX", &[])?[0];
+            invoke(base, "SET_PLAYER_MODEL", &[player_index, model, 0])?;
+            invoke(base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[model])?;
+            let own = model == ORIGINAL_MODEL.load(Ordering::Relaxed);
+            TRANSFORMED.store(!own, Ordering::Relaxed);
+            mods::report("become", true, if own { "back to yourself" } else { "the player is someone else now (do not save)" });
+            println!(
+                "mods           become: the player is {model:#018x} now, after {} ms{}",
+                t.now.saturating_sub(when),
+                if own { " (its own again)" } else { "; do not save until it is itself again (Mods extremos: back to yourself)" }
+            );
+            Ok(true)
+        })()
+    };
+    match turn {
+        Ok(over) => over,
+        Err(why) => {
+            println!("mods           become: given up ({why})");
+            mods::report("become", false, why);
+            true
+        }
+    }
+}
+
+/// How the player's size is made: both ways, its axes only, or the
+/// title's own scale of its root bone only (`LARP_MODS_TAMANHO` =
+/// `ambos` / `eixos` / `osso`; the test run's `tamanho:` step).
+const SIZE_BY_BOTH: u8 = 0;
+const SIZE_BY_AXES: u8 = 1;
+const SIZE_BY_BONE: u8 = 2;
+static SIZE_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+/// The root bone was scaled to other than 1.0 (put back on "all off").
+static BONE_SIZED: AtomicBool = AtomicBool::new(false);
+
+fn size_way_of(text: &str) -> Option<u8> {
+    match text.trim() {
+        "ambos" | "both" => Some(SIZE_BY_BOTH),
+        "eixos" | "axes" => Some(SIZE_BY_AXES),
+        "osso" | "bone" => Some(SIZE_BY_BONE),
+        _ => None,
+    }
+}
+
+fn size_way() -> u8 {
+    match SIZE_WAY.load(Ordering::Relaxed) {
+        u8::MAX => {
+            let way = std::env::var("LARP_MODS_TAMANHO").ok().and_then(|v| size_way_of(&v)).unwrap_or(SIZE_BY_BOTH);
+            SIZE_WAY.store(way, Ordering::Relaxed);
+            way
+        }
+        way => way,
+    }
+}
+
+fn size_way_name() -> &'static str {
+    match size_way() {
+        SIZE_BY_AXES => "its axes",
+        SIZE_BY_BONE => "the scale of its root bone",
+        _ => "its axes and the scale of its root bone",
+    }
+}
+
+/// The way the player's size is made from now on (`ambos`, `eixos`,
+/// `osso`); false for another word.
+pub fn set_size_way(text: &str) -> bool {
+    let Some(way) = size_way_of(text) else { return false };
+    SIZE_WAY.store(way, Ordering::Relaxed);
+    println!("mods           player_size: made by {} from now on", size_way_name());
+    true
+}
+
+/// The player's root bone scaled to `size` by the title's own command
+/// (`_SET_PED_RAGDOLL_BONE_SCALE`, on the script executor), where that way
+/// is chosen and the command found.
+fn post_bone_size(size: f32) {
+    if size_way() == SIZE_BY_AXES && size != 1.0 {
+        return;
+    }
+    if !crate::mods_script::ready() || crate::natives::handler("_SET_PED_RAGDOLL_BONE_SCALE").is_none() {
+        if size_way() == SIZE_BY_BONE {
+            mods::report("player_size", false, "the bone scale is not there (script executor or command)");
+        }
+        return;
+    }
+    let _ = crate::mods_script::post(
+        "player_size_bone",
+        Box::new(move |t| {
+            // SAFETY: a job of the script executor, on its thread; the command
+            // takes the person (two cells), the bone, a vector (two cells).
+            unsafe {
+                let Some(ped) = player(t.base) else { return false };
+                let done = player_ref(t.base, ped).and_then(|me| {
+                    let v = vector_cells([size; 3]);
+                    invoke(t.base, "_SET_PED_RAGDOLL_BONE_SCALE", &[me[0], me[1], 0, v[0], v[1]])
+                });
+                match done {
+                    Ok(_) => {
+                        BONE_SIZED.store(size != 1.0, Ordering::Relaxed);
+                        println!("mods           player_size: the root bone's scale is {:.0}% now (script thread {:#x})", size * 100.0, t.thread);
+                    }
+                    Err(why) => println!("mods           player_size: the root bone was not scaled ({why})"),
+                }
+            }
+            true
+        }),
+    );
+}
+
+/// The player's size held on the script executor too, at every run of its
+/// jobs, until it is its own again (the queue's turn holds it as well).
+fn post_size() {
+    if !crate::mods_script::ready() || crate::mods_script::waits("player_size") {
+        return;
+    }
+    let mut said = false;
+    let _ = crate::mods_script::post(
+        "player_size",
+        Box::new(move |t| {
+            // SAFETY: a job of the script executor, on its thread; the player
+            // read now.
+            unsafe { keep_size(player(t.base)) };
+            if !said && SIZED.load(Ordering::Relaxed) {
+                said = true;
+                println!("mods           player_size: held on script thread {:#x} too", t.thread);
+            }
+            !sized()
+        }),
+    );
+}
+
+/// A person (or animal) of model `model` made ahead of the player, on the
+/// script executor: the title's own making, as its scripts do it.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player.
+unsafe fn start_spawn_ped(_base: usize, ped: usize, model: u64) -> Result<(), &'static str> {
+    if !crate::mods_script::ready() {
+        return Err("the script executor is not there (LARP_MODS_SCRIPT=0, or another build)");
+    }
+    if crate::mods_script::waits("spawn_ped") {
+        return Err("a person is being made already");
+    }
+    let here = world_position(&mods::here, ped).ok_or("the player's place is not readable")?;
+    let [fx, fy, _] = facing(ped).ok_or("the way the player faces is not readable")?;
+    let (fx, fy) = unit(fx, fy);
+    let place = [here[0] + fx * PERSON_AHEAD, here[1] + fy * PERSON_AHEAD, here[2]];
+    // (Facing the player.)
+    let heading = heading_of(-fx, -fy);
+    let mut making: Option<crate::mods_script::Making> = None;
+    let (mut began, mut tries, mut asked) = (0u64, 0u32, false);
+    crate::mods_script::post(
+        "spawn_ped",
+        Box::new(move |t| {
+            if began == 0 {
+                began = t.now;
+            }
+            // SAFETY: a job of the script executor, on its thread.
+            unsafe { spawn_ped_job(t, model, place, heading, &mut making, &mut began, &mut tries, &mut asked) }
+        }),
+    )?;
+    println!(
+        "mods           spawn_ped: {model:#018x} at {:.1} {:.1} {:.1} handed to the script executor",
+        place[0], place[1], place[2]
+    );
+    Ok(())
+}
+
+/// One turn of [`start_spawn_ped`]'s job: true once it is over.
+///
+/// # Safety
+/// A job of the script executor, on its thread.
+#[allow(clippy::too_many_arguments)]
+unsafe fn spawn_ped_job(
+    t: &crate::mods_script::Tick,
+    model: u64,
+    place: [f32; 3],
+    heading: f32,
+    making: &mut Option<crate::mods_script::Making>,
+    began: &mut u64,
+    tries: &mut u32,
+    asked: &mut bool,
+) -> bool {
+    use crate::mods_script as script;
+    let fail = |why: &'static str| {
+        println!("mods           spawn_ped: not made ({why})");
+        mods::report("spawn_ped", false, why);
+        true
+    };
+    let waited = t.now.saturating_sub(*began);
+    if !*asked {
+        *asked = true;
+        // SAFETY: as the caller says; the commands take these cells.
+        unsafe {
+            if invoke(t.base, "IS_MODEL_VALID", &[model]).map(|r| r[0] as u8) == Ok(0) {
+                return fail("this copy of the title has no such model");
+            }
+            let _ = invoke(t.base, "REQUEST_MODEL", &[model, 0]);
+        }
+    }
+    let Some(m) = making.as_ref() else {
+        // SAFETY: as the caller says.
+        return match unsafe { script::start_person(t, model, place, heading) } {
+            Ok(Some(m)) => {
+                *making = Some(m);
+                *began = t.now;
+                false
+            }
+            Ok(None) if waited < PERSON_OWNER_MS => false,
+            Ok(None) => fail("no script that may own a person came by in time"),
+            Err(why) => fail(why),
+        };
+    };
+    match m.made() {
+        None if waited < PERSON_MAKE_MS => false,
+        None => {
+            // (A task still under way is never let go: it stays held.)
+            if let Some(m) = making.take() {
+                m.keep();
+            }
+            fail("the title did not make it in time")
+        }
+        Some(Some(r)) => {
+            if let Some(m) = making.take() {
+                // SAFETY: as the caller says; the task is over.
+                unsafe { m.let_go(t) };
+            }
+            // SAFETY: as the caller says; the reference was made just now.
+            let shown = unsafe { invoke(t.base, "SET_ENTITY_VISIBLE", &[r[0], r[1], 1]) }.is_ok();
+            // SAFETY: as above.
+            let _ = unsafe { invoke(t.base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[model]) };
+            println!(
+                "mods           spawn_ped: {model:#018x} made at {:.1} {:.1} {:.1} after {waited} ms, try {} (reference {:#x}:{:#x}, shown: {shown})",
+                place[0],
+                place[1],
+                place[2],
+                *tries + 1,
+                r[0],
+                r[1]
+            );
+            mods::report("spawn_ped", true, "made in front of you");
+            true
+        }
+        Some(None) => {
+            if let Some(m) = making.take() {
+                // SAFETY: as above.
+                unsafe { m.let_go(t) };
+            }
+            *tries += 1;
+            if *tries >= PERSON_TRIES {
+                return fail("the title refused it each time");
+            }
+            *began = t.now;
+            false
+        }
+    }
+}
+
+/// A vehicle the player left for one swapped for it, taken away unless a
+/// script owns it (a mission's) or it is no longer that vehicle.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn take_replaced(base: usize, old: Option<(usize, u32)>) {
+    let Some((vehicle, id)) = old else { return };
+    if peek::<4>(vehicle + ENTITY_ID) != Some(u64::from(id)) || peek::<8>(base + PLAYER_VEHICLE) == Some(vehicle as u64) {
+        return;
+    }
+    // SAFETY: as the caller says; the vehicle is the one the player left (its id).
+    unsafe {
+        if at::<extern "system" fn(usize) -> usize>(base, &sites::ENTITY_SCRIPT_OWNER)(vehicle) != 0 {
+            println!("mods           swap_vehicle: the old vehicle is a script's: left where it is");
+            return;
+        }
+        at::<extern "system" fn(usize, u32)>(base, &sites::VEHICLE_DELETE)(vehicle, 0);
+    }
+    println!("mods           swap_vehicle: the old vehicle is taken away");
+}
+
+/// The place beside vehicle `vehicle` (on its right) and the way it faces.
+fn beside(vehicle: usize) -> Option<([f32; 3], (f32, f32))> {
+    let here = world_position(&mods::here, vehicle)?;
+    let (fx, fy) = unit(float(vehicle + FORWARD)?, float(vehicle + FORWARD + 4)?);
+    // (Its right, flat: the way it faces turned a quarter.)
+    let (rx, ry) = (fy, -fx);
+    Some(([here[0] + rx * SWAP_BESIDE, here[1] + ry * SWAP_BESIDE, here[2]], (fx, fy)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2160,7 +3478,7 @@ mod tests {
         assert!((5..=19).contains(&QUEUE_DISPLACED));
         // Every mod of the catalogue is one `apply` knows: none is refused for its name.
         // (No call is made: the title is not here.)
-        const KNOWN: [&str; 24] = [
+        const KNOWN: [&str; 62] = [
             "heal",
             "invincible",
             "infinite_ammo",
@@ -2185,6 +3503,44 @@ mod tests {
             "vehicle_god",
             "vehicle_boost",
             "flip_vehicle",
+            "wanted_level",
+            "weather_pick",
+            "hour_pick",
+            "freeze_time",
+            "game_speed",
+            "bullet_proof",
+            "explosion_proof",
+            "fire_proof",
+            "fall_proof",
+            "save_place",
+            "go_place",
+            "no_ragdoll",
+            "invisible",
+            "police_ignore",
+            "everyone_ignore",
+            "seatbelt",
+            "vehicle_fix_full",
+            "tyres_proof",
+            "vehicle_power",
+            "engine",
+            "enter_last_vehicle",
+            "vehicle_class",
+            "spawn_model",
+            "ped_class",
+            "become",
+            "become_original",
+            "spawn_ped",
+            "player_size",
+            "swap_class",
+            "swap_vehicle",
+            "add_vehicle",
+            "vehicle_jump",
+            "vehicle_no_gravity",
+            "ghost",
+            "window_key",
+            "window_side",
+            "window_pad",
+            "window_hold",
         ];
         // In the menu's order.
         assert!(MODS.iter().map(|m| m.key).eq(KNOWN));
@@ -2296,7 +3652,7 @@ mod tests {
         assert_eq!(Wait::new(1000, 100, 5000).turn(0), Turn::NotYet);
 
         // The call-ins wake for the first of the deeds not done yet, and for none with none.
-        let mut p = Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), proofed: Vec::new() };
+        let mut p = Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), enter: None, proofed: Vec::new() };
         assert_eq!(p.next(), 0);
         p.teleport = Some(Teleport {
             ped: 0x10_0000,

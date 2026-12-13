@@ -151,11 +151,13 @@ pub mod sites {
     pub const VEHICLE_PLACE_ON_GROUND: Site = site("Vehicle_PlaceOnGroundProperly", 0x01CC_8570, 0x901c_9d82_19cd_ab7d);
 }
 
-/// What a mod is: held on until switched off, or done once when asked.
+/// What a mod is: held on until switched off, done once when asked, or
+/// done once with a value chosen first (left and right choose, A does it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Switch,
     Once,
+    Pick,
 }
 
 /// The groups the tab shows the mods in, under the favourites ([`rows`]).
@@ -164,13 +166,37 @@ pub enum Group {
     Player,
     Police,
     Vehicle,
+    Spawn,
     Weapons,
     World,
     Time,
+    Places,
+    /// The "extreme" tab's (FAVELA 2026-12-13): becoming someone else,
+    /// the player's size, vehicles swapped, the rest.
+    Character,
+    Size,
+    Cars,
+    Fun,
+    /// The small window of mods: its key, its side, the pad's buttons.
+    Window,
 }
 
-/// The groups in the tab's order.
-pub const GROUPS: [Group; 6] = [Group::Player, Group::Police, Group::Vehicle, Group::Weapons, Group::World, Group::Time];
+/// The groups in the tabs' order: the mods' tab's, then the extreme tab's.
+pub const GROUPS: [Group; 13] = [
+    Group::Player,
+    Group::Police,
+    Group::Vehicle,
+    Group::Spawn,
+    Group::Weapons,
+    Group::World,
+    Group::Time,
+    Group::Places,
+    Group::Character,
+    Group::Size,
+    Group::Cars,
+    Group::Fun,
+    Group::Window,
+];
 
 impl Group {
     /// Its name's key in the locales.
@@ -179,61 +205,199 @@ impl Group {
             Group::Player => "mods.group.player",
             Group::Police => "mods.group.police",
             Group::Vehicle => "mods.group.vehicle",
+            Group::Spawn => "mods.group.spawn",
             Group::Weapons => "mods.group.weapons",
             Group::World => "mods.group.world",
             Group::Time => "mods.group.time",
+            Group::Places => "mods.group.places",
+            Group::Character => "mods.group.character",
+            Group::Size => "mods.group.size",
+            Group::Cars => "mods.group.cars",
+            Group::Fun => "mods.group.fun",
+            Group::Window => "mods.group.window",
         }
+    }
+
+    /// Whether the group is the extreme tab's (else the mods' tab's).
+    pub fn extreme(self) -> bool {
+        matches!(self, Group::Character | Group::Size | Group::Cars | Group::Fun | Group::Window)
+    }
+}
+
+/// What a [`Kind::Pick`] mod chooses from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choices {
+    None,
+    /// Texts of the locales, by key.
+    Texts(&'static [&'static str]),
+    /// Texts shown as they are (numbers and signs).
+    Plain(&'static [&'static str]),
+    /// The numbers from the first to the second.
+    Numbers(i32, i32),
+    /// The classes of vehicles ([`crate::mods_vehicles::CLASSES`]).
+    VehicleClasses,
+    /// The vehicles of the class chosen on the mod named.
+    VehicleModels(&'static str),
+    /// The classes of persons and animals ([`crate::mods_peds::CLASSES`]).
+    PedClasses,
+    /// The persons and animals of the class chosen on the mod named.
+    PedModels(&'static str),
+}
+
+impl Choices {
+    /// Whether the mod only chooses (a class: A takes the next one).
+    pub fn only_chooses(self) -> bool {
+        matches!(self, Choices::VehicleClasses | Choices::PedClasses)
     }
 }
 
 /// A mod: its key in the locales (`mods.<key>.label`, `mods.<key>.about`),
-/// its group, what it is, and the functions it needs.
+/// its group, what it is, the functions it needs (by their place,
+/// [`Site`]), the title's script commands it needs (by their name,
+/// [`crate::natives`]: found by their own hash), and what it chooses from.
 #[derive(Debug, Clone, Copy)]
 pub struct Mod {
     pub key: &'static str,
     pub group: Group,
     pub kind: Kind,
     pub needs: &'static [Site],
+    pub natives: &'static [&'static str],
+    pub choices: Choices,
 }
 
 use sites::*;
 
+/// A mod with neither script commands nor choices.
+const fn plain(key: &'static str, group: Group, kind: Kind, needs: &'static [Site]) -> Mod {
+    Mod { key, group, kind, needs, natives: &[], choices: Choices::None }
+}
+
+/// A mod of script commands only.
+const fn by_natives(key: &'static str, group: Group, kind: Kind, natives: &'static [&'static str]) -> Mod {
+    Mod { key, group, kind, needs: &[], natives, choices: Choices::None }
+}
+
+/// Jenkins' one-at-a-time hash of `name` in lower case: how the title
+/// hashes a weather's name.
+pub const fn joaat(name: &str) -> u32 {
+    let b = name.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        h = h.wrapping_add(b[i].to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// The weathers by name, in the order the menu offers them: each name's
+/// hash is what the title looks a weather up by (FAVELA, 2026-12-13: the
+/// names are the scripts' own, as ScriptHook VI's table of script hashes
+/// lists them; each matched the hash a weather has in build 1.0.2.1).
+pub const WEATHERS: [(&str, u32); 15] = [
+    ("sunny", joaat("sunny")),
+    ("clear", joaat("clear")),
+    ("clouds", joaat("clouds")),
+    ("overcast", joaat("overcast")),
+    ("overcastdark", joaat("overcastdark")),
+    ("misty", joaat("misty")),
+    ("fog", joaat("fog")),
+    ("drizzle", joaat("drizzle")),
+    ("shower", joaat("shower")),
+    ("rain", joaat("rain")),
+    ("thunder", joaat("thunder")),
+    ("thunderstorm", joaat("thunderstorm")),
+    ("hail", joaat("hail")),
+    ("sandstorm", joaat("sandstorm")),
+    ("hurricane", joaat("hurricane")),
+];
+
+/// The weathers' names in the locales.
+const WEATHER_TEXTS: &[&str] = &[
+    "mods.weather.sunny",
+    "mods.weather.clear",
+    "mods.weather.clouds",
+    "mods.weather.overcast",
+    "mods.weather.overcastdark",
+    "mods.weather.misty",
+    "mods.weather.fog",
+    "mods.weather.drizzle",
+    "mods.weather.shower",
+    "mods.weather.rain",
+    "mods.weather.thunder",
+    "mods.weather.thunderstorm",
+    "mods.weather.hail",
+    "mods.weather.sandstorm",
+    "mods.weather.hurricane",
+];
+
+/// The game's speeds `game_speed` offers.
+pub const SPEEDS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
+/// How much more top speed `vehicle_power` offers, in percent.
+pub const POWERS: [f32; 5] = [0.0, 25.0, 50.0, 100.0, 200.0];
+/// The kinds of damage each protection takes away (the second argument of
+/// `Ped_SetDamageMultiplier`).
+pub const PROOF_KINDS: [(&str, i32); 4] = [("bullet_proof", 4), ("explosion_proof", 7), ("fire_proof", 8), ("fall_proof", 10)];
+/// How many places `save_place` and `go_place` keep.
+pub const PLACES: i32 = 5;
+
+const WEATHER_SITES: &[Site] = &[WEATHER_INDEX, WEATHER_RESET_FORCED, WEATHER_SET_NOW_PERSIST, WEATHER_CLEAR_PERSIST];
+const SPAWN_SITES: &[Site] = &[
+    MODEL_LOOKUP,
+    MODEL_REQUEST_BLOCKING,
+    MODEL_REQUEST_LOADED,
+    MODEL_REQUEST_RELEASE,
+    VEH_PARAMS_CTOR,
+    VEH_FACTORY_QUEUE,
+    VEH_PARAMS_SUB_DTOR,
+    VEH_PARAMS_RELEASE,
+    GROUND_Z_XY,
+    PLAYER_WORLD_POS,
+    VEHICLE_FROM_ID,
+];
+const TELEPORT_SITES: &[Site] = &[HEIGHTMAP_HEIGHT, GROUND_Z_PROBE, COLLISION_REQUEST_AT, ENTITY_SET_POSITION];
+/// A vehicle made beside the player's, and the player's taken away.
+const SWAP_SITES: &[Site] = &[
+    MODEL_LOOKUP,
+    MODEL_REQUEST_BLOCKING,
+    MODEL_REQUEST_LOADED,
+    MODEL_REQUEST_RELEASE,
+    VEH_PARAMS_CTOR,
+    VEH_FACTORY_QUEUE,
+    VEH_PARAMS_SUB_DTOR,
+    VEH_PARAMS_RELEASE,
+    GROUND_Z_XY,
+    PLAYER_WORLD_POS,
+    VEHICLE_FROM_ID,
+    VEHICLE_DELETE,
+    ENTITY_SCRIPT_OWNER,
+];
+
 /// The mods: what the orders name by their place here ([`Order`]). The menu
 /// shows them by [`rows`].
 pub const MODS: &[Mod] = &[
-    Mod {
-        key: "heal",
-        group: Group::Player,
-        kind: Kind::Once,
-        needs: &[PED_REVIVE_DOWNED, PED_SET_DOWNED, PED_SET_HEALTH, PED_GET_MAX_HEALTH, PED_DEATH_STATE],
-    },
-    Mod { key: "invincible", group: Group::Player, kind: Kind::Switch, needs: &[PED_SET_DAMAGE_MULTIPLIER, PED_COMPONENT_32] },
-    Mod {
-        key: "infinite_ammo",
-        group: Group::Weapons,
-        kind: Kind::Switch,
-        needs: &[INV_SET_INFINITE_CLIP, INV_SET_INFINITE_AMMO, PED_COMPONENT_15, INVENTORY_GET],
-    },
-    Mod { key: "infinite_stamina", group: Group::Player, kind: Kind::Switch, needs: &[PED_SET_CONFIG_FLAG] },
-    Mod { key: "fast_run", group: Group::Player, kind: Kind::Switch, needs: &[PED_COMPONENT_51] },
-    Mod { key: "clear_wanted", group: Group::Police, kind: Kind::Once, needs: &[SET_WANTED, WANTED_COMPONENT] },
-    Mod { key: "never_wanted", group: Group::Police, kind: Kind::Switch, needs: &[SET_WANTED, WANTED_COMPONENT, WANTED_SET_MAX_LEVEL] },
-    Mod { key: "next_time", group: Group::Time, kind: Kind::Once, needs: &[CLOCK_SET_TIME] },
-    Mod { key: "slow_motion", group: Group::Time, kind: Kind::Switch, needs: &[TIME_SCALE_SET] },
-    Mod { key: "repair_vehicle", group: Group::Vehicle, kind: Kind::Once, needs: &[VEHICLE_REQUEST_FIX] },
+    plain("heal", Group::Player, Kind::Once, &[PED_REVIVE_DOWNED, PED_SET_DOWNED, PED_SET_HEALTH, PED_GET_MAX_HEALTH, PED_DEATH_STATE]),
+    plain("invincible", Group::Player, Kind::Switch, &[PED_SET_DAMAGE_MULTIPLIER, PED_COMPONENT_32]),
+    plain("infinite_ammo", Group::Weapons, Kind::Switch, &[INV_SET_INFINITE_CLIP, INV_SET_INFINITE_AMMO, PED_COMPONENT_15, INVENTORY_GET]),
+    plain("infinite_stamina", Group::Player, Kind::Switch, &[PED_SET_CONFIG_FLAG]),
+    plain("fast_run", Group::Player, Kind::Switch, &[PED_COMPONENT_51]),
+    plain("clear_wanted", Group::Police, Kind::Once, &[SET_WANTED, WANTED_COMPONENT]),
+    plain("never_wanted", Group::Police, Kind::Switch, &[SET_WANTED, WANTED_COMPONENT, WANTED_SET_MAX_LEVEL]),
+    plain("next_time", Group::Time, Kind::Once, &[CLOCK_SET_TIME]),
+    plain("slow_motion", Group::Time, Kind::Switch, &[TIME_SCALE_SET]),
+    plain("repair_vehicle", Group::Vehicle, Kind::Once, &[VEHICLE_REQUEST_FIX]),
     // (the last is what lets the weather go again at "all off")
-    Mod {
-        key: "next_weather",
-        group: Group::World,
-        kind: Kind::Once,
-        needs: &[WEATHER_INDEX, WEATHER_RESET_FORCED, WEATHER_SET_NOW_PERSIST, WEATHER_CLEAR_PERSIST],
-    },
-    Mod { key: "natural_weather", group: Group::World, kind: Kind::Once, needs: &[WEATHER_CLEAR_PERSIST] },
-    Mod {
-        key: "no_traffic",
-        group: Group::World,
-        kind: Kind::Switch,
-        needs: &[
+    plain("next_weather", Group::World, Kind::Once, WEATHER_SITES),
+    plain("natural_weather", Group::World, Kind::Once, &[WEATHER_CLEAR_PERSIST]),
+    plain(
+        "no_traffic",
+        Group::World,
+        Kind::Switch,
+        &[
             CMD_SET_TRAFFIC,
             CMD_SET_TRAFFIC_ID,
             CMD_SET_PARKED,
@@ -243,78 +407,335 @@ pub const MODS: &[Mod] = &[
             CMD_RESET_PARKED,
             CMD_RESET_PARKED_ID,
         ],
-    },
-    Mod {
-        key: "clear_area",
-        group: Group::World,
-        kind: Kind::Once,
-        needs: &[
-            VEHICLE_DELETE,
-            PED_DELETE,
-            PED_CAN_BE_DELETED,
-            ENTITY_SCRIPT_OWNER,
-            VEHICLE_NONRANDOM_OCCUPANT,
-            PED_FROM_ID,
-            VEHICLE_FROM_ID,
-        ],
-    },
+    ),
+    plain(
+        "clear_area",
+        Group::World,
+        Kind::Once,
+        &[VEHICLE_DELETE, PED_DELETE, PED_CAN_BE_DELETED, ENTITY_SCRIPT_OWNER, VEHICLE_NONRANDOM_OCCUPANT, PED_FROM_ID, VEHICLE_FROM_ID],
+    ),
     // (`VehicleFromEntityId` for the vehicles' pool, which is asked for room)
-    Mod {
-        key: "spawn_vehicle",
-        group: Group::Vehicle,
-        kind: Kind::Once,
-        needs: &[
-            MODEL_LOOKUP,
-            MODEL_REQUEST_BLOCKING,
-            MODEL_REQUEST_LOADED,
-            MODEL_REQUEST_RELEASE,
-            VEH_PARAMS_CTOR,
-            VEH_FACTORY_QUEUE,
-            VEH_PARAMS_SUB_DTOR,
-            VEH_PARAMS_RELEASE,
-            GROUND_Z_XY,
-            PLAYER_WORLD_POS,
-            VEHICLE_FROM_ID,
-        ],
-    },
-    Mod {
-        key: "give_weapons",
-        group: Group::Weapons,
-        kind: Kind::Once,
-        needs: &[INVENTORY_GET, ITEMDEF_FIND, WEAPON_INFO_FIND, INV_CAN_ADD_WEAPON, INV_ADD_WEAPON],
-    },
-    Mod {
-        key: "teleport_waypoint",
-        group: Group::Player,
-        kind: Kind::Once,
-        needs: &[WAYPOINT_MGR_READ, HEIGHTMAP_HEIGHT, GROUND_Z_PROBE, COLLISION_REQUEST_AT, ENTITY_SET_POSITION],
-    },
-    Mod {
-        key: "skip_cutscene",
-        group: Group::World,
-        kind: Kind::Once,
-        needs: &[
-            ANIM_SCENE_CAN_SKIP,
-            ANIM_SCENE_SKIP,
-            READ_LOCK_ENTER,
-            READ_LOCK_LEAVE,
-            ANIM_SCENE_MGR_READ,
-            ANIM_SCENE_MGR_LOCK_READ,
-        ],
-    },
+    plain("spawn_vehicle", Group::Spawn, Kind::Once, SPAWN_SITES),
+    plain("give_weapons", Group::Weapons, Kind::Once, &[INVENTORY_GET, ITEMDEF_FIND, WEAPON_INFO_FIND, INV_CAN_ADD_WEAPON, INV_ADD_WEAPON]),
+    plain(
+        "teleport_waypoint",
+        Group::Places,
+        Kind::Once,
+        &[WAYPOINT_MGR_READ, HEIGHTMAP_HEIGHT, GROUND_Z_PROBE, COLLISION_REQUEST_AT, ENTITY_SET_POSITION],
+    ),
+    plain(
+        "skip_cutscene",
+        Group::World,
+        Kind::Once,
+        &[ANIM_SCENE_CAN_SKIP, ANIM_SCENE_SKIP, READ_LOCK_ENTER, READ_LOCK_LEAVE, ANIM_SCENE_MGR_READ, ANIM_SCENE_MGR_LOCK_READ],
+    ),
     // Added on 2026-12-10 (FAVELA): what the favourites ask for, and the car.
+    plain("infinite_health", Group::Player, Kind::Switch, &[PED_SET_HEALTH, PED_GET_MAX_HEALTH, PED_DEATH_STATE]),
+    plain("wanted_up", Group::Police, Kind::Once, &[SET_WANTED, WANTED_COMPONENT]),
+    plain("wanted_down", Group::Police, Kind::Once, &[SET_WANTED, WANTED_COMPONENT]),
+    plain("vehicle_god", Group::Vehicle, Kind::Switch, &[HEALTH_COMPONENT_CREATE, HEALTH_COMPONENT]),
+    plain("vehicle_boost", Group::Vehicle, Kind::Once, &[PHYSICS_COMPONENT, PHYSICS_SET_VELOCITY]),
+    plain("flip_vehicle", Group::Vehicle, Kind::Once, &[CVEHICLE_SET_HEADING, VEHICLE_PLACE_ON_GROUND]),
+    // Added on 2026-12-13 (FAVELA, M1): values chosen in the menu, over the functions above.
     Mod {
-        key: "infinite_health",
-        group: Group::Player,
-        kind: Kind::Switch,
-        needs: &[PED_SET_HEALTH, PED_GET_MAX_HEALTH, PED_DEATH_STATE],
+        key: "wanted_level",
+        group: Group::Police,
+        kind: Kind::Pick,
+        needs: &[SET_WANTED, WANTED_COMPONENT],
+        natives: &[],
+        choices: Choices::Numbers(0, 6),
     },
-    Mod { key: "wanted_up", group: Group::Police, kind: Kind::Once, needs: &[SET_WANTED, WANTED_COMPONENT] },
-    Mod { key: "wanted_down", group: Group::Police, kind: Kind::Once, needs: &[SET_WANTED, WANTED_COMPONENT] },
-    Mod { key: "vehicle_god", group: Group::Vehicle, kind: Kind::Switch, needs: &[HEALTH_COMPONENT_CREATE, HEALTH_COMPONENT] },
-    Mod { key: "vehicle_boost", group: Group::Vehicle, kind: Kind::Once, needs: &[PHYSICS_COMPONENT, PHYSICS_SET_VELOCITY] },
-    Mod { key: "flip_vehicle", group: Group::Vehicle, kind: Kind::Once, needs: &[CVEHICLE_SET_HEADING, VEHICLE_PLACE_ON_GROUND] },
+    Mod { key: "weather_pick", group: Group::World, kind: Kind::Pick, needs: WEATHER_SITES, natives: &[], choices: Choices::Texts(WEATHER_TEXTS) },
+    Mod { key: "hour_pick", group: Group::Time, kind: Kind::Pick, needs: &[CLOCK_SET_TIME], natives: &[], choices: Choices::Numbers(0, 23) },
+    plain("freeze_time", Group::Time, Kind::Switch, &[CLOCK_SET_TIME]),
+    Mod {
+        key: "game_speed",
+        group: Group::Time,
+        kind: Kind::Pick,
+        needs: &[TIME_SCALE_SET],
+        natives: &[],
+        choices: Choices::Plain(&["1×", "0,75×", "0,5×", "0,25×"]),
+    },
+    plain("bullet_proof", Group::Player, Kind::Switch, &[PED_SET_DAMAGE_MULTIPLIER]),
+    plain("explosion_proof", Group::Player, Kind::Switch, &[PED_SET_DAMAGE_MULTIPLIER]),
+    plain("fire_proof", Group::Player, Kind::Switch, &[PED_SET_DAMAGE_MULTIPLIER]),
+    plain("fall_proof", Group::Player, Kind::Switch, &[PED_SET_DAMAGE_MULTIPLIER]),
+    Mod {
+        key: "save_place",
+        group: Group::Places,
+        kind: Kind::Pick,
+        needs: &[ENTITY_SET_POSITION],
+        natives: &[],
+        choices: Choices::Numbers(1, PLACES),
+    },
+    Mod { key: "go_place", group: Group::Places, kind: Kind::Pick, needs: TELEPORT_SITES, natives: &[], choices: Choices::Numbers(1, PLACES) },
+    // (M2: the title's script commands, found by their own hash)
+    by_natives("no_ragdoll", Group::Player, Kind::Switch, &["PLAYER_PED_ID", "SET_PED_CAN_RAGDOLL"]),
+    by_natives("invisible", Group::Player, Kind::Switch, &["PLAYER_PED_ID", "SET_ENTITY_VISIBLE"]),
+    by_natives("police_ignore", Group::Police, Kind::Switch, &["PLAYER_PED_ID", "SET_POLICE_IGNORE_PLAYER"]),
+    by_natives("everyone_ignore", Group::Police, Kind::Switch, &["PLAYER_PED_ID", "SET_EVERYONE_IGNORE_PLAYER"]),
+    by_natives("seatbelt", Group::Vehicle, Kind::Switch, &["PLAYER_PED_ID", "SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE"]),
+    by_natives("vehicle_fix_full", Group::Vehicle, Kind::Once, &["GET_PLAYERS_LAST_VEHICLE", "SET_VEHICLE_FIXED", "SET_VEHICLE_DIRT_LEVEL"]),
+    by_natives("tyres_proof", Group::Vehicle, Kind::Switch, &["GET_PLAYERS_LAST_VEHICLE", "SET_VEHICLE_TYRES_CAN_BURST"]),
+    Mod {
+        key: "vehicle_power",
+        group: Group::Vehicle,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["GET_PLAYERS_LAST_VEHICLE", "MODIFY_VEHICLE_TOP_SPEED"],
+        choices: Choices::Plain(&["0%", "+25%", "+50%", "+100%", "+200%"]),
+    },
+    Mod {
+        key: "engine",
+        group: Group::Vehicle,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["GET_PLAYERS_LAST_VEHICLE", "SET_VEHICLE_ENGINE_ON"],
+        choices: Choices::Texts(&["menu.choice.on", "menu.choice.off"]),
+    },
+    by_natives("enter_last_vehicle", Group::Vehicle, Kind::Once, &["PLAYER_PED_ID", "GET_PLAYERS_LAST_VEHICLE", "SET_PED_INTO_VEHICLE"]),
+    // (M3: any vehicle of the title's, by class; the player is put in it where the script commands for that are found)
+    Mod { key: "vehicle_class", group: Group::Spawn, kind: Kind::Pick, needs: &[MODEL_LOOKUP], natives: &[], choices: Choices::VehicleClasses },
+    Mod {
+        key: "spawn_model",
+        group: Group::Spawn,
+        kind: Kind::Pick,
+        needs: SPAWN_SITES,
+        natives: &[],
+        choices: Choices::VehicleModels("vehicle_class"),
+    },
+    // The extreme tab (FAVELA 2026-12-13): may hang the title or spoil a
+    // mission; becoming someone else is not to be saved.
+    Mod { key: "ped_class", group: Group::Character, kind: Kind::Pick, needs: &[], natives: BECOME, choices: Choices::PedClasses },
+    Mod { key: "become", group: Group::Character, kind: Kind::Pick, needs: &[], natives: BECOME, choices: Choices::PedModels("ped_class") },
+    by_natives("become_original", Group::Character, Kind::Once, BECOME),
+    // (Made by the title's own making on the script executor, `crate::mods_script`.)
+    Mod {
+        key: "spawn_ped",
+        group: Group::Character,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["IS_MODEL_VALID", "REQUEST_MODEL", "SET_ENTITY_VISIBLE", "SET_MODEL_AS_NO_LONGER_NEEDED"],
+        choices: Choices::PedModels("ped_class"),
+    },
+    Mod {
+        key: "player_size",
+        group: Group::Size,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &[],
+        choices: Choices::Plain(&["100%", "75%", "50%", "25%", "10%", "150%", "200%"]),
+    },
+    Mod { key: "swap_class", group: Group::Cars, kind: Kind::Pick, needs: &[MODEL_LOOKUP], natives: &[], choices: Choices::VehicleClasses },
+    Mod {
+        key: "swap_vehicle",
+        group: Group::Cars,
+        kind: Kind::Pick,
+        needs: SWAP_SITES,
+        natives: SPAWN_INTO,
+        choices: Choices::VehicleModels("swap_class"),
+    },
+    Mod {
+        key: "add_vehicle",
+        group: Group::Cars,
+        kind: Kind::Pick,
+        needs: SPAWN_SITES,
+        natives: &[],
+        choices: Choices::VehicleModels("swap_class"),
+    },
+    plain("vehicle_jump", Group::Fun, Kind::Once, &[PHYSICS_COMPONENT, PHYSICS_SET_VELOCITY]),
+    by_natives("vehicle_no_gravity", Group::Fun, Kind::Switch, &["GET_PLAYERS_LAST_VEHICLE", "SET_VEHICLE_GRAVITY"]),
+    by_natives(
+        "ghost",
+        Group::Fun,
+        Kind::Switch,
+        &["PLAYER_PED_ID", "SET_ENTITY_VISIBLE", "SET_EVERYONE_IGNORE_PLAYER", "SET_POLICE_IGNORE_PLAYER"],
+    ),
+    // (The small window's own settings: the menu writes them, nothing is asked of the title.)
+    Mod { key: "window_key", group: Group::Window, kind: Kind::Pick, needs: &[], natives: &[], choices: Choices::Plain(&WINDOW_KEYS) },
+    Mod {
+        key: "window_side",
+        group: Group::Window,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &[],
+        choices: Choices::Texts(&["mods.side.right", "mods.side.left"]),
+    },
+    Mod { key: "window_pad", group: Group::Window, kind: Kind::Pick, needs: &[], natives: &[], choices: Choices::Texts(&WINDOW_PADS) },
+    Mod { key: "window_hold", group: Group::Window, kind: Kind::Pick, needs: &[], natives: &[], choices: Choices::Plain(&WINDOW_HOLDS) },
 ];
+
+/// The keys the small window can open with (none at first): F1 to F12 but
+/// F10 (the menu's), Insert, Home, End, Page Up, Page Down and the number
+/// pad's. ⚠: the key does something else too ([`window_key_warning`]).
+pub const WINDOW_KEYS: [&str; 31] = [
+    "—", "F1", "F2", "F3", "F4", "F5", "F6 ⚠", "F7", "F8 ⚠", "F9 ⚠", "F11", "F12 ⚠", "Insert", "Home", "End", "Page Up",
+    "Page Down", "Num 0", "Num 1", "Num 2", "Num 3", "Num 4", "Num 5", "Num 6", "Num 7", "Num 8", "Num 9", "Num /", "Num *",
+    "Num -", "Num +",
+];
+/// Their virtual keys, in [`WINDOW_KEYS`]' order (0: none).
+pub const WINDOW_VKS: [u8; 31] = [
+    0, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x7A, 0x7B, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x60, 0x61, 0x62, 0x63,
+    0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6F, 0x6A, 0x6D, 0x6B,
+];
+/// As the settings file writes them, in the same order.
+pub const WINDOW_KEY_FILE: [&str; 31] = [
+    "off", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Insert", "Home", "End", "PageUp", "PageDown",
+    "Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9", "NumDivide", "NumMultiply", "NumMinus",
+    "NumPlus",
+];
+/// The pad's buttons that open it (none at first): a shoulder held, then
+/// down; or View/Select, or Menu/Start, held alone ([`WINDOW_HOLDS`]).
+pub const WINDOW_PADS: [&str; 5] = ["mods.pad.off", "mods.pad.rb_down", "mods.pad.lb_down", "mods.pad.hold_view", "mods.pad.hold_menu"];
+pub const WINDOW_PAD_FILE: [&str; 5] = ["off", "rb+down", "lb+down", "hold-view", "hold-menu"];
+/// How long View or Menu is held alone to open it.
+pub const WINDOW_HOLDS: [&str; 3] = ["0,5 s", "1 s", "1,5 s"];
+pub const WINDOW_HOLD_MS: [u32; 3] = [500, 1000, 1500];
+pub const WINDOW_HOLD_FILE: [&str; 3] = ["500", "1000", "1500"];
+/// Where the window's pad setting holds a button alone: View, Menu.
+pub const PAD_HOLD_VIEW: usize = 3;
+pub const PAD_HOLD_MENU: usize = 4;
+
+/// What else key `vk` does, as a text of the locales (none: nothing we know
+/// of): F6 lets the mouse go (keyboard and mouse), F8 is sixm's, F9 the
+/// counter's, F12 the photos'.
+pub fn window_key_warning(vk: u8) -> Option<&'static str> {
+    match vk {
+        0x75 => Some("mods.window.warn.f6"),
+        0x77 => Some("mods.window.warn.f8"),
+        0x78 => Some("mods.window.warn.f9"),
+        0x7B => Some("mods.window.warn.f12"),
+        _ => None,
+    }
+}
+
+/// The mods only the menu sets (the small window's own): no order, nothing of the title's.
+pub const MENU_ONLY: &[&str] = &["window_key", "window_side", "window_pad", "window_hold"];
+
+/// What the last mod carried out did, for the small window's last line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    /// One more at each.
+    pub number: u64,
+    pub key: &'static str,
+    pub ok: bool,
+    /// Why not, or what was done ("done", "on", "off"...).
+    pub said: String,
+}
+
+static TOLD: Mutex<Option<Told>> = Mutex::new(None);
+
+/// What mod `key` did, kept for the small window (by what carries it out).
+pub fn report(key: &'static str, ok: bool, said: &str) {
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let number = told.as_ref().map_or(1, |t| t.number + 1);
+    *told = Some(Told { number, key, ok, said: said.to_owned() });
+}
+
+/// What the last mod did, if any did.
+pub fn last_told() -> Option<Told> {
+    TOLD.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The script commands becoming someone else takes ([`crate::natives`]).
+pub const BECOME: &[&str] = &[
+    "PLAYER_PED_ID",
+    "GET_ENTITY_MODEL",
+    "GET_PLAYER_INDEX",
+    "IS_MODEL_VALID",
+    "REQUEST_MODEL",
+    "HAS_MODEL_LOADED",
+    "SET_MODEL_AS_NO_LONGER_NEEDED",
+    "SET_PLAYER_MODEL",
+];
+
+/// The mods that need neither a function by place nor a script command:
+/// they write the player's own data (its size).
+pub const MEMORY_ONLY: &[&str] = &["player_size", "window_key", "window_side", "window_pad", "window_hold"];
+
+/// The player's sizes `player_size` offers, as a scale.
+pub const SIZES: [f32; 7] = [1.0, 0.75, 0.5, 0.25, 0.1, 1.5, 2.0];
+
+/// The script commands a mod uses where they are found, without needing
+/// them: `spawn_model` puts the player in the vehicle it made.
+pub const SPAWN_INTO: &[&str] = &["PLAYER_PED_ID", "GET_CLOSEST_VEHICLE", "SET_PED_INTO_VEHICLE"];
+
+/// How many values mod `i` chooses from, with `picked` the values chosen on
+/// each mod (a class decides which vehicles, or which persons).
+pub fn choice_count(i: usize, picked: &[usize]) -> usize {
+    match MODS.get(i).map(|m| m.choices) {
+        Some(Choices::Texts(t) | Choices::Plain(t)) => t.len(),
+        Some(Choices::Numbers(from, to)) => (to - from + 1).max(0) as usize,
+        Some(Choices::VehicleClasses) => crate::mods_vehicles::CLASSES.len(),
+        Some(Choices::VehicleModels(by)) => crate::mods_vehicles::of_class(vehicle_class(by, picked)).count(),
+        Some(Choices::PedClasses) => crate::mods_peds::CLASSES.len(),
+        Some(Choices::PedModels(by)) => crate::mods_peds::of_class(ped_class(by, picked)).count(),
+        _ => 0,
+    }
+}
+
+/// The class of vehicles chosen on mod `by`.
+fn vehicle_class(by: &str, picked: &[usize]) -> crate::mods_vehicles::Class {
+    let at = index_of(by).and_then(|c| picked.get(c).copied()).unwrap_or(0);
+    crate::mods_vehicles::CLASSES[at % crate::mods_vehicles::CLASSES.len()]
+}
+
+/// The class of persons chosen on mod `by`.
+fn ped_class(by: &str, picked: &[usize]) -> crate::mods_peds::Class {
+    let at = index_of(by).and_then(|c| picked.get(c).copied()).unwrap_or(0);
+    crate::mods_peds::CLASSES[at % crate::mods_peds::CLASSES.len()]
+}
+
+/// Value `c` of mod `i` as the menu shows it.
+pub fn choice_text(i: usize, c: usize, picked: &[usize]) -> String {
+    use larp_core::i18n::text;
+    let Some(m) = MODS.get(i) else { return String::new() };
+    match m.choices {
+        Choices::Texts(t) => t.get(c).map(|k| text(k).to_owned()).unwrap_or_default(),
+        Choices::Plain(t) => t.get(c).map(|s| (*s).to_owned()).unwrap_or_default(),
+        Choices::Numbers(from, _) => {
+            let n = from + c as i32;
+            match m.key {
+                "hour_pick" => format!("{n:02}:00"),
+                "wanted_level" if n == 0 => "0".to_owned(),
+                "wanted_level" => "★".repeat(n as usize),
+                _ => n.to_string(),
+            }
+        }
+        Choices::VehicleClasses => {
+            crate::mods_vehicles::CLASSES.get(c).map(|k| text(k.key()).to_owned()).unwrap_or_default()
+        }
+        Choices::VehicleModels(by) => {
+            crate::mods_vehicles::of_class(vehicle_class(by, picked)).nth(c).map(|v| v.name.to_owned()).unwrap_or_default()
+        }
+        Choices::PedClasses => crate::mods_peds::CLASSES.get(c).map(|k| text(k.key()).to_owned()).unwrap_or_default(),
+        Choices::PedModels(by) => {
+            crate::mods_peds::of_class(ped_class(by, picked)).nth(c).map(|p| p.name.to_owned()).unwrap_or_default()
+        }
+        Choices::None => String::new(),
+    }
+}
+
+/// Value `c` of mod `i` as its order carries it: a model's key for the
+/// vehicles and the persons, a number for [`Choices::Numbers`], else its place.
+pub fn choice_value(i: usize, c: usize, picked: &[usize]) -> u64 {
+    match MODS.get(i).map(|m| m.choices) {
+        Some(Choices::Numbers(from, _)) => (from + c as i32) as u64,
+        Some(Choices::VehicleModels(by)) => crate::mods_vehicles::of_class(vehicle_class(by, picked)).nth(c).map_or(0, |v| v.key),
+        Some(Choices::PedModels(by)) => crate::mods_peds::of_class(ped_class(by, picked)).nth(c).map_or(0, |p| p.key),
+        _ => c as u64,
+    }
+}
+
+/// After a class was chosen on mod `i`: the models it lists start from the first.
+fn class_changed(picked: &mut [usize], i: usize) {
+    let key = MODS[i].key;
+    for (j, m) in MODS.iter().enumerate() {
+        if matches!(m.choices, Choices::VehicleModels(by) | Choices::PedModels(by) if by == key) {
+            picked[j] = 0;
+        }
+    }
+}
 
 /// The mods kept on top of the tab until the player chooses others (the
 /// settings file's `mods_favorites`): the most asked for, the police, god
@@ -383,41 +804,59 @@ pub enum Row {
 
 /// The tab's rows: the favourites first, in their order, under their name;
 /// then every other mod under its group's, in [`GROUPS`]' order. A mod is
-/// shown once; an empty group is not shown.
-pub fn rows(favorites: &[usize]) -> Vec<Row> {
+/// shown once; an empty group is not shown; a group named in `folded`
+/// shows its name only (the menu opens and folds a group by its name).
+pub fn rows(favorites: &[usize], folded: &[&str]) -> Vec<Row> {
+    tab_rows(favorites, folded, false)
+}
+
+/// The rows of the mods' tab (`extreme` false: the favourites, then the
+/// groups of [`Group::extreme`] false) or of the extreme tab (its groups
+/// only, no favourites).
+pub fn tab_rows(favorites: &[usize], folded: &[&str], extreme: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     let pinned: Vec<usize> = favorites.iter().copied().filter(|&i| i < MODS.len()).collect();
-    if !pinned.is_empty() {
-        rows.push(Row::Header("mods.group.favorites"));
-        rows.extend(pinned.iter().map(|&i| Row::Mod(i)));
-    }
-    for group in GROUPS {
-        let rest: Vec<usize> = (0..MODS.len()).filter(|i| MODS[*i].group == group && !pinned.contains(i)).collect();
-        if !rest.is_empty() {
-            rows.push(Row::Header(group.key()));
-            rows.extend(rest.into_iter().map(Row::Mod));
+    let mut add = |key: &'static str, mods: Vec<usize>| {
+        if !mods.is_empty() {
+            rows.push(Row::Header(key));
+            if !folded.contains(&key) {
+                rows.extend(mods.into_iter().map(Row::Mod));
+            }
         }
+    };
+    if !extreme {
+        add("mods.group.favorites", pinned.clone());
+    }
+    for group in GROUPS.into_iter().filter(|g| g.extreme() == extreme) {
+        add(group.key(), (0..MODS.len()).filter(|i| MODS[*i].group == group && !pinned.contains(i)).collect());
     }
     rows
 }
 
-/// The row of a mod after `at` (`down`) or before it, round, past the
-/// groups' names; `at` where no row is a mod.
-pub fn next_mod_row(rows: &[Row], at: usize, down: bool) -> usize {
-    let n = rows.len();
-    (1..=n)
-        .map(|k| if down { (at + k) % n } else { (at % n.max(1) + 2 * n - k) % n })
-        .find(|&r| matches!(rows[r], Row::Mod(_)))
-        .unwrap_or(at)
+/// How many mods are under the group named `key` (the favourites' too).
+pub fn group_size(favorites: &[usize], key: &str) -> usize {
+    let pinned: Vec<usize> = favorites.iter().copied().filter(|&i| i < MODS.len()).collect();
+    if key == "mods.group.favorites" {
+        return pinned.len();
+    }
+    GROUPS
+        .iter()
+        .find(|g| g.key() == key)
+        .map_or(0, |&g| (0..MODS.len()).filter(|i| MODS[*i].group == g && !pinned.contains(i)).count())
 }
 
-/// The cursor `at` on a mod's row: itself, or the next mod's below it.
-pub fn mod_row(rows: &[Row], at: usize) -> usize {
-    let at = at.min(rows.len().saturating_sub(1));
-    match rows.get(at) {
-        Some(Row::Mod(_)) | None => at,
-        Some(Row::Header(_)) => next_mod_row(rows, at, true),
+/// The row after `at` (`down`) or before it, round.
+pub fn next_row(rows: &[Row], at: usize, down: bool) -> usize {
+    let n = rows.len();
+    if n == 0 {
+        return 0;
     }
+    if down { (at.min(n - 1) + 1) % n } else { (at.min(n - 1) + n - 1) % n }
+}
+
+/// The cursor `at` on a row there is.
+pub fn row_at(rows: &[Row], at: usize) -> usize {
+    at.min(rows.len().saturating_sub(1))
 }
 
 /// Whether a mod can be used, and why not.
@@ -441,10 +880,23 @@ pub enum Order {
     Set(usize, bool),
     /// Mod `0` once.
     Do(usize),
+    /// Mod `0` once with value `1` ([`choice_value`]).
+    Pick(usize, u64),
     /// What a deed left held or under way is let go (a weather held, a
     /// vehicle still loading, a teleport waiting for its ground): the menu's
     /// "all off".
     LetGo,
+    /// How the player, the world and the mods stand, said in the log (the
+    /// test run's, [`crate::mods_prova`]); with the title's script commands
+    /// too, if `0`.
+    Observe(bool),
+}
+
+/// What [`press`] did: an order given, or only a value chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pressed {
+    Order(Order),
+    Chosen,
 }
 
 /// Reads title memory; false when it is not readable.
@@ -468,11 +920,20 @@ pub fn checked(read: Read, base: usize) -> Vec<bool> {
 
 #[derive(Default)]
 struct Mods {
-    /// Per mod, once the title's image was looked at: whether its functions are there.
+    /// Per mod, once the title's image was looked at: whether its functions
+    /// (and its script commands) are there.
     there: Option<Vec<bool>>,
     /// The switches that are on.
     on: Vec<bool>,
+    /// Per mod, the value chosen ([`Kind::Pick`]).
+    picked: Vec<usize>,
     orders: Vec<Order>,
+}
+
+impl Mods {
+    fn new(there: Option<Vec<bool>>) -> Self {
+        Mods { there, on: vec![false; MODS.len()], picked: vec![0; MODS.len()], orders: Vec::new() }
+    }
 }
 
 static MODS_STATE: Mutex<Option<Mods>> = Mutex::new(None);
@@ -524,6 +985,11 @@ pub fn set_wired(wired: bool) {
     WIRED.store(wired, Ordering::Release);
 }
 
+/// Whether something carries the orders out.
+pub fn wired() -> bool {
+    WIRED.load(Ordering::Acquire)
+}
+
 /// The orders given since the last call, oldest first: for the title's thread.
 pub fn take_orders() -> Vec<Order> {
     let mut guard = mods();
@@ -558,6 +1024,11 @@ pub fn switched_on() -> Vec<usize> {
     mods().as_ref().map(|m| m.on.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect()).unwrap_or_default()
 }
 
+/// Whether switch `key` is on.
+pub fn is_on(key: &str) -> bool {
+    index_of(key).is_some_and(|i| mods().as_ref().is_some_and(|m| m.on[i]))
+}
+
 /// Our own memory, read without faulting.
 #[cfg(windows)]
 pub(crate) fn here(at: usize, into: &mut [u8]) -> bool {
@@ -577,13 +1048,20 @@ pub(crate) fn here(_: usize, _: &mut [u8]) -> bool {
     false
 }
 
+/// For each of [`MODS`]: whether its functions are where `sites_there` says
+/// and each script command it names is among `found`.
+fn usable(sites_there: &[bool], found: &dyn Fn(&str) -> bool) -> Vec<bool> {
+    MODS.iter().zip(sites_there).map(|(m, ok)| *ok && m.natives.iter().all(|n| found(n))).collect()
+}
+
 /// The state with the title's image looked at, if there is one by now.
 fn looked(guard: &mut Option<Mods>) -> &mut Mods {
-    let m = guard.get_or_insert_with(|| Mods { there: None, on: vec![false; MODS.len()], orders: Vec::new() });
+    let m = guard.get_or_insert_with(|| Mods::new(None));
     if m.there.is_none()
         && let Some(base) = crate::runtime::main_image()
     {
-        let there = checked(&here, base);
+        let found = crate::natives::handlers(base);
+        let there = usable(&checked(&here, base), &|n| found.contains_key(n));
         let missing: Vec<&str> = MODS.iter().zip(&there).filter(|(_, ok)| !**ok).map(|(m, _)| m.key).collect();
         if missing.is_empty() {
             println!("mods           every function the mods need is where build 1.0.2.1 has it");
@@ -614,6 +1092,8 @@ pub struct Shown {
     pub kind: Kind,
     pub on: bool,
     pub state: State,
+    /// The value chosen, as shown ([`Kind::Pick`]; empty for the others).
+    pub value: String,
 }
 
 /// The mods as they stand, by their place in [`MODS`].
@@ -621,12 +1101,22 @@ pub fn shown() -> Vec<Shown> {
     let mut guard = mods();
     let m = looked(&mut guard);
     let (on, wired) = (enabled(), WIRED.load(Ordering::Acquire));
-    MODS.iter().enumerate().map(|(i, d)| Shown { key: d.key, kind: d.kind, on: m.on[i], state: state_of(m, i, on, wired) }).collect()
+    MODS.iter()
+        .enumerate()
+        .map(|(i, d)| Shown {
+            key: d.key,
+            kind: d.kind,
+            on: m.on[i],
+            state: state_of(m, i, on, wired),
+            value: if d.kind == Kind::Pick { choice_text(i, m.picked[i], &m.picked) } else { String::new() },
+        })
+        .collect()
 }
 
-/// The menu's A on mod `i`: a switch changes side, a deed is asked for. What
-/// it could not do and why (the mod's state), or the order given.
-pub fn press(i: usize) -> Result<Order, State> {
+/// The menu's A on mod `i`: a switch changes side, a deed is asked for, a
+/// value chosen is done. What it could not do and why (the mod's state),
+/// or what it did.
+pub fn press(i: usize) -> Result<Pressed, State> {
     let mut guard = mods();
     let m = looked(&mut guard);
     let pressed = press_in(m, i, enabled(), WIRED.load(Ordering::Acquire));
@@ -634,8 +1124,13 @@ pub fn press(i: usize) -> Result<Order, State> {
     pressed
 }
 
-fn press_in(m: &mut Mods, i: usize, on: bool, wired: bool) -> Result<Order, State> {
+fn press_in(m: &mut Mods, i: usize, on: bool, wired: bool) -> Result<Pressed, State> {
     let Some(def) = MODS.get(i) else { return Err(State::Off) };
+    // (A class is only chosen, and the small window's settings are the menu's: A takes the next.)
+    if def.choices.only_chooses() || MENU_ONLY.contains(&def.key) {
+        step_in(m, i, true);
+        return Ok(Pressed::Chosen);
+    }
     match state_of(m, i, on, wired) {
         State::Ready => {}
         other => return Err(other),
@@ -646,10 +1141,82 @@ fn press_in(m: &mut Mods, i: usize, on: bool, wired: bool) -> Result<Order, Stat
             Order::Set(i, m.on[i])
         }
         Kind::Once => Order::Do(i),
+        Kind::Pick => {
+            if choice_count(i, &m.picked) == 0 {
+                return Err(State::OtherBuild);
+            }
+            Order::Pick(i, choice_value(i, m.picked[i], &m.picked))
+        }
     };
     m.orders.push(order);
     println!("mods           {}: {order:?}", def.key);
-    Ok(order)
+    Ok(Pressed::Order(order))
+}
+
+/// Switch `i` set to `on` (nothing if it is so already): for the test run,
+/// which says what it wants rather than pressing.
+pub fn set(i: usize, on: bool) -> Result<Pressed, State> {
+    let mut guard = mods();
+    let m = looked(&mut guard);
+    if MODS.get(i).is_some_and(|d| d.kind == Kind::Switch) && m.on[i] == on {
+        return Ok(Pressed::Chosen);
+    }
+    let pressed = press_in(m, i, enabled(), WIRED.load(Ordering::Acquire));
+    tell(m);
+    pressed
+}
+
+/// The menu's left or right on mod `i` ([`Kind::Pick`]): the value before or
+/// after the one chosen, round. Choosing another class of vehicles starts
+/// its vehicles from the first.
+pub fn step(i: usize, right: bool) {
+    let mut guard = mods();
+    let m = looked(&mut guard);
+    step_in(m, i, right);
+}
+
+fn step_in(m: &mut Mods, i: usize, right: bool) {
+    let n = choice_count(i, &m.picked);
+    if n == 0 || i >= m.picked.len() {
+        return;
+    }
+    let at = m.picked[i].min(n - 1);
+    m.picked[i] = if right { (at + 1) % n } else { (at + n - 1) % n };
+    if MODS[i].choices.only_chooses() {
+        class_changed(&mut m.picked, i);
+    }
+}
+
+/// The value chosen on mod `i`.
+pub fn picked(i: usize) -> usize {
+    let mut guard = mods();
+    let m = looked(&mut guard);
+    m.picked.get(i).copied().unwrap_or(0)
+}
+
+/// Value `c` chosen on mod `i` (the test run's way to choose).
+pub fn choose(i: usize, c: usize) {
+    let mut guard = mods();
+    let m = looked(&mut guard);
+    if i < m.picked.len() {
+        m.picked[i] = c;
+        if MODS[i].choices.only_chooses() {
+            class_changed(&mut m.picked, i);
+        }
+    }
+}
+
+/// An order given without the menu (the test run's [`Order::Observe`]):
+/// taken only where something carries orders out.
+pub fn give(order: Order) -> bool {
+    let mut guard = mods();
+    let m = looked(&mut guard);
+    if !WIRED.load(Ordering::Acquire) {
+        return false;
+    }
+    m.orders.push(order);
+    tell(m);
+    true
 }
 
 /// Every switch off, each with its order, and what the deeds left held let
@@ -725,14 +1292,14 @@ mod tests {
     #[test]
     fn the_real_hashes_are_not_those_of_another_image() {
         // The catalogue's own hashes against bytes that are not the title's: every mod is off.
+        // (A mod of script commands only needs no place: it is told by its commands, [`usable`].)
         let (bytes, _) = image();
-        assert!(checked(&reader(&bytes), BASE).iter().all(|ok| !ok));
-        assert!(checked(&|_, into: &mut [u8]| {
+        let placed = |ok: &[bool]| MODS.iter().zip(ok).filter(|(m, _)| !m.needs.is_empty()).all(|(_, ok)| !ok);
+        assert!(placed(&checked(&reader(&bytes), BASE)));
+        assert!(placed(&checked(&|_, into: &mut [u8]| {
             into.fill(0);
             true
-        }, BASE)
-        .iter()
-        .all(|ok| !ok));
+        }, BASE)));
     }
 
     #[test]
@@ -740,9 +1307,12 @@ mod tests {
         let mut keys = std::collections::HashSet::new();
         for m in MODS {
             assert!(keys.insert(m.key), "{} twice", m.key);
-            assert!(!m.needs.is_empty(), "{} needs nothing", m.key);
+            assert!(!m.needs.is_empty() || !m.natives.is_empty() || MEMORY_ONLY.contains(&m.key), "{} needs nothing", m.key);
             for s in m.needs {
                 assert!(s.rva != 0 && s.hash != 0, "{} of {}", s.name, m.key);
+            }
+            for n in m.natives {
+                assert!(crate::natives::native(n).is_some(), "{n} of {} is no native of the table", m.key);
             }
             // A script command is told by two places: its handler, and where in it it loads its own name.
             for s in m.needs.iter().filter(|s| (s.name.starts_with("SET_") || s.name.starts_with("RESET_")) && !s.name.ends_with("_ID")) {
@@ -758,7 +1328,34 @@ mod tests {
                 let key = format!("mods.{}.{part}", m.key);
                 assert!(larp_core::i18n::lookup(&key).is_some(), "{key} has no text");
             }
+            // A value is chosen only on a mod that chooses, and each it offers has a text.
+            assert_eq!(m.kind == Kind::Pick, m.choices != Choices::None, "{}", m.key);
+            if let Choices::Texts(t) = m.choices {
+                for k in t {
+                    assert!(larp_core::i18n::lookup(k).is_some(), "{k} of {} has no text", m.key);
+                }
+            }
         }
+        for n in SPAWN_INTO {
+            assert!(crate::natives::native(n).is_some(), "{n}");
+        }
+        for c in crate::mods_vehicles::CLASSES {
+            assert!(larp_core::i18n::lookup(c.key()).is_some(), "{} has no text", c.key());
+            assert!(crate::mods_vehicles::of_class(c).count() > 0, "{} is empty", c.key());
+        }
+        for c in crate::mods_peds::CLASSES {
+            assert!(larp_core::i18n::lookup(c.key()).is_some(), "{} has no text", c.key());
+            assert!(crate::mods_peds::of_class(c).count() > 0, "{} is empty", c.key());
+        }
+        // A model's list names a mod that chooses its class.
+        for m in MODS {
+            if let Choices::VehicleModels(by) | Choices::PedModels(by) = m.choices {
+                let class = index_of(by).map(|c| MODS[c].choices);
+                assert!(matches!(class, Some(Choices::VehicleClasses | Choices::PedClasses)), "{} lists by {by}", m.key);
+                assert_eq!(MODS[index_of(by).unwrap()].group.extreme(), m.group.extreme(), "{} and {by} are on one tab", m.key);
+            }
+        }
+        assert_eq!(SIZES.len(), choice_count(index_of("player_size").unwrap(), &[0; 64]));
         // The same place is the same function everywhere.
         let all: Vec<&Site> = MODS.iter().flat_map(|m| m.needs).collect();
         for a in &all {
@@ -769,10 +1366,95 @@ mod tests {
     }
 
     #[test]
+    fn the_weathers_hash_as_the_title_does() {
+        // Jenkins' one-at-a-time, in lower case.
+        assert_eq!(joaat("sunny"), 0x614A_1F91);
+        assert_eq!(joaat("THUNDERSTORM"), 0x7C1C_4A13);
+        assert_eq!(joaat("hurricane"), 0x320D_0951);
+        let mut seen = std::collections::HashSet::new();
+        for (name, hash) in WEATHERS {
+            assert_eq!(joaat(name), hash);
+            assert!(seen.insert(hash), "{name} twice");
+        }
+    }
+
+    #[test]
+    fn a_person_is_chosen_by_class_and_given_by_its_key() {
+        let mut m = Mods::new(Some(vec![true; MODS.len()]));
+        let class = index_of("ped_class").unwrap();
+        let turn_into = index_of("become").unwrap();
+        let birds = crate::mods_peds::CLASSES.iter().position(|c| *c == crate::mods_peds::Class::Bird).unwrap();
+        m.picked[turn_into] = 4;
+        while m.picked[class] != birds {
+            assert_eq!(press_in(&mut m, class, true, true), Ok(Pressed::Chosen));
+        }
+        assert_eq!(m.picked[turn_into], 0, "another class starts from its first");
+        let gull = crate::mods_peds::of_class(crate::mods_peds::Class::Bird).position(|p| p.name == "crb_gull_herringamerican_m_00").unwrap();
+        m.picked[turn_into] = gull;
+        assert_eq!(choice_text(turn_into, gull, &m.picked), "crb_gull_herringamerican_m_00");
+        assert_eq!(press_in(&mut m, turn_into, true, true), Ok(Pressed::Order(Order::Pick(turn_into, 0xF531_FC25_3EC0_DCAA))));
+        // The vehicles' two lists keep each its own class.
+        let (spawn_class, swap_class) = (index_of("vehicle_class").unwrap(), index_of("swap_class").unwrap());
+        let (spawn, swap) = (index_of("spawn_model").unwrap(), index_of("swap_vehicle").unwrap());
+        m.picked[spawn] = 2;
+        m.picked[swap] = 3;
+        step_in(&mut m, swap_class, true);
+        assert_eq!((m.picked[spawn], m.picked[swap], m.picked[spawn_class]), (2, 0, 0));
+    }
+
+    #[test]
+    fn a_choice_goes_round_and_says_its_value() {
+        let mut m = Mods::new(Some(vec![true; MODS.len()]));
+        let wanted = index_of("wanted_level").unwrap();
+        assert_eq!(choice_count(wanted, &m.picked), 7);
+        step_in(&mut m, wanted, false);
+        assert_eq!(m.picked[wanted], 6);
+        assert_eq!(choice_text(wanted, 6, &m.picked), "★★★★★★");
+        assert_eq!(choice_value(wanted, 6, &m.picked), 6);
+        step_in(&mut m, wanted, true);
+        assert_eq!(m.picked[wanted], 0);
+        let hour = index_of("hour_pick").unwrap();
+        assert_eq!(choice_text(hour, 7, &m.picked), "07:00");
+        // A press does the value chosen.
+        m.picked[hour] = 19;
+        assert_eq!(press_in(&mut m, hour, true, true), Ok(Pressed::Order(Order::Pick(hour, 19))));
+        // The vehicles: their class decides which, and A on the class takes the next one.
+        let class = index_of("vehicle_class").unwrap();
+        let model = index_of("spawn_model").unwrap();
+        let cars = choice_count(model, &m.picked);
+        assert!(cars > 0);
+        m.picked[model] = 3;
+        assert_eq!(press_in(&mut m, class, true, true), Ok(Pressed::Chosen));
+        assert_eq!(m.picked[class], 1);
+        assert_eq!(m.picked[model], 0, "another class starts from its first vehicle");
+        let first = crate::mods_vehicles::of_class(crate::mods_vehicles::CLASSES[1]).next().unwrap();
+        assert_eq!(choice_text(model, 0, &m.picked), first.name);
+        assert_eq!(choice_value(model, 0, &m.picked), first.key);
+        assert_eq!(press_in(&mut m, model, true, true), Ok(Pressed::Order(Order::Pick(model, first.key))));
+    }
+
+    #[test]
+    fn a_mod_needs_every_script_command_it_names() {
+        let sites = vec![true; MODS.len()];
+        let none = usable(&sites, &|_| false);
+        let all = usable(&sites, &|_| true);
+        for (i, m) in MODS.iter().enumerate() {
+            assert_eq!(none[i], m.natives.is_empty(), "{}", m.key);
+            assert!(all[i]);
+        }
+        // A function not there is not made up for by the commands.
+        let mut sites = sites;
+        let heal = index_of("heal").unwrap();
+        sites[heal] = false;
+        assert!(!usable(&sites, &|_| true)[heal]);
+    }
+
+    #[test]
     fn a_mod_is_pressed_only_when_ready() {
-        let fresh = |there: Option<Vec<bool>>| Mods { there, on: vec![false; MODS.len()], orders: Vec::new() };
+        let fresh = |there: Option<Vec<bool>>| Mods::new(there);
         let switch = MODS.iter().position(|m| m.kind == Kind::Switch).unwrap();
         let once = MODS.iter().position(|m| m.kind == Kind::Once).unwrap();
+        let set = |i, on| Ok(Pressed::Order(Order::Set(i, on)));
         // LARP_MODS=0, no title, another build, nothing to carry it out: refused, and nothing changes.
         let mut m = fresh(Some(vec![true; MODS.len()]));
         assert_eq!(press_in(&mut m, switch, false, true), Err(State::Off));
@@ -783,14 +1465,14 @@ mod tests {
         assert_eq!(press_in(&mut other, once, true, true), Err(State::OtherBuild));
         assert!(m.orders.is_empty() && !m.on[switch] && other.orders.is_empty());
         // Ready: a switch goes on and off, a deed is asked for each time.
-        assert_eq!(press_in(&mut m, switch, true, true), Ok(Order::Set(switch, true)));
+        assert_eq!(press_in(&mut m, switch, true, true), set(switch, true));
         assert!(m.on[switch]);
-        assert_eq!(press_in(&mut m, once, true, true), Ok(Order::Do(once)));
+        assert_eq!(press_in(&mut m, once, true, true), Ok(Pressed::Order(Order::Do(once))));
         assert!(!m.on[once]);
-        assert_eq!(press_in(&mut m, switch, true, true), Ok(Order::Set(switch, false)));
+        assert_eq!(press_in(&mut m, switch, true, true), set(switch, false));
         assert_eq!(m.orders, [Order::Set(switch, true), Order::Do(once), Order::Set(switch, false)]);
         // All off: one order for each switch that was on.
-        assert_eq!(press_in(&mut m, switch, true, true), Ok(Order::Set(switch, true)));
+        assert_eq!(press_in(&mut m, switch, true, true), set(switch, true));
         m.orders.clear();
         assert_eq!(all_off_in(&mut m, false), 1);
         assert_eq!(m.orders, [Order::Set(switch, false)]);
@@ -805,7 +1487,7 @@ mod tests {
         // A mod that is not there.
         assert_eq!(press_in(&mut m, MODS.len(), true, true), Err(State::Off));
         // An order that could not be carried out: the switch is as before it.
-        assert_eq!(press_in(&mut m, switch, true, true), Ok(Order::Set(switch, true)));
+        assert_eq!(press_in(&mut m, switch, true, true), set(switch, true));
         undo_in(&mut m, &[Order::Set(switch, true), Order::Do(once), Order::Set(MODS.len(), true)]);
         assert!(!m.on[switch]);
     }
@@ -814,27 +1496,43 @@ mod tests {
     fn the_tab_shows_the_favourites_first_then_every_other_mod_once_by_group() {
         let favorites = default_favorites();
         assert_eq!(favorites.len(), DEFAULT_FAVORITES.len(), "a default favourite is no mod");
-        let rows = rows(&favorites);
+        let rows = rows(&favorites, &[]);
         assert_eq!(rows[0], Row::Header("mods.group.favorites"));
         let mods: Vec<usize> = rows.iter().filter_map(|r| if let Row::Mod(i) = r { Some(*i) } else { None }).collect();
         // The favourites on top, in their order; then each other mod once.
         assert_eq!(&mods[..favorites.len()], favorites.as_slice());
-        let mut sorted = mods.clone();
+        // (and the extreme tab's mods on their own tab, each once)
+        let extreme: Vec<usize> =
+            tab_rows(&favorites, &[], true).iter().filter_map(|r| if let Row::Mod(i) = r { Some(*i) } else { None }).collect();
+        assert!(extreme.iter().all(|&i| MODS[i].group.extreme()) && !extreme.is_empty());
+        let mut sorted: Vec<usize> = mods.iter().chain(&extreme).copied().collect();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..MODS.len()).collect::<Vec<_>>());
+        assert!(!tab_rows(&favorites, &[], true).contains(&Row::Header("mods.group.favorites")));
         // A group's name stands over its mods only, and none is empty.
         for (at, row) in rows.iter().enumerate() {
             if let Row::Header(key) = row {
                 assert!(matches!(rows.get(at + 1), Some(Row::Mod(_))), "{key} is empty");
                 assert!(larp_core::i18n::lookup(key).is_some(), "{key} has no text");
+                assert!(group_size(&favorites, key) > 0, "{key}");
             }
         }
         for g in GROUPS {
             assert!(larp_core::i18n::lookup(g.key()).is_some(), "{} has no text", g.key());
         }
         // No favourites: no such name either.
-        assert!(!rows_have_header(&super::rows(&[]), "mods.group.favorites"));
-        assert_eq!(super::rows(&[]).iter().filter(|r| matches!(r, Row::Mod(_))).count(), MODS.len());
+        assert!(!rows_have_header(&super::rows(&[], &[]), "mods.group.favorites"));
+        assert_eq!(
+            super::rows(&[], &[]).iter().filter(|r| matches!(r, Row::Mod(_))).count(),
+            MODS.iter().filter(|m| !m.group.extreme()).count()
+        );
+        // A folded group shows its name only; the others stay as they were.
+        let folded = super::rows(&favorites, &["mods.group.vehicle"]);
+        let at = folded.iter().position(|r| *r == Row::Header("mods.group.vehicle")).unwrap();
+        assert!(matches!(folded[at + 1], Row::Header(_)));
+        assert_eq!(folded.len(), rows.len() - group_size(&favorites, "mods.group.vehicle"));
+        let all: Vec<&str> = std::iter::once("mods.group.favorites").chain(GROUPS.iter().map(|g| g.key())).collect();
+        assert!(super::rows(&favorites, &all).iter().all(|r| matches!(r, Row::Header(_))));
     }
 
     fn rows_have_header(rows: &[Row], key: &'static str) -> bool {
@@ -842,27 +1540,16 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_stops_on_mods_only_and_goes_round() {
-        let rows = rows(&default_favorites());
-        let first = mod_row(&rows, 0);
-        assert_eq!(first, 1);
-        let mut at = first;
-        let mut seen = 0;
-        for _ in 0..rows.len() * 2 {
-            at = next_mod_row(&rows, at, true);
-            assert!(matches!(rows[at], Row::Mod(_)));
-            seen += 1;
-        }
-        assert!(seen > 0);
-        // Up from the first mod: the last row, round.
-        assert_eq!(next_mod_row(&rows, first, false), rows.len() - 1);
-        // Down from the last favourite: past the next group's name.
-        let last_favourite = DEFAULT_FAVORITES.len();
-        assert_eq!(next_mod_row(&rows, last_favourite, true), last_favourite + 2);
-        // Past the end, or on a name: the next mod.
-        assert!(matches!(rows[mod_row(&rows, 999)], Row::Mod(_)));
-        assert_eq!(next_mod_row(&[], 0, true), 0);
-        assert_eq!(mod_row(&[], 3), 0);
+    fn the_cursor_goes_over_every_row_and_round() {
+        let rows = rows(&default_favorites(), &[]);
+        let n = rows.len();
+        assert_eq!(next_row(&rows, 0, true), 1);
+        assert_eq!(next_row(&rows, n - 1, true), 0);
+        assert_eq!(next_row(&rows, 0, false), n - 1);
+        // Past the end: the last row.
+        assert_eq!(row_at(&rows, 999), n - 1);
+        assert_eq!(next_row(&[], 0, true), 0);
+        assert_eq!(row_at(&[], 3), 0);
     }
 
     #[test]
@@ -893,5 +1580,34 @@ mod tests {
         for off in [Some("0"), Some(" 0 "), Some("off"), Some("false"), Some("no")] {
             assert!(!enabled_of(off), "{off:?}");
         }
+    }
+
+    #[test]
+    fn the_small_window_s_keys_and_pad_choices_line_up() {
+        assert_eq!(WINDOW_KEYS.len(), WINDOW_VKS.len());
+        assert_eq!(WINDOW_KEYS.len(), WINDOW_KEY_FILE.len());
+        assert_eq!(WINDOW_PADS.len(), WINDOW_PAD_FILE.len());
+        assert_eq!(WINDOW_HOLDS.len(), WINDOW_HOLD_MS.len());
+        assert_eq!(WINDOW_HOLDS.len(), WINDOW_HOLD_FILE.len());
+        assert!(!WINDOW_VKS.contains(&0x79), "F10 is the menu's, never the window's");
+        let mut seen = WINDOW_VKS.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), WINDOW_VKS.len(), "each key once");
+        // The keys that do something else are marked, and only they.
+        for (name, vk) in WINDOW_KEYS.iter().zip(WINDOW_VKS) {
+            assert_eq!(name.contains('⚠'), window_key_warning(vk).is_some(), "{name}");
+        }
+        for vk in [0x75, 0x77, 0x78, 0x7B] {
+            assert!(window_key_warning(vk).is_some());
+        }
+        // The old file values still read (F3 to F7 kept their names).
+        for old in ["F3", "F4", "F5", "F6", "F7"] {
+            assert!(WINDOW_KEY_FILE.contains(&old), "{old}");
+        }
+        assert_eq!(WINDOW_PAD_FILE[PAD_HOLD_VIEW], "hold-view");
+        assert_eq!(WINDOW_PAD_FILE[PAD_HOLD_MENU], "hold-menu");
+        assert_eq!(choice_count(index_of("window_key").unwrap(), &[0; 64]), WINDOW_KEYS.len());
+        assert_eq!(choice_count(index_of("window_hold").unwrap(), &[0; 64]), WINDOW_HOLDS.len());
     }
 }

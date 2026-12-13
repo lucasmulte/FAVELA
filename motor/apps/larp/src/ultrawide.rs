@@ -12,13 +12,33 @@ struct Site {
     bytes: &'static [u8],
 }
 
-/// True when `(w, h)` differs meaningfully from 16:9 (e.g. 21:9 `3440x1440`).
+/// True when `(w, h)` differs meaningfully from 16:9 (e.g. 21:9 `3440x1440`,
+/// or 16:10 `1920x1200`, narrower: FAVELA 13/12).
 pub fn is_non_16_9(w: u32, h: u32) -> bool {
     if w == 0 || h == 0 {
         return false;
     }
     let aspect = f64::from(w) / f64::from(h);
     (aspect - (16.0 / 9.0)).abs() > 0.02
+}
+
+/// FAVELA: the five sizes of the title's own display mode table (its
+/// stock rows); any other output needs [`CUSTOM_MODE`] so the mode the
+/// title takes at start is the one asked for, not a listed one.
+pub fn title_lists(w: u32, h: u32) -> bool {
+    matches!((w, h), (3840, 2160) | (2560, 1440) | (1920, 1080) | (1664, 936) | (1280, 720))
+}
+
+/// The aspect `w:h` in its smallest terms, for the log (`16:10`, `43:18`).
+fn ratio(w: u32, h: u32) -> String {
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let g = gcd(w, h).max(1);
+    match (w / g, h / g) {
+        (8, 5) => "16:10".to_owned(),
+        (rw, rh) => format!("{rw}:{rh}"),
+    }
 }
 
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
@@ -76,7 +96,11 @@ fn pool_check_code() -> Vec<u8> {
 /// `+0x1de410a..+0x1de4137`: UI root layout size (`+0x92d7924/+0x92d7928`).
 /// Set to `(output * 2160 / height)` (e.g. `5160x2160` at `3440x1440`) so HUD,
 /// phone screen, nearby missions, minimap, and pause map render at 4K vertical
-/// scale with unstretched 21:9 proportions (ReVIctory PR #49).
+/// scale with unstretched 21:9 proportions (ReVIctory PR #49). FAVELA 13/12:
+/// on a screen narrower than 16:9 (16:10) the 3840 width is kept instead
+/// and the height grows (`3840x2400` at `1920x1200`), as [`ui_root_size`]:
+/// the 16:9 layout fits whole, the way the pause-map cursor transform
+/// ([`map_cursor_ui_transform`]) already maps it.
 const UI_ROOT_SITE: Site = Site {
     at: 0x01DE_410A,
     what: "UI root layout size",
@@ -87,6 +111,23 @@ const UI_ROOT_SITE: Site = Site {
     ],
 };
 const UI_ROOT_SIZE: usize = 0x092D_7924;
+
+/// The UI root layout size for output `(w, h)`: the output scaled by the
+/// larger of `3840 / w` and `2160 / h`, so the 3840x2160 layout fits whole
+/// (wider screens grow the width, narrower ones the height), even sides.
+/// `None` when the output is 4K or more on both sides (nothing to scale).
+fn ui_root_size(w: u32, h: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let rs = (3840.0 / w as f32).max(2160.0 / h as f32);
+    if rs <= 1.0 {
+        return None;
+    }
+    let rw = ((w as f32 * rs).round() as u32) & !1;
+    let rh = ((h as f32 * rs).round() as u32) & !1;
+    Some((rw, rh))
+}
 
 fn ui_root_code(width: u32, height: u32) -> Vec<u8> {
     let mut c = Vec::new();
@@ -302,26 +343,49 @@ fn apply_site(base: usize, site: &Site, replacement: &[u8]) -> bool {
     }
 }
 
+/// FAVELA 13/12: a 16:9 output the title does not list (`1600x900`) only
+/// needs its display mode in [`CUSTOM_MODE`]'s slot (the back buffers'
+/// pool is sized for it by the caller, the UI plane as for any 16:9 size
+/// below 4K). Whether it was put there; said under `larp_gpu::host`.
+pub fn custom_mode(base: usize, (w, h): (u32, u32)) -> bool {
+    let held = apply_site(base, &CUSTOM_MODE, &custom_mode_code(w, h));
+    if held {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "resolution: {w}x{h} put in the title's display mode list (slot 1, in place of 1664x936), so it starts at that mode"
+        );
+    }
+    held
+}
+
 /// Applies native Hor+ ultrawide mode, aspect-ratio, pool-check, UI-root, and
-/// pause-map cursor patches for a non-16:9 output `(w, h)` on the retail build.
-pub fn apply(base: usize, series_s: bool, (w, h): (u32, u32)) {
+/// pause-map cursor patches for a non-16:9 output `(w, h)` on the retail build
+/// (FAVELA 13/12: 16:10 too, at its own aspect, the UI root width-bound).
+/// Returns whether the three a start at that size needs held: the display
+/// mode, the aspect, and the back-buffer pool's leftover check (the pool
+/// itself is the caller's, `hooks::ui_pool_for_resolution`).
+pub fn apply(base: usize, series_s: bool, (w, h): (u32, u32)) -> bool {
     let mut ok = 0usize;
     let mut total = 0usize;
     let mut run = |site: &Site, code: Vec<u8>| {
         total += 1;
-        if apply_site(base, site, &code) {
+        let held = apply_site(base, site, &code);
+        if held {
             ok += 1;
         }
+        held
     };
 
-    run(&CUSTOM_MODE, custom_mode_code(w, h));
-    run(&ASPECT_SNAP, vec![0x90; ASPECT_SNAP.bytes.len()]);
-    run(&POOL_CHECK, pool_check_code());
+    let start = [
+        run(&CUSTOM_MODE, custom_mode_code(w, h)),
+        run(&ASPECT_SNAP, vec![0x90; ASPECT_SNAP.bytes.len()]),
+        run(&POOL_CHECK, pool_check_code()),
+    ]
+    .iter()
+    .all(|&held| held);
 
-    if !series_s && h < 2160 {
-        let rs = 2160.0 / h as f32;
-        let rw = ((w as f32 * rs).round() as u32) & !1;
-        let rh = ((h as f32 * rs).round() as u32) & !1;
+    let root = if series_s { None } else { ui_root_size(w, h) };
+    if let Some((rw, rh)) = root {
         run(&UI_ROOT_SITE, ui_root_code(rw, rh));
         run(&MAP_SIZE_HEIGHT, repoint_load(&MAP_SIZE_HEIGHT, OUTPUT_HEIGHT_KEPT));
         run(&MAP_SIZE_WIDTH, repoint_load(&MAP_SIZE_WIDTH, OUTPUT_WIDTH_KEPT));
@@ -351,6 +415,18 @@ pub fn apply(base: usize, series_s: bool, (w, h): (u32, u32)) {
     }
 
     println!("ultrawide      Hor+ {w}x{h} patches applied ({ok}/{total} sites)");
+    let ui = match root {
+        Some((rw, rh)) => format!("the UI laid out at {rw}x{rh}"),
+        None if series_s => "the UI root left to the Series S".to_owned(),
+        None => "the UI root as the title's".to_owned(),
+    };
+    tracing::info!(
+        target: "larp_gpu::host",
+        "resolution: {w}x{h} ({}) at its own aspect: {ok} of {total} sites patched, display mode, aspect and back-buffer pool check {}; {ui}",
+        ratio(w, h),
+        if start { "held" } else { "NOT all held" }
+    );
+    start
 }
 
 #[cfg(test)]
@@ -362,6 +438,42 @@ mod tests {
         assert!(is_non_16_9(3440, 1440));
         assert!(!is_non_16_9(2560, 1440));
         assert!(!is_non_16_9(3840, 2160));
+        // FAVELA 13/12: 16:10 takes this path, 1600x900 does not.
+        for (w, h) in [(2560, 1600), (1920, 1200), (1680, 1050), (1280, 800)] {
+            assert!(is_non_16_9(w, h), "{w}x{h}");
+            assert!(!title_lists(w, h), "{w}x{h}");
+        }
+        assert!(!is_non_16_9(1600, 900));
+        assert!(!title_lists(1600, 900));
+        assert!(title_lists(1664, 936) && title_lists(3840, 2160));
+        assert_eq!(ratio(1920, 1200), "16:10");
+        assert_eq!(ratio(1680, 1050), "16:10");
+        assert_eq!(ratio(3440, 1440), "43:18");
+    }
+
+    /// Wider screens keep the old 2160-high root (bit for bit); 16:10 keeps
+    /// the 3840 width, as the pause-map cursor transform maps it.
+    #[test]
+    fn ui_root_is_width_bound_below_16_9_and_height_bound_above() {
+        assert_eq!(ui_root_size(3440, 1440), Some((5160, 2160)));
+        assert_eq!(ui_root_size(2560, 1080), Some((5120, 2160)));
+        assert_eq!(ui_root_size(5120, 1440), Some((7680, 2160)));
+        assert_eq!(ui_root_size(3840, 1600), Some((5184, 2160)));
+        assert_eq!(ui_root_size(1920, 1200), Some((3840, 2400)));
+        assert_eq!(ui_root_size(2560, 1600), Some((3840, 2400)));
+        assert_eq!(ui_root_size(1680, 1050), Some((3840, 2400)));
+        assert_eq!(ui_root_size(1280, 800), Some((3840, 2400)));
+        assert_eq!(ui_root_size(3840, 2160), None);
+        assert_eq!(ui_root_size(0, 1200), None);
+        // The cursor transform agrees: the 3840x2160 layout centred, its
+        // scale the root's.
+        for (w, h) in [(1920, 1200), (2560, 1600), (1680, 1050), (1280, 800)] {
+            let (rw, rh) = ui_root_size(w, h).unwrap();
+            let (inv, ox, oy) = map_cursor_ui_transform(w, h).unwrap();
+            assert!((inv - rw as f32 / w as f32).abs() < 1e-3, "{w}x{h}");
+            assert!(ox.abs() < 1e-2, "{w}x{h}");
+            assert!((oy - (2160.0 - rh as f32) * 0.5).abs() < 0.5, "{w}x{h}");
+        }
     }
 
     #[test]

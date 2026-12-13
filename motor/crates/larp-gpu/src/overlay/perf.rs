@@ -114,6 +114,18 @@ pub fn set(view: Option<u32>) {
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// FAVELA: what the fps counter shows under itself in an online session (`larp_hle::online::ping_na_tela`: the ping to the server,
+/// coloured; none with the switch off or no session). Set once by the runtime; called when the panel is made.
+static PING_SOURCE: std::sync::OnceLock<fn() -> Option<(String, super::Tone)>> = std::sync::OnceLock::new();
+
+pub fn set_ping_source(source: fn() -> Option<(String, super::Tone)>) {
+    let _ = PING_SOURCE.set(source);
+}
+
+fn ping_row() -> Option<(String, super::Tone)> {
+    PING_SOURCE.get().and_then(|f| f())
+}
+
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -620,6 +632,11 @@ mod sampler {
                 }
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            // FAVELA: the ping to the server, under the rate, in an online session with the switch on.
+            if let Some((ping, tone)) = super::ping_row() {
+                columns = columns.max(larp_core::i18n::display_width(&ping) as u16);
+                rows.push(Row { band: Band::Plain, spans: vec![span(0, ping, tone)] });
+            }
             if small {
                 return Panel { columns, rows };
             }

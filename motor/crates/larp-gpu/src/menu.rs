@@ -66,10 +66,43 @@ const ICONS: [&str; 12] = [
 pub(crate) const ICON_STAND_IN: [(Icon, &str); 2] =
     [(Icon::Controle, "ic-medidores-64.png"), (Icon::Mechanics, "ic-motores-64.png")];
 
+/// FAVELA (13/12/2026): whose an option or a tab is, by a small mark beside
+/// it: drawn in the menu's text colour, see-through, never in a brand's own
+/// colour, only so that the player sees at a glance "this is NVIDIA's, this
+/// is AMD's". The pictures are in the program ([`MARKS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// DLSS, DLSS 5, Reflex, Reflex 2, NVIDIA's frame generation.
+    Nvidia,
+    /// FSR, Anti-Lag 2, FSR's frame generation.
+    Amd,
+    /// The consoles the title runs as (Series S, Series X) and their presets.
+    Xbox,
+    /// The PS5 Pro's preset, the DualSense.
+    PlayStation,
+    /// What only a PC has: the window, the output's size, the sync.
+    Pc,
+}
+
+/// The marks' pictures, in [`Mark`]'s order: white on clear, 64 pixels high.
+/// NVIDIA, AMD, Xbox and PlayStation are the paths of Simple Icons 11.15.0
+/// (CC0, the same the launcher draws), the PC's ours; made into pictures by
+/// `src/menu/marcas/LEIA.md`.
+pub(crate) const MARKS: [&[u8]; 5] = [
+    include_bytes!("menu/marcas/marca-nvidia.png"),
+    include_bytes!("menu/marcas/marca-amd.png"),
+    include_bytes!("menu/marcas/marca-xbox.png"),
+    include_bytes!("menu/marcas/marca-ps.png"),
+    include_bytes!("menu/marcas/marca-pc.png"),
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
     pub name: String,
     pub icon: Icon,
+    /// FAVELA (13/12): the marks of whose options the tab has, drawn after
+    /// its name where there is room.
+    pub marks: Vec<Mark>,
 }
 
 /// One option of the chosen tab.
@@ -88,6 +121,8 @@ pub struct Line {
     /// A group's name over the lines below it (the mods' tab): drawn plain,
     /// never chosen.
     pub header: bool,
+    /// FAVELA (13/12): whose the option is, drawn after its label.
+    pub mark: Option<Mark>,
 }
 
 /// What the menu shows.
@@ -115,11 +150,42 @@ pub(crate) struct Hint {
     opacity: f32,
 }
 
+/// The small window of mods (FAVELA 2026-12-13, `larp_hle::settings`'s
+/// `compact`): a narrow panel at a side of the screen, over the game while
+/// it is played.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Compact {
+    pub title: String,
+    /// What is typed to look for, and how many of how many match.
+    pub search: String,
+    pub count: String,
+    pub lines: Vec<CompactLine>,
+    /// The chosen line (with none chosen while the game has the input).
+    pub at: usize,
+    /// At the right side (else the left).
+    pub right: bool,
+    /// The window takes the input now (else the game has it).
+    pub focused: bool,
+    /// The keys, and what the last mod did.
+    pub footer: String,
+    pub status: Option<(String, Tone)>,
+}
+
+/// A line of the small window: a mod, its value, its colour; or a group's name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactLine {
+    pub label: String,
+    pub value: String,
+    pub tone: Tone,
+    pub header: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Shown {
     Menu(Screen),
     Hint(Hint),
     Toast(Toast),
+    Compact(Compact),
 }
 
 /// The notice of an achievement unlocked ([`toast`]): a round badge, a line
@@ -136,6 +202,50 @@ pub(crate) struct Toast {
 /// overlay is told, which never takes it with a lock of its own.
 static SCREEN: Mutex<Option<(u64, Shown)>> = Mutex::new(None);
 static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Shows the small window `compact` from the next present on, unless the
+/// menu is shown (it is never covered).
+pub fn show_compact(compact: Compact) {
+    let mut slot = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(slot.as_ref(), Some((_, Shown::Menu(_)))) {
+        return;
+    }
+    let panel = plain_compact(&compact);
+    put(&mut slot, Shown::Compact(compact), panel);
+}
+
+/// The small window taken away, if it is what is shown.
+pub fn hide_compact() {
+    let mut slot = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(slot.as_ref(), Some((_, Shown::Compact(_)))) {
+        crate::overlay::hide();
+        *slot = None;
+    }
+}
+
+/// The small window as one of the layer's plain panels (where the look cannot be drawn).
+fn plain_compact(c: &Compact) -> Panel {
+    let span = |column: u16, text: &str, tone: Tone| Span { column, text: text.to_owned(), tone };
+    let row = |band: Band, spans: Vec<Span>| Row { band, spans };
+    let mut rows = vec![row(Band::Title, vec![span(1, &c.title, Tone::Heading), span(28, &c.count, Tone::Dim)])];
+    rows.push(row(Band::Plain, vec![span(1, &format!("> {}", c.search), Tone::Value)]));
+    let top = (c.at + 1).saturating_sub(PLAIN_LINES);
+    for slot in 0..PLAIN_LINES {
+        let spans = c.lines.get(top + slot).map_or_else(Vec::new, |line| {
+            if line.header {
+                return vec![span(1, &line.label, Tone::Heading)];
+            }
+            vec![span(2, &line.label, Tone::Text), span(30, &line.value, line.tone)]
+        });
+        rows.push(row(if c.focused && top + slot == c.at { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(row(Band::Rule, Vec::new()));
+    if let Some((status, tone)) = &c.status {
+        rows.push(row(Band::Plain, vec![span(1, status, *tone)]));
+    }
+    rows.push(row(Band::Plain, vec![span(1, &c.footer, Tone::Dim)]));
+    Panel { columns: 44, rows }
+}
 
 /// Shows `screen` from the next present on, in place of the one shown.
 pub fn show(screen: Screen) {
@@ -412,6 +522,53 @@ pub(crate) mod tests {
     }
 
     /// A screen of `n` lines with the cursor at `at`.
+    pub(crate) fn compact(right: bool) -> Compact {
+        let line = |label: &str, value: &str, tone: Tone, header: bool| CompactLine {
+            label: label.into(),
+            value: value.into(),
+            tone,
+            header,
+        };
+        Compact {
+            title: "FAVELA · Mods".into(),
+            search: "car".into(),
+            count: "7 / 59".into(),
+            lines: vec![
+                line("★ Favoritos", "", Tone::Heading, true),
+                line("Carro indestrutível", "Desligado", Tone::Now, false),
+                line("Consertar o veículo", "fazer", Tone::Now, false),
+                line("Veículo", "‹ banshee ›", Tone::Now, false),
+                line("Trocar o carro", "‹ rhino ›", Tone::Now, false),
+                line("Carro sem gravidade", "Ligado", Tone::Now, false),
+                line("Pulo do carro", "fazer", Tone::Now, false),
+                line("Desvirar o carro", "fazer", Tone::Now, false),
+            ],
+            at: 2,
+            right,
+            focused: true,
+            footer: "F4 fecha · Esc volta ao jogo · ↑↓ ←→ Enter".into(),
+            status: Some(("✓ Consertar o veículo: feito".into(), Tone::Now)),
+        }
+    }
+
+    #[test]
+    fn the_small_window_never_covers_the_menu() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        hide();
+        show_compact(compact(false));
+        assert!(matches!(SCREEN.lock().unwrap().as_ref(), Some((_, Shown::Compact(_)))));
+        show(screen(3, 1));
+        show_compact(compact(true));
+        assert!(matches!(SCREEN.lock().unwrap().as_ref(), Some((_, Shown::Menu(_)))), "the menu stays");
+        hide_compact();
+        assert!(SCREEN.lock().unwrap().is_some(), "hiding the window leaves the menu");
+        hide();
+        show_compact(compact(true));
+        hide_compact();
+        assert!(SCREEN.lock().unwrap().is_none());
+        assert!(plain_compact(&compact(false)).rows.len() > PLAIN_LINES);
+    }
+
     pub(crate) fn screen(n: usize, at: usize) -> Screen {
         let line = |i: usize| Line {
             label: format!("Geração de quadros {i}"),
@@ -422,6 +579,7 @@ pub(crate) mod tests {
             seal: "na hora".into(),
             tone: Tone::Now,
             header: false,
+            mark: None,
         };
         Screen {
             title: "Ajustes no jogo".into(),
@@ -439,7 +597,7 @@ pub(crate) mod tests {
                 ("Desempenho", Icon::Speed),
                 ("Tela e FPS", Icon::Screen),
             ]
-            .map(|(name, icon)| Tab { name: name.into(), icon })
+            .map(|(name, icon)| Tab { name: name.into(), icon, marks: Vec::new() })
             .into(),
             tab: 3,
             lines: (0..n).map(line).collect(),
@@ -460,6 +618,7 @@ pub(crate) mod tests {
             seal: String::new(),
             tone,
             header: false,
+            mark: None,
         };
         let ready = "Pronto.";
         let mut s = screen(0, 1);
@@ -491,6 +650,105 @@ pub(crate) mod tests {
         s.note = None;
         s.hints = "↑↓ mover    ✕ ligar ou fazer    □ desligar tudo    L1/R1 aba    ○ fechar".into();
         s
+    }
+
+    /// The NVIDIA e DLSS tab with the marks of whose each option is (13/12):
+    /// with DLSS, or with FSR (the mode, the sharpening and frame generation
+    /// follow the upscaler and the generator).
+    pub(crate) fn marks_screen(fsr: bool) -> Screen {
+        let up = if fsr { Mark::Amd } else { Mark::Nvidia };
+        let line = |label: &str, value: &str, mark: Option<Mark>| Line {
+            label: label.into(),
+            value: value.into(),
+            choosing: false,
+            about: String::new(),
+            status: String::new(),
+            seal: "na hora".into(),
+            tone: Tone::Now,
+            header: false,
+            mark,
+        };
+        let mut s = screen(0, 0);
+        s.title = "Ajustes no jogo".into();
+        for (tab, marks) in s.tabs.iter_mut().zip([
+            vec![],
+            vec![Mark::PlayStation, Mark::Xbox],
+            vec![],
+            vec![Mark::Nvidia, Mark::Amd],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![Mark::Xbox],
+            vec![Mark::Pc],
+        ]) {
+            tab.marks = marks;
+        }
+        s.tab = 3;
+        s.lines = vec![
+            line("Ampliação da imagem", if fsr { "FSR" } else { "DLSS" }, Some(up)),
+            line("Modo do DLSS / FSR", "qualidade", Some(up)),
+            line("Nitidez", "desligada", Some(up)),
+            line("Geração de quadros", "2x", Some(up)),
+            line("Gerador de quadros", if fsr { "FSR" } else { "DLSS" }, Some(up)),
+            line("DLSS 5", "desligado", Some(Mark::Nvidia)),
+            line("NVIDIA Reflex", "ligado + turbo", Some(Mark::Nvidia)),
+            line("Reflex 2 (Frame Warp)", "desligado", Some(Mark::Nvidia)),
+            line("AMD Anti-Lag 2", "desligado", Some(Mark::Amd)),
+            line("Console", "Xbox Series X", Some(Mark::Xbox)),
+            line("Modo de tela", "sem borda", Some(Mark::Pc)),
+            line("Exposição", "0,0 EV", None),
+        ];
+        s.at = 1;
+        s.note = None;
+        s.hints = "↑↓ mover    ←→ mudar (aplica sozinho)    L1/R1 aba    ○ fechar".into();
+        s
+    }
+
+    /// The Imagem tab with the graphics preset on top (13/12), as the F10 menu
+    /// has it: the launcher's names and the marks of the presets.
+    pub(crate) fn preset_screen() -> Screen {
+        let mut s = marks_screen(false);
+        let line = |label: &str, value: &str, mark: Option<Mark>, seal: &str| Line {
+            label: label.into(),
+            value: value.into(),
+            choosing: false,
+            about: String::new(),
+            status: String::new(),
+            seal: seal.into(),
+            tone: Tone::Now,
+            header: false,
+            mark,
+        };
+        s.tab = 4;
+        s.lines = vec![
+            Line {
+                about: "Xbox 360, Xbox One, Xbox Series S, Xbox Series X Médio, Xbox Series X Alto, PS5 Pro ou PC. Muda as opções de qualidade de uma vez; Personalizado quando alguma não bate.".into(),
+                tone: Tone::Later,
+                ..line("Predefinição gráfica", "Xbox Series X Alto", Some(Mark::Xbox), "na hora, refaz a imagem")
+            },
+            line("Exposição", "0,0 EV", None, "na hora"),
+            line("Gama", "padrão", None, "na hora"),
+            line("Escala de render (do jogo)", "padrão", None, "na hora, refaz a imagem"),
+            line("Antisserrilhado temporal", "padrão", None, "na hora, refaz a imagem"),
+            line("Desfoque de movimento", "padrão", None, "na hora, refaz a imagem"),
+        ];
+        s.at = 0;
+        s
+    }
+
+    #[test]
+    fn every_mark_is_a_white_picture_64_high() {
+        for (at, bytes) in MARKS.iter().enumerate() {
+            let p = look::png(bytes.to_vec()).unwrap_or_else(|| panic!("mark {at} is a picture"));
+            assert_eq!(p.size.1, 64, "mark {at}");
+            assert!(p.size.0 >= 32 && p.size.0 <= 320, "mark {at}: {:?}", p.size);
+            // White (premultiplied: each colour the alpha, but for the rounding of the edges) where it is drawn.
+            assert!(p.rgba.chunks_exact(4).all(|px| px[..3].iter().all(|c| c.abs_diff(px[3]) <= 3)), "mark {at} is not white");
+            assert!(p.rgba.chunks_exact(4).any(|px| px[3] == 255) && p.rgba.chunks_exact(4).any(|px| px[3] == 0), "mark {at}");
+        }
     }
 
     #[test]

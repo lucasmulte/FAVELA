@@ -180,6 +180,18 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        // FAVELA (lote do tradutor 13/12): the proof line of the translator's switches.
+        tracing::info!(
+            target: "larp_gpu::host",
+            fma_split = larp_shader::emit::fma_split_mode(),
+            fog_tile_bounds = larp_shader::emit::fog_tile_bounds(),
+            water_resolve = larp_shader::emit::water_resolve(),
+            shadow_pairs = larp_shader::emit::shadow_pairs(),
+            shader_opt = larp_shader::emit::shader_opt(),
+            "shader translator: unfused multiply-adds (LARP_FMA_SPLIT), fog tile bounds (LARP_FOG_TILE_BOUNDS), water resolve (LARP_WATER_RESOLVE), \
+             rounded min/max mips, SSR pre-passes wave-wide, f16 to nearest even without the bit path, \
+             mesh groups folded to one wave of 32"
+        );
         let mut hash = blake3::Hasher::new();
 //~ ray tracing
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {

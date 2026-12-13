@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 pub mod achievements;
 pub mod photo;
+pub mod preview;
 pub mod ambient;
 pub mod antilag;
 mod askwhy;
@@ -56,6 +57,8 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// FAVELA (13/12): the title's cinema bars and the window's told to DLSS frame generation (`LARP_FG_BARS`).
+mod bars;
 /// FAVELA (10/12): the swap chain on a queue of its own (`LARP_FG_PRESENT_QUEUE=1`).
 mod presentqueue;
 /// FAVELA: which DLSS models and presets the run takes (the launcher's DLSS manager).
@@ -128,6 +131,7 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+pub mod texjobs;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -135,7 +139,8 @@ mod texlevels;
 mod texture;
 mod titleviews;
 pub mod planes;
-mod prep;
+pub mod prep;
+pub mod prep_only;
 pub mod splash;
 mod stall;
 pub use stall::write_dump;
@@ -150,6 +155,8 @@ mod writers;
 
 pub use host::{HostCheck, adapter_memory_mb, check_host_device};
 pub use display_mode::{DisplayFrom, DisplayMode, ask_display_mode, display_mode_status};
+/// FAVELA: `LARP_UI_PLANE_4K` (`apps/larp` hooks): whether the title's 4K interface plane is on.
+pub use hudless::ui_plane_4k;
 pub use host::{alt_enter, on_close, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::title_wc_heap;
 pub use rt::{RtMode, ask as ask_host_ray_tracing, asked as host_ray_tracing, mode as host_ray_tracing_mode};

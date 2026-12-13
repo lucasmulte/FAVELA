@@ -708,7 +708,9 @@ fn live_names() -> &'static [Box<[u8]>] {
 /// look picked now.
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
-        return Some(LOOK_MARKERS[look_index(wanted())]);
+        let look = look_index(wanted());
+        note_look_shown(look);
+        return Some(LOOK_MARKERS[look]);
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
@@ -717,6 +719,37 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
         return None;
     }
     live_names().get(usize::try_from(number).ok()?).map(|name| &**name)
+}
+
+/// FAVELA (13/12): the look the live icons on screen were last told to show
+/// (an index of [`LOOKS`]; `u8::MAX` before the first), so that the log says
+/// each change: the proof that a hint already on screen (the HUD's help)
+/// follows the device the player picked up.
+static LOOK_SHOWN: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// The name of look `index` of [`LOOKS`], for the log.
+fn look_name(index: usize) -> &'static str {
+    match LOOKS.get(index) {
+        Some(None) => "Xbox (the title's own)",
+        Some(Some(Style::KeyCaps)) => "keyboard key caps",
+        Some(Some(Style::PlayStation)) => "PlayStation",
+        _ => "?",
+    }
+}
+
+/// The live icons were told to show look `index` ([`LOOK_SHOWN`]): said when
+/// it is another than the last. One atomic swap a frame for each icon shown.
+fn note_look_shown(index: usize) {
+    let code = u8::try_from(index).unwrap_or(u8::MAX - 1);
+    let before = LOOK_SHOWN.swap(code, Ordering::Relaxed);
+    if before != code {
+        tracing::info!(
+            look = look_name(index),
+            before = if before == u8::MAX { "none yet" } else { look_name(usize::from(before)) },
+            icon_lookups = ICON_LOOKUPS.load(Ordering::Relaxed),
+            "prompts: the icons on screen show another look now (live icons, the device in use)"
+        );
+    }
 }
 
 /// `ApplicationDomain.getDefinition` as it was.
@@ -1159,5 +1192,28 @@ mod tests {
             assert!(!holds_object(value(0, OUR_CLASS).as_ptr()));
             assert!(!holds_object(value(VALUE_OBJECT | 0x20, 0).as_ptr()));
         }
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::super::{LOOKS, Style};
+    use super::{LOOK_SHOWN, look_index, look_name, note_look_shown};
+
+    #[test]
+    fn each_look_has_a_name_and_the_change_is_kept() {
+        assert_eq!(LOOKS.len(), 3);
+        assert!(look_name(look_index(None)).starts_with("Xbox"));
+        assert_eq!(look_name(look_index(Some(Style::KeyCaps))), "keyboard key caps");
+        assert_eq!(look_name(look_index(Some(Style::PlayStation))), "PlayStation");
+        assert_eq!(look_name(99), "?");
+        let playstation = look_index(Some(Style::PlayStation));
+        note_look_shown(playstation);
+        assert_eq!(usize::from(LOOK_SHOWN.load(Ordering::Relaxed)), playstation);
+        let keys = look_index(Some(Style::KeyCaps));
+        note_look_shown(keys);
+        assert_eq!(usize::from(LOOK_SHOWN.load(Ordering::Relaxed)), keys);
     }
 }

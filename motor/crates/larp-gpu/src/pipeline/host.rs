@@ -575,6 +575,35 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// FAVELA: counts it in [`LIVE`] while it lives (only for the line of a device removal).
+    pub(crate) _live: Live,
+}
+
+/// FAVELA: host pipelines alive now, graphics (mesh among them) and compute: each
+/// [`HostPipeline`] is counted from its making to its drop ([`Live`]). Only read for the line
+/// of a device removal (`crate::host::fail`), beside the driver's shader memory they fill.
+static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// One count in [`LIVE`], held by a [`HostPipeline`].
+pub(crate) struct Live(usize);
+
+impl Live {
+    pub(crate) fn new(compute: bool) -> Live {
+        let at = usize::from(compute);
+        LIVE[at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Live(at)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE[self.0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Host pipelines alive now: graphics, compute ([`LIVE`]).
+pub(crate) fn live_counts() -> [u64; 2] {
+    LIVE.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -854,6 +883,7 @@ impl HostPipeline {
                 quad_stage: false,
                 group_base,
                 card_name: std::sync::OnceLock::new(),
+                _live: Live::new(true),
             });
         }
         let Some(g) = g else {
@@ -917,6 +947,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 group_base: None,
                 card_name: std::sync::OnceLock::new(),
+                _live: Live::new(false),
             });
         }
 
@@ -1046,6 +1077,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             group_base: None,
             card_name: std::sync::OnceLock::new(),
+            _live: Live::new(false),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

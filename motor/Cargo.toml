@@ -84,3 +84,12 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# FAVELA (13/12): the release build with fat LTO and one codegen unit
+# (`cargo build --profile fat -p larp --features external-tables`), in its
+# own folder, to measure against the thin-LTO release (larpcity-cpu-build
+# reports 25-30% less submission time from fat LTO + 1 CGU + PGO together).
+[profile.fat]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

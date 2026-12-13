@@ -219,20 +219,111 @@ impl Bools {
     /// table's order, so the same function. `memo` holds the nodes of `other` this
     /// made before. Every atom of `other` has a variable here.
     fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        self.import_bounded(other, x, memo, usize::MAX).unwrap_or(Bool::FALSE)
+    }
+
+    // Ported from larpcity/larp PR #5478 (GPL-3.0-or-later): per-call node budgets for
+    // the reordered table, and lookups that make no node. Adapted for FAVELA to this
+    // table's maps and its own limit and deadline.
+
+    /// Bounded [`Self::import`]: `None` if building `x` would grow the nodes past `limit`,
+    /// without setting `overflow` (unless the table's own limit is reached) or putting
+    /// partial results in `memo`.
+    fn import_bounded(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>, limit: usize) -> Option<Bool> {
         if x == Bool::TRUE || x == Bool::FALSE {
-            return x;
+            return Some(x);
         }
         if let Some(&r) = memo.get(&x) {
-            return r;
+            return Some(r);
         }
         let (v, lo, hi) = other.nodes[x.0 as usize];
-        let lo = self.import(other, lo, memo);
-        let hi = self.import(other, hi, memo);
+        let lo = self.import_bounded(other, lo, memo, limit)?;
+        let hi = self.import_bounded(other, hi, memo, limit)?;
         let var = self.ids[&other.atoms[v as usize]];
-        let var = self.mk(var, Bool::FALSE, Bool::TRUE);
-        let r = self.ite(var, hi, lo);
+        let var = self.mk_bounded(var, Bool::FALSE, Bool::TRUE, limit)?;
+        let r = self.ite_bounded(var, hi, lo, limit)?;
         memo.insert(x, r);
-        r
+        Some(r)
+    }
+
+    /// The number of nodes reachable from `b` but the constants (stopping at nodes where
+    /// `is_cached` holds), at most `cap`.
+    pub(crate) fn uncached_ops(&self, b: Bool, cap: usize, mut is_cached: impl FnMut(Bool) -> bool) -> usize {
+        if cap == 0 || b == Bool::FALSE || b == Bool::TRUE || is_cached(b) {
+            return 0;
+        }
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        let mut count = 0usize;
+        while let Some(cur) = stack.pop() {
+            if cur == Bool::FALSE || cur == Bool::TRUE || is_cached(cur) || !seen.insert(cur) {
+                continue;
+            }
+            count += 1;
+            if count >= cap {
+                return cap;
+            }
+            let (v, lo, hi) = self.nodes[cur.0 as usize];
+            if v != TERMINAL {
+                stack.push(lo);
+                stack.push(hi);
+            }
+        }
+        count
+    }
+
+    /// The node `(v, lo, hi)` if the table has it, making none.
+    fn lookup_mk(&self, v: u32, lo: Bool, hi: Bool) -> Option<Bool> {
+        if lo == hi {
+            return Some(lo);
+        }
+        self.unique.get(&(v, lo, hi)).copied()
+    }
+
+    /// The node of `!b` if the table already has it (looked for within 256 nodes),
+    /// making none.
+    pub(crate) fn lookup_not(&self, b: Bool) -> Option<Bool> {
+        fn go(s: &Bools, b: Bool, memo: &mut Map<Bool, Bool>, budget: &mut usize) -> Option<Bool> {
+            if b == Bool::FALSE {
+                return Some(Bool::TRUE);
+            }
+            if b == Bool::TRUE {
+                return Some(Bool::FALSE);
+            }
+            if let Some(&r) = memo.get(&b) {
+                return Some(r);
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            let nlo = go(s, lo, memo, budget)?;
+            let nhi = go(s, hi, memo, budget)?;
+            let r = s.lookup_mk(v, nlo, nhi)?;
+            memo.insert(b, r);
+            Some(r)
+        }
+        let mut budget = 256usize;
+        go(self, b, &mut Map::default(), &mut budget)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_new() -> Self {
+        Bools::new()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_atom(&mut self, atom: Atom, born: usize) -> Bool {
+        self.atom(atom, born)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        self.ite(f, g, h)
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -275,11 +366,15 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        self.mk_bounded(v, lo, hi, usize::MAX).unwrap_or(Bool::FALSE)
+    }
+
+    fn mk_bounded(&mut self, v: u32, lo: Bool, hi: Bool, budget: usize) -> Option<Bool> {
         if lo == hi {
-            return lo;
+            return Some(lo);
         }
         if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+            return Some(b);
         }
 //~ ray tracing
         if self.nodes.len() >= self.limit || self.past_deadline(self.nodes.len()) {
@@ -288,12 +383,16 @@ impl Bools {
 //~ end
             // The caller fails once it sees `overflow`.
             self.overflow = true;
-            return Bool::FALSE;
+            return None;
+        }
+        if self.nodes.len() >= budget {
+            // (the call's own budget, larpcity/larp #5478: no `overflow`)
+            return None;
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
         self.unique.insert((v, lo, hi), b);
-        b
+        Some(b)
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -305,24 +404,28 @@ impl Bools {
     }
 
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        self.ite_bounded(f, g, h, usize::MAX).unwrap_or(Bool::FALSE)
+    }
+
+    fn ite_bounded(&mut self, f: Bool, g: Bool, h: Bool, budget: usize) -> Option<Bool> {
         if f == Bool::TRUE || g == h {
-            return g;
+            return Some(g);
         }
         if f == Bool::FALSE {
-            return h;
+            return Some(h);
         }
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
-            return f;
+            return Some(f);
         }
         if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+            return Some(r);
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
-        let lo = self.ite(f0, g0, h0);
-        let hi = self.ite(f1, g1, h1);
-        let r = self.mk(v, lo, hi);
+        let lo = self.ite_bounded(f0, g0, h0, budget)?;
+        let hi = self.ite_bounded(f1, g1, h1, budget)?;
+        let r = self.mk_bounded(v, lo, hi, budget)?;
 //~ ray tracing
         // (a memo of more results than it may keep starts anew: it only saves work, the nodes
         // are the same; and work that makes no node still looks at the deadline)
@@ -336,7 +439,7 @@ impl Bools {
 //~ was
 //        self.memo.insert((f, g, h), r);
 //~ end
-        r
+        Some(r)
     }
 
     pub(crate) fn and(&mut self, a: Bool, b: Bool) -> Bool {
@@ -624,6 +727,10 @@ pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
     from: Map<Bool, Bool>,
+    /// Nodes of `of` whose reordered BDD went past the call's node budget, by the budget
+    /// tried: a call again with no larger budget gives up at once, making no node and
+    /// setting no `overflow` (larpcity/larp #5478).
+    rejected: Map<Bool, usize>,
     /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
     /// this one imported back into it.
     back: Option<(Bools, Map<Bool, Bool>)>,
@@ -635,14 +742,36 @@ impl Reordered {
         Reordered {
             b: of.reversed(),
             from: Map::default(),
+            rejected: Map::default(),
             back: None,
         }
     }
 
-    /// `x`, a node of `of` (the table this was made for), as a node here; `None` once
-    /// this table is full.
+    /// `x`, a node of `of` (the table this was made for), as a node here; `None` if
+    /// importing `x` goes past its node budget (four times its nodes in `of`, at least 64)
+    /// or once this table is full.
     pub(crate) fn import(&mut self, of: &Bools, x: Bool) -> Option<Bool> {
-        let r = self.b.import(of, x, &mut self.from);
+        if x == Bool::TRUE || x == Bool::FALSE {
+            return Some(x);
+        }
+        if let Some(&r) = self.from.get(&x) {
+            return Some(r);
+        }
+        if self.b.overflowed() {
+            return None;
+        }
+        let orig_nodes = of.uncached_ops(x, 512, |_| false);
+        let budget = 64usize.max(orig_nodes.saturating_mul(4));
+        if self.rejected.get(&x).is_some_and(|&tried| budget <= tried) {
+            return None;
+        }
+        let limit = self.b.nodes.len().saturating_add(budget);
+        let Some(r) = self.b.import_bounded(of, x, &mut self.from, limit) else {
+            if !self.b.overflowed() {
+                self.rejected.insert(x, budget);
+            }
+            return None;
+        };
         if self.b.overflowed() {
             return None;
         }
@@ -661,6 +790,11 @@ impl Reordered {
     /// [`Bools::node`] of a node of this table.
     pub(crate) fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         self.b.node(b)
+    }
+
+    /// [`Bools::uncached_ops`] of a node of this table.
+    pub(crate) fn uncached_ops(&self, b: Bool, cap: usize, is_cached: impl FnMut(Bool) -> bool) -> usize {
+        self.b.uncached_ops(b, cap, is_cached)
     }
 }
 

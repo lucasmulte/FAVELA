@@ -301,6 +301,7 @@ pub extern "system" fn CreateWindowExW(
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
     let (style, show) = held_back(parent, style);
+    let ex_style = quiet_ex_style(parent, ex_style);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -309,6 +310,7 @@ pub extern "system" fn CreateWindowExW(
     };
     hook(hwnd);
     game_icon(hwnd, parent);
+    quiet_window(hwnd, parent);
     behind_splash(hwnd, parent, show);
     hwnd
 }
@@ -330,6 +332,7 @@ pub extern "system" fn CreateWindowExA(
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
     let (style, show) = held_back(parent, style);
+    let ex_style = quiet_ex_style(parent, ex_style);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -338,6 +341,7 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     game_icon(hwnd, parent);
+    quiet_window(hwnd, parent);
     behind_splash(hwnd, parent, show);
     hwnd
 }
@@ -346,8 +350,39 @@ pub extern "system" fn CreateWindowExA(
 /// covers the game (`larp_gpu::splash`), and whether [`behind_splash`] is to
 /// show it: one made visible would be seen before it is hidden.
 fn held_back(parent: HWND, style: u32) -> (u32, bool) {
-    let show = parent.is_null() && style & wm::WS_VISIBLE != 0 && larp_gpu::splash::covering();
+    let hidden = larp_gpu::splash::covering() || larp_gpu::prep_only::on();
+    let show = parent.is_null() && style & wm::WS_VISIBLE != 0 && hidden;
     (if show { style & !wm::WS_VISIBLE } else { style }, show)
+}
+
+/// FAVELA: the extended style of a top-level window of the title's in the launcher's
+/// preparation of the shaders (`larp_gpu::prep_only`): a tool window (no taskbar button, not
+/// in Alt+Tab) that is never activated. Unchanged otherwise.
+fn quiet_ex_style(parent: HWND, ex_style: u32) -> u32 {
+    if parent.is_null() && larp_gpu::prep_only::on() { prep_only_ex_style(ex_style) } else { ex_style }
+}
+
+/// [`quiet_ex_style`]'s change, pure.
+fn prep_only_ex_style(ex_style: u32) -> u32 {
+    (ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE) & !wm::WS_EX_APPWINDOW
+}
+
+/// FAVELA: in the launcher's preparation of the shaders, the title's new top-level window is
+/// cloaked by the window manager before it is shown: never drawn, as visible as before to the
+/// title, the swap chain and the start screen's press.
+fn quiet_window(hwnd: HWND, parent: HWND) {
+    if hwnd.is_null() || !parent.is_null() || !larp_gpu::prep_only::on() {
+        return;
+    }
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let on: i32 = 1;
+    // SAFETY: a window this thread just created, and a BOOL of its size.
+    let result = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as _, (&raw const on).cast(), 4) };
+    if result < 0 {
+        tracing::warn!(target: "larp_gpu::host", result = format_args!("{result:#010x}"), "prep-only: the title's window was not cloaked");
+    } else {
+        tracing::info!(target: "larp_gpu::host", "prep-only: the title's window is cloaked and never activated");
+    }
 }
 
 /// Hides the title's new window behind the splash screen, if there is one.
@@ -357,8 +392,10 @@ fn behind_splash(hwnd: HWND, parent: HWND, show: bool) {
     }
     larp_gpu::splash::hide(hwnd as isize);
     if show {
+        // (Never activated in the launcher's preparation of the shaders.)
+        let how = if larp_gpu::prep_only::on() { wm::SW_SHOWNOACTIVATE } else { wm::SW_SHOW };
         // SAFETY: the window this thread just created.
-        unsafe { wm::ShowWindow(hwnd, wm::SW_SHOW) };
+        unsafe { wm::ShowWindow(hwnd, how) };
     }
 }
 
@@ -492,6 +529,17 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // FAVELA: in the launcher's preparation of the shaders the window is never activated: not
+    // by a click (a cloaked window gets none anyway), nor by a show or a move of the title's.
+    if larp_gpu::prep_only::on() {
+        if message == wm::WM_MOUSEACTIVATE {
+            return wm::MA_NOACTIVATE as LRESULT;
+        }
+        if message == wm::WM_WINDOWPOSCHANGING && lparam != 0 {
+            // SAFETY: the system's WINDOWPOS for this message, ours to change before it is used.
+            unsafe { (*(lparam as *mut wm::WINDOWPOS)).flags |= wm::SWP_NOACTIVATE };
+        }
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -678,5 +726,23 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod prep_only_tests {
+    use super::*;
+
+    /// FAVELA: the title's window in the launcher's preparation of the shaders: a tool window
+    /// (no taskbar button, not in Alt+Tab), never activated, whatever the title asked for.
+    #[test]
+    fn the_preparations_window_has_no_button_and_is_never_activated() {
+        let ex = prep_only_ex_style(wm::WS_EX_APPWINDOW | wm::WS_EX_WINDOWEDGE);
+        assert_eq!(ex & wm::WS_EX_APPWINDOW, 0);
+        assert_ne!(ex & wm::WS_EX_TOOLWINDOW, 0);
+        assert_ne!(ex & wm::WS_EX_NOACTIVATE, 0);
+        assert_ne!(ex & wm::WS_EX_WINDOWEDGE, 0, "the rest as the title asked");
+        // Outside the mode (these tests never set it) nothing changes.
+        assert_eq!(quiet_ex_style(std::ptr::null_mut(), wm::WS_EX_APPWINDOW), wm::WS_EX_APPWINDOW);
     }
 }

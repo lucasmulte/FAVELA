@@ -79,16 +79,22 @@ pub struct Options {
     /// not kept: something stands in for it, and the photo is asked again for
     /// a later frame (see the module's notes).
     pub needs_game: bool,
+    /// FAVELA (13/12, the launcher's previews): written as a PNG, not a JPEG
+    /// (`quality` unused): every pixel as it was, for the previews' crops.
+    pub png: bool,
 }
 
 impl Options {
     /// The photo of a save: 480 wide, quality 85, its folder trimmed to the
     /// newest; a new one replaces one still waiting; taken again while the
     /// frame shows no picture of the game.
-    pub const SAVE: Options = Options { full_size: false, trimmed: true, replaces: true, quality: 85, of: "the save", needs_game: true };
+    pub const SAVE: Options = Options { full_size: false, trimmed: true, replaces: true, quality: 85, of: "the save", needs_game: true, png: false };
     /// A photo the title takes: the whole picture, quality 92, never removed;
     /// each one asked for is taken, of whatever frame comes.
-    pub const GALLERY: Options = Options { full_size: true, trimmed: false, replaces: false, quality: 92, of: "the game", needs_game: false };
+    pub const GALLERY: Options = Options { full_size: true, trimmed: false, replaces: false, quality: 92, of: "the game", needs_game: false, png: false };
+    /// A preview of an option (`larp_hle::preview_capture`): the whole picture
+    /// as a PNG, never removed, of whatever frame comes.
+    pub const PREVIEW: Options = Options { full_size: true, trimmed: false, replaces: false, quality: 100, of: "a preview", needs_game: false, png: true };
 }
 
 /// The one line of JSON kept beside a photo, made when the photo's size
@@ -431,10 +437,36 @@ fn picture_of(rows: &[u8], pitch: usize, width: u32, height: u32, kind: Pixels, 
     Some((rgb, out_w, out_h))
 }
 
-/// `rgb` (`width` by `height`) as the JPEG of a photo made as `options` say.
+/// `rgb` (`width` by `height`) as the JPEG of a photo made as `options` say
+/// (a PNG for [`Options::png`]).
 fn encode(rgb: &[u8], width: u32, height: u32, options: &Options) -> Option<Made> {
+    if options.png {
+        let png = png_of(rgb, width, height);
+        return (!png.is_empty()).then_some((png, width, height));
+    }
     let jpeg = jpeg::encode(rgb, width, height, options.quality);
     (!jpeg.is_empty()).then_some((jpeg, width, height))
+}
+
+/// `rgb` (8-bit, `width` by `height`) as a PNG; empty if it could not be made.
+pub fn png_of(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let written = encoder.write_header().and_then(|mut w| w.write_image_data(rgb));
+        if written.is_err() {
+            return Vec::new();
+        }
+    }
+    out
+}
+
+/// `rgb` (8-bit, `width` by `height`) as a JPEG of `quality` (1 to 100).
+pub fn jpeg_of(rgb: &[u8], width: u32, height: u32, quality: u32) -> Vec<u8> {
+    jpeg::encode(rgb, width, height, quality)
 }
 
 /// `rows` (`pitch` bytes apart, `width` by `height` pixels of `kind`) as 8-bit

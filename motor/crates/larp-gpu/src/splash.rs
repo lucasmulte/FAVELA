@@ -242,7 +242,8 @@ fn ready_at() -> Option<Instant> {
 }
 
 fn on() -> bool {
-    std::env::var_os("LARP_SPLASH").is_none_or(|v| v != "0")
+    // FAVELA: none in the launcher's preparation of the shaders (`crate::prep_only`): nothing is shown.
+    std::env::var_os("LARP_SPLASH").is_none_or(|v| v != "0") && !crate::prep_only::on()
 }
 
 /// Opens the screen, on a thread of its own. From its return the title's
@@ -375,7 +376,8 @@ fn cloak(window: isize, on: bool) -> bool {
 /// `made` of `of` listed pipelines are made (called a few times a second while
 /// the title is held). True if the screen shows it.
 pub(crate) fn count(made: u64, of: u64) -> bool {
-    if !covering() {
+    // (In the launcher's preparation there is no screen, but the count is its status file's.)
+    if !covering() && !crate::prep_only::on() {
         return false;
     }
     MADE.store(made, Ordering::Relaxed);
@@ -469,6 +471,11 @@ pub(crate) fn total_now() -> u64 {
     TOTAL.load(Ordering::Relaxed)
 }
 
+/// What of it is made now.
+pub(crate) fn made_now() -> u64 {
+    MADE.load(Ordering::Relaxed)
+}
+
 /// The detour of the title's render phases is called, before the title
 /// creates them: on an opening of two parts the screen comes back over the
 /// game's windows now, counting (`crate::prep::phases_begin`). Whether it
@@ -488,6 +495,16 @@ pub(crate) fn second_batch_counting() -> bool {
 /// screen has that part's count now, coming back over the game's windows
 /// if it is not up already. Whether it shows it.
 pub(crate) fn second_batch(queued: u64) -> bool {
+    // The launcher's preparation (`crate::prep_only`): no screen, but the second part's count.
+    if crate::prep_only::on() {
+        if !matches!(crate::prep::stage(), crate::prep::Stage::Part2 { .. }) {
+            return false;
+        }
+        MADE.store(0, Ordering::Relaxed);
+        TOTAL.store(queued, Ordering::Relaxed);
+        crate::prep::on(crate::prep::Event::PhasesCounted(queued));
+        return true;
+    }
     if !on() {
         return false;
     }
@@ -748,6 +765,9 @@ struct View {
     /// this opening loads (`crate::prep::note_line`); none once the title
     /// has its input.
     note: Option<String>,
+    /// The button of the limit on the processor (`crate::prep::cpu_limit`,
+    /// [`cpu_button`]); none once the title has its input.
+    cpu: Option<String>,
 }
 
 /// The screen's bar.
@@ -785,7 +805,43 @@ fn view(opened: Instant) -> View {
             None => larp_core::i18n::text(key).into(),
         })
     };
-    View { said: larp_core::i18n::text(key), count, bar, times, skip, note }
+    let cpu = (!ready).then(|| says_cpu(crate::prep::cpu_limit()));
+    View { said: larp_core::i18n::text(key), count, bar, times, skip, note, cpu }
+}
+
+/// The button's text at `pct` percent: discreet, with the arrows that change it.
+fn says_cpu(pct: u8) -> String {
+    format!("‹ {} ›", larp_core::i18n::format("splash.cpu", &[&pct]))
+}
+
+/// FAVELA (13/12): where the button of the limit on the processor is on a
+/// `width` by `height` screen (left, top, right, bottom): the right of the
+/// note's line, 300 to 448 wide and 382 to 402 high in its square of
+/// `screen::BASE`, inside the band painted again ([`band`]). A press there
+/// (or the right arrow, or C) takes the next of `crate::prep::CPU_LIMITS`;
+/// the left arrow, the one before.
+fn cpu_button(width: i32, height: i32) -> [i32; 4] {
+    let unit = width.min(height) as f32 / screen::BASE;
+    let (ox, oy) = ((width as f32 - screen::BASE * unit) * 0.5, (height as f32 - screen::BASE * unit) * 0.5);
+    [
+        (ox + 300.0 * unit).floor() as i32,
+        (oy + 382.0 * unit).floor() as i32,
+        (ox + 448.0 * unit).ceil() as i32,
+        (oy + 402.0 * unit).ceil() as i32,
+    ]
+}
+
+/// Whether the point (`x`, `y`) of a `width` by `height` screen is on the button.
+fn on_cpu_button(x: i32, y: i32, width: i32, height: i32) -> bool {
+    let [l, t, r, b] = cpu_button(width, height);
+    x >= l && x < r && y >= t && y < b
+}
+
+/// The user changes the limit from the screen: `up`, the next; else the one before.
+fn cpu_press(up: bool) {
+    let next = crate::prep::cpu_limit_next(crate::prep::cpu_limit(), up);
+    tracing::info!(target: "larp_gpu::host", "splash: the user chose a cpu limit of {next}% for the preparation");
+    crate::prep::choose_cpu_limit(next);
 }
 
 /// What the screen says Esc does (an i18n key): a short press puts it in
@@ -2002,6 +2058,23 @@ mod screen {
 
     /// `f`, and the end of the screen if it panics (nothing may unwind into
     /// the system; the thread's end shows the game).
+    /// Whether (`x`, `y`) is on the button of the limit on the processor (`screen`: in the
+    /// screen's coordinates, else the window's), while the title waits for its pipelines.
+    fn cpu_button_at(hwnd: HWND, x: i32, y: i32, screen: bool) -> bool {
+        if super::ready_at().is_some() {
+            return false;
+        }
+        let mut client = RECT::default();
+        let mut at = windows::Win32::Foundation::POINT { x, y };
+        // SAFETY: plain queries of our own window.
+        unsafe {
+            if GetClientRect(hwnd, &mut client).is_err() || (screen && !ScreenToClient(hwnd, &mut at).as_bool()) {
+                return false;
+            }
+        }
+        super::on_cpu_button(at.x, at.y, client.right - client.left, client.bottom - client.top)
+    }
+
     fn guarded(f: impl FnOnce()) -> LRESULT {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
             // SAFETY: ends this thread's message loop.
@@ -2021,11 +2094,33 @@ mod screen {
                 }),
                 WM_PAINT => guarded(|| paint(hwnd)),
                 WM_ERASEBKGND => LRESULT(1),
-                // Dragged by any point in the first part; not over the game's window.
-                WM_NCHITTEST => LRESULT(super::hit_test(super::PART.load(Ordering::Relaxed)) as isize),
+                // Dragged by any point in the first part; not over the game's window, nor over
+                // the button of the limit on the processor (FAVELA 13/12).
+                WM_NCHITTEST => {
+                    let (x, y) = ((lparam.0 & 0xffff) as i16 as i32, ((lparam.0 >> 16) & 0xffff) as i16 as i32);
+                    if cpu_button_at(hwnd, x, y, true) {
+                        LRESULT(HTCLIENT as isize)
+                    } else {
+                        LRESULT(super::hit_test(super::PART.load(Ordering::Relaxed)) as isize)
+                    }
+                }
                 WM_SETCURSOR => {
-                    let _ = SetCursor(LoadCursorW(None, IDC_APPSTARTING).ok());
+                    let mut at = windows::Win32::Foundation::POINT::default();
+                    let over = GetCursorPos(&mut at).is_ok() && cpu_button_at(hwnd, at.x, at.y, true);
+                    let _ = SetCursor(LoadCursorW(None, if over { IDC_HAND } else { IDC_APPSTARTING }).ok());
                     LRESULT(1)
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = ((lparam.0 & 0xffff) as i16 as i32, ((lparam.0 >> 16) & 0xffff) as i16 as i32);
+                    if cpu_button_at(hwnd, x, y, false) {
+                        guarded(|| super::cpu_press(true))
+                    } else {
+                        DefWindowProcW(hwnd, message, wparam, lparam)
+                    }
+                }
+                // The arrows and C change the limit while the screen has the keyboard.
+                WM_KEYDOWN if super::ready_at().is_none() && matches!(wparam.0, 0x25 | 0x27 | 0x43) => {
+                    guarded(|| super::cpu_press(wparam.0 != 0x25))
                 }
                 WM_CLOSE => {
                     // Its X (the taskbar's) or Alt+F4 closes the game as the
@@ -2377,7 +2472,15 @@ mod screen {
             RECT { left: l as i32, top: t as i32, right: rr as i32, bottom: bb as i32 }
         };
         if let Some(note) = &view.note {
-            text(dc, frame.fonts.small, tint::DIM, note, line(392.0, 10.0), DT_LEFT | DT_END_ELLIPSIS);
+            let mut room = line(392.0, 10.0);
+            if view.cpu.is_some() {
+                room.right = super::cpu_button(w, h)[0] - (6.0 * unit) as i32;
+            }
+            text(dc, frame.fonts.small, tint::DIM, note, room, DT_LEFT | DT_END_ELLIPSIS);
+        }
+        if let Some(cpu) = &view.cpu {
+            let at_100 = crate::prep::cpu_limit() >= 100;
+            text(dc, frame.fonts.small, if at_100 { tint::DIM } else { tint::COUNT }, cpu, line(392.0, 10.0), DT_RIGHT);
         }
         text(dc, frame.fonts.title, tint::TEXT, view.said, line(414.0, 12.0), DT_LEFT | DT_END_ELLIPSIS);
         text(dc, frame.fonts.count, tint::COUNT, &view.count, line(414.0, 12.0), DT_RIGHT);
@@ -2888,6 +2991,7 @@ mod tests {
             times: times.map(Into::into),
             skip: Some("Esc: seguir sem esperar"),
             note: None,
+            cpu: None,
         }
     }
 
@@ -3211,4 +3315,19 @@ mod tests {
         assert_eq!(cloaked(game), 0);
         let _ = unsafe { DestroyWindow(game) };
     }
+
+    /// FAVELA 13/12: the button of the limit on the processor is inside the band painted
+    /// again, right of the note, at any size; a point on it is on it, one left of it is not.
+    #[test]
+    fn the_cpu_button_is_in_the_band() {
+        for (w, h) in [(480, 480), (720, 720), (1920, 1080), (960, 960)] {
+            let [l, t, r, b] = super::cpu_button(w, h);
+            let [bl, bt, br, bb] = super::band(w, h);
+            assert!(l >= bl && t >= bt && r <= br && b <= bb, "{w}x{h}");
+            assert!(super::on_cpu_button((l + r) / 2, (t + b) / 2, w, h));
+            assert!(!super::on_cpu_button(l - 1, (t + b) / 2, w, h));
+        }
+        assert_eq!(super::says_cpu(50).contains("50"), true);
+    }
+
 }

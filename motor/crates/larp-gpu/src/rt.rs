@@ -1057,6 +1057,9 @@ struct Structure {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// A bottom level whose standing build has a geometry [`geometry_sanitize`] built empty for
+    /// a NaN or Inf transform ([`Job::cleared`]): an update of it is a full build.
+    cleared: bool,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -2341,6 +2344,11 @@ struct Job {
     /// `rt_bvh_record_copy`), before it hands the record to the call, in memory of the
     /// coherent heap no object holds; nothing on the GPU but the builder reads it.
     transforms: Vec<(usize, u64, [u32; 12])>,
+    /// Bottom level: a geometry [`geometry_sanitize`] built empty for a NaN or Inf transform.
+    /// Its counts are not those of the build an update would stand on, which D3D12 needs to
+    /// match: an update with one, or of a structure built with one ([`Structure::cleared`]), is
+    /// a full build (larpcity/larp#6551 relies on #5464's update check for this).
+    cleared: bool,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
     /// Top level: its instance array's range ([`instance_array`]).
@@ -2580,7 +2588,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
-        let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (from_gpu, top, holds, cleared) = (from.gpu, from.top, from.holds.clone(), from.cleared);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2673,6 +2681,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 span,
                 top,
                 updatable,
+                cleared,
                 holds,
                 range,
                 ranges,
@@ -2722,6 +2731,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         decodes: Vec::new(),
         positions: Vec::new(),
         transforms: Vec::new(),
+        cleared: false,
         instances: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
@@ -2765,7 +2775,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     }
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        match geometry(at + i * 56, &mut copies, &mut job.cleared) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -2892,6 +2902,160 @@ struct Described {
     swap: bool,
 }
 
+/// The 56 bytes of a console triangle geometry description, as read ([`describe`]).
+#[derive(Clone, Copy)]
+struct RawGeometry {
+    kind: u32,
+    flags: u32,
+    transform: u64,
+    index_format: u32,
+    vertex_format: u32,
+    indices: u32,
+    vertices: u32,
+    ib: u64,
+    vb: u64,
+    stride_word: u64,
+}
+
+/// `LARP_RT_GEOMETRY_SANITIZE` (on unless `0`/`off`): a degenerate triangle geometry (no
+/// vertices, or fewer than three indices or vertices) is built as an empty geometry with null
+/// buffers and zero counts, a non-indexed one carries `IndexCount = 0` and its vertices and
+/// indices are rounded down to whole triangles ([`describe_raw`]), and a geometry whose
+/// transform holds NaN or Inf is built empty ([`geometry`]): D3D12 leaves a build undefined
+/// for each of those. Off: [`describe_raw_unsanitized`], the description as it was before.
+/// Port of larpcity/larp#6551 (s3lverd), GPL-3.0.
+fn geometry_sanitize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // On when unset; else as the switch words say.
+        let on = std::env::var_os("LARP_RT_GEOMETRY_SANITIZE").is_none()
+            || larp_core::switch::on("LARP_RT_GEOMETRY_SANITIZE");
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            "host ray tracing: degenerate geometries and non-finite transforms built empty (LARP_RT_GEOMETRY_SANITIZE)"
+        );
+        on
+    })
+}
+
+/// Whether all 12 floats of a row-major 3x4 geometry transform are finite.
+fn transform_finite(words: &[u32; 12]) -> bool {
+    words.iter().all(|&w| f32::from_bits(w).is_finite())
+}
+
+/// Whether an update keeps the counts of the build it stands on as far as [`geometry_sanitize`]
+/// goes: not when the update (`job`) or that build (`standing`) has a geometry built empty for a
+/// NaN or Inf transform ([`Job::cleared`]); such an update is a full build. Both are `false`
+/// with the switch off.
+fn update_keeps_counts(job: bool, standing: bool) -> bool {
+    !job && !standing
+}
+
+/// Makes a triangle geometry description a valid empty geometry (its `Flags` and
+/// `VertexFormat` kept), so D3D12 prebuilds and builds never see null/count/format mismatches
+/// or non-finite transforms.
+fn clear_geometry(desc: &mut D3D12_RAYTRACING_GEOMETRY_DESC) {
+    if desc.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+        return;
+    }
+    // SAFETY: `desc.Type` was just checked to be triangles.
+    let t = unsafe { &mut desc.Anonymous.Triangles };
+    t.Transform3x4 = 0;
+    t.IndexFormat = DXGI_FORMAT_UNKNOWN;
+    t.IndexCount = 0;
+    t.VertexCount = 0;
+    t.IndexBuffer = 0;
+    t.VertexBuffer.StartAddress = 0;
+    t.VertexBuffer.StrideInBytes = 0;
+}
+
+/// `raw` in host form ([`describe`]), [`geometry_sanitize`] on. Degenerate geometries (no
+/// vertices, indexed with fewer than 3 indices, or non-indexed with fewer than 3 vertices)
+/// become an empty triangle geometry with null buffers, `DXGI_FORMAT_UNKNOWN` index format and
+/// zero counts and stride; the others' triangle counts are rounded down to multiples of 3, and
+/// a non-indexed one always has `IndexCount = 0`.
+fn describe_raw(raw: RawGeometry, stand_in: u64) -> Result<Described, Refusal> {
+    if raw.kind != 0 {
+        return Err(Refusal::Procedural);
+    }
+    // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
+    // index buffer's triangles.
+    let stride = raw.stride_word & 0x7FFF;
+    let swap = raw.stride_word & 0x8000 != 0;
+    let comp = component(raw.vertex_format).ok_or(Refusal::VertexFormat)?;
+    let (index_host, count_host, vertices_host, empty) = match raw.index_format {
+        0 => {
+            let v = raw.vertices / 3 * 3;
+            (DXGI_FORMAT_UNKNOWN, 0, v, v == 0)
+        }
+        57 | 42 => {
+            let c = raw.indices / 3 * 3;
+            (DXGI_FORMAT(raw.index_format as i32), c, raw.vertices, raw.vertices == 0 || c == 0)
+        }
+        53 => {
+            let c = raw.indices / 3 * 3;
+            (DXGI_FORMAT_R16_UINT, c, raw.vertices, raw.vertices == 0 || c == 0)
+        }
+        _ => return Err(Refusal::IndexFormat),
+    };
+    if !empty && !stride.is_multiple_of(comp) {
+        return Err(Refusal::Alignment);
+    }
+    // What the build reads: the decoded positions of format 16, else the title's vertices.
+    let (vertex_host, stride_host) = if raw.vertex_format == 16 {
+        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
+    } else {
+        (DXGI_FORMAT(raw.vertex_format as i32), stride)
+    };
+    let present = |yes: bool| if yes { stand_in } else { 0 };
+    let mut desc = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(raw.flags as i32 & 3),
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: present(!empty && raw.transform != 0),
+                IndexFormat: index_host,
+                VertexFormat: vertex_host,
+                IndexCount: count_host,
+                VertexCount: vertices_host,
+                IndexBuffer: present(!empty && raw.index_format != 0),
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: present(!empty),
+                    StrideInBytes: stride_host,
+                },
+            },
+        },
+    };
+    if empty {
+        clear_geometry(&mut desc);
+        return Ok(Described {
+            desc,
+            index_format: 0,
+            vertex_format: raw.vertex_format,
+            transform: 0,
+            indices: 0,
+            vertices: 0,
+            ib: 0,
+            vb: 0,
+            stride: 0,
+            swap: false,
+        });
+    }
+    Ok(Described {
+        desc,
+        index_format: raw.index_format,
+        vertex_format: raw.vertex_format,
+        transform: raw.transform,
+        indices: count_host,
+        vertices: vertices_host,
+        ib: raw.ib,
+        vb: raw.vb,
+        stride,
+        swap,
+    })
+}
+
 /// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
 /// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
 /// no buffer: what the build takes ([`geometry`] sets its addresses) and the prebuild sizes
@@ -2899,21 +3063,38 @@ struct Described {
 /// formats: format 16 (quantised positions) decoded to R32G32B32_FLOAT with a stride of 12,
 /// the packed index format 53 decoded to R16_UINT, three indices a triangle (what the title
 /// tells its prebuilds: 57 and that count). D3D12's prebuild may look at whether an address is
-/// null and at nothing behind it: each address the build will have (a transform where the
-/// field is not 0, an index buffer where there is an index format, a vertex buffer where there
-/// are vertices) is `stand_in` here, the others 0.
+/// null and at nothing behind it: each address the build will have is `stand_in` here, the
+/// others 0. [`describe_raw`], or with [`geometry_sanitize`] off [`describe_raw_unsanitized`].
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    let kind = r(g)?;
+    if kind != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let raw = RawGeometry {
+        kind,
+        flags: r(g + 4)?,
+        transform: r64(g + 8)?,
+        index_format: r(g + 16)?,
+        vertex_format: r(g + 20)?,
+        indices: r(g + 24)?,
+        vertices: r(g + 28)?,
+        ib: r64(g + 32)?,
+        vb: r64(g + 40)?,
+        stride_word: r64(g + 48)?,
+    };
+    if geometry_sanitize() { describe_raw(raw, stand_in) } else { describe_raw_unsanitized(raw, stand_in) }
+}
+
+/// [`describe`] as it was before [`geometry_sanitize`] (each address the build will have: a
+/// transform where the field is not 0, an index buffer where there is an index format, a
+/// vertex buffer where there are vertices).
+fn describe_raw_unsanitized(raw: RawGeometry, stand_in: u64) -> Result<Described, Refusal> {
+    let RawGeometry { kind, flags, transform, index_format, vertex_format, indices, vertices, ib, vb, stride_word } = raw;
+    if kind != 0 {
+        return Err(Refusal::Procedural);
+    }
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -2953,6 +3134,51 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// `LARP_TLAS_FAST_TRACE=1`: top-level structures are built preferring fast traversal
+/// (`PREFER_FAST_TRACE`, with the mutually exclusive `PREFER_FAST_BUILD` cleared), every other
+/// flag the title gave (`ALLOW_UPDATE`, `ALLOW_COMPACTION`, `PERFORM_UPDATE`, ...) kept. Bottom
+/// levels always keep the title's flags (promoting static ones leaked ray-traced sunlight
+/// indoors in the fork that measured it). Applied in [`host_inputs`], so the prebuild sizing, the
+/// builds and the updates of a structure all see the same flags (an update must match its
+/// source build's flags). Read once per run; off by default (the title's flags unchanged).
+/// Idea and measure (+4% fps, same binary on/off): bullee04-glitch/larp-cnf 834e46a1 and
+/// 47e08385 (`LARP_RT_FAST_TRACE`, TLAS-only default), after VODKA f12cd372.
+fn tlas_fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = tlas_fast_trace_of(std::env::var("LARP_TLAS_FAST_TRACE").ok().as_deref());
+        if on {
+            tracing::info!(target: "larp_gpu::host", "host ray tracing: LARP_TLAS_FAST_TRACE=1, top levels built with PREFER_FAST_TRACE (bottom levels unchanged)");
+        }
+        on
+    });
+    let out = tlas_fast_trace_apply(on, top, flags);
+    if out != flags {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "host ray tracing: first top level promoted to fast trace (title flags {flags:#x} -> {out:#x})"
+            );
+        });
+    }
+    out
+}
+
+fn tlas_fast_trace_of(env: Option<&str>) -> bool {
+    matches!(env.map(str::trim), Some("1" | "on" | "true"))
+}
+
+fn tlas_fast_trace_apply(on: bool, top: bool, flags: u32) -> u32 {
+    if on && top {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2968,7 +3194,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(tlas_fast_trace_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3044,11 +3270,13 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
-/// `Transform3x4` is set by [`place_transforms`]), and its title side.
+/// `Transform3x4` is set by [`place_transforms`]), and its title side. `cleared` is set when
+/// [`geometry_sanitize`] builds it empty for a NaN or Inf transform ([`Job::cleared`]).
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    cleared: &mut bool,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -3072,9 +3300,38 @@ fn geometry(
         Ok(gpu)
     };
     // The title's bytes now: it wrote them before the call and does not again while the
-    // record is in use ([`Job::transforms`]).
+    // record is in use ([`Job::transforms`]). NaN or Inf in a `Transform3x4` leaves a D3D12
+    // build undefined: with [`geometry_sanitize`] that geometry is built empty instead.
     let transform_bytes = if transform != 0 {
-        Some((transform, read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?))
+        let words = read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?;
+        if !transform_finite(&words) && geometry_sanitize() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    target: "larp_gpu::host",
+                    transform = format_args!("{transform:#x}"),
+                    "host ray tracing: a geometry transform holds NaN or Inf; that geometry is built empty (said once)"
+                );
+            });
+            clear_geometry(&mut desc);
+            *cleared = true;
+            #[cfg(feature = "diagnostics")]
+            let seen = Source {
+                vertices_at: 0,
+                indices_at: 0,
+                transform_at: 0,
+                stride: 0,
+                vertex_format,
+                index_format: 0,
+                swap: false,
+                vertices: 0,
+                indices: 0,
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let seen = ();
+            return Ok((desc, None, None, None, seen));
+        }
+        Some((transform, words))
     } else {
         None
     };
@@ -3572,10 +3829,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.cleared));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+            let takes = |s: &(bool, bool, u64, ID3D12Resource, u64, Option<Arc<Lease>>, bool)| {
+                s.0 == job.top && s.1 && update_keeps_counts(job.cleared, s.6)
+            };
+            if update && !mapped.as_ref().is_some_and(takes) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
@@ -3731,6 +3991,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
+                    cleared: job.cleared,
                     holds,
                     range,
                     ranges,
@@ -6606,5 +6867,241 @@ mod input_guard_tests {
             let out = dwords(card.run(&positions, &header(bad, [1.0; 3]), &[1, 8, 0, 0], 12));
             assert_eq!(out, [0x7FC0_0000; 3], "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tlas_fast_trace_tests {
+    use super::*;
+
+    const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const UPDATE: u32 = 0x20;
+
+    #[test]
+    fn the_switch_reads_only_explicit_on_words() {
+        assert!(!tlas_fast_trace_of(None));
+        assert!(!tlas_fast_trace_of(Some("0")));
+        assert!(!tlas_fast_trace_of(Some("")));
+        assert!(!tlas_fast_trace_of(Some("all")));
+        assert!(tlas_fast_trace_of(Some("1")));
+        assert!(tlas_fast_trace_of(Some(" on ")));
+    }
+
+    #[test]
+    fn on_promotes_top_levels_keeping_updates_and_compaction() {
+        let top = ALLOW_UPDATE | FAST_BUILD | ALLOW_COMPACTION;
+        assert_eq!(tlas_fast_trace_apply(true, true, top), ALLOW_UPDATE | ALLOW_COMPACTION | FAST_TRACE);
+        // An update of that top level: same flags plus PERFORM_UPDATE, so it matches its build.
+        assert_eq!(tlas_fast_trace_apply(true, true, top | UPDATE), ALLOW_UPDATE | ALLOW_COMPACTION | FAST_TRACE | UPDATE);
+        assert_eq!(tlas_fast_trace_apply(true, true, 0), FAST_TRACE);
+    }
+
+    #[test]
+    fn bottom_levels_and_off_keep_the_title_flags() {
+        for flags in [0, FAST_BUILD, ALLOW_UPDATE | FAST_BUILD, ALLOW_COMPACTION | UPDATE | ALLOW_UPDATE] {
+            assert_eq!(tlas_fast_trace_apply(true, false, flags), flags);
+            assert_eq!(tlas_fast_trace_apply(false, false, flags), flags);
+            assert_eq!(tlas_fast_trace_apply(false, true, flags), flags);
+        }
+    }
+}
+
+#[cfg(test)]
+mod geometry_sanitize_tests {
+    use super::{
+        DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN, RawGeometry,
+        Refusal, clear_geometry, describe_raw, describe_raw_unsanitized, transform_finite, triangles_of,
+        update_keeps_counts,
+    };
+
+    const STAND_IN: u64 = 0x1000;
+
+    fn sample_raw() -> RawGeometry {
+        RawGeometry {
+            kind: 0,
+            flags: 1,
+            transform: 0x2000,
+            index_format: 57,
+            vertex_format: 6,
+            indices: 9,
+            vertices: 6,
+            ib: 0x3000,
+            vb: 0x4000,
+            stride_word: 12,
+        }
+    }
+
+    fn assert_empty_valid(raw: RawGeometry, expected_vfmt: i32) {
+        let described = describe_raw(raw, STAND_IN).expect("degenerate geometry should normalize to empty");
+        // SAFETY: `describe_raw` constructs only triangle geometry descriptions.
+        let t = unsafe { described.desc.Anonymous.Triangles };
+        assert_eq!(t.VertexFormat.0, expected_vfmt);
+        assert_eq!(t.VertexCount, 0);
+        assert_eq!(t.VertexBuffer.StartAddress, 0);
+        assert_eq!(t.VertexBuffer.StrideInBytes, 0);
+        assert_eq!(t.IndexFormat, DXGI_FORMAT_UNKNOWN);
+        assert_eq!(t.IndexCount, 0);
+        assert_eq!(t.IndexBuffer, 0);
+        assert_eq!(t.Transform3x4, 0);
+        assert_eq!(described.index_format, 0);
+        assert_eq!(described.indices, 0);
+        assert_eq!(described.vertices, 0);
+        assert_eq!(described.transform, 0);
+        assert_eq!(triangles_of(&described.desc), 0);
+    }
+
+    #[test]
+    fn indexed_with_zero_vertices_normalizes_to_empty() {
+        for index_format in [57u32, 42, 53] {
+            let mut raw = sample_raw();
+            raw.index_format = index_format;
+            raw.vertices = 0;
+            raw.indices = 6;
+            assert_empty_valid(raw, DXGI_FORMAT_R32G32B32_FLOAT.0);
+        }
+    }
+
+    #[test]
+    fn indexed_with_fewer_than_three_indices_normalizes_to_empty() {
+        for index_format in [57u32, 42, 53] {
+            for indices in [0u32, 1, 2] {
+                let mut raw = sample_raw();
+                raw.index_format = index_format;
+                raw.vertices = 12;
+                raw.indices = indices;
+                assert_empty_valid(raw, DXGI_FORMAT_R32G32B32_FLOAT.0);
+            }
+        }
+    }
+
+    #[test]
+    fn non_indexed_drops_stray_index_count_and_rounds_vertices_to_triangles() {
+        let mut raw = sample_raw();
+        raw.index_format = 0;
+        raw.indices = 9;
+        raw.vertices = 5;
+        let described = describe_raw(raw, STAND_IN).expect("valid non-indexed geometry");
+        // SAFETY: `describe_raw` constructs only triangle geometry descriptions.
+        let t = unsafe { described.desc.Anonymous.Triangles };
+        assert_eq!(t.IndexFormat, DXGI_FORMAT_UNKNOWN);
+        assert_eq!(t.IndexCount, 0);
+        assert_eq!(t.IndexBuffer, 0);
+        assert_eq!(t.VertexCount, 3);
+        assert_eq!(t.VertexBuffer.StartAddress, STAND_IN);
+        assert_eq!(t.VertexBuffer.StrideInBytes, 12);
+        assert_eq!(t.Transform3x4, STAND_IN);
+        assert_eq!(described.indices, 0);
+        assert_eq!(described.vertices, 3);
+        assert_eq!(triangles_of(&described.desc), 1);
+
+        raw.vertices = 2;
+        assert_empty_valid(raw, DXGI_FORMAT_R32G32B32_FLOAT.0);
+    }
+
+    #[test]
+    fn indexed_counts_round_down_to_multiple_of_three() {
+        for (index_format, expected_fmt) in
+            [(57u32, DXGI_FORMAT_R16_UINT), (42u32, DXGI_FORMAT_R32_UINT), (53u32, DXGI_FORMAT_R16_UINT)]
+        {
+            let mut raw = sample_raw();
+            raw.index_format = index_format;
+            raw.indices = 5;
+            let described = describe_raw(raw, STAND_IN).expect("valid indexed geometry");
+            // SAFETY: `describe_raw` constructs only triangle geometry descriptions.
+            let t = unsafe { described.desc.Anonymous.Triangles };
+            assert_eq!(t.IndexFormat, expected_fmt);
+            assert_eq!(t.IndexCount, 3);
+            assert_eq!(t.IndexBuffer, STAND_IN);
+            assert_eq!(t.VertexCount, 6);
+            assert_eq!(t.VertexBuffer.StartAddress, STAND_IN);
+            assert_eq!(described.indices, 3);
+            assert_eq!(triangles_of(&described.desc), 1);
+        }
+    }
+
+    #[test]
+    fn empty_geometry_ignores_unaligned_stride_and_quantised_format_preserves_valid_vertex_format() {
+        let mut raw = sample_raw();
+        raw.vertex_format = 16;
+        raw.indices = 0;
+        raw.stride_word = 7;
+        assert_empty_valid(raw, DXGI_FORMAT_R32G32B32_FLOAT.0);
+    }
+
+    #[test]
+    fn non_empty_invalid_descriptions_are_still_refused() {
+        let mut bad_kind = sample_raw();
+        bad_kind.kind = 1;
+        assert_eq!(describe_raw(bad_kind, STAND_IN).err(), Some(Refusal::Procedural));
+
+        let mut bad_vfmt = sample_raw();
+        bad_vfmt.vertex_format = 999;
+        assert_eq!(describe_raw(bad_vfmt, STAND_IN).err(), Some(Refusal::VertexFormat));
+
+        let mut bad_ifmt = sample_raw();
+        bad_ifmt.index_format = 99;
+        assert_eq!(describe_raw(bad_ifmt, STAND_IN).err(), Some(Refusal::IndexFormat));
+
+        let mut bad_stride = sample_raw();
+        bad_stride.stride_word = 7;
+        assert_eq!(describe_raw(bad_stride, STAND_IN).err(), Some(Refusal::Alignment));
+    }
+
+    #[test]
+    fn transform_finite_accepts_finite_values_and_rejects_nan_or_inf_in_any_slot() {
+        let mut finite = [0.0f32.to_bits(); 12];
+        finite[0] = 1.0f32.to_bits();
+        finite[3] = (-0.0f32).to_bits();
+        finite[5] = f32::from_bits(1).to_bits(); // smallest positive subnormal
+        finite[10] = (-1.0e20f32).to_bits();
+        assert!(transform_finite(&finite));
+
+        for bad in [
+            f32::NAN.to_bits(),
+            0x7F80_0001u32, // sNaN
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+        ] {
+            for slot in 0..12 {
+                let mut words = finite;
+                words[slot] = bad;
+                assert!(!transform_finite(&words), "slot {slot} with {bad:#x} must be rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn clear_geometry_empties_a_built_description_and_unsanitized_keeps_the_old_counts() {
+        let described = describe_raw(sample_raw(), STAND_IN).expect("valid geometry");
+        assert_eq!(triangles_of(&described.desc), 3);
+        let mut cleared = described.desc;
+        clear_geometry(&mut cleared);
+        // SAFETY: triangle descriptions.
+        let t = unsafe { cleared.Anonymous.Triangles };
+        assert_eq!((t.VertexCount, t.IndexCount, t.IndexBuffer, t.Transform3x4), (0, 0, 0, 0));
+        assert_eq!(t.VertexFormat, DXGI_FORMAT_R32G32B32_FLOAT);
+        assert_eq!(cleared.Flags, described.desc.Flags);
+        assert_eq!(triangles_of(&cleared), 0);
+
+        // The switch off: a non-indexed description keeps its stray index count, as before.
+        let mut raw = sample_raw();
+        raw.index_format = 0;
+        raw.vertices = 5;
+        let old = describe_raw_unsanitized(raw, STAND_IN).expect("valid geometry");
+        // SAFETY: triangle descriptions.
+        let t = unsafe { old.desc.Anonymous.Triangles };
+        assert_eq!((t.IndexCount, t.VertexCount), (9, 5));
+    }
+
+    #[test]
+    fn an_update_with_or_over_a_cleared_geometry_is_a_full_build() {
+        // A geometry cleared for a NaN/Inf transform changes the counts D3D12 needs an update
+        // to match (larpcity/larp#5464's update check, which #6551 relies on).
+        assert!(update_keeps_counts(false, false));
+        assert!(!update_keeps_counts(true, false));
+        assert!(!update_keeps_counts(false, true));
+        assert!(!update_keeps_counts(true, true));
     }
 }

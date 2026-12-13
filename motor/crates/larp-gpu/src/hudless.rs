@@ -63,6 +63,40 @@ pub(crate) fn wanted() -> bool {
         && (crate::dlssfg::generated_each() != 0 || crate::framewarp::wants_inputs() || crate::slfg::wants_hudless())
 }
 
+/// FAVELA: `LARP_UI_PLANE_4K=1` (`apps/larp` hooks' `ui_plane_4k`): 0 not
+/// asked, 1 the title's 4K interface plane is on (its pool grown), 2 asked
+/// and not on. Said in the proof line [`presented`] gives once.
+static UI_PLANE_4K: AtomicU32 = AtomicU32::new(0);
+
+/// FAVELA: `LARP_UI_PLANE_4K=1` was asked, and whether the title's 4K
+/// interface plane is on for this run (port of skuza-oss/vodka#1402 part 1,
+/// vht24531, bdd815f, GPL-3.0): with it the interface is composited by the
+/// triangle [`before_target_draw`] copies in front of, at 3840x2160 too.
+pub fn ui_plane_4k(on: bool) {
+    UI_PLANE_4K.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// FAVELA: presents with the colour without the interface wanted, and
+/// those tagged with a copy, until the proof line ([`HUD_PROOF_AFTER`]).
+static HUD_PROOF: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// The presents with frame generation on after which the proof line says
+/// whether the copy is taken (about ten seconds at 60).
+const HUD_PROOF_AFTER: u32 = 600;
+
+/// The words of the proof line: whether the copy is taken at 4K.
+fn hud_proof_words(size: [u32; 2], tagged: u32, plane: u32) -> &'static str {
+    let at_4k = size == [3840, 2160];
+    match (at_4k, tagged > 0, plane) {
+        (false, true, _) => "taken (the output is not 4K)",
+        (false, false, _) => "not taken (the output is not 4K)",
+        (true, true, 1) => "taken at 4K (LARP_UI_PLANE_4K: the title's 4K interface plane is on)",
+        (true, true, _) => "taken at 4K",
+        (true, false, 1) => "not taken at 4K although the 4K interface plane is on (no interface composite seen)",
+        (true, false, 2) => "not taken at 4K (LARP_UI_PLANE_4K asked, the plane is off: see the hook's line)",
+        (true, false, _) => "not taken at 4K (the title draws the interface into the picture; LARP_UI_PLANE_4K=1 gives it a plane)",
+    }
+}
+
 /// The host textures of the last presents (their addresses): the textures
 /// the title presents (it has two, in turn).
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -397,6 +431,25 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<HudlessCopy> {
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
     }
+    // FAVELA: once, after HUD_PROOF_AFTER presents that want the copy:
+    // whether it is taken, and at what size (LARP_UI_PLANE_4K's proof).
+    if HUD_PROOF[0].load(Ordering::Relaxed) < HUD_PROOF_AFTER && (first.is_some() || wanted()) {
+        let tagged = HUD_PROOF[1].fetch_add(u32::from(first.is_some()), Ordering::Relaxed) + u32::from(first.is_some());
+        if HUD_PROOF[0].fetch_add(1, Ordering::Relaxed) + 1 == HUD_PROOF_AFTER {
+            // SAFETY: a live texture.
+            let desc = unsafe { shown.GetDesc() };
+            let size = [desc.Width as u32, desc.Height];
+            let plane = UI_PLANE_4K.load(Ordering::Relaxed);
+            tracing::info!(
+                target: "larp_gpu::host",
+                "frame generation: colour without the interface {} ({}x{}, {tagged} of {HUD_PROOF_AFTER} presents tagged, ui_plane_4k={})",
+                hud_proof_words(size, tagged, plane),
+                size[0],
+                size[1],
+                ["not asked", "on", "off"][plane.min(2) as usize]
+            );
+        }
+    }
     // Every ten seconds: where the copies stand.
     static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut report = lock(&REPORT);
@@ -423,10 +476,18 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<HudlessCopy> {
 // plain numbers for textures.
 #[cfg(test)]
 mod tests {
-    use super::{CopyLease, HUD_RING, HudlessRing};
+    use super::{CopyLease, HUD_RING, HudlessRing, hud_proof_words};
 
     fn alloc_with(start: u32) -> impl FnOnce() -> Option<Vec<u32>> {
         move || Some((0..HUD_RING as u32).map(|i| start + i).collect())
+    }
+
+    #[test]
+    fn the_proof_line_says_whether_the_copy_is_taken_at_4k() {
+        assert_eq!(hud_proof_words([3840, 2160], 600, 1), "taken at 4K (LARP_UI_PLANE_4K: the title's 4K interface plane is on)");
+        assert!(hud_proof_words([3840, 2160], 0, 0).starts_with("not taken at 4K"));
+        assert!(hud_proof_words([3840, 2160], 0, 2).contains("the plane is off"));
+        assert!(hud_proof_words([2560, 1440], 12, 0).starts_with("taken (the output is not 4K)"));
     }
 
     #[test]

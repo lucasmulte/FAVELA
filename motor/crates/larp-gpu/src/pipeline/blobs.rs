@@ -100,6 +100,14 @@ pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
     let _ = WINDOWS_IDENTITY.set(identity);
 }
 
+/// The name of the folder of a native Windows device's entries (also the launcher's
+/// `prep-check`'s, `crate::host::blob_folder_probe`).
+pub(crate) fn windows_folder(identity: &WindowsIdentity) -> String {
+    let adapter = blake3::Hash::from_bytes(identity.adapter);
+    let mode = if identity.pix { "pix" } else { "plain" };
+    format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)
+}
+
 enum Scope<'a> {
     NativeWindows(Option<WindowsIdentity>),
     Wine { pix: bool, vkd3d: Option<&'a str> },
@@ -121,11 +129,7 @@ struct Store {
 impl Store {
     fn new(root: &Path, scope: Scope<'_>) -> Self {
         let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
-            }
+            Scope::NativeWindows(Some(identity)) => Some(root.join(windows_folder(&identity))),
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),

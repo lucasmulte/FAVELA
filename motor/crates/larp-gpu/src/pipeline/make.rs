@@ -3534,9 +3534,46 @@ fn preparing() -> bool {
 
 /// Whether worker `i` (of `steady` outside a part) parks before taking
 /// work: one only a part has, outside one ([`leaves`]), or one past what the
-/// memory gate allows now ([`ALLOWED`]).
+/// memory gate allows now ([`ALLOWED`]) or the user's limit on the processor
+/// does ([`cpu_allowed`]).
 fn parks(i: usize, steady: usize) -> bool {
-    parks_with(i, steady, preparing(), ALLOWED.load(Ordering::Relaxed))
+    parks_with(i, steady, preparing(), ALLOWED.load(Ordering::Relaxed).min(cpu_allowed()))
+}
+
+/// The logical processors, once.
+fn logical_processors() -> usize {
+    static LOGICAL: OnceLock<usize> = OnceLock::new();
+    *LOGICAL.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// How many workers the user's limit on the processor lets take work
+/// (`crate::prep::cpu_limit`; `usize::MAX` at 100%).
+fn cpu_allowed() -> usize {
+    crate::prep::cpu_workers(crate::prep::cpu_limit(), logical_processors())
+}
+
+/// The workers that take work under the memory gate and a limit of `pct`
+/// percent, of `started` started.
+fn active_under(pct: u8, started: usize, gate: usize, logical: usize) -> usize {
+    started.min(gate).min(crate::prep::cpu_workers(pct, logical))
+}
+
+/// The user's limit on the processor went from `old` to `new` percent: those
+/// it lets back are woken at once, those past it park at their next pipeline
+/// ([`parks`]); the estimate of the time left follows (`crate::prep::eta_rescale`).
+pub(super) fn cpu_limit_changed(old: u8, new: u8) {
+    let started = STARTED_WORKERS.load(Ordering::Relaxed);
+    let gate = ALLOWED.load(Ordering::Relaxed);
+    let logical = logical_processors();
+    let (before, after) = (active_under(old, started, gate, logical), active_under(new, started, gate, logical));
+    if new > old {
+        wake_parked();
+    }
+    crate::prep::eta_rescale(before, after);
+    tracing::info!(
+        target: "larp_gpu::host",
+        "prep: cpu limit {new}% -> workers active={after} of={started} (was {old}%: {before}; logical={logical})"
+    );
 }
 
 /// [`parks`], pure: `preparing` a part, `allowed` by the memory gate.
@@ -3546,6 +3583,11 @@ fn parks_with(i: usize, steady: usize, preparing: bool, allowed: usize) -> bool 
 
 /// Workers parked now ([`park`]).
 static PARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Workers started and not parked now (`crate::prep_only`'s status).
+pub(crate) fn workers_active() -> u64 {
+    WORKERS.load(Ordering::Relaxed).saturating_sub(PARKED.load(Ordering::Relaxed))
+}
 static PARK: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Parks worker `i` until it may work again ([`parks`]): its place under
@@ -3667,6 +3709,15 @@ fn workers() -> bool {
                 running = true;
             }
         }
+        // The user's limit on the processor, from the settings file (FAVELA 13/12).
+        let pct = crate::prep::cpu_limit();
+        let started = STARTED_WORKERS.load(Ordering::Relaxed);
+        let active = active_under(pct, started, ALLOWED.load(Ordering::Relaxed), logical_processors());
+        tracing::info!(
+            target: "larp_gpu::host",
+            "prep: cpu limit {pct}% -> workers active={active} of={started} (prep_cpu_limit; logical={})",
+            logical_processors()
+        );
         running
     })
 }
@@ -4203,6 +4254,24 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FAVELA 13/12: the user's limit on the processor bounds the workers that take work, as
+    /// the memory gate does: at 50% of 16 logical processors 8 of 12 started take work, the
+    /// rest park at their next pipeline; at 100% all do; never fewer than 2.
+    #[test]
+    fn the_cpu_limit_parks_the_workers_past_its_share() {
+        assert_eq!(active_under(100, 12, usize::MAX, 16), 12);
+        assert_eq!(active_under(50, 12, usize::MAX, 16), 8);
+        assert_eq!(active_under(80, 24, usize::MAX, 24), 19);
+        assert_eq!(active_under(90, 24, usize::MAX, 24), 22);
+        assert_eq!(active_under(50, 12, 4, 16), 4, "the memory gate's bound when lower");
+        assert_eq!(active_under(50, 12, usize::MAX, 2), 2, "never below 2");
+        // Live: a worker past the share parks before its next pipeline, one inside it does not.
+        let allowed = usize::MAX.min(crate::prep::cpu_workers(50, 16));
+        assert!(parks_with(8, 12, true, allowed));
+        assert!(!parks_with(7, 12, true, allowed));
+        assert!(!parks_with(11, 12, true, usize::MAX.min(crate::prep::cpu_workers(100, 16))));
+    }
 
     /// A CPU set record as `GetSystemCpuSetInformation` writes it (32 bytes).
     fn cpu_set_record(id: u32, group: u16, logical: u8, core: u8, class: u8) -> Vec<u8> {

@@ -813,13 +813,13 @@ mod tests {
         assert_eq!(size_of::<egui::epaint::Vertex>(), VERTEX);
     }
 
-    /// The menu on this machine's card, over a plain picture, without the
-    /// title; saved to `LARP_MENU_PNG` if it names a file.
-    #[test]
-    #[ignore = "requires a D3D12 card; no title"]
-    fn the_menu_is_drawn_on_the_card() {
-        const SIZE: (u32, u32) = (3840, 2160);
-        const GROUND: [f32; 4] = [0.25, 0.45, 0.6, 1.0];
+    const SIZE: (u32, u32) = (3840, 2160);
+    const GROUND: [f32; 4] = [0.25, 0.45, 0.6, 1.0];
+
+    /// What is shown by `show` (called with 0 first, then with 1 once that was
+    /// drawn, so that a changed screen is drawn too), drawn on this machine's
+    /// card over a plain picture: its pixels, RGBA.
+    fn on_the_card(show: &dyn Fn(u32)) -> Vec<u8> {
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let host = crate::host::host().expect("the host's device");
         let desc = D3D12_RESOURCE_DESC {
@@ -842,7 +842,7 @@ mod tests {
         }
         let back = back.unwrap();
         // Two screens, so that a changed one is drawn too.
-        crate::menu::show(super::super::tests::screen(3, 1));
+        show(0);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let (mut drawn, mut read) = (0, None);
         while drawn < 2 {
@@ -864,8 +864,7 @@ mod tests {
                 continue;
             }
             drawn += 1;
-            // (the one that is saved: the tab the menu opens on)
-            crate::menu::show(super::super::tests::mods_screen());
+            show(1);
         }
         let (buffer, footprint) = read.expect("read back");
         let f = footprint.Footprint;
@@ -874,19 +873,77 @@ mod tests {
             buffer.Map(0, None, Some(&mut data)).unwrap();
             std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize)
         };
-        let pixels: Vec<u8> = rows.chunks(f.RowPitch as usize).flat_map(|r| &r[..SIZE.0 as usize * 4]).copied().collect();
+        rows.chunks(f.RowPitch as usize).flat_map(|r| &r[..SIZE.0 as usize * 4]).copied().collect()
+    }
+
+    fn save_png(var: &str, pixels: &[u8]) {
+        if let Some(path) = std::env::var_os(var) {
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), SIZE.0, SIZE.1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(pixels).unwrap();
+        }
+    }
+
+    /// The menu on this machine's card, over a plain picture, without the
+    /// title; saved to `LARP_MENU_PNG` if it names a file.
+    #[test]
+    #[ignore = "requires a D3D12 card; no title"]
+    fn the_menu_is_drawn_on_the_card() {
+        // (the one that is saved: the tab the menu opens on)
+        let pixels = on_the_card(&|n| {
+            crate::menu::show(if n == 0 { super::super::tests::screen(3, 1) } else { super::super::tests::mods_screen() })
+        });
         let at = |x: u32, y: u32| &pixels[((y * SIZE.0 + x) * 4) as usize..][..3];
         // Under the veil alone, darker than the ground; under the panel, darker still, and not black.
         let (veil, panel) = (at(20, 20), at(SIZE.0 / 2, 320));
         assert!(veil[2] < 153 && veil[2] > 100, "{veil:?}");
         assert!(panel[2] < veil[2] && panel[2] > 10, "{panel:?}");
-        if let Some(path) = std::env::var_os("LARP_MENU_PNG") {
-            let file = std::fs::File::create(path).unwrap();
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), SIZE.0, SIZE.1);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+        save_png("LARP_MENU_PNG", &pixels);
+        crate::menu::hide();
+    }
+
+    /// FAVELA (13/12): the NVIDIA e DLSS tab with the white marks of whose
+    /// each option is, once with DLSS and once with FSR (the marks of the
+    /// upscaler's mode, sharpening and frame generation follow the choice),
+    /// and the Imagem tab with the graphics preset on top; saved to
+    /// `LARP_MARKS_PNG`, `LARP_MARKS_FSR_PNG` and `LARP_PRESET_PNG` if they
+    /// name files.
+    #[test]
+    #[ignore = "requires a D3D12 card; no title"]
+    fn the_marks_are_drawn_on_the_card() {
+        for (which, var) in [(0, "LARP_MARKS_PNG"), (1, "LARP_MARKS_FSR_PNG"), (2, "LARP_PRESET_PNG")] {
+            let pixels = on_the_card(&|n| {
+                crate::menu::show(match (n, which) {
+                    (0, _) => super::super::tests::screen(3, 1),
+                    (_, 2) => super::super::tests::preset_screen(),
+                    (_, fsr) => super::super::tests::marks_screen(fsr == 1),
+                })
+            });
+            let at = |x: u32, y: u32| &pixels[((y * SIZE.0 + x) * 4) as usize..][..3];
+            let panel = at(SIZE.0 / 2, 320);
+            assert!(panel[2] > 10, "{panel:?}");
+            save_png(var, &pixels);
+            crate::menu::hide();
         }
+    }
+
+    /// The small window of mods on this machine's card, at the right, over a
+    /// plain picture; saved to `LARP_COMPACT_PNG` if it names a file.
+    #[test]
+    #[ignore = "requires a D3D12 card; no title"]
+    fn the_small_window_is_drawn_on_the_card() {
+        let pixels = on_the_card(&|_| {
+            crate::menu::hide();
+            crate::menu::show_compact(super::super::tests::compact(true));
+        });
+        let at = |x: u32, y: u32| &pixels[((y * SIZE.0 + x) * 4) as usize..][..3];
+        // The middle of the screen is the picture as it was; the window, at the right, darker.
+        let (middle, window) = (at(SIZE.0 / 2, SIZE.1 / 2), at(SIZE.0 - 300, 600));
+        assert!(middle[2] > 140, "{middle:?}");
+        assert!(window[2] < middle[2], "{window:?}");
+        save_png("LARP_COMPACT_PNG", &pixels);
         crate::menu::hide();
     }
 }

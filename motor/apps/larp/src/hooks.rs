@@ -273,42 +273,39 @@ pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     total.next_multiple_of(2 << 20) as u32
 }
 
-/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
-    if blake3_hex != RETAIL_BUILD {
-        return;
-    }
-    // Non-16:9 ultrawide output (e.g. 3440x1440): apply Hor+ display mode,
-    // aspect ratio, pool-check, UI-root scaling, and pause-map cursor patches.
-    if crate::ultrawide::is_non_16_9(w, h) {
-        crate::ultrawide::apply(base, series_s, (w, h));
-        return;
-    }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
-    }
-    let pool = ui_pool_bytes_for(w, h);
-    let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
+/// The stock UI pools: the Series X one holds its two 3840x2160 back
+/// buffers (no UI plane at 4K), the Series S one its own 4K UI plane's two
+/// buffers and two 1920x1080 back buffers ([`ui_pool_bytes_for`]).
+const UI_POOL_X_STOCK: u32 = 0x0400_0000;
+const UI_POOL_S_STOCK: u32 = 0x0520_0000;
+
+/// FAVELA 13/12: the pool a non-16:9 output (ultrawide, 16:10) needs, its
+/// leftover check skipped by the ultrawide patches. The layer keeps the
+/// separate UI plane off there (`larp_hle::settings` `ui_plane_on`), so a
+/// Series X holds two `w x h` buffers in its stock 64 MiB (`Ok(None)`: no
+/// patch; `Err` past it), while a Series S keeps the plane its own settings
+/// turn on and needs the two 4K plane buffers too: grown past its stock
+/// 82 MiB where they and two `w x h` ones do not fit (`Ok(Some(bytes))`).
+fn single_plane_pool(series_s: bool, w: u32, h: u32) -> Result<Option<u32>, u32> {
+    if series_s {
+        let need = ui_pool_bytes_for(w, h);
+        Ok((need > UI_POOL_S_STOCK).then_some(need))
     } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
+        let need = (u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 65_536 * 2).next_multiple_of(2 << 20);
+        if need <= u64::from(UI_POOL_X_STOCK) { Ok(None) } else { Err(need as u32) }
+    }
+}
+
+/// Patches the UI pool's size at `rva` (Series S `mov eax`, Series X
+/// `mov ecx`, each from its stock size) to `pool` bytes. Whether it held.
+fn patch_ui_pool(base: usize, series_s: bool, rva: usize, pool: u32, (w, h): (u32, u32)) -> bool {
+    let bytes = pool.to_le_bytes();
+    let (expected, replacement) = if series_s {
+        ([0xB8, 0x00, 0x00, 0x20, 0x05], [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else {
+        ([0xB9, 0x00, 0x00, 0x00, 0x04], [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]])
     };
-    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
+    // SAFETY: verified retail build hash (the caller) and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => {
             tracing::info!(
@@ -321,16 +318,184 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
                 "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
                 pool >> 20
             );
+            true
         }
         Err(e) => {
             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
+            false
+        }
+    }
+}
+
+/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
+/// pool sizes in the retail build when a custom output resolution is requested,
+/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
+/// Returns whether the back buffers' block fits this output: patched, or
+/// the stock size already (13/12: native DLAA on a Series S needs it).
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) -> bool {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
+    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+    if blake3_hex != RETAIL_BUILD {
+        if ui_plane_4k_asked() {
+            larp_hle::settings::ui_plane_4k(false);
+            tracing::info!(target: "larp_gpu::host", "LARP_UI_PLANE_4K=1: the 4K UI plane stays off: not the retail build");
+        }
+        return false;
+    }
+    // Non-16:9 ultrawide output (e.g. 3440x1440): apply Hor+ display mode,
+    // aspect ratio, pool-check, UI-root scaling, and pause-map cursor patches.
+    // FAVELA 13/12: 16:10 (1920x1200, ...) the same way, at its own aspect;
+    // the pool is sized for what stays in it ([`single_plane_pool`]).
+    if crate::ultrawide::is_non_16_9(w, h) {
+        // FAVELA: `LARP_UI_PLANE_4K=1` says why not here too (vodka#1402).
+        if ui_plane_4k_asked() {
+            larp_hle::settings::ui_plane_4k(false);
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_UI_PLANE_4K=1: the 4K UI plane stays off: a non-16:9 output (the ultrawide patches keep the single plane)"
+            );
+        }
+        let start = crate::ultrawide::apply(base, series_s, (w, h));
+        let pool = match single_plane_pool(series_s, w, h) {
+            Ok(None) => true,
+            Ok(Some(pool)) => {
+                let held = patch_ui_pool(base, series_s, UI_POOL_S, pool, (w, h));
+                if held {
+                    tracing::info!(
+                        target: "larp_gpu::host",
+                        "resolution: Series S UI pool {} MiB for {w}x{h} (its own 4K UI plane and two {w}x{h} back buffers; stock 82)",
+                        pool >> 20
+                    );
+                }
+                held
+            }
+            Err(need) => {
+                tracing::warn!(
+                    target: "larp_gpu::host",
+                    "resolution: {w}x{h} needs {} MiB of the Series X UI pool, past its 64: the back buffers may not fit",
+                    need >> 20
+                );
+                false
+            }
+        };
+        return start && pool;
+    }
+    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
+    // FAVELA: but `LARP_UI_PLANE_4K=1` grows the Series X one for the 4K UI plane (vodka#1402).
+    // (It says why not for any other run, which goes on as before.)
+    if ui_plane_4k_asked() {
+        ui_plane_4k(base, series_s, Some((w, h)), UI_POOL_X);
+        if !series_s && (w, h) == (3840, 2160) {
+            return true;
+        }
+    }
+    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+        return true;
+    }
+    // FAVELA 13/12: a 16:9 size the title does not list (1600x900) needs its
+    // display mode put in the list too, or the title starts at a listed one.
+    let mode = crate::ultrawide::title_lists(w, h) || crate::ultrawide::custom_mode(base, (w, h));
+    let pool = ui_pool_bytes_for(w, h);
+    let rva = if series_s { UI_POOL_S } else { UI_POOL_X };
+    patch_ui_pool(base, series_s, rva, pool, (w, h)) && mode
+}
+
+/// FAVELA: `LARP_UI_PLANE_4K=1` (a switch word; off by default). Read once.
+pub fn ui_plane_4k_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::on("LARP_UI_PLANE_4K"))
+}
+
+/// Why the title's 4K UI plane is not given this run (`None`: it is): a
+/// Series X run whose output the layer sets to 3840x2160, with frame
+/// generation asked at startup (the title makes its back buffers once).
+fn ui_plane_4k_refused(series_s: bool, size: Option<(u32, u32)>, fg: bool) -> Option<&'static str> {
+    if series_s {
+        return Some("a Series S run (its UI pool is sized for its own plane)");
+    }
+    match size {
+        None => Some("the output size is the title's saved one; set resolution = 3840x2160 (settings.ini or LARP_RESOLUTION)"),
+        Some(size) if size != (3840, 2160) => Some("the output is not 3840x2160 (below 4K the plane is on already)"),
+        Some(_) if !fg => Some("frame generation is off at startup (the title sizes its back buffers once)"),
+        Some(_) => None,
+    }
+}
+
+/// Port of skuza-oss/vodka#1402 part 1 (vht24531, bdd815f), GPL-3.0, as an
+/// opt-in (`LARP_UI_PLANE_4K=1`): at 3840x2160 the title draws its UI
+/// straight into the picture (no plane, its UI pool 64 MiB), so frame
+/// generation has no colour without the UI (`larp_gpu` hudless copies it in
+/// front of the UI composite) and interpolates the HUD and subtitles with the
+/// scene. With frame generation asked at startup the Series X UI pool at
+/// `pool_rva` grows to hold the plane's two buffers too (128 MiB,
+/// [`ui_pool_bytes_for`]) and, once it has, the settings turn the plane on at
+/// 4K (`larp_hle::settings::ui_plane_4k`). Said under
+/// `larp_gpu::host`, and the present says whether the copy is taken.
+pub fn ui_plane_4k(base: usize, series_s: bool, size: Option<(u32, u32)>, pool_rva: usize) {
+    if let Some(why) = ui_plane_4k_refused(series_s, size, larp_hle::dlssfg::requested()) {
+        larp_hle::settings::ui_plane_4k(false);
+        tracing::info!(target: "larp_gpu::host", "LARP_UI_PLANE_4K=1: the 4K UI plane stays off: {why}");
+        return;
+    }
+    let pool = ui_pool_bytes_for(3840, 2160);
+    let bytes = pool.to_le_bytes();
+    // SAFETY: the retail build (its hash, checked by the caller) and the
+    // exact stock `mov ecx, 0x04000000` before patching; no title code runs yet.
+    match unsafe { larp_loader::patch(base + pool_rva, &[0xB9, 0x00, 0x00, 0x00, 0x04], &[0xB9, bytes[0], bytes[1], bytes[2], bytes[3]]) } {
+        Ok(()) => {
+            larp_hle::settings::ui_plane_4k(true);
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_UI_PLANE_4K=1: UI pool {} MiB at 3840x2160 with frame generation: the title's 4K UI plane is on (frame generation gets the colour without the UI)",
+                pool >> 20
+            );
+        }
+        Err(e) => {
+            larp_hle::settings::ui_plane_4k(false);
+            tracing::warn!(target: "larp_gpu::host", "LARP_UI_PLANE_4K=1: UI pool at title+{pool_rva:#x} not patched, the 4K UI plane stays off: {e}");
         }
     }
 }
 
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::ui_pool_bytes_for;
+    use super::{ui_plane_4k_refused, ui_pool_bytes_for};
+
+    /// After skuza-oss/vodka#1402 (`framegen_reserves_the_second_4k_buffer_pair`).
+    #[test]
+    fn the_4k_ui_plane_wants_series_x_4k_and_frame_generation() {
+        assert_eq!(ui_plane_4k_refused(false, Some((3840, 2160)), true), None);
+        assert!(ui_plane_4k_refused(false, Some((3840, 2160)), false).is_some());
+        assert!(ui_plane_4k_refused(false, None, true).is_some());
+        assert!(ui_plane_4k_refused(false, Some((2560, 1440)), true).is_some());
+        assert!(ui_plane_4k_refused(true, Some((3840, 2160)), true).is_some());
+        // Two 4K pairs: 128 MiB against the stock 64.
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 128 << 20);
+    }
+
+    /// FAVELA 13/12: 1600x900 (16:9, below 4K: the UI plane on) as any 16:9
+    /// size; 16:10 keeps a single plane on a Series X (its stock 64 MiB
+    /// holds it) and the Series S's own plane (grown only where needed).
+    #[test]
+    fn the_new_outputs_get_a_pool_that_holds_them() {
+        use super::{UI_POOL_S_STOCK, single_plane_pool};
+        // 13x8 tiles: as 1664x936, 1.25 MiB left (under the 2 MiB check).
+        assert_eq!(ui_pool_bytes_for(1600, 900), 0x04E0_0000);
+        for (w, h) in [(2560, 1600), (1920, 1200), (1680, 1050), (1280, 800)] {
+            assert_eq!(single_plane_pool(false, w, h), Ok(None), "Series X {w}x{h}");
+        }
+        assert_eq!(single_plane_pool(true, 1280, 800), Ok(None));
+        assert_eq!(single_plane_pool(true, 1680, 1050), Ok(None));
+        assert_eq!(single_plane_pool(true, 1920, 1200), Ok(Some(84 << 20)));
+        assert_eq!(single_plane_pool(true, 2560, 1600), Ok(Some(98 << 20)));
+        assert!(ui_pool_bytes_for(1680, 1050) <= UI_POOL_S_STOCK);
+        // The ultrawide sizes on a Series X, as before (no patch).
+        for (w, h) in [(3440, 1440), (2560, 1080), (3840, 1600), (5120, 1440)] {
+            assert_eq!(single_plane_pool(false, w, h), Ok(None), "Series X {w}x{h}");
+        }
+        assert!(single_plane_pool(false, 7680, 4320).is_err());
+    }
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
@@ -392,10 +557,12 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
-pub fn capacities(blake3_hex: &str, base: usize) {
+/// Returns whether the alias pool and the write-combined heap were all
+/// enlarged (13/12: what native DLAA on a Series S needs, vodka bc10254c).
+pub fn capacities(blake3_hex: &str, base: usize) -> bool {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
-        return;
+        return false;
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
     // The heap committed as it is used: both entries hooked, or the heap
@@ -454,7 +621,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return false;
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -486,7 +653,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 let _ = unsafe { larp_loader::patch(base + rva, &new, &old) };
             }
         }
-        return;
+        return false;
     }
     let pages = c
         .alias_pages
@@ -514,6 +681,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    heap == c.wc_heap.len() && pages == c.alias_pages.len()
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -2689,6 +2857,33 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     let old = if owner != 0 { (unsafe { (owner as *const u8).add(13).read() } >> 4) & 7 } else { 4 };
     larp_hle::texevents::mips::band_set(old, band as u8);
     original(owner, band)
+}
+
+/// Tells the layer where the title keeps its mip job limits, its frame step
+/// and its streaming speed threshold in the image at `base`, if it is a
+/// build we have them for (the table is by the image's hash: build
+/// 1.0.2.1), and only when the environment asks (`LARP_TEX_JOB_LIMITS`,
+/// `LARP_TEX_SPEED_DEMOTE`; off by default): the limits then follow the
+/// frame rate (`larp_gpu::texjobs`, which also checks the title's own
+/// values there before it writes any). Call before the title runs.
+///
+/// Port of skuza-oss/vodka #1296 by marquezinii, GPL-3.0.
+pub fn tex_jobs(blake3_hex: &str, base: usize) {
+    if !larp_hle::texjobs::wanted() {
+        return;
+    }
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        tracing::warn!(
+            target: "larp_gpu::host",
+            "hook: none for this build (mip job limits): LARP_TEX_JOB_LIMITS and LARP_TEX_SPEED_DEMOTE do nothing"
+        );
+        return;
+    };
+    larp_hle::texjobs::install(larp_hle::texjobs::Title {
+        limits: base + m.limits,
+        step: base + m.step,
+        speed_threshold: base + m.motion + 0x30,
+    });
 }
 
 /// Diagnostics builds: detours mip streaming's decisions and the stream

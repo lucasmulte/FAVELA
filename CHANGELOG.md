@@ -2,6 +2,74 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.12
+
+Lançador 0.6.12 + motor **FAVELA-29** (commit d8c7313, código em [`motor/`](motor/)). Quem está na 0.6.11 atualiza com um clique no próprio lançador.
+
+> **Aviso honesto:** muita coisa desta versão é nova e ainda foi pouco testada no jogo, por nós e por outros jogadores. Quando o motor desta versão foi fechado, ele ainda não tinha sido jogado do começo ao fim. Se algo der errado, o botão **Reportar problema** do lançador ajuda muito, e **Voltar à versão anterior** devolve a 0.6.11.
+>
+> **Desempenho:** esta versão **não promete ms a menos**. O único ganho medido no jogo nesta semana é o −1,6 ms das cópias, que já veio na 0.6.11. Os portes desta versão mexem em imagem e estabilidade; o tempo do quadro deles ainda não foi medido.
+
+### Primeira abertura depois de atualizar
+- O tradutor de shaders mudou, então **a preparação dos shaders roda de novo**, como na primeira vez (no PC de referência, cerca de 10 minutos). Isso acontece uma vez só.
+- **Preparar o jogo agora** (lançador): prepara os shaders antes de abrir o jogo, sem som e sem janela, e você entra pronto, em vez de esperar na telinha. O **JOGAR** também confere sozinho se falta preparar.
+- **Uso da CPU** na telinha de preparação: um botão discreto escolhe 50%, 80%, 90% ou 100% do processador enquanto os shaders são preparados (também no F10 > Desempenho). Menos CPU = o PC fica mais leve, mas a preparação demora mais.
+
+### Imagem
+- **Lote do tradutor de shaders** (portes do larpcity/larp e do vodka): correções para a **sombra do sol em degraus**, sombras que somem ou piscam com a câmera, quadradinhos nos reflexos da pintura e do vidro dos carros e retângulos de céu velho na neblina. As correções vieram de outros projetos e passaram nos testes automáticos; **ainda não foram conferidas no jogo por nós**.
+- **Água preta com a luz indireta (GI) no Ultra:** corrigida (porte do vodka #533). `LARP_WATER_RESOLVE=0` e `LARP_GI_ULTRA_FIX=0` voltam ao jeito antigo.
+- **Nuvens em degraus:** as texturas 3D "grossas" (nuvens e volumes) agora são lidas do lugar certo (porte do larpcity/larp #4123).
+- **Geração de quadros com barras de cinema:** a linha fina que tremia na borda das barras nas cenas de cinema tem uma correção nova, **desligada por padrão** (`LARP_FG_BARS=1` para testar). Também entrou a correção do larpcity/larp #5190, que avisa o Streamline das barras da janela quando a tela tem outro formato (ligada).
+- **DLAA no Series S:** o gráfico do Series S agora aceita o DLAA (NVIDIA) em saídas de até 1440 linhas (porte do vodka bc10254c).
+- **Resoluções novas:** 16:10 (2560x1600, 1920x1200, 1680x1050, 1280x800) e 1600x900. Ainda não foram vistas no jogo.
+
+### Predefinições
+- A escada agora tem os nomes dos consoles: **Xbox 360 < Xbox One < Xbox Series S < Xbox Series X Médio < Xbox Series X Alto < PS5 Pro < PC**, e **Personalizado** quando você mexe nas opções. São os mesmos nomes no lançador, no menu do jogo e no F10.
+- **PS5 Pro** é provisório: o Alto do Series X com só as melhorias que já se provaram limpas. **PC** põe tudo no máximo, custe o que custar.
+- **Configurar para o meu PC** (aba Jogar): o lançador olha a sua placa, o processador e a memória e escolhe uma predefinição e opções para você.
+
+### Menu F10
+- **Setas aplicam sem Enter:** ← e → já mudam a opção. As que refazem a imagem aplicam sozinhas um instante depois; as que precisam reiniciar dizem isso na linha e o **Reiniciar agora** (F12 ou Y) reinicia de uma vez.
+- A **predefinição** fica no topo da aba Imagem.
+- **Marcas brancas** pequenas mostram de quem é cada opção (NVIDIA, AMD, Xbox, PlayStation, PC).
+- Opções **ao vivo** para teste, **desligadas por padrão**: trocar o modo da geração de quadros sem reiniciar (`LARP_FG_BACKEND_LIVE=1`) e a qualidade dos reflexos sem reiniciar (`LARP_REFLECTION_LIVE=1`).
+- **Mods extremos** (nova aba, experimental): virar outra pessoa ou um animal, mudar de tamanho, trocar de carro, carro que pula e mais. **Mods do jogo** ganharam seletores (estrelas de procurado, clima, hora exata, velocidade do jogo), proteções por tipo de dano e qualquer veículo do jogo. Parte desses mods (estrelas, clima, hora) foi provada no jogo numa versão de teste; o resto ainda não.
+- **Janelinha de mods:** uma janela pequena e transparente num canto, com todos os mods e busca, por cima do jogo enquanto você joga. Atalhos de teclado e de controle (todos desligados até você escolher).
+
+### Online e co-op
+- Nova tela **Online** no lançador, mais simples: três escolhas grandes, passos numerados e o modo avançado recolhido. **Single, Multiplayer e Co-op têm saves separados.**
+- **Ping e região** dos servidores antes de entrar; no F10, a aba **Rede** mostra o ping (agora, mínimo, médio e máximo), a perda de pacotes e o servidor. Dá para pôr o ping embaixo do contador de fps.
+- A aba **Online** do F10 mostra as funções da sessão e os comandos do servidor.
+
+### Lançador
+- **Guia da primeira abertura:** algumas telas curtas, uma escolha em cada, com **Pular** em todas.
+- **Preparar o PC:** num clique (o Windows pede permissão uma vez), ajusta a memória de shaders da NVIDIA em 2 GB só para o FAVELA, o modo de desenvolvedor, o arquivo de paginação e o agendamento de GPU. Mostra cada ajuste antes, e **Desfazer** volta tudo.
+- **Relatos automáticos, com o seu consentimento:** o registro de cada partida vai ao projeto já limpo (sem nome, pastas, saves nem arquivos do jogo). Você escolhe na instalação ou na primeira abertura, e pode desligar em Configurações. **Reportar problema** agora envia direto, sem precisar de conta no GitHub, e guarda uma cópia na Área de Trabalho. Veja as [Perguntas comuns](docs/PERGUNTAS-COMUNS.md).
+- **Voltar à versão anterior:** se uma atualização der errado, um botão devolve a versão de antes.
+- **FSR (AMD) incluso** no instalador, e o botão **Baixar o FSR** foi consertado (ele recusava os arquivos da AMD).
+- **Prévias das opções:** um quadrado ao lado de cada opção mostra a diferença na imagem, com fotos feitas no seu PC, com o seu próprio jogo (botão **Gerar prévias**; as fotos ficam só no seu PC).
+- **Um idioma só:** o jogo segue o idioma do lançador e do F10 (pt-BR ou inglês), em vez do idioma do Windows.
+- **Ícones de marca brancos** no lançador e no F10.
+
+### Estabilidade
+- **Queda 0x80000003** no meio do jogo (o jogo ficava sem "contexto" livre num engasgo): agora ele espera até 5 s por um livre (porte do vodka #1428). `LARP_BATCH_TAKE_WAIT=0` desliga.
+- **Ray tracing:** geometrias defeituosas (sem triângulos ou com números inválidos) viram vazias antes de chegar à placa, o que evita comportamento indefinido no driver (porte do larpcity/larp #6551). `LARP_RT_GEOMETRY_SANITIZE=0` desliga.
+- **Vídeos e cenas:** a thread do vídeo não fica mais presa num só núcleo com `LARP_CORES=free` (porte do larpcity/larp #6542).
+- **Memória:** quando o jogo junta duas áreas de memória e isso falha, as áreas vizinhas voltam ao lugar (porte do vodka #1393).
+- **Mensagem de "placa removida" mais clara:** o registro diz o motivo exato (removida, travada, reiniciada, erro do driver, falta de memória), a memória de shaders da NVIDIA e quantos pipelines estavam vivos.
+- Chaves novas, todas **desligadas** por padrão, para testes A/B: piso de prioridade para as threads do jogo (`LARP_TITLE_PRIORITY_MIN`, vodka #1588), prioridade alta para quem grava as listas da placa (larpcity/larp #6004), DPI por monitor (`LARP_DPI_AWARE`), plano de interface em 4K com geração de quadros (`LARP_UI_PLANE_4K`), estruturas de topo do ray tracing para traçar mais rápido (`LARP_TLAS_FAST_TRACE`), instruções do console trocadas no lugar em processadores Intel (`LARP_PATCH_WAITS`, `LARP_PATCH_INSERTQ`) e limites de texturas e de armazenamento do vodka (#1296, #1276, #1294). Desligadas, o motor faz o mesmo de antes.
+
+Os autores de cada porte estão em [CREDITOS.md](CREDITOS.md).
+
+### Pendentes conhecidos
+- **Halo da geração de quadros:** o contorno fino em volta do personagem com a geração de quadros da NVIDIA continua.
+- A **sombra em degraus** tem correções novas (acima), mas ainda não conferidas no jogo.
+- **Sair do jogo** na coluna da esquerda do menu de pausa ainda não está pronto.
+
+### Testes
+- O motor passou nos testes automáticos (1.541 na montagem da 0.6.12; depois os portes finais passaram nos testes das partes que eles mudam). O lançador passou nos autotestes.
+- **Ainda não vistos no jogo:** o lote do tradutor (sombras, água, nuvens), DLAA no Series S, resoluções 16:10 e 1600x900, barras de cinema, Preparar o jogo agora, uso da CPU na preparação, prévias, janelinha e mods extremos, tela Online nova, Configurar para o meu PC e Voltar à versão anterior.
+
 ## 0.6.11
 
 Lançador 0.6.11 + motor **FAVELA-28** (commit 0549472, código em [`motor/`](motor/)). Quem está na 0.6.9 ou na 0.6.10 atualiza com um clique no próprio lançador.

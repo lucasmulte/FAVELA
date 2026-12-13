@@ -1272,12 +1272,35 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        // A disjoint breakdown of the full queue, before adding gaps and
+        // alternative views of the same spans to the top 40 display.
+        let mut classes = [0u64; 7];
         for (name, s) in &sums {
+            let category = if name.starts_with(DRAWS) || name == "draws" {
+                0
+            } else if name.starts_with("compute ") || name == "dispatches" || name.contains(" [compute ") {
+                1
+            } else if name == OWN_GENERATION || name == OWN_SHOWS {
+                2
+            } else if name.starts_with("layer: upscaler") {
+                3
+            } else if name.starts_with("layer:") {
+                4
+            } else if name == START {
+                5
+            } else {
+                6
+            };
+            classes[category] += s.ticks;
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        let [draw, dispatch, fg, upscale, layer, start, other] = classes.map(|t| ms(t) / frames);
+        tracing::info!(
+            "full GPU breakdown, queue {queue}, {frames:.0} frames, ms/frame: draw {draw:.3}, dispatch {dispatch:.3}, FG {fg:.3}, upscale {upscale:.3}, other layer {layer:.3}, start {start:.3}, other {other:.3}"
+        );
         if queue == crate::queues::GRAPHICS && own_times() {
             let of = |name: &str| sums.get(name).copied().unwrap_or_default();
             let (made, shows) = (of(OWN_GENERATION), of(OWN_SHOWS));

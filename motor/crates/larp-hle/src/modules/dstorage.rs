@@ -478,6 +478,51 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// A worker's thread priority, as Windows numbers it
+/// (`LARP_DSTORAGE_PRIORITY`, `asked`): below normal (-1) unless asked,
+/// as before; `translators` (or `above`) is above normal (1), `normal` is
+/// normal (0).
+///
+/// Port of skuza-oss/vodka #1276 by marquezinii, GPL-3.0 ("fix(hle): run
+/// the storage workers level with the list translators"). Adapted: vodka
+/// has threads of its own that translate deferred lists, above normal
+/// unless `LARP_THIN_PRIORITY=normal`, and puts the workers level with
+/// them by default; FAVELA has no such threads, so the word stands for
+/// their level as released there (above normal), and it is opt-in. The
+/// worker count is not changed either (vodka runs two on hosts of 12
+/// logical processors and fewer; here `LARP_DSTORAGE_WORKERS` says).
+///
+/// The title stands where it submitted until its batch's status entry is
+/// written (it polls the entry and does nothing else), and a batch is up
+/// to thousands of requests. The console's hardware takes none of the
+/// title's processors for them. Here a worker under the frame's threads
+/// is taken off its processor in the middle of a request whenever a
+/// frame's work is ready, and on a host with no idle processor one always
+/// is. Measured upstream on a 6C/12T host driving through the city, the
+/// same two workers, their priority changed every 20 s of one drive: from
+/// the title's Submit to the status entry 77 ms at the median, 990 ms at
+/// the 90th percentile and 1.7 s at the 99th at normal; 37 ms, 440 ms and
+/// 630 ms above normal, 2150 requests served a second against 3000, for
+/// the same processor time in the workers. The cost there: about a fifth
+/// of the frame rate over a whole session (the world arrives sooner and
+/// each frame draws more), and more frames of 65 ms or longer.
+fn worker_priority(asked: Option<&str>) -> i32 {
+    const BELOW_NORMAL: i32 = -1;
+    const NORMAL: i32 = 0;
+    const ABOVE_NORMAL: i32 = 1;
+    match asked.map(|a| a.trim().to_ascii_lowercase()).as_deref() {
+        Some("translators" | "above") => ABOVE_NORMAL,
+        Some("normal") => NORMAL,
+        _ => BELOW_NORMAL,
+    }
+}
+
+/// [`worker_priority`] for this run (`LARP_DSTORAGE_PRIORITY`, read once).
+fn worker_priority_now() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| worker_priority(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref()))
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -522,6 +567,14 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        if worker_priority_now() != -1 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                workers = started,
+                priority = worker_priority_now(),
+                "dstorage: workers raised from below normal (LARP_DSTORAGE_PRIORITY; 1 above normal, 0 normal; port of skuza-oss/vodka #1276)"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -556,11 +609,12 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads
+    // unless `LARP_DSTORAGE_PRIORITY` asks otherwise ([`worker_priority`]).
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            worker_priority_now(),
         );
     }
     let mut lanes = scheduler.lock();
@@ -1581,6 +1635,27 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(test_req(source_size, 0), None));
         lanes.submit(id);
+    }
+
+    /// Port of skuza-oss/vodka #1276's test (marquezinii, GPL-3.0), for the
+    /// opt-in here: the workers stay below normal unless asked, and go
+    /// level with vodka's list translators (above normal) or to normal by
+    /// the word.
+    #[test]
+    fn a_storage_worker_is_raised_only_when_asked_for() {
+        const BELOW_NORMAL: i32 = -1;
+        const NORMAL: i32 = 0;
+        const ABOVE_NORMAL: i32 = 1;
+        // As before: below the title's threads.
+        for unasked in [None, Some(""), Some("0"), Some("off"), Some("high"), Some("1")] {
+            assert_eq!(worker_priority(unasked), BELOW_NORMAL, "{unasked:?}");
+        }
+        for translators in ["translators", "TRANSLATORS", " translators ", "above"] {
+            assert_eq!(worker_priority(Some(translators)), ABOVE_NORMAL);
+        }
+        for normal in ["normal", "NORMAL", " normal "] {
+            assert_eq!(worker_priority(Some(normal)), NORMAL);
+        }
     }
 
     #[test]

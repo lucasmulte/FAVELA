@@ -8,10 +8,10 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.11" src="https://img.shields.io/badge/vers%C3%A3o-0.6.11-107c10">
+  <img alt="Versão 0.6.12" src="https://img.shields.io/badge/vers%C3%A3o-0.6.12-107c10">
 </p>
 
-<p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
+<p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="docs/PERGUNTAS-COMUNS.md">Perguntas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
 
 <h3 align="center">O FAVELA roda a SUA cópia de um jogo de Xbox Series X num PC com Windows 11 — com ray tracing, DLSS e geração de quadros.</h3>
 
@@ -84,12 +84,12 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 2. **Instale.** Não precisa de administrador.
 3. **Escolha o seu jogo.** Na primeira abertura o FAVELA procura o jogo sozinho; se não achar, use **Escolher a pasta eu mesmo**.
 4. **Instale a sua tabela BCPack** com o botão **Escolher o meu arquivo BCPack…** do lançador (veja [Como instalar a sua tabela BCPack](#tabela-bcpack)).
-5. **DLSS / FSR:** na aba **DLSS**, baixe as bibliotecas oficiais (NVIDIA ou AMD). Elas vêm dos repositórios oficiais, depois do seu clique, com a assinatura conferida.
-6. Escolha a **predefinição** (Xbox 360, Mínimo · Xbox One, Baixo, Médio, Alto ou Ultra) e clique em **JOGAR**.
+5. **DLSS / FSR:** o **FSR** da AMD já vem no instalador (desde a 0.6.12). Para o **DLSS**, baixe na aba **DLSS** as bibliotecas oficiais da NVIDIA; elas vêm do repositório oficial, depois do seu clique, com a assinatura conferida. A mesma aba atualiza o FSR.
+6. Escolha a **predefinição** (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Médio, Xbox Series X Alto, PS5 Pro ou PC), ou deixe o botão **Configurar para o meu PC** escolher, e clique em **JOGAR**.
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
 
-**Versão 0.6.11:** lançador 0.6.11 e motor FAVELA-28: −1,6 ms por quadro medido no jogo (cópias pela fila de cópia), abertura completa (a telinha cobre as duas levas de shaders), árvores corrigidas, ligações no alto-falante do DualSense e a distância de detalhe da predefinição mantida. Veja o que mudou e o que ainda não foi testado nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.11) e no [CHANGELOG](CHANGELOG.md).
+**Versão 0.6.12:** lançador 0.6.12 e motor FAVELA-29: correções de imagem portadas (sombras, água preta com GI Ultra, nuvens), DLAA no Series S, resoluções 16:10 e 1600x900, predefinições com nomes de console até PS5 Pro e PC, F10 que aplica sem Enter, mods extremos e janelinha de mods, tela Online nova com saves separados e ping, FSR incluso, guia da primeira abertura, Preparar o PC, Preparar o jogo agora, Configurar para o meu PC, Voltar à versão anterior e relatos automáticos com o seu consentimento. **Muita coisa é nova e ainda pouco testada no jogo**, e esta versão não promete ms a menos (o ganho medido da semana, −1,6 ms, já veio na 0.6.11). Veja tudo nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.12) e no [CHANGELOG](CHANGELOG.md).
 
 ### Como instalar a sua tabela BCPack
 
@@ -106,7 +106,9 @@ Se preferir fazer à mão: crie a pasta `%LOCALAPPDATA%\FAVELA\bcpack\` e copie 
 
 ### Primeira abertura
 
-Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita.
+Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita. **Na 0.6.12 o tradutor de shaders mudou, então quem atualiza passa por essa preparação mais uma vez.**
+
+Para não esperar na telinha, use **Preparar o jogo agora** na aba Jogar: o lançador prepara os shaders antes, sem abrir o jogo, e você entra pronto. Na telinha, o botão **Uso da CPU** (50% a 100%) deixa o PC mais leve enquanto ela trabalha.
 
 ## Recursos
 
@@ -116,10 +118,13 @@ Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do j
 - **DLSS** (Qualidade, DLAA e outros modos), **Nativo** sem IA (o TAA do jogo em 100%), **Reflex 2** experimental, **geração de quadros 2x a 6x** (5x e 6x nas RTX 50), **Dinâmico (NVIDIA)** e **Dinâmico (FAVELA)** com alvo de FPS, **Reflex**.
 - **AMD:** **FSR 4** (RX 9000) e **FSR 3.1**, com geração de quadros, e **Anti-Lag 2**.
 - **HDR**, **tela cheia**, janela sem borda ou janela.
-- **Predefinições** Xbox 360 e Mínimo · Xbox One (para PC fraco), Baixo, Médio, Alto e Ultra, com o gráfico do **Series X** ou do **Series S**; densidade de pedestres e de trânsito.
+- **Predefinições** com nomes de console: Xbox 360 < Xbox One < Xbox Series S < Xbox Series X Médio < Xbox Series X Alto < PS5 Pro < PC (e Personalizado), com o gráfico do **Series X** ou do **Series S**; **Configurar para o meu PC** escolhe por você; densidade de pedestres e de trânsito.
+- **Resoluções** 16:9, ultrawide, **16:10** (2560x1600, 1920x1200, 1680x1050, 1280x800) e 1600x900; **DLAA no Series S** até 1440 linhas.
 - **Mecânicas** (F10): primeira pessoa, campo de visão, câmera do veículo ao centro e sem barras de cinema, tudo desligado por padrão.
 - **Controles:** DualSense com gatilhos adaptativos, luz, vibração HD e alto-falante (USB e Bluetooth); ícones de botão que **trocam sozinhos** entre PlayStation, Xbox e teclado; teclado e mouse como no PC.
-- **Menu F10** (ou **△ + ↑** no controle): opções do motor e **mods do modo história** (modo Deus, sem polícia, consertar carro, gerar veículo, teleporte e mais), com favoritos.
+- **Menu F10** (ou **△ + ↑** no controle): opções do motor que **aplicam com as setas, sem Enter**, com a predefinição no topo e marcas brancas de quem é cada opção; **mods do modo história** (modo Deus, sem polícia, estrelas, clima, hora, qualquer veículo, teleporte e mais) e **Mods extremos** (virar outra pessoa ou um animal, tamanho, trocar de carro), com favoritos e uma **janelinha de mods** por cima do jogo.
+- **Online e co-op:** tela Online simples, saves separados para Single, Multiplayer e Co-op, ping e região dos servidores, aba **Rede** no F10.
+- **Lançador:** guia da primeira abertura (com **Pular**), **Preparar o PC** (memória de shaders da NVIDIA e outros ajustes, com Desfazer), **prévias** das opções feitas no seu PC, **FSR incluso**, **Voltar à versão anterior** e um idioma só para o lançador, o F10 e o jogo.
 - **Saves com foto e porcentagem**, pontos para voltar e **Desfazer**; saves protegidos contra quedas no meio do salvamento.
 - **Modo foto:** as fotos vão para a aba **Fotos** do lançador.
 - **Conquistas**, **mods de arquivo** (aba Mods) e opções do motor dentro do próprio menu do jogo, com **Sair do jogo** seguro.
@@ -164,13 +169,14 @@ O jogo pesa mais no **processador** do que na placa; cada versão nova do motor 
 - **"Sem DirectX 12".** A placa ou o driver não oferece o que o motor exige: atualize o driver.
 - **"O motor não reconhece este jogo".** O executável não é a versão 1.0.2.1 do jogo: escolha a pasta certa.
 - **Os saves "sumiram".** Abra a aba **Saves** e abra sempre o FAVELA pelo atalho FAVELA.
-- **Quero perguntar ou relatar um erro.** Veja [Relatar um problema](#relatar).
+- **O jogo caiu com "placa removida" (0x887A0005).** Use **Configurações → Preparar o PC** no lançador (memória de shaders da NVIDIA em 2 GB) e feche programas de sobreposição. Detalhes nas [Perguntas comuns](docs/PERGUNTAS-COMUNS.md).
+- **Quero perguntar ou relatar um erro.** Veja as [Perguntas comuns](docs/PERGUNTAS-COMUNS.md) e [Relatar um problema](#relatar).
 
 ### Relatar um problema
 
 <a id="relatar"></a>
 
-No lançador, o botão **Reportar problema** monta um relatório com os dados do seu PC, troca o seu nome de usuário nos caminhos por `<usuario>` e **mostra tudo antes de qualquer envio**. Você pode **Juntar relatório** (um .zip em Documentos) ou **Enviar relatório** (veja [Privacidade](#privacidade)). Depois, abra uma [issue](https://github.com/lucasmulte/FAVELA/issues/new/choose).
+No lançador, o botão **Reportar problema** monta um relato com os dados do seu PC, tira o seu nome, as suas pastas e os seus endereços e **mostra tudo antes de enviar**. **Enviar o relato** manda direto ao projeto, **sem precisar de conta no GitHub**, e guarda uma cópia (.zip) na Área de Trabalho. Também dá para abrir uma [issue](https://github.com/lucasmulte/FAVELA/issues/new/choose) com a sua conta. Veja [Como reportar um problema](docs/PERGUNTAS-COMUNS.md#como-reportar-um-problema).
 
 ## Privacidade
 
@@ -178,7 +184,8 @@ No lançador, o botão **Reportar problema** monta um relatório com os dados do
 
 - **Contador "online agora"** (opcional): o lançador avisa um contador que há um lançador aberto. Só vai um identificador aleatório de cada abertura. Pode ser desligado em Configurações.
 - **FPS da comunidade** (opcional, **desligado por padrão**): só nome da build, console, ray tracing, modo de imagem, média e 1% baixo de quadros e a **família** da placa.
-- **Relatório de queda** (opcional, **só com o seu clique**): mostra **exatamente** o que vai, sem saves, com o seu nome trocado por `<usuario>`. O servidor não guarda o seu IP e apaga o relatório em 60 dias.
+- **Registros das partidas** (opcional, **com o seu consentimento**, perguntado na instalação ou na primeira abertura): ao fim de cada partida, o registro técnico vai ao projeto **já limpo**: sem o seu nome, o nome do PC, as suas pastas, IP, e-mail, saves, arquivos do jogo ou a tabela BCPack. Partidas com problema viram um relato no GitHub do projeto, sem nada pessoal; as outras entram só numa contagem por dia. Os registros são apagados em 30 a 60 dias. Desligue em **Configurações → Lançador → Enviar registros**. Detalhes nas [Perguntas comuns](docs/PERGUNTAS-COMUNS.md#o-favela-envia-o-registro-das-partidas).
+- **Reportar problema** (só com o seu clique): mostra **exatamente** o que vai antes de enviar.
 - **Atualizações e buscas no GitHub:** só leem informações públicas; nada é instalado sem o seu clique.
 - O FAVELA **nunca** envia os seus saves.
 
@@ -186,7 +193,7 @@ No lançador, o botão **Reportar problema** monta um relatório com os dados do
 
 - **Motor:** GPL-3.0-or-later, feito a partir de projetos livres da comunidade (os créditos de cada um estão em [CREDITOS.md](CREDITOS.md)). O código-fonte correspondente ao instalador está em [`motor/`](motor/), no commit indicado em [`motor/LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md).
 - **Lançador:** distribuído em binário junto do motor; os termos estão em `licenses\` dentro da instalação.
-- **NVIDIA** (Streamline, DLSS, geração de quadros, Reflex) e **AMD** (FidelityFX): componentes oficiais, de licença própria, baixados dos repositórios oficiais.
+- **NVIDIA** (Streamline, DLSS, geração de quadros, Reflex) e **AMD** (FidelityFX): componentes oficiais, de licença própria. As DLLs do DLSS são baixadas do repositório oficial da NVIDIA; o FSR da AMD vem no instalador, como a licença da AMD permite.
 - **Manrope** (fonte): SIL OFL 1.1.
 
 ## Aviso legal

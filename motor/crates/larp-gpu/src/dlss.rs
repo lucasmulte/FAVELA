@@ -160,7 +160,79 @@ fn series_s() -> bool {
 /// Whether a native scale is asked for on a Series S, where it is answered
 /// as Quality ([`asked_scale`]).
 fn native_refused() -> bool {
-    f32::from_bits(ASKED_SCALE.load(Relaxed)) >= NATIVE && series_s()
+    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    scale >= NATIVE && series_s() && resolved_scale(scale, crate::console::current(), asked_upscaler(), SERIES_S_NATIVE_OUTPUT.get().copied()) < NATIVE
+}
+
+// Series S DLAA: port of skuza-oss/vodka (GPL-3.0) bc10254c "Release VODKA
+// v0.6.2 ... Series S DLAA" (`native_allowed`, `render_pools_ready`, the
+// output rectangle for native DLAA). The title's stop at a render of the
+// output's size on a Series S is its render pools: with the alias pool and
+// the write-combined heap enlarged and the back buffers' block sized for the
+// output (`apps/larp` `capacities`, `ui_pool_for_resolution`), DLAA runs
+// there too. FAVELA: our output list (16:9 and 16:10 sizes up to 1440 lines),
+// and the test variable below.
+
+/// The output a Series S run may render natively at: set once by the host
+/// when every pool patch for it held ([`series_s_native_ready`]).
+static SERIES_S_NATIVE_OUTPUT: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// The host: the render pools and the back buffers' block of this run were
+/// all patched for a `width` x `height` output (vodka's `render_pools_ready`).
+pub fn series_s_native_ready(width: u32, height: u32) {
+    if SERIES_S_NATIVE_OUTPUT.set((width, height)).is_ok() {
+        tracing::info!(target: "larp_gpu::host", width, height, "upscaler: render pools ready for native DLAA on a Series S at this output");
+    }
+}
+
+/// The variable of the Series S native rule (13/12): `0` keeps the old
+/// guard (native always answered as Quality on a Series S); `force` lets it
+/// through at any output, pools or not (a test only: the title may stop).
+pub const SERIES_S_NATIVE_ENV: &str = "LARP_SERIES_S_NATIVE";
+
+fn series_s_native_env() -> Option<&'static str> {
+    static ENV: OnceLock<Option<&'static str>> = OnceLock::new();
+    *ENV.get_or_init(|| match std::env::var(SERIES_S_NATIVE_ENV).ok().as_deref().map(str::trim) {
+        Some("0") => Some("0"),
+        Some(v) if v.eq_ignore_ascii_case("force") => {
+            tracing::warn!(target: "larp_gpu::host", "upscaler: {SERIES_S_NATIVE_ENV}=force: native let through on a Series S at any output, a test (the title may stop)");
+            Some("force")
+        }
+        _ => None,
+    })
+}
+
+/// Native on a Series S only under DLSS (DLAA), at an output of
+/// [`series_s_native_output`] (up to 1440 lines) whose pools were all patched (vodka: "Series
+/// S needs the enlarged pools even when the output is a stock size. Limit
+/// native mode to the output presets through 1440p").
+fn native_allowed(console: crate::console::Console, upscaler: u32, output: Option<(u32, u32)>) -> bool {
+    console != crate::console::Console::SeriesS || (upscaler == DLSS && output.is_some_and(series_s_native_output))
+}
+
+/// The outputs a Series S may render natively at (DLAA), its pools ready:
+/// the title's 16:9 sizes up to 2560x1440 and, FAVELA 13/12, 1600x900 and
+/// the 16:10 ones up to 1920x1200 (vodka's list; up to 1440 lines, so not
+/// 2560x1600 nor the ultrawide ones).
+pub fn series_s_native_output((w, h): (u32, u32)) -> bool {
+    matches!(
+        (w, h),
+        (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (1600, 900) | (1280, 800) | (1680, 1050) | (1920, 1200)
+    )
+}
+
+/// The scale a Series S takes: only exactly 1.0 opts into DLAA, where
+/// [`native_allowed`]; any other native-ish scale is Quality there.
+fn resolved_scale(scale: f32, console: crate::console::Console, upscaler: u32, output: Option<(u32, u32)>) -> f32 {
+    if console != crate::console::Console::SeriesS || scale < NATIVE {
+        return scale;
+    }
+    match series_s_native_env() {
+        Some("force") => scale,
+        Some(_) => QUALITY,
+        None if scale == 1.0 && native_allowed(console, upscaler, output) => scale,
+        None => QUALITY,
+    }
 }
 
 /// The scale asked for, as the console can take it. The title asserts
@@ -170,17 +242,17 @@ fn native_refused() -> bool {
 /// (vodka 5fc8088, "Native / DLAA upscaler mode (Series X only)".)
 fn asked_scale() -> f32 {
     let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
-    if scale >= NATIVE && series_s() {
+    let resolved = resolved_scale(scale, crate::console::current(), asked_upscaler(), SERIES_S_NATIVE_OUTPUT.get().copied());
+    if resolved != scale {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
-                "upscaler: native (DLAA, FSR Native AA, or the title's own at 100%) is not supported on a Series S, \
-                 where the title stops at a render of the output's size; Quality (0.667) is used instead"
+                "upscaler: native on a Series S needs DLSS (DLAA), scale 1.0 and the render pools patched for an output of \
+                 the list up to 1440 lines (16:9 up to 2560x1440, 16:10 up to 1920x1200); Quality (0.667) is used instead"
             );
         }
-        return QUALITY;
     }
-    scale
+    resolved
 }
 
 /// The title's own upscaler's scale (its method `title+0x28f1e70`, which
@@ -442,10 +514,24 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let selected = taken();
+    let mut scale = f32::from_bits(selected as u32);
+    // (vodka bc10254c: a changed or substituted output never inherits
+    // another size's permission to render natively on a Series S.)
+    if scale == 1.0 && series_s() && series_s_native_env().is_none() && SERIES_S_NATIVE_OUTPUT.get().copied() != Some((width as u32, height as u32)) {
+        scale = QUALITY;
+    }
+    scaled_size(width, height, scale, upscaler_of(selected))
+}
+
+/// Each side the scale of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) not past the output's; native DLAA uses the output
+/// rectangle itself, 1080-line outputs too (vodka bc10254c).
+fn scaled_size(width: i32, height: i32, scale: f32, upscaler: u32) -> (i32, i32) {
+    let unit = if upscaler == DLSS && scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+        let lines = (f64::from(output) * f64::from(scale) / f64::from(unit) + 0.5).floor() as i32;
+        lines.min(output / unit).max(1) * unit
     };
     (side(width), side(height))
 }
@@ -1873,8 +1959,31 @@ mod native_tests {
         assert_eq!(perf_quality(2.0 / 3.0), 2, "Quality");
     }
 
-    /// The title asserts at a render of the output's size on a Series S:
-    /// native is answered there as Quality, and the menu says why.
+    /// Series S DLAA (vodka bc10254c): only DLSS at exactly 1.0, at an
+    /// output of the 16:9 list up to 1440p whose pools were patched.
+    #[test]
+    fn a_series_s_renders_natively_only_with_dlss_at_a_ready_listed_output() {
+        use crate::console::Console::{SeriesS, SeriesX};
+        for output in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (1600, 900), (1280, 800), (1680, 1050), (1920, 1200)] {
+            assert_eq!(resolved_scale(1.0, SeriesS, DLSS, Some(output)), 1.0, "{output:?}");
+            assert_eq!(resolved_scale(1.0, SeriesS, FSR, Some(output)), QUALITY, "FSR {output:?}");
+            assert_eq!(resolved_scale(1.0, SeriesS, OWN, Some(output)), QUALITY, "own {output:?}");
+            assert_eq!(resolved_scale(0.99, SeriesS, DLSS, Some(output)), QUALITY, "near-native {output:?}");
+        }
+        assert_eq!(resolved_scale(1.0, SeriesS, DLSS, Some((3840, 2160))), QUALITY, "4K");
+        assert_eq!(resolved_scale(1.0, SeriesS, DLSS, Some((3440, 1440))), QUALITY, "wide");
+        assert_eq!(resolved_scale(1.0, SeriesS, DLSS, Some((2560, 1600))), QUALITY, "16:10 past 1440 lines");
+        assert_eq!(resolved_scale(1.0, SeriesS, DLSS, None), QUALITY, "pools not ready");
+        assert_eq!(resolved_scale(1.0, SeriesX, OWN, None), 1.0, "the Series X as before");
+        assert_eq!(resolved_scale(0.5, SeriesS, DLSS, None), 0.5);
+        // Native DLAA renders the output rectangle itself; scaled modes keep the grid.
+        assert_eq!(scaled_size(1920, 1080, 1.0, DLSS), (1920, 1080));
+        assert_eq!(scaled_size(1920, 1080, 1.0, FSR), (1920, 1072));
+        assert_eq!(scaled_size(2560, 1440, 2.0 / 3.0, DLSS), (1712, 960));
+    }
+
+    /// Without the pools ready for the output (as in this test), native is
+    /// answered as Quality on a Series S, and the menu says why.
     #[test]
     fn a_series_s_takes_quality_for_native() {
         let (was_console, was_scale) = (console::current(), ASKED_SCALE.load(Relaxed));

@@ -36,6 +36,16 @@
 //! profile of the new console are remembered as custom ([`KEPT_KEY`]), so
 //! that going back does not make them that profile of the old one (its rays
 //! turned on again).
+//!
+//! Extreme (decided by the user on 10/12/2026): a fifth profile after
+//! ultra, experimental and not recommended: every option at the most the
+//! title takes beyond ultra (numbers past ultra up to the largest value
+//! proven not to break the picture; the others as ultra), for whoever has
+//! the machine for it. Until the measurement (`integ/ULTRA-LISTRAS-1012.md`)
+//! gives its numbers, its sections are a placeholder equal to ultra, and it
+//! is hidden: no chooser shows it and no file is said to be it, unless
+//! [`EXTREME_ENV`] is `1` ([`extreme_shown`]). Hidden, options that are
+//! extreme are custom.
 
 use std::sync::OnceLock;
 
@@ -54,11 +64,17 @@ pub enum Profile {
     Medium,
     High,
     Ultra,
+    /// Experimental, not recommended; hidden unless [`extreme_shown`].
+    Extreme,
 }
 
 impl Profile {
-    /// From the least to the most (the menus' order).
-    pub const ALL: [Profile; 6] = [Profile::Xbox360, Profile::Minimo, Profile::Low, Profile::Medium, Profile::High, Profile::Ultra];
+    /// Every profile the data has, the hidden one too, from the least to the
+    /// most: the order they are shown (the menus' order) and tried by
+    /// [`matching`] (ultra before extreme, so that options that are both, as
+    /// while extreme is a placeholder, are ultra).
+    pub const ALL: [Profile; 7] =
+        [Profile::Xbox360, Profile::Minimo, Profile::Low, Profile::Medium, Profile::High, Profile::Ultra, Profile::Extreme];
 
     /// Its name in the data and in the settings file.
     pub const fn name(self) -> &'static str {
@@ -69,12 +85,57 @@ impl Profile {
             Profile::Medium => "medium",
             Profile::High => "high",
             Profile::Ultra => "ultra",
+            Profile::Extreme => "extreme",
         }
     }
 
+    /// The profile named `name` (any case), shown or not.
     pub fn of(name: &str) -> Option<Profile> {
         Profile::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(name.trim()))
     }
+
+    /// Whether it is experimental: shown only when [`extreme_shown`].
+    pub const fn experimental(self) -> bool {
+        matches!(self, Profile::Extreme)
+    }
+}
+
+/// The variable of the extreme profile ("PC"): since 13/12/2026 (the
+/// user's decision) it is shown always, as the launcher shows it; `0` hides
+/// it (and the data's placeholder, while it says so).
+pub const EXTREME_ENV: &str = "LARP_PROFILE_EXTREMO";
+
+/// Whether the extreme profile is shown in this run: unless [`EXTREME_ENV`]
+/// is `0` or the data is still its placeholder (read once).
+pub fn extreme_shown() -> bool {
+    static SHOWN: OnceLock<bool> = OnceLock::new();
+    *SHOWN.get_or_init(|| shown_by(std::env::var(EXTREME_ENV).ok().as_deref(), extreme_placeholder()))
+}
+
+/// [`extreme_shown`] for a value of [`EXTREME_ENV`] and whether the data is
+/// the placeholder.
+const fn shown_by(env: Option<&str>, placeholder: bool) -> bool {
+    !placeholder && !matches!(env, Some(v) if v.len() == 1 && v.as_bytes()[0] == b'0')
+}
+
+/// The profiles a chooser shows (and a file may be said to be), in order:
+/// all of them with `extreme`, else all but extreme.
+pub const fn shown_with(extreme: bool) -> &'static [Profile] {
+    const WITHOUT_EXTREME: [Profile; 6] = [Profile::Xbox360, Profile::Minimo, Profile::Low, Profile::Medium, Profile::High, Profile::Ultra];
+    if extreme { &Profile::ALL } else { &WITHOUT_EXTREME }
+}
+
+/// Whether the data's extreme is still the placeholder: a comment line of
+/// the data begins `; PLACEHOLDER` (the line above each of its sections
+/// until the measurement fills them; a test holds that its lines are then
+/// ultra's).
+pub fn extreme_placeholder() -> bool {
+    DATA.lines().any(|line| line.trim_start().starts_with("; PLACEHOLDER"))
+}
+
+/// The profiles shown in this run ([`shown_with`] [`extreme_shown`]).
+pub fn shown() -> &'static [Profile] {
+    shown_with(extreme_shown())
 }
 
 /// A console's name in the data.
@@ -133,12 +194,31 @@ fn sections() -> &'static [Section] {
 /// text of its value (one of the option's choices, or `default`). Empty if
 /// the data has no such section.
 pub fn values(profile: Profile, series_s: bool) -> &'static [(&'static str, &'static str)] {
-    sections().iter().find(|s| s.profile == profile && s.series_s == series_s).map_or(&[], |s| s.values.as_slice())
+    values_in(sections(), profile, series_s)
+}
+
+fn values_in(sections: &[Section], profile: Profile, series_s: bool) -> &[(&'static str, &'static str)] {
+    sections.iter().find(|s| s.profile == profile && s.series_s == series_s).map_or(&[], |s| s.values.as_slice())
 }
 
 /// The keys of the quality options: the ones a profile sets.
 pub fn quality_keys() -> Vec<&'static str> {
     values(Profile::High, false).iter().map(|(key, _)| *key).collect()
+}
+
+/// What goes with a profile when it is applied, beyond its quality options
+/// (as the launcher writes with it, `AjustesDoJogo.ExtrasDoXbox360` and
+/// `UpscalerDoMinimo`; 13/12/2026): Xbox 360's output 1280x720 (the least,
+/// never lower: larpcity #5256), the upscaler at ultra performance, no frame
+/// generation and a 30 fps cap; the minimum's upscaler at performance. No
+/// quality option: changing one afterwards leaves the profile what it is.
+/// (Which upscaler runs is not written: the file's, or the card's own.)
+pub const fn companions(profile: Profile) -> &'static [(&'static str, &'static str)] {
+    match profile {
+        Profile::Xbox360 => &[("resolution", "1280x720"), ("upscaler_mode", "ultra performance"), ("frame_generation", "off"), ("frame_rate", "30")],
+        Profile::Minimo => &[("upscaler_mode", "performance")],
+        _ => &[],
+    }
 }
 
 /// Whether two texts of an option's value are the same value (any case; a
@@ -175,10 +255,20 @@ pub fn canonical(key: &str, text: &str) -> String {
 /// The profile every quality option's value agrees with, for a console:
 /// `value_of` gives a key's text in the settings file (`None`: not there,
 /// which is `default`). Values are compared as [`canonical`] has them.
-/// `None`: no profile, "custom".
+/// `None`: no profile, "custom". Only the profiles shown in this run
+/// ([`shown`]): options that are extreme while it is hidden are custom.
 pub fn matching(series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Option<Profile> {
-    Profile::ALL.into_iter().find(|profile| {
-        let values = values(*profile, series_s);
+    matching_among(shown(), series_s, value_of)
+}
+
+/// [`matching`] among `profiles` (tried in their order).
+pub fn matching_among(profiles: &[Profile], series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Option<Profile> {
+    matching_in(sections(), profiles, series_s, value_of)
+}
+
+fn matching_in(sections: &[Section], profiles: &[Profile], series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Option<Profile> {
+    profiles.iter().copied().find(|profile| {
+        let values = values_in(sections, *profile, series_s);
         !values.is_empty()
             && values.iter().all(|(key, want)| canonical(key, value_of(key).as_deref().unwrap_or("default")) == canonical(key, want))
     })
@@ -226,6 +316,8 @@ pub const fn kept_text(profile: Profile, series_s: bool) -> &'static str {
         (Profile::High, true) => "high.series-s",
         (Profile::Ultra, false) => "ultra.series-x",
         (Profile::Ultra, true) => "ultra.series-s",
+        (Profile::Extreme, false) => "extreme.series-x",
+        (Profile::Extreme, true) => "extreme.series-s",
     }
 }
 
@@ -237,14 +329,20 @@ pub const fn kept_text(profile: Profile, series_s: bool) -> &'static str {
 /// with the host's rays off on the Series S (never turned on by going to
 /// the Series X). Options that are a profile only because custom ones were
 /// kept through the last change ([`KEPT_KEY`] says that profile of the old
-/// console) are custom still.
+/// console) are custom still. (Only the profiles shown in this run follow:
+/// extreme while hidden is custom.)
 pub fn follow_console(was_series_s: bool, now_series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Follow {
+    follow_console_among(shown(), was_series_s, now_series_s, value_of)
+}
+
+/// [`follow_console`] with `profiles` the ones shown.
+pub fn follow_console_among(profiles: &[Profile], was_series_s: bool, now_series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Follow {
     if was_series_s == now_series_s {
         return Follow::Same;
     }
     let kept = value_of(KEPT_KEY);
     let kept_as = |profile: Profile| kept.as_deref().is_some_and(|text| same(text, kept_text(profile, was_series_s)));
-    if let Some(profile) = matching(was_series_s, &value_of).filter(|p| !kept_as(*p)) {
+    if let Some(profile) = matching_among(profiles, was_series_s, &value_of).filter(|p| !kept_as(*p)) {
         return Follow::Profile(profile);
     }
     let rays = canonical(HOST_RT_KEY, value_of(HOST_RT_KEY).as_deref().unwrap_or("default"));
@@ -268,10 +366,15 @@ pub fn follow_lines(follow: Follow, now_series_s: bool) -> Vec<(&'static str, &'
 /// anything else, nothing. `None` for no change of console (the line stays
 /// as it is).
 pub fn follow_kept(follow: Follow, now_series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    follow_kept_among(shown(), follow, now_series_s, value_of)
+}
+
+/// [`follow_kept`] with `profiles` the ones shown.
+pub fn follow_kept_among(profiles: &[Profile], follow: Follow, now_series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
     match follow {
         Follow::Same => None,
         Follow::Profile(_) => Some(KEPT_NONE),
-        Follow::Custom | Follow::CustomRaysOff => Some(matching(now_series_s, value_of).map_or(KEPT_NONE, |p| kept_text(p, now_series_s))),
+        Follow::Custom | Follow::CustomRaysOff => Some(matching_among(profiles, now_series_s, value_of).map_or(KEPT_NONE, |p| kept_text(p, now_series_s))),
     }
 }
 
@@ -321,17 +424,20 @@ mod tests {
     #[test]
     fn the_data_names_only_options_and_their_values_in_every_section() {
         assert_eq!(faults(), Vec::<String>::new());
-        assert_eq!(sections().len(), 12, "six profiles for two consoles");
+        assert_eq!(sections().len(), 14, "seven profiles for two consoles");
         assert!(quality_keys().len() > 20);
     }
 
     #[test]
     fn a_file_with_a_profile_s_lines_is_that_profile_and_one_line_off_is_custom() {
-        for series_s in [false, true] {
-            for profile in Profile::ALL {
+        for (series_s, extreme) in [(false, false), (true, false), (false, true), (true, true)] {
+            let shown = shown_with(extreme);
+            for profile in shown.iter().copied() {
                 let lines = values(profile, series_s);
                 let of = |key: &str| lines.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned());
-                assert_eq!(matching(series_s, of), Some(profile), "{profile:?} {series_s}");
+                // (Extreme while it is ultra's lines, a placeholder, is ultra.)
+                let is = if profile == Profile::Extreme && extreme_is_ultra(series_s) { Profile::Ultra } else { profile };
+                assert_eq!(matching_among(shown, series_s, of), Some(is), "{profile:?} {series_s}");
                 // One quality option of the title's changed by hand: no
                 // profile has that file.
                 let (changed, was) = lines[2];
@@ -339,7 +445,7 @@ mod tests {
                 let other = SETTINGS.iter().find(|s| s.key == changed).and_then(|s| s.choices.iter().map(|c| c.text).find(|t| !same(t, was)));
                 let Some(other) = other else { continue };
                 let off = |key: &str| if key == changed { Some(other.to_owned()) } else { of(key) };
-                assert_ne!(matching(series_s, off), Some(profile), "{profile:?} {series_s}: {changed} = {other}");
+                assert_ne!(matching_among(shown, series_s, off), Some(is), "{profile:?} {series_s}: {changed} = {other}");
             }
         }
     }
@@ -379,18 +485,18 @@ mod tests {
     }
 
     #[test]
-    fn low_and_ultra_are_the_least_and_the_most_of_what_can_be_counted() {
+    fn low_and_extreme_are_the_least_and_the_most_of_what_can_be_counted() {
         // Where an option's choices are numbers in order, low has the first
-        // and ultra the last.
-        // (ssro_sample_count is not: its most, 8, draws vertical stripes on reflecting
-        // surfaces, 10/12/2026; ultra keeps the console's own.)
+        // and extreme ("PC", every option at its most: the user's rule of
+        // 13/12/2026) the last; ultra ("PS5 Pro") is the console's High with
+        // only the improvements worth their cost, so not the most here.
         for key in ["grass_lod", "lod_scale", "water_reflection_res_x", "water_reflection_res_y"] {
             let setting = SETTINGS.iter().find(|s| s.key == key).expect("the option");
             let (least, most) = (setting.choices.first().expect("choices").text, setting.choices.last().expect("choices").text);
             for series_s in [false, true] {
                 let get = |profile| values(profile, series_s).iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
                 assert_eq!(get(Profile::Low), Some(least), "{key}");
-                assert_eq!(get(Profile::Ultra), Some(most), "{key}");
+                assert_eq!(get(Profile::Extreme), Some(most), "{key}");
             }
         }
     }
@@ -437,6 +543,7 @@ mod tests {
             // A file with its lines is the minimum, not low.
             let of = |key: &str| minimo.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned());
             assert_eq!(matching(series_s, of), Some(Profile::Minimo));
+            // (Extreme, "PC", has everything at its most: small objects all drawn, 0.)
             for profile in [Profile::Low, Profile::Medium, Profile::High, Profile::Ultra] {
                 let get = values(profile, series_s).iter().find(|(k, _)| *k == "small_cull_threshold").map(|(_, v)| *v);
                 assert_eq!(get, Some("default"), "{profile:?}");
@@ -486,6 +593,24 @@ mod tests {
     }
 
     #[test]
+    fn companions_are_choices_of_options_outside_the_profile() {
+        let keys = quality_keys();
+        for profile in Profile::ALL {
+            for (key, text) in companions(profile) {
+                assert!(!keys.contains(key), "{profile:?}: {key} is a quality option");
+                let setting = SETTINGS.iter().find(|s| s.key == *key).unwrap_or_else(|| panic!("{key}: no option"));
+                assert!(setting.choices.iter().any(|c| same(c.text, text)), "{profile:?}: {key} = {text} is no choice");
+            }
+        }
+        assert_eq!(companions(Profile::Xbox360), &[("resolution", "1280x720"), ("upscaler_mode", "ultra performance"), ("frame_generation", "off"), ("frame_rate", "30")]);
+        // 1280x720 is the least output the option has: never lower.
+        let resolution = SETTINGS.iter().find(|s| s.key == "resolution").expect("the option");
+        assert_eq!(resolution.choices.last().map(|c| c.text), Some("1280x720"));
+        assert_eq!(companions(Profile::Minimo), &[("upscaler_mode", "performance")]);
+        assert!([Profile::Low, Profile::Medium, Profile::High, Profile::Ultra, Profile::Extreme].iter().all(|p| companions(*p).is_empty()));
+    }
+
+    #[test]
     fn names_are_read_whatever_their_case_and_others_are_none() {
         assert_eq!(Profile::of(" High "), Some(Profile::High));
         assert_eq!(Profile::of("ULTRA"), Some(Profile::Ultra));
@@ -499,6 +624,8 @@ mod tests {
                 assert_eq!(kept_text(profile, series_s), format!("{}.{}", profile.name(), console_name(series_s)));
             }
         }
+        assert_eq!(Profile::of(" Extreme "), Some(Profile::Extreme));
+        assert_eq!(Profile::Extreme.name(), "extreme");
         assert_eq!(console_name(true), "series-s");
     }
 
@@ -536,8 +663,8 @@ mod tests {
         assert_eq!(follow, Follow::Profile(Profile::High));
         assert_eq!(matching(true, |k| on_s.get(k).cloned()), Some(Profile::High), "the Series S's own");
         assert_eq!(canonical(HOST_RT_KEY, &on_s[HOST_RT_KEY]), "off", "the Series S's high has no rays");
-        // Every profile, both ways.
-        for profile in Profile::ALL {
+        // Every profile shown, both ways.
+        for profile in shown_with(false).iter().copied() {
             for was_s in [false, true] {
                 let file = lines_of(values(profile, was_s));
                 let (follow, after) = change_console(&file, was_s, !was_s);
@@ -636,7 +763,7 @@ mod tests {
         assert_eq!((follow, canonical(HOST_RT_KEY, &back[HOST_RT_KEY]).as_str()), (Follow::Custom, "off"));
         // Every profile of the X that differs from the S's only in what
         // custom kept: none comes back as the X's profile.
-        for profile in Profile::ALL {
+        for profile in shown_with(false).iter().copied() {
             let on_s = lines_of(values(profile, true));
             let mut kept = on_s.clone();
             kept.insert(KEPT_KEY.to_owned(), kept_text(profile, true).to_owned());
@@ -657,6 +784,135 @@ mod tests {
         let (_, after) = change_console(&file, true, false);
         assert_eq!(after.get(KEPT_KEY).map(String::as_str), Some(KEPT_NONE));
         assert!(kept_is(None, KEPT_NONE) && kept_is(Some(" NONE "), KEPT_NONE) && !kept_is(Some("high.series-s"), KEPT_NONE));
+    }
+
+    /// Whether extreme's lines are ultra's, for a console (its placeholder).
+    fn extreme_is_ultra(series_s: bool) -> bool {
+        values(Profile::Extreme, series_s) == values(Profile::Ultra, series_s)
+    }
+
+    #[test]
+    fn extreme_is_shown_unless_zero_or_placeholder() {
+        // 13/12/2026: PC is always there (the user's decision); 0 hides it,
+        // as does a placeholder table.
+        assert!(shown_by(None, false) && shown_by(Some("1"), false) && shown_by(Some(""), false));
+        assert!(!shown_by(Some("0"), false) && !shown_by(None, true) && !shown_by(Some("1"), true));
+        assert!(!extreme_placeholder(), "the data has PC's values");
+    }
+
+    #[test]
+    fn extreme_is_last_and_shown_only_when_asked() {
+        assert_eq!(shown_with(false), &[Profile::Xbox360, Profile::Minimo, Profile::Low, Profile::Medium, Profile::High, Profile::Ultra]);
+        assert_eq!(shown_with(true), &Profile::ALL);
+        assert_eq!(Profile::ALL.last(), Some(&Profile::Extreme));
+        assert!(Profile::ALL.iter().all(|p| p.experimental() == (*p == Profile::Extreme)));
+        assert_eq!(EXTREME_ENV, "LARP_PROFILE_EXTREMO");
+        assert_eq!(kept_text(Profile::Extreme, true), "extreme.series-s");
+        assert_eq!(kept_text(Profile::Extreme, false), "extreme.series-x");
+    }
+
+    #[test]
+    fn extreme_s_data_is_a_placeholder_equal_to_ultra_while_the_file_says_so() {
+        // Until the measurement (ULTRA-LISTRAS-1012) gives its numbers, the
+        // sections say PLACEHOLDER and are ultra's lines; once they are
+        // filled, the word goes and extreme differs from ultra somewhere.
+        let placeholder = extreme_placeholder();
+        for series_s in [false, true] {
+            assert_eq!(extreme_is_ultra(series_s), placeholder, "series_s {series_s}");
+        }
+        // The rays as ultra has them on each console (the Series S's rules).
+        for series_s in [false, true] {
+            let rays = |p| values(p, series_s).iter().find(|(k, _)| *k == HOST_RT_KEY).map(|(_, v)| *v);
+            assert_eq!(rays(Profile::Extreme), rays(Profile::Ultra), "series_s {series_s}");
+        }
+    }
+
+    #[test]
+    fn extreme_is_every_option_at_its_most() {
+        // "PC" (the user's rule, 13/12): every option at the most it has,
+        // whatever it costs; `default` only where the console's own is past
+        // the choices (volumetrics and water on the Series X).
+        for series_s in [false, true] {
+            for (key, value) in values(Profile::Extreme, series_s) {
+                let setting = SETTINGS.iter().find(|s| s.key == *key).expect("an option");
+                if *value == "default" {
+                    assert!(matches!(*key, "volumetrics_quality" | "water_quality") && !series_s, "{key}: default on series_s {series_s}");
+                    continue;
+                }
+                let at = setting.choices.iter().position(|c| same(c.text, value)).unwrap_or_else(|| panic!("{key} = {value}"));
+                let most = match *key {
+                    // The least object cull draws the most; the texture detail's first choice is the full one.
+                    "small_cull_threshold" | "texture_detail" => 0,
+                    _ => setting.choices.len() - 1,
+                };
+                assert_eq!(at, most, "{key} = {value} (series_s {series_s})");
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_never_has_less_than_ultra_where_choices_are_in_order() {
+        // Every option ultra sets to one of its choices: extreme has that
+        // choice or one after it (`default` is ultra's own only where ultra
+        // has it too).
+        for series_s in [false, true] {
+            let ultra = values(Profile::Ultra, series_s);
+            let extreme = values(Profile::Extreme, series_s);
+            for ((key, u), (k2, e)) in ultra.iter().zip(extreme) {
+                assert_eq!(key, k2);
+                let setting = SETTINGS.iter().find(|s| s.key == *key).expect("an option");
+                let place = |v: &str| setting.choices.iter().position(|c| same(c.text, v));
+                match (place(*u), place(*e)) {
+                    (Some(u_at), Some(e_at)) => assert!(e_at >= u_at, "{key}: extreme {e} below ultra {u} (series_s {series_s})"),
+                    (None, _) => {}
+                    (Some(_), None) => panic!("{key}: extreme {e}, ultra {u} (series_s {series_s})"),
+                }
+            }
+        }
+    }
+
+    /// Data with an extreme that is more than ultra in one option.
+    const FILLED: &str = "[ultra.series-x]\nhost_rt = on\nlod_scale = 2\n[extreme.series-x]\nhost_rt = on\nlod_scale = 4\n";
+
+    #[test]
+    fn extreme_options_are_custom_while_it_is_hidden_and_extreme_when_shown() {
+        fn file(lod: &'static str) -> impl Fn(&str) -> Option<String> {
+            move |key: &str| Some(if key == "lod_scale" { lod } else { "on" }.to_owned())
+        }
+        let data = parse(FILLED);
+        assert_eq!(matching_in(&data, shown_with(false), false, file("4")), None, "hidden: custom");
+        assert_eq!(matching_in(&data, shown_with(true), false, file("4")), Some(Profile::Extreme));
+        assert_eq!(matching_in(&data, shown_with(true), false, file("2")), Some(Profile::Ultra));
+        assert_eq!(matching_in(&data, shown_with(false), false, file("2")), Some(Profile::Ultra));
+        // Options that are both are ultra, shown or not (ultra is tried first).
+        let same_data = parse("[ultra.series-x]\nlod_scale = 4\n[extreme.series-x]\nlod_scale = 4\n");
+        let four = |_: &str| Some("4".to_owned());
+        assert_eq!(matching_in(&same_data, shown_with(true), false, four), Some(Profile::Ultra));
+        assert_eq!(matching_in(&same_data, &[Profile::Extreme], false, four), Some(Profile::Extreme));
+    }
+
+    #[test]
+    fn hidden_extreme_follows_the_console_as_custom_and_shown_as_itself() {
+        // A file with extreme's lines changes console: with extreme shown
+        // it follows as a profile (ultra while extreme is ultra's lines, its
+        // placeholder); hidden, once extreme is more than ultra, it is custom.
+        for was_s in [false, true] {
+            let file = lines_of(values(Profile::Extreme, was_s));
+            let shown = follow_console_among(shown_with(true), was_s, !was_s, |k| file.get(k).cloned());
+            let is = if extreme_is_ultra(was_s) { Profile::Ultra } else { Profile::Extreme };
+            assert_eq!(shown, Follow::Profile(is), "was_s {was_s}");
+            if !extreme_is_ultra(was_s) {
+                let hidden = follow_console_among(shown_with(false), was_s, !was_s, |k| file.get(k).cloned());
+                assert!(matches!(hidden, Follow::Custom | Follow::CustomRaysOff), "was_s {was_s}");
+            }
+        }
+        // A kept line that names extreme holds nothing for ultra's options:
+        // ultra follows; and custom options that are ultra's and extreme's
+        // lines are remembered as ultra (tried first).
+        let mut kept = lines_of(values(Profile::Ultra, true));
+        kept.insert(KEPT_KEY.to_owned(), kept_text(Profile::Extreme, true).to_owned());
+        assert_eq!(follow_console_among(shown_with(false), true, false, |k| kept.get(k).cloned()), Follow::Profile(Profile::Ultra));
+        assert_eq!(follow_kept_among(shown_with(true), Follow::Custom, true, |k| kept.get(k).cloned()), Some("ultra.series-s"));
     }
 
     #[test]

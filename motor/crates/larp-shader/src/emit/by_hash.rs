@@ -56,6 +56,35 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+/// `LARP_FOG_TILE_BOUNDS` (on unless `=0`).
+const FOG_TILE_BOUNDS: &[Code] = include!("by_hash/fog_tile_bounds.rs");
+const FOG_TILE_GUARD: &[u32] = include!("by_hash/fog_tile_guard.rs");
+
+pub(super) fn fog_tile_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FOG_TILE_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// `LARP_WATER_RESOLVE` (on unless `=0`): the water reflections' temporal resolve at full
+/// resolution (skuza-oss/vodka #533, Nerr/larp-nerr f73e22b). Data in `by_hash/water_resolve.rs`.
+const WATER_RESOLVE: &[Code] = include!("by_hash/water_resolve.rs");
+
+pub(super) fn water_resolve() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WATER_RESOLVE").is_none_or(|v| v != "0"))
+}
+
+/// Programs whose `v_mad_f32`/`v_mac_f32` also stay unfused with `LARP_FMA_SPLIT`.
+const TILED_SHADOWS: &[u64] = &[
+    0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27, 0x65de113e23fa4fdd,
+    0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7, 0x240cb516c1af0bc3, 0xb4b0427232707598,
+    0xabd7a22106898c66, 0xd7db57731ada919b, 0x804b342cb4b9d1e9,
+];
+
+pub(super) fn tiled_shadow() -> bool {
+    TILED_SHADOWS.contains(&current_hash())
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
@@ -63,6 +92,8 @@ const S_NOP: u32 = 0xBF80_0000;
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
+        .chain(FOG_TILE_BOUNDS.iter().filter(|_| fog_tile_bounds()))
+        .chain(WATER_RESOLVE.iter().filter(|_| water_resolve()))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -327,6 +358,14 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+/// move their coordinates up by half the console's grid step, so the host reads the texel the
+/// console rounds to at an edge (`lower`, `point_rounds`). Each entry's comment says which
+/// samples read at texel edges and what reading the texel before them breaks.
+/// From skuza-oss/vodka PR #1246, a port of larpcity/larp ca44ba5e, 58dfff38, 1972ba2e and
+/// ec74bad9 (GPL-3.0-or-later).
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -346,6 +385,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -365,6 +406,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -383,6 +425,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -645,7 +688,8 @@ fn rules_digest(
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            rounded_points, uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -664,6 +708,11 @@ fn rules_digest(
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        // Only when on, so that the digest of every program the list does not name stays
+        // as it was (vodka #1246 calls it tag 10).
+        if rounded_points {
+            f.u64(10);
         }
         any = true;
     }
@@ -770,7 +819,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("DEFRAG_PAIRS", DEFRAG_PAIRS.to_vec()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
@@ -783,6 +832,7 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {

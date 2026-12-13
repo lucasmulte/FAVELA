@@ -247,7 +247,25 @@ pub(super) fn default_text() -> String {
          ; The mods kept on top of the menu's mods tab, by their keys, in their order (the menu pins and\n\
          ; unpins them with R3 or Insert).\n\
          ; Values: default, off (none), mods' keys joined with `,`. Takes effect at once.\n\
-         mods_favorites = default\n",
+         mods_favorites = default\n\
+         \n\
+         ; The small window of mods (F10 > Mods extremos > Janelinha, or Controle > Atalhos rapidos):\n\
+         ; the key that opens and closes it. F6 also lets the mouse go, F8 is sixm's, F9 the counter's,\n\
+         ; F12 the photos'.\n\
+         ; Values: default (off), off, F1 to F9, F11, F12, Insert, Home, End, PageUp, PageDown, Num0 to\n\
+         ; Num9, NumDivide, NumMultiply, NumMinus, NumPlus. Takes effect at once.\n\
+         mods_window_key = default\n\
+         \n\
+         ; Where it is on the screen. Values: default (right), right, left. Takes effect at once.\n\
+         mods_window_side = default\n\
+         \n\
+         ; The pad's buttons that open it: a shoulder held, then down; or View/Select or Menu/Start held\n\
+         ; alone (a short press still reaches the game).\n\
+         ; Values: default (off), off, rb+down, lb+down, hold-view, hold-menu. Takes effect at once.\n\
+         mods_window_pad = default\n\
+         \n\
+         ; How long View or Menu is held alone, in milliseconds. Values: default (1000), 500, 1000, 1500.\n\
+         mods_window_hold = default\n",
     );
     out
 }

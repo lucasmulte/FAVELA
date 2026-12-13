@@ -470,6 +470,14 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// Whether frame generation is asked for at all, as the settings read at
+/// startup left it: for what is sized before the device is known (the
+/// title's 4K interface plane, `apps/larp` hooks' `ui_plane_4k`). After
+/// skuza-oss/vodka#1402 (vht24531, bdd815f), GPL-3.0.
+pub fn requested() -> bool {
+    asked() != 0
+}
+
 /// The count asked for: dynamic frame generation's as of the title's last
 /// present (1 before its first), else [`asked`].
 fn count_asked() -> u32 {
@@ -2033,6 +2041,11 @@ struct Evaluation<'a> {
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+    /// FAVELA (13/12, `LARP_FG_BARS=1`): the picture inside the title's
+    /// cinema bars, where DLSS-G runs (`crate::bars::for_ngx`), and whether
+    /// the subrects are given at all (the switch on; else as before).
+    bars: Option<&'a crate::bars::Crop>,
+    subrects: bool,
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -2041,11 +2054,25 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let Some(ngx) = crate::dlss::ngx() else { return 0xBAD0_0000 };
     let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     let (inputs, view) = (e.inputs, e.view);
-    let to_clip = single(&view.to_clip);
-    let from_clip = single(&view.from_clip);
+    let mut to_clip = single(&view.to_clip);
+    let mut from_clip = single(&view.from_clip);
+    let (mut clip_to_earlier, mut earlier_to_clip) = (e.clip_to_earlier, e.earlier_to_clip);
+    let (mut fov, mut aspect) = (view.fov, view.aspect);
+    // FAVELA (13/12): with the title's bars, the camera of the picture
+    // between them (`crate::bars::Crop`).
+    if let Some(crop) = e.bars {
+        to_clip = crop.to_clip(&to_clip);
+        from_clip = crop.from_clip(&from_clip);
+        clip_to_earlier = crop.clip_to_clip(&clip_to_earlier);
+        earlier_to_clip = crop.clip_to_clip(&earlier_to_clip);
+        fov = crop.fov(fov);
+        aspect = crop.aspect(aspect);
+    }
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
+    // (In clip space, the jitter is over the picture's size where there are bars.)
+    let rendered = e.bars.map_or(inputs.render, |c| [c.depth.width, c.depth.height]);
+    let (width, height) = (rendered[0].max(1) as f32, rendered[1].max(1) as f32);
     // A NaN or an infinity the title passed never reaches DLSS-G (`crate::dlss::sanitize_jitter`,
     // Androtim/MiniXS c7ae275, PR #490); a zero scale is 1.0 as before.
     let (jitter, vectors_scale) = (crate::dlss::sanitize_jitter(inputs.jitter), crate::dlss::sanitize_mv_scale(inputs.vectors_scale));
@@ -2068,8 +2095,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.CameraViewToClip", to_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToCameraView", from_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
-    map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
-    map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
+    map.set_pointer(c"DLSSG.ClipToPrevClip", clip_to_earlier.as_ptr().cast());
+    map.set_pointer(c"DLSSG.PrevClipToClip", earlier_to_clip.as_ptr().cast());
     // The upscaler's jitter is in render pixels; in clip space as the title
     // gives it to its shaders: twice it, with y down, over the size.
     // FAVELA: `LARP_FG_NGX_JITTER_PX=1`: in render pixels as it came, as
@@ -2094,8 +2121,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     }
     map.set_f32(c"DLSSG.CameraNear", view.near);
     map.set_f32(c"DLSSG.CameraFar", view.far);
-    map.set_f32(c"DLSSG.CameraFOV", view.fov);
-    map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
+    map.set_f32(c"DLSSG.CameraFOV", fov);
+    map.set_f32(c"DLSSG.CameraAspectRatio", aspect);
     map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
@@ -2106,18 +2133,118 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
-    for (base, size, used) in [
-        ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
-        ([c"DLSSG.DepthSubrectBaseX", c"DLSSG.DepthSubrectBaseY"], [c"DLSSG.DepthSubrectWidth", c"DLSSG.DepthSubrectHeight"], inputs.render),
-    ] {
-        map.set_u32(base[0], 0);
-        map.set_u32(base[1], 0);
-        map.set_u32(size[0], used[0]);
-        map.set_u32(size[1], used[1]);
+    // FAVELA (13/12): with the title's bars, the picture between them.
+    use crate::bars::Rect;
+    let (vectors_part, depth_part) = e.bars.map_or((Rect::whole(inputs.vectors_size), Rect::whole(inputs.render)), |c| (c.vectors, c.depth));
+    let mut parts = vec![
+        ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], vectors_part),
+        ([c"DLSSG.DepthSubrectBaseX", c"DLSSG.DepthSubrectBaseY"], [c"DLSSG.DepthSubrectWidth", c"DLSSG.DepthSubrectHeight"], depth_part),
+    ];
+    // FAVELA (13/12, `LARP_FG_BARS=1`): DLSS-G reads and writes the picture
+    // alone (the whole frame where there are no bars); the bars of the
+    // generated frames are the title's (`copy_bars`).
+    if e.subrects {
+        let made = e.pictures.made_for;
+        let picture = e.bars.map_or(Rect::whole([made.0, made.1]), |c| c.back);
+        parts.push((
+            [c"DLSSG.InputBackbufferSubrectBaseX", c"DLSSG.InputBackbufferSubrectBaseY"],
+            [c"DLSSG.InputBackbufferSubrectWidth", c"DLSSG.InputBackbufferSubrectHeight"],
+            picture,
+        ));
+        parts.push((
+            [c"DLSSG.OutputInterpolatedSubrectBaseX", c"DLSSG.OutputInterpolatedSubrectBaseY"],
+            [c"DLSSG.OutputInterpolatedSubrectWidth", c"DLSSG.OutputInterpolatedSubrectHeight"],
+            picture,
+        ));
+        if e.hudless.is_some() {
+            parts.push((
+                [c"DLSSG.HUDLessSubrectBaseX", c"DLSSG.HUDLessSubrectBaseY"],
+                [c"DLSSG.HUDLessSubrectWidth", c"DLSSG.HUDLessSubrectHeight"],
+                picture,
+            ));
+        }
+    }
+    for (base, size, part) in parts {
+        map.set_u32(base[0], part.left);
+        map.set_u32(base[1], part.top);
+        map.set_u32(size[0], part.width);
+        map.set_u32(size[1], part.height);
     }
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// FAVELA (13/12): the picture NGX's DLSS-G was told last (`None`: the
+/// whole frame), and changes of it for the proof line's pace.
+static NGX_BARS: Mutex<Option<crate::bars::Rect>> = Mutex::new(None);
+static NGX_BARS_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// FAVELA (13/12, `LARP_FG_BARS=1`): whether the picture DLSS-G runs on
+/// changed from the last frame's (said under `larp_gpu::host`: the first
+/// twenty changes, then one in a hundred), for pictures of `size`.
+fn ngx_bars_changed(bars: Option<&crate::bars::Crop>, size: [u32; 2]) -> bool {
+    let now = bars.map(|c| c.back);
+    let mut last = held(&NGX_BARS);
+    if *last == now {
+        return false;
+    }
+    *last = now;
+    drop(last);
+    let n = NGX_BARS_CHANGES.fetch_add(1, Relaxed) + 1;
+    if n <= 20 || n.is_multiple_of(100) {
+        let [w, h] = size;
+        match bars {
+            Some(c) => tracing::info!(
+                target: "larp_gpu::host",
+                "frame generation (NGX): cinema bars: DLSS-G runs on {} of {w}x{h} (depth {}, motion vectors {}), the \
+                 bars copied from the title's frame (LARP_FG_BARS=1, change {n})",
+                c.back,
+                c.depth,
+                c.vectors
+            ),
+            None => tracing::info!(
+                target: "larp_gpu::host",
+                "frame generation (NGX): DLSS-G runs on the whole frame again ({w}x{h}, change {n})"
+            ),
+        }
+    }
+    true
+}
+
+/// FAVELA (13/12): the parts of `from` (the title's texture, readable by a
+/// copy) outside `picture` copied into each of `to` (generated frames of
+/// the same `size` and format, in their state of rest), recorded on `list`.
+///
+/// # Safety
+/// An open list of ours; live textures, `from` in a state a copy reads.
+unsafe fn copy_bars(list: &ID3D12GraphicsCommandList, from: &ID3D12Resource, to: &[ID3D12Resource], picture: crate::bars::Rect, size: [u32; 2]) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    };
+    let parts = crate::bars::outside(picture, size);
+    if parts.is_empty() {
+        return;
+    }
+    let at = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let source = at(from);
+    for texture in to {
+        let dest = at(texture);
+        // SAFETY: the caller's list and textures; the copies stay inside both.
+        unsafe {
+            list.ResourceBarrier(&[transition(texture, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            for r in &parts {
+                let part = D3D12_BOX { left: r.left, top: r.top, front: 0, right: r.right(), bottom: r.bottom(), back: 1 };
+                list.CopyTextureRegion(&dest, r.left, r.top, 0, &source, Some(&part));
+            }
+            list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+        }
+    }
 }
 
 /// FAVELA: `LARP_FG_NGX_JITTER_PX=1`: our NGX path gives DLSS-G the jitter
@@ -2164,6 +2291,24 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
         };
         tracing::error!("{} frame generation is off for the rest of the run: {why}; {after}", generator.name());
     }
+}
+
+/// FAVELA (13/12, `LARP_FG_BACKEND_LIVE=1`): the swap chain is about to be
+/// let go for the other frame generation backend (`crate::host`'s present,
+/// `crate::slfg::swap_due`): ours is let go as at its off (what waits shown,
+/// our lists finished), and with it its hold on the swap chain and its
+/// feature; where frame generation is still asked for, the next present
+/// on ours makes it anew on the new swap chain. Nothing where ours is off.
+pub(crate) fn let_go(host: &Host) {
+    let taken = held(&PRESENTING).take();
+    let Some(mut p) = taken else { return };
+    p.catch_up(host);
+    p.wait();
+    drop(p);
+    forget_inputs();
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    tracing::info!("frame generation: ours let go for the other backend (LARP_FG_BACKEND_LIVE=1)");
 }
 
 /// Inputs gathered so far are let go: no present takes them.
@@ -2380,6 +2525,12 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
+    // FAVELA (13/12, `LARP_FG_BARS=1`): the picture inside the title's cinema
+    // bars, for DLSS-G alone (FSR's generator takes no subrect); a change
+    // starts its history anew.
+    let subrects = generator == Generator::Dlss && crate::bars::on();
+    let bars = if subrects { crate::bars::for_ngx([size[0], size[1]], inputs.render, inputs.vectors_size) } else { None };
+    let reset = reset || (subrects && ngx_bars_changed(bars.as_ref(), [size[0], size[1]]));
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
@@ -2414,27 +2565,37 @@ pub(crate) fn present(
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
+            // FAVELA (13/12): DLSS-G writes the picture alone: the bars of the
+            // frames it generates are the title's.
+            if let Some(crop) = &bars
+                && feature.as_ref().is_some_and(|f| matches!(f.of, Of::Ngx(_)))
+            {
+                let used = pictures.generated.len().min(each as usize);
+                copy_bars(list, &shown.texture, &pictures.generated[..used], crop.back, [size[0], size[1]]);
+            }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
+            // A/B: keep the exact transition order around the evaluation.
+            // Reuse the same allocation for the return transitions.
+            static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let batch = *BATCH.get_or_init(|| larp_core::switch::on("LARP_FG_BATCH_TRANSITIONS"));
+            let mut barriers = Vec::with_capacity(pictures.generated.len() + 2);
+            barriers.push(transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            if !batch || feature.is_none() {
+                list.ResourceBarrier(&barriers);
+                barriers.clear();
+            }
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                list.ResourceBarrier(&to_write);
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
+                barriers.extend(pictures.generated.iter().map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)));
+                if !batch {
+                    list.ResourceBarrier(&barriers);
+                    barriers.clear();
+                }
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        &hudless.texture,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                    barriers.push(transition(&hudless.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                }
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&barriers);
+                    barriers.clear();
                 }
                 match &feature.of {
                     Of::Ngx(ngx) => {
@@ -2448,6 +2609,8 @@ pub(crate) fn present(
                             reset,
                             count: each,
                             hudless: hudless.as_ref().map(|h| &h.texture),
+                            bars: bars.as_ref(),
+                            subrects,
                         };
                         let _evaluating = Timed::of(Span::Evaluate);
                         for index in 1..=each {
@@ -2485,21 +2648,21 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                     }
                 }
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
+                barriers.extend(pictures.generated.iter().map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST)));
+                if !batch {
+                    list.ResourceBarrier(&barriers);
+                    barriers.clear();
+                }
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        &hudless.texture,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
+                    barriers.push(transition(&hudless.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+                    if !batch {
+                        list.ResourceBarrier(&barriers);
+                        barriers.clear();
+                    }
                 }
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            barriers.push(transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST));
+            list.ResourceBarrier(&barriers);
         }
     });
     // What the list names, until it has run. The colour without the

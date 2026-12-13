@@ -110,6 +110,10 @@ pub enum Target {
     /// The performance panel in the corner (`larp_gpu::overlay::perf`): 0
     /// none, 1 the small one. The whole one is F9's alone, for the session.
     FpsCounter,
+    /// FAVELA (13/12): how much of the processor the preparation of the
+    /// shaders may take (`larp_gpu::prep::set_cpu_limit`), in percent: 50, 80,
+    /// 90 or 100 (every pipeline worker, as before).
+    PrepCpuLimit,
     /// The console the title sees (`larp_gpu::console`): 0 Series X, 1
     /// Series S. `larp run` reads it before the title starts.
     Console,
@@ -153,6 +157,7 @@ impl Target {
             Target::Mechanic(Mechanic::NoLetterbox) => Some("off"),
             Target::Language => Some("English"),
             Target::FpsCounter => Some("small"),
+            Target::PrepCpuLimit => Some("100%"),
             Target::Console => Some("series-x"),
             Target::HostRt => Some("off"),
         }
@@ -184,6 +189,7 @@ impl Target {
             | Target::TrafficDensity
             | Target::Mechanic(_)
             | Target::FpsCounter
+            | Target::PrepCpuLimit
             | Target::Console
             | Target::HostRt
             | Target::Language => false,
@@ -345,6 +351,8 @@ const fn untested(
 
 /// The key of the console's option, which `larp run` reads before the rest.
 pub const CONSOLE_KEY: &str = "console";
+/// FAVELA (13/12): the settings file's key of [`Target::PrepCpuLimit`].
+pub const PREP_CPU_LIMIT_KEY: &str = "prep_cpu_limit";
 
 /// The key of the option of the host's ray tracing, read as early.
 pub const HOST_RT_KEY: &str = "host_rt";
@@ -513,6 +521,18 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    // FAVELA (13/12): the user's limit on the processor while the shaders are prepared; also
+    // the splash screen's button, which writes it here, and the launcher's.
+    Setting {
+        key: PREP_CPU_LIMIT_KEY,
+        page: Page::Picture,
+        label: "CPU use while preparing",
+        about: "How much of the processor preparing the shaders may take (the first opening and after an update): 100% as fast as it can, 50% leaves half of the PC free (it takes longer). Also on the loading screen.",
+        target: Target::PrepCpuLimit,
+        choices: &[c("50%", 50.0), c("80%", 80.0), c("90%", 90.0), c("100%", 100.0)],
+        when: When::Now,
+        env: None,
+    },
     Setting {
         key: FIRST_PERSON_KEY,
         page: Page::Picture,
@@ -602,17 +622,25 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // buffers again for a changed size. Sizes past the five (FAVELA:
+        // the ultrawide ones, 13/12 the 16:10 ones and 1600x900) are put
+        // in that list's slot 1 by `apps/larp` (`ultrawide`, `hooks`
+        // `ui_pool_for_resolution`) so the mode is the one asked for.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("2560x1080", size(2560, 1080)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
+            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1600x900", size(1600, 900)),
+            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),

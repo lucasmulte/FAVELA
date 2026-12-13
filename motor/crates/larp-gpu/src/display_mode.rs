@@ -407,6 +407,9 @@ mod win {
         pub(super) fn IsIconic(window: isize) -> i32;
         pub(super) fn IsWindow(window: isize) -> i32;
         pub(super) fn IsProcessDPIAware() -> i32;
+        pub(super) fn GetWindowDpiAwarenessContext(window: isize) -> isize;
+        pub(super) fn GetAwarenessFromDpiAwarenessContext(context: isize) -> i32;
+        pub(super) fn GetDpiForWindow(window: isize) -> u32;
     }
 
     pub(super) const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -668,7 +671,9 @@ pub(crate) fn swap_chain_made(window: isize) {
     if load(&WANTED).is_none() {
         want(first);
     }
-    if crate::splash::covering() {
+    // (FAVELA: in the launcher's preparation of the shaders the window is never shown nor put
+    // in front, `crate::prep_only`: its place only, as under the splash screen.)
+    if crate::splash::covering() || crate::prep_only::on() {
         post(window, When::SwapChain);
     } else {
         in_front(window);
@@ -680,7 +685,7 @@ pub(crate) fn swap_chain_made(window: isize) {
 /// in, in its mode and in front.
 pub(crate) fn revealed() {
     let window = crate::host::shown_in();
-    if window == 0 {
+    if window == 0 || crate::prep_only::on() {
         return;
     }
     in_front(window);
@@ -728,6 +733,9 @@ fn program_of(id: u32) -> String {
 /// `window` in front, if this process may (its window is in front); else
 /// its taskbar button flashes until it is.
 fn in_front(window: isize) {
+    if crate::prep_only::on() {
+        return;
+    }
     if ours_in_front() {
         // SAFETY: a window of this process; this process is in front.
         unsafe {
@@ -867,6 +875,33 @@ fn apply(window: isize, when: When) {
         after.monitor,
         after.style & WS_POPUP != 0
     );
+    // FAVELA: `LARP_DPI_AWARE=1`'s proof (`apps/larp` `dpi`, larpcity/larp#2600),
+    // once: the awareness the window was made with, its DPI, and its and its
+    // monitor's rectangles (physical pixels when per-monitor aware).
+    static DPI_SAID: AtomicBool = AtomicBool::new(false);
+    if !DPI_SAID.swap(true, Ordering::Relaxed) && larp_core::switch::on("LARP_DPI_AWARE") {
+        // SAFETY: plain queries of a window of this process.
+        let (awareness, dpi) = unsafe {
+            (win::GetAwarenessFromDpiAwarenessContext(win::GetWindowDpiAwarenessContext(window)), win::GetDpiForWindow(window))
+        };
+        tracing::info!(
+            target: "larp_gpu::host",
+            "LARP_DPI_AWARE=1: the window is {} (dpi {dpi}, dpi_aware={dpi_aware}): window {} monitor {}",
+            dpi_awareness_word(awareness),
+            after.rect,
+            after.monitor
+        );
+    }
+}
+
+/// `DPI_AWARENESS` in words (`GetAwarenessFromDpiAwarenessContext`).
+fn dpi_awareness_word(awareness: i32) -> &'static str {
+    match awareness {
+        0 => "DPI-unaware (scaled by Windows)",
+        1 => "system DPI aware",
+        2 => "per-monitor DPI aware",
+        _ => "of an unknown DPI awareness",
+    }
 }
 
 /// `window` over its monitor without a frame, a pop-up window if `popup`

@@ -198,6 +198,11 @@ pub(crate) struct Journal {
     /// The cost of a pipeline by kind, and the parallelism (M4).
     pub(crate) cost_ns: [f64; KINDS],
     pub(crate) par: f64,
+    /// FAVELA: the settings the pipelines depend on, as the last opening had them
+    /// (`host_rt=`, `console=`; optional keys, empty when a journal lacks them): the
+    /// launcher's `prep-check` says a cache made with others is not ready ([`ready_from`]).
+    pub(crate) host_rt: String,
+    pub(crate) console: String,
 }
 
 impl Journal {
@@ -213,6 +218,8 @@ impl Journal {
             last: [None; 2],
             cost_ns: [0.0; KINDS],
             par: 0.0,
+            host_rt: String::new(),
+            console: String::new(),
         }
     }
 
@@ -221,7 +228,7 @@ impl Journal {
         let pair = |p: Option<(u64, u64)>| p.map_or_else(|| "-".to_owned(), |(n, ms)| format!("{n},{ms}"));
         let clean = |s: &str| s.replace(['\r', '\n'], " ");
         format!(
-            "version={}\nphases_seen={}\nin_progress={}\nexe_id={}\ntranslator={}\ndriver={}\nlisted_last={}\nlast1={}\nlast2={}\ncost_ns={}\npar={}\nend=1\n",
+            "version={}\nphases_seen={}\nin_progress={}\nexe_id={}\ntranslator={}\ndriver={}\nlisted_last={}\nlast1={}\nlast2={}\ncost_ns={}\npar={}\nhost_rt={}\nconsole={}\nend=1\n",
             self.version,
             u8::from(self.phases_seen),
             self.in_progress.map_or_else(|| "-".to_owned(), |p| p.to_string()),
@@ -233,6 +240,8 @@ impl Journal {
             pair(self.last[1]),
             self.cost_ns.iter().map(|c| format!("{c}")).collect::<Vec<_>>().join(","),
             self.par,
+            clean(&self.host_rt),
+            clean(&self.console),
         )
     }
 
@@ -278,6 +287,9 @@ impl Journal {
             last: [pair(keys.get("last1")?)?, pair(keys.get("last2")?)?],
             cost_ns,
             par: keys.get("par")?.parse().ok()?,
+            // (Optional: a journal of a build before them has none.)
+            host_rt: keys.get("host_rt").map_or_else(String::new, |v| (*v).to_owned()),
+            console: keys.get("console").map_or_else(String::new, |v| (*v).to_owned()),
         })
     }
 }
@@ -318,6 +330,33 @@ fn translator() -> String {
         hash.finalize().to_hex()[..16].to_owned()
     })
     .clone()
+}
+
+/// FAVELA: the settings the pipelines depend on, for the journal ([`set_settings`]).
+static SETTINGS: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+/// The settings the pipelines of this run depend on (from `apps/larp`, before the title
+/// starts): the ray tracing asked for (`host_rt`'s word) and the console the title sees.
+/// Written in the journal at the list's count, for the launcher's `prep-check`.
+pub fn set_settings(host_rt: &str, console: &str) {
+    *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = (host_rt.to_owned(), console.to_owned());
+}
+
+/// `host_rt`'s word for `mode`, as the journal keeps it.
+pub fn rt_word(mode: crate::RtMode) -> &'static str {
+    match mode {
+        crate::RtMode::Off => "off",
+        crate::RtMode::Emulated => "emulated",
+        crate::RtMode::RtCores => "rt-cores",
+    }
+}
+
+/// The console's word, as the journal keeps it.
+pub fn console_word(console: crate::console::Console) -> &'static str {
+    match console {
+        crate::console::Console::SeriesX => "series-x",
+        crate::console::Console::SeriesS => "series-s",
+    }
 }
 
 /// The preparation now.
@@ -459,6 +498,7 @@ pub(crate) fn on(e: Event) {
             journal.translator = translator();
             journal.driver = driver;
             journal.listed_last = listed;
+            (journal.host_rt, journal.console) = SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
             s.journal = journal;
             eta_part_begins(previous.as_ref());
             tracing::info!(
@@ -471,6 +511,7 @@ pub(crate) fn on(e: Event) {
         Event::HoldReleased => {
             let ms = s.part_began.map_or(0, |t| t.elapsed().as_millis() as u64);
             s.journal.last[0] = Some((part_count(), ms));
+            MADE_THIS_RUN[0].store(part_count(), Ordering::Relaxed);
             (s.journal.cost_ns, s.journal.par) = eta_for_journal();
             if s.parts < 2 {
                 s.journal.in_progress = None;
@@ -486,6 +527,7 @@ pub(crate) fn on(e: Event) {
             let ms = s.phases_began.map_or(0, |t| t.elapsed().as_millis() as u64);
             if matches!(before, Stage::Between | Stage::Part2 { .. }) {
                 s.journal.last[1] = Some((part_count(), ms));
+                MADE_THIS_RUN[1].store(part_count(), Ordering::Relaxed);
                 (s.journal.cost_ns, s.journal.par) = eta_for_journal();
             }
             s.journal.phases_seen = true;
@@ -506,6 +548,34 @@ pub(crate) fn on(e: Event) {
     if (s.stage != before && e != Event::GameFrame) || matches!(e, Event::PhasesReleased | Event::Ending) {
         save(&mut s);
     }
+    // FAVELA: the launcher's preparation leaves here once everything is made (`crate::prep_only`),
+    // with this lock let go first.
+    let exit = crate::prep_only::exit_for(crate::prep_only::on(), before, s.stage, e);
+    drop(s);
+    if let Some(code) = exit {
+        crate::prep_only::finish(code);
+    }
+}
+
+/// What each part of this run made (its count when it was let go), for `crate::prep_only`'s line.
+static MADE_THIS_RUN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What each part of this run made.
+pub(crate) fn made_this_run() -> [u64; 2] {
+    std::array::from_fn(|i| MADE_THIS_RUN[i].load(Ordering::Relaxed))
+}
+
+/// The journal written now, as it is (`crate::prep_only`'s end): nothing before the list.
+pub(crate) fn save_now() {
+    let mut s = state();
+    if s.stage != Stage::Boot {
+        save(&mut s);
+    }
+}
+
+/// Whether the detour of the render phases is placed.
+pub(crate) fn is_hooked() -> bool {
+    HOOKED.load(Ordering::Relaxed)
 }
 
 /// Called on the title's thread in the detour of the render phases, before
@@ -527,6 +597,10 @@ pub(crate) fn phases_begin() {
     };
     let screen = if parts < 2 || stage != Stage::Between {
         "none"
+    } else if crate::prep_only::on() {
+        // The launcher's preparation: no screen, the second part begins all the same.
+        on(Event::PhasesBegin);
+        "prep_only"
     } else if !p2_early() {
         "off"
     } else if crate::splash::second_batch_counting() {
@@ -1221,6 +1295,84 @@ pub(crate) fn eta_tick(left: [u64; KINDS], counting: bool) -> Option<u64> {
     shown
 }
 
+// FAVELA (13/12): the user's limit on the processor while the shaders are prepared
+// (`prep_cpu_limit` in the settings file, the F10 tab Desempenho, the launcher, and the
+// splash screen's button). It bounds how many pipeline workers take work
+// (`pipeline::make`'s `parks`): the others park at their next pipeline.
+
+/// The limits offered, in percent of the logical processors (the button goes round them).
+pub const CPU_LIMITS: [u8; 4] = [50, 80, 90, 100];
+
+/// The limit now, in percent (100: every worker, as before).
+static CPU_LIMIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
+
+/// What writes a limit the user chose on the splash screen to the settings file
+/// (`larp_hle::settings`, [`on_cpu_limit_chosen`]).
+static CPU_LIMIT_SAVE: std::sync::OnceLock<fn(u8)> = std::sync::OnceLock::new();
+
+/// The limit now, in percent.
+pub fn cpu_limit() -> u8 {
+    CPU_LIMIT.load(Ordering::Relaxed)
+}
+
+/// `pct` as one of [`CPU_LIMITS`]: the nearest at or above it (100 past them, 50 below).
+pub fn cpu_limit_of(pct: u32) -> u8 {
+    CPU_LIMITS.iter().copied().find(|&l| u32::from(l) >= pct).unwrap_or(100)
+}
+
+/// How many workers may make pipelines at `pct` percent of `logical` processors: that share
+/// of the processors, rounded, never below 2; at 100, no bound (`usize::MAX`).
+pub fn cpu_workers(pct: u8, logical: usize) -> usize {
+    if pct >= 100 {
+        return usize::MAX;
+    }
+    ((logical * usize::from(pct) + 50) / 100).max(2)
+}
+
+/// The limit after `pct` when the button is pressed (`up`: the next, round to 50 after 100)
+/// or the left arrow is (`!up`: the one before, 100 before 50).
+pub fn cpu_limit_next(pct: u8, up: bool) -> u8 {
+    let at = CPU_LIMITS.iter().position(|&l| l == cpu_limit_of(u32::from(pct))).unwrap_or(CPU_LIMITS.len() - 1);
+    let n = CPU_LIMITS.len();
+    CPU_LIMITS[if up { (at + 1) % n } else { (at + n - 1) % n }]
+}
+
+/// The limit becomes `pct` (from the settings file or the F10 menu): the workers follow at
+/// once ([`crate::pipeline::cpu_limit_changed`]). Not written anywhere.
+pub fn set_cpu_limit(pct: u32) {
+    let new = cpu_limit_of(pct);
+    let old = CPU_LIMIT.swap(new, Ordering::Relaxed);
+    if old != new {
+        crate::pipeline::cpu_limit_changed(old, new);
+    }
+}
+
+/// The user chose `pct` on the splash screen: as [`set_cpu_limit`], and written to the
+/// settings file for the next openings.
+pub(crate) fn choose_cpu_limit(pct: u8) {
+    set_cpu_limit(u32::from(pct));
+    if let Some(save) = CPU_LIMIT_SAVE.get() {
+        save(cpu_limit());
+    }
+}
+
+/// `save` writes a limit chosen on the splash screen to the settings file.
+pub fn on_cpu_limit_chosen(save: fn(u8)) {
+    let _ = CPU_LIMIT_SAVE.set(save);
+}
+
+/// The workers that make pipelines went from `old` to `new` in number: the estimate of the
+/// time left follows at once (its rate in that ratio), and what the screen shows with it,
+/// up as well as down.
+pub(crate) fn eta_rescale(old: usize, new: usize) {
+    if old == 0 || new == 0 || old == new {
+        return;
+    }
+    let mut e = eta_state();
+    e.eta.par *= new as f64 / old as f64;
+    e.shown = ShownEta::new();
+}
+
 /// The time left the screen shows, in seconds.
 pub(crate) fn eta_shown() -> Option<u64> {
     let s = ETA_SHOWN.load(Ordering::Relaxed);
@@ -1327,8 +1479,197 @@ pub(crate) fn reason_name() -> &'static str {
     reason().as_str()
 }
 
+// ---------------------------------------------------------------------------
+// FAVELA: `prep-check`, whether the next opening finds everything made (the launcher's
+// "Pronto", `crate::prep_only`).
+// ---------------------------------------------------------------------------
+
+/// The lists of the title's creations (`pipeline::created`'s files): without them the next
+/// opening has nothing to make before the title creates it.
+const LIST_FILES: [&str; 2] = ["created-pipelines.bin", "created-shaders.bin"];
+
+/// Why the next opening is ready or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckReason {
+    /// As the last opening, which had everything: ready.
+    Warm,
+    /// No journal and no list: never prepared.
+    Cold,
+    /// The last opening was cut short, or its second part never made.
+    Resume,
+    /// Another build of the program or of the translator (or a list from before the journal).
+    NewBuild,
+    /// Another card or driver.
+    NewDriver,
+    /// Other settings the pipelines depend on (`host_rt`, the console), or not known.
+    Settings,
+    /// A journal, but the lists are gone.
+    NoList,
+}
+
+impl CheckReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckReason::Warm => "warm",
+            CheckReason::Cold => "cold",
+            CheckReason::Resume => "resume",
+            CheckReason::NewBuild => "new_build",
+            CheckReason::NewDriver => "new_driver",
+            CheckReason::Settings => "settings",
+            CheckReason::NoList => "no_list",
+        }
+    }
+}
+
+/// Whether the next opening finds everything made, and why, pure: from the journal `j`, this
+/// program's, translator's and driver's identity, the settings now, and whether the lists are
+/// there. Ready only when the last opening ended whole with its second part seen, by this
+/// program and translator, on this driver, with these settings, and the lists are there.
+pub(crate) fn ready_from(
+    j: Option<&Journal>,
+    exe_id: &str,
+    translator: &str,
+    driver: &str,
+    host_rt: &str,
+    console: &str,
+    list_exists: bool,
+) -> (bool, CheckReason) {
+    let Some(j) = j else {
+        return (false, if list_exists { CheckReason::NewBuild } else { CheckReason::Cold });
+    };
+    if j.in_progress.is_some() {
+        return (false, CheckReason::Resume);
+    }
+    if !list_exists {
+        return (false, CheckReason::NoList);
+    }
+    if !j.phases_seen {
+        return (false, CheckReason::Resume);
+    }
+    if j.exe_id != exe_id || j.translator != translator {
+        return (false, CheckReason::NewBuild);
+    }
+    if driver.is_empty() || j.driver != driver {
+        return (false, CheckReason::NewDriver);
+    }
+    if j.host_rt.is_empty() || j.host_rt != host_rt || j.console.is_empty() || j.console != console {
+        return (false, CheckReason::Settings);
+    }
+    (true, CheckReason::Warm)
+}
+
+/// The seconds the next preparation takes, pure: ready, the last first part's; everything to
+/// make again (another build, driver or settings), from the costs in the journal; else the
+/// last two parts' times; else from the costs; else 600.
+pub(crate) fn eta_from(j: Option<&Journal>, ready: bool, reason: CheckReason) -> u64 {
+    const UNKNOWN: u64 = 600;
+    let Some(j) = j else { return UNKNOWN };
+    let secs = |p: Option<(u64, u64)>| p.map(|(_, ms)| ms.div_ceil(1000));
+    if ready {
+        return secs(j.last[0]).unwrap_or(0);
+    }
+    let seen: Vec<f64> = j.cost_ns.iter().copied().filter(|&c| c > 0.0).collect();
+    let model = (j.par > 0.0 && !seen.is_empty() && j.listed_last > 0).then(|| {
+        let mean = seen.iter().sum::<f64>() / seen.len() as f64;
+        (j.listed_last as f64 * mean / j.par).ceil() as u64
+    });
+    let everything = matches!(reason, CheckReason::NewBuild | CheckReason::NewDriver | CheckReason::Settings);
+    if everything && let Some(m) = model {
+        return m.max(1);
+    }
+    match (secs(j.last[0]), secs(j.last[1])) {
+        (Some(a), Some(b)) => a + b,
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => model.unwrap_or(UNKNOWN),
+    }
+}
+
+/// What `prep-check` says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckReport {
+    pub ready: bool,
+    pub reason: CheckReason,
+    pub listed_last: u64,
+    pub eta_s: u64,
+    pub translator: String,
+    pub driver: String,
+    pub journal: PathBuf,
+}
+
+impl CheckReport {
+    /// Its one line of JSON.
+    pub fn json(&self) -> String {
+        use crate::prep_only::json_string;
+        format!(
+            "{{\"v\":1,\"ready\":{},\"reason\":{},\"listed_last\":{},\"eta_s\":{},\"translator\":{},\"driver\":{},\"journal\":{}}}",
+            self.ready,
+            json_string(self.reason.as_str()),
+            self.listed_last,
+            self.eta_s,
+            json_string(&self.translator),
+            json_string(&self.driver),
+            json_string(&self.journal.display().to_string()),
+        )
+    }
+}
+
+/// Whether the next opening finds everything made, for the pipelines kept in `pipelines`
+/// and the settings now (`host_rt`'s and the console's words, [`rt_word`],
+/// [`console_word`]). The driver's folder of blobs is the host device's
+/// (`crate::host::blob_folder_probe`: a device is made, no window, nothing run).
+pub fn check(pipelines: &Path, host_rt: &str, console: &str) -> Result<CheckReport, String> {
+    let driver = crate::host::blob_folder_probe()
+        .ok_or_else(|| "no host device: the driver's folder of blobs is not known".to_owned())?;
+    let path = pipelines.join(FILE);
+    let journal = read_journal(&path);
+    let list_exists = LIST_FILES.iter().all(|f| pipelines.join(f).is_file());
+    let translator = translator();
+    let (ready, reason) = ready_from(journal.as_ref(), &exe_id(), &translator, &driver, host_rt, console, list_exists);
+    Ok(CheckReport {
+        ready,
+        reason,
+        listed_last: journal.as_ref().map_or(0, |j| j.listed_last),
+        eta_s: eta_from(journal.as_ref(), ready, reason),
+        translator,
+        driver,
+        journal: path,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// FAVELA 13/12: the user's limit on the processor in workers, its values and the
+    /// button's round.
+    #[test]
+    fn cpu_limit_workers_values_and_round() {
+        assert_eq!(cpu_workers(100, 24), usize::MAX);
+        assert_eq!(cpu_workers(50, 24), 12);
+        assert_eq!(cpu_workers(50, 3), 2, "never below 2");
+        assert_eq!(cpu_workers(80, 10), 8);
+        assert_eq!(cpu_workers(90, 32), 29);
+        assert_eq!(cpu_limit_of(0), 50);
+        assert_eq!(cpu_limit_of(75), 80);
+        assert_eq!(cpu_limit_of(90), 90);
+        assert_eq!(cpu_limit_of(250), 100);
+        assert_eq!(cpu_limit_next(100, true), 50);
+        assert_eq!(cpu_limit_next(50, true), 80);
+        assert_eq!(cpu_limit_next(50, false), 100);
+        assert_eq!(cpu_limit_next(90, false), 80);
+    }
+
+    /// The estimate's rate follows the workers at once, and what is shown with it.
+    #[test]
+    fn the_estimate_follows_the_workers() {
+        let mut e = eta_state();
+        let before = e.eta.par;
+        e.eta.par = 8.0;
+        drop(e);
+        eta_rescale(12, 6);
+        let mut e = eta_state();
+        assert!((e.eta.par - 4.0).abs() < 1e-9);
+        e.eta.par = before;
+    }
     use super::*;
 
     fn walk(parts: u8, events: &[Event]) -> Vec<Stage> {
@@ -1807,5 +2148,105 @@ mod tests {
         // A worker's panic is caught and its pipeline answered (`make::workers`);
         // with `panic = "abort"` the queue would never hear of it.
         assert!(cfg!(panic = "unwind"));
+    }
+
+    /// FAVELA: the settings the pipelines depend on are optional keys of the journal: one of a
+    /// build before them reads, with none.
+    #[test]
+    fn journal_with_and_without_the_settings() {
+        let mut j = journal(true, None);
+        j.host_rt = "rt-cores".into();
+        j.console = "series-x".into();
+        let text = j.render();
+        assert!(text.contains("host_rt=rt-cores\n") && text.contains("console=series-x\n"), "{text}");
+        assert_eq!(Journal::parse(&text), Some(j.clone()));
+        let old: String = text.lines().filter(|l| !l.starts_with("host_rt=") && !l.starts_with("console=")).map(|l| format!("{l}\n")).collect();
+        let read = Journal::parse(&old).expect("a journal without them still reads");
+        assert_eq!(read.host_rt, "");
+        assert_eq!(read.console, "");
+        assert_eq!(read.listed_last, j.listed_last);
+    }
+
+    fn warm_journal() -> Journal {
+        let mut j = journal(true, None);
+        j.translator = "t16".into();
+        j.host_rt = "rt-cores".into();
+        j.console = "series-x".into();
+        j.listed_last = 83_498;
+        j
+    }
+
+    /// FAVELA: `prep-check`'s answer, every reason.
+    #[test]
+    fn ready_only_when_everything_matches() {
+        let check = |j: Option<&Journal>, list: bool| ready_from(j, "a|1|2", "t16", "blobs-x", "rt-cores", "series-x", list);
+        let warm = warm_journal();
+        assert_eq!(check(Some(&warm), true), (true, CheckReason::Warm));
+        // Never prepared; a list from before the journal.
+        assert_eq!(check(None, false), (false, CheckReason::Cold));
+        assert_eq!(check(None, true), (false, CheckReason::NewBuild));
+        // Cut short, in either part; the second part never made.
+        assert_eq!(check(Some(&Journal { in_progress: Some(1), ..warm.clone() }), true), (false, CheckReason::Resume));
+        assert_eq!(check(Some(&Journal { in_progress: Some(2), ..warm.clone() }), true), (false, CheckReason::Resume));
+        assert_eq!(check(Some(&Journal { phases_seen: false, ..warm.clone() }), true), (false, CheckReason::Resume));
+        // The lists gone.
+        assert_eq!(check(Some(&warm), false), (false, CheckReason::NoList));
+        // Another program or translator.
+        assert_eq!(check(Some(&Journal { exe_id: "b|1|2".into(), ..warm.clone() }), true), (false, CheckReason::NewBuild));
+        assert_eq!(check(Some(&Journal { translator: "u16".into(), ..warm.clone() }), true), (false, CheckReason::NewBuild));
+        // Another driver, or none known.
+        assert_eq!(check(Some(&Journal { driver: "blobs-y".into(), ..warm.clone() }), true), (false, CheckReason::NewDriver));
+        assert_eq!(ready_from(Some(&warm), "a|1|2", "t16", "", "rt-cores", "series-x", true), (false, CheckReason::NewDriver));
+        // Other settings, or a journal without them.
+        assert_eq!(check(Some(&Journal { host_rt: "off".into(), ..warm.clone() }), true), (false, CheckReason::Settings));
+        assert_eq!(check(Some(&Journal { console: "series-s".into(), ..warm.clone() }), true), (false, CheckReason::Settings));
+        assert_eq!(check(Some(&Journal { host_rt: String::new(), ..warm.clone() }), true), (false, CheckReason::Settings));
+        assert_eq!(CheckReason::NoList.as_str(), "no_list");
+        assert_eq!(CheckReason::NewDriver.as_str(), "new_driver");
+    }
+
+    #[test]
+    fn the_time_a_preparation_takes() {
+        assert_eq!(eta_from(None, false, CheckReason::Cold), 600);
+        let mut j = warm_journal();
+        j.last = [Some((83_498, 6_400)), Some((22_826, 261_000))];
+        // Ready: the opening's own time.
+        assert_eq!(eta_from(Some(&j), true, CheckReason::Warm), 7);
+        // Cut short: the two parts' times.
+        assert_eq!(eta_from(Some(&j), false, CheckReason::Resume), 7 + 261);
+        // Everything again: from the costs (83,498 at a mean of 100 ms, 12 s of work a second).
+        j.cost_ns = [1e8, 1e8, 0.0, 0.0];
+        j.par = 12e9;
+        assert_eq!(eta_from(Some(&j), false, CheckReason::NewDriver), 696);
+        // No times: the costs; none either: 600.
+        j.last = [None, None];
+        assert_eq!(eta_from(Some(&j), false, CheckReason::Resume), 696);
+        j.par = 0.0;
+        assert_eq!(eta_from(Some(&j), false, CheckReason::Resume), 600);
+    }
+
+    #[test]
+    fn the_check_says_one_line_of_json() {
+        let report = CheckReport {
+            ready: false,
+            reason: CheckReason::Cold,
+            listed_last: 0,
+            eta_s: 600,
+            translator: "0123456789abcdef".into(),
+            driver: "blobs-windows-v1-x-plain".into(),
+            journal: PathBuf::from("C:\\cache\\pipelines\\preparo-v1.txt"),
+        };
+        assert_eq!(
+            report.json(),
+            "{\"v\":1,\"ready\":false,\"reason\":\"cold\",\"listed_last\":0,\"eta_s\":600,\"translator\":\"0123456789abcdef\",\
+             \"driver\":\"blobs-windows-v1-x-plain\",\"journal\":\"C:\\\\cache\\\\pipelines\\\\preparo-v1.txt\"}"
+        );
+    }
+
+    #[test]
+    fn the_settings_words() {
+        assert_eq!(rt_word(crate::RtMode::RtCores), "rt-cores");
+        assert_eq!(rt_word(crate::RtMode::Off), "off");
+        assert_eq!(console_word(crate::console::Console::SeriesS), "series-s");
     }
 }

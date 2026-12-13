@@ -1,0 +1,601 @@
+//! The small window of mods (FAVELA, 2026-12-13): a narrow panel at a side
+//! of the screen with every mod of both tabs in one list, the favourites
+//! on top, a field that filters the list as it is typed in, and a last line
+//! that says what the last mod did. It stays over the game while it is
+//! played: the game is not paused, and keeps its input except while the
+//! window takes it (opened, or focused again), until Esc (or B) gives it
+//! back. Drawn by `larp_gpu::menu::show_compact`, never over the F10 menu.
+//!
+//! Its key (none at first: F3 to F7), its side and the pad's buttons that
+//! open it (none at first: a shoulder held, then down) are the extreme
+//! tab's last group ([`crate::mods::Group::Window`]), kept in the settings
+//! file by the menu, which tells them here ([`configure`]).
+//!
+//! The key: the window closed, it opens it and takes the input; open and
+//! not taking it, it takes the input again; taking it, it closes it.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::mods::{self, Kind, MODS};
+
+/// The pad's buttons as [`input`] takes them.
+pub const PAD_A: u32 = 1;
+pub const PAD_B: u32 = 2;
+pub const PAD_X: u32 = 4;
+pub const PAD_UP: u32 = 8;
+pub const PAD_DOWN: u32 = 0x10;
+pub const PAD_LEFT: u32 = 0x20;
+pub const PAD_RIGHT: u32 = 0x40;
+pub const PAD_RB: u32 = 0x80;
+pub const PAD_LB: u32 = 0x100;
+/// The pad's shortcut of a button held alone was made at this poll
+/// (`gameinput::hold`, [`pad_hold`]).
+pub const PAD_HOLD: u32 = 0x200;
+/// Which button [`pad_hold`] names.
+pub const HOLD_NONE: u32 = 0;
+pub const HOLD_VIEW: u32 = 1;
+pub const HOLD_MENU: u32 = 2;
+
+/// Virtual keys the window reads.
+const VK_BACK: u8 = 0x08;
+const VK_RETURN: u8 = 0x0D;
+const VK_ESCAPE: u8 = 0x1B;
+const VK_LEFT: u8 = 0x25;
+const VK_UP: u8 = 0x26;
+const VK_RIGHT: u8 = 0x27;
+const VK_DOWN: u8 = 0x28;
+const VK_DELETE: u8 = 0x2E;
+
+/// A direction held repeats after this, then this often.
+const REPEAT_AFTER: Duration = Duration::from_millis(350);
+const REPEAT_EVERY: Duration = Duration::from_millis(70);
+/// How often the window is drawn again while open (what the mods did).
+const REFRESH: Duration = Duration::from_millis(250);
+/// The most typed.
+const MOST_TYPED: usize = 32;
+
+/// The directions, as one bit each.
+const UP: u32 = 1;
+const DOWN: u32 = 2;
+const LEFT: u32 = 4;
+const RIGHT: u32 = 8;
+
+#[derive(Default)]
+struct Window {
+    open: bool,
+    focused: bool,
+    search: String,
+    at: usize,
+    right: bool,
+    /// The key that opens it (0: none), the pad's shoulder (0: none), the
+    /// button held alone ([`HOLD_VIEW`], [`HOLD_MENU`]; 0: none).
+    key: u8,
+    pad_shoulder: u32,
+    pad_hold: u32,
+    favorites: Option<Vec<usize>>,
+    /// What was held at the last poll.
+    keys: Vec<u8>,
+    buttons: u32,
+    repeat: Option<(u32, Instant)>,
+    /// A press refused here (the mod's state), shown until the next mod's.
+    refused: Option<(String, u64)>,
+    shown: Option<larp_gpu::menu::Compact>,
+}
+
+static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
+static REFRESHING: AtomicBool = AtomicBool::new(false);
+/// A key or the pad's buttons open the window: else each poll passes by at once.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The button held alone that opens it and for how long (read at each poll
+/// without the window's lock).
+static HOLD_BUTTON: AtomicU32 = AtomicU32::new(HOLD_NONE);
+static HOLD_MS: AtomicU32 = AtomicU32::new(1000);
+
+/// The pad's button held alone that opens the window ([`HOLD_VIEW`],
+/// [`HOLD_MENU`]; [`HOLD_NONE`]) and how long, in ms.
+pub fn pad_hold() -> (u32, u32) {
+    (HOLD_BUTTON.load(Ordering::Relaxed), HOLD_MS.load(Ordering::Relaxed))
+}
+
+fn window() -> MutexGuard<'static, Option<Window>> {
+    WINDOW.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Its key ([`mods::WINDOW_KEYS`]' place), side (0 right, 1 left), the
+/// pad's buttons ([`mods::WINDOW_PADS`]' place) and how long a button held
+/// alone is held ([`mods::WINDOW_HOLDS`]' place), as the menu has them.
+pub fn configure(key: usize, side: usize, pad: usize, hold: usize) {
+    let mut guard = window();
+    let w = guard.get_or_insert_with(|| Window { right: true, ..Window::default() });
+    w.key = mods::WINDOW_VKS.get(key).copied().unwrap_or(0);
+    w.right = side == 0;
+    w.pad_shoulder = match pad {
+        1 => PAD_RB,
+        2 => PAD_LB,
+        _ => 0,
+    };
+    w.pad_hold = match pad {
+        mods::PAD_HOLD_VIEW => HOLD_VIEW,
+        mods::PAD_HOLD_MENU => HOLD_MENU,
+        _ => HOLD_NONE,
+    };
+    HOLD_MS.store(mods::WINDOW_HOLD_MS.get(hold).copied().unwrap_or(1000), Ordering::Relaxed);
+    HOLD_BUTTON.store(w.pad_hold, Ordering::Relaxed);
+    let any = w.key != 0 || w.pad_shoulder != 0 || w.pad_hold != HOLD_NONE;
+    ACTIVE.store(any, Ordering::Release);
+    // Neither a key nor buttons: it closes.
+    if !any && w.open {
+        w.open = false;
+        w.focused = false;
+        larp_gpu::menu::hide_compact();
+    }
+    if w.open {
+        w.shown = None;
+    }
+}
+
+/// The favourites as the menu has them.
+pub fn set_favorites(favorites: Vec<usize>) {
+    window().get_or_insert_with(|| Window { right: true, ..Window::default() }).favorites = Some(favorites);
+}
+
+/// Whether the window is open.
+pub fn is_open() -> bool {
+    window().as_ref().is_some_and(|w| w.open)
+}
+
+/// `text` without case and accents, to look in.
+pub fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
+}
+
+/// Whether a mod whose name is `label` (and key `key`) is one `search`
+/// asks for: each of its words is in the one or the other.
+pub fn matches(label: &str, key: &str, search: &str) -> bool {
+    let (label, key) = (fold(label), fold(key));
+    fold(search).split_whitespace().all(|word| label.contains(word) || key.contains(word))
+}
+
+/// A line of the window's list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    Header(&'static str),
+    Mod(usize),
+}
+
+/// The window's list for `search`: the favourites, then every other mod of
+/// both tabs under its group's name (the window's own settings left out),
+/// each mod once; with `label` the name a mod is shown by. And how many mods
+/// match, of how many.
+pub fn list(favorites: &[usize], search: &str, label: &dyn Fn(usize) -> String) -> (Vec<Item>, usize, usize) {
+    let listed = |i: usize| MODS[i].group != mods::Group::Window;
+    let wanted = |i: usize| listed(i) && matches(&label(i), MODS[i].key, search);
+    let pinned: Vec<usize> = favorites.iter().copied().filter(|&i| i < MODS.len() && listed(i)).collect();
+    let mut items = Vec::new();
+    let mut add = |key: &'static str, mods: Vec<usize>| {
+        if !mods.is_empty() {
+            items.push(Item::Header(key));
+            items.extend(mods.into_iter().map(Item::Mod));
+        }
+    };
+    add("mods.group.favorites", pinned.iter().copied().filter(|&i| wanted(i)).collect());
+    for group in mods::GROUPS {
+        add(group.key(), (0..MODS.len()).filter(|&i| MODS[i].group == group && !pinned.contains(&i) && wanted(i)).collect());
+    }
+    let total = (0..MODS.len()).filter(|&i| listed(i)).count();
+    let found = items.iter().filter(|i| matches!(i, Item::Mod(_))).count();
+    (items, found, total)
+}
+
+/// The row of a mod after (or before) `at` among `items`, round; `at` with none.
+fn next_mod(items: &[Item], at: usize, down: bool) -> usize {
+    let n = items.len();
+    (1..=n)
+        .map(|k| if down { (at + k) % n } else { (at % n.max(1) + 2 * n - k) % n })
+        .find(|&r| matches!(items[r], Item::Mod(_)))
+        .unwrap_or(at)
+}
+
+/// The first mod's row at or after `at`.
+fn on_mod(items: &[Item], at: usize) -> usize {
+    match items.get(at) {
+        Some(Item::Mod(_)) => at,
+        _ if items.is_empty() => 0,
+        _ => next_mod(items, at.min(items.len() - 1), true),
+    }
+}
+
+fn label_of(i: usize) -> String {
+    larp_core::i18n::text(&format!("mods.{}.label", MODS[i].key)).to_owned()
+}
+
+/// What a mod's state says, as the menu says it.
+fn state_text(state: mods::State) -> &'static str {
+    use mods::State::{NoTitle, Off, OtherBuild, Ready, Waiting};
+    match state {
+        Off => "mods.status.off",
+        NoTitle => "mods.status.no_title",
+        OtherBuild => "mods.status.other_build",
+        Waiting => "mods.status.waiting",
+        Ready => "mods.status.ready",
+    }
+}
+
+/// The window's poll share: the keys held now (with what each writes) and
+/// the pad's buttons held ([`PAD_A`]...). True if the game is to get none of
+/// this poll's input (the window takes it). Nothing while the F10 menu is
+/// open: the menu comes first.
+pub fn input(keys: &[(u8, u32)], buttons: u32) -> bool {
+    if !ACTIVE.load(Ordering::Acquire) || crate::settings::is_open() {
+        return false;
+    }
+    let mut guard = window();
+    let Some(w) = guard.as_mut() else { return false };
+    let held: Vec<u8> = keys.iter().map(|k| k.0).collect();
+    let new_keys: Vec<(u8, u32)> = keys.iter().copied().filter(|k| !w.keys.contains(&k.0)).collect();
+    let new_buttons = buttons & !w.buttons;
+    w.keys = held;
+    w.buttons = buttons;
+    let combo = w.pad_shoulder != 0 && buttons & w.pad_shoulder != 0 && new_buttons & PAD_DOWN != 0;
+    let key = w.key != 0 && new_keys.iter().any(|k| k.0 == w.key);
+    let held_alone = w.pad_hold != HOLD_NONE && new_buttons & PAD_HOLD != 0;
+    if key || combo || held_alone {
+        match (w.open, w.focused) {
+            (false, _) => {
+                w.open = true;
+                w.focused = true;
+                start_refresh();
+            }
+            (true, false) => w.focused = true,
+            (true, true) => {
+                w.open = false;
+                w.focused = false;
+                w.shown = None;
+                larp_gpu::menu::hide_compact();
+                return true;
+            }
+        }
+        draw(w);
+        return true;
+    }
+    if !w.open || !w.focused {
+        return false;
+    }
+    // The window has the input: nothing of it goes to the game.
+    let now = Instant::now();
+    let dir_of = |vk: u8| match vk {
+        VK_UP => UP,
+        VK_DOWN => DOWN,
+        VK_LEFT => LEFT,
+        VK_RIGHT => RIGHT,
+        _ => 0,
+    };
+    let pad_dirs = |b: u32| {
+        (if b & PAD_UP != 0 { UP } else { 0 })
+            | (if b & PAD_DOWN != 0 { DOWN } else { 0 })
+            | (if b & PAD_LEFT != 0 { LEFT } else { 0 })
+            | (if b & PAD_RIGHT != 0 { RIGHT } else { 0 })
+    };
+    let held_dirs = keys.iter().fold(0, |all, k| all | dir_of(k.0)) | pad_dirs(buttons);
+    let mut act = new_keys.iter().fold(0, |all, k| all | dir_of(k.0)) | pad_dirs(new_buttons);
+    match w.repeat {
+        _ if act != 0 => w.repeat = Some((act & act.wrapping_neg(), now + REPEAT_AFTER)),
+        Some((d, _)) if held_dirs & d == 0 => w.repeat = None,
+        Some((d, at)) if now >= at => {
+            act |= d;
+            w.repeat = Some((d, now + REPEAT_EVERY));
+        }
+        _ => {}
+    }
+    let mut changed = act != 0;
+    for &(vk, code) in &new_keys {
+        match vk {
+            VK_ESCAPE => {
+                w.focused = false;
+                changed = true;
+            }
+            VK_BACK => {
+                changed |= w.search.pop().is_some();
+            }
+            VK_DELETE => {
+                changed |= !w.search.is_empty();
+                w.search.clear();
+            }
+            VK_RETURN => {
+                press(w);
+                changed = true;
+            }
+            _ if dir_of(vk) != 0 => {}
+            _ => {
+                if let Some(c) = char::from_u32(code).filter(|c| !c.is_control()) {
+                    if w.search.chars().count() < MOST_TYPED {
+                        w.search.push(c);
+                        w.at = 0;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if new_buttons & PAD_B != 0 {
+        w.focused = false;
+        changed = true;
+    }
+    if new_buttons & PAD_X != 0 && !w.search.is_empty() {
+        w.search.clear();
+        changed = true;
+    }
+    if new_buttons & PAD_A != 0 {
+        press(w);
+        changed = true;
+    }
+    if act & (UP | DOWN | LEFT | RIGHT) != 0 && w.focused {
+        let favorites = w.favorites.clone().unwrap_or_else(mods::default_favorites);
+        let (items, _, _) = list(&favorites, &w.search, &label_of);
+        let at = on_mod(&items, w.at);
+        if act & (UP | DOWN) != 0 && !items.is_empty() {
+            w.at = next_mod(&items, at, act & DOWN != 0);
+        } else if let Some(&Item::Mod(i)) = items.get(at) {
+            w.at = at;
+            if MODS[i].kind == Kind::Pick {
+                mods::step(i, act & RIGHT != 0);
+            } else {
+                press(w);
+            }
+        }
+    }
+    if changed {
+        draw(w);
+    }
+    true
+}
+
+/// The chosen mod pressed, as the menu's A presses it.
+fn press(w: &mut Window) {
+    let favorites = w.favorites.clone().unwrap_or_else(mods::default_favorites);
+    let (items, _, _) = list(&favorites, &w.search, &label_of);
+    let at = on_mod(&items, w.at);
+    let Some(&Item::Mod(i)) = items.get(at) else { return };
+    w.at = at;
+    let number = mods::last_told().map_or(0, |t| t.number);
+    match mods::press(i) {
+        Err(state) => w.refused = Some((format!("✗ {}: {}", label_of(i), larp_core::i18n::text(state_text(state))), number)),
+        Ok(_) => w.refused = None,
+    }
+}
+
+/// What the last mod did, as the last line says it.
+fn status(w: &Window) -> Option<(String, larp_gpu::overlay::Tone)> {
+    use larp_gpu::overlay::Tone;
+    let told = mods::last_told();
+    if let Some((text, number)) = &w.refused
+        && told.as_ref().is_none_or(|t| t.number == *number)
+    {
+        return Some((text.clone(), Tone::Fixed));
+    }
+    let t = told?;
+    let label = mods::index_of(t.key).map(label_of).unwrap_or_else(|| t.key.to_owned());
+    let said = match t.said.as_str() {
+        "done" => larp_core::i18n::text("mods.window.done").to_owned(),
+        "on" => larp_core::i18n::text("menu.choice.on").to_owned(),
+        "off" => larp_core::i18n::text("menu.choice.off").to_owned(),
+        other => other.to_owned(),
+    };
+    Some((format!("{} {label}: {said}", if t.ok { "✓" } else { "✗" }), if t.ok { Tone::Now } else { Tone::Fixed }))
+}
+
+/// The window as it stands, for the screen.
+fn compact(w: &Window) -> larp_gpu::menu::Compact {
+    use larp_core::i18n::{format, text};
+    use larp_gpu::overlay::Tone;
+    let favorites = w.favorites.clone().unwrap_or_else(mods::default_favorites);
+    let (items, found, total) = list(&favorites, &w.search, &label_of);
+    let shown = mods::shown();
+    let lines = items
+        .iter()
+        .map(|item| match *item {
+            Item::Header(key) => larp_gpu::menu::CompactLine { label: text(key).to_owned(), value: String::new(), tone: Tone::Heading, header: true },
+            Item::Mod(i) => {
+                let m = &shown[i];
+                let value = match (m.kind, m.on) {
+                    (Kind::Pick, _) => format!("‹ {} ›", m.value),
+                    (Kind::Once, _) => text("mods.value.once").to_owned(),
+                    (Kind::Switch, true) => text("menu.choice.on").to_owned(),
+                    (Kind::Switch, false) => text("menu.choice.off").to_owned(),
+                };
+                let tone = match m.state {
+                    mods::State::Ready => Tone::Now,
+                    mods::State::Waiting | mods::State::NoTitle => Tone::Later,
+                    mods::State::Off | mods::State::OtherBuild => Tone::Fixed,
+                };
+                larp_gpu::menu::CompactLine { label: label_of(i), value, tone, header: false }
+            }
+        })
+        .collect();
+    let key = mods::WINDOW_VKS.iter().position(|&v| v == w.key && v != 0).map(|k| mods::WINDOW_KEYS[k]);
+    let pad = match (w.pad_shoulder, w.pad_hold) {
+        (PAD_RB, _) => Some(text(mods::WINDOW_PADS[1])),
+        (PAD_LB, _) => Some(text(mods::WINDOW_PADS[2])),
+        (_, HOLD_VIEW) => Some(text(mods::WINDOW_PADS[mods::PAD_HOLD_VIEW])),
+        (_, HOLD_MENU) => Some(text(mods::WINDOW_PADS[mods::PAD_HOLD_MENU])),
+        _ => None,
+    };
+    let opens = [key, pad].into_iter().flatten().collect::<Vec<_>>().join(" / ");
+    larp_gpu::menu::Compact {
+        title: text("mods.window.title").to_owned(),
+        search: w.search.clone(),
+        count: format!("{found} / {total}"),
+        lines,
+        at: on_mod(&items, w.at),
+        right: w.right,
+        focused: w.focused,
+        footer: format(if w.focused { "mods.window.footer" } else { "mods.window.footer_game" }, &[&opens]),
+        status: status(w),
+    }
+}
+
+/// The window drawn again, if it changed.
+fn draw(w: &mut Window) {
+    if !w.open {
+        return;
+    }
+    let now = compact(w);
+    if w.shown.as_ref() != Some(&now) {
+        larp_gpu::menu::show_compact(now.clone());
+        w.shown = Some(now);
+    }
+}
+
+/// While the window is open: drawn again as the mods' states change (and
+/// again after the F10 menu closed over it).
+fn start_refresh() {
+    if REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("favela-mods-window".into()).spawn(|| {
+        loop {
+            std::thread::sleep(REFRESH);
+            // (Asked before the window's lock: the menu takes that one under its own.)
+            let menu_open = crate::settings::is_open();
+            let mut guard = window();
+            let Some(w) = guard.as_mut() else { break };
+            if !w.open {
+                break;
+            }
+            if menu_open {
+                // (The menu covers it: drawn whole again once the menu is gone.)
+                w.shown = None;
+                continue;
+            }
+            draw(w);
+        }
+        REFRESHING.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        REFRESHING.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_finds_words_without_case_or_accents() {
+        assert_eq!(fold("Câmera LENTA, Ação"), "camera lenta, acao");
+        assert!(matches("Câmera lenta", "slow_motion", "camera"));
+        assert!(matches("Câmera lenta", "slow_motion", "LEN cam"));
+        assert!(matches("Câmera lenta", "slow_motion", "slow"));
+        assert!(!matches("Câmera lenta", "slow_motion", "carro"));
+        assert!(matches("Qualquer", "x", "  "));
+    }
+
+    #[test]
+    fn the_list_has_both_tabs_once_and_is_filtered_as_typed() {
+        let label = |i: usize| MODS[i].key.to_owned();
+        let favorites = mods::default_favorites();
+        let (items, found, total) = list(&favorites, "", &label);
+        assert_eq!(found, total);
+        assert_eq!(items[0], Item::Header("mods.group.favorites"));
+        let mut seen: Vec<usize> = items.iter().filter_map(|i| if let Item::Mod(m) = i { Some(*m) } else { None }).collect();
+        seen.sort_unstable();
+        let every: Vec<usize> = (0..MODS.len()).filter(|&i| MODS[i].group != mods::Group::Window).collect();
+        assert_eq!(seen, every, "both tabs, each mod once, not the window's own settings");
+        assert!(seen.contains(&mods::index_of("become").unwrap()) && seen.contains(&mods::index_of("heal").unwrap()));
+        // Typed: only what matches, under its group's name.
+        let (items, found, _) = list(&favorites, "vehicle", &label);
+        assert!(found > 3 && found < total);
+        for (n, item) in items.iter().enumerate() {
+            match item {
+                Item::Mod(i) => assert!(MODS[*i].key.contains("vehicle"), "{}", MODS[*i].key),
+                Item::Header(_) => assert!(matches!(items.get(n + 1), Some(Item::Mod(_)))),
+            }
+        }
+        let (items, found, _) = list(&favorites, "nothing-like-this", &label);
+        assert!(items.is_empty() && found == 0);
+        // The cursor goes from mod to mod, past the groups' names.
+        let (items, _, _) = list(&favorites, "", &label);
+        let first = on_mod(&items, 0);
+        assert_eq!(first, 1);
+        assert!(matches!(items[next_mod(&items, first, true)], Item::Mod(_)));
+        assert_eq!(on_mod(&[], 3), 0);
+    }
+
+    #[test]
+    fn its_key_opens_it_takes_the_input_and_gives_it_back() {
+        *window() = None;
+        configure(4, 1, 1, 1);
+        {
+            let guard = window();
+            let w = guard.as_ref().unwrap();
+            assert_eq!((w.key, w.right, w.pad_shoulder, w.pad_hold), (0x73, false, PAD_RB, HOLD_NONE));
+        }
+        // Closed: the game gets everything but the key.
+        assert!(!input(&[(0x57, 'w' as u32)], 0));
+        assert!(!input(&[], 0));
+        assert!(input(&[(0x73, 0)], 0), "F4 opens it and is not the game's");
+        assert!(is_open());
+        // Open and focused: what is typed is looked for; the game gets nothing.
+        assert!(input(&[(0x43, 'c' as u32)], 0));
+        assert!(input(&[(0x41, 'a' as u32)], 0));
+        assert_eq!(window().as_ref().unwrap().search, "ca");
+        assert!(input(&[(VK_BACK, 8)], 0));
+        assert_eq!(window().as_ref().unwrap().search, "c");
+        // Esc gives the input back; the window stays open.
+        assert!(input(&[(VK_ESCAPE, 27)], 0));
+        assert!(!input(&[(0x57, 'w' as u32)], 0), "the game has the input again");
+        assert!(is_open());
+        // The key takes it again; again closes it.
+        assert!(input(&[(0x73, 0)], 0));
+        assert!(window().as_ref().unwrap().focused);
+        assert!(input(&[], 0));
+        assert!(input(&[(0x73, 0)], 0));
+        assert!(!is_open());
+        // The pad: RB held, then down.
+        assert!(!input(&[], PAD_RB));
+        assert!(input(&[], PAD_RB | PAD_DOWN));
+        assert!(is_open());
+        assert!(input(&[], PAD_RB));
+        assert!(input(&[], PAD_B), "B gives the input back");
+        assert!(!input(&[], 0));
+        // Neither a key nor buttons: closed.
+        configure(0, 0, 0, 1);
+        assert!(!is_open());
+        *window() = None;
+    }
+
+    #[test]
+    fn view_held_alone_opens_it_and_the_hold_is_kept() {
+        *window() = None;
+        configure(0, 0, mods::PAD_HOLD_VIEW, 2);
+        assert_eq!(pad_hold(), (HOLD_VIEW, 1500));
+        assert!(ACTIVE.load(Ordering::Relaxed), "a button held alone is enough");
+        // Without the shortcut made (gameinput's filter says so), the pad is the game's.
+        assert!(!input(&[], PAD_DOWN));
+        assert!(input(&[], PAD_HOLD), "made: it opens");
+        assert!(is_open());
+        assert!(input(&[], 0));
+        assert!(input(&[], PAD_HOLD), "made again while it has the input: it closes");
+        assert!(!is_open());
+        configure(0, 0, mods::PAD_HOLD_MENU, 0);
+        assert_eq!(pad_hold(), (HOLD_MENU, 500));
+        configure(0, 0, 0, 0);
+        assert_eq!(pad_hold().0, HOLD_NONE);
+        assert!(!ACTIVE.load(Ordering::Relaxed));
+        *window() = None;
+    }
+}

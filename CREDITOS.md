@@ -17,6 +17,48 @@ O motor FAVELA é **trabalho de outras pessoas com mais coisas por cima**. Sem e
 
 O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md` do motor, dentro dessa pasta, trazem os nomes e os créditos mais detalhados. Foram trechos portados com crédito do VIctory-NVIDIA (GPL-3.0), que também é citado lá. / The commit history in [`motor/`](motor/) and the engine's own `README.md` and `CHANGELOG.md` inside it carry the more detailed names and credits. Some parts were ported with credit from VIctory-NVIDIA (GPL-3.0), also cited there.
 
+## Portes da 0.6.12 (motor FAVELA-29) / Ports in 0.6.12 (engine FAVELA-29)
+
+Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit e nos comentários do código em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit and the code comments in [`motor/`](motor/) name the author and the source PR or commit.
+
+**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+
+| Área / Area | PRs ou commits (autor / author) |
+|---|---|
+| Texturas 3D grossas, nuvens em degraus / thick 3D textures, stepped clouds | 98afe781 (#4123, oVolkra; bisect de / by garlique, #3845) |
+| Afinidade das threads / thread affinity (`SetThreadAffinityMask`) | #6542 (ExzoTikStyle) |
+| Geometrias do BLAS saneadas / BLAS geometry sanitizing | #6551 (s3lverd) |
+| Barras da janela para o Streamline / window bars told to Streamline | #5190 (RiceDee; commits 8f2fc9392a, e3bf5308) |
+| Passes de IR do DXIL, orçamentos BDD, atalhos exatos (partes) / DXIL IR passes, BDD budgets, exact shortcuts (parts) | #5478 (Koscheiles) |
+| f32 → f16 arredondado ao par mais próximo / to nearest even | #3825 (AritoUser) |
+| Junções EXECZ escalares e barreiras / EXECZ scalar joins and barriers | #4114 (Xyzstk) |
+| Phis tentados de novo num lote / phis retried in one batch | #3426 (aleonenko-us) |
+| Rodadas de alargamento / widening rounds | #3265 (Lesloo) |
+| Malhas numa onda de 32 / mesh shaders as one wave of 32 | #5449 (BeegSchmooze), com a dobra do / with the fold of #773 (Bud-Open) |
+| Neblina em blocos / fog tile bounds | #2998 (geektechniquestudios), pelo / via vodka #1225 |
+| Pré-passes do SSR em onda inteira / SSR pre-passes wave-wide | #4059 (TallTeezSteez) |
+| Pirâmide min/max da sombra do sol / sun shadow min/max pyramid | ca44ba5e, 58dfff38, 1972ba2e, ec74bad9 (aptenstudio), pelo / via vodka #1246 (startRED) |
+| Prioridade das threads que gravam as listas / recording threads' priority | #6004 (Yahiake) |
+| Instruções do console trocadas no lugar / console instructions patched in place | #4581 (aptenstudio), #5559 (Noologos), #5616 (kdima8398-ctrl), como empacotado no / as packaged in vodka #1252 (startRED) |
+| DPI por monitor / per-monitor DPI | ideia, `declare()` e testes do / idea, `declare()` and tests of #2600 (BeegSchmooze); medida de / measurement from iceboerg00/larp-amd #1169 |
+
+**[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** e colaboradores / and contributors:
+
+- Espera do contexto no "batch take" (queda 0x80000003) / batch take waits for a context: #1428 (switchboy), bug larpcity/larp #2989.
+- Piso de prioridade das threads do jogo / title threads' priority floor: #1588 (marquezinii).
+- DLAA no Series S / Series S DLAA: bc10254c; lista de saídas depois do / output list after #233 (SixEyedVixen).
+- Plano de interface em 4K / 4K UI plane: #1402, parte 1 / part 1 (vht24531).
+- Vistas de memória devolvidas quando a junção falha / views put back when a joined map fails: #1393 (pLexiiCoGrapher).
+- Limites de texturas, prioridade do armazenamento, índice das peças / texture job limits, storage priority, pieces index: #1296, #1276, #1294 (marquezinii).
+- FMA separado nas sombras em mosaico / FMA split in the tiled shadows: #1225 (Jaerin; ideia do fork "bandaid" do larp / idea from the "bandaid" larp fork).
+- Água preta com GI Ultra / black water at GI Ultra: #533 (aqu1nex), porte de / port of Nerr/larp-nerr f73e22b; a linha do Ultra protegida como no / the Ultra row guarded as in larp-rt-ultra (sov87).
+- Estruturas de topo para traçar rápido / top levels built for fast trace: f12cd372; ideia e medida de / idea and measurement from bullee04-glitch/larp-cnf (834e46a1, 47e08385).
+
+**Outros / Others (0.6.12):**
+
+- **ScriptHook VI** ([modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi), GPL-3.0): lugares e ideias (não código) para os mods do F10; os nomes, hashes e contagens de células dos comandos de script e os nomes dos modelos vêm do **NativeDB** do ScriptHook VI (**CC BY 4.0**). / Places and ideas (not code) for the F10 mods; script command names, hashes and cell counts and model names come from ScriptHook VI's **NativeDB** (**CC BY 4.0**).
+- **Simple Icons** 11.15.0 (CC0 1.0): os desenhos das marcas brancas do F10 e do lançador; as marcas identificam os produtos das empresas donas delas. / The white marks' paths in the F10 menu and the launcher; the marks identify their owners' products.
+
 ## Portes da 0.6.11 (motor FAVELA-28) / Ports in 0.6.11 (engine FAVELA-28)
 
 Todos GPL-3.0, com o autor e o commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0; each commit in [`motor/`](motor/) names its author and source commit.

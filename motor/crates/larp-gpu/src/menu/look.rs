@@ -13,7 +13,7 @@ use egui::{
     pos2, vec2,
 };
 
-use super::{Hint, ICON_STAND_IN, ICONS, Icon, Screen, Shown, Toast};
+use super::{Compact, Hint, ICON_STAND_IN, ICONS, Icon, Screen, Shown, Toast};
 use crate::overlay::Tone;
 
 /// The kit's colours.
@@ -47,7 +47,9 @@ fn of(tone: Tone) -> Color32 {
 const PANEL: usize = 0;
 const LOGO: usize = 1;
 const FIRST_ICON: usize = 2;
-pub(super) const PICTURES: usize = FIRST_ICON + ICONS.len();
+/// FAVELA (13/12): the marks of whose an option is, after the icons.
+const FIRST_MARK: usize = FIRST_ICON + ICONS.len();
+pub(super) const PICTURES: usize = FIRST_MARK + super::MARKS.len();
 
 /// The kit's type; behind it the system's, for what it lacks.
 const KIT_TYPE: &str = "Manrope-Variable.ttf";
@@ -114,7 +116,11 @@ impl Art {
         // (An icon the kit does not have: its stand-in's file.)
         let stand_in = |at: usize| ICON_STAND_IN.iter().find(|(i, _)| icon(*i) == at).map(|(_, name)| *name);
         let read = |d: &Path, at: usize| file(&d.join(name(at))).or_else(|| stand_in(at).and_then(|n| file(&d.join(n))));
-        let pictures = std::array::from_fn(|at| dir.and_then(|d| read(d, at)).and_then(png));
+        // (The marks are in the program: never missing.)
+        let pictures = std::array::from_fn(|at| match at.checked_sub(FIRST_MARK) {
+            Some(mark) => png(super::MARKS[mark].to_vec()),
+            None => dir.and_then(|d| read(d, at)).and_then(png),
+        });
         Art { types, pictures }
     }
 
@@ -177,6 +183,7 @@ impl Look {
             Shown::Menu(screen) => paint(ctx, screen, points, &has),
             Shown::Hint(hint) => paint_hint(ctx, hint, points),
             Shown::Toast(toast) => paint_toast(ctx, toast, points),
+            Shown::Compact(compact) => paint_compact(ctx, compact, points),
         });
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         let mut delta = output.textures_delta;
@@ -241,6 +248,23 @@ fn icon(icon: Icon) -> usize {
     FIRST_ICON + icon as usize
 }
 
+fn mark(mark: super::Mark) -> usize {
+    FIRST_MARK + mark as usize
+}
+
+/// FAVELA (13/12): the colour a mark is drawn in: the menu's text, see-through.
+fn mark_tint(strong: bool) -> Color32 {
+    colour::TEXT.gamma_multiply(if strong { 0.78 } else { 0.55 })
+}
+
+/// Where mark `m` goes `high` points high with its left side at `x` and its
+/// middle at `y`, if its picture is there: the rectangle (at its own shape).
+fn mark_at(has: &[Option<(u32, u32)>; PICTURES], m: super::Mark, x: f32, y: f32, high: f32) -> Option<Rect> {
+    let (w, h) = has[mark(m)]?;
+    let wide = high * w as f32 / h.max(1) as f32;
+    Some(Rect::from_min_size(pos2(x, y - high / 2.0), vec2(wide, high)))
+}
+
 const ROUND: CornerRadius = CornerRadius::same(10);
 
 /// The notice of the menu's key: a small panel under the middle of the top
@@ -303,6 +327,83 @@ fn paint_toast(ctx: &egui::Context, toast: &Toast, points: egui::Vec2) {
     let below = says.size().y + 2.0;
     p.galley(pos2(x, y), says, colour::TEXT_2);
     p.galley(pos2(x, y + below), title, colour::TEXT);
+}
+
+/// The small window's place in a screen of `points`: a narrow column at a
+/// side, from under the top (where the game's own notices are) to above the
+/// bottom third, never over the middle.
+fn compact_in(points: egui::Vec2, right: bool) -> Rect {
+    let width = 360.0f32.min(points.x * 0.3).max(1.0);
+    let top = 120.0f32.min(points.y * 0.12);
+    let height = (points.y * 0.62).max(1.0);
+    let x = if right { points.x - 24.0 - width } else { 24.0 };
+    Rect::from_min_size(pos2(x, top), vec2(width, height))
+}
+
+/// The small window of mods (FAVELA 2026-12-13): its name and how many
+/// match, what is typed, the list (the chosen row marked while it takes the
+/// input), what the last mod did and the keys. See-through, lighter still
+/// while the game has the input.
+fn paint_compact(ctx: &egui::Context, c: &Compact, points: egui::Vec2) {
+    let p = ctx.layer_painter(egui::LayerId::background());
+    let most = compact_in(points, c.right);
+    // (As high as what it holds, up to its most: rows, name, field, the last lines.)
+    let wanted = 12.0 + 24.0 + 34.0 + c.lines.len() as f32 * 25.0 + 70.0 + 12.0;
+    let panel = Rect::from_min_size(most.min, vec2(most.width(), wanted.clamp(160.0, most.height())));
+    let veil = if c.focused { 0.78 } else { 0.55 };
+    p.rect_filled(panel, ROUND, colour::GROUND.gamma_multiply(veil));
+    let edge = if c.focused { colour::AMBER.gamma_multiply(0.8) } else { colour::OUTLINE };
+    p.rect_stroke(panel, ROUND, Stroke::new(1.5, edge), StrokeKind::Inside);
+    let inner = panel.shrink2(vec2(14.0, 12.0));
+    let mut y = inner.min.y;
+    // The name and the count.
+    p.text(pos2(inner.min.x, y), Align2::LEFT_TOP, &c.title, text(15.0), colour::AMBER);
+    p.text(pos2(inner.max.x, y + 2.0), Align2::RIGHT_TOP, &c.count, text(12.0), colour::TEXT_2);
+    y += 24.0;
+    // What is typed.
+    let field = Rect::from_min_size(pos2(inner.min.x, y), vec2(inner.width(), 26.0));
+    p.rect_filled(field, CornerRadius::same(6), colour::SURFACE.gamma_multiply(veil + 0.1));
+    let typed = if c.search.is_empty() && !c.focused { "…".to_owned() } else { c.search.clone() };
+    let cursor = if c.focused { "▏" } else { "" };
+    p.text(pos2(field.min.x + 8.0, field.center().y), Align2::LEFT_CENTER, format!("⌕  {typed}{cursor}"), text(14.0), colour::TEXT);
+    y = field.max.y + 8.0;
+    // What the last mod did and the keys, at the bottom.
+    let footer = p.layout(c.footer.clone(), text(11.5), colour::TEXT_2, inner.width());
+    let status = c.status.as_ref().map(|(t, tone)| p.layout(t.clone(), text(13.0), of(*tone), inner.width()));
+    let bottom_h = footer.size().y + status.as_ref().map_or(0.0, |s| s.size().y + 6.0) + 10.0;
+    let list_room = (inner.max.y - bottom_h - y).max(0.0);
+    // The list, rolled so that the chosen row shows.
+    const ROW: f32 = 25.0;
+    let heights: Vec<f32> = c.lines.iter().map(|_| ROW).collect();
+    let from = first_shown(&heights, 0.0, c.at.min(c.lines.len().saturating_sub(1)), list_room);
+    for (n, line) in c.lines.iter().enumerate().skip(from) {
+        if y + ROW > inner.max.y - bottom_h + 0.5 {
+            break;
+        }
+        let row = Rect::from_min_size(pos2(inner.min.x, y), vec2(inner.width(), ROW));
+        if line.header {
+            p.text(pos2(row.min.x, row.center().y + 2.0), Align2::LEFT_CENTER, &line.label, text(12.0), colour::TEXT_2);
+        } else {
+            if c.focused && n == c.at {
+                p.rect_filled(row, CornerRadius::same(5), colour::AMBER.gamma_multiply(0.18));
+                p.rect_stroke(row, CornerRadius::same(5), Stroke::new(1.0, colour::FOCUS), StrokeKind::Inside);
+            }
+            let value = p.layout_no_wrap(line.value.clone(), text(13.0), of(line.tone));
+            let room = (row.width() - value.size().x - 22.0).max(20.0);
+            let label = p.layout(line.label.clone(), text(14.0), colour::TEXT, room);
+            p.galley(pos2(row.min.x + 6.0, row.center().y - label.size().y.min(ROW) / 2.0), label, colour::TEXT);
+            p.galley(pos2(row.max.x - 6.0 - value.size().x, row.center().y - value.size().y / 2.0), value, of(line.tone));
+        }
+        y += ROW;
+    }
+    let mut y = inner.max.y - bottom_h + 10.0;
+    p.line_segment([pos2(inner.min.x, y - 6.0), pos2(inner.max.x, y - 6.0)], Stroke::new(1.0, colour::OUTLINE));
+    if let Some(status) = status {
+        let h = status.size().y;
+        p.galley(pos2(inner.min.x, y), status, colour::TEXT);
+        y += h + 6.0;
+    }
+    p.galley(pos2(inner.min.x, y), footer, colour::TEXT_2);
 }
 
 fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option<(u32, u32)>; PICTURES]) {
@@ -378,7 +479,19 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
             x += side + 10.0;
         }
         let tone = if here { colour::TEXT } else { colour::TEXT_2 };
-        p.text(pos2(x, row.center().y), Align2::LEFT_CENTER, &tab.name, text(if tall < 32.0 { 14.0 } else { 16.0 }), tone);
+        let name = p.text(pos2(x, row.center().y), Align2::LEFT_CENTER, &tab.name, text(if tall < 32.0 { 14.0 } else { 16.0 }), tone);
+        // FAVELA (13/12): whose its options are, after the name where there is room.
+        let mut mx = name.max.x + 8.0;
+        let high = 11.0f32.min(tall - 10.0).max(1.0);
+        for &m in &tab.marks {
+            match mark_at(has, m, mx, row.center().y, high) {
+                Some(to) if to.max.x <= row.max.x - 8.0 => {
+                    p.image(TextureId::User(mark(m) as u64), to, whole, mark_tint(here));
+                    mx = to.max.x + 6.0;
+                }
+                _ => break,
+            }
+        }
     }
 
     // The tab's options, rolling with the chosen one, which shows what it
@@ -429,7 +542,13 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
         if here {
             p.rect_stroke(row, ROUND, Stroke::new(2.0, colour::FOCUS), StrokeKind::Inside);
         }
-        p.text(pos2(row.min.x + 16.0, row.min.y + 20.0), Align2::LEFT_CENTER, &line.label, text(17.0), colour::TEXT);
+        let label = p.text(pos2(row.min.x + 16.0, row.min.y + 20.0), Align2::LEFT_CENTER, &line.label, text(17.0), colour::TEXT);
+        // FAVELA (13/12): whose the option is, after its label (the labels stay in line).
+        if let Some(m) = line.mark
+            && let Some(to) = mark_at(has, m, label.max.x + 10.0, row.min.y + 20.0, 13.0)
+        {
+            p.image(TextureId::User(mark(m) as u64), to, whole, mark_tint(here));
+        }
         let value = if here { format!("\u{2039}  {}  \u{203a}", line.value) } else { line.value.clone() };
         let tone = match (here, line.choosing) {
             (_, true) => colour::WARNING,
@@ -506,7 +625,10 @@ mod tests {
     #[test]
     fn what_is_no_picture_is_not_read() {
         assert!(png(b"not a picture".to_vec()).is_none() && png(Vec::new()).is_none());
-        assert!(Art::read(None).pictures.iter().all(Option::is_none));
+        // (Without the kit's folder only the marks, which are in the program.)
+        let art = Art::read(None);
+        assert!(art.pictures[..FIRST_MARK].iter().all(Option::is_none));
+        assert!(art.pictures[FIRST_MARK..].iter().all(Option::is_some));
     }
 
     /// With the system's type: a screen comes out as triangles, the letters'
@@ -534,6 +656,13 @@ mod tests {
         assert!(all.min.y > 80.0 && all.max.y < 220.0 && all.min.x > 640.0 && all.max.x < 1280.0, "{all:?}");
         // An achievement's notice: low in the middle.
         let toast = Toast { says: "Conquista desbloqueada".into(), title: "Primeira partida".into(), opacity: 1.0 };
+        // The small window at either side: triangles, and never over the middle.
+        for right in [false, true] {
+            let small = look.frame(&Shown::Compact(super::super::tests::compact(right)), (3840, 2160), 0.4);
+            assert!(!small.primitives.is_empty());
+            let at = compact_in(vec2(3840.0 / 2.0, 2160.0 / 2.0), right);
+            assert!(!at.contains(pos2(1920.0 / 2.0, 1080.0 / 2.0)) && at.width() <= 360.0);
+        }
         let toast = look.frame(&Shown::Toast(toast), (3840, 2160), 0.3);
         let mut all = egui::Rect::NOTHING;
         for part in &toast.primitives {

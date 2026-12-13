@@ -374,12 +374,31 @@ pub fn profile() -> Option<Profile> {
     super::state().as_ref().and_then(profile_in)
 }
 
+/// FAVELA (13/12): [`profile`] of a state the caller holds (the F10 menu's).
+pub(super) fn profile_of(s: &State) -> Option<Profile> {
+    profile_in(s)
+}
+
+/// FAVELA (13/12): [`apply_profile`] on a state the caller holds (the F10
+/// menu's preset row), written once.
+pub(super) fn apply_profile_with_note(s: &mut State, profile: Profile) -> (usize, usize) {
+    let (changed, left) = apply_profile_in(s, profile);
+    let forgot = forget_kept(s);
+    if changed > 0 || forgot {
+        write(s, &format!("quality profile {} (F10): {changed} options changed, {left} left as they are", profile.name()));
+    }
+    (changed, left)
+}
+
 /// Every quality option becomes what `profile` says for the file's console:
 /// how many changed, and how many it had to leave (fixed by the
 /// environment, or a value that is none of the option's).
 fn apply_profile_in(s: &mut State, profile: Profile) -> (usize, usize) {
     let (mut changed, mut left) = (0, 0);
-    for (key, text) in profiles::values(profile, series_s(s)) {
+    // The quality options, then what goes with the profile (Xbox 360's 720p,
+    // ultra performance, no frame generation, 30 fps; the minimum's
+    // performance: `profiles::companions`).
+    for (key, text) in profiles::values(profile, series_s(s)).iter().chain(profiles::companions(profile)) {
         let pick = s.opts.iter().find(|o| o.def.key == *key).and_then(|o| super::parse(o.def, text));
         match pick.ok_or(Refused::NoSuchChoice).and_then(|pick| changeable(s, key, pick).map(|o| (o, pick))) {
             Ok((o, pick)) => changed += usize::from(change_in(s, o, pick) != Changed::Same),
@@ -522,7 +541,9 @@ mod tests {
         for console in ["series-x", "series-s"] {
             let mut s = state_of(&format!("[layer]\nconsole = {console}\n"));
             assert_eq!(series_s(&s), console == "series-s");
-            for profile in Profile::ALL {
+            // (Extreme is shown only with its variable: while it is a
+            // placeholder, its lines are ultra's, and the file is ultra.)
+            for profile in profiles::shown_with(false).iter().copied() {
                 let (_, left) = apply_profile_in(&mut s, profile);
                 assert_eq!(left, 0, "{profile:?} on {console}");
                 assert_eq!(profile_in(&s), Some(profile), "{profile:?} on {console}");
@@ -537,6 +558,40 @@ mod tests {
             let other = if s.opts[o].wanted == Some(0) { Some(1) } else { Some(0) };
             change_in(&mut s, o, other);
             assert_eq!(profile_in(&s), None, "{console}");
+        }
+    }
+
+    #[test]
+    fn extreme_applies_whole_and_hidden_is_no_profile_of_its_own() {
+        for console in ["series-x", "series-s"] {
+            let mut s = state_of(&format!("[layer]\nconsole = {console}\n"));
+            let (_, left) = apply_profile_in(&mut s, Profile::Extreme);
+            assert_eq!(left, 0, "every line of extreme is a choice of its option ({console})");
+            let is = profiles::matching_among(profiles::shown_with(false), series_s(&s), |key| file_text(&s, key));
+            // Hidden: ultra while extreme is its placeholder, else custom.
+            let want = if profiles::extreme_placeholder() { Some(Profile::Ultra) } else { None };
+            assert_eq!(is, want, "{console}");
+        }
+    }
+
+    #[test]
+    fn xbox_360_from_the_menu_writes_what_goes_with_it_and_stays_xbox_360() {
+        for console in ["series-x", "series-s"] {
+            let mut s = state_of(&format!("[layer]\nconsole = {console}\nresolution = 3840x2160\nframe_generation = 2x\nframe_rate = 60\n"));
+            let (_, left) = apply_profile_in(&mut s, Profile::Xbox360);
+            assert_eq!(left, 0, "{console}");
+            assert_eq!(profile_in(&s), Some(Profile::Xbox360), "{console}");
+            for (key, want) in profiles::companions(Profile::Xbox360) {
+                assert_eq!(file_text(&s, key).as_deref(), Some(*want), "{key} on {console}");
+            }
+            // The minimum after it: its performance, and the 720p stays (no quality option, not the minimum's).
+            apply_profile_in(&mut s, Profile::Minimo);
+            assert_eq!(profile_in(&s), Some(Profile::Minimo), "{console}");
+            assert_eq!(file_text(&s, "upscaler_mode").as_deref(), Some("performance"), "{console}");
+            // High after it writes nothing of the kind.
+            let before = file_text(&s, "frame_rate");
+            apply_profile_in(&mut s, Profile::High);
+            assert_eq!((profile_in(&s), file_text(&s, "frame_rate")), (Some(Profile::High), before), "{console}");
         }
     }
 

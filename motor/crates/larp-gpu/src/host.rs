@@ -2160,7 +2160,14 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
-            text.push_str(&format!("; device removed: {e}"));
+            // FAVELA: the reason by name, then what the driver's shader memory holds now.
+            let [graphics, compute] = crate::pipeline::host::live_counts();
+            text.push_str(&format!(
+                "; device removed: {} [{e}]; the driver's shader memory for this program: {}; host pipelines alive: \
+                 {graphics} graphics, {compute} compute",
+                removal_reason(e.code().0),
+                shader_heap_text(crate::pipeline::shader_heap_mb()),
+            ));
             log_removal_context();
         }
         match host.log_messages() {
@@ -2191,6 +2198,89 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
+    }
+}
+
+/// FAVELA: a host device's removal reason (`GetDeviceRemovedReason`) by name and what it
+/// means, for [`fail`]: the driver taking the device away (`0x887A0005`) is told apart from
+/// a hang of our commands (`0x887A0006`).
+fn removal_reason(code: i32) -> String {
+    let named = match code as u32 {
+        0x887A_0005 => {
+            "DXGI_ERROR_DEVICE_REMOVED (0x887A0005): the driver took the device away, not a hang of our commands; \
+             usual causes: its shader memory full (the NVIDIA shader heap), card clocks or undervolt, overlays, a \
+             driver change"
+        }
+        0x887A_0006 => {
+            "DXGI_ERROR_DEVICE_HUNG (0x887A0006): the card stopped answering on our commands (one ran too long or was \
+             badly formed) and the driver reset it"
+        }
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET (0x887A0007): a badly formed command made the card reset",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020): the driver hit an internal error",
+        0x8007_000E => "E_OUTOFMEMORY (0x8007000E): the device ran out of memory",
+        other => return format!("{other:#010X}, not one of the known removal reasons"),
+    };
+    named.to_owned()
+}
+
+/// FAVELA: the driver's shader memory for this program as said to the pipelines
+/// (`crate::pipeline::shader_heap_mb`, from the NVIDIA profile the app read at its start),
+/// for [`fail`].
+fn shader_heap_text(mb: Option<Option<u32>>) -> String {
+    match mb {
+        Some(Some(mb)) => format!("{mb} MiB (its NVIDIA profile)"),
+        Some(None) => "not set by its NVIDIA profile, or not readable (the driver's default: 512 MiB on NVIDIA; \
+                       `larp nv-profile` sets it)"
+            .to_owned(),
+        None => "not known (no NVIDIA profile read in this process)".to_owned(),
+    }
+}
+
+/// FAVELA: why a removal has no breadcrumbs, for [`Host::dred_output`]: with device-removed
+/// data off the runtime answers `0x887A0004` (DXGI_ERROR_UNSUPPORTED) for them, which is not
+/// the removal's reason (that one follows "device removed:", [`fail`]).
+fn no_breadcrumbs(code: i32, dred: bool, error: &str) -> String {
+    if !dred && code as u32 == 0x887A_0004 {
+        "; no breadcrumbs (0x887A0004 DXGI_ERROR_UNSUPPORTED only because device-removed data was off: not the \
+         removal's reason, which follows \"device removed:\")"
+            .to_owned()
+    } else {
+        format!("; no breadcrumbs ({error})")
+    }
+}
+
+#[cfg(test)]
+mod removal_text_tests {
+    use super::{no_breadcrumbs, removal_reason, shader_heap_text};
+
+    #[test]
+    fn removal_reasons_are_named() {
+        for (code, name) in [
+            (0x887A_0005u32, "DXGI_ERROR_DEVICE_REMOVED (0x887A0005)"),
+            (0x887A_0006, "DXGI_ERROR_DEVICE_HUNG (0x887A0006)"),
+            (0x887A_0007, "DXGI_ERROR_DEVICE_RESET (0x887A0007)"),
+            (0x887A_0020, "DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)"),
+            (0x8007_000E, "E_OUTOFMEMORY (0x8007000E)"),
+        ] {
+            assert!(removal_reason(code as i32).starts_with(name), "{code:#x}");
+        }
+        assert!(removal_reason(0x887A_0005u32 as i32).contains("not a hang"));
+        assert_eq!(removal_reason(0x887A_0001u32 as i32), "0x887A0001, not one of the known removal reasons");
+    }
+
+    #[test]
+    fn shader_heap_is_said_as_known() {
+        assert_eq!(shader_heap_text(Some(Some(2048))), "2048 MiB (its NVIDIA profile)");
+        assert!(shader_heap_text(Some(None)).contains("512 MiB"));
+        assert!(shader_heap_text(None).starts_with("not known"));
+    }
+
+    #[test]
+    fn unsupported_breadcrumbs_with_dred_off_are_not_the_reason() {
+        let off = no_breadcrumbs(0x887A_0004u32 as i32, false, "unsupported (0x887A0004)");
+        assert!(off.contains("only because device-removed data was off"), "{off}");
+        assert_eq!(no_breadcrumbs(0x887A_0004u32 as i32, true, "e"), "; no breadcrumbs (e)");
+        assert_eq!(no_breadcrumbs(0x887A_0005u32 as i32, false, "e"), "; no breadcrumbs (e)");
     }
 }
 
@@ -2365,7 +2455,9 @@ fn create() -> windows::core::Result<Host> {
         // FAVELA: Streamline, only when asked for (`frame_generation_backend =
         // streamline`, `LARP_FG_BACKEND`): loaded before the device. Not
         // asked, nothing of it is loaded or run (larpcity/larp b82c6f8a8f).
-        if crate::slfg::backend_streamline() {
+        // (FAVELA 13/12: or with `LARP_FG_BACKEND_LIVE=1`, for a change of the
+        // backend while the game runs: `crate::slfg::preload`.)
+        if crate::slfg::backend_streamline() || crate::slfg::preload() {
             crate::slfg::init();
         }
         let device = create_host_device()?;
@@ -2663,6 +2755,25 @@ pub enum HostCheck {
 /// Not looked at where making a device first would change the host's (the debug layer, DRED,
 /// PIX and Aftermath are set up before the first device; vkd3d-proton reads its options at
 /// its first), nor with `FAVELA_SEM_PREVOO=1`.
+/// FAVELA: the name of the folder of blobs this card and driver would keep their pipelines in
+/// (`pipeline::blobs`), for the launcher's `prep-check` (`crate::prep::check`): a device made
+/// on the adapter the host device would be (the same choice, [`create_host_device`]), no
+/// window, nothing else of the host. None on Wine, or without a device or an identity.
+pub(crate) fn blob_folder_probe() -> Option<String> {
+    if on_wine() {
+        return None;
+    }
+    // SAFETY: plain DXGI and D3D12 calls with valid out pointers; the device is dropped here.
+    unsafe {
+        let pix = crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok();
+        let device = create_host_device().ok()?;
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok()?;
+        windows_pipeline_identity(&adapter, pix).map(|identity| crate::pipeline::windows_folder(&identity))
+    }
+}
+
 pub fn check_host_device() -> HostCheck {
     if larp_core::switch::on("FAVELA_SEM_PREVOO") {
         return HostCheck::Skipped("FAVELA_SEM_PREVOO=1");
@@ -11802,7 +11913,7 @@ impl Host {
             let crumbs = match dred.GetAutoBreadcrumbsOutput() {
                 Ok(crumbs) => crumbs,
                 Err(e) => {
-                    text.push_str(&format!("; no breadcrumbs ({e})"));
+                    text.push_str(&no_breadcrumbs(e.code().0, dred_on(), &e.to_string()));
                     return text;
                 }
             };
@@ -14656,7 +14767,9 @@ const BUFFERS: u32 = 2;
 /// frame generation owns it (`crate::slfg::buffers`), or where the layer's
 /// own is asked for and `LARP_FG_BUFFERS` says how many ([`fg_buffers`]).
 fn buffers() -> u32 {
-    if crate::slfg::ready() {
+    // (FAVELA 13/12: where the swap chain made now is Streamline's: with
+    // `LARP_FG_BACKEND_LIVE=1` not while ours is the backend.)
+    if crate::slfg::wants_proxy() {
         crate::slfg::buffers()
     } else if let Some(n) = fg_buffers()
         && crate::dlssfg::asked_any()
@@ -14758,6 +14871,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// FAVELA (13/12): made through Streamline's factory proxy
+    /// (`crate::slfg::swap_due`).
+    proxied: bool,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -15230,6 +15346,7 @@ impl Meter {
                 // names every draw: its frame times are not to be compared.
                 dred = if dred_by_mark() { "; DRED on by the mark of the last removal (not comparable)" } else { "" },
             );
+            crate::list::record_priority_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -15377,6 +15494,33 @@ impl Host {
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
         }
+        // FAVELA (13/12, `LARP_FG_BACKEND_LIVE=1`): the frame generation
+        // backend changed while the game runs: the swap chain is let go
+        // between two presents, as at a resize and at the title's exit (no
+        // present of ours under way, DLSS-G off and presented once, our own
+        // frame generation's hold on it let go), and made again below through
+        // Streamline's factory proxy or without it (`crate::slfg::swap_due`).
+        if let Some(p) = presenter.as_ref()
+            && crate::slfg::swap_due(p.proxied)
+        {
+            tracing::info!(
+                frame,
+                from = if p.proxied { "streamline" } else { "ngx" },
+                to = if p.proxied { "ngx" } else { "streamline" },
+                "frame generation backend: changed while the game runs (LARP_FG_BACKEND_LIVE=1); the swap chain is made again"
+            );
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
+            crate::presentqueue::idle_if_in_use();
+            crate::dlssfg::let_go(self);
+            if crate::slfg::leaving() {
+                // SAFETY: the swap chain's own back buffer, presented again.
+                let _ = unsafe { p.swap_chain.Present(0, present_flags()) };
+            }
+            settle_now(WHY_SYNC);
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -15441,6 +15585,9 @@ impl Host {
         let streamline = crate::slfg::live();
         // FAVELA: what holds Frame Warp, said when it changes (`crate::framewarp`).
         crate::framewarp::each_present();
+        // FAVELA (13/12, `LARP_FG_BARS=1`): the title's cinema bars in this
+        // frame, for either frame generation (`crate::bars::current`).
+        crate::bars::presented(&shown.texture, [own.0, own.1]);
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
@@ -15676,6 +15823,8 @@ impl Host {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
             crate::presentqueue::set_in_use(false);
+            // (FAVELA 13/12: kept with the presenter, `crate::slfg::swap_due`.)
+            let made_proxied = matches!(proxied, Some(Ok(_)));
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
@@ -15690,6 +15839,7 @@ impl Host {
                 // FAVELA: on a queue of its own where asked
                 // (`crate::presentqueue`), else on the graphics queue.
                 None => {
+                    crate::slfg::swap_chain_native();
                     let own = if crate::presentqueue::wanted() { crate::presentqueue::make(&self.device) } else { None };
                     let queue = own.map_or(&self.queues[crate::queues::GRAPHICS], |q| &q.queue);
                     let made = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
@@ -15734,6 +15884,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                proxied: made_proxied,
             })
         }
     }

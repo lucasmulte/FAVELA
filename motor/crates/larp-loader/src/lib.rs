@@ -25,6 +25,7 @@ mod console_insn;
 mod crash;
 mod detour;
 pub mod erro;
+mod frame_batch_take;
 mod hooks;
 pub mod prepare;
 mod after;
@@ -44,6 +45,7 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 pub use after::call_after;
+pub use frame_batch_take::enable_frame_batch_take;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};

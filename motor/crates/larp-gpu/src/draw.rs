@@ -7162,7 +7162,15 @@ impl State {
     /// Only copies and barriers are recorded; the target is moved back to
     /// a render target by the draw's own preparation.
     fn before_shown_target(&self, list: &HostList, triangle: bool) {
-        if self.depth != 0 {
+        // FAVELA (13/12, `LARP_FG_BARS=1`): whether a draw into one colour
+        // target (depth or not) leaves the title's cinema bars, by its
+        // viewport and scissor (`crate::bars`).
+        if crate::bars::wanted()
+            && let &[target] = self.targets.as_slice()
+        {
+            crate::bars::note_draw(target as This, self.viewports.first(), self.scissors.first());
+        }
+        if self.depth != 0 || !crate::hudless::wanted() {
             return;
         }
         let &[target] = self.targets.as_slice() else {
@@ -7190,7 +7198,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::hudless::wanted() {
+        // FAVELA: or the title's cinema bars looked for (`crate::bars`).
+        if crate::hudless::wanted() || crate::bars::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);
@@ -7377,7 +7386,7 @@ impl State {
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
-        if crate::hudless::wanted() {
+        if crate::hudless::wanted() || crate::bars::wanted() {
             self.before_shown_target(list, false);
         }
         let ran = !lost && self.prepare(list, true);
@@ -7417,6 +7426,47 @@ impl State {
 }
 
 impl State {
+    /// The water reflections' temporal resolve (`sr_denoising` `CS_TemporalResolve2_Water`,
+    /// `9a33a94e`) at full resolution (global illumination ultra) dispatches from an empty record
+    /// at +64 instead of the full-resolution record 64 bytes earlier. 64 when the traced
+    /// reflection (table 1 + 104) is as wide as what it writes (table 1 + 128), else 0; 0 with
+    /// `LARP_WATER_RESOLVE=0`. From skuza-oss/vodka PR #533, port of Nerr/larp-nerr f73e22b
+    /// (GPL-3.0-or-later).
+    fn sr_water_resolve_back(&self, p: &HostPipeline) -> u64 {
+        const RESOLVE: &str = "9a33a94e28209a2f";
+        let Some(stage) = p.stages.first() else { return 0 };
+        if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) || !larp_shader::emit::water_resolve() {
+            return 0;
+        }
+        let t = stage.translated();
+        let width = |offset: u32| -> Option<u64> {
+            let u = t.used.iter().find(|u| u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset)?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            match crate::descriptor::view(table + u64::from(offset) * 4)? {
+                View::Shader(r, _) | View::Unordered(r, ..) => {
+                    crate::resource::host_copy(r as This).map(|t| u64::from(t.shape()[0]))
+                }
+                _ => None,
+            }
+        };
+        match (width(104), width(128)) {
+            (Some(traced), Some(written)) if traced == written => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        target: "larp_gpu::host",
+                        "water reflections: the temporal resolve at full resolution dispatched from its \
+                         full-resolution record (64 bytes back, LARP_WATER_RESOLVE)"
+                    );
+                });
+                64
+            }
+            _ => 0,
+        }
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -7510,6 +7560,11 @@ impl State {
         else {
             why("no host signature");
             return false;
+        };
+        let arguments = if kind == DISPATCH && max == 1 && count.is_none() {
+            arguments.wrapping_sub(self.sr_water_resolve_back(&p))
+        } else {
+            arguments
         };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,

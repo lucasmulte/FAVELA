@@ -486,25 +486,87 @@ fn title_priority_max() -> Option<i32> {
     *MAX.get_or_init(|| parse_title_priority_max(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref()))
 }
 
+/// `LARP_TITLE_PRIORITY_MIN`: unset, empty, `off`/`none` or not a number:
+/// no floor (the title's value, as before); `lowest`: `-2`
+/// (`THREAD_PRIORITY_LOWEST`); a number: the lowest priority the title is
+/// given, held to `-15..=0`.
+///
+/// The title runs its streaming loader at `THREAD_PRIORITY_IDLE`, which on
+/// the console is under everything else it runs and nothing more. On a PC
+/// the driver's background shader compiler threads are at that priority
+/// too, and the loader shares with them what the other threads leave: what
+/// the title streams waits (vodka measured the loader ready to run in 46 to
+/// 63% of samples and running in 7 to 17%, driving through the city on a
+/// 6C/12T host). At lowest it is still under every other thread of the
+/// title and of the layer. Port of skuza-oss/vodka#1588 (marquezinii),
+/// GPL-3.0; off here by default (vodka's default is lowest) until an in-game
+/// A/B shows it.
+fn parse_title_priority_min(raw: Option<&str>) -> Option<i32> {
+    const THREAD_PRIORITY_LOWEST: i32 = -2;
+    const THREAD_PRIORITY_IDLE: i32 = -15;
+    let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match s.to_ascii_lowercase().as_str() {
+        "off" | "none" => None,
+        "lowest" => Some(THREAD_PRIORITY_LOWEST),
+        _ => match s.parse::<i32>() {
+            // Under a normal priority class Windows takes only -15, -2, -1
+            // and 0 at or under normal (-7..=-3 is for real-time only, and
+            // SetThreadPriority fails): a floor between idle and lowest is
+            // lowest, the least valid value at or over it.
+            Ok(floor) => Some(match floor.clamp(THREAD_PRIORITY_IDLE, 0) {
+                THREAD_PRIORITY_IDLE => THREAD_PRIORITY_IDLE,
+                f if f < THREAD_PRIORITY_LOWEST => THREAD_PRIORITY_LOWEST,
+                f => f,
+            }),
+            Err(_) => {
+                tracing::warn!(value = s, "LARP_TITLE_PRIORITY_MIN: not a number; no floor");
+                None
+            }
+        },
+    }
+}
+
+fn title_priority_min() -> Option<i32> {
+    static MIN: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        let min = parse_title_priority_min(std::env::var("LARP_TITLE_PRIORITY_MIN").ok().as_deref());
+        if min.is_some() {
+            tracing::info!(
+                target: "larp_gpu::host",
+                min_priority = ?min,
+                "title thread priority floor: a title thread that asks for less is kept above the host's idle work \
+                 (LARP_TITLE_PRIORITY_MIN)"
+            );
+        }
+        min
+    })
+}
+
 /// The priority the title gets for `asked`: under a cap, at most the cap;
-/// time-critical and the background modes are never touched.
-fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
+/// over a floor, at least the floor; time-critical and the background
+/// modes are never touched.
+fn clamped_title_priority(asked: i32, max: Option<i32>, min: Option<i32>) -> i32 {
     if matches!(asked, THREAD_PRIORITY_TIME_CRITICAL | THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END) {
         return asked;
     }
-    match max {
+    let capped = match max {
         Some(cap) => asked.min(cap),
         None => asked,
+    };
+    match min {
+        Some(floor) => capped.max(floor),
+        None => capped,
     }
 }
 
 /// The title's `SetThreadPriority`: passed to the host, each distinct
 /// "asked -> given" logged once (whether the title puts threads above
 /// normal, which would take cores from our recording threads); with
-/// `LARP_TITLE_PRIORITY_MAX` set, capped.
+/// `LARP_TITLE_PRIORITY_MAX` set, capped; with `LARP_TITLE_PRIORITY_MIN`
+/// set, raised to that floor.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     let max = title_priority_max();
-    let given = clamped_title_priority(priority, max);
+    let given = clamped_title_priority(priority, max, title_priority_min());
     static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
     {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -522,6 +584,35 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     host::set_thread_priority(thread, given)
 }
 
+/// FAVELA 13/12: the title's own language (its texts and subtitles) is the
+/// settings file's `language` (`crate::settings::title_locale`), the one
+/// the launcher writes as its own and the layer's menu speaks: the game,
+/// F10 and the launcher in one language. Not set (or
+/// `LARP_TITLE_LOCALE=windows`): Windows' own, as before. Asked once, at
+/// the title's start.
+pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, size: i32) -> i32 {
+    let windows = std::env::var("LARP_TITLE_LOCALE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("windows"));
+    match crate::settings::title_locale().filter(|_| !windows) {
+        Some(name) => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(target: "larp_gpu::host", "settings: the title's own language is {name} (the settings file's language)");
+            }
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            if out.is_null() || size < wide.len() as i32 {
+                // ERROR_INSUFFICIENT_BUFFER, as Windows answers.
+                unsafe { windows_sys::Win32::Foundation::SetLastError(122) };
+                return 0;
+            }
+            // SAFETY: the title's buffer of `size` UTF-16 units, checked above.
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len()) };
+            wide.len() as i32
+        }
+        // SAFETY: the title's own arguments, to Windows' own function.
+        None => unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(out, size) },
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -533,6 +624,8 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
+            // (13/12: only GetUserDefaultLocaleName of it; the rest passes to the host.)
+            "api-ms-win-core-localization-*",
         ],
         exports: vec![
             hle_export!(GetModuleHandleW),
@@ -558,6 +651,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
+            hle_export!(GetUserDefaultLocaleName),
         ],
     }
 }
@@ -732,18 +826,62 @@ mod tests {
     fn clamped_title_priority_caps_only_when_asked_and_keeps_special_values() {
         // No cap (the default): everything passes through.
         for asked in [-15, -2, -1, 0, 1, 2, 15, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END] {
-            assert_eq!(clamped_title_priority(asked, None), asked);
+            assert_eq!(clamped_title_priority(asked, None, None), asked);
         }
-        assert_eq!(clamped_title_priority(2, Some(1)), 1);
-        assert_eq!(clamped_title_priority(1, Some(1)), 1);
-        assert_eq!(clamped_title_priority(0, Some(1)), 0);
-        assert_eq!(clamped_title_priority(-1, Some(1)), -1);
-        assert_eq!(clamped_title_priority(2, Some(0)), 0);
-        assert_eq!(clamped_title_priority(1, Some(0)), 0);
-        assert_eq!(clamped_title_priority(2, Some(-1)), -1);
-        assert_eq!(clamped_title_priority(-2, Some(-1)), -2);
-        assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(-1)), 15);
-        assert_eq!(clamped_title_priority(THREAD_MODE_BACKGROUND_BEGIN, Some(0)), THREAD_MODE_BACKGROUND_BEGIN);
-        assert_eq!(clamped_title_priority(THREAD_MODE_BACKGROUND_END, Some(0)), THREAD_MODE_BACKGROUND_END);
+        assert_eq!(clamped_title_priority(2, Some(1), None), 1);
+        assert_eq!(clamped_title_priority(1, Some(1), None), 1);
+        assert_eq!(clamped_title_priority(0, Some(1), None), 0);
+        assert_eq!(clamped_title_priority(-1, Some(1), None), -1);
+        assert_eq!(clamped_title_priority(2, Some(0), None), 0);
+        assert_eq!(clamped_title_priority(1, Some(0), None), 0);
+        assert_eq!(clamped_title_priority(2, Some(-1), None), -1);
+        assert_eq!(clamped_title_priority(-2, Some(-1), None), -2);
+        assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(-1), None), 15);
+        assert_eq!(clamped_title_priority(THREAD_MODE_BACKGROUND_BEGIN, Some(0), None), THREAD_MODE_BACKGROUND_BEGIN);
+        assert_eq!(clamped_title_priority(THREAD_MODE_BACKGROUND_END, Some(0), None), THREAD_MODE_BACKGROUND_END);
+    }
+
+    #[test]
+    fn title_priority_min_is_off_unless_asked() {
+        assert_eq!(parse_title_priority_min(None), None);
+        assert_eq!(parse_title_priority_min(Some("")), None);
+        assert_eq!(parse_title_priority_min(Some(" off ")), None);
+        assert_eq!(parse_title_priority_min(Some("NONE")), None);
+        assert_eq!(parse_title_priority_min(Some("invalid")), None);
+        assert_eq!(parse_title_priority_min(Some("lowest")), Some(-2));
+        assert_eq!(parse_title_priority_min(Some(" -2 ")), Some(-2));
+        assert_eq!(parse_title_priority_min(Some("-20")), Some(-15));
+        assert_eq!(parse_title_priority_min(Some("3")), Some(0));
+        // A floor between idle and lowest is not a value Windows takes under
+        // a normal priority class: lowest.
+        assert_eq!(parse_title_priority_min(Some("-15")), Some(-15));
+        assert_eq!(parse_title_priority_min(Some("-14")), Some(-2));
+        assert_eq!(parse_title_priority_min(Some("-5")), Some(-2));
+        assert_eq!(parse_title_priority_min(Some("-3")), Some(-2));
+        assert_eq!(parse_title_priority_min(Some("-1")), Some(-1));
+    }
+
+    #[test]
+    fn a_title_thread_at_idle_is_kept_above_the_hosts_idle_work() {
+        const IDLE: i32 = -15;
+        const LOWEST: i32 = -2;
+        const CAP: Option<i32> = Some(1);
+        // The title's streaming loader asks for idle, where the driver's
+        // background compiler runs: it gets the floor.
+        assert_eq!(clamped_title_priority(IDLE, CAP, Some(LOWEST)), LOWEST);
+        assert_eq!(clamped_title_priority(IDLE, None, Some(LOWEST)), LOWEST);
+        // From the floor to the cap a thread has what the title asked.
+        for asked in [LOWEST, -1, 0, 1] {
+            assert_eq!(clamped_title_priority(asked, CAP, Some(LOWEST)), asked);
+        }
+        // The cap, time critical and the background mode values as before.
+        assert_eq!(clamped_title_priority(2, CAP, Some(LOWEST)), 1);
+        assert_eq!(clamped_title_priority(2, None, Some(LOWEST)), 2);
+        for asked in [THREAD_PRIORITY_TIME_CRITICAL, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END] {
+            assert_eq!(clamped_title_priority(asked, CAP, Some(LOWEST)), asked);
+        }
+        // With no floor (the default), the title's own.
+        assert_eq!(clamped_title_priority(IDLE, CAP, None), IDLE);
+        assert_eq!(clamped_title_priority(IDLE, None, None), IDLE);
     }
 }

@@ -237,13 +237,25 @@ fn named() -> Vec<(String, String)> {
     named.push((crate::pause_sair::LABEL_NAME.to_owned(), larp_core::i18n::text("pause_exit.label").to_owned()));
     named.extend(super::tab::named());
     for row in crate::settings::rows() {
-        named.push((format!("favela_{}_label", row.key), row.label));
+        // FAVELA (13/12): an option that takes hold at the next start says so
+        // in its label (by what the option is, not by this moment: these texts
+        // are made before the title runs); the row "Reiniciar o jogo agora"
+        // of ours restarts with every such change at once.
+        let label = if needs_restart(row.key) { format!("{} ({})", row.label, say("menu.when.start")) } else { row.label };
+        named.push((format!("favela_{}_label", row.key), label));
         named.push((format!("favela_{}_about", row.key), row.about));
         for (i, choice) in row.choices.into_iter().enumerate() {
             named.push((format!("favela_{}_choice_{i}", row.key), choice));
         }
     }
     named
+}
+
+/// FAVELA (13/12): whether option `key` takes hold only at the next start
+/// (`docs/f10-inventario.md`, "reinício"; with a switch of
+/// `crate::settings::LIVE_SWITCHES` on, not).
+fn needs_restart(key: &str) -> bool {
+    crate::settings::at_start(key)
 }
 
 /// The mapped image's size, from its headers.
@@ -327,6 +339,12 @@ mod tests {
     fn text_of(texts: &[(u32, CString)], name: &str) -> Option<String> {
         // SAFETY: a text of the table, ending in a zero, alive with it.
         ours(texts, key(name)).map(|p| unsafe { CStr::from_ptr(p) }.to_str().expect("UTF-8").to_owned())
+    }
+
+    #[test]
+    fn the_options_that_wait_for_a_restart_say_so() {
+        assert!(super::needs_restart("console") && super::needs_restart("host_rt") && super::needs_restart("resolution"));
+        assert!(!super::needs_restart("upscaler_mode") && !super::needs_restart("lod_scale") && !super::needs_restart("no such key"));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 # Código-fonte do motor FAVELA / FAVELA engine source
 
-Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.11** (motor **FAVELA-28**), como exige a GPL-3.0. É a árvore do commit **0549472** (`054947257d6fd4df8e446479acbb1e3c9daefa15`) do ramo de integração do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders do jogo (nem corrigidos nem traduzidos) e sem arquivos de nenhum jogo.
+Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.12** (motor **FAVELA-29**), como exige a GPL-3.0. É a árvore do commit **d8c7313** (`d8c73132a343f8d0b85296583e6a0bc2c159dbb0`) do ramo de integração do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders do jogo (nem corrigidos nem traduzidos) e sem arquivos de nenhum jogo.
 
-This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.11** (engine **FAVELA-28**), as the GPL-3.0 requires: the tree of commit **0549472** (`054947257d6fd4df8e446479acbb1e3c9daefa15`) of the project's integration branch (tracked files only), **without** `target/`, BCPack tables, any of the game's shaders (corrected or translated) and any game file.
+This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.12** (engine **FAVELA-29**), as the GPL-3.0 requires: the tree of commit **d8c7313** (`d8c73132a343f8d0b85296583e6a0bc2c159dbb0`) of the project's integration branch (tracked files only), **without** `target/`, BCPack tables, any of the game's shaders (corrected or translated) and any game file.
 
 Diferenças em relação ao commit (só textos, para não publicar caminhos do PC de desenvolvimento): (1) um texto de teste em `crates/larp-hle/src/modules/saveinfo.rs` perdeu o nome de uma pasta de pacote do Windows; (2) em `crates/larp-gpu/src/achievements.rs`, `overlay.rs`, `splash.rs` e `framewarp.rs` (um teste), e em comentários de `crates/larp-game/src/profiles.rs` e `perfis-qualidade.ini`, os caminhos de desenvolvimento `D:\…` viraram `X:\favela\…`. O `perfis-qualidade.ini` entra no executável (`include_str!`): no binário, essa linha de comentário ainda traz o caminho original; os valores são os mesmos.
 
@@ -17,6 +17,8 @@ Differences from the commit (text only, so that no development-PC paths are publ
 
 ## Portes desta versão / Ports in this version
 
-O motor FAVELA-28 traz portes (GPL-3.0) de [larpcity/larp](https://github.com/larpcity/larp) e ideias e trechos de [skuza-oss/vodka](https://github.com/skuza-oss/vodka). Cada commit diz de onde veio e quem escreveu; a lista está em [CREDITOS.md](../CREDITOS.md).
+O motor FAVELA-29 traz portes (GPL-3.0) de [larpcity/larp](https://github.com/larpcity/larp) e ideias e trechos de [skuza-oss/vodka](https://github.com/skuza-oss/vodka). Cada commit diz de onde veio e quem escreveu; a lista está em [CREDITOS.md](../CREDITOS.md). Os nomes e hashes dos comandos de script e dos modelos usados pelos mods do F10 (`crates/larp-hle/src/natives.rs` e `mods_peds.rs`) vêm do NativeDB do ScriptHook VI (CC BY 4.0); as marcas brancas em `crates/larp-gpu/src/menu/marcas/` são do Simple Icons (CC0).
+
+The FAVELA-29 engine carries ports (GPL-3.0) from larpcity/larp and ideas and parts from skuza-oss/vodka; each commit names its source and author, and the list is in [CREDITOS.md](../CREDITOS.md). The script command and model names and hashes used by the F10 mods come from ScriptHook VI's NativeDB (CC BY 4.0); the white marks in `crates/larp-gpu/src/menu/marcas/` are from Simple Icons (CC0).
 
 O `README.md`, o `CHANGELOG.md` e os `docs/` desta pasta são do projeto de origem (ReLarpory), com a sua licença e os seus créditos; veja também [CREDITOS.md](../CREDITOS.md).

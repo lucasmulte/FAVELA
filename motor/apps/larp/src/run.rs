@@ -80,6 +80,19 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    // A frame batch take that finds the context pool empty waits for a
+    // context instead of stopping at the take's own int3 (crash at
+    // +0x8f67e7). On unless `LARP_BATCH_TAKE_WAIT=0`. Port of
+    // skuza-oss/vodka#1428 (switchboy), GPL-3.0.
+    if std::env::var_os("LARP_BATCH_TAKE_WAIT").is_none() || larp_core::switch::on("LARP_BATCH_TAKE_WAIT") {
+        if larp_loader::enable_frame_batch_take(&hash, image.base()) {
+            tracing::info!(target: "larp_gpu::host", "frame batch take: an empty context pool is waited out (LARP_BATCH_TAKE_WAIT)");
+        } else {
+            tracing::warn!(target: "larp_gpu::host", "frame batch take: recovery unavailable for this title image (LARP_BATCH_TAKE_WAIT)");
+        }
+    } else {
+        tracing::info!(target: "larp_gpu::host", "frame batch take: recovery off (LARP_BATCH_TAKE_WAIT=0)");
+    }
 
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -124,6 +137,11 @@ pub fn run(
     larp_hle::console::set(larp_hle::settings::console(console, &settings));
     println!("console        {}", larp_hle::console::current().name());
     larp_hle::ask_host_ray_tracing(larp_hle::settings::host_rt(&settings));
+    // FAVELA: the settings the pipelines depend on, in the preparation's journal (the launcher's `prep-check`).
+    larp_hle::prep::set_settings(
+        larp_hle::prep::rt_word(larp_hle::settings::host_rt(&settings)),
+        larp_hle::prep::console_word(larp_hle::console::current()),
+    );
     println!("ray tracing    {}", if larp_hle::host_ray_tracing() { "by the card's RT cores" } else { "off" });
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
@@ -164,6 +182,10 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Global illumination ultra's empty reflection ranges made finite (vodka #533, Nerr f73e22b;
+    // LARP_GI_ULTRA_FIX=0: as shipped).
+    // SAFETY: the verified image is mapped at its base and no title thread has started.
+    unsafe { crate::gi_ultra::install(image.base(), image.info().size_of_image as usize) };
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default): the pictures of what the player used last (key caps for
@@ -208,13 +230,12 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     // FAVELA: the splash screen, once the language is known and before the title has a window.
     larp_hle::splash::open();
-    if let Some(res) = larp_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            larp_hle::console::current() == larp_hle::console::Console::SeriesS,
-            res,
-        );
+    let series_s = larp_hle::console::current() == larp_hle::console::Console::SeriesS;
+    let output = larp_hle::settings::requested_resolution();
+    let back_buffers_fit = output.is_some_and(|res| crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res));
+    if output.is_none() && crate::hooks::ui_plane_4k_asked() {
+        // FAVELA: `LARP_UI_PLANE_4K=1` with the title's own saved size: says why the plane stays off.
+        crate::hooks::ui_plane_4k(image.base(), series_s, None, 0);
     }
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
@@ -232,7 +253,12 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base());
+    let pools_enlarged = crate::hooks::capacities(&hash, image.base());
+    // 13/12, Series S DLAA (vodka bc10254c): the render pools and the back buffers' block all patched for
+    // the output this run asks for, the upscaler may render natively there (larp_gpu::dlss::native_allowed).
+    if series_s && pools_enlarged && back_buffers_fit && let Some((w, h)) = output {
+        larp_hle::dlss::series_s_native_ready(w, h);
+    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -253,6 +279,7 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::hooks::tex_jobs(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
@@ -297,6 +324,8 @@ pub fn run(
     }));
     // FAVELA: no title code runs on a PC whose card cannot be the host device.
     check_card();
+    // FAVELA: `LARP_PREP_ONLY=1`, the launcher's preparation of the shaders: its status file and watch.
+    larp_hle::prep_only::start();
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
@@ -459,7 +488,7 @@ fn prompts_at_start() -> Option<larp_game::prompts::Style> {
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");

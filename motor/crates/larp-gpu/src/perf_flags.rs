@@ -125,3 +125,86 @@ pub(crate) fn placed_uploaded_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_PLACED_UPLOADED_COPIES", "buffer objects' uploaded copies placed in card heaps")
 }
+
+/// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above; port of
+/// larpcity/larp#6004, GPL-3.0): 1 (`1` or `on`) raises the title's
+/// recording threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s
+/// `recording_priority`); 2 (`ab`) switches that at every frame-rate line,
+/// for a measurement in one run; 0 (unset or anything else) leaves them as
+/// the title made them. Read once, at the first reset of a title list.
+pub(crate) fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let mode = record_priority_mode(std::env::var("LARP_OPT_RECORD_PRIORITY").ok().as_deref());
+            tracing::info!(
+                target: "larp_gpu::host",
+                mode,
+                "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY; 0 off, 1 on, 2 ab)"
+            );
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// [`opt_record_priority`]'s mode, read once.
+#[cfg(windows)]
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read, else 0, without
+/// reading it: the report line says nothing before the title records.
+pub(crate) fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for: `0`/`off` 0,
+/// `1`/`on` 1, `ab` 2 (case-insensitive, padding ignored); unset or empty
+/// is 0, and any other spelling warns and is 0.
+#[cfg(any(windows, test))]
+fn record_priority_mode(value: Option<&str>) -> u8 {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return 0;
+    };
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "off" => 0,
+        "1" | "on" => 1,
+        "ab" => 2,
+        _ => {
+            tracing::warn!(target: "larp_gpu::host", value = v, "LARP_OPT_RECORD_PRIORITY: not 0, off, 1, on or ab; off");
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    #[test]
+    fn record_priority_is_opt_in() {
+        use super::record_priority_mode;
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(record_priority_mode(v), mode, "{v:?}");
+        }
+    }
+}

@@ -7,6 +7,9 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+#[cfg(windows)]
+mod dpi;
+mod gi_ultra;
 mod header;
 mod heap_events;
 mod hooks;
@@ -16,6 +19,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod prep_check;
 mod run;
 mod shader;
 mod subrender;
@@ -140,6 +144,18 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
+    /// FAVELA: whether the shaders are prepared, so that the next opening finds them all made
+    /// (the launcher's "Pronto"): one line of JSON on stdout; exit 0 when it could tell, 3 when
+    /// not. Runs no title code and opens no window (a device is made, to know the driver's
+    /// folder of blobs).
+    PrepCheck {
+        /// The title's executable, as `run` is given it (its folder has the manifest, so the
+        /// title's id and settings file); without it, `LARP_GAME_DIR`.
+        exe: Option<PathBuf>,
+        /// The console the title sees, as `run --console` gives it.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+    },
     /// Write the stacks of the running process `pid` to `file` (the engine
     /// starts this itself when the picture freezes).
     #[cfg(windows)]
@@ -178,6 +194,10 @@ fn main() -> Result<()> {
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
+    // FAVELA: the launcher's preparation of the shaders, before any thread (`larp_gpu::prep_only`).
+    if matches!(cli.command, Command::Run { execute: true, .. }) {
+        prep_only_env();
+    }
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -223,6 +243,9 @@ fn main() -> Result<()> {
             // The log's first lines: which build this is and what it runs on
             // (larpcity/larp 6bb0147).
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // FAVELA: `LARP_DPI_AWARE=1`, before any window (larpcity/larp#2600).
+            #[cfg(windows)]
+            dpi::declare();
             if execute {
                 advisor::check();
                 mods::load_mods();
@@ -240,6 +263,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::PrepCheck { exe, console } => prep_check::run(exe, console),
         #[cfg(windows)]
         Command::FreezeDump { pid, file } => Ok(larp_hle::write_dump(pid, &file)?),
         #[cfg(windows)]
@@ -256,6 +280,74 @@ fn main() -> Result<()> {
                 nvprofile::status(&names)
             }
         }
+    }
+}
+
+/// FAVELA: `LARP_PREP_ONLY=1`, the launcher's preparation of the shaders
+/// (`larp_gpu::prep_only`), before any thread: refused without a data folder of its own
+/// (`LARP_DATA_DIR`; code 7: the player's saves are never used); the start screen answered
+/// (`LARP_AUTO_START=1`); and nothing of the player's runs ([`stripped_in_prep_only`]).
+fn prep_only_env() {
+    if !larp_hle::prep_only::on() {
+        return;
+    }
+    if prep_only_refused(std::env::var_os("LARP_DATA_DIR").as_deref()) {
+        tracing::error!(target: "larp_gpu::host", "prep-only: refused: no LARP_DATA_DIR");
+        std::process::exit(larp_hle::prep_only::NO_DATA_DIR);
+    }
+    let stripped: Vec<std::ffi::OsString> =
+        std::env::vars_os().map(|(k, _)| k).filter(|k| stripped_in_prep_only(&k.to_string_lossy())).collect();
+    // SAFETY: no other thread runs yet.
+    unsafe {
+        std::env::set_var("LARP_AUTO_START", "1");
+        for k in &stripped {
+            std::env::remove_var(k);
+        }
+    }
+    tracing::info!(target: "larp_gpu::host", stripped = stripped.len(), "prep-only: LARP_AUTO_START=1, the player's extras off");
+}
+
+/// Whether the preparation is refused with this `LARP_DATA_DIR`: none, or empty (the data
+/// folder would be the player's own, with its saves).
+fn prep_only_refused(data_dir: Option<&std::ffi::OsStr>) -> bool {
+    data_dir.is_none_or(|d| d.is_empty())
+}
+
+/// The variables the launcher's preparation of the shaders goes without: the overlay of
+/// rates, the previews' capture, the DualSense's extras (speaker, haptics, lights, triggers),
+/// online play, the trainer and the mods' tests. None of them changes a pipeline.
+fn stripped_in_prep_only(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n == "LARP_PERF_OVERLAY"
+        || n.starts_with("LARP_PREVIEW_CAPTURE")
+        || n == "LARP_DUALSENSE"
+        || n.starts_with("LARP_DS_")
+        || n.starts_with("LARP_HAPTICS")
+        || n.starts_with("LARP_SPEAKER")
+        || n.starts_with("FAVELA_ONLINE")
+        || n == "LARP_TRAINER"
+        || n.starts_with("LARP_MODS_PROVA")
+        || n == "LARP_MODS_SCRIPT"
+}
+
+#[cfg(test)]
+#[test]
+fn the_preparation_never_uses_the_players_data_folder() {
+    assert!(prep_only_refused(None));
+    assert!(prep_only_refused(Some(std::ffi::OsStr::new(""))));
+    assert!(!prep_only_refused(Some(std::ffi::OsStr::new("C:/cache/preparo-trabalho/dados"))));
+    assert_eq!(larp_hle::prep_only::NO_DATA_DIR, 7);
+}
+
+#[cfg(test)]
+#[test]
+fn the_preparation_goes_without_the_players_extras() {
+    for name in ["LARP_PERF_OVERLAY", "LARP_PREVIEW_CAPTURE", "LARP_PREVIEW_CAPTURE_DIR", "LARP_DS_SPEAKER", "larp_ds_haptics", "LARP_DUALSENSE", "FAVELA_ONLINE_SERVIDOR", "LARP_TRAINER", "LARP_MODS_PROVA_FOTOS"] {
+        assert!(stripped_in_prep_only(name), "{name}");
+    }
+    // What the cache's keys and the run need stays.
+    for name in ["LARP_CACHE_DIR", "LARP_DATA_DIR", "LARP_SHADER_REPLACE", "LARP_HDR", "LARP_DISPLAY_MODE", "LARP_CORES", "LARP_BCPACK_TABLES", "LARP_AUTO_START", "LARP_PREP_STATUS", "LARP_DSTORAGE"] {
+        assert!(!stripped_in_prep_only(name), "{name}");
     }
 }
 

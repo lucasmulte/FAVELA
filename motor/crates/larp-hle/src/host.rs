@@ -78,7 +78,9 @@ impl HostPolicy {
         if !self.allows(dll) {
             return None;
         }
-        imp::resolve(dll, symbol)
+        let found = imp::resolve(dll, symbol)?;
+        // FAVELA: the launcher's preparation of the shaders has no sound (`crate::quiet_audio`).
+        Some(crate::quiet_audio::instead(dll, symbol, found).unwrap_or(found))
     }
 }
 

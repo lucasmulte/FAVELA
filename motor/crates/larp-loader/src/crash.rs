@@ -108,6 +108,7 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -392,6 +393,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // A frame batch take that found the context pool empty: it waits for a
+    // context and takes it again (`frame_batch_take`), instead of the int3.
+    // SAFETY: the system passes valid exception pointers; the context is the
+    // faulting thread's, for this exception.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT
+        && unsafe { crate::frame_batch_take::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) }
+    {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

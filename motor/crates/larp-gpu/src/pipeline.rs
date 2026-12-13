@@ -996,7 +996,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) mod samplers;
-pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use blobs::{WindowsIdentity, set_windows_identity, windows_folder};
 mod created;
 pub(crate) mod host;
 mod known;
@@ -1023,12 +1023,20 @@ pub fn stacks_at_stall(dump: fn()) {
 
 pub use make::configure_graphics_pipeline_residency;
 pub use created::configure_shader_heap;
+pub(crate) use created::shader_heap_mb;
 
 /// While the loading screen is in front (`on`), the pipeline workers leave
 /// `cores` of the fastest cores to the rest of the PC; off, they have every
 /// core again (`make::set_headroom`, `crate::splash`).
 pub(crate) fn leave_cores(on: bool, cores: usize) {
     make::set_headroom(on, cores);
+}
+
+/// The user's limit on the processor went from `old` to `new` percent
+/// (`crate::prep::set_cpu_limit`): the workers past it park at their next
+/// pipeline, those it lets back are woken (`make::cpu_limit_changed`).
+pub(crate) fn cpu_limit_changed(old: u8, new: u8) {
+    make::cpu_limit_changed(old, new);
 }
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
@@ -1073,6 +1081,16 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+}
+
+/// Blobs still queued for the disk (`blobs::queued_writes`), for `crate::prep_only`'s end.
+pub(crate) fn blob_writes_queued() -> u64 {
+    blobs::queued_writes()
+}
+
+/// Pipeline workers taking work now (`make::workers_active`), for `crate::prep_only`'s status.
+pub(crate) fn workers_active() -> u64 {
+    make::workers_active()
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

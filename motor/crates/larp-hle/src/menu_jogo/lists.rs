@@ -110,7 +110,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use larp_game::profiles::Profile;
+use larp_game::profiles::{self, Profile};
 use larp_game::settings::{ANTI_LAG_KEY, CONSOLE_KEY, DISPLAY_MODE_KEY, FRAME_GENERATION_BACKEND_KEY, FRAME_GENERATION_TARGET_KEY, HOST_RT_KEY, SETTINGS, Setting};
 
 /// A place of the title's image and the bytes it is to have.
@@ -297,14 +297,40 @@ const HOST: Host = Host {
 /// visitor stops at the first that matches).
 const GROUP_FIRST: [u8; 4] = [0x2D, 0xCA, 0x62, 0x7A];
 
-/// The most choosers at once (one function of each kind is made for each).
-pub(super) const MAX: usize = 13;
+/// The most choosers at once (one function of each kind is made for each):
+/// room for every option of the F10 menu's graphics tabs (13/12/2026).
+pub(super) const MAX: usize = 128;
 
-/// What `all` names, in the order they are put: the console and the
+/// What `all` names first, in the order they are put: the console and the
 /// graphics preset at the top (10/12/2026), so that the first rows made
 /// (and the last to be left out should the title's pool run short) are
-/// those.
-const ALL: [&str; MAX] = ["console", "profile", "dlss", "fg", "fgt", "rt", "fps", "window", "reflex", "antilag", "upscaler", "fgb", "sharp"];
+/// those. Without our tab (`super::tab`, the rows on the title's Display
+/// page among its own) `all` is these alone.
+const ALL: [&str; 13] = ["console", "profile", "dlss", "fg", "fgt", "rt", "fps", "window", "reflex", "antilag", "upscaler", "fgb", "sharp"];
+
+/// FAVELA (13/12/2026): options of the settings never made a chooser:
+/// the language (the F10 menu's, at the next start), the title's own
+/// preset (the profile's chooser is ours) and `desired_fps`, the host
+/// member whose row the choosers take.
+const NOT_CHOSEN: [&str; 3] = ["language", "graphics_quality_preset", "desired_fps"];
+
+/// FAVELA (13/12/2026): with our tab Gráficos (`super::tab`) `all` (or
+/// `todas`, with or without it) is [`ALL`] and then every other option of
+/// the F10 menu's graphics tabs in that menu's order
+/// (`crate::settings::graphics_keys`): the tab has every option the F10
+/// menu has but the mechanics (Mecânicas, and "Primeira pessoa", a row of
+/// `rows`). The title's rows of that page are left out, so its pool of rows
+/// has the room; it is looked at before each copy all the same.
+fn every_chooser() -> Vec<Chooser> {
+    let mut every: Vec<Chooser> = ALL.iter().filter_map(|n| Chooser::named(n)).collect();
+    for key in crate::settings::graphics_keys() {
+        let c = Chooser::Option(key);
+        if every.len() < MAX && !NOT_CHOSEN.contains(&key) && !every.iter().any(|e| e.option() == Some(key)) {
+            every.push(c);
+        }
+    }
+    every
+}
 
 /// The text key of chooser `c`'s choice `i`: a block of 256 for each
 /// chooser, under 0x8000_0000 should a compare be signed.
@@ -318,7 +344,8 @@ pub(super) enum Chooser {
     /// An option of the settings by its key: its choices and, last, its
     /// default when that is none of them.
     Option(&'static str),
-    /// The quality profile: the four, and `custom` (which changes nothing).
+    /// The quality profile: the ones shown in this run (extreme only when
+    /// `profiles::extreme_shown`), and `custom` (which changes nothing).
     Profile,
     /// The console (an option of the settings, [`CONSOLE_KEY`]), with
     /// label and description of its own: the preset follows it, and it
@@ -349,7 +376,15 @@ impl Chooser {
             "upscaler" => Chooser::Option("upscaler"),
             "fg_backend" | "fgb" => Chooser::Option(FRAME_GENERATION_BACKEND_KEY),
             "sharp" => Chooser::Option("upscaler_sharpening"),
-            _ => return None,
+            // FAVELA (13/12): any option of the settings by its own key
+            // (not a mechanic, none of [`NOT_CHOSEN`]).
+            other => {
+                let d = SETTINGS.iter().find(|d| d.key == other)?;
+                if NOT_CHOSEN.contains(&d.key) || larp_game::settings::is_mechanic(d.key) || d.key == CONSOLE_KEY {
+                    return None;
+                }
+                Chooser::Option(d.key)
+            }
         })
     }
 
@@ -389,7 +424,7 @@ impl Chooser {
                 }
                 words
             }),
-            None => Profile::ALL.iter().map(|p| p.name()).chain(["custom"]).collect(),
+            None => profiles::shown().iter().map(|p| p.name()).chain(["custom"]).collect(),
         }
     }
 }
@@ -398,14 +433,29 @@ impl Chooser {
 /// (unknown, twice, or past the most). `all` names [`ALL`]; one of them
 /// named twice that way is no fault.
 fn choosers_of(text: Option<&str>) -> (Vec<Chooser>, Vec<String>) {
+    choosers_with(text, false)
+}
+
+/// [`choosers_of`], with `all` every option when `tab` (our tab is put:
+/// [`every_chooser`]); `todas` is every option either way.
+fn choosers_with(text: Option<&str>, tab: bool) -> (Vec<Chooser>, Vec<String>) {
     let (mut taken, mut left) = (Vec::new(), Vec::new());
+    let every = || every_chooser().into_iter().map(|c| (Some(c), String::new(), true)).collect::<Vec<_>>();
     let names = text.unwrap_or("").split(',').map(str::trim).filter(|n| !n.is_empty() && *n != "0");
-    let names = names.flat_map(|n| if n.eq_ignore_ascii_case("all") { ALL.iter().map(|a| (*a, true)).collect() } else { vec![(n, false)] });
-    for (name, of_all) in names {
-        match Chooser::named(name) {
+    let names = names.flat_map(|n| {
+        if n.eq_ignore_ascii_case("todas") || (tab && n.eq_ignore_ascii_case("all")) {
+            every()
+        } else if n.eq_ignore_ascii_case("all") {
+            ALL.iter().map(|a| (Chooser::named(a), (*a).to_owned(), true)).collect()
+        } else {
+            vec![(Chooser::named(n), n.to_owned(), false)]
+        }
+    });
+    for (chooser, name, of_all) in names {
+        match chooser {
             Some(c) if !taken.contains(&c) && taken.len() < MAX => taken.push(c),
             Some(c) if of_all && taken.contains(&c) => {}
-            _ => left.push(name.to_owned()),
+            _ => left.push(name),
         }
     }
     (taken, left)
@@ -413,7 +463,7 @@ fn choosers_of(text: Option<&str>) -> (Vec<Chooser>, Vec<String>) {
 
 fn asked() -> &'static (Vec<Chooser>, Vec<String>) {
     static ASKED: OnceLock<(Vec<Chooser>, Vec<String>)> = OnceLock::new();
-    ASKED.get_or_init(|| choosers_of(std::env::var("LARP_MENU_JOGO_LISTS").ok().as_deref()))
+    ASKED.get_or_init(|| choosers_with(std::env::var("LARP_MENU_JOGO_LISTS").ok().as_deref(), super::tab::kind().is_some()))
 }
 
 /// Whether the switch names a chooser (the texts are then needed).
@@ -461,7 +511,7 @@ fn pick(c: Chooser, i: u32) {
             Ok(how) => tracing::info!(key, to = word, how = ?how, "menu lists: changed in the title's menu"),
             Err(why) => tracing::warn!(key, to = word, why = ?why, "menu lists: the change was refused"),
         },
-        None => match Profile::ALL.get(i as usize) {
+        None => match profiles::shown().get(i as usize) {
             Some(p) => match crate::settings::apply_profile(*p) {
                 Ok((changed, left)) => tracing::info!(profile = word, changed, left, "menu lists: the quality profile was applied from the title's menu"),
                 Err(why) => tracing::warn!(profile = word, why = ?why, "menu lists: the profile was refused"),
@@ -494,13 +544,20 @@ pub(super) fn texts() -> (Vec<(u32, String)>, Vec<(String, String)>) {
             },
             None => {
                 named.push(("favela_profile_label".to_owned(), say("game_menu.profile.label")));
-                named.push(("favela_profile_about".to_owned(), say("game_menu.profile.about")));
-                Profile::ALL.iter().map(|p| say(&format!("game_menu.profile.{}", p.name()))).chain([say("game_menu.profile.custom")]).collect()
+                named.push(("favela_profile_about".to_owned(), say(profile_about(profiles::extreme_shown()))));
+                profiles::shown().iter().map(|p| say(&format!("game_menu.profile.{}", p.name()))).chain([say("game_menu.profile.custom")]).collect()
             }
         };
         raw.extend(shown.into_iter().enumerate().map(|(i, text)| (text_key(c, i as u32), text)));
     }
     (raw, named)
+}
+
+/// The text key of the profile chooser's description: with extreme shown,
+/// one that names it and says it is experimental, heavy on the CPU and may
+/// show artefacts.
+const fn profile_about(extreme: bool) -> &'static str {
+    if extreme { "game_menu.profile.about_extreme" } else { "game_menu.profile.about" }
 }
 
 /// The title's image (0 until everything is in).
@@ -708,7 +765,7 @@ unsafe extern "system" fn commit<const C: usize>(this: *mut u8, a: usize, b: usi
     0
 }
 
-/// `[f::<0>, .., f::<11>]` as addresses: chooser `c`'s function of the kind.
+/// `[f::<0>, .., f::<127>]` as addresses: chooser `c`'s function of the kind.
 macro_rules! each_chooser {
     ($f:ident) => {
         [
@@ -725,6 +782,121 @@ macro_rules! each_chooser {
             $f::<10> as *const () as usize,
             $f::<11> as *const () as usize,
             $f::<12> as *const () as usize,
+            $f::<13> as *const () as usize,
+            $f::<14> as *const () as usize,
+            $f::<15> as *const () as usize,
+            $f::<16> as *const () as usize,
+            $f::<17> as *const () as usize,
+            $f::<18> as *const () as usize,
+            $f::<19> as *const () as usize,
+            $f::<20> as *const () as usize,
+            $f::<21> as *const () as usize,
+            $f::<22> as *const () as usize,
+            $f::<23> as *const () as usize,
+            $f::<24> as *const () as usize,
+            $f::<25> as *const () as usize,
+            $f::<26> as *const () as usize,
+            $f::<27> as *const () as usize,
+            $f::<28> as *const () as usize,
+            $f::<29> as *const () as usize,
+            $f::<30> as *const () as usize,
+            $f::<31> as *const () as usize,
+            $f::<32> as *const () as usize,
+            $f::<33> as *const () as usize,
+            $f::<34> as *const () as usize,
+            $f::<35> as *const () as usize,
+            $f::<36> as *const () as usize,
+            $f::<37> as *const () as usize,
+            $f::<38> as *const () as usize,
+            $f::<39> as *const () as usize,
+            $f::<40> as *const () as usize,
+            $f::<41> as *const () as usize,
+            $f::<42> as *const () as usize,
+            $f::<43> as *const () as usize,
+            $f::<44> as *const () as usize,
+            $f::<45> as *const () as usize,
+            $f::<46> as *const () as usize,
+            $f::<47> as *const () as usize,
+            $f::<48> as *const () as usize,
+            $f::<49> as *const () as usize,
+            $f::<50> as *const () as usize,
+            $f::<51> as *const () as usize,
+            $f::<52> as *const () as usize,
+            $f::<53> as *const () as usize,
+            $f::<54> as *const () as usize,
+            $f::<55> as *const () as usize,
+            $f::<56> as *const () as usize,
+            $f::<57> as *const () as usize,
+            $f::<58> as *const () as usize,
+            $f::<59> as *const () as usize,
+            $f::<60> as *const () as usize,
+            $f::<61> as *const () as usize,
+            $f::<62> as *const () as usize,
+            $f::<63> as *const () as usize,
+            $f::<64> as *const () as usize,
+            $f::<65> as *const () as usize,
+            $f::<66> as *const () as usize,
+            $f::<67> as *const () as usize,
+            $f::<68> as *const () as usize,
+            $f::<69> as *const () as usize,
+            $f::<70> as *const () as usize,
+            $f::<71> as *const () as usize,
+            $f::<72> as *const () as usize,
+            $f::<73> as *const () as usize,
+            $f::<74> as *const () as usize,
+            $f::<75> as *const () as usize,
+            $f::<76> as *const () as usize,
+            $f::<77> as *const () as usize,
+            $f::<78> as *const () as usize,
+            $f::<79> as *const () as usize,
+            $f::<80> as *const () as usize,
+            $f::<81> as *const () as usize,
+            $f::<82> as *const () as usize,
+            $f::<83> as *const () as usize,
+            $f::<84> as *const () as usize,
+            $f::<85> as *const () as usize,
+            $f::<86> as *const () as usize,
+            $f::<87> as *const () as usize,
+            $f::<88> as *const () as usize,
+            $f::<89> as *const () as usize,
+            $f::<90> as *const () as usize,
+            $f::<91> as *const () as usize,
+            $f::<92> as *const () as usize,
+            $f::<93> as *const () as usize,
+            $f::<94> as *const () as usize,
+            $f::<95> as *const () as usize,
+            $f::<96> as *const () as usize,
+            $f::<97> as *const () as usize,
+            $f::<98> as *const () as usize,
+            $f::<99> as *const () as usize,
+            $f::<100> as *const () as usize,
+            $f::<101> as *const () as usize,
+            $f::<102> as *const () as usize,
+            $f::<103> as *const () as usize,
+            $f::<104> as *const () as usize,
+            $f::<105> as *const () as usize,
+            $f::<106> as *const () as usize,
+            $f::<107> as *const () as usize,
+            $f::<108> as *const () as usize,
+            $f::<109> as *const () as usize,
+            $f::<110> as *const () as usize,
+            $f::<111> as *const () as usize,
+            $f::<112> as *const () as usize,
+            $f::<113> as *const () as usize,
+            $f::<114> as *const () as usize,
+            $f::<115> as *const () as usize,
+            $f::<116> as *const () as usize,
+            $f::<117> as *const () as usize,
+            $f::<118> as *const () as usize,
+            $f::<119> as *const () as usize,
+            $f::<120> as *const () as usize,
+            $f::<121> as *const () as usize,
+            $f::<122> as *const () as usize,
+            $f::<123> as *const () as usize,
+            $f::<124> as *const () as usize,
+            $f::<125> as *const () as usize,
+            $f::<126> as *const () as usize,
+            $f::<127> as *const () as usize,
         ]
     };
 }
@@ -1095,7 +1267,7 @@ unsafe fn image_size(base: usize) -> usize {
 pub(super) unsafe fn install(base: usize) {
     let (choosers, left) = asked();
     if !left.is_empty() {
-        tracing::warn!("menu lists: LARP_MENU_JOGO_LISTS names {left:?}, which are left out (known: all, {}; {MAX} at most, each once)", ALL.join(", "));
+        tracing::warn!("menu lists: LARP_MENU_JOGO_LISTS names {left:?}, which are left out (known: all, todas, {}, or an option's own key; {MAX} at most, each once)", ALL.join(", "));
     }
     if left.iter().any(|n| n.eq_ignore_ascii_case("hdr")) {
         tracing::warn!("menu lists: HDR has no option in the settings yet (only LARP_HDR at the start, which the launcher sets): no chooser for it");
@@ -1266,7 +1438,7 @@ mod tests {
         assert_eq!(taken, vec![Chooser::Option(HOST_RT_KEY), Chooser::Option("frame_rate"), Chooser::Option("upscaler_mode")]);
         assert_eq!(left, vec!["rt", "what", "hdr"]);
         let (every, left) = choosers_of(Some("dlss,all"));
-        assert_eq!(every.len(), MAX);
+        assert_eq!(every.len(), ALL.len());
         assert!(left.is_empty(), "named again by all: no fault");
         assert_eq!(every[0], Chooser::Option("upscaler_mode"));
         // `all` alone: the console, then the preset, at the top.
@@ -1305,9 +1477,16 @@ mod tests {
         // The title's frame-rate cap and the window keep theirs.
         assert_eq!(Chooser::named("fps").expect("fps").words().last(), Some(&"default"));
         assert_eq!(Chooser::named("window").expect("window").words(), vec!["fullscreen", "borderless", "windowed", "default"]);
-        assert_eq!(Chooser::Profile.words(), vec!["xbox360", "minimo", "low", "medium", "high", "ultra", "custom"]);
-        // (each profile's name in the title's menu is a text of its own)
-        for word in Chooser::Profile.words() {
+        let mut profiles_shown = vec!["xbox360", "minimo", "low", "medium", "high", "ultra"];
+        if profiles::extreme_shown() {
+            profiles_shown.push("extreme");
+        }
+        profiles_shown.push("custom");
+        assert_eq!(Chooser::Profile.words(), profiles_shown, "extreme only with LARP_PROFILE_EXTREMO=1");
+        assert_eq!(profile_about(false), "game_menu.profile.about");
+        assert_eq!(profile_about(true), "game_menu.profile.about_extreme");
+        // (each profile's name in the title's menu is a text of its own, the hidden one's too)
+        for word in Chooser::Profile.words().into_iter().chain(["extreme"]) {
             assert!(larp_core::i18n::lookup(&format!("game_menu.profile.{word}")).is_some(), "{word}");
         }
         assert_eq!(Chooser::Console.words(), vec!["series-x", "series-s"], "no `default` of its own: it is the Series X");
@@ -1404,12 +1583,36 @@ mod tests {
     }
 
     #[test]
+    fn with_the_tab_all_is_every_graphics_option_of_the_f10_menu() {
+        let (every, left) = choosers_with(Some("all"), true);
+        assert!(left.is_empty());
+        assert!(every.len() > 50 && every.len() <= MAX, "{}", every.len());
+        assert_eq!(&every[..ALL.len()], &choosers_of(Some("all")).0[..]);
+        assert!(every.contains(&Chooser::Option("rt_local_shadows")) && every.contains(&Chooser::Option("resolution")));
+        for key in NOT_CHOSEN.iter().chain(&["first_person", "fov_third_on_foot", "no_letterbox"]) {
+            assert!(!every.contains(&Chooser::Option(key)), "{key}");
+        }
+        let mut options: Vec<&str> = every.iter().filter_map(|c| c.option()).collect();
+        let n = options.len();
+        options.sort_unstable();
+        options.dedup();
+        assert_eq!(options.len(), n, "each option once");
+        assert_eq!(choosers_with(Some("todas"), false).0, every, "todas without the tab too");
+        // Without the tab, `all` is the thirteen of before; an option's own key names it.
+        assert_eq!(choosers_with(Some("all"), false).0.len(), ALL.len());
+        assert_eq!(choosers_of(Some("lod_scale")).0, vec![Chooser::Option("lod_scale")]);
+        assert_eq!(choosers_of(Some("first_person,language")).1, vec!["first_person", "language"]);
+        assert!(every.iter().all(|c| c.words().len() <= 256), "a block of 256 text keys each");
+        assert!(text_key(every.len() - 1, 255) < 0x8000_0000);
+    }
+
+    #[test]
     fn each_chooser_has_functions_of_its_own() {
         let ours: [[usize; MAX]; 4] = [each_chooser!(refresh), each_chooser!(state), each_chooser!(publish), each_chooser!(commit)];
         let all: Vec<usize> = ours.iter().flatten().copied().collect();
         assert!(all.iter().enumerate().all(|(i, f)| *f != 0 && !all[..i].contains(f)));
         assert_eq!(OUR_VT.len(), MAX);
-        assert_eq!(ALL.len(), MAX);
+        assert!(ALL.len() <= MAX);
     }
 
     #[test]
