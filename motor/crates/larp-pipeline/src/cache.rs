@@ -27,9 +27,18 @@ impl CacheKey {
 }
 
 /// Content-addressed store under the user's cache directory.
+///
+/// The keys ([`CacheKey`]) and the entries' bytes do not depend on how an
+/// entry is written: with `LARP_TRANSLATION_WRITE_BG=1` ([`Cache::open`])
+/// only the flush of an entry to the disk (`sync_all`) is left to a thread
+/// of its own ([`syncer`]), after the rename; the entry is whole and
+/// readable at once (a process killed keeps what the system was given;
+/// only a power cut can leave one unflushed, which a reader finds empty or
+/// unreadable and converts again).
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    background_sync: bool,
 }
 
 impl Cache {
@@ -38,7 +47,14 @@ impl Cache {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache { root, background_sync: background_sync_asked() })
+    }
+
+    /// The same cache, its entries flushed to the disk by a thread of its
+    /// own (`on`) or before their rename (as by default).
+    pub fn with_background_sync(mut self, on: bool) -> Self {
+        self.background_sync = on;
+        self
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -97,8 +113,13 @@ impl Cache {
             }
         };
         // Sync before publishing so a crash cannot leave a renamed entry
-        // whose contents never reached disk.
-        let written = file.write_all(&output).and_then(|()| file.sync_all());
+        // whose contents never reached disk; with the flush in the
+        // background, after it (the entry is whole for every reader at once).
+        let written = if self.background_sync {
+            file.write_all(&output)
+        } else {
+            file.write_all(&output).and_then(|()| file.sync_all())
+        };
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
@@ -110,8 +131,107 @@ impl Cache {
             }
         }
         published?;
+        if self.background_sync {
+            syncer().push(&path, output.len() as u64);
+        }
         Ok(path.clone())
     }
+}
+
+/// `LARP_TRANSLATION_WRITE_BG=1`: entries are flushed to the disk by a
+/// thread of their own (default off until an opening shows the gain).
+fn background_sync_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TRANSLATION_WRITE_BG").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The bytes waiting for the background flush at most: past them an entry
+/// is flushed on the thread that wrote it, as without the switch.
+const SYNC_QUEUE_MAX: u64 = 64 << 20;
+
+/// The entries renamed and not flushed yet, and their bytes.
+#[derive(Debug)]
+pub(crate) struct Syncer {
+    queue: Mutex<(std::collections::VecDeque<(PathBuf, u64)>, u64)>,
+    ready: std::sync::Condvar,
+    max: u64,
+}
+
+impl Syncer {
+    const fn new(max: u64) -> Syncer {
+        Syncer { queue: Mutex::new((std::collections::VecDeque::new(), 0)), ready: std::sync::Condvar::new(), max }
+    }
+
+    /// Whether `len` more bytes fit in the queue now (taken if so).
+    fn admit(&self, path: &Path, len: u64) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.1.saturating_add(len) > self.max && !q.0.is_empty() {
+            return false;
+        }
+        q.0.push_back((path.to_path_buf(), len));
+        q.1 += len;
+        self.ready.notify_one();
+        true
+    }
+
+    /// Flushes the entry at `path` later, or now if the queue is full.
+    fn push(&'static self, path: &Path, len: u64) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        let mut running = true;
+        STARTED.call_once(|| {
+            running = std::thread::Builder::new()
+                .name("larp-translation-sync".into())
+                .spawn(move || self.run())
+                .is_ok();
+        });
+        if !running || !self.admit(path, len) {
+            flush(path);
+        }
+    }
+
+    /// The thread's work: each entry flushed in turn.
+    fn run(&self) {
+        loop {
+            let (path, len) = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(next) = q.0.pop_front() {
+                        break next;
+                    }
+                    q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            flush(&path);
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.1 = q.1.saturating_sub(len);
+            self.ready.notify_all();
+        }
+    }
+
+    /// Entries and bytes waiting for their flush.
+    pub(crate) fn pending(&self) -> (usize, u64) {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        (q.0.len(), q.1)
+    }
+}
+
+fn syncer() -> &'static Syncer {
+    static SYNCER: Syncer = Syncer::new(SYNC_QUEUE_MAX);
+    &SYNCER
+}
+
+/// Flushes the file at `path` to the disk (one replaced or gone meanwhile
+/// is nothing to flush).
+fn flush(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.sync_all();
+    }
+}
+
+/// Entries written with the background flush that wait for it (none
+/// without `LARP_TRANSLATION_WRITE_BG=1`), for a line of proof.
+pub fn background_sync_pending() -> (usize, u64) {
+    syncer().pending()
 }
 
 /// Whether `path` holds usable cache output: an existing non-empty file.
@@ -192,7 +312,7 @@ mod tests {
         fn new() -> Self {
             let root = tempfile_in(&std::env::temp_dir());
             std::fs::create_dir(&root).unwrap();
-            Self(Cache { root })
+            Self(Cache { root, background_sync: false })
         }
     }
 
@@ -381,5 +501,50 @@ mod tests {
         let warm = cache.get_or_convert(&converter, b"torn").unwrap();
         assert_eq!(std::fs::read(&warm).unwrap(), b"nrot");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn put_async_roundtrip_and_kill_safe() {
+        let dir = TestDir::new();
+        let cache = dir.0.clone().with_background_sync(true);
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.iter().rev().copied().collect())
+        });
+        // Read back at once, before any flush: whole, and keyed as without the switch.
+        let path = cache.get_or_convert(&converter, b"async").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"cnysa");
+        assert_eq!(path, dir.0.path_for(&CacheKey::new(&converter, b"async")));
+        // A hit afterwards converts nothing, with or without the switch.
+        assert_eq!(dir.0.get_or_convert(&converter, b"async").unwrap(), path);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // A writer killed mid-write leaves its temporary: never an entry.
+        let other = cache.path_for(&CacheKey::new(&converter, b"killed"));
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(other.parent().unwrap().join(format!(".tmp-{}-999999", std::process::id())), b"torn").unwrap();
+        assert_eq!(std::fs::read(cache.get_or_convert(&converter, b"killed").unwrap()).unwrap(), b"dellik");
+        // One flushed by nobody (a power cut before it): empty is converted again.
+        std::fs::write(&other, b"").unwrap();
+        assert_eq!(std::fs::read(cache.get_or_convert(&converter, b"killed").unwrap()).unwrap(), b"dellik");
+        // The flushes run out.
+        let began = std::time::Instant::now();
+        while background_sync_pending().0 != 0 {
+            assert!(began.elapsed() < Duration::from_secs(10), "the background flush never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_background_flush_has_a_cap_in_bytes() {
+        let s = Syncer::new(100);
+        let p = Path::new("x");
+        assert!(s.admit(p, 60));
+        assert!(!s.admit(p, 60), "past the cap: flushed by the writer");
+        assert!(s.admit(p, 40));
+        assert_eq!(s.pending(), (2, 100));
+        // One larger than the cap alone in the queue still goes to the thread.
+        let s = Syncer::new(10);
+        assert!(s.admit(p, 500));
     }
 }

@@ -34,6 +34,7 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod taps;
 
 /// What the player used last: the button pictures follow it
 /// (`larp_game::prompts::hook`).
@@ -62,6 +63,49 @@ pub fn last_used() -> Used {
 fn note_used(device: Used) {
     if USED.swap(device as u8, Ordering::Relaxed) != device as u8 {
         tracing::info!(?device, "input: the player uses another device now");
+    }
+}
+
+/// FAVELA (12/12): a host pad (not the keyboard's stand-in) was connected
+/// at the last poll, and the host's pads have been listed at least once.
+static HOST_PAD_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_PADS_LISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a host pad (XInput, SDL or native HID) was connected at the last
+/// poll.
+pub fn host_pad_connected() -> bool {
+    HOST_PAD_CONNECTED.load(Ordering::Relaxed)
+}
+
+/// The device whose pictures the prompts show before anything is used:
+/// the PlayStation pad when one is connected (`playstation`: found by the
+/// caller with [`playstation_pad_present`], too slow to ask every frame),
+/// another pad's (Xbox) when only that is, the keyboard's when no pad is.
+/// `None` while the host's pads have not been listed yet
+/// (`LARP_PROMPTS_START` then). A PlayStation pad SDL has open counts at
+/// once (one more atomic read): the caller's HID look runs every 2 s, and
+/// a DualSense SDL lists in between must not be shown as an Xbox pad for
+/// the HUD's load. Three atomic reads.
+///
+/// The title loads the HUD's icon movie once, while its loading screen
+/// is up, and the HUD's hints keep the pictures served then for the rest
+/// of the run (12/12: hints in key caps for six hours of DualSense play);
+/// so this guess, not the launcher's fixed start style, must be right.
+pub fn device_at_start(playstation: bool) -> Option<Used> {
+    device::at_start(
+        playstation || sdl::playstation_listed(),
+        host_pad_connected(),
+        HOST_PADS_LISTED.load(Ordering::Relaxed),
+    )
+}
+
+/// FAVELA (12/12): the mouse did something that may be the player's hand
+/// on it (`mnk`): it picks the key caps unless the loading screen covers
+/// the game, or it is motion alone while a host pad is connected
+/// ([`device::mouse_picks_keys`]).
+pub(crate) fn note_mouse_used(motion_only: bool) {
+    if device::mouse_picks_keys(motion_only, larp_gpu::splash::covering(), host_pad_connected()) {
+        note_used(Used::Keys);
     }
 }
 
@@ -616,6 +660,9 @@ struct Slot {
 }
 
 struct State {
+    /// The keyboard's presses kept for the title's reads of each pad and of
+    /// the stand-in (`taps`, from larpcity/larp a5be5808).
+    taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -675,6 +722,7 @@ impl Hub {
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
             state: Mutex::new(State {
+                taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -807,6 +855,8 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
+        HOST_PAD_CONNECTED.store(any_pad, Ordering::Relaxed);
+        HOST_PADS_LISTED.store(true, Ordering::Relaxed);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
         // With mouse and keyboard on (`mnk`) the keys and the mouse always
@@ -837,19 +887,31 @@ impl State {
         // Print Screen, and the media and volume keys (0xA6..=0xB7).
         let player_keys = keys.iter().any(|k| !matches!(k.virtual_key, 0x5B | 0x5C | 0x2C | 0xA6..=0xB7));
         let player = typed.pressed() || player_keys || pads.iter().flatten().any(PadState::pressed);
-        let auto = autostart::buttons(player, host::focused() || host::shown());
-        let typed = PadState { buttons: typed.buttons | auto, ..typed };
-        for (slot, pad) in pads.into_iter().enumerate() {
+        let focused = host::focused();
+        let auto = autostart::buttons(player, focused || host::shown());
+        // Every press of the keys reaches the title's reads of each pad,
+        // through a hitch too (`taps`, larpcity/larp 7b047157, a5be5808):
+        // while the keys press the pad and the window is in front; let go,
+        // what was kept is dropped.
+        let tapping = keys_press_the_pad && focused;
+        let fallback = (!any_pad).then(PadState::default);
+        // FAVELA: the right stick turned the camera (the vehicle camera's auto-center, `auto`:
+        // `crate::mechanics::autocenter`).
+        let turned = |p: &PadState| p.right_x.abs() > 0.2 || p.right_y.abs() > 0.2;
+        if turned(&typed) || pads.iter().flatten().any(turned) {
+            crate::mechanics::autocenter::note_camera_turned();
+        }
+        for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let pad = pad.map(|p| with_keys(p, &typed));
+            let keys = self.taps[slot].poll(typed, tapping && pad.is_some(), now);
+            let keys = PadState { buttons: keys.buttons | auto, ..keys };
+            let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then_some(Value::Pad(typed));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -980,7 +1042,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1006,7 +1068,19 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    // The title read a pad: the presses it now sees are read (`taps`).
+    let seen = found.and_then(|r| match r.value {
+        Value::Pad(p) => Some((hub.index(r.device)?, p)),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK
+        && let Some((slot, pad)) = seen
+        && let Some(taps) = state.taps.get_mut(slot)
+    {
+        taps.read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).

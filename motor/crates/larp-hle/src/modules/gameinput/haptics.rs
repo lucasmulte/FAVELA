@@ -10,11 +10,18 @@
 //!   PS5 plays the police radio and phone calls on the pad. The TV keeps
 //!   playing them as before: this is a copy, the title's buffers are only
 //!   read. `LARP_DS_SPEAKER_GROUPS=name,name,0xhash` picks the groups
-//!   (default `ScannerPos,ScannerFE`, the police scanner);
+//!   (default `ScannerPos,ScannerFE,SpchDsp_3`, the police scanner and the
+//!   phone call);
 //!   `LARP_SPEAKER_GAIN_DB` (default 0).
 //! - `LARP_MIX_PROBE=1` (read only): once a second, one log line per mix
 //!   group that sounded, with its index, name hash, resolved name and RMS
 //!   and peak, to find which group a phone call lights up.
+//! - FAVELA, the speaker's finder (on whenever the speaker is, USB or
+//!   Bluetooth; `LARP_DS_SPEAKER_FIND=0` turns it off; read only): a line
+//!   when a mix group outside the speaker's list starts sounding after
+//!   [`FIND_QUIET_S`] of silence, at most [`FIND_LINES_PER_GROUP`] a group,
+//!   so that a player's log tells which group a phone call lights up (the
+//!   call's time against the lines) without the probe's line a second.
 //!
 //! Ported (GPL-3.0) from larpcity-larp's
 //! `crates/larp-hle/src/modules/gameinput/haptics.rs` (076ed5d, with
@@ -57,6 +64,10 @@
 //! instead, which [`bt`] sends with switches of its own, all off by default
 //! (`LARP_DS_BT_HAPTICS`, `LARP_DS_BT_SPEAKER`; see there). They read the
 //! same rings, so the mixer is hooked for them too.
+//! FAVELA: [`bt::start`] runs for a Bluetooth DualSense a pad reader of
+//! `playstation` opens, and for one SDL owns (`super::sdl`, the pads'
+//! source since 10/12): before, only the former, so with SDL the stream
+//! never started and the speaker stayed silent over Bluetooth.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -64,7 +75,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 mod bt;
-pub(super) use bt::{hd_haptics as bt_hd_haptics, start as bt_start};
+pub(super) use bt::{hd_haptics as bt_hd_haptics, start as bt_start, wanted as bt_wanted};
 pub use bt::{
     BT_HAPTICS_LEN, BT_HAPTICS_REPORT, BT_SPEAKER_FRAMES, BT_SPEAKER_OPUS_LEN, BtSpeaker, bt_audio_report,
     bt_haptics_report, bt_speaker_report, report_len,
@@ -106,9 +117,17 @@ const SPEAKER_HOLD: Duration = Duration::from_millis(6);
 /// the speaker's list. `SpchDsp_%d` is expanded below.
 const KNOWN_GROUPS: &[&str] = &["PadHaptics", "ScannerPos", "ScannerFE", "Speech", "Filtered Bandpass", "HdSt"];
 /// The speaker's groups when `LARP_DS_SPEAKER_GROUPS` names none: the
-/// police scanner. The phone call's group joins this list once the probe
-/// has found it.
-const DEFAULT_SPEAKER_GROUPS: &[&str] = &["ScannerPos", "ScannerFE"];
+/// police scanner and the phone call. The call is `SpchDsp_3`: on 13/12 the
+/// probe (`LARP_MIX_PROBE=1`) saw it sound for the whole of a 45 s call in
+/// the story (and nowhere else in the run), while `Speech` carried the rest
+/// of the dialogue.
+const DEFAULT_SPEAKER_GROUPS: &[&str] = &["ScannerPos", "ScannerFE", "SpchDsp_3"];
+
+/// The finder: the silence after which a group sounding again is a line,
+/// and the most lines a group and a run get.
+const FIND_QUIET_S: u64 = 4;
+const FIND_LINES_PER_GROUP: u32 = 60;
+const FIND_MOST_LINES: u32 = 1500;
 
 /// Jenkins' one-at-a-time hash of the lowercase name, as the title hashes
 /// its names.
@@ -131,6 +150,12 @@ fn group_name(hash: u32) -> Option<String> {
         .map(|n| (*n).to_owned())
         .chain((0..16).map(|i| format!("SpchDsp_{i}")))
         .find(|n| joaat(n) == hash)
+}
+
+/// A switch's value: off for `0`, `off`, `false`, `no` (a default-on switch).
+fn off(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| v == "0" || ["off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w)))
 }
 
 /// A switch's value: on for `1`, `on`, `true`, `yes`.
@@ -183,6 +208,9 @@ struct Config {
     haptics: bool,
     speaker: bool,
     probe: bool,
+    /// The speaker's finder, unless `LARP_DS_SPEAKER_FIND` turns it off
+    /// (it runs only with a speaker on: [`finding`]).
+    find: bool,
     log: bool,
     haptics_gain: f32,
     speaker_gain: f32,
@@ -195,6 +223,7 @@ impl Config {
             haptics: on(var("LARP_DS_HAPTICS").as_deref()),
             speaker: on(var("LARP_DS_SPEAKER").as_deref()),
             probe: on(var("LARP_MIX_PROBE").as_deref()),
+            find: !off(var("LARP_DS_SPEAKER_FIND").as_deref()),
             log: on(var("LARP_HAPTICS_LOG").as_deref()),
             haptics_gain: gain(var("LARP_HAPTICS_GAIN_DB").as_deref(), DEFAULT_HAPTICS_GAIN_DB),
             speaker_gain: gain(var("LARP_SPEAKER_GAIN_DB").as_deref(), DEFAULT_SPEAKER_GAIN_DB),
@@ -236,6 +265,57 @@ fn capture_haptics(c: &Config, b: &bt::BtConfig) -> bool {
 /// Whether the mixer hook copies the speaker's groups (for USB or Bluetooth).
 fn capture_speaker(c: &Config, b: &bt::BtConfig) -> bool {
     c.speaker || b.speaker
+}
+
+/// Whether the speaker's finder runs: a speaker is on (USB or Bluetooth),
+/// the finder is not turned off, and the probe (which says more) is not on.
+fn finding(c: &Config, b: &bt::BtConfig) -> bool {
+    capture_speaker(c, b) && c.find && !c.probe
+}
+
+/// The finder's memory: per group index, the last second it sounded and
+/// the lines it got; the lines of the run.
+#[derive(Debug, Default)]
+struct Finder {
+    groups: Vec<(Option<u64>, u32)>,
+    lines: u32,
+}
+
+/// A line of the finder: group index and hash, its peak, and the seconds
+/// of silence before (`None`: its first sound of the run).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Found {
+    index: usize,
+    hash: u32,
+    peak: f32,
+    quiet_s: Option<u64>,
+}
+
+impl Finder {
+    /// Second `now`'s sounding groups (index, hash, peak; silent ones are
+    /// left out by the caller): those to log, the groups in `known` (the
+    /// speaker's, `PadHaptics`) never.
+    fn second(&mut self, now: u64, live: &[(usize, u32, f32)], known: &[u32]) -> Vec<Found> {
+        let mut found = Vec::new();
+        for &(index, hash, peak) in live {
+            if known.contains(&hash) {
+                continue;
+            }
+            if self.groups.len() <= index {
+                self.groups.resize(index + 1, (None, 0));
+            }
+            let (last, lines) = &mut self.groups[index];
+            let quiet_s = last.map(|t| now.saturating_sub(t));
+            *last = Some(now);
+            let started = quiet_s.is_none_or(|q| q > FIND_QUIET_S);
+            if started && *lines < FIND_LINES_PER_GROUP && self.lines < FIND_MOST_LINES {
+                *lines += 1;
+                self.lines += 1;
+                found.push(Found { index, hash, peak, quiet_s });
+            }
+        }
+        found
+    }
 }
 
 /// Stereo frames from the mixer to the player.
@@ -492,10 +572,10 @@ pub unsafe fn output_step(group: usize) {
     let Some(g) = (unsafe { read_group(group) }) else {
         return;
     };
-    if c.probe {
+    let b = bt::bt_config();
+    if c.probe || finding(c, b) {
         probe_note(&g);
     }
-    let b = bt::bt_config();
     let speaker = capture_speaker(c, b);
     // SAFETY: by contract.
     let haptics = capture_haptics(c, b) && unsafe { is_pad_haptics(g.index) };
@@ -549,6 +629,14 @@ pub fn hooked(base: usize, manager: usize, pad_haptics_id: usize) {
         match std::thread::Builder::new().name("larp-mix-probe".into()).spawn(probe_run) {
             Ok(_) => tracing::info!("mix probe: one line a second per sounding mix group (LARP_MIX_PROBE)"),
             Err(e) => tracing::warn!(error = %e, "mix probe: the thread did not start"),
+        }
+    } else if finding(c, bt::bt_config()) {
+        match std::thread::Builder::new().name("larp-speaker-finder".into()).spawn(finder_run) {
+            Ok(_) => tracing::info!(
+                quiet_s = FIND_QUIET_S,
+                "speaker finder: a line when a mix group outside the speaker's list starts sounding (a phone call's group shows at the call's time; LARP_DS_SPEAKER_FIND=0 turns it off)"
+            ),
+            Err(e) => tracing::warn!(error = %e, "speaker finder: the thread did not start"),
         }
     }
     if c.plays() {
@@ -656,6 +744,40 @@ fn probe_run() {
                 frames = s.frames,
                 "mix probe"
             );
+        }
+    }
+}
+
+/// The finder's thread: each second the groups that sounded (from the
+/// probe's tallies), and a line for each that starts sounding.
+fn finder_run() {
+    let started = Instant::now();
+    let mut finder = Finder::default();
+    let mut known = config().speaker_groups.clone();
+    known.push(joaat("PadHaptics"));
+    let mut spent = false;
+    while !STOPPING.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_secs(1));
+        let stats = std::mem::take(&mut *PROBE.lock().unwrap_or_else(|e| e.into_inner()));
+        let live: Vec<(usize, u32, f32)> = stats
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.frames > 0 && s.peak > PROBE_FLOOR)
+            .map(|(i, s)| (i, s.hash, s.peak))
+            .collect();
+        for f in finder.second(started.elapsed().as_secs(), &live, &known) {
+            tracing::info!(
+                index = f.index,
+                hash = format_args!("{:#010x}", f.hash),
+                name = %probe_label(f.hash),
+                peak_db = format_args!("{:.1}", 20.0 * f.peak.max(1e-9).log10()),
+                quiet_s = %f.quiet_s.map_or_else(|| "first".to_owned(), |q| q.to_string()),
+                "speaker finder: a mix group starts sounding (LARP_DS_SPEAKER_GROUPS takes its name or hash)"
+            );
+        }
+        if !spent && finder.lines >= FIND_MOST_LINES {
+            spent = true;
+            tracing::info!("speaker finder: its lines for this run are spent");
         }
     }
 }
@@ -1068,10 +1190,67 @@ mod tests {
     }
 
     #[test]
+    fn speaker_finder_says_a_group_once_it_sounds_after_silence() {
+        let mut f = Finder::default();
+        let scanner = joaat("ScannerPos");
+        let speech = joaat("Speech");
+        let phone = 0x1234_5678;
+        // First sounds: each group outside the known list once.
+        let first = f.second(0, &[(1, scanner, 0.5), (2, speech, 0.2)], &[scanner]);
+        assert_eq!(first, vec![Found { index: 2, hash: speech, peak: 0.2, quiet_s: None }]);
+        // Sounding on: nothing new.
+        assert!(f.second(1, &[(2, speech, 0.2)], &[scanner]).is_empty());
+        assert!(f.second(1 + FIND_QUIET_S, &[(2, speech, 0.2)], &[scanner]).is_empty());
+        // A call's group lights up later: said at once.
+        let call = f.second(30, &[(7, phone, 0.1)], &[scanner]);
+        assert_eq!(call, vec![Found { index: 7, hash: phone, peak: 0.1, quiet_s: None }]);
+        // Speech back after a silence longer than the quiet: said with it.
+        let back = f.second(40, &[(2, speech, 0.3)], &[scanner]);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].quiet_s, Some(40 - 1 - FIND_QUIET_S));
+    }
+
+    #[test]
+    fn speaker_finder_keeps_to_its_line_budget() {
+        let mut f = Finder::default();
+        let quiet = FIND_QUIET_S + 1;
+        let mut said = 0;
+        for n in 0..u64::from(FIND_LINES_PER_GROUP) + 10 {
+            said += f.second(n * quiet, &[(3, 0xabcd, 0.5)], &[]).len();
+        }
+        assert_eq!(said, FIND_LINES_PER_GROUP as usize);
+        // Another group still has its own.
+        assert_eq!(f.second(10_000, &[(4, 0xbeef, 0.5)], &[]).len(), 1);
+    }
+
+    #[test]
+    fn speaker_finder_runs_with_a_speaker_unless_turned_off_or_probing() {
+        let bt_off = bt::BtConfig::from_vars(|_| None);
+        let bt_speaker = bt::BtConfig::from_vars(|k| (k == "LARP_DS_BT_SPEAKER").then(|| "1".into()));
+        let none = Config::from_vars(|_| None);
+        assert!(none.find);
+        assert!(!finding(&none, &bt_off), "no speaker, no finder");
+        assert!(finding(&none, &bt_speaker), "the Bluetooth speaker alone");
+        let usb = Config::from_vars(|k| (k == "LARP_DS_SPEAKER").then(|| "1".into()));
+        assert!(finding(&usb, &bt_off), "the USB speaker alone");
+        let turned_off = Config::from_vars(|k| match k {
+            "LARP_DS_SPEAKER" => Some("1".into()),
+            "LARP_DS_SPEAKER_FIND" => Some(" off".into()),
+            _ => None,
+        });
+        assert!(!finding(&turned_off, &bt_speaker));
+        let probing = Config::from_vars(|k| match k {
+            "LARP_DS_SPEAKER" | "LARP_MIX_PROBE" => Some("1".into()),
+            _ => None,
+        });
+        assert!(!finding(&probing, &bt_off), "the probe says more");
+    }
+
+    #[test]
     fn haptics_variables() {
         let none = Config::from_vars(|_| None);
         assert!(!none.haptics && !none.speaker && !none.probe && !none.log && !none.plays());
-        assert_eq!(none.speaker_groups, vec![joaat("scannerpos"), joaat("scannerfe")]);
+        assert_eq!(none.speaker_groups, vec![joaat("scannerpos"), joaat("scannerfe"), joaat("spchdsp_3")]);
         assert!((none.haptics_gain - 10f32.powf(0.4)).abs() < 1e-5);
         assert_eq!(none.speaker_gain, 1.0);
         let c = Config::from_vars(|k| {

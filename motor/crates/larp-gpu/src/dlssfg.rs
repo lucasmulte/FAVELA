@@ -871,8 +871,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// present's). A pair is free again when only the ring holds it: the list
 /// that wrote it ran, and `crate::slfg` let go of the tags of it.
 static RING: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
-/// At most this many pairs; past it, the least lately used (said once).
-const RING_MOST: usize = 6;
+/// At most this many pairs; past it, the least lately used (said once):
+/// `crate::slfg::input_pairs_most`, 6 as before with
+/// `LARP_SL_KEPT_RETIRE=0`, more with the deeper kept window of the port of
+/// larpcity/larp#4409 (chrisohearn, GPL-3.0), which would otherwise run the
+/// ring out and write over a pair still held.
+fn ring_most() -> usize {
+    crate::slfg::input_pairs_most()
+}
 
 fn ring_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
@@ -881,14 +887,14 @@ fn ring_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<I
     ring.retain(|c| c.made_for == [depth_key, vectors_key]);
     let at = match ring.iter().position(|c| Arc::strong_count(c) == 1) {
         Some(at) => at,
-        None if ring.len() < RING_MOST => {
+        None if ring.len() < ring_most() => {
             ring.push(Arc::new(make_copies(depth_desc, vectors_desc, [depth_key, vectors_key])?));
             ring.len() - 1
         }
         None => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
-                tracing::warn!(pairs = RING_MOST, "frame generation (Streamline): every copy of the inputs is still held; the least lately used is written again (said once)");
+                tracing::warn!(pairs = ring_most(), "frame generation (Streamline): every copy of the inputs is still held; the least lately used is written again (said once)");
             }
             0
         }
@@ -931,8 +937,9 @@ fn make_copies(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's frame generation (`crate::slfg`) tags the same copies;
+    // FAVELA: Frame Warp reads the depth and the camera (`crate::framewarp`).
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::framewarp::wants_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -940,7 +947,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     };
     // FAVELA: a ring only for Streamline on a compute list; else as before.
-    let copies = if crate::slfg::live() && list.kind() == crate::allocators::COMPUTE {
+    // `LARP_SL_RING_ALL=1` (`crate::slfg::ring_all`): the ring on every
+    // list, so the next frame's copy never writes a pair DLSS-G may still
+    // read after the present that tagged it (halo test, 12/12).
+    let copies = if crate::slfg::live() && (list.kind() == crate::allocators::COMPUTE || crate::slfg::ring_all()) {
         ring_copies(depth, vectors)
     } else {
         input_copies(depth, vectors)
@@ -1012,6 +1022,29 @@ pub(crate) fn submitted(lists: &[This]) {
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+/// FAVELA: the inputs of the dispatch last submitted, and the colour without
+/// the interface of this present, for Frame Warp (`crate::framewarp`), where
+/// frame generation is off: none, where the frame's camera is not one. The
+/// colour's lease on its texture in the ring (larpcity/larp#4335) is kept
+/// with the frame's copies, so that the ring does not write it again while
+/// Frame Warp reads it.
+fn offer_for_warp(hudless: Option<crate::hudless::HudlessCopy>) {
+    let Some(inputs) = held(&SUBMITTED).take() else { return };
+    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else { return };
+    let texture = hudless.as_ref().map(|h| h.texture.clone());
+    crate::framewarp::offer(crate::framewarp::Frame {
+        depth: inputs.copies.depth.clone(),
+        keep: Box::new((inputs.copies.clone(), hudless)),
+        depth_size: inputs.render,
+        depth_inverted: inputs.depth_inverted,
+        reset: inputs.reset,
+        to_world: view.to_world,
+        from_world: view.from_world,
+        to_clip: view.to_clip,
+        hudless: texture,
+    });
 }
 
 type M4 = [[f64; 4]; 4];
@@ -1131,6 +1164,9 @@ struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
+    /// With `LARP_CARD_TIMES_OWN` (`crate::cardzones::own_times`): the
+    /// timestamps of its recording ([`Own::record`]), until it is sent.
+    zone: Option<crate::cardzones::Layer>,
 }
 
 /// The queues lists of ours run on: the host's graphics queue, where the
@@ -1152,6 +1188,10 @@ struct OwnQueue {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
+    /// With `LARP_CARD_TIMES_OWN`: the timestamps of lists sent on the host's
+    /// graphics queue, each with the fence's value behind it, read once the
+    /// fence passes it ([`Own::prune`]).
+    timed: Vec<(u64, crate::cardzones::Layer)>,
 }
 
 /// Lists of ours on each of [`ON_GRAPHICS`] and [`ON_PRESENT`], and what
@@ -1169,7 +1209,7 @@ impl Own {
         let queue = || {
             // SAFETY: plain object creation.
             let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-            Some(Mutex::new(OwnQueue { fence, sent: 0, lists: Vec::new() }))
+            Some(Mutex::new(OwnQueue { fence, sent: 0, lists: Vec::new(), timed: Vec::new() }))
         };
         Some(Own { queues: [queue()?, queue()?], retiring: Mutex::new(Vec::new()) })
     }
@@ -1199,6 +1239,21 @@ impl Own {
     /// pacer, showing without that lock, never calls it.
     fn prune(&self) {
         let finished = self.finished();
+        // The timestamps of lists of ours that have run (`LARP_CARD_TIMES_OWN`).
+        let landed: Vec<_> = {
+            let mut queue = held(&self.queues[ON_GRAPHICS]);
+            if queue.timed.is_empty() {
+                Vec::new()
+            } else {
+                let (landed, kept): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut queue.timed).into_iter().partition(|(value, _)| *value <= finished[ON_GRAPHICS]);
+                queue.timed = kept;
+                landed
+            }
+        };
+        for (_, zone) in landed {
+            crate::cardzones::own_landed(zone);
+        }
         let gone: Vec<_> = {
             let mut retiring = held(&self.retiring);
             let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *retiring)
@@ -1228,21 +1283,34 @@ impl Own {
                 let list: ID3D12GraphicsCommandList =
                     host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
-                Ok(OwnList { allocator, list, sent: 0 })
+                Ok(OwnList { allocator, list, sent: 0, zone: None })
             })()
         };
         made.map_err(|e| tracing::warn!(error = %e, "frame generation: no host list")).ok()
     }
 
     /// Records with `record` into `own`, a list taken from the pool; the list
-    /// is closed after.
-    fn record(own: &OwnList, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
+    /// is closed after. With `LARP_CARD_TIMES_OWN` what it records is timed
+    /// under `zone`, if one is given (`crate::cardzones::own_open`: lists
+    /// that run on the host's graphics queue).
+    fn record(
+        own: &mut OwnList,
+        zone: Option<&'static str>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> windows::core::Result<()> {
+        if let Some(earlier) = own.zone.take() {
+            crate::cardzones::own_unread(earlier);
+        }
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         unsafe {
             own.allocator.Reset()?;
             own.list.Reset(&own.allocator, None)?;
+            own.zone = zone.and_then(|zone| crate::cardzones::own_open(&own.list, zone));
             record(&own.list);
+            if let Some(timed) = &own.zone {
+                crate::cardzones::own_close(&own.list, timed);
+            }
             own.list.Close()
         }
     }
@@ -1258,16 +1326,33 @@ impl Own {
             .map(|(other, value)| (held(&self.queues[other]).fence.clone(), value));
         let mut queue = held(&self.queues[on]);
         let value = queue.sent + 1;
+        // Timed only on the host's graphics queue (`LARP_CARD_TIMES_OWN`):
+        // how it was sent, read before it is.
+        let mut zone = own.zone.take();
+        if on != ON_GRAPHICS
+            && let Some(unread) = zone.take()
+        {
+            crate::cardzones::own_unread(unread);
+        }
+        let sending = zone.as_ref().map(|_| crate::cardzones::own_sending(host));
         let ran = match own.list.cast::<ID3D12CommandList>() {
             Ok(list) => match on {
                 ON_PRESENT => match crate::presentqueue::in_use() {
                     Some(present) => present.run(&list, behind.as_ref().map(|(f, v)| (f, *v)), &queue.fence, value),
                     None => Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)),
                 },
-                _ => host.run_own(&list, behind.as_ref().map(|(f, v)| (f, *v)), &queue.fence, value),
+                _ => host.run_own(&list, behind.as_ref().map(|(f, v)| (f, *v)), &queue.fence, value, zone.is_some()),
             },
             Err(e) => Err(e),
         };
+        match (zone, sending, ran.is_ok()) {
+            (Some(mut timed), Some(sending), true) => {
+                crate::cardzones::own_sent(&mut timed, sending);
+                queue.timed.push((value, timed));
+            }
+            (Some(unread), _, _) => crate::cardzones::own_unread(unread),
+            _ => {}
+        }
         let sent = match ran {
             Ok(()) => {
                 queue.sent = value;
@@ -1390,8 +1475,8 @@ fn show_held(host: &Host, job: &ShowJob, by: Shower, sending: MutexGuard<'static
     // The layer's panel over the picture, if one shows: its buffer.
     let mut panel = None;
     let on = show_queue();
-    let list = job.own.take(host, on)?;
-    let recorded = Own::record(&list, |list| {
+    let mut list = job.own.take(host, on)?;
+    let recorded = Own::record(&mut list, (on == ON_GRAPHICS).then_some(crate::cardzones::OWN_SHOWS), |list| {
         let mut state = D3D12_RESOURCE_STATE_PRESENT;
         let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
             if *state != next {
@@ -1456,6 +1541,10 @@ fn show_held(host: &Host, job: &ShowJob, by: Shower, sending: MutexGuard<'static
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { job.swap_chain.Present(0, crate::host::present_flags()) });
+    }
+    // A present on the host's graphics queue takes no timestamps (`LARP_CARD_TIMES_OWN`).
+    if on == ON_GRAPHICS {
+        crate::cardzones::untimed_sent(crate::queues::GRAPHICS);
     }
     if on == ON_PRESENT
         && let Some(present) = crate::presentqueue::in_use()
@@ -1670,9 +1759,9 @@ impl Presenting {
     /// list or it did not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         self.own.prune();
-        let Some(list) = self.own.take(host, ON_GRAPHICS) else { return false };
+        let Some(mut list) = self.own.take(host, ON_GRAPHICS) else { return false };
         let recording = Timed::of(Span::Record);
-        let recorded = Own::record(&list, record);
+        let recorded = Own::record(&mut list, Some(crate::cardzones::OWN_GENERATION), record);
         drop(recording);
         if let Err(e) = recorded {
             tracing::warn!(error = %e, "frame generation: a list of ours did not run");
@@ -1983,8 +2072,12 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
     // The upscaler's jitter is in render pixels; in clip space as the title
     // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * jitter[1] / height);
+    // FAVELA: `LARP_FG_NGX_JITTER_PX=1`: in render pixels as it came, as
+    // Streamline documents `jitterOffset` and passes it on to the same NGX
+    // feature (halo test, 12/12; only weighs with `MvecJittered`).
+    let jitter_given = ngx_jitter(jitter, [width, height], ngx_jitter_in_pixels());
+    map.set_f32(c"DLSSG.JitterOffsetX", jitter_given[0]);
+    map.set_f32(c"DLSSG.JitterOffsetY", jitter_given[1]);
     map.set_f32(c"DLSSG.MvecScaleX", vectors_scale[0]);
     map.set_f32(c"DLSSG.MvecScaleY", vectors_scale[1]);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
@@ -2025,6 +2118,35 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// FAVELA: `LARP_FG_NGX_JITTER_PX=1`: our NGX path gives DLSS-G the jitter
+/// in render pixels, as it came, instead of in clip space (off unless set).
+/// Read once.
+fn ngx_jitter_in_pixels() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FG_NGX_JITTER_PX");
+        if on {
+            tracing::info!("frame generation (NGX): the jitter goes to DLSS-G in render pixels (LARP_FG_NGX_JITTER_PX=1)");
+        }
+        on
+    })
+}
+
+/// FAVELA: `DLSSG.JitterOffset` for the upscaler's `jitter` (render pixels)
+/// at a render size of `size`: in clip space, twice it with y down over the
+/// size (as before), or as it came (`pixels`).
+fn ngx_jitter(jitter: [f32; 2], size: [f32; 2], pixels: bool) -> [f32; 2] {
+    if pixels { jitter } else { [2.0 * jitter[0] / size[0], -2.0 * jitter[1] / size[1]] }
+}
+
+#[cfg(test)]
+#[test]
+fn ngx_jitter_is_clip_space_unless_pixels_are_asked() {
+    assert_eq!(ngx_jitter([0.5, -0.25], [2560.0, 1440.0], true), [0.5, -0.25]);
+    let clip = ngx_jitter([0.5, -0.25], [2560.0, 1440.0], false);
+    assert!((clip[0] - 1.0 / 2560.0).abs() < 1e-9 && (clip[1] - 0.5 / 1440.0).abs() < 1e-9, "{clip:?}");
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -2151,7 +2273,11 @@ pub(crate) fn present(
     }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
+        // Off, and nothing of ours is left. FAVELA: the frame's inputs go to
+        // Frame Warp, at the caller's copy of the picture.
+        if crate::framewarp::wants_inputs() {
+            offer_for_warp(hudless);
+        }
         return false;
     }
     let _title = Timed::of(Span::Title);
@@ -2305,7 +2431,7 @@ pub(crate) fn present(
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
@@ -2321,7 +2447,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
                         let _evaluating = Timed::of(Span::Evaluate);
                         for index in 1..=each {
@@ -2354,7 +2480,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
                         failure = context.generate(list, &frame).err();
                     }
@@ -2367,7 +2493,7 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
@@ -2376,7 +2502,9 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    // What the list names, until it has run.
+    // What the list names, until it has run. The colour without the
+    // interface goes with its lease on the ring's texture (port of
+    // larpcity/larp#4335, naitangs, GPL-3.0): not written again before.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
         Some(Some(new)) => {
@@ -2834,6 +2962,11 @@ pub(crate) struct ForStreamline {
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
+    /// FAVELA: the title's camera was not read for this frame (its record
+    /// failed `View::of`, or its constants were not all finite), and
+    /// `LARP_SLFG_NO_CAMERA` did not ask for none: the constants are the
+    /// dispatch's projection and identities.
+    camera_missing: bool,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
 }
@@ -2912,7 +3045,13 @@ impl StreamlineCameraConstants {
             fov: projection.fov,
             aspect: projection.aspect,
         };
-        let Some(camera) = camera else { return fallback };
+        camera.and_then(Self::title).unwrap_or(fallback)
+    }
+
+    /// FAVELA: the constants of the title's `camera`, where every value of
+    /// them is finite; else `None` ([`Self::of`] then gives identities, and
+    /// the frame counts as one without the camera, `ForStreamline::camera_missing`).
+    fn title(camera: &StreamlineCamera) -> Option<Self> {
         let view = &camera.view;
         let earlier = camera.earlier.as_ref().unwrap_or(view);
         let with_camera = Self {
@@ -2932,7 +3071,7 @@ impl StreamlineCameraConstants {
             .flatten()
             .chain(with_camera.axes.iter().flatten())
             .all(|v| v.is_finite());
-        if finite { with_camera } else { fallback }
+        finite.then_some(with_camera)
     }
 }
 
@@ -3044,8 +3183,12 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
-    let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
+    let without = streamline_without_camera();
+    let view = if without { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
+    // FAVELA: where `StreamlineCameraConstants::of` gives identities (no
+    // camera read, or its constants not all finite).
+    let camera_missing = !without && camera.as_ref().and_then(StreamlineCameraConstants::title).is_none();
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -3059,6 +3202,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         reset: inputs.reset || anew,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
+        camera_missing,
         keep: Box::new(inputs.copies.clone()),
     })
 }
@@ -3068,6 +3212,12 @@ impl ForStreamline {
     /// dispatch's projection alone, with identity clip-to-clip transforms).
     pub(crate) fn has_camera(&self) -> bool {
         self.camera.is_some()
+    }
+
+    /// FAVELA: the title's camera was asked for and not read for this frame
+    /// (not `LARP_SLFG_NO_CAMERA`): DLSS-G would get identities.
+    pub(crate) fn camera_missing(&self) -> bool {
+        self.camera_missing
     }
 
     /// Streamline's common constants of the frame. The title's vectors
@@ -3096,7 +3246,10 @@ impl ForStreamline {
             camera_far: camera.far,
             camera_fov: camera.fov,
             camera_aspect_ratio: camera.aspect,
-            motion_vectors_invalid_value: 0.0,
+            // FAVELA: Streamline's own default (`INVALID_FLOAT`), as vodka
+            // went back to in v0.5.2; 0.0 is every vector at rest.
+            // `LARP_SL_MVEC_INVALID_ZERO=1`: 0.0 as before (halo test, 12/12).
+            motion_vectors_invalid_value: crate::slfg::mvec_invalid_value(),
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
@@ -3207,6 +3360,19 @@ mod streamline_camera_tests {
         // No camera on either frame: as before, nothing anew.
         let (camera, anew) = streamline_camera(Some(None), None);
         assert!(!anew && camera.is_none());
+    }
+
+    /// FAVELA: a camera whose constants are not all finite is not the
+    /// title's: identities, as without one (counted as missing).
+    #[test]
+    fn a_camera_not_finite_is_not_the_titles() {
+        let now = view([0.0, 0.0, 0.0], 0.0);
+        let (camera, _) = streamline_camera(Some(Some(now)), Some(now));
+        assert!(camera.as_ref().and_then(StreamlineCameraConstants::title).is_some());
+        let mut broken = camera.expect("a camera");
+        broken.view.to_clip[0][0] = f64::NAN;
+        assert!(StreamlineCameraConstants::title(&broken).is_none());
+        assert_eq!(StreamlineCameraConstants::of(Some(&broken), &projection()).clip_to_prev_clip, IDENTITY);
     }
 
     #[test]

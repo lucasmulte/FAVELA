@@ -34,6 +34,16 @@
 //! `SDL_RumbleGamepad`. USB and Bluetooth alike. A pad's leftover trigger
 //! resistance is cleared when it opens, and released when the game ends.
 //!
+//! FAVELA: a DualSense SDL owns over Bluetooth gets the Bluetooth audio
+//! stream (`haptics::bt`: the HD haptics and the speaker, `LARP_DS_BT_*`),
+//! which `super::playstation` starts only for a pad one of its readers has:
+//! with SDL there is none, so before this the stream never ran. Its HID path
+//! (SDL's, `SDL_GetGamepadPath`, checked against the Bluetooth DualSense
+//! paths present) goes to the stream, which writes its audio reports on a
+//! handle of its own; the route it wants (the speaker, then the jack back)
+//! goes through SDL as an effect. Over USB the pad's sound card serves the
+//! speaker (`haptics`' WASAPI player), whoever reads the pad.
+//!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
@@ -51,12 +61,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
+use super::haptics::{bt_start, bt_wanted};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, device, host, lock, mnk, note_used,
     now, pad_in_use, playstation,
 };
-use playstation::{OutputRetry, Triggers};
+use playstation::{OutputRetry, SpeakerRoute, Triggers};
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
@@ -77,6 +88,12 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 /// `SDL_GAMEPAD_TYPE_PS5`: the DualSense and the DualSense Edge.
 const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+/// `SDL_JoystickConnectionState`: by cable, and wireless (Bluetooth).
+const SDL_JOYSTICK_CONNECTION_WIRED: c_int = 1;
+const SDL_JOYSTICK_CONNECTION_WIRELESS: c_int = 2;
+/// A DualSense's longest output report on Bluetooth, when Windows does not
+/// say (the Bluetooth stream pads a refused write to it).
+const DS5_BT_OUTPUT_LEN: usize = 547;
 
 /// SDL's `DS5EffectsState_t` (`SDL_hidapi_ps5.c`, 3.4): the DualSense's
 /// output report after its report id (USB) or its three Bluetooth header
@@ -175,10 +192,33 @@ api! {
     send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
 }
 
+/// SDL functions used when the DLL has them (SDL 3.2 and later; nothing
+/// fails without them): a pad's HID path and how it is connected.
+#[derive(Clone, Copy, Default)]
+struct Optional {
+    get_gamepad_path: Option<unsafe extern "C" fn(Gamepad) -> *const c_char>,
+    get_gamepad_connection_state: Option<unsafe extern "C" fn(Gamepad) -> c_int>,
+}
+
+impl Optional {
+    /// The pad's device path, if SDL tells it.
+    fn path(&self, gamepad: Gamepad) -> Option<String> {
+        let f = self.get_gamepad_path?;
+        // SAFETY: an open gamepad; SDL's string or null.
+        Some(unsafe { text(f(gamepad)) }).filter(|p| !p.is_empty())
+    }
+
+    /// `SDL_JoystickConnectionState`, 0 (unknown) when SDL cannot say.
+    fn connection(&self, gamepad: Gamepad) -> c_int {
+        // SAFETY: an open gamepad.
+        self.get_gamepad_connection_state.map_or(0, |f| unsafe { f(gamepad) })
+    }
+}
+
 impl Api {
     /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
     /// path.
-    fn load() -> Result<(Api, PathBuf), String> {
+    fn load() -> Result<(Api, Optional, PathBuf), String> {
         let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
             Some(folder) => PathBuf::from(folder),
             None => std::env::current_exe()
@@ -203,7 +243,20 @@ impl Api {
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }
                 .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
         })?;
-        Ok((api, path))
+        // SAFETY: a loaded module and terminated names; each export, when
+        // there, has that signature in SDL 3.2's headers.
+        let optional = unsafe {
+            Optional {
+                get_gamepad_path: GetProcAddress(module, c"SDL_GetGamepadPath".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> *const c_char>(f)),
+                get_gamepad_connection_state: GetProcAddress(
+                    module,
+                    c"SDL_GetGamepadConnectionState".as_ptr().cast(),
+                )
+                .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> c_int>(f)),
+            }
+        };
+        Ok((api, optional, path))
     }
 
     /// SDL's message for the last error on this thread.
@@ -428,6 +481,18 @@ fn light_due(sent: Option<[u8; 3]>, wanted: Option<[u8; 3]>) -> Option<[u8; 3]> 
     wanted.filter(|colour| sent != Some(*colour))
 }
 
+/// FAVELA: the `DS5EffectsState_t` that gives a DualSense the audio route
+/// `wanted` (the speaker's volume, path and preamp, or the jack back, as
+/// the pad readers set it: `playstation::apply_route`), when it is not the
+/// one it was given last; `None` leaves the route as it is. Nothing else is
+/// enabled: motors, triggers and light stay as they are.
+fn route_report(sent: Option<SpeakerRoute>, wanted: Option<SpeakerRoute>) -> Option<[u8; DS5_EFFECTS_LEN]> {
+    let wanted = wanted.filter(|route| sent != Some(*route))?;
+    let mut effects = [0u8; DS5_EFFECTS_LEN];
+    playstation::apply_route(&mut effects, 0, wanted);
+    Some(effects)
+}
+
 /// What a DualSense SDL owns was sent through SDL.
 #[derive(Default)]
 struct Effects {
@@ -435,6 +500,9 @@ struct Effects {
     triggers: Option<Triggers>,
     /// The light bar colour it was given last.
     light: Option<[u8; 3]>,
+    /// The audio route it was given last (only a pad with a Bluetooth
+    /// stream, [`Pad::bt_audio`], is given one).
+    route: Option<SpeakerRoute>,
     /// A refused send is tried again after 80 ms, then twice as long each
     /// time up to 2 s.
     retry: OutputRetry,
@@ -478,8 +546,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
 }
 
 /// SDL loaded, its hints set and its gamepads started.
-fn sdl() -> Result<(Api, String), String> {
-    let (api, path) = Api::load()?;
+fn sdl() -> Result<(Api, Optional, String), String> {
+    let (api, optional, path) = Api::load()?;
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
     unsafe {
@@ -506,7 +574,7 @@ fn sdl() -> Result<(Api, String), String> {
         version % 1000,
         path.display()
     );
-    Ok((api, what))
+    Ok((api, optional, what))
 }
 
 /// A pad SDL opened, in a slot.
@@ -527,6 +595,10 @@ struct Pad {
     /// bits).
     rumble_due: bool,
     effects: Effects,
+    /// FAVELA: a DualSense on Bluetooth with the Bluetooth audio stream
+    /// running for it: its connection id in `super::playstation`'s list
+    /// ([`playstation::adopt`]) and its HID path.
+    bt_audio: Option<(u64, Vec<u16>)>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -586,6 +658,7 @@ impl Raw {
 /// What the thread keeps across ticks.
 struct Thread<'a> {
     api: Api,
+    optional: Optional,
     shared: &'a Shared,
     pads: [Option<Pad>; PADS],
     /// Per slot, the changes of its state seen, a pad coming counting as
@@ -600,7 +673,7 @@ struct Thread<'a> {
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
 fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
-    let (api, what) = match sdl() {
+    let (api, optional, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
             let _ = ready.send(Err(why));
@@ -609,6 +682,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     };
     let mut thread = Thread {
         api,
+        optional,
         shared,
         pads: [const { None }; PADS],
         changes: [0; PADS],
@@ -691,6 +765,24 @@ impl Thread<'_> {
                     refused = true;
                 }
             }
+            // The audio route the Bluetooth stream wants (the speaker while
+            // it plays, the jack back at the end).
+            if let Some((id, _)) = &pad.bt_audio {
+                let wanted = playstation::route_wanted(*id);
+                if let Some(report) = route_report(effects.route, wanted) {
+                    // SAFETY: an open gamepad and a whole DS5EffectsState_t.
+                    let sent = unsafe {
+                        (self.api.send_gamepad_effect)(pad.gamepad, report.as_ptr().cast(), report.len() as c_int)
+                    };
+                    if sent {
+                        tracing::info!(slot, route = ?wanted, "DualSense Bluetooth audio: audio route sent through SDL");
+                        effects.route = wanted;
+                        pad.rumble_due = pad.rumble.is_some();
+                    } else {
+                        refused = true;
+                    }
+                }
+            }
             if !refused {
                 effects.retry_at = None;
                 effects.retry.sent();
@@ -725,6 +817,9 @@ impl Thread<'_> {
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
             if pad.playstation {
                 PLAYSTATION_LISTED.fetch_sub(1, Ordering::Relaxed);
+            }
+            if let Some((id, _)) = &pad.bt_audio {
+                playstation::forsake(*id);
             }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
@@ -761,9 +856,11 @@ impl Thread<'_> {
                 PLAYSTATION_LISTED.fetch_add(1, Ordering::Relaxed);
             }
             let dualsense = kind == SDL_GAMEPAD_TYPE_PS5;
+            let mut bt_audio = None;
             if dualsense {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::info!("DualSense: trigger effects and light through SDL"));
+                bt_audio = self.dualsense_audio(slot, gamepad);
             }
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
@@ -776,6 +873,7 @@ impl Thread<'_> {
                 rumble: None,
                 rumble_due: false,
                 effects: Effects::default(),
+                bt_audio,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -786,6 +884,52 @@ impl Thread<'_> {
                 changes: self.changes[slot],
             });
         }
+    }
+
+    /// FAVELA: says how the DualSense just opened in `slot` is connected
+    /// and, on Bluetooth with a `LARP_DS_BT_*` switch on, starts the
+    /// Bluetooth audio stream for it: its connection id and HID path.
+    fn dualsense_audio(&self, slot: usize, gamepad: Gamepad) -> Option<(u64, Vec<u16>)> {
+        let sdl_path = self.optional.path(gamepad);
+        let connection = self.optional.connection(gamepad);
+        let bluetooth = match connection {
+            SDL_JOYSTICK_CONNECTION_WIRELESS => true,
+            SDL_JOYSTICK_CONNECTION_WIRED => false,
+            // SDL does not say: its path does.
+            _ => sdl_path.as_deref().is_some_and(playstation::bluetooth_dualsense),
+        };
+        let transport = match (connection, bluetooth) {
+            (SDL_JOYSTICK_CONNECTION_WIRED, _) => "USB",
+            (SDL_JOYSTICK_CONNECTION_WIRELESS, _) => "Bluetooth",
+            (_, true) => "Bluetooth (by its path)",
+            (_, false) => "not known (USB, unless it is Bluetooth)",
+        };
+        tracing::info!(slot, connection, path = sdl_path.as_deref().unwrap_or("-"), "DualSense: connected over {transport}");
+        if !bluetooth || !bt_wanted() {
+            return None;
+        }
+        // The Bluetooth DualSense paths present that no stream has yet.
+        let taken: Vec<&[u16]> =
+            self.pads.iter().flatten().filter_map(|p| p.bt_audio.as_ref().map(|(_, path)| path.as_slice())).collect();
+        let candidates: Vec<Vec<u16>> = playstation::hid_paths()
+            .into_iter()
+            .filter(|p| playstation::bluetooth_dualsense(&String::from_utf16_lossy(p)) && !taken.contains(&p.as_slice()))
+            .collect();
+        let names: Vec<String> = candidates.iter().map(|p| String::from_utf16_lossy(p)).collect();
+        let Some(at) = playstation::pick_bluetooth_path(sdl_path.as_deref(), &names) else {
+            tracing::warn!(
+                slot,
+                candidates = names.len(),
+                "DualSense Bluetooth audio: the pad's HID path is not known; no HD haptics or speaker for it"
+            );
+            return None;
+        };
+        let path = candidates[at].clone();
+        let output = playstation::output_len(&path).unwrap_or(DS5_BT_OUTPUT_LEN);
+        let id = playstation::adopt(path.clone());
+        tracing::info!(slot, id, output, "DualSense Bluetooth audio: the stream starts for the pad SDL reads (LARP_DS_BT_HAPTICS, LARP_DS_BT_SPEAKER)");
+        bt_start(path.clone(), id, output);
+        Some((id, path))
     }
 
     /// The open pads' states into the snapshot.
@@ -870,6 +1014,9 @@ impl Thread<'_> {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             if pad.playstation {
                 PLAYSTATION_LISTED.fetch_sub(1, Ordering::Relaxed);
+            }
+            if let Some((id, _)) = &pad.bt_audio {
+                playstation::forsake(*id);
             }
             if pad.dualsense
                 && let Some(report) = trigger_report(None, Triggers::default())
@@ -1027,5 +1174,29 @@ mod tests {
         // No colour wanted: the light is left as it is.
         assert_eq!(light_due(Some(pink), None), None);
         assert_eq!(light_due(None, None), None);
+    }
+
+    #[test]
+    fn the_speaker_route_goes_through_sdl_once_in_the_readers_bytes() {
+        let speaker = SpeakerRoute::Speaker { volume: 0x64, noise_cancel: false };
+        let report = route_report(None, Some(speaker)).expect("a route to send");
+        // Speaker volume and audio control enabled, audio control 2 too.
+        assert_eq!(report[DS5_ENABLE_BITS1], 0x20 | 0x80);
+        assert_eq!(report[1], 0x80);
+        assert_eq!(report[5], 0x64, "ucSpeakerVolume");
+        assert_eq!(report[7], 0x30, "ucAudioEnableBits: output to the speaker");
+        assert_eq!(report[37], 3, "the speaker's preamp");
+        // Nothing else: no motors, triggers or light touched.
+        assert!(report[DS5_RIGHT_TRIGGER..DS5_LEFT_TRIGGER + 11].iter().all(|&b| b == 0));
+        assert!(report[38..].iter().all(|&b| b == 0));
+        // Sent once.
+        assert_eq!(route_report(Some(speaker), Some(speaker)), None);
+        // None wanted: left as it is.
+        assert_eq!(route_report(Some(speaker), None), None);
+        // The jack back at the end: audio control 0 alone.
+        let back = route_report(Some(speaker), Some(SpeakerRoute::Headphones)).expect("the jack back");
+        assert_eq!(back[DS5_ENABLE_BITS1], 0x80);
+        assert_eq!(back[7], 0);
+        assert_eq!(back[5], 0);
     }
 }

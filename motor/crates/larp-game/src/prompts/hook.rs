@@ -567,7 +567,13 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     let style = wanted();
     let times = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
     if times <= MOST_SAID {
-        tracing::info!(times, ?style, "prompts: a screen loads the button pictures (no style: the title's own)");
+        tracing::info!(
+            times,
+            ?style,
+            icon_lookups = ICON_LOOKUPS.load(Ordering::Relaxed),
+            probes = PROBES.load(Ordering::Relaxed),
+            "prompts: a screen loads the button pictures (no style: the title's own)"
+        );
     }
     let Some(movie) = served[look_index(style)].or(served[look_index(None)]) else {
         return;
@@ -716,6 +722,40 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
 /// `ApplicationDomain.getDefinition` as it was.
 static CLASS_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 
+/// FAVELA (12/12): how many times the title looked up a class of the icon
+/// movie's (`input_icons`) through the lookup, and how many times the live
+/// icons asked for the look picked ([`LOOK_PROBE`]): said with each load of
+/// the icon movie, they tell whether a part of the screen (the HUD's hints)
+/// takes its icons through the lookup, which follows the device, or by
+/// another way, which keeps the look of the load.
+static ICON_LOOKUPS: AtomicU32 = AtomicU32::new(0);
+static PROBES: AtomicU64 = AtomicU64::new(0);
+/// The first lookups of an icon class are said one by one.
+const MOST_LOOKUPS_SAID: u32 = 24;
+
+/// Counts and says one lookup of `name` ([`ICON_LOOKUPS`], [`PROBES`]);
+/// `live`: it was answered with a live icon class.
+fn note_lookup(name: &[u8], live: bool) {
+    if name == LOOK_PROBE {
+        if PROBES.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!("prompts: the live icons ask for the look picked (their frame handler runs)");
+        }
+        return;
+    }
+    if !name.windows(b"input_icons".len()).any(|part| part == b"input_icons") {
+        return;
+    }
+    let times = ICON_LOOKUPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if times <= MOST_LOOKUPS_SAID {
+        tracing::info!(
+            times,
+            name = %String::from_utf8_lossy(name),
+            live,
+            "prompts: the title looks up an icon class (live: the class shows the device in use)"
+        );
+    }
+}
+
 type ClassLookup = unsafe extern "system" fn(usize, usize, *mut u32, *const u8, u32);
 
 /// A UI runtime value, as the lookup answers: its kind in the low 5 bits of
@@ -757,8 +797,14 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
         // SAFETY: `out` is not null, and the lookup has just written its
         // answer value there.
         if unsafe { holds_object(out) } {
+            if let Some(name) = asked {
+                note_lookup(name, alternate.starts_with(LIVE_PLATFORM));
+            }
             return;
         }
+    }
+    if let Some(name) = asked {
+        note_lookup(name, false);
     }
     // SAFETY: the title's own call.
     unsafe { original(vm, domain, out, name, len) }

@@ -360,7 +360,25 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// Offset in the image of the title's own upscaler's scale: in its
+    /// method at vtable slot +0x48 (`push rsi; sub rsp, 20h; mov rsi, rcx`,
+    /// then this), the store [`OWN_SCALE_STORE`] of 2/3 to +0x90 of the
+    /// upscaler, followed by a call that gives the device's floor (2/3 on a
+    /// Series X, 1.0 on a Series S) and the store of the larger of the two
+    /// to +0x94. `frame_upscaler_sizes` (title+0x7e92f0, called by the frame
+    /// reset's `frame_reset_cb_output_render_size` and at the start) calls
+    /// that slot right after the pick, then +0x50, the render size (the
+    /// output size times +0x90, held to 0.2..1.0), and +0x58, the largest
+    /// render size (the output size times +0x94), which the render targets
+    /// are made for. `apps/larp` puts a stub of its own in place of the
+    /// store (`larp_gpu::dlss` `own_scale_address`): native without DLSS
+    /// or FSR, the title's own temporal anti-aliasing at the output's size.
+    pub own_scale: usize,
 }
+
+/// The instruction at [`UpscalerMode::own_scale`]: `mov dword [rcx+90h],
+/// 0x3F2AAAAB` (2/3), ten bytes that hold no relative operand.
+pub const OWN_SCALE_STORE: [u8; 10] = [0xC7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xAB, 0xAA, 0x2A, 0x3F];
 
 /// The textures the card writes and the title's CPU reads by address
 /// (`larp_gpu` `copyback::buffers`): the title functions
@@ -654,6 +672,28 @@ pub struct SettingsManager {
     /// block otherwise. The title's menu pages change a setting so: a copy
     /// of the current block, the field changed, this call.
     pub set_slot: usize,
+}
+
+/// The title's own globals for the world LOD scale and the distance made of
+/// it (`larp_hle::settings` `lod_scale_once`): the scale is a f32 at
+/// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
+/// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
+/// (+0x5c7c855, a 32-byte `vmovups` of zero), while the layer's `lod_scale`
+/// option wanted another value for the whole session. The hold puts that
+/// value back where the title's per-frame consumer divides by it. The
+/// metres global at +0x6b520b0 is written only by the title's settings
+/// apply and never clobbered, so the hold never writes it.
+///
+/// The places and globals are ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage
+/// 14"), as larpcity/larp #1937 (deebsy) took them, GPL-3.0. FAVELA: both
+/// stores checked in the retail image (both rip-relative targets are
+/// +0xa15e200, the broadcast's constant at +0x5fc6ed8 is 1.0).
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
 }
 
 /// The streaming pager's entry points, which the layer's allocator
@@ -1199,6 +1239,96 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
+/// Bytes the title's code is to have at an offset of the image (compared,
+/// never written).
+#[derive(Debug, Clone, Copy)]
+pub struct CodeBytes {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// Byte offsets of fields inside the title's view-state object
+/// (`larp_hle::firstperson`). From larpcity/larp PR #2767 (reqlay,
+/// GPL-3.0, 55d0a172), for build 1.0.2.1.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewStateLayout {
+    /// Non-null owner pointer guarding `suppress_flag_ptr_at`.
+    pub suppress_owner_at: usize,
+    /// Pointer to an external byte that suppresses first-person view when non-zero.
+    pub suppress_flag_ptr_at: usize,
+    /// Active view mode (`0` third person, `2` first person).
+    pub mode_at: usize,
+    /// Persistent override target view mode (`-1` none, `0` third person, `2` first person).
+    pub override_target_at: usize,
+    /// Per-frame first-person suppress byte cleared during view-state update.
+    pub suppress_frame_at: usize,
+    /// Non-zero when first-person view was dropped to third person and will auto-restore.
+    pub suspended_fp_at: usize,
+    /// Non-zero while a temporary view-mode override is active this frame.
+    pub override_active_at: usize,
+    /// Preferred third-person byte (`0` first-person preferred, `1` third-person preferred).
+    pub pref_tp_at: usize,
+    /// Non-zero when the current ped or vehicle state forbids first-person view.
+    pub ped_forbids_fp_at: usize,
+    /// Non-zero when the user toggled view mode on the current frame.
+    pub user_toggled_at: usize,
+    /// Non-zero when exiting first-person view restores the per-context third-person distance.
+    pub use_pref_dist_at: usize,
+    /// Non-zero while a special camera director overrides view-mode preference updates.
+    pub director_override_at: usize,
+}
+
+/// The title's own first-person view (`larp_hle::firstperson`), driven
+/// through its native `view_state::Update` transition path
+/// (`title+0x42240E0`). Ported from larpcity/larp PR #2767 (reqlay, GPL-3.0,
+/// merged 12/12/2026 as 55d0a172; first version SheppardX, #86). FAVELA adds
+/// the bytes compared before anything is written: the instructions that set
+/// up each hooked call (read in the player's own 1.0.2.1 image, 12/12/2026)
+/// and the first instructions of every title function called.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    /// RVA of the `call` inside `view_state::Update` immediately preceding the native 1P toggle block.
+    pub view_state_pre_toggle_call: usize,
+    /// RVA of the callee targeted by `view_state_pre_toggle_call` (`rcx` is `view_state *this`).
+    pub view_state_pre_toggle_target: usize,
+    /// The instructions right before that call (`mov rcx, rsi; mov rdx, rdi`).
+    pub view_state_pre_toggle_setup: &'static [u8],
+    /// RVA of the `call` inside `view_state::Update` that registers the camera prompt via `register_prompt_target`.
+    pub register_prompt_call: usize,
+    /// RVA of the prompt registration helper `RegisterPrompt(mgr, hash, ctx)` (`title+0x417E80`).
+    pub register_prompt_target: usize,
+    /// The instructions right before that call (`mov rcx, [prompt_mgr]; mov edx, 0B36375C2h; mov r8, rbx`).
+    pub register_prompt_setup: &'static [u8],
+    /// RVA of `mov eax, 0x198` inside the native 1P prompt's `CanActivate()`, patched to `mov eax, 1`.
+    pub native_prompt_allow_patch: usize,
+    /// RVA of the `call` inside `camAnimPostFXBehavior::Update` that queues camera transition PostFX.
+    pub cam_postfx_start_call: usize,
+    /// RVA of `AnimPostFX::Start(hash, layer, ...)` (`title+0xB2CB00`), no-op when `hash == 0`.
+    pub cam_postfx_start_target: usize,
+    /// The instructions right before that call (`mov ecx, [rax+10h]; mov edx, [rax+14h]; mov byte [rsp+20h], 0`).
+    pub cam_postfx_start_setup: &'static [u8],
+    /// RVA of the prompt manager global (`title+0xA9B3E18`; fired count at `+0xE94`, list at `+0xE98`).
+    pub prompt_mgr: usize,
+    /// RVA of `PromptFired(count, list, hash) -> u8` (`title+0x14C9A0`).
+    pub prompt_fired: usize,
+    /// RVA of the `camInterface::ms_DominantRenderedDirector` pointer global.
+    pub dominant_director: usize,
+    /// RVA of the `camInterface::ms_GameplayDirector` pointer global.
+    pub gameplay_director: usize,
+    /// `SetViewMode(view_state *this, u32 mode)` helper (`0` third person, `2` first person).
+    pub set_view_mode: usize,
+    /// `GetPreferredDistance(view_state *this) -> u32` helper for restoring third-person distance.
+    pub get_pref_dist: usize,
+    /// `ApplyDistanceMode(view_state *this, u32 dist, u32 fallback_ac)` helper.
+    pub apply_dist_mode: usize,
+    /// `UpdatePresets(view_state *this)` helper that refreshes view-mode preset slots.
+    pub update_presets: usize,
+    /// The first instructions of every title function called or hooked
+    /// (the call targets and the helpers): compared, never written.
+    pub entries: &'static [CodeBytes],
+    pub view_state_layout: ViewStateLayout,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1283,6 +1413,10 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which
+    /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
+    /// `lod_scale`).
+    pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1304,6 +1438,11 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The title's own first-person view (`larp_hle::firstperson`).
+    pub first_person: Option<FirstPerson>,
+    /// The crowd's and the traffic's density getters
+    /// (`larp_hle::population`).
+    pub population: Option<Population>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1708,6 +1847,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        own_scale: 0x28F_1E78,
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -1740,6 +1880,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         restart_flag_at: 0x248B,
         set_slot: 0x40,
     }),
+    // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
+    // +0x5c7c855) and the metres global it is made into. The latter is
+    // never clobbered: the hold does not write it.
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2010,7 +2154,141 @@ const HOOKS: &[Hooks] = &[Hooks {
         manager: 0xA92_4088,
         pad_haptics_id: 0xAA3_6944,
     }),
+    first_person: Some(FirstPerson {
+        // Call to `title+0x20B9640` inside `view_state::Update`, immediately before the native 1P toggle block.
+        view_state_pre_toggle_call: 0x422_42BA,
+        view_state_pre_toggle_target: 0x20B_9640,
+        // mov rcx, rsi; mov rdx, rdi.
+        view_state_pre_toggle_setup: &[0x48, 0x89, 0xF1, 0x48, 0x89, 0xFA],
+        // Call to `title+0x417E80` inside `view_state::Update` that registers the camera-cycle prompt (`0xb36375c2`).
+        register_prompt_call: 0x422_426F,
+        register_prompt_target: 0x41_7E80,
+        // mov rcx, [rip+678FBB1h] (the prompt manager, 0xA9B3E18); mov edx, 0B36375C2h; mov r8, rbx.
+        register_prompt_setup: &[0x48, 0x8B, 0x0D, 0xB1, 0xFB, 0x78, 0x06, 0xBA, 0xC2, 0x75, 0x63, 0xB3, 0x49, 0x89, 0xD8],
+        // `mov eax, 0x198` refusal in `CanActivate()` of the native 1P/3P prompt (`0x5596a781`).
+        native_prompt_allow_patch: 0x36C_A407,
+        // Call to `title+0xB2CB00` inside `camAnimPostFXBehavior::Update` (`title+0x4238A40`).
+        cam_postfx_start_call: 0x423_8A7D,
+        cam_postfx_start_target: 0xB2_CB00,
+        // mov ecx, [rax+10h]; mov edx, [rax+14h]; mov byte [rsp+20h], 0.
+        cam_postfx_start_setup: &[0x8B, 0x48, 0x10, 0x8B, 0x50, 0x14, 0xC6, 0x44, 0x24, 0x20, 0x00],
+        prompt_mgr: 0xA9B_3E18,
+        prompt_fired: 0x14_C9A0,
+        dominant_director: 0x98C_14E8,
+        gameplay_director: 0x99F_ECE8,
+        set_view_mode: 0x571_1080,
+        get_pref_dist: 0x6D_E5D0,
+        apply_dist_mode: 0x571_0FC0,
+        update_presets: 0x422_4500,
+        entries: &[
+            // The pre-toggle callee: push rsi, rdi; sub rsp, 28h; mov byte [rcx+0EDh], 0.
+            CodeBytes { rva: 0x20B_9640, bytes: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0xC6, 0x81, 0xED, 0x00, 0x00, 0x00, 0x00] },
+            // RegisterPrompt: push r15, r14, r12, rsi, rdi, rbp, rbx; sub rsp, 30h.
+            CodeBytes { rva: 0x41_7E80, bytes: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30] },
+            // AnimPostFX::Start: push r15, r14, r13, r12, rsi, rdi, rbp, rbx; sub rsp, 78h.
+            CodeBytes {
+                rva: 0xB2_CB00,
+                bytes: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78],
+            },
+            // PromptFired: test ecx, ecx; je; mov eax, ecx; xor r9d, r9d.
+            CodeBytes { rva: 0x14_C9A0, bytes: &[0x85, 0xC9, 0x74, 0x27, 0x89, 0xC8, 0x45, 0x31, 0xC9] },
+            // SetViewMode: mov eax, [rcx+98h]; cmp eax, edx; jne; ret; mov [rcx+9Ch], eax.
+            CodeBytes { rva: 0x571_1080, bytes: &[0x8B, 0x81, 0x98, 0x00, 0x00, 0x00, 0x39, 0xD0, 0x75, 0x01, 0xC3, 0x89, 0x81, 0x9C, 0x00, 0x00] },
+            // GetPreferredDistance: push rsi; sub rsp, 20h; mov rsi, rcx.
+            CodeBytes { rva: 0x6D_E5D0, bytes: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE] },
+            // ApplyDistanceMode: push rsi, rdi; sub rsp, 28h; mov rsi, rcx; cmp edx, 2.
+            CodeBytes { rva: 0x571_0FC0, bytes: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x83, 0xFA, 0x02] },
+            // UpdatePresets: push rsi, rdi; sub rsp, 28h; mov al, [rcx+0DCh].
+            CodeBytes { rva: 0x422_4500, bytes: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8A, 0x81, 0xDC, 0x00, 0x00, 0x00] },
+        ],
+        view_state_layout: ViewStateLayout {
+            suppress_owner_at: 0x30,
+            suppress_flag_ptr_at: 0x38,
+            mode_at: 0x98,
+            override_target_at: 0xA8,
+            suppress_frame_at: 0xD3,
+            suspended_fp_at: 0xD4,
+            override_active_at: 0xD6,
+            pref_tp_at: 0xD8,
+            ped_forbids_fp_at: 0xDE,
+            user_toggled_at: 0xDF,
+            use_pref_dist_at: 0xE8,
+            director_override_at: 0xE9,
+        },
+    }),
+    // From larpcity/larp PR #2563 (ZerefDragnee1l, GPL-3.0, as skuza-oss/vodka
+    // 225e47f8 ships it). FAVELA read every entry in the player's own 1.0.2.1
+    // image (12/12/2026): all five as here, each a function of no arguments
+    // returning its float in xmm0.
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7. Reads no argument; its
+        // caller (+0x40670) multiplies a ped count by it.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+disp32]; vmulss xmm0, xmm0, [rip+disp32]; ret.
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32]; vmulss xmm0, xmm0, [rip+disp32]; ret.
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32]; eight vmulss and a vminss of globals; ret.
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32]; vmulss, vmulss, vminss, vmulss of globals; ret.
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
 }];
+
+/// The title's density getters for its crowd and its traffic
+/// (`larp_hle::population`), from larpcity/larp PR #2563: functions of no
+/// arguments that return a float in xmm0, which a detour multiplies on its
+/// way back. The names are the PR's; what each one weighs in the title's
+/// spawning was not measured here (unit tests and these bytes only).
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// The part of the people's pool the title wants active (0 to 1).
+    pub ped_desired_scale: Function,
+    /// The ambient people's density multiplier.
+    pub ped_density: Function,
+    /// The scenario people's density multiplier.
+    pub ped_scenario_density: Function,
+    /// The road vehicles' density multiplier.
+    pub vehicle_density: Function,
+    /// The parked vehicles' density multiplier.
+    pub vehicle_parked_density: Function,
+}
+
+impl Population {
+    /// The crowd's getters, then the traffic's, with their names for the log.
+    pub fn crowd(&self) -> [(&'static str, Function); 3] {
+        [
+            ("ped desired scale", self.ped_desired_scale),
+            ("ped density", self.ped_density),
+            ("ped scenario density", self.ped_scenario_density),
+        ]
+    }
+
+    /// The traffic's getters, with their names for the log.
+    pub fn traffic(&self) -> [(&'static str, Function); 2] {
+        [("vehicle density", self.vehicle_density), ("vehicle parked density", self.vehicle_parked_density)]
+    }
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
@@ -2020,6 +2298,35 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first-person table agrees with itself: the prompt registration's
+    /// setup loads the prompt manager the table names, and every call target
+    /// has its entry compared.
+    #[test]
+    fn the_first_person_table_names_its_own_globals_and_targets() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.first_person)
+            .expect("the build's entry");
+        // `mov rcx, [rip+disp32]` is 7 bytes and starts the setup, which ends at the call.
+        let setup = p.register_prompt_setup;
+        let mov_end = p.register_prompt_call - setup.len() + 7;
+        let disp = i32::from_le_bytes(setup[3..7].try_into().unwrap());
+        assert_eq!(mov_end.wrapping_add_signed(disp as isize), p.prompt_mgr);
+        // `mov edx, 0B36375C2h`: the camera-cycle prompt.
+        assert_eq!(u32::from_le_bytes(setup[8..12].try_into().unwrap()), 0xB363_75C2);
+        for f in [
+            p.view_state_pre_toggle_target,
+            p.register_prompt_target,
+            p.cam_postfx_start_target,
+            p.prompt_fired,
+            p.set_view_mode,
+            p.get_pref_dist,
+            p.apply_dist_mode,
+            p.update_presets,
+        ] {
+            assert!(p.entries.iter().any(|e| e.rva == f && e.bytes.len() >= 5), "{f:#x} compared");
+        }
+    }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.
@@ -2040,5 +2347,31 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// The density getters: five distinct functions, each entry whole
+    /// instructions a detour may move (five bytes or more, the leaves'
+    /// `vmovss xmm0, [rip+disp32]` with its displacement marked, the
+    /// desired scale's `sub rsp, 48h` with none).
+    #[test]
+    fn the_population_getters_are_five_functions_with_movable_entries() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.population)
+            .expect("the build's entry");
+        let all: Vec<(&str, Function)> = p.crowd().into_iter().chain(p.traffic()).collect();
+        assert_eq!(all.len(), 5);
+        for (i, (name, f)) in all.iter().enumerate() {
+            assert!(f.entry.len() >= 5, "{name}");
+            assert!(all[..i].iter().all(|(_, g)| g.rva != f.rva), "{name}: twice");
+            for &at in f.rip_relative {
+                assert!(at + 4 <= f.entry.len(), "{name}");
+            }
+        }
+        for (name, f) in all.iter().skip(1) {
+            assert_eq!(f.entry[..4], [0xC5, 0xFA, 0x10, 0x05], "{name}: vmovss xmm0, [rip+disp32]");
+            assert_eq!(f.rip_relative, [4], "{name}");
+        }
+        assert_eq!(p.ped_desired_scale.entry[..4], [0x48, 0x83, 0xEC, 0x48], "sub rsp, 48h");
+        assert!(p.ped_desired_scale.rip_relative.is_empty());
     }
 }

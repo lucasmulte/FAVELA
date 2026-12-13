@@ -28,11 +28,18 @@ pub enum Target {
     /// A field of the title's settings block, at this offset.
     Field { at: usize, kind: Kind },
     /// The render size while an upscaler of ours answers the title's, as
-    /// a part of the output size (`apps/larp` `fsr_render_size`).
+    /// a part of the output size (`apps/larp` `fsr_render_size`); with the
+    /// title's own, native (1.0) renders at the output's size with its own
+    /// temporal anti-aliasing, any other leaves its 2/3 (`apps/larp`
+    /// `own_scale`). Native is Series X only (`larp_gpu::dlss`).
     UpscalerScale,
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// FAVELA: NVIDIA Reflex 2 Frame Warp (`larp_gpu::framewarp`), experimental:
+    /// 0 off, 1 on. Never with frame generation; needs Reflex and NVIDIA's
+    /// component.
+    FrameWarp,
     /// AMD's low latency mode, Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1
     /// on. With Reflex also on, one of the two runs, by the card
     /// (`larp_gpu::antilag::choose`).
@@ -80,6 +87,23 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// FAVELA: the title's own first-person view (`larp_hle::firstperson`,
+    /// from larpcity/larp PR #2767): 0 off, 1 on. Off by default; while off
+    /// nothing of it acts.
+    FirstPerson,
+    /// FAVELA: the crowd's density (`larp_hle::population`, from
+    /// larpcity/larp PR #2563): a multiplier of the title's own people's
+    /// density getters, 0 to 1.5; 1 (100%, the default) is the title's own,
+    /// and then nothing is placed in its code.
+    CrowdDensity,
+    /// FAVELA: the traffic's density (`larp_hle::population`): a multiplier
+    /// of the title's road and parked vehicles' density getters, as
+    /// [`Target::CrowdDensity`].
+    TrafficDensity,
+    /// FAVELA: a gameplay mechanic of the F10 tab Mecânicas
+    /// (`larp_hle::mechanics`): what it sets and how, by [`Mechanic`].
+    /// Off (the game's own) by default; while so nothing of it acts.
+    Mechanic(Mechanic),
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -113,6 +137,7 @@ impl Target {
             Target::Ambient => Some("1.3"),
             Target::DisplayMode => Some("the launcher's, else fullscreen"),
             Target::Reflex => Some("on"),
+            Target::FrameWarp => Some("off"),
             Target::AntiLag => Some("off"),
             Target::AntiLagMaxFps => Some("off"),
             Target::FrameGeneration => Some("off"),
@@ -121,6 +146,11 @@ impl Target {
             Target::FrameGenerationBackend => Some("ngx"),
             Target::NeuralRendering => Some("off"),
             Target::TextureDetail => Some("full"),
+            Target::FirstPerson => Some("off"),
+            Target::CrowdDensity | Target::TrafficDensity => Some(DENSITY_DEFAULT),
+            Target::Mechanic(Mechanic::Fov(_)) => Some("game"),
+            Target::Mechanic(Mechanic::VehicleAutoCenter) => Some("on"),
+            Target::Mechanic(Mechanic::NoLetterbox) => Some("off"),
             Target::Language => Some("English"),
             Target::FpsCounter => Some("small"),
             Target::Console => Some("series-x"),
@@ -135,6 +165,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::AntiLag
             | Target::AntiLagMaxFps
             | Target::Upscaler
@@ -148,12 +179,53 @@ impl Target {
             | Target::FrameGenerationBackend
             | Target::NeuralRendering
             | Target::TextureDetail
+            | Target::FirstPerson
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::Mechanic(_)
             | Target::FpsCounter
             | Target::Console
             | Target::HostRt
             | Target::Language => false,
         }
     }
+}
+
+/// FAVELA: the gameplay mechanics of the F10 tab Mecânicas (`larp_hle::mechanics`), each one of
+/// the layer's own options ([`Target::Mechanic`]). A new one is a variant here, its row in
+/// [`SETTINGS`] and its place in `larp_hle::mechanics`; [`is_mechanic`] puts its row in the tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mechanic {
+    /// The gameplay camera's field of view in one view (`larp_hle::mechanics::fov`, ported from
+    /// larpcity/larp): the horizontal degrees at 16:9 the game's normal view in it becomes; the
+    /// game's own by default.
+    Fov(FovView),
+    /// The vehicle camera's auto-center (`larp_hle::mechanics::autocenter`, ported from
+    /// larpcity/larp #134 and #153): 0 on (the game's), 1 auto (held for a moment after the camera
+    /// was turned), 2 off (held where the player left it while in a vehicle).
+    VehicleAutoCenter,
+    /// The cinema bars of cutscenes and the idle camera (`larp_hle::mechanics::letterbox`, from
+    /// skuza-oss/vodka #340): 0 kept (the game's), 1 removed. A code patch made once, at start.
+    NoLetterbox,
+}
+
+/// FAVELA: the gameplay views that each have a field of view of their own (larpcity/larp
+/// `larp_game::settings::FovView`, PsyX84 #3929).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FovView {
+    ThirdOnFoot,
+    ThirdVehicle,
+    FirstOnFoot,
+    FirstVehicle,
+}
+
+/// FAVELA: whether the option of `key` is one of the F10 tab Mecânicas: the first-person view
+/// and every [`Target::Mechanic`].
+pub fn is_mechanic(key: &str) -> bool {
+    SETTINGS
+        .iter()
+        .find(|s| s.key == key)
+        .is_some_and(|s| matches!(s.target, Target::FirstPerson | Target::Mechanic(_)))
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -237,6 +309,23 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// FAVELA: the crowd's and the traffic's density, as a part of the title's
+/// own (larpcity/larp PR #2563's steps).
+pub const DENSITY: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+/// The title's own density: [`DENSITY`]'s 100%.
+pub const DENSITY_DEFAULT: &str = "100%";
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -263,6 +352,59 @@ pub const HOST_RT_KEY: &str = "host_rt";
 /// The keys of AMD's Anti-Lag 2 and of its frame limit (the launcher
 /// writes them: `anti_lag = on`, `anti_lag_max_fps = 60`).
 pub const ANTI_LAG_KEY: &str = "anti_lag";
+
+/// FAVELA: the key of the title's own first-person view (`first_person = off|on`, off by default;
+/// `LARP_FIRST_PERSON` wins over the file).
+pub const FIRST_PERSON_KEY: &str = "first_person";
+
+/// FAVELA: the keys of the crowd's and the traffic's density
+/// (`crowd_density = 50%`; `LARP_CROWD_DENSITY` and `LARP_TRAFFIC_DENSITY`
+/// win over the file).
+pub const CROWD_DENSITY_KEY: &str = "crowd_density";
+pub const TRAFFIC_DENSITY_KEY: &str = "traffic_density";
+/// FAVELA: the keys of the four fields of view (`fov_* = default|80..120`, the game's own by
+/// default; `LARP_FOV_*` wins over the file), of the vehicle camera's auto-center
+/// (`vehicle_auto_center = default|on|auto|off`) and of the cinema bars (`no_letterbox = off|on`).
+pub const FOV_THIRD_ON_FOOT_KEY: &str = "fov_third_on_foot";
+pub const FOV_THIRD_VEHICLE_KEY: &str = "fov_third_vehicle";
+pub const FOV_FIRST_ON_FOOT_KEY: &str = "fov_first_on_foot";
+pub const FOV_FIRST_VEHICLE_KEY: &str = "fov_first_vehicle";
+pub const VEHICLE_AUTO_CENTER_KEY: &str = "vehicle_auto_center";
+pub const NO_LETTERBOX_KEY: &str = "no_letterbox";
+
+/// FAVELA: why the cinema bars' option waits for the next start: its patch of the game's code is
+/// made before the game runs, once (game code is not rewritten while it runs).
+pub const NO_LETTERBOX_WHEN: When = When::Start("the game's code is changed before it runs, once, at start");
+
+/// Horizontal degrees at 16:9 (larpcity/larp's choices); the default, the game's own (about 79
+/// on foot in third person), is the narrowest: a choice never narrows the game's view.
+const FOV: &[Choice] = &[
+    c("80", 80.0),
+    c("85", 85.0),
+    c("90", 90.0),
+    c("95", 95.0),
+    c("100", 100.0),
+    c("105", 105.0),
+    c("110", 110.0),
+    c("115", 115.0),
+    c("120", 120.0),
+];
+
+const fn fov(key: &'static str, label: &'static str, about: &'static str, view: FovView, env: &'static str) -> Setting {
+    Setting {
+        key,
+        page: Page::Picture,
+        label,
+        about,
+        target: Target::Mechanic(Mechanic::Fov(view)),
+        choices: FOV,
+        when: When::Now,
+        env: Some(env),
+    }
+}
+
+/// FAVELA: the key of Frame Warp (`frame_warp = off|on`).
+pub const FRAME_WARP_KEY: &str = "frame_warp";
 pub const ANTI_LAG_MAX_FPS_KEY: &str = "anti_lag_max_fps";
 
 /// FAVELA: the key of the display mode (`larp_gpu::display_mode`), and the key of the switch it
@@ -278,6 +420,12 @@ pub const FRAME_GENERATION_TARGET_KEY: &str = "frame_generation_target";
 /// and why it waits for the next start.
 pub const FRAME_GENERATION_BACKEND_KEY: &str = "frame_generation_backend";
 pub const FRAME_GENERATION_BACKEND_WHEN: &str = "Streamline is loaded before the device is made, once, at start";
+
+/// Why `reflection_quality` waits for the next start instead of the title's frame reset:
+/// a crash (0x80000003) was reported after changing reflections during play. Ported from
+/// vodka v0.7.0 (commit ad61e457, vodka issue #931), GPL-3.0: the choice is written at once
+/// and the title takes it at the next start.
+pub const REFLECTION_QUALITY_WHEN: &str = "a crash was reported after changing reflections during play";
 
 /// When `rt_local_shadows` reaches the picture once its programs translate (larpcity
 /// f6ce6b9): not at once, though the title takes the value while it runs. Its row keeps
@@ -366,6 +514,84 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: FIRST_PERSON_KEY,
+        page: Page::Picture,
+        label: "First-person view",
+        about: "The game's own first-person camera, on foot and driving. Cutscenes and scripted cameras keep theirs and come back to first person by themselves. While on, the game's own First/Third person prompt (from the next start) switches the view for the session only. Off by default; off, nothing of it acts. Game build 1.0.2.1 only.",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON"),
+    },
+    fov(
+        FOV_THIRD_ON_FOOT_KEY,
+        "FOV: third person, on foot",
+        "Width of the view behind the character on foot, in horizontal degrees at 16:9. Default: the game's own. Cutscenes, scripted cameras and a weapon's scope keep theirs; aiming is widened less. Game build 1.0.2.1 only.",
+        FovView::ThirdOnFoot,
+        "LARP_FOV_THIRD_ON_FOOT",
+    ),
+    fov(
+        FOV_THIRD_VEHICLE_KEY,
+        "FOV: third person, vehicle",
+        "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default: the game's own. Game build 1.0.2.1 only.",
+        FovView::ThirdVehicle,
+        "LARP_FOV_THIRD_VEHICLE",
+    ),
+    fov(
+        FOV_FIRST_ON_FOOT_KEY,
+        "FOV: first person, on foot",
+        "Width of the first-person view on foot (the First-person view row), in horizontal degrees at 16:9. Default: the game's own. Game build 1.0.2.1 only.",
+        FovView::FirstOnFoot,
+        "LARP_FOV_FIRST_ON_FOOT",
+    ),
+    fov(
+        FOV_FIRST_VEHICLE_KEY,
+        "FOV: first person, vehicle",
+        "Width of the first-person view in a vehicle, in horizontal degrees at 16:9; getting in or out goes evenly from it to the on-foot one. Default: the game's own. Game build 1.0.2.1 only.",
+        FovView::FirstVehicle,
+        "LARP_FOV_FIRST_VEHICLE",
+    ),
+    Setting {
+        key: VEHICLE_AUTO_CENTER_KEY,
+        page: Page::Picture,
+        label: "Vehicle camera auto-center",
+        about: "Whether the camera swings back behind the vehicle by itself. On: the game's own. Auto: it waits while you turn it (mouse or right stick) and swings back 1.5 s after you let go. Off: it stays where you left it while you are in a vehicle. Game build 1.0.2.1 only.",
+        target: Target::Mechanic(Mechanic::VehicleAutoCenter),
+        choices: &[c("on", 0.0), c("auto", 1.0), c("off", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTER"),
+    },
+    Setting {
+        key: NO_LETTERBOX_KEY,
+        page: Page::Picture,
+        label: "No cinema bars",
+        about: "Removes the black bars of cutscenes and of the idle camera: the scene that was behind them shows, not stretched. The intro's title cards are a movie with the bars in it and keep them. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::Mechanic(Mechanic::NoLetterbox),
+        choices: SWITCH,
+        when: NO_LETTERBOX_WHEN,
+        env: Some("LARP_NO_LETTERBOX"),
+    },
+    Setting {
+        key: CROWD_DENSITY_KEY,
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "How many people the game puts in the streets, as a part of its own: fewer cost less of the processor in busy places. At 100% (the default) it is the game's own and nothing of it acts. From another value at the start, it changes while you play. Game build 1.0.2.1 only.",
+        target: Target::CrowdDensity,
+        choices: DENSITY,
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: TRAFFIC_DENSITY_KEY,
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "How many cars the game puts on the roads and parks, as a part of its own: fewer cost less of the processor. At 100% (the default) it is the game's own and nothing of it acts. From another value at the start, it changes while you play. Game build 1.0.2.1 only.",
+        target: Target::TrafficDensity,
+        choices: DENSITY,
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
+    },
+    Setting {
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
@@ -409,7 +635,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own (off), which renders at two thirds of the output size, or at all of it with the mode Native (the game's TAA, no AI).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Reset,
@@ -419,7 +645,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size, each side as a part of the output's: native 1.0 (with the upscaler off the game's own TAA, under DLSS DLAA, under FSR Native AA; Series X only, needs the most VRAM), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. With the upscaler off only Native changes the game's two thirds.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -609,6 +835,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_REFLEX"),
     },
     Setting {
+        key: FRAME_WARP_KEY,
+        page: Page::Picture,
+        label: "Reflex 2 (Frame Warp, experimental)",
+        about: "Experimental. At each present the picture is turned to where the newest mouse motion has moved the camera since the frame read its input, the interface kept as it is (native mouse camera only). Does not work with frame generation (it stays off while frame generation is on). Needs NVIDIA Reflex on, an NVIDIA card and NVIDIA's component (nvngx_latewarp.dll): where it is missing the driver is asked to download it, used at a later start. Only copies signed by NVIDIA are loaded.",
+        target: Target::FrameWarp,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP"),
+    },
+    Setting {
         key: ANTI_LAG_KEY,
         page: Page::Picture,
         label: "AMD Anti-Lag 2",
@@ -755,7 +991,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start(REFLECTION_QUALITY_WHEN)),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
@@ -843,8 +1079,56 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 #[cfg(test)]
+mod mechanics_tests {
+    use super::{FovView, Mechanic, SETTINGS, Target, When, is_mechanic};
+
+    #[test]
+    fn the_mechanics_tab_has_the_first_person_view_and_every_mechanic_off_by_default() {
+        let keys: Vec<&str> = SETTINGS.iter().filter(|s| is_mechanic(s.key)).map(|s| s.key).collect();
+        assert_eq!(
+            keys,
+            [
+                "first_person",
+                "fov_third_on_foot",
+                "fov_third_vehicle",
+                "fov_first_on_foot",
+                "fov_first_vehicle",
+                "vehicle_auto_center",
+                "no_letterbox"
+            ]
+        );
+        assert!(!is_mechanic("resolution") && !is_mechanic("no such key"));
+        for s in SETTINGS.iter().filter(|s| matches!(s.target, Target::Mechanic(_))) {
+            // The default is the game's own, a variable may fix it, and it is none of the title's block.
+            assert!(s.target.layer_default().is_some() && s.env.is_some() && !s.target.in_block(), "{}", s.key);
+        }
+        let views: Vec<_> = SETTINGS
+            .iter()
+            .filter_map(|s| match s.target {
+                Target::Mechanic(Mechanic::Fov(v)) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(views, [FovView::ThirdOnFoot, FovView::ThirdVehicle, FovView::FirstOnFoot, FovView::FirstVehicle]);
+        let bars = SETTINGS.iter().find(|s| s.key == "no_letterbox").expect("the row");
+        assert!(matches!(bars.when, When::Start(_)));
+    }
+}
+
+#[cfg(test)]
 mod when_tests {
-    use super::{HELD_WITH_RAYS_TOO, RT_LOCAL_SHADOWS_WHEN, SETTINGS, When};
+    use super::{HELD_WITH_RAYS_TOO, REFLECTION_QUALITY_WHEN, RT_LOCAL_SHADOWS_WHEN, SETTINGS, When};
+
+    #[test]
+    fn reflection_quality_waits_for_the_next_start() {
+        // vodka v0.7.0 (ad61e457, issue #931): changing reflections during play by the
+        // title's frame reset was reported to crash; the choice waits for the next start,
+        // while the other qualities keep theirs.
+        let when = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the option is there").when;
+        assert_eq!(when("reflection_quality"), When::Start(REFLECTION_QUALITY_WHEN));
+        assert_eq!(when("mirror_quality"), When::Reset);
+        assert_eq!(when("particle_quality"), When::Now);
+    }
 
     #[test]
     fn ray_traced_local_shadows_wait_for_a_start_only_once_free() {

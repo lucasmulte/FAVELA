@@ -318,3 +318,35 @@ fn masks_the_observed_word_only() {
     };
     assert!(zero_reference.holds_for(u64::MAX));
 }
+
+/// `LARP_LIST_JOIN` (M7 of `integ/BOLHAS-PLACA-PLANO-1213.md`): a value
+/// write waited for only by its own host queue stays in its list; one
+/// waited for by the other queue or by the CPU, or by no wait seen yet,
+/// cuts it.
+#[test]
+fn a_write_cuts_its_list_unless_only_its_own_queue_waits_for_it() {
+    use super::{CPU_WAITER, join_write, note_waiters};
+    let mut words = std::collections::HashMap::new();
+    let (same, other, cpu, unseen) = (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64);
+    assert!(note_waiters(&mut words, same, 8, 1 << GRAPHICS));
+    assert!(!note_waiters(&mut words, same, 8, 1 << GRAPHICS), "a waiter seen again changes nothing");
+    assert!(join_write(&words, same, 8, GRAPHICS), "waited for by the same queue only: no cut");
+    assert!(join_write(&words, same + 4, 4, GRAPHICS), "a 32-bit write into the same word");
+    assert!(!join_write(&words, same, 8, COMPUTE), "written on the other queue: cut");
+
+    note_waiters(&mut words, other, 8, 1 << GRAPHICS);
+    note_waiters(&mut words, other, 4, 1 << COMPUTE);
+    assert!(!join_write(&words, other, 8, GRAPHICS), "waited for by the other queue too: cut");
+    assert!(!join_write(&words, other, 8, COMPUTE), "waited for by the other queue too: cut");
+
+    note_waiters(&mut words, cpu, 8, 1 << COMPUTE);
+    note_waiters(&mut words, cpu, 8, CPU_WAITER);
+    assert!(!join_write(&words, cpu, 8, COMPUTE), "the CPU waits for it: cut");
+
+    assert!(!join_write(&words, unseen, 8, GRAPHICS), "no wait seen: cut");
+    // A write over two words, one of them not waited for by the same queue alone.
+    note_waiters(&mut words, unseen + 8, 8, 1 << GRAPHICS);
+    assert!(!join_write(&words, unseen, 16, GRAPHICS), "in doubt for one word: cut");
+    note_waiters(&mut words, unseen, 8, 1 << GRAPHICS);
+    assert!(join_write(&words, unseen, 16, GRAPHICS));
+}

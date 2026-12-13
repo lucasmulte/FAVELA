@@ -226,7 +226,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
-    match layout {
+    let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
@@ -244,7 +244,12 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             }
         }
         _ => (layout, access, sync),
-    }
+    };
+    // The enhanced-barrier rule the comment above states, held for the title's own scopes
+    // too: NONE only with NO_ACCESS, ALL alone. A malformed pair is widened to ALL, the
+    // conservative scope. Port of larpcity/larp#2389 (vanya890), GPL-3.0.
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) { SYNC_ALL } else { sync };
+    (layout, access, sync)
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -475,17 +480,26 @@ impl Global {
     /// single layout allows ([`LAYOUTS`]; that this is the runtime's test
     /// is read from its two refusals, DEPTH_STENCIL_WRITE to
     /// SHADER_RESOURCE and the rule for COMMON, not from the
-    /// specification). Any access before (COMMON) goes with any after
-    /// alone, and NO_ACCESS is no global barrier's.
+    /// specification). NO_ACCESS is no global barrier's. COMMON before
+    /// goes only with COMMON after; COMMON after goes with a before whose
+    /// texture accesses the COMMON layout allows (a before of a texture
+    /// written as a target, a depth or a resolve destination with COMMON
+    /// after is id 1331 too, and `Close()` fails with E_INVALIDARG: such a
+    /// pair is left to [`Read::host_access`]). Port of larpcity/larp#2911
+    /// (Jordanmuss99), GPL-3.0.
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
-        }
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
+        if before == ACCESS_COMMON {
+            return after == ACCESS_COMMON;
+        }
+        let all_textures = LAYOUTS.iter().fold(0, |all, l| all | l);
+        if after == ACCESS_COMMON {
+            return (before & all_textures) & !LAYOUTS[0] == 0;
+        }
+        let textures = (before | after) & all_textures;
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
@@ -1141,9 +1155,10 @@ pub(crate) fn sanitize_compute_texture(t: &mut Texture) {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
-    // After a title wait held back (`LARP_WAIT_MERGE=1`), in its own call:
-    // a barrier chained on it still is.
-    if merge::on() {
+    // After a title wait held back (`LARP_WAIT_MERGE=1`, or barrier calls
+    // with `LARP_BARRIER_COALESCE=1`), in its own call: a barrier chained on
+    // it still is.
+    if merge::active() {
         merge::flush(list);
     }
     list.noted_barrier();
@@ -1168,6 +1183,19 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 }
 
 pub(crate) mod merge;
+
+pub(crate) mod coalesce;
+
+/// Before the layer records work of its own on `list` inside a title call
+/// that held none yet: what is held of the title's waits and barrier calls
+/// is recorded (`LARP_WAIT_MERGE`, `LARP_BARRIER_COALESCE`,
+/// `LARP_SYNC_AFTER_COMPUTE`). Nothing when nothing may be held.
+#[inline]
+pub(crate) fn flush_held(list: &HostList) {
+    if merge::active() {
+        merge::flush(list);
+    }
+}
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
@@ -1244,9 +1272,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // `LARP_WAIT_MERGE=1`: a wait of global barriers alone is held back
         // ([`merge`]); one with texture barriers is recorded as before,
         // after what was held, in a call of its own.
+        // `LARP_BARRIER_COALESCE=1` / `LARP_SYNC_AFTER_COMPUTE=1`: the whole
+        // call is held ([`coalesce`]), but one with depth twins, recorded at
+        // once after what is held.
         let merging = merge::on();
+        let coalescing = coalesce::holds();
         let globals_only = read.textures.is_empty() && read.twins.is_empty();
-        if merging && !globals_only {
+        if (merging && !globals_only && !coalescing) || (coalescing && !read.twins.is_empty()) {
             merge::flush(list);
         }
         if !is_compute {
@@ -1254,11 +1286,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.twin_out(&read.copies[*at], twin, *sub);
             }
         }
+        // `LARP_DEEP_BARRIERS=1`: read-to-read entries left out, write waits
+        // narrowed ([`coalesce::refine_textures`]).
+        if !read.textures.is_empty() && coalesce::deep() {
+            coalesce::refine_textures(&mut read.textures);
+        }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
-            if merging && globals_only {
+            if coalescing && read.twins.is_empty() {
+                coalesce::push(list, &read.kept, &read.textures);
+            } else if merging && globals_only {
                 // (Counted as recorded when it is: `merge::put`.)
                 merge::hold(list, &read.kept);
             } else {
@@ -1312,6 +1351,8 @@ pub(crate) fn sync_wait(list: &HostList) {
         merge::hold(list, &[FULL]);
         return;
     }
+    // After the barrier calls held (`LARP_BARRIER_COALESCE`), in order.
+    flush_held(list);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
@@ -1826,5 +1867,85 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Port of larpcity/larp#2389 (vanya890), GPL-3.0.
+    #[test]
+    fn sync_none_is_kept_only_with_no_access() {
+        let cases = [
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
+            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false),
+            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
+        ];
+        for (layout, access, depth_unordered) in cases {
+            let (_, actual_access, sync) = side(layout, access, SYNC_NONE, depth_unordered);
+            assert_ne!(actual_access, ACCESS_NO_ACCESS);
+            assert_eq!(sync, SYNC_ALL);
+        }
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+        assert_eq!(side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+        // A depth texture with unordered access, left with NONE/NO_ACCESS: kept.
+        assert_eq!(side(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE, true), (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE));
+    }
+
+    /// Port of larpcity/larp#2389 (vanya890), GPL-3.0.
+    #[test]
+    fn sync_all_is_never_combined_with_other_scopes() {
+        let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
+        assert_eq!(sync, SYNC_ALL);
+        let (_, _, sync) = side(LAYOUT_COPY_DEST, ACCESS_COPY_DEST, SYNC_ALL | SYNC_COMPUTE_SHADING, false);
+        assert_eq!(sync, SYNC_ALL);
+        // A valid scope is left as it is (with COPY added for a shader read, as before).
+        let (_, access, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false);
+        assert_eq!((access, sync), (ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY));
+        // The layout a texture is made in does not move.
+        assert_eq!(made_in(LAYOUT_SHADER_RESOURCE, false), LAYOUT_GENERIC_READ);
+        assert_eq!(made_in(LAYOUT_DISPLAYED, false), LAYOUT_COMMON);
+    }
+
+    /// Port of larpcity/larp#2911 (Jordanmuss99), GPL-3.0.
+    #[test]
+    fn global_takes_rejects_non_common_layout_transitions_to_common() {
+        const ACCESS_RENDER_TARGET: u32 = 0x8;
+        const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+        const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+        let g = |access| Global { sync: [SYNC_ALL, SYNC_ALL], access };
+
+        assert!(!g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_DEPTH_STENCIL_READ, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_RENDER_TARGET, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_RESOLVE_DEST, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_COMMON, ACCESS_COPY_SOURCE]).global_takes());
+        assert!(!g([ACCESS_NO_ACCESS, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_COMMON, ACCESS_NO_ACCESS]).global_takes());
+
+        assert!(g([ACCESS_COMMON, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]).global_takes());
+        assert!(g([0x2, ACCESS_COMMON]).global_takes());
+        // Neither side COMMON: as before (one layout must allow both).
+        assert!(g([ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]).global_takes());
+        assert!(!g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE]).global_takes());
+    }
+
+    /// Port of larpcity/larp#2911 (Jordanmuss99), GPL-3.0.
+    #[test]
+    fn host_access_rewrites_depth_stencil_write_to_common_global_barrier() {
+        let mut r = Read::default();
+        r.take(Global { sync: [SYNC_DEPTH_STENCIL, SYNC_ALL], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON] });
+        r.host_access();
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert_eq!(r.any_access, 1);
     }
 }

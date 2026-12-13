@@ -70,6 +70,11 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once its bytes are known to be build 1.0.2.1 (for the read-only checks).
 static READ_BASE: AtomicUsize = AtomicUsize::new(0);
+/// FAVELA: the image for the read-only checks of a reader that is not mouse and keyboard (the
+/// gameplay mechanics, `crate::mechanics`), once [`know_image`] found the build's bytes. Apart
+/// from `READ_BASE`, which stays mouse and keyboard's: `crate::pause_sair` reads
+/// [`is_pause_menu_shown`] as unknown without it.
+static OTHER_READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
 
@@ -139,6 +144,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if dx == 0 && dy == 0 {
         return;
     }
+    // FAVELA: the camera was turned (the vehicle camera's auto-center, `auto`).
+    crate::mechanics::autocenter::note_camera_turned();
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
         let sens = mnk::mouse_sensitivity();
@@ -168,6 +175,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            // FAVELA: the radians a count turns the camera, for Frame Warp.
+            larp_gpu::framewarp::look_scale(-sens * sx, if invert_y { 1.0 } else { -1.0 } * sens * sy);
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -300,7 +309,16 @@ pub fn menu_or_paused_cause() -> Option<&'static str> {
     if base == 0 {
         return None;
     }
-    // SAFETY: `READ_BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `READ_BASE` is set only for the known build.
+    unsafe { menu_or_paused_cause_in(base) }
+}
+
+/// [`menu_or_paused_cause`] in the image at `base`.
+///
+/// # Safety
+/// `base` is the known build's image.
+unsafe fn menu_or_paused_cause_in(base: usize) -> Option<&'static str> {
+    // SAFETY: the caller's image; the RVAs lie in its `.data`.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0 {
             return Some("frontend");
@@ -619,6 +637,86 @@ pub fn vehicle_seat() -> VehicleSeat {
     seat
 }
 
+/// FAVELA: lets the read-only checks below ([`camera_in_play`], [`camera_seat`],
+/// [`player_changing_seat`]) read the image at `base` for the gameplay mechanics
+/// (`crate::mechanics`), mouse and keyboard on or off: the seat without `LARP_MNK=1` (milestone M4
+/// of the first-person plan; larpcity/larp `vehicle::know_image` for its FOV). Whether the build's
+/// bytes are there: the look function's prologue, as [`install`] compares it.
+///
+/// # Safety
+/// `base` is the mapped title image.
+pub unsafe fn know_image(base: usize) -> bool {
+    if bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) != LOOK_PULL_PROLOGUE {
+        return false;
+    }
+    OTHER_READ_BASE.store(base, Ordering::Release);
+    true
+}
+
+/// The image the camera's checks read: mouse and keyboard's, else [`know_image`]'s (0: none).
+fn camera_base() -> usize {
+    match READ_BASE.load(Ordering::Acquire) {
+        0 => OTHER_READ_BASE.load(Ordering::Acquire),
+        base => base,
+    }
+}
+
+/// FAVELA: the game is in play (no front end, pause, map, shop or modal screen, and a local
+/// player), for the gameplay mechanics; `false` before [`know_image`] or [`install`].
+pub fn camera_in_play() -> bool {
+    let base = camera_base();
+    // SAFETY: `camera_base` is set only for the known build.
+    base != 0 && unsafe { menu_or_paused_cause_in(base) }.is_none()
+}
+
+/// FAVELA: [`vehicle_seat`] for the gameplay mechanics: none out of play or before
+/// [`know_image`] or [`install`]. Not logged (the input poll's [`vehicle_seat`] says the changes).
+pub fn camera_seat() -> VehicleSeat {
+    let base = camera_base();
+    if base == 0 || !camera_in_play() {
+        return VehicleSeat::None;
+    }
+    // SAFETY: `camera_base` is set only for the known build; `LOCAL_PLAYER` lies in its `.data`.
+    unsafe { vehicle_seat_for_player(base, ((base + LOCAL_PLAYER) as *const u64).read_unaligned()) }
+}
+
+/// Set in the ped's vehicle flags from the start of getting into a vehicle until seated, and from
+/// the start of getting out until clear of it (larpcity/larp `vehicle.rs`, reqlay's branch
+/// `fix/fov-view-baselines`, cd484698 by stygia, GPL-3.0).
+const PED_CHANGING_SEAT_BIT: u32 = 0x0010_0000;
+
+/// FAVELA: whether the local player is getting into or out of a vehicle; `false` out of play or
+/// before [`know_image`] or [`install`].
+pub fn player_changing_seat() -> bool {
+    let base = camera_base();
+    if base == 0 || !camera_in_play() {
+        return false;
+    }
+    // SAFETY: the known build's local player, checked a ped, then its vehicle component, as in
+    // `vehicle_ped_is_in`.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return false;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        ped_ecs_comp(base, ped_handle, PED_COMP_VEHICLE)
+            .is_some_and(|comp| ((comp + 0x10) as *const u32).read_unaligned() & PED_CHANGING_SEAT_BIT != 0)
+    }
+}
+
+/// FAVELA: the image the camera's checks read, for `crate::mechanics::player`'s own reads of the
+/// camera directors (0: none).
+pub(crate) fn camera_image() -> usize {
+    camera_base()
+}
+
+/// FAVELA: whether the mouse does not turn the camera now (the weapon wheel,
+/// a menu or a pause, the mouse let go), for Frame Warp.
+fn look_let_go() -> bool {
+    !mnk::mouse_captured() || is_radial_wheel_active() || is_menu_or_paused()
+}
+
 /// Puts in the native mouse camera when mouse and keyboard is on and the
 /// image is build 1.0.2.1 (its hook's prologue matches).
 ///
@@ -650,6 +748,9 @@ pub unsafe fn install(base: usize) {
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    // FAVELA: Frame Warp reads the motion not taken yet, and holds while the
+    // mouse's look is let go (`larp_gpu::framewarp`).
+    larp_gpu::framewarp::set_input(mnk::pending_mouse_delta, look_let_go);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => tracing::info!(

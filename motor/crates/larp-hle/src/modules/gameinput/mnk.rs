@@ -659,7 +659,19 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     let dx = RAW_DX.swap(0, Ordering::AcqRel);
     let dy = RAW_DY.swap(0, Ordering::AcqRel);
     *latch = (block, now, dx, dy);
+    // FAVELA: the motion this tick takes, for Frame Warp (once: not the
+    // second camera's repeat above); one relaxed load while it is off.
+    larp_gpu::framewarp::mouse_taken(dx, dy);
     (dx, dy)
+}
+
+/// FAVELA: the mouse's motion no look pull has taken yet, for Frame Warp
+/// (`larp_gpu::framewarp`); none while the mouse is not captured.
+pub fn pending_mouse_delta() -> (i32, i32) {
+    if !mouse_captured() {
+        return (0, 0);
+    }
+    (RAW_DX.load(Ordering::Relaxed), RAW_DY.load(Ordering::Relaxed))
 }
 
 /// The title's window gets raw mouse input ([`register_raw_mouse`]).
@@ -773,8 +785,10 @@ pub(crate) fn on_raw_input(lparam: isize) {
     // Native camera motion bypasses the emulated pad, but must still
     // select keyboard and mouse prompts: a real move, not a desk that
     // shakes under a pad's rumble, nor one while a pad is in hand.
+    // FAVELA (12/12): motion alone not while a host pad is connected,
+    // nothing under the loading screen (`super::note_mouse_used`).
     if raw_mouse_is_the_players(&raw) {
-        super::note_used(super::Used::Keys);
+        super::note_mouse_used(raw.wheel.is_none());
     }
 }
 
@@ -782,8 +796,8 @@ pub(crate) fn on_raw_input(lparam: isize) {
 /// only whether the player took the mouse, by the same rules as while
 /// captured. The title sees the message as before.
 pub(crate) fn on_raw_input_released(lparam: isize) {
-    if read_raw_mouse(lparam).is_some_and(|raw| raw_mouse_is_the_players(&raw)) {
-        super::note_used(super::Used::Keys);
+    if let Some(raw) = read_raw_mouse(lparam).filter(raw_mouse_is_the_players) {
+        super::note_mouse_used(raw.wheel.is_none());
     }
 }
 
@@ -917,7 +931,7 @@ pub(crate) fn on_pointer_moved() {
     // which tells a mouse from injected motion; the cursor only where there
     // is no raw mouse (`LARP_NATIVE_MOUSE=0`, or it was refused).
     if !RAW_MOUSE.load(Ordering::Relaxed) && super::device::mouse_motion_counts(super::now()) {
-        super::note_used(super::Used::Keys);
+        super::note_mouse_used(true);
     }
     refresh_pointer();
 }
@@ -1003,8 +1017,9 @@ pub(crate) fn on_button(message: u32) -> bool {
     };
     if down {
         LATCHED.fetch_or(bit, Ordering::Relaxed);
-        // FAVELA: a click picks the key caps, the mouse taken or not.
-        super::note_used(super::Used::Keys);
+        // FAVELA: a click picks the key caps, the mouse taken or not (not
+        // under the loading screen: `super::note_mouse_used`).
+        super::note_mouse_used(false);
     } else {
         LATCHED.fetch_and(!bit, Ordering::Relaxed);
         SWALLOWED.fetch_and(!bit, Ordering::Relaxed);

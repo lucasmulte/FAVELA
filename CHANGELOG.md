@@ -2,6 +2,63 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.11
+
+Lançador 0.6.11 + motor **FAVELA-28** (commit 0549472, código em [`motor/`](motor/)). Quem está na 0.6.9 ou na 0.6.10 atualiza com um clique no próprio lançador.
+
+### Desempenho
+- **Cópias pela fila de cópia da placa:** as cópias que antes iam no meio da fila de desenho agora vão todas pela fila de cópia. Medido no jogo com ray tracing ligado, DLSS Qualidade e geração de quadros 2x, no mesmo lugar e com a mesma cópia do save: **40,0 ms por quadro contra 41,6 ms (−1,6 ms)**, repetido, sem mudar nenhuma opção de imagem. Quem quiser o jeito antigo: `LARP_INLINE_COPY_KB=2048`.
+
+### Abertura (preparação dos shaders)
+- **Abertura completa:** na primeira vez, a telinha de preparação cobre as **duas levas** de shaders do jogo e só entrega o jogo quando não sobra nada para preparar; antes, a segunda leva aparecia como uns 14 s de tela preta. Provado no jogo com o cache vazio: parte 1 e parte 2 inteiras na telinha e entrega sem tela preta; com o cache pronto, uma parte só, de poucos segundos.
+- Tempo restante mais honesto (só desce, salvo um atraso real), avisos na telinha (shader grande, pouca memória, bateria), progresso no botão da barra de tarefas e o PC não dorme enquanto prepara. Esc curto minimiza a telinha.
+- Um erro ao preparar um shader não trava mais a abertura: o shader é dado como perdido e a preparação segue.
+
+### Imagem
+- **Árvores e arbustos corrigidos:** na troca de nível de detalhe o jogo mistura dois modelos; enquanto a variante certa era preparada, os dois apareciam inteiros e as árvores pareciam ganhar e perder folhas. Agora aparece um de cada vez (`LARP_QUAD_CUT`, ligado). Confirmado no jogo pelo usuário.
+- Com a memória de shaders da NVIDIA maior que a padrão, o motor guarda mais shaders já desenhados, e objetos não aparecem tarde a cada início.
+- **Trava da distância de detalhe:** o jogo regravava a distância de detalhe do mundo para 1,0 algum tempo depois de começar, então o Ultra (4) e o Baixo (0,25) só valiam no começo. Agora o valor da predefinição é mantido. Acima de 1,0 ele é limitado pela memória da placa (menos de 10 GB: 1,0; menos de 15 GB: 2,0), porque 4 passava do orçamento de uma placa de 8 GB. `LARP_LOD_HOLD=0` desliga a trava.
+- **Nativo de verdade, separado do DLAA:** "Nativo" agora é a imagem em 100% com o TAA do próprio jogo, sem IA (antes, com o upscaler desligado, o jogo desenhava em 2/3 da tela). **DLAA** (NVIDIA, 100%) e **FSR Native AA** (AMD, 100%) são escolhas à parte. No gráfico do Series S o nativo vira Qualidade, porque o jogo não aceita desenhar no tamanho da tela ali.
+- **Reflex 2 (Frame Warp), experimental e desligado por padrão:** o motor pede o componente da NVIDIA ao próprio driver (nada dele vem no instalador) e confere a assinatura da NVIDIA antes de usar. Não funciona junto com a geração de quadros.
+- **Predefinições para PC fraco:** **Mínimo · Xbox One** (abaixo do Baixo · Series S) e **Xbox 360** (o mínimo do mínimo: saída 1280x720, upscaler em Ultra Desempenho, sem geração de quadros, 30 fps). A linha **Console** ganhou Xbox One e Xbox 360 e anda junto com a predefinição. Em placa de pouca memória, o motor usa blocos de memória menores.
+- **Densidade de pedestres e de trânsito** (F10 > Geometria, de 0% a 150%; 100% é o do jogo).
+- Reflexos: trocar a qualidade avisa que vale na próxima partida (trocar no meio podia derrubar o jogo).
+- Ultrawide, nativo e 4K: a luz indireta não deixa mais um pedaço da tela com imagem velha.
+
+### Mecânicas (nova aba no F10)
+- **Primeira pessoa** (também em Configurações > Tela > Motor FAVELA, no menu do jogo), desligada por padrão.
+- **Campo de visão** em quatro linhas: terceira e primeira pessoa, a pé e no veículo.
+- **Câmera do veículo volta ao centro:** ligada, desligada ou automática.
+- **Sem barras de cinema** (vale a partir do próximo início).
+- Tudo desligado (o do jogo) por padrão, e só age na versão do jogo que o motor conhece: se algo não confere, a opção diz e não mexe em nada.
+
+### Controles
+- **DualSense:** as dicas do jogo mostram os botões do PlayStation (antes podiam mostrar teclas do teclado), e o **alto-falante** do controle volta a tocar pelo Bluetooth (o rádio da polícia).
+- **Ligações no alto-falante do DualSense:** as ligações do celular do jogo também tocam no controle, como no PS5 (a TV continua com o som). O canal foi achado no jogo, durante uma ligação.
+- Teclado e mouse: toques rápidos não se perdem mais quando o jogo engasga.
+
+### Lançador
+- Backup na nuvem mais confiável: restaurar pode ser cancelado, desfaz por partes se falhar e mostra mensagens claras.
+- **Códigos de convite** na aba Online (o serviço ainda não está no ar: por enquanto a aba avisa que ele não está configurado).
+- Conquistas sem nome no catálogo aparecem como "Conquista do jogo nº N"; textos do HDR atualizados.
+- Menu do jogo: a aba **Gráficos** própria existe no motor, mas fica **desligada** nesta versão (experimental).
+
+### Estabilidade
+- Cerca de 30 portes do larpcity/larp (estabilidade do ray tracing, memória da placa, cópias de texturas, Streamline e espera dos compiladores). No teste parado eles não mudam o tempo do quadro; servem para menos travadas e quedas. Créditos em [CREDITOS.md](CREDITOS.md).
+- Mais portes do larpcity/larp e do vodka: limite de cada construção de estrutura de ray tracing pelo espaço que o jogo deu (evita perder a placa), amostradores de reserva que não são mais apagados, cache de pipelines no disco sem cópia extra e com fila limitada. Créditos em [CREDITOS.md](CREDITOS.md).
+- Chaves novas, todas **desligadas** por padrão, para testes A/B: agrupar barreiras, juntar escritas pequenas no heap, testes do halo da geração de quadros e outras. Desligadas, o motor faz o mesmo de antes.
+
+### Pendentes conhecidos
+- **Halo da geração de quadros:** um contorno/rastro fino em volta do personagem com a geração de quadros da NVIDIA. As chaves de teste já estão no motor, mas ainda não resolveram.
+- **Sombra em degraus:** a borda da sombra do sol aparece em degraus. É um defeito antigo, ainda sem correção.
+
+### Testes
+- O motor passou nos testes automáticos (1.189 testes). O motor desta versão foi aberto no jogo fora do instalador: a abertura completa foi provada numa rodada com o cache vazio, e o usuário jogou com ele (árvores corrigidas, controle funcionando; foi nesse teste que se achou o canal da ligação, e a ligação no controle com o padrão novo ainda não foi ouvida por ele). **O instalador em si não foi aberto no jogo.** Continuam sem ser vistos em jogo: Reflex 2, Nativo de verdade, Xbox 360 / Mínimo, aba Mecânicas, densidade e os códigos de convite.
+
+## 0.6.10
+
+Lançador 0.6.10 + motor FAVELA-26 (versão de teste). Botões "?" com explicações nas opções (FSR, geração de quadros, qualidade, modo de tela), ajuda das opções avançadas e traduções.
+
 ## 0.6.9
 
 Lançador 0.6.9 + motor FAVELA-26. Quem está na 0.6.8 atualiza com um clique no próprio lançador.

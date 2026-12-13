@@ -75,6 +75,13 @@
 //! `pause_menu`'s fields at the first opening, and the movies the UI asks
 //! for after each of the first openings.
 //!
+//! `LARP_PAUSE_SAIR_ARVORE=1` (12/12): the list is NOT made through
+//! `tab_register` (the run of 10/12 saw only the Settings bar's eight calls)
+//! and its names' keys are nowhere in the executable: it is the title's
+//! data. This reads, at two openings, where the list keeps its entries
+//! (see "the list's widgets (probe 5)" below), for a copy of an entry under
+//! Configurações to be made there next.
+//!
 //! Not known from here (the title was not run to write this): whether the
 //! list goes through `tab_register` at all; whether a seventh entry shows
 //! (the movie may have room for six); what choosing an entry sends (whether a
@@ -497,6 +504,7 @@ pub(crate) fn texts_watched() -> bool {
 pub(crate) unsafe fn text_seen(table: usize, key: u32, empty_if_missing: u8, found: *const u8) {
     // SAFETY: the caller's.
     let Some((which, text)) = (unsafe { label_of(found) }) else { return };
+    tree_seen(which, table, key);
     let new = which == SETTINGS && learn_into(&LEARNED, key);
     if which == SETTINGS && !new && !known_in(&LEARNED, key) {
         static FULL: AtomicBool = AtomicBool::new(false);
@@ -1309,6 +1317,314 @@ pub unsafe fn install(base: usize) {
     }
 }
 
+// ------------------------------------------- the list's widgets (probe 5, 12/12)
+
+// What the reading of 12/12/2026 found (the image, build 1.0.2.1): the
+// list's six names are texts whose keys (Mapa 0x8860e613 ... Configurações
+// 0x2226fb22) are nowhere in the executable, and no list of them goes
+// through `tab_register` (the run of 10/12: only the Settings bar's eight
+// calls). The list is made from the title's data (its archives, RPF9), each
+// name a text object (`UIText`: its key at +0x198, the table it hands the
+// lookup at +0x1a0), and `pause_menu`'s fourteen flags (+0x23ad2d0 ..
+// +0x23ad390) say which entries and pages show (its +0xc is the exit item
+// of the Jogo page, `crate::exit_item`). An entry of ours under
+// Configurações is then a copy of an entry the list holds, made where the
+// list keeps its entries: that place is what this probe finds, read only.
+//
+// `LARP_PAUSE_SAIR_ARVORE=1` (off unless given; with `LARP_PAUSE_SAIR` not
+// 0): at the first two openings of the pause menu, once the six names were
+// asked for, the log gets each name's text object (its address and table
+// of functions); the 0x240 bytes of Configurações's; the objects and blocks
+// reachable from each name by the pointers in their first 0x200 bytes,
+// three steps deep, and those reached from three names or more (the
+// list's widget, its array of entries: by the steps from Configurações);
+// and the words near the six objects that point at them (the list's array
+// of entries, should no pointer lead up). Nothing is written, every read is
+// of committed readable pages asked first.
+
+/// `LARP_PAUSE_SAIR_ARVORE=1`.
+fn tree_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_PAUSE_SAIR_ARVORE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A text object hands the lookup its table at this offset, and keeps its
+/// key at this one (`UIText::GetLocalizedText`, +0xb85690: `mov edx,
+/// [rcx+198h]; ... add rcx, 1a0h`; compared by `menu_jogo::text`).
+const TEXT_TABLE: usize = 0x1a0;
+const TEXT_KEY: usize = 0x198;
+/// The most dumps (openings).
+const TREES_MOST: u32 = 2;
+/// How deep, how many bytes of each, how many pointers of each and how
+/// many places in all from one name the walk goes.
+const TREE_DEPTH: u8 = 3;
+const TREE_WINDOW: usize = 0x200;
+const TREE_CHILDREN: usize = 32;
+const TREE_NODES: usize = 1500;
+/// How far around the six objects the words that point at them are looked
+/// for.
+const TREE_AROUND: usize = 0x20_0000;
+
+/// The names' text objects seen at an opening (0: none), and at which.
+static ENTRY_AT: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+static ENTRY_OPENING: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static TREES: AtomicU32 = AtomicU32::new(0);
+static TREE_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// The text object of the list's name `which` handed the lookup `table`
+/// for `key` (from [`text_seen`]): kept, and when Configurações's comes
+/// with the five others of the same opening, the dump.
+fn tree_seen(which: usize, table: usize, key: u32) {
+    if !tree_asked() || which >= 6 {
+        return;
+    }
+    let object = table.wrapping_sub(TEXT_TABLE);
+    // (Only a text object whose key is the one asked for: the same name has
+    // other askers, a page's title for one.)
+    let keyed = pointer_ok(object as u64) && copy_of(object + TEXT_KEY, 4).is_some_and(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) == key);
+    if !keyed {
+        return;
+    }
+    let opening = OPENINGS.load(Ordering::Relaxed);
+    ENTRY_AT[which].store(object, Ordering::Relaxed);
+    ENTRY_OPENING[which].store(opening, Ordering::Relaxed);
+    if which != SETTINGS || opening == 0 || ENTRY_OPENING.iter().any(|o| o.load(Ordering::Relaxed) != opening) {
+        return;
+    }
+    if TREE_LAST.swap(opening, Ordering::Relaxed) == opening || TREES.fetch_add(1, Ordering::Relaxed) >= TREES_MOST {
+        return;
+    }
+    let objects: [usize; 6] = std::array::from_fn(|i| ENTRY_AT[i].load(Ordering::Relaxed));
+    tree_dump(opening, &objects);
+}
+
+/// The readable regions met, by page: the end of the region and whether it
+/// can be read (asked once each).
+struct Regions(std::collections::HashMap<usize, (usize, bool)>);
+
+impl Regions {
+    fn new() -> Regions {
+        Regions(std::collections::HashMap::new())
+    }
+
+    /// How many bytes from `at` can be read, up to `len` (0: none).
+    fn readable(&mut self, at: usize, len: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut here = at;
+        let end = at.saturating_add(len);
+        while here < end {
+            let page = here >> 12;
+            let (region_end, ok) = match self.0.get(&page) {
+                Some(found) => *found,
+                None => {
+                    // SAFETY: plain data filled in by the query.
+                    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    // SAFETY: a valid out pointer of the right size.
+                    let found = if unsafe { VirtualQuery(here as *const _, &mut info, std::mem::size_of_val(&info)) } == 0 {
+                        (here.saturating_add(1), false)
+                    } else {
+                        ((info.BaseAddress as usize).saturating_add(info.RegionSize), info.State == MEM_COMMIT && readable_protect(info.Protect))
+                    };
+                    self.0.insert(page, found);
+                    found
+                }
+            };
+            if !ok || region_end <= here {
+                break;
+            }
+            here = region_end;
+        }
+        here.min(end) - at
+    }
+
+    /// The word at `at`, if it can be read.
+    fn word(&mut self, at: usize) -> Option<u64> {
+        // SAFETY: committed readable pages, just asked.
+        (self.readable(at, 8) == 8).then(|| unsafe { (at as *const u64).read_unaligned() })
+    }
+}
+
+/// What the walk knows of a place: from which names it was reached (a bit
+/// each), in how many steps, and from where (the place and the offset of
+/// the pointer there).
+#[derive(Clone, Copy, Default)]
+struct Reached {
+    from: u8,
+    depth: [u8; 6],
+    via: [(usize, u16); 6],
+}
+
+/// Whether `value` is a place the walk goes to: a pointer outside the image
+/// to a readable word that is a pointer into the image (an object's table
+/// of functions) or a pointer to a readable word (an array, a link).
+fn walkable(regions: &mut Regions, value: u64, base: usize, size: usize) -> bool {
+    if !pointer_ok(value) || rva_in(value as usize, base, size).is_some() {
+        return false;
+    }
+    match regions.word(value as usize) {
+        Some(first) => rva_in(first as usize, base, size).is_some() || (pointer_ok(first) && regions.readable(first as usize, 8) == 8),
+        None => false,
+    }
+}
+
+fn rva_in(addr: usize, base: usize, size: usize) -> Option<usize> {
+    (base != 0 && addr >= base && addr - base < size).then(|| addr - base)
+}
+
+/// The walk from the six text objects (see the section's head).
+fn walk(objects: &[usize; 6], base: usize, size: usize, regions: &mut Regions) -> std::collections::HashMap<usize, Reached> {
+    let mut places: std::collections::HashMap<usize, Reached> = std::collections::HashMap::new();
+    for (i, &start) in objects.iter().enumerate() {
+        let mut queue = std::collections::VecDeque::from([(start, 0u8)]);
+        let mut seen = std::collections::HashSet::from([start]);
+        let entry = places.entry(start).or_default();
+        entry.from |= 1 << i;
+        while let Some((at, depth)) = queue.pop_front() {
+            if depth >= TREE_DEPTH || seen.len() >= TREE_NODES {
+                continue;
+            }
+            let n = regions.readable(at, TREE_WINDOW) & !7;
+            let mut children = 0;
+            for off in (0..n).step_by(8) {
+                if children >= TREE_CHILDREN || seen.len() >= TREE_NODES {
+                    break;
+                }
+                // SAFETY: readable, just asked.
+                let value = unsafe { ((at + off) as *const u64).read_unaligned() };
+                if value as usize == at || !walkable(regions, value, base, size) {
+                    continue;
+                }
+                children += 1;
+                let to = value as usize;
+                if seen.insert(to) {
+                    let place = places.entry(to).or_default();
+                    if place.from & (1 << i) == 0 {
+                        place.from |= 1 << i;
+                        place.depth[i] = depth + 1;
+                        place.via[i] = (at, off as u16);
+                    }
+                    queue.push_back((to, depth + 1));
+                }
+            }
+        }
+    }
+    places
+}
+
+/// The steps from name `i`'s object to `to`, as `+offset` hops (the walk's
+/// first way there).
+fn path(places: &std::collections::HashMap<usize, Reached>, i: usize, to: usize) -> String {
+    let mut hops = Vec::new();
+    let mut here = to;
+    while let Some(place) = places.get(&here) {
+        if place.from & (1 << i) == 0 || place.depth[i] == 0 || hops.len() > usize::from(TREE_DEPTH) {
+            break;
+        }
+        let (from, off) = place.via[i];
+        hops.push(format!("[+{off:#x}]"));
+        here = from;
+    }
+    hops.reverse();
+    hops.concat()
+}
+
+/// What a place is, for the log: an object (its table of functions' RVA)
+/// or a block.
+fn kind_of(regions: &mut Regions, at: usize, base: usize, size: usize) -> String {
+    match regions.word(at) {
+        Some(first) => match rva_in(first as usize, base, size) {
+            Some(rva) => format!("object, table +{rva:#x}"),
+            None => format!("block, first word {first:#x}"),
+        },
+        None => "not readable".to_owned(),
+    }
+}
+
+/// The words within [`TREE_AROUND`] of the six objects that hold one of
+/// their addresses: (where, which name).
+fn pointing_at(objects: &[usize; 6], regions: &mut Regions) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = objects.iter().map(|&o| (o.saturating_sub(TREE_AROUND) & !0xfff, o.saturating_add(TREE_AROUND))).collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in spans {
+        match merged.last_mut() {
+            Some((_, end)) if from <= *end => *end = (*end).max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    let mut hits = Vec::new();
+    for (from, to) in merged {
+        let mut here = from;
+        while here < to && hits.len() < 64 {
+            let n = regions.readable(here, to - here) & !7;
+            if n == 0 {
+                here = (here | 0xfff) + 1;
+                continue;
+            }
+            // SAFETY: readable, just asked.
+            let words = unsafe { std::slice::from_raw_parts(here as *const u64, n / 8) };
+            for (k, &w) in words.iter().enumerate() {
+                if let Some(which) = objects.iter().position(|&o| o as u64 == w) {
+                    hits.push((here + 8 * k, which));
+                    if hits.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            here += n;
+        }
+    }
+    hits
+}
+
+/// The dump of one opening (see the section's head).
+fn tree_dump(opening: u64, objects: &[usize; 6]) {
+    let (base, size) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
+    let started = std::time::Instant::now();
+    let mut regions = Regions::new();
+    // (The words that point at the six first, before anything of ours holds
+    // their addresses: the walk's places and sets and the copy below are
+    // allocations that may lie near them, and dropped they still hold them,
+    // so read later they could fill the 64 hits ahead of the list's own.)
+    let hits = pointing_at(objects, &mut regions);
+    let names: String = objects
+        .iter()
+        .enumerate()
+        .map(|(i, &o)| format!("\n  {}: {o:#x} ({})", WHICH[i], kind_of(&mut regions, o, base, size)))
+        .collect();
+    tracing::info!(opening, "pause exit: tree, the list's text objects (UIText: key +0x198, table +0x1a0):{names}");
+    if let Some(bytes) = copy_of(objects[SETTINGS], 0x240) {
+        let pointers: String = image_pointers(&bytes, base, size).iter().map(|(at, rva)| format!("\n  +{at:#05x} -> +{rva:#x}")).collect();
+        tracing::info!(opening, "pause exit: tree, Configurações's text object, 0x240 bytes:{}\n  words that point into the image:{pointers}", hex(0, &bytes));
+    }
+    let places = walk(objects, base, size, &mut regions);
+    let mut common: Vec<(&usize, &Reached)> = places.iter().filter(|(_, r)| r.from.count_ones() >= 3).collect();
+    common.sort_by_key(|(at, r)| (std::cmp::Reverse(r.from.count_ones()), (0..6).filter(|i| r.from & (1 << i) != 0).map(|i| u32::from(r.depth[i])).sum::<u32>(), **at));
+    let lines: String = common
+        .iter()
+        .take(12)
+        .map(|&(&at, r)| {
+            let from: Vec<&str> = (0..6).filter(|i| r.from & (1 << i) != 0).map(|i| WHICH[i]).collect();
+            let depths: Vec<u8> = (0..6).map(|i| if r.from & (1 << i) != 0 { r.depth[i] } else { 0 }).collect();
+            let way = if r.from & (1 << SETTINGS) != 0 { path(&places, SETTINGS, at) } else { "-".to_owned() };
+            format!("\n  {at:#x} ({}): from {from:?}, steps {depths:?}, from Configurações {way}", kind_of(&mut regions, at, base, size))
+        })
+        .collect();
+    tracing::info!(
+        opening,
+        places = places.len(),
+        common = common.len(),
+        "pause exit: tree, places reached from three names or more (the list's widget or its array of entries; steps: from each name, 0 not reached; the way from Configurações's object, pointer by pointer):{lines}"
+    );
+    let lines: String = hits.iter().map(|(at, which)| format!("\n  {at:#x} -> {}", WHICH[*which])).collect();
+    tracing::info!(
+        opening,
+        hits = hits.len(),
+        ms = started.elapsed().as_millis() as u64,
+        "pause exit: tree, words near the objects that point at them (several close together: the list's array of entries):{lines}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1649,5 +1965,57 @@ mod tests {
         let after = [1u8, 9, 9, 4, 5, 9, 7, 8];
         assert_eq!(changed_runs(0x100, &before, &after), [(0x101, 2), (0x105, 1)]);
         assert!(changed_runs(0x100, &before, &before).is_empty());
+    }
+
+    #[test]
+    fn the_tree_finds_the_list_above_its_entries_and_the_words_that_point_at_them() {
+        // A fake "image" (its words are tables of functions) and a heap block
+        // holding a list object and six entries that point up at it.
+        static IMAGE: [u64; 16] = [0; 16];
+        let (base, size) = (IMAGE.as_ptr() as usize, std::mem::size_of_val(&IMAGE));
+        let table = (base + 8) as u64;
+        let mut heap = vec![0u64; 4096].into_boxed_slice();
+        let at = |heap: &[u64], i: usize| heap.as_ptr() as usize + 8 * i;
+        let list = 64;
+        let entries: [usize; 6] = std::array::from_fn(|k| 256 + 64 * k);
+        heap[list] = table;
+        for (k, &e) in entries.iter().enumerate() {
+            heap[list + 1 + k] = at(&heap, e) as u64;
+            heap[e] = table;
+            heap[e + 1] = at(&heap, list) as u64;
+        }
+        let objects: [usize; 6] = std::array::from_fn(|k| at(&heap, entries[k]));
+        let mut regions = Regions::new();
+        assert_eq!(regions.readable(objects[0], 16), 16);
+        assert_eq!(regions.readable(0x10, 8), 0);
+        assert_eq!(regions.word(objects[0]), Some(table));
+        assert!(walkable(&mut regions, objects[0] as u64, base, size));
+        assert!(!walkable(&mut regions, table, base, size), "the image is not walked into");
+        assert!(!walkable(&mut regions, 0x10, base, size));
+        // (Before the walk, as `tree_dump` does: the walk's maps hold the
+        // objects' addresses and could take the hits' room.)
+        let hits = pointing_at(&objects, &mut regions);
+        for k in 0..6 {
+            assert!(hits.contains(&(at(&heap, list + 1 + k), k)), "{k}: {hits:x?}");
+        }
+        let places = walk(&objects, base, size, &mut regions);
+        let up = places.get(&at(&heap, list)).expect("the list is reached");
+        assert_eq!(up.from, 0b11_1111);
+        assert_eq!(up.depth, [1; 6]);
+        assert_eq!(path(&places, SETTINGS, at(&heap, list)), "[+0x8]");
+        assert!(kind_of(&mut regions, at(&heap, list), base, size).starts_with("object, table +0x8"));
+        assert_eq!(rva_in(base + 4, base, size), Some(4));
+        assert_eq!(rva_in(base + size, base, size), None);
+        assert_eq!(rva_in(base, 0, size), None);
+        drop(heap);
+    }
+
+    #[test]
+    fn the_tree_waits_for_its_switch() {
+        // (The tests' environment has no LARP_PAUSE_SAIR_ARVORE.)
+        assert!(!tree_asked());
+        tree_seen(SETTINGS, 0x1000, 0x2226_fb22);
+        assert_eq!(TREES.load(Ordering::Relaxed), 0);
+        assert!(ENTRY_AT.iter().all(|e| e.load(Ordering::Relaxed) == 0));
     }
 }

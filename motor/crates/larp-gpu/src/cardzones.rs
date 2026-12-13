@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -201,6 +201,12 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// With [`census`]: where the list's recording came from (an
+    /// `ORIGIN_`, 0: not said), set where it is opened ([`origin`]).
+    origin: AtomicU8,
+    /// With [`census`]: whether the recording charged an indirect budget
+    /// (`HostList::budget`), said at its close ([`close`]).
+    budget: AtomicBool,
 }
 
 impl OnList {
@@ -214,10 +220,125 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        if census() {
+            self.origin.store(ORIGIN_NONE, Ordering::Relaxed);
+            self.budget.store(false, Ordering::Relaxed);
+        }
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
+}
+
+/// FAVELA (13/12, M7 of `integ/BOLHAS-PLACA-PLANO-1213.md`), measurement
+/// only, with `LARP_CARD_TIMES` (`LARP_LIST_CENSUS=1`; off unless set):
+/// each landed list is counted by where its recording came from (an
+/// `ORIGIN_`, [`origin`]), whether it held a draw or dispatch, and whether
+/// it charged an indirect budget; a line per report ([`census_line`]).
+pub(crate) fn census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_LIST_CENSUS");
+        let on = asked && times();
+        if on {
+            tracing::info!(target: "larp_gpu::host", "LARP_LIST_CENSUS=1: landed lists are counted by origin (measurement only)");
+        } else if asked {
+            tracing::warn!(target: "larp_gpu::host", "LARP_LIST_CENSUS=1 does nothing without LARP_CARD_TIMES=1");
+        }
+        on
+    })
+}
+
+/// Where a list's recording came from ([`origin`]): not said.
+pub(crate) const ORIGIN_NONE: u8 = 0;
+/// The title's reset of its list (`crate::list`'s `reset`).
+pub(crate) const ORIGIN_RESET: u8 = 1;
+/// The part after a wait for a memory value (`crate::list`'s `cut`).
+pub(crate) const ORIGIN_WAIT: u8 = 2;
+/// The part after a bottom-of-pipe value write (`crate::list`'s `end_at_write`).
+pub(crate) const ORIGIN_WRITE: u8 = 3;
+/// The layer's state preludes ([`layer`], "layer: preludes").
+pub(crate) const ORIGIN_PRELUDE: u8 = 4;
+/// The title's waits recorded again ([`layer`], the sync list).
+pub(crate) const ORIGIN_SYNC: u8 = 5;
+/// Any other list of the layer's own ([`layer`]).
+pub(crate) const ORIGIN_LAYER: u8 = 6;
+/// Frame generation's ([`own_open`]).
+pub(crate) const ORIGIN_OWN: u8 = 7;
+/// How many `ORIGIN_`s there are.
+const ORIGINS: usize = 8;
+
+/// The names of the `ORIGIN_`s, for [`census_line`].
+const ORIGIN_NAMES: [&str; ORIGINS] = [
+    "not said",
+    "the title's reset",
+    "parts after a wait",
+    "parts after a write",
+    "preludes",
+    "sync",
+    "the layer's own",
+    "frame generation's",
+];
+
+/// The `ORIGIN_` of a list of the layer's own named `name` ([`layer`]).
+fn layer_origin(name: &str) -> u8 {
+    match name {
+        "layer: preludes" => ORIGIN_PRELUDE,
+        "layer: title's waits for earlier work, recorded again" => ORIGIN_SYNC,
+        OWN_GENERATION | OWN_SHOWS => ORIGIN_OWN,
+        _ => ORIGIN_LAYER,
+    }
+}
+
+/// With [`census`]: `list`'s recording, opened now, came from `origin` (an
+/// `ORIGIN_`).
+#[inline(always)]
+pub(crate) fn origin(list: &HostList, origin: u8) {
+    if census() {
+        list.zones.origin.store(origin, Ordering::Relaxed);
+    }
+}
+
+/// Since the last report, per `ORIGIN_`: lists landed, of them those with
+/// no draw or dispatch, and those that charged an indirect budget.
+static CENSUS: [[AtomicU64; 3]; ORIGINS] = [const { [const { AtomicU64::new(0) }; 3] }; ORIGINS];
+
+/// Where a landed list goes in [`CENSUS`]: its origin (one past the last is
+/// read as not said) and whether it held no draw or dispatch, its marks
+/// being `marks` (a title list's first is [`START`], and only a draw or
+/// dispatch, or work of the layer's own, marks again; a list of the
+/// layer's own holds none by what it is).
+fn census_class<'a>(origin: u8, mut marks: impl Iterator<Item = &'a str>) -> (usize, bool) {
+    let origin = if usize::from(origin) < ORIGINS { usize::from(origin) } else { usize::from(ORIGIN_NONE) };
+    let layers = matches!(origin as u8, ORIGIN_PRELUDE | ORIGIN_SYNC | ORIGIN_LAYER | ORIGIN_OWN);
+    (origin, layers || marks.all(|m| m == START))
+}
+
+/// With [`census`], behind the report: the line of [`CENSUS`].
+fn census_line(frames: f64) {
+    let c: [[u64; 3]; ORIGINS] = std::array::from_fn(|o| std::array::from_fn(|k| CENSUS[o][k].swap(0, Ordering::Relaxed)));
+    if !census() {
+        return;
+    }
+    let n = |v: u64| v as f64 / frames;
+    let all: u64 = c.iter().map(|o| o[0]).sum();
+    let bare: u64 = c.iter().map(|o| o[1]).sum();
+    let budget: u64 = c.iter().map(|o| o[2]).sum();
+    let by: Vec<String> = c
+        .iter()
+        .zip(ORIGIN_NAMES)
+        .filter(|(o, _)| o[0] > 0)
+        .map(|(o, name)| format!("{name} {:.1} ({:.1} without a draw or dispatch, {:.1} with an indirect budget)", n(o[0]), n(o[1]), n(o[2])))
+        .collect();
+    tracing::info!(
+        target: "larp_gpu::host",
+        "lists per frame (LARP_LIST_CENSUS) over {frames:.0} frames: {:.1}; without a draw or dispatch {:.1}; with an indirect \
+         budget {:.1}; by origin: {}",
+        n(all),
+        n(bare),
+        n(budget),
+        by.join("; ")
+    );
 }
 
 /// Discards any recorded marks on a list that is skipped without submission,
@@ -321,6 +442,9 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
+    if census() {
+        list.zones.budget.store(list.budget_charged(), Ordering::Relaxed);
+    }
     close_on(&list.list, &list.zones);
 }
 
@@ -402,14 +526,21 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
+    let Some(layer) = layer_open(list, ahead, name) else {
+        return;
+    };
+    LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// A [`Layer`] for `list` (spare, or with timestamps of its own), its first
+/// timestamp taken under `name`.
+fn layer_open(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) -> Option<Layer> {
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let mut layer = match spare {
         Some(layer) => layer,
         None => {
             // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
-                return;
-            };
+            let stamps = stamps(3)?;
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
             Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
@@ -418,8 +549,74 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
+    if census() {
+        layer.zones.origin.store(layer_origin(name), Ordering::Relaxed);
+    }
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
-    LAYERS.with(|l| l.borrow_mut().push(layer));
+    Some(layer)
+}
+
+/// The zone of frame generation's lists that make the generated pictures
+/// ([`own_open`]).
+pub(crate) const OWN_GENERATION: &str = "layer: frame generation (DLSS-G)";
+/// The zone of frame generation's lists that show a picture.
+pub(crate) const OWN_SHOWS: &str = "layer: frame generation's shows";
+
+/// With [`own_times`]: at the start of `list`, a list of frame generation's
+/// (`crate::dlssfg`, no flight's), open: its first timestamp, under `name`
+/// ([`OWN_GENERATION`], [`OWN_SHOWS`]). [`own_close`] takes its last before
+/// the list closes; [`own_sending`] and [`own_sent`] note how it went to
+/// the graphics queue, and [`own_landed`] reads it once its fence passed
+/// it ([`own_unread`] if it did not run).
+pub(crate) fn own_open(list: &ID3D12GraphicsCommandList, name: &'static str) -> Option<Layer> {
+    if !own_times() {
+        return None;
+    }
+    let layer = layer_open(list, true, name)?;
+    if census() {
+        layer.zones.origin.store(ORIGIN_OWN, Ordering::Relaxed);
+    }
+    Some(layer)
+}
+
+/// Before `list`, a list [`own_open`] began as `layer`, closes: its last
+/// timestamp, and all of them into its buffer.
+pub(crate) fn own_close(list: &ID3D12GraphicsCommandList, layer: &Layer) {
+    close_on(list, &layer.zones);
+}
+
+/// Right before a list of ours goes to the graphics queue: how it was sent,
+/// a submission of its own, read as [`Sending::now`] reads it but leaving
+/// the waits put on the queue to the title's next submission (taking only
+/// [`UNTIMED`]).
+pub(crate) fn own_sending(host: &crate::host::Host) -> Sending {
+    let queue = crate::queues::GRAPHICS;
+    Sending {
+        submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
+        clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+        behind: untimed_taken(queue),
+        frame: crate::frame::current(),
+    }
+}
+
+/// `layer` ([`own_open`]) went to the graphics queue as `sent`
+/// ([`own_sending`]).
+pub(crate) fn own_sent(layer: &mut Layer, sent: Sending) {
+    layer.sent = sent;
+}
+
+/// Once the fence of the list `layer` timed ([`own_open`]) passed its
+/// value: its stretch, as [`landed`] lands a list's, on the graphics queue;
+/// its timestamps are used again.
+pub(crate) fn own_landed(layer: Layer) {
+    census_add(&layer.zones);
+    landed_on(layer.queue, &layer.zones, layer.sent);
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(layer);
+}
+
+/// A list `layer` timed did not run: its timestamps are used again unread.
+pub(crate) fn own_unread(layer: Layer) {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(layer);
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
@@ -450,6 +647,53 @@ pub(crate) const WAIT_COPY: u8 = 1;
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// Not a wait: lists of ours without timestamps or a `Present` went to the
+/// queue since its last submission ([`untimed_sent`], with
+/// [`own_times`] only). Kept apart from [`WAITS`], which [`sending`]
+/// clears on another thread, in [`UNTIMED_SENT`].
+pub(crate) const UNTIMED: u8 = 8;
+
+/// FAVELA (13/12, M5 of `integ/BOLHAS-PLACA-PLANO-1213.md`), measurement
+/// only, with `LARP_CARD_TIMES` (`LARP_CARD_TIMES_OWN=1`; off unless set):
+/// frame generation's lists on the graphics queue take timestamps
+/// ([`own_open`]), landed when their own fence passes them ([`own_landed`]:
+/// they are no flight), under "layer: frame generation (DLSS-G)" and
+/// "layer: frame generation's shows"; and a submission sent behind lists of
+/// ours without timestamps or a `Present` on its queue is told apart in the
+/// time between lists ([`UNTIMED`]).
+pub(crate) fn own_times() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_CARD_TIMES_OWN");
+        let on = asked && times();
+        if on {
+            tracing::info!(target: "larp_gpu::host", "LARP_CARD_TIMES_OWN=1: frame generation's lists take timestamps (measurement only)");
+        } else if asked {
+            tracing::warn!(target: "larp_gpu::host", "LARP_CARD_TIMES_OWN=1 does nothing without LARP_CARD_TIMES=1");
+        }
+        on
+    })
+}
+
+/// Per host queue: lists of ours without timestamps or a `Present` went to
+/// it since its last submission's first lists ([`untimed_sent`]); taken by
+/// the next [`Sending::now`] or [`own_sending`] with a swap, so that no
+/// other thread's clearing of [`WAITS`] loses it.
+static UNTIMED_SENT: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+/// Host queue `queue` was sent a list of ours that takes no timestamps, or
+/// a swap chain presenting on it was presented ([`UNTIMED`]). With
+/// [`own_times`] only.
+pub(crate) fn untimed_sent(queue: usize) {
+    if own_times() {
+        UNTIMED_SENT[queue].store(true, Ordering::Release);
+    }
+}
+
+/// [`UNTIMED`] if [`untimed_sent`] marked `queue` since it was last taken.
+fn untimed_taken(queue: usize) -> u8 {
+    if UNTIMED_SENT[queue].swap(false, Ordering::AcqRel) { UNTIMED } else { 0 }
+}
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
@@ -471,9 +715,14 @@ fn behind_name(behind: u8) -> &'static str {
         WAIT_COPY => "behind a wait for the copy queue",
         WAIT_OTHER => "behind a wait for the other queue",
         WAIT_FETCH => "behind a wait for the relay's fetch",
+        UNTIMED => "no wait put on the queue, behind lists of ours without timestamps or a present",
+        b if b & UNTIMED != 0 => "behind waits of several kinds and lists of ours without timestamps or a present",
         _ => "behind waits of several kinds",
     }
 }
+
+/// How many submissions [`Sending`] numbered so far.
+static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 
 /// How lists came to their queue: the submission they were sent as, by a
 /// number of its own (0: none taken); what the queue's clock read before
@@ -491,11 +740,10 @@ pub(crate) struct Sending {
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
-        static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
-            behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            behind: WAITS[queue].swap(0, Ordering::Relaxed) | untimed_taken(queue),
             frame: crate::frame::current(),
         }
     }
@@ -581,6 +829,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
+        census_add(&layer.zones);
         landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
@@ -627,7 +876,27 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     if !on() {
         return;
     }
+    census_add(&list.zones);
     landed_on(queue, &list.zones, sent);
+}
+
+/// With [`census`]: a landed list whose marks are `zones`, counted
+/// ([`CENSUS`]), timed or not.
+fn census_add(zones: &OnList) {
+    if !census() {
+        return;
+    }
+    let (origin, bare) = {
+        let m = zones.marks();
+        census_class(zones.origin.load(Ordering::Relaxed), m.marks.iter().map(|k| k.name.as_ref()))
+    };
+    CENSUS[origin][0].fetch_add(1, Ordering::Relaxed);
+    if bare {
+        CENSUS[origin][1].fetch_add(1, Ordering::Relaxed);
+    }
+    if zones.budget.load(Ordering::Relaxed) {
+        CENSUS[origin][2].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// [`landed`] for a list whose marks are `zones`.
@@ -843,6 +1112,10 @@ fn long_frames(hz: [f64; 2]) {
 /// The name of the time on a queue between its lists ([`between`]).
 const BETWEEN: &str = "between lists";
 
+/// The zone of the copies back behind a submission's lists
+/// (`crate::host`'s `record_behind`), for [`own_times`]'s line.
+const COPIES_BACK: &str = "layer: copies back behind the lists";
+
 /// A list landed on a host queue: its first and last timestamp, how it was
 /// sent, and the name of its last mark.
 struct Span {
@@ -879,14 +1152,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 8],
+    sent_behind: [Sum; 16],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 8],
+    sent_late: [Sum; 16],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 8],
+    sent_lead: [Sum; 16],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -917,6 +1190,11 @@ const SENT_LATE_MS: u64 = 1;
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
 fn between(queue: usize, late: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    between_of(&mut spans, late)
+}
+
+/// [`between`] over `spans`, a host queue's.
+fn between_of(spans: &mut Spans, late: u64) -> Gaps {
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
@@ -934,7 +1212,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
+                let behind = usize::from(s.sent.behind & 15);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
@@ -980,6 +1258,8 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    // With `LARP_CARD_TIMES_OWN`, its line ([`own_times`]).
+    let mut own_line: Option<String> = None;
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -997,6 +1277,31 @@ pub(crate) fn report() {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
+        }
+        if queue == crate::queues::GRAPHICS && own_times() {
+            let of = |name: &str| sums.get(name).copied().unwrap_or_default();
+            let (made, shows) = (of(OWN_GENERATION), of(OWN_SHOWS));
+            let mut untimed = Sum::default();
+            for s in gaps.sent_behind.iter().enumerate().filter(|(b, _)| *b as u8 & UNTIMED != 0).map(|(_, s)| s) {
+                (untimed.stretches, untimed.ticks, untimed.longest) =
+                    (untimed.stretches + s.stretches, untimed.ticks + s.ticks, untimed.longest.max(s.longest));
+            }
+            let back = gaps.after.get(COPIES_BACK).copied().unwrap_or_default();
+            own_line = Some(format!(
+                "lists of ours without timestamps on the graphics queue (LARP_CARD_TIMES_OWN), per frame over {frames:.0} \
+                 frames: frame generation's evaluations {:.3} ms in {:.1} lists (longest {:.3}), its shows {:.3} ms in {:.1}; \
+                 between lists behind lists of ours or a present {:.3} ms in {:.1} stretches; left after \"{COPIES_BACK}\" \
+                 {:.3} ms in {:.1} stretches",
+                ms(made.ticks) / frames,
+                made.stretches as f64 / frames,
+                ms(made.longest),
+                ms(shows.ticks) / frames,
+                shows.stretches as f64 / frames,
+                ms(untimed.ticks) / frames,
+                untimed.stretches as f64 / frames,
+                ms(back.ticks) / frames,
+                back.stretches as f64 / frames,
+            ));
         }
         all.extend(
             sums.into_iter()
@@ -1069,6 +1374,10 @@ pub(crate) fn report() {
     crate::descriptor::stage::ways::report(frames);
     crate::barriers::merge::report(frames);
     shader_passes();
+    census_line(frames);
+    if let Some(line) = own_line {
+        tracing::info!(target: "larp_gpu::host", "{line}");
+    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
@@ -1153,5 +1462,84 @@ mod tests {
     #[test]
     fn no_frames_have_no_long_ones() {
         assert_eq!(long_and_short(&[]), (0.0, vec![], vec![]));
+    }
+
+    use super::{
+        ORIGIN_LAYER, ORIGIN_NONE, ORIGIN_OWN, ORIGIN_PRELUDE, ORIGIN_RESET, ORIGIN_WAIT, ORIGINS, START, Sending, Span, Spans,
+        UNTIMED, WAIT_COPY, between_of, census_class, layer_origin,
+    };
+    use std::borrow::Cow;
+
+    /// A list landed from `start` to `end`, of submission `submission` sent
+    /// at clock `clock` behind `behind`, its last mark `last`.
+    fn span(start: u64, end: u64, submission: u64, clock: u64, behind: u8, last: &'static str) -> Span {
+        Span { start, end, sent: Sending { submission, clock, behind, frame: 0 }, last: Cow::Borrowed(last) }
+    }
+
+    fn spans(landed: Vec<Span>) -> Spans {
+        Spans { spans: landed, reach: 0, last: Cow::Borrowed(""), submission: 0 }
+    }
+
+    /// Two submissions: the second's first list sent at 250 behind
+    /// `behind`, 100 ticks after the first's last list ended at 200.
+    fn two(behind: u8) -> Spans {
+        spans(vec![
+            span(100, 200, 1, 50, 0, "layer: copies back behind the lists"),
+            span(300, 400, 2, 250, behind, "list start, before a draw or dispatch"),
+        ])
+    }
+
+    #[test]
+    fn without_the_untimed_mark_the_time_between_is_as_before() {
+        let gaps = between_of(&mut two(0), 0);
+        assert_eq!((gaps.all.ticks, gaps.unsent.ticks, gaps.sent.ticks), (100, 50, 50));
+        assert_eq!((gaps.sent_behind[0].ticks, gaps.sent_behind[0].stretches), (50, 1));
+        assert!(gaps.sent_behind[1..].iter().all(|s| s.stretches == 0));
+        assert_eq!(gaps.after["layer: copies back behind the lists"].ticks, 50);
+        let gaps = between_of(&mut two(WAIT_COPY), 0);
+        assert_eq!(gaps.sent_behind[usize::from(WAIT_COPY)].ticks, 50);
+        assert_eq!(gaps.sent_behind[0].stretches, 0);
+    }
+
+    #[test]
+    fn the_untimed_mark_goes_to_buckets_of_its_own() {
+        let gaps = between_of(&mut two(UNTIMED), 0);
+        assert_eq!(gaps.sent.ticks, 50);
+        assert_eq!(gaps.sent_behind[0].stretches, 0);
+        assert_eq!((gaps.sent_behind[usize::from(UNTIMED)].ticks, gaps.sent_behind[usize::from(UNTIMED)].stretches), (50, 1));
+        assert_eq!(gaps.sent_lead[usize::from(UNTIMED)].stretches, 0);
+        // With a wait too: neither the wait's bucket nor the mark's alone.
+        let gaps = between_of(&mut two(UNTIMED | WAIT_COPY), 0);
+        assert_eq!(gaps.sent_behind[usize::from(UNTIMED | WAIT_COPY)].ticks, 50);
+        assert_eq!(gaps.sent_behind[usize::from(WAIT_COPY)].stretches, 0);
+        assert_eq!(gaps.sent_behind[usize::from(UNTIMED)].stretches, 0);
+        // What came before is said as before.
+        assert_eq!(gaps.after["layer: copies back behind the lists"].ticks, 50);
+    }
+
+    #[test]
+    fn a_timed_list_of_ours_takes_its_stretch_out_of_the_time_between() {
+        // Frame generation's list (its own submission, timed) between the two.
+        let mut with = two(UNTIMED);
+        with.spans.push(span(220, 280, 3, 210, 0, super::OWN_GENERATION));
+        let gaps = between_of(&mut with, 0);
+        assert_eq!(gaps.all.ticks, 20 + 20);
+        assert_eq!(gaps.after["layer: copies back behind the lists"].ticks, 10);
+        assert_eq!(gaps.after[super::OWN_GENERATION].ticks, 20);
+    }
+
+    #[test]
+    fn the_census_classes() {
+        let start = [START];
+        assert_eq!(census_class(ORIGIN_RESET, start.iter().copied()), (usize::from(ORIGIN_RESET), true));
+        assert_eq!(census_class(ORIGIN_RESET, [START, "draws: vs 1 + ps 2"].into_iter()), (usize::from(ORIGIN_RESET), false));
+        assert_eq!(census_class(ORIGIN_WAIT, std::iter::empty()), (usize::from(ORIGIN_WAIT), true));
+        assert_eq!(census_class(ORIGIN_WAIT, ["cs 3"].into_iter()), (usize::from(ORIGIN_WAIT), false));
+        assert_eq!(census_class(ORIGIN_PRELUDE, ["layer: preludes"].into_iter()), (usize::from(ORIGIN_PRELUDE), true));
+        assert_eq!(census_class(ORIGINS as u8, start.iter().copied()), (usize::from(ORIGIN_NONE), true));
+        assert_eq!(layer_origin("layer: preludes"), ORIGIN_PRELUDE);
+        assert_eq!(layer_origin("layer: title's waits for earlier work, recorded again"), super::ORIGIN_SYNC);
+        assert_eq!(layer_origin(super::OWN_SHOWS), ORIGIN_OWN);
+        assert_eq!(layer_origin("layer: inline buffer copies"), ORIGIN_LAYER);
     }
 }

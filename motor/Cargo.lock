@@ -551,6 +551,7 @@ dependencies = [
  "egui",
  "larp-core",
  "larp-formats",
+ "larp-gpu",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",

@@ -144,9 +144,48 @@ const SWEEP_FRAMES: u64 = 4;
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// count ([`met_since`], [`changes_in`]): [`LOG_LONG`], or [`LOG_SHORT`]
+/// with `LARP_LONG_VIEW_LOGS=0` ([`log_cap`]).
+///
+/// The pass over the buffer views shaders pick by index (`crate::draw`'s
+/// `heap_buffers`) asks once a frame for the changes since its last pass,
+/// and looks at every buffer slot of the heap when the log no longer has
+/// them all: 83,000-95,000 slots, about 0.1 s (1.3 s measured at load). A
+/// streaming burst (aiming: about 2,700 placed textures a frame, each told
+/// here, beside the buffers registered and let go, 14,000-16,000 made a
+/// frame) tells more than 4,096. 262,144 holds such a frame four times
+/// over, even counting all its 34,000-42,000 views besides. At 24 bytes an
+/// entry the log holds 6 MiB once full.
+/// Port of larpcity/larp#4910 (s3lverd), GPL-3.0.
+const LOG_LONG: usize = 1 << 18;
+/// The log's size before larpcity/larp#4910.
+const LOG_SHORT: usize = 4096;
+/// The changes [`met_since`] reads at most: past them it answers true, as
+/// it did when the log kept no more. It is asked under the log's lock at
+/// every staged view a recording thread checks, so a stale stamp must not
+/// read the whole log.
+const MET_LOOK: u64 = 4096;
 const BUFFER: u32 = 1;
+
+/// Whether the change log here and the log of ended table entries
+/// (`super::ENDED`) keep a streaming burst whole: `LARP_LONG_VIEW_LOGS`, on
+/// unless `0`/`off`/`false`/`no`, read once. Off, they keep 4,096 and
+/// 16,384 as before larpcity/larp#4910.
+pub(super) fn long_logs() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = crate::cardmem::switch_on(std::env::var("LARP_LONG_VIEW_LOGS").ok().as_deref());
+        if !on {
+            tracing::info!("descriptor logs: 4,096 changes and 16,384 ended views kept, as before (LARP_LONG_VIEW_LOGS=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// The changes [`CHANGES`] keeps.
+fn log_cap() -> usize {
+    if long_logs() { LOG_LONG } else { LOG_SHORT }
+}
 
 /// On lines of memory of its own (64 bytes each): what recording threads
 /// write, kept off the lines of what every one of them reads at each view
@@ -585,7 +624,9 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last [`log_cap`] of them as (count after it, start, end). The counts
+/// in the log are contiguous: [`SEQ`] only advances in [`changed`], under
+/// the lock that pushes the entry.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
@@ -604,10 +645,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        log_change(&mut log, (seq, start, end), log_cap());
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -717,11 +755,41 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
+    changes_from(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
+}
+
+/// Adds `change` (count, start, end) to `log`, which keeps the last `cap`.
+fn log_change(log: &mut VecDeque<(u64, u64, u64)>, change: (u64, u64, u64), cap: usize) {
+    while log.len() >= cap.max(1) {
+        log.pop_front();
+    }
+    log.push_back(change);
+}
+
+/// The places in `log` of the entries with counts in `(after, upto]`, given
+/// `count` of an entry; `None` if the log no longer has them all. The counts
+/// are contiguous from the front, so the window is found by its place
+/// rather than by reading the newer entries past `upto` (with a log of
+/// 262,144 that would be most of it). From larpcity/larp#4910 (s3lverd),
+/// GPL-3.0.
+pub(super) fn counted<T>(log: &VecDeque<T>, count: impl Fn(&T) -> u64, after: u64, upto: u64) -> Option<std::ops::Range<usize>> {
+    if upto <= after {
+        return Some(0..0);
+    }
+    let first = count(log.front()?);
+    if first > after + 1 {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    let start = usize::try_from(after + 1 - first).unwrap_or(log.len()).min(log.len());
+    let end = usize::try_from((upto - first).saturating_add(1)).unwrap_or(log.len()).min(log.len());
+    debug_assert!(start == end || (count(&log[start]) == after + 1 && count(&log[end - 1]) <= upto));
+    Some(start..end)
+}
+
+/// [`changes_in`] of `log`, newest first.
+fn changes_from(log: &VecDeque<(u64, u64, u64)>, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    let places = counted(log, |c| c.0, after, upto)?;
+    Some(log.range(places).rev().map(|c| (c.1, c.2)).collect())
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -735,10 +803,17 @@ pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);
 pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (u64, u64));
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
-/// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+/// log no longer has them all, or if more than [`MET_LOOK`] were told
+/// (what the 4,096-entry log answered then: its front was past the stamp).
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
+    met_in(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), stamp, range)
+}
+
+/// [`met_since`] of `log`. From larpcity/larp#4910 (s3lverd), GPL-3.0.
+fn met_in(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
+    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+        || log.front().is_some_and(|c| c.0 > stamp + 1)
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -2576,4 +2651,96 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame of a streaming burst tells more changes than the old log's
+    /// 4,096: the heap pass still hears of every one (`changes_in`), where
+    /// it looked at every slot of the heap before. `met_since` reads no
+    /// more of the log than it could then. From larpcity/larp#4910
+    /// (s3lverd), GPL-3.0, adapted (the cap is a parameter here).
+    #[test]
+    fn change_log_keeps_a_burst_and_met_since_reads_as_before() {
+        let mut log = VecDeque::new();
+        let burst = 4 * 4096u64;
+        for seq in 1..=burst {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16), LOG_LONG);
+        }
+        let all = changes_from(&log, 0, burst).expect("the whole burst is kept");
+        assert_eq!(all.len() as u64, burst);
+        assert_eq!(all[0], (burst << 8, (burst << 8) + 16));
+        assert_eq!(changes_from(&log, 7, 8), Some(vec![(8 << 8, (8 << 8) + 16)]));
+        // Within the last `MET_LOOK` changes: what met the range alone.
+        let recent = burst - 100;
+        assert!(met_in(&log, recent, ((burst - 50) << 8, ((burst - 50) << 8) + 1)));
+        assert!(!met_in(&log, recent, (recent << 8, (recent << 8) + 16)));
+        // Further back: true, as the 4,096 the log kept said, whatever met.
+        let stale = burst - MET_LOOK - 1;
+        assert!(met_in(&log, stale, (1, 2)));
+        assert!(!met_in(&log, burst - MET_LOOK, (1, 2)));
+        // Once full, the oldest go and an ask from before them is told so.
+        let full = LOG_LONG as u64 + 10;
+        for seq in burst + 1..=full {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16), LOG_LONG);
+        }
+        assert_eq!(log.len(), LOG_LONG);
+        assert_eq!(changes_from(&log, 9, full), None);
+        assert_eq!(changes_from(&log, 10, full).map(|v| v.len()), Some(LOG_LONG));
+        // A small range near the front with a large newer suffix, and a
+        // range across the ring buffer's wrap.
+        assert_eq!(changes_from(&log, 10, 11), Some(vec![(11 << 8, (11 << 8) + 16)]));
+        assert_eq!(changes_from(&log, 12, 14), Some(vec![(14 << 8, (14 << 8) + 16), (13 << 8, (13 << 8) + 16)]));
+        let wrap = LOG_LONG as u64;
+        assert_eq!(
+            changes_from(&log, wrap - 1, wrap + 1),
+            Some(vec![((wrap + 1) << 8, ((wrap + 1) << 8) + 16), (wrap << 8, (wrap << 8) + 16)])
+        );
+        // Past the newest, and an empty window.
+        assert_eq!(changes_from(&log, full, full + 5), Some(Vec::new()));
+        assert_eq!(changes_from(&log, full - 1, full + 5), Some(vec![(full << 8, (full << 8) + 16)]));
+        assert_eq!(changes_from(&log, 14, 12), Some(Vec::new()));
+        assert_eq!(changes_from(&VecDeque::new(), 0, 1), None);
+    }
+
+    /// `LARP_LONG_VIEW_LOGS=0`: 4,096 kept, and a burst past them is told
+    /// as lost (the pass then looks at every slot, as before the port).
+    #[test]
+    fn the_short_change_log_loses_a_burst_as_before() {
+        let mut log = VecDeque::new();
+        let burst = 4 * 4096u64;
+        for seq in 1..=burst {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16), LOG_SHORT);
+        }
+        assert_eq!(log.len(), LOG_SHORT);
+        assert_eq!(changes_from(&log, 0, burst), None);
+        let last = burst - LOG_SHORT as u64;
+        assert_eq!(changes_from(&log, last, burst).map(|v| v.len()), Some(LOG_SHORT));
+        assert!(met_in(&log, last - 1, (1, 2)));
+    }
+
+    /// The window by place gives what reading the log from its back gave.
+    #[test]
+    fn counted_window_matches_a_scan() {
+        let mut log = VecDeque::new();
+        for seq in 1..=300u64 {
+            log_change(&mut log, (seq, seq, seq + 1), 100);
+        }
+        let scan = |after: u64, upto: u64| -> Option<Vec<(u64, u64)>> {
+            if upto <= after {
+                return Some(Vec::new());
+            }
+            if log.front().is_none_or(|c| c.0 > after + 1) {
+                return None;
+            }
+            Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+        };
+        for after in 190..=310 {
+            for upto in 190..=310 {
+                assert_eq!(changes_from(&log, after, upto), scan(after, upto), "({after}, {upto}]");
+            }
+        }
+    }
 }

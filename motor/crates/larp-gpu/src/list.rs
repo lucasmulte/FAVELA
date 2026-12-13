@@ -166,7 +166,7 @@ pub(crate) fn with_state_quiet(this: This, f: impl FnOnce(&mut crate::draw::Stat
 /// most a cut that proved dispatches apart could defer).
 pub(crate) fn with_state_dispatch(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     with_state_at(this, true, |list, state| {
-        if crate::barriers::merge::on() {
+        if crate::barriers::merge::active() {
             crate::barriers::merge::flush_before_dispatch(list);
         }
         f(list, state)
@@ -230,7 +230,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 /// first (`LARP_WAIT_MERGE=1`, [`crate::barriers::merge`]).
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let list = host_list_quiet(this)?;
-    if crate::barriers::merge::on() {
+    if crate::barriers::merge::active() {
         crate::barriers::merge::flush(list);
     }
     Some(list)
@@ -281,7 +281,7 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     // The layer's work in the middle of the list goes after a title wait
     // held back (`LARP_WAIT_MERGE=1`).
-    if crate::barriers::merge::on() {
+    if crate::barriers::merge::active() {
         crate::barriers::merge::flush(host);
     }
     let state = unsafe { &mut *list.state.get() };
@@ -524,6 +524,12 @@ fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
     }
+    if list_join() {
+        // SAFETY: the title passes one of our lists.
+        let kind = unsafe { &*this.cast::<List>() }.kind;
+        let (address, bytes) = wait.place();
+        waiters_at(address as u64, bytes as u64, 1 << crate::queues::for_kind(kind));
+    }
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -544,7 +550,7 @@ fn cut(this: This, wait: ValueWait) {
     };
     // A title wait held back goes in this part, before its end
     // (`LARP_WAIT_MERGE=1`).
-    if crate::barriers::merge::on() {
+    if crate::barriers::merge::active() {
         crate::barriers::merge::flush(current);
     }
     // The title's queries open here go on in the next part.
@@ -560,9 +566,108 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        crate::cardzones::origin(host, crate::cardzones::ORIGIN_WAIT);
         list.state.get_mut().replay(host);
         crate::query::take_over(host, open);
     }
+}
+
+/// FAVELA (13/12, M7 of `integ/BOLHAS-PLACA-PLANO-1213.md`): whether a
+/// bottom-of-pipe value write that a wait has named ([`end_at_write`]) is
+/// left in its host list, uncut, where every wait seen for its words was on
+/// the host queue the write's list runs on and no thread of the CPU was
+/// seen waiting on them (`LARP_LIST_JOIN=1`; off unless set). Such a waiter
+/// is behind the write by the queue's own order, so the write counts at
+/// the end of its list's group instead of at its place, no later for that
+/// waiter; and one that comes later from elsewhere only goes behind a later
+/// fence value. In doubt (a word no wait was seen for on this queue alone)
+/// the list is cut, as without the switch. Off: nothing is noted.
+pub(crate) fn list_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_LIST_JOIN");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_LIST_JOIN=1: a value write waited for only by its own host queue does not cut its list"
+            );
+        }
+        on
+    })
+}
+
+/// A word's waiter that is a thread of the CPU ([`cpu_waits`]); host queue
+/// `q` is bit `1 << q`.
+const CPU_WAITER: u8 = 0x80;
+
+/// With [`list_join`]: who was seen waiting for each 8-byte word
+/// ([`waiters_at`]).
+static WAITERS: std::sync::RwLock<Option<std::collections::HashMap<u64, u8>>> = std::sync::RwLock::new(None);
+
+/// Since the last frame line, with [`list_join`]: value writes left uncut,
+/// and those cut as before.
+static JOINS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Adds `who` to the waiters of the words of `bytes` at `address` in
+/// `words`; whether any changed.
+fn note_waiters(words: &mut std::collections::HashMap<u64, u8>, address: u64, bytes: u64, who: u8) -> bool {
+    let mut changed = false;
+    for word in (address & !7..address + bytes.max(1)).step_by(8) {
+        let w = words.entry(word).or_insert(0);
+        changed |= *w & who != who;
+        *w |= who;
+    }
+    changed
+}
+
+/// Whether a write of `bytes` at `address` on host queue `queue` may stay
+/// in its list ([`list_join`]): every word of it has waiters, and they are
+/// that queue alone.
+fn join_write(words: &std::collections::HashMap<u64, u8>, address: u64, bytes: u64, queue: usize) -> bool {
+    let only = 1u8 << queue;
+    (address & !7..address + bytes.max(1)).step_by(8).all(|word| words.get(&word) == Some(&only))
+}
+
+/// With [`list_join`]: `who` waits for the words of `bytes` at `address`.
+fn waiters_at(address: u64, bytes: u64, who: u8) {
+    if address == 0 {
+        return;
+    }
+    {
+        let waiters = WAITERS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(words) = waiters.as_ref()
+            && (address & !7..address + bytes.max(1)).step_by(8).all(|word| words.get(&word).is_some_and(|w| w & who == who))
+        {
+            return;
+        }
+    }
+    let mut waiters = WAITERS.write().unwrap_or_else(|e| e.into_inner());
+    note_waiters(waiters.get_or_insert_with(Default::default), address, bytes, who);
+}
+
+/// A thread of the CPU blocks on the 8 bytes at `address` (the title's
+/// fence wait, `crate::fence::wait_on_address`): with [`list_join`], a
+/// write there always cuts its list.
+pub(crate) fn cpu_waits(address: u64) {
+    if list_join() {
+        waiters_at(address, 8, CPU_WAITER);
+    }
+}
+
+/// With [`list_join`], the frame line's: value writes per frame left in
+/// their list and cut as before.
+pub(crate) fn join_line(frames: f64) {
+    let j = JOINS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    if !list_join() {
+        return;
+    }
+    tracing::info!(
+        target: "larp_gpu::host",
+        "lists not cut at value writes (LARP_LIST_JOIN=1): {:.1} per frame (words waited for by the same queue only), {:.1} cut \
+         as a precaution",
+        j[0] as f64 / frames,
+        j[1] as f64 / frames,
+    );
 }
 
 /// The memory value waits have named, as the 8-byte words they read: a
@@ -653,6 +758,18 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
+    // Waited for by this list's host queue alone: no cut ([`list_join`]).
+    if list_join() {
+        let queue = crate::queues::for_kind(list.kind);
+        let join = {
+            let waiters = WAITERS.read().unwrap_or_else(|e| e.into_inner());
+            waiters.as_ref().is_some_and(|words| join_write(words, address, bytes as u64, queue))
+        };
+        JOINS[usize::from(!join)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if join {
+            return;
+        }
+    }
     let Some(fresh) = fresh_list(list_alloc_kind(list.kind)) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -682,6 +799,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        crate::cardzones::origin(host, crate::cardzones::ORIGIN_WRITE);
         list.state.get_mut().replay(host);
         crate::query::take_over(host, open);
     }
@@ -1032,6 +1150,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     with_state(this, |host, state| {
         host.reset();
+        crate::cardzones::origin(host, crate::cardzones::ORIGIN_RESET);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
@@ -1169,6 +1288,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             &heap
         };
         if !host_slice.is_empty() {
+            // Title transitions of this call held (`LARP_BARRIER_COALESCE`): recorded first, in
+            // the call's order.
+            crate::barriers::flush_held(list);
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);

@@ -9,8 +9,11 @@
 //! `all` for every one). Step 6: rows that choose among several values
 //! (`lists`, `LARP_MENU_JOGO_LISTS=dlss,fg,...` or `all`: one on a member of
 //! the title's whose row is borrowed, the others on copies of that row).
-//! Step 7: a tab of ours, "Gráficos", that takes all of these rows in the
-//! stead of the Display page (`tab`, `LARP_MENU_JOGO_TAB=1`). The row "Sair
+//! Step 7: a ninth tab, "Gráficos", that takes all of these rows in the
+//! stead of the Display page (`tab`, `LARP_MENU_JOGO_TAB=1`: since 12/12
+//! with the words of the PC's own Graphics tab and without its PC rows;
+//! `pc` keeps them, `nosso` is the key of our own of 10/12, registered and
+//! not shown). The row "Sair
 //! do jogo" (`rows`, 10/12): on unless `LARP_MENU_JOGO_SAIR=0`, so with no
 //! switch given the texts and the rows' hook go in for it alone; it is last
 //! on whichever page the rows of ours go to.

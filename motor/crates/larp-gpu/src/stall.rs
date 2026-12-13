@@ -464,6 +464,12 @@ fn stacks(why: &str) {
     dump();
 }
 
+/// Every thread's stack now, once per run ([`stacks`]): the opening's
+/// stall check (`crate::prep::stall_check`) after 10 min with no pipeline made.
+pub(crate) fn stacks_once(why: &str) {
+    stacks(why);
+}
+
 /// The name a thread was given (`SetThreadDescription`), if any.
 fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;

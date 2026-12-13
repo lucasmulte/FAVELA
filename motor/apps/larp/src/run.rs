@@ -62,6 +62,11 @@ pub fn run(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    // The driver's shader memory for this program: with `larp nv-profile`'s
+    // 1 GiB or more, more of the pipelines earlier runs drew with are kept
+    // (`LARP_KEEP_DRAWN_HEAP`).
+    #[cfg(windows)]
+    larp_hle::modules::d3d12x::configure_shader_heap(crate::nvprofile::own_heap_mb());
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
@@ -166,7 +171,8 @@ pub fn run(
     //     or Bluetooth; Xbox for another pad), as each of the title's screens loads them and,
     //     with the lookup hook (larpcity 69cb4e3), on the icons already on screen; before
     //     anything is pressed, PlayStation prompts if a DualSense/DS4 pad is connected, else
-    //     LARP_PROMPTS_START (the same names; xbox)
+    //     Xbox for another pad, else key caps; LARP_PROMPTS_START (the same names; xbox) only
+    //     before the host's pads are listed
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
@@ -244,6 +250,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
@@ -255,6 +262,17 @@ pub fn run(
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // FAVELA: the title's own first-person view (`first_person`, off by default; Configurações >
+    // Tela > Motor FAVELA, F10 > Mecânicas, `LARP_FIRST_PERSON`), after the settings were read.
+    crate::hooks::first_person(&hash, image.base());
+    // FAVELA: the crowd's and the traffic's density (`crowd_density`, `traffic_density`, F10 >
+    // Geometria): detoured only for a group not at 100% (the game's own) now, after the settings
+    // were read.
+    crate::hooks::population(&hash, image.base());
+    // SAFETY: as above. (FAVELA: the gameplay mechanics of F10 > Mecânicas, each at the game's own
+    // by default: the field of view, the vehicle camera's auto-center, no cinema bars; build
+    // 1.0.2.1 only, every place compared first. After the settings were read.)
+    unsafe { larp_hle::mechanics::install(&hash, image.base()) };
     // SAFETY: as above. ("Sair do jogo" in the title's pause menu; `LARP_EXIT_ITEM=0`: off.)
     unsafe { larp_hle::exit_item::install(image.base()) };
     // SAFETY: as above. (The title's options menu, after the settings were read: `LARP_MENU_JOGO_PROBE=1`
@@ -387,7 +405,9 @@ fn prompts_for(
 }
 
 /// Before anything is pressed: PlayStation prompts if a DualSense/DS4 pad is
-/// connected, else `LARP_PROMPTS_START`. Looking for the pad lists the HID
+/// connected, else the pictures of another connected pad (Xbox), else the key
+/// caps (`gameinput::device_at_start`); `LARP_PROMPTS_START` only while the
+/// host's pads are not listed yet. Looking for the pad lists the HID
 /// devices, too slow for every frame: once here, then, while none is found
 /// and nothing is used, every 2 s on a thread of its own (a pad turned on
 /// after the start, or one SDL lists later); a pad found stays found.
@@ -417,10 +437,20 @@ fn prompts_at_start() -> Option<larp_game::prompts::Style> {
             tracing::warn!("prompts: cannot look for a PlayStation pad again ({e}); the start style stays");
         }
     });
-    if FOUND.load(Ordering::Relaxed) {
-        Some(Style::PlayStation)
-    } else {
-        *START.get_or_init(|| std::env::var("LARP_PROMPTS_START").ok().as_deref().and_then(prompt_style).flatten())
+    // FAVELA (12/12): with no PlayStation pad, another pad's pictures, or the key caps with no
+    // pad at all; `LARP_PROMPTS_START` only before the host's pads are listed. The HUD loads its
+    // button pictures once, under the loading screen, and its hints keep them all run: the
+    // launcher's fixed `playstation` gave an Xbox pad and the keyboard PlayStation hints.
+    let at_start = larp_hle::modules::gameinput::device_at_start(FOUND.load(Ordering::Relaxed));
+    // Said when it changes: the proof of what the HUD's hints were given.
+    static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    let code = at_start.map_or(u8::MAX - 1, |used| used as u8);
+    if SAID.swap(code, Ordering::Relaxed) != code {
+        tracing::info!(device = ?at_start, "prompts: nothing used yet, the pictures of the device connected (None: LARP_PROMPTS_START)");
+    }
+    match at_start {
+        Some(used) => prompts_for(used, || None),
+        None => *START.get_or_init(|| std::env::var("LARP_PROMPTS_START").ok().as_deref().and_then(prompt_style).flatten()),
     }
 }
 
@@ -592,6 +622,11 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS nor FSR is there");
+        // The title's own upscaler still takes native (its TAA at the
+        // output's size), at the start only: no frame reset is hooked.
+        if crate::hooks::own_scale(image.base(), &mode) {
+            dlss::take_now();
+        }
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not

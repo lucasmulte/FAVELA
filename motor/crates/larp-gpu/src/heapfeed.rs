@@ -349,8 +349,12 @@ impl Feed {
         // per-announcement write-combined cuts and COM resource clones.
         if self.queued.is_empty() && n <= SMALL_LIMIT && self.small_bytes.len() + n <= SMALL_BATCH_MAX {
             let off = self.small_bytes.len();
-            self.small_bytes.resize(off + n, 0);
-            take(from, self.small_bytes[off..].as_mut_ptr(), n);
+            if coalesce_wide() {
+                take_append(from, &mut self.small_bytes, n);
+            } else {
+                self.small_bytes.resize(off + n, 0);
+                take(from, self.small_bytes[off..].as_mut_ptr(), n);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.small_bytes[off..off + n]);
@@ -362,6 +366,12 @@ impl Feed {
         }
         let len = n as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        // With LARP_HEAP_COALESCE_WIDE=1: the small writes staged before this
+        // one that it covers whole go up under it (the small ones are copied
+        // first, [`send`]) and are dropped, once its upload memory is had.
+        if coalesce_wide() && !self.small_spans.is_empty() {
+            prune_covered(&mut self.small_spans, (from - start) as u64, (to - start) as u64);
+        }
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -1693,6 +1703,199 @@ fn lie_queued(copies: &[Queued]) {
     }
 }
 
+/// One small write staged in `Feed::small_bytes`: its offset from the heap's
+/// start, its offset in the staged bytes, its length and its sequence.
+type SmallSpan = (u64, usize, usize, u32);
+
+/// A run to copy: (offset from the heap's start, whether its bytes are in the
+/// merged bytes (else in the staged ones), their offset there, length).
+type SmallRun = (u64, bool, usize, usize);
+
+/// `LARP_HEAP_COALESCE_WIDE=1` (off unless asked for): the fed heap's small
+/// writes a gap of at most [`WIDE_GAP`] bytes apart, outside the card's own
+/// ranges, go up as one copy with the gap's bytes read from title memory at
+/// the send ([`Bridge`]); a small write's bytes are staged without zeroing
+/// them first; a run whose latest write covers it whole goes up from that
+/// write alone; and small writes a larger write queued after them covers
+/// whole are dropped ([`Feed::queue`]). Port of larpcity/larp#6315
+/// (Koscheiles), GPL-3.0, to FAVELA's feed (which stages writes of up to
+/// [`SMALL_LIMIT`] and merges touching ones already, where upstream's staged
+/// 4 KiB and bridged 512 B).
+fn coalesce_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_HEAP_COALESCE_WIDE");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                gap = WIDE_GAP,
+                "the fed graphics heap: small writes a gap apart go up as one copy (LARP_HEAP_COALESCE_WIDE)"
+            );
+        }
+        on
+    })
+}
+
+/// The largest gap between two small writes' runs bridged ([`coalesce_wide`]).
+const WIDE_GAP: u64 = 4096;
+/// The most bytes one bridged run spans.
+const WIDE_RUN_MOST: u64 = 1 << 20;
+/// The most gap bytes bridged in one send.
+const WIDE_BRIDGED_MOST: u64 = 2 << 20;
+
+/// What bridging the gaps between small writes needs ([`coalesce_wide`]):
+/// the heap's title start, where the gaps' bytes are read, and the card's
+/// own ranges as offsets from it, which a gap never crosses.
+struct Bridge {
+    start: usize,
+    cards_own: Vec<(u64, u64)>,
+}
+
+impl Bridge {
+    /// For the feed as it is (under its lock): `None` with the switch off,
+    /// before the card's own ranges are known (bridging could write over the
+    /// card's own bytes) or with the check on (its model has no gap bytes).
+    fn of(feed: &Feed) -> Option<Bridge> {
+        if !coalesce_wide() || feed.cards_own.is_empty() {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            return None;
+        }
+        let heap = feed.heap.as_ref()?;
+        let cards_own = feed
+            .cards_own
+            .iter()
+            .filter(|&&(a, b)| a < heap.end && b > heap.start)
+            .map(|&(a, b)| ((a.max(heap.start) - heap.start) as u64, (b.min(heap.end) - heap.start) as u64))
+            .collect();
+        Some(Bridge { start: heap.start, cards_own })
+    }
+
+    /// Whether the gap `[from, to)` (offsets from the heap's start) may be
+    /// bridged: it crosses none of the card's own ranges.
+    fn may_bridge(&self, from: u64, to: u64) -> bool {
+        !self.cards_own.iter().any(|&(a, b)| a < to && b > from)
+    }
+}
+
+/// The small writes `spans` (their bytes in `bytes`) as runs to copy, in
+/// offset order: overlapping or touching writes make one run, with the later
+/// write's bytes where they overlap, built in `merged`. With `bridge`
+/// ([`coalesce_wide`]) runs a gap apart join too, the gap's bytes read from
+/// title memory now, and a run whose latest write covers it whole is that
+/// write's bytes alone. Sorts `spans`.
+fn small_runs(spans: &mut [SmallSpan], bytes: &[u8], merged: &mut Vec<u8>, bridge: Option<&Bridge>) -> Vec<SmallRun> {
+    spans.sort_unstable_by_key(|&(at, _, _, seq)| (at, seq));
+    let mut runs: Vec<SmallRun> = Vec::with_capacity(spans.len());
+    let mut bridged = 0u64;
+    let mut i = 0;
+    while i < spans.len() {
+        let run_start = spans[i].0;
+        let mut run_end = run_start + spans[i].2 as u64;
+        let mut gaps = false;
+        let mut j = i + 1;
+        while j < spans.len() {
+            let (at, len) = (spans[j].0, spans[j].2 as u64);
+            if at <= run_end {
+                run_end = run_end.max(at + len);
+                j += 1;
+                continue;
+            }
+            let Some(bridge) = bridge else { break };
+            let gap = at - run_end;
+            let end = run_end.max(at + len);
+            if gap > WIDE_GAP
+                || bridged + gap > WIDE_BRIDGED_MOST
+                || end - run_start > WIDE_RUN_MOST
+                || !bridge.may_bridge(run_end, at)
+            {
+                break;
+            }
+            bridged += gap;
+            gaps = true;
+            run_end = end;
+            j += 1;
+        }
+        if j == i + 1 {
+            runs.push((run_start, false, spans[i].1, spans[i].2));
+            i = j;
+            continue;
+        }
+        let run_len = (run_end - run_start) as usize;
+        if bridge.is_some()
+            && !gaps
+            && let Some((off, len)) = full_cover_latest(run_start, run_end, &spans[i..j])
+        {
+            // The latest write covers the run whole: the earlier ones are under it.
+            runs.push((run_start, false, off, len));
+            i = j;
+            continue;
+        }
+        let moff = merged.len();
+        merged.resize(moff + run_len, 0);
+        if let Some(bridge) = bridge
+            && gaps
+        {
+            // The gaps' bytes, from title memory as it is now (in offset order).
+            let mut cursor = run_start;
+            for &(at, _, len, _) in &spans[i..j] {
+                if at > cursor {
+                    let rel = (cursor - run_start) as usize;
+                    let n = (at - cursor) as usize;
+                    take(bridge.start + cursor as usize, merged[moff + rel..moff + rel + n].as_mut_ptr(), n);
+                }
+                cursor = cursor.max(at + len as u64);
+            }
+        }
+        spans[i..j].sort_unstable_by_key(|&(_, _, _, seq)| seq);
+        for &(at, off, len, _) in &spans[i..j] {
+            let rel = (at - run_start) as usize;
+            merged[moff + rel..moff + rel + len].copy_from_slice(&bytes[off..off + len]);
+        }
+        runs.push((run_start, true, moff, run_len));
+        i = j;
+    }
+    runs
+}
+
+/// If the latest write of `group` (by sequence) covers `[start, end)` whole:
+/// where its bytes for that range begin in the staged bytes, and the length.
+/// From larpcity/larp#6315 (Koscheiles).
+fn full_cover_latest(start: u64, end: u64, group: &[SmallSpan]) -> Option<(usize, usize)> {
+    let &(at, off, len, _) = group.iter().max_by_key(|s| s.3)?;
+    (at <= start && at + len as u64 >= end).then(|| (off + (start - at) as usize, (end - start) as usize))
+}
+
+/// Appends `len` bytes of title memory at `src` to `dst` without zeroing them
+/// first on the path that does not fault ([`take`] on a fault). From
+/// larpcity/larp#6315 (Koscheiles).
+fn take_append(src: usize, dst: &mut Vec<u8>, len: usize) {
+    dst.reserve(len);
+    let start = dst.len();
+    // SAFETY: `reserve` made room for `len` bytes past `start`.
+    let into = unsafe { dst.as_mut_ptr().add(start) };
+    if crate::safecopy::copy_known(src as *const u8, into, len) {
+        // SAFETY: `copy_known` wrote all `len` bytes when it returns true.
+        unsafe { dst.set_len(start + len) };
+        return;
+    }
+    count(FAULTED, 1);
+    dst.resize(start + len, 0);
+    if !crate::host::read_title(src as *const u8, &mut dst[start..start + len]) {
+        dst[start..start + len].fill(0);
+    }
+}
+
+/// Drops the small writes `[from, to)` covers whole (offsets from the heap's
+/// start); how many. From larpcity/larp#6315 (Koscheiles).
+fn prune_covered(spans: &mut Vec<SmallSpan>, from: u64, to: u64) -> usize {
+    let before = spans.len();
+    spans.retain(|&(at, _, len, _)| !(at >= from && at + len as u64 <= to));
+    before - spans.len()
+}
+
 /// Drains queued fed-heap copies (both coalesced small writes and large queued
 /// staging copies) for submission `number` so `Host::submit` can batch them
 /// with disjoint `pieces_send` / `small_send` copies in one zero-clone send.
@@ -1701,7 +1904,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
     };
-    let (mut small_bytes, mut small_spans, queued, buffer) = {
+    let (mut small_bytes, mut small_spans, queued, buffer, bridge) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let small_bytes = std::mem::replace(&mut feed.small_bytes, spare_bytes);
@@ -1711,7 +1914,8 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
             feed.staging.taken(q.arena, number);
         }
         let heap = feed.heap.as_ref()?;
-        (small_bytes, small_spans, queued, heap.shadow.buffer.clone())
+        let bridge = if small_spans.len() > 1 { Bridge::of(&feed) } else { None };
+        (small_bytes, small_spans, queued, heap.shadow.buffer.clone(), bridge)
     };
     if small_spans.is_empty() && queued.is_empty() {
         small_bytes.clear();
@@ -1729,33 +1933,8 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
     let mut own_buffers: Vec<(ID3D12Resource, usize)> = Vec::new();
 
     if !small_spans.is_empty() {
-        small_spans.sort_unstable_by_key(|&(at, _, _, seq)| (at, seq));
         let mut merged_bytes: Vec<u8> = Vec::new();
-        let mut runs: Vec<(u64, bool, usize, usize)> = Vec::with_capacity(small_spans.len());
-        let mut i = 0;
-        while i < small_spans.len() {
-            let run_start = small_spans[i].0;
-            let mut run_end = run_start + small_spans[i].2 as u64;
-            let mut j = i + 1;
-            while j < small_spans.len() && small_spans[j].0 <= run_end {
-                run_end = run_end.max(small_spans[j].0 + small_spans[j].2 as u64);
-                j += 1;
-            }
-            if j == i + 1 {
-                runs.push((run_start, false, small_spans[i].1, small_spans[i].2));
-            } else {
-                small_spans[i..j].sort_unstable_by_key(|&(_, _, _, seq)| seq);
-                let run_len = (run_end - run_start) as usize;
-                let moff = merged_bytes.len();
-                merged_bytes.resize(moff + run_len, 0);
-                for &(at, off, len, _) in &small_spans[i..j] {
-                    let rel = (at - run_start) as usize;
-                    merged_bytes[moff + rel..moff + rel + len].copy_from_slice(&small_bytes[off..off + len]);
-                }
-                runs.push((run_start, true, moff, run_len));
-            }
-            i = j;
-        }
+        let runs = small_runs(&mut small_spans, &small_bytes, &mut merged_bytes, bridge.as_ref());
 
         let mut idx = 0;
         while idx < runs.len() {
@@ -1827,7 +2006,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
     };
-    let (mut small_bytes, mut small_spans, queued, buffer) = {
+    let (mut small_bytes, mut small_spans, queued, buffer, bridge) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let small_bytes = std::mem::replace(&mut feed.small_bytes, spare_bytes);
@@ -1837,7 +2016,8 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
             feed.staging.taken(q.arena, number);
         }
         let Some(heap) = &feed.heap else { return };
-        (small_bytes, small_spans, queued, heap.shadow.buffer.clone())
+        let bridge = if small_spans.len() > 1 { Bridge::of(&feed) } else { None };
+        (small_bytes, small_spans, queued, heap.shadow.buffer.clone(), bridge)
     };
     if small_spans.is_empty() && queued.is_empty() {
         small_bytes.clear();
@@ -1857,35 +2037,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
     if !small_spans.is_empty() {
         // Sort by destination offset, then sequence number, and collapse every
         // overlapping or touching run into a single contiguous range with
-        // latest-write-wins semantics.
-        small_spans.sort_unstable_by_key(|&(at, _, _, seq)| (at, seq));
+        // latest-write-wins semantics (and, with LARP_HEAP_COALESCE_WIDE=1,
+        // runs a small gap apart, [`Bridge`]).
         let mut merged_bytes: Vec<u8> = Vec::new();
         // (dst_at, from_merged, byte_off, len)
-        let mut runs: Vec<(u64, bool, usize, usize)> = Vec::with_capacity(small_spans.len());
-        let mut i = 0;
-        while i < small_spans.len() {
-            let run_start = small_spans[i].0;
-            let mut run_end = run_start + small_spans[i].2 as u64;
-            let mut j = i + 1;
-            while j < small_spans.len() && small_spans[j].0 <= run_end {
-                run_end = run_end.max(small_spans[j].0 + small_spans[j].2 as u64);
-                j += 1;
-            }
-            if j == i + 1 {
-                runs.push((run_start, false, small_spans[i].1, small_spans[i].2));
-            } else {
-                small_spans[i..j].sort_unstable_by_key(|&(_, _, _, seq)| seq);
-                let run_len = (run_end - run_start) as usize;
-                let moff = merged_bytes.len();
-                merged_bytes.resize(moff + run_len, 0);
-                for &(at, off, len, _) in &small_spans[i..j] {
-                    let rel = (at - run_start) as usize;
-                    merged_bytes[moff + rel..moff + rel + len].copy_from_slice(&small_bytes[off..off + len]);
-                }
-                runs.push((run_start, true, moff, run_len));
-            }
-            i = j;
-        }
+        let runs = small_runs(&mut small_spans, &small_bytes, &mut merged_bytes, bridge.as_ref());
 
         // Pack the coalesced disjoint runs sequentially into as few Staging pieces
         // as possible (typically one single 16 MiB arena cut per send).
@@ -1964,5 +2120,107 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
         if q.arena.is_none() {
             crate::host::retire_submitted(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::{Bridge, SmallSpan, full_cover_latest, prune_covered, small_runs, take_append};
+
+    /// The bytes the runs put at each offset, `len` long, untouched bytes 0xEE.
+    fn lay(runs: &[(u64, bool, usize, usize)], bytes: &[u8], merged: &[u8], len: usize) -> Vec<u8> {
+        let mut out = vec![0xEE; len];
+        for &(at, from_merged, off, n) in runs {
+            let src = if from_merged { &merged[off..off + n] } else { &bytes[off..off + n] };
+            out[at as usize..at as usize + n].copy_from_slice(src);
+        }
+        out
+    }
+
+    #[test]
+    fn without_bridge_runs_merge_only_touching_writes() {
+        let bytes: Vec<u8> = vec![1; 8].into_iter().chain(vec![2; 8]).chain(vec![3; 4]).collect();
+        // [0,8) then [4,12) later (overlap), [20,24) apart.
+        let mut spans: Vec<SmallSpan> = vec![(20, 16, 4, 2), (4, 8, 8, 1), (0, 0, 8, 0)];
+        let mut merged = Vec::new();
+        let runs = small_runs(&mut spans, &bytes, &mut merged, None);
+        assert_eq!(runs.len(), 2);
+        let laid = lay(&runs, &bytes, &merged, 24);
+        assert_eq!(&laid[0..4], &[1; 4]);
+        assert_eq!(&laid[4..12], &[2; 8]);
+        assert_eq!(&laid[12..20], &[0xEE; 8]);
+        assert_eq!(&laid[20..24], &[3; 4]);
+    }
+
+    #[test]
+    fn bridge_joins_gaps_from_title_memory_but_not_across_cards_own() {
+        let title: Vec<u8> = (0..=255u8).cycle().take(0x3000).collect();
+        let start = title.as_ptr() as usize;
+        let bytes = vec![0xA0; 16].into_iter().chain(vec![0xB0; 16]).chain(vec![0xC0; 16]).collect::<Vec<u8>>();
+        // [0x100,0x110) and [0x200,0x210) a 0xF0 gap apart: bridged. [0x900,0x910)
+        // a gap of less than 4 KiB on, but past the card's own [0x400, 0x500): not bridged.
+        let mut spans: Vec<SmallSpan> = vec![(0x100, 0, 16, 0), (0x200, 16, 16, 1), (0x900, 32, 16, 2)];
+        let bridge = Bridge { start, cards_own: vec![(0x400, 0x500)] };
+        let mut merged = Vec::new();
+        let runs = small_runs(&mut spans, &bytes, &mut merged, Some(&bridge));
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].0, runs[0].3), (0x100, 0x110));
+        let laid = lay(&runs, &bytes, &merged, 0x3000);
+        assert_eq!(&laid[0x100..0x110], &[0xA0; 16]);
+        assert_eq!(&laid[0x110..0x200], &title[0x110..0x200]);
+        assert_eq!(&laid[0x200..0x210], &[0xB0; 16]);
+        assert_eq!(&laid[0x900..0x910], &[0xC0; 16]);
+        assert_eq!(&laid[0x210..0x900], &vec![0xEE; 0x900 - 0x210][..]);
+    }
+
+    #[test]
+    fn a_gap_wider_than_4k_is_not_bridged() {
+        let title = vec![7u8; 0x3000];
+        let bytes = vec![1u8; 32];
+        let mut spans: Vec<SmallSpan> = vec![(0, 0, 16, 0), (16 + 4097, 16, 16, 1)];
+        let bridge = Bridge { start: title.as_ptr() as usize, cards_own: vec![(0x2F00, 0x3000)] };
+        let mut merged = Vec::new();
+        assert_eq!(small_runs(&mut spans, &bytes, &mut merged, Some(&bridge)).len(), 2);
+        let mut spans: Vec<SmallSpan> = vec![(0, 0, 16, 0), (16 + 4096, 16, 16, 1)];
+        assert_eq!(small_runs(&mut spans, &bytes, &mut merged, Some(&bridge)).len(), 1);
+    }
+
+    #[test]
+    fn the_latest_write_covering_a_run_goes_up_alone() {
+        let mut bytes = vec![0xAA; 10];
+        bytes.extend((0..128u8).collect::<Vec<u8>>());
+        let group: Vec<SmallSpan> = vec![(10, 0, 10, 0), (0, 10, 128, 1)];
+        assert_eq!(full_cover_latest(0, 128, &group), Some((10, 128)));
+        assert_eq!(full_cover_latest(32, 96, &group), Some((42, 64)));
+        // a later partial write turns it off
+        let mut group = group;
+        group.push((40, 0, 8, 2));
+        assert_eq!(full_cover_latest(0, 128, &group), None);
+        // and the merged result matches the plain replay
+        let title = vec![0u8; 256];
+        let bridge = Bridge { start: title.as_ptr() as usize, cards_own: vec![(200, 256)] };
+        let mut spans: Vec<SmallSpan> = vec![(10, 0, 10, 0), (0, 10, 128, 1)];
+        let mut plain_spans = spans.clone();
+        let (mut m1, mut m2) = (Vec::new(), Vec::new());
+        let wide = small_runs(&mut spans, &bytes, &mut m1, Some(&bridge));
+        let plain = small_runs(&mut plain_spans, &bytes, &mut m2, None);
+        assert_eq!(lay(&wide, &bytes, &m1, 128), lay(&plain, &bytes, &m2, 128));
+        assert!(!wide[0].1, "the covering write is copied from the staged bytes");
+    }
+
+    #[test]
+    fn covered_small_writes_are_pruned_and_partial_ones_kept() {
+        let mut spans: Vec<SmallSpan> = vec![(0x1000, 0, 512, 0), (0x1800, 512, 1024, 1), (0x20000, 1536, 256, 2), (0x0E00, 0, 1024, 3)];
+        assert_eq!(prune_covered(&mut spans, 0x1000, 0x11000), 2);
+        assert_eq!(spans.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0x20000, 0x0E00]);
+    }
+
+    #[test]
+    fn take_append_copies_without_zero_fill() {
+        let src: Vec<u8> = (0u8..=255u8).collect();
+        let mut dst = vec![0xDE, 0xAD];
+        take_append(src.as_ptr() as usize, &mut dst, src.len());
+        assert_eq!(&dst[..2], &[0xDE, 0xAD]);
+        assert_eq!(&dst[2..], src.as_slice());
     }
 }

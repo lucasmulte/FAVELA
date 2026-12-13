@@ -1,6 +1,7 @@
 //! Quality profiles (Motor FAVELA, 09/12/2026): low, medium, high and ultra,
-//! for each console the layer can be (Series X, Series S). A profile is a
-//! value for every quality option of the settings file
+//! below low the minimum ("Minimo · Xbox One", 12/12/2026) and below that
+//! "Xbox 360" (12/12/2026), for each console the layer can be (Series X,
+//! Series S). A profile is a value for every quality option of the settings file
 //! ([`crate::settings::SETTINGS`]); the data is `perfis-qualidade.ini`, beside
 //! this file, which the launcher reads as well (the settings file's own
 //! grammar). Changing one option by hand leaves no profile matching:
@@ -10,6 +11,21 @@
 //! ray tracing; medium is the console's own with ray tracing off and shadows
 //! and volumetrics a step lower; high is exactly the console's own; ultra is
 //! everything at its most with ray tracing on the card's RT Cores.
+//! Asked by the user on 12/12/2026, for weak PCs: the minimum is the Series
+//! S's low on both consoles, with the texture detail at its least, object
+//! and grass detail distance at 0.25, small objects under 2 not drawn, and no
+//! ray tracing. (DLSS or FSR at Performance goes with it, but the upscaler is
+//! no quality option: whoever applies it, the launcher, sets it apart.)
+//! Decided by the user on 12/12/2026, for really weak PCs (integrated
+//! graphics, 4 GB cards, four cores): "Xbox 360" (the name is the user's
+//! joke, on purpose), the minimum of the minimum: the minimum with small
+//! objects under 4 not drawn (the most the option has; its other options are
+//! at their least already). On such PCs the frame follows the draw count,
+//! not the resolution: what lowers it more is what the launcher writes with
+//! it (the Series S, 1280x720 out and never less, an upscaler at
+//! Performance, 30 frames a second, no frame generation) and the layer's own
+//! small-card texture heaps (`larp_gpu::texheap`). Definition:
+//! `X:/favela/integ/XBOX360-PRESET-1212.md`.
 //!
 //! A change of console (Series X, Series S) takes the profile along
 //! (asked by the user on 10/12/2026, as the launcher does): options that
@@ -30,6 +46,10 @@ pub const DATA: &str = include_str!("perfis-qualidade.ini");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
+    /// "Xbox 360": below the minimum, for really weak PCs (12/12/2026).
+    Xbox360,
+    /// "Minimo · Xbox One": below low, for weak PCs (12/12/2026).
+    Minimo,
     Low,
     Medium,
     High,
@@ -37,11 +57,14 @@ pub enum Profile {
 }
 
 impl Profile {
-    pub const ALL: [Profile; 4] = [Profile::Low, Profile::Medium, Profile::High, Profile::Ultra];
+    /// From the least to the most (the menus' order).
+    pub const ALL: [Profile; 6] = [Profile::Xbox360, Profile::Minimo, Profile::Low, Profile::Medium, Profile::High, Profile::Ultra];
 
     /// Its name in the data and in the settings file.
     pub const fn name(self) -> &'static str {
         match self {
+            Profile::Xbox360 => "xbox360",
+            Profile::Minimo => "minimo",
             Profile::Low => "low",
             Profile::Medium => "medium",
             Profile::High => "high",
@@ -191,6 +214,10 @@ pub const KEPT_NONE: &str = "none";
 /// `high.series-s`, as the data's sections are named.
 pub const fn kept_text(profile: Profile, series_s: bool) -> &'static str {
     match (profile, series_s) {
+        (Profile::Xbox360, false) => "xbox360.series-x",
+        (Profile::Xbox360, true) => "xbox360.series-s",
+        (Profile::Minimo, false) => "minimo.series-x",
+        (Profile::Minimo, true) => "minimo.series-s",
         (Profile::Low, false) => "low.series-x",
         (Profile::Low, true) => "low.series-s",
         (Profile::Medium, false) => "medium.series-x",
@@ -294,7 +321,7 @@ mod tests {
     #[test]
     fn the_data_names_only_options_and_their_values_in_every_section() {
         assert_eq!(faults(), Vec::<String>::new());
-        assert_eq!(sections().len(), 8, "four profiles for two consoles");
+        assert_eq!(sections().len(), 12, "six profiles for two consoles");
         assert!(quality_keys().len() > 20);
     }
 
@@ -385,11 +412,93 @@ mod tests {
         }
     }
 
+    /// FAVELA 12/12/2026, asked by the user: the minimum is the Series S's
+    /// low with the texture detail at its least, object and grass detail
+    /// distance at 0.5, small objects under 2 culled and no ray tracing, on
+    /// both consoles; it is no other profile, and the other profiles leave
+    /// the small objects' cull to the title.
+    #[test]
+    fn the_minimum_is_the_series_s_low_with_what_the_user_asked() {
+        let asked = [("texture_detail", "2 levels down"), ("host_rt", "off"), ("lod_scale", "0.25"), ("grass_lod", "0.25"), ("small_cull_threshold", "2")];
+        let low_s = values(Profile::Low, true);
+        for series_s in [false, true] {
+            let minimo = values(Profile::Minimo, series_s);
+            assert_eq!(minimo.len(), low_s.len());
+            for ((key, value), (low_key, low_value)) in minimo.iter().zip(low_s) {
+                assert_eq!(key, low_key);
+                match asked.iter().find(|(k, _)| k == key) {
+                    Some((_, want)) => assert_eq!(value, want, "{key}"),
+                    None => assert_eq!(value, low_value, "{key}: the Series S's low"),
+                }
+            }
+            // The texture detail at its least: the option's last choice.
+            let texture = SETTINGS.iter().find(|s| s.key == "texture_detail").expect("the option");
+            assert_eq!(canonical("texture_detail", "2 levels down"), texture.choices.last().expect("choices").text);
+            // A file with its lines is the minimum, not low.
+            let of = |key: &str| minimo.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned());
+            assert_eq!(matching(series_s, of), Some(Profile::Minimo));
+            for profile in [Profile::Low, Profile::Medium, Profile::High, Profile::Ultra] {
+                let get = values(profile, series_s).iter().find(|(k, _)| *k == "small_cull_threshold").map(|(_, v)| *v);
+                assert_eq!(get, Some("default"), "{profile:?}");
+            }
+        }
+        assert_eq!(Profile::ALL[1], Profile::Minimo, "right above Xbox 360");
+    }
+
+    /// FAVELA 12/12/2026, the user's decision: "Xbox 360" is the minimum with
+    /// small objects under 4 not drawn, the most that option has, on both
+    /// consoles; every other option of it is at the least it can be already;
+    /// it is the least profile, and a file with its lines is it, not the
+    /// minimum.
+    #[test]
+    fn xbox_360_is_the_minimum_with_the_most_small_object_cull() {
+        let cull = SETTINGS.iter().find(|s| s.key == "small_cull_threshold").expect("the option");
+        assert_eq!(cull.choices.last().expect("choices").text, "4", "the most of the option");
+        for series_s in [false, true] {
+            let xbox = values(Profile::Xbox360, series_s);
+            let minimo = values(Profile::Minimo, series_s);
+            assert_eq!(xbox.len(), minimo.len());
+            assert_eq!(xbox.len(), 55, "the 55 keys of the definition");
+            for ((key, value), (min_key, min_value)) in xbox.iter().zip(minimo) {
+                assert_eq!(key, min_key);
+                if *key == "small_cull_threshold" {
+                    assert_eq!((*value, *min_value), ("4", "2"));
+                } else {
+                    assert_eq!(value, min_value, "{key}: the minimum's");
+                }
+            }
+            // A file with its lines is Xbox 360; the minimum's stay the minimum.
+            let of = |lines: &'static [(&'static str, &'static str)]| move |key: &str| lines.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned());
+            assert_eq!(matching(series_s, of(xbox)), Some(Profile::Xbox360));
+            assert_eq!(matching(series_s, of(minimo)), Some(Profile::Minimo));
+            // Where the choices are numbers in order, it has the first (the
+            // least), as low has.
+            for key in ["grass_lod", "lod_scale", "water_reflection_res_x", "water_reflection_res_y"] {
+                let setting = SETTINGS.iter().find(|s| s.key == key).expect("the option");
+                let got = xbox.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+                assert_eq!(got, Some(setting.choices.first().expect("choices").text), "{key}");
+            }
+            // No rays.
+            assert_eq!(canonical(HOST_RT_KEY, xbox.iter().find(|(k, _)| *k == HOST_RT_KEY).expect("rays").1), "off");
+        }
+        assert_eq!(Profile::ALL[0], Profile::Xbox360, "the least first");
+        assert_eq!(Profile::Xbox360.name(), "xbox360");
+    }
+
     #[test]
     fn names_are_read_whatever_their_case_and_others_are_none() {
         assert_eq!(Profile::of(" High "), Some(Profile::High));
         assert_eq!(Profile::of("ULTRA"), Some(Profile::Ultra));
+        assert_eq!(Profile::of(" Minimo "), Some(Profile::Minimo));
+        assert_eq!(Profile::of("XBOX360"), Some(Profile::Xbox360));
+        assert_eq!(Profile::of("xbox 360"), None, "one word, as in the data");
         assert_eq!(Profile::of("custom"), None);
+        // Every profile's kept line is its section's name.
+        for profile in Profile::ALL {
+            for series_s in [false, true] {
+                assert_eq!(kept_text(profile, series_s), format!("{}.{}", profile.name(), console_name(series_s)));
+            }
+        }
         assert_eq!(console_name(true), "series-s");
     }
 

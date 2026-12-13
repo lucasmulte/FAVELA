@@ -201,6 +201,9 @@ enum QuadN {
     Whole,
     Partial,
     Skipped,
+    /// Per frame: draws left out while their variant cannot be used, by the
+    /// fade's rounding ([`cut_while_whole`]).
+    Cut,
     /// Since the start: pixel programs' variants translated, of programs the
     /// console depth-tests before they run, of those storing through views;
     /// variant pipelines made, of them given a pixel stage.
@@ -212,7 +215,7 @@ enum QuadN {
 }
 
 #[cfg(feature = "diagnostics")]
-static QUAD: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static QUAD: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 #[cfg(feature = "diagnostics")]
 fn quad_count(n: impl Into<usize>, by: u64) {
@@ -274,7 +277,7 @@ fn quad_report(frames: f64) {
     let take = |n: QuadN| QUAD[n as usize].swap(0, Ordering::Relaxed) as f64 / frames;
     let [set, other, reset, used] = [Set, SetOther, ResetUnused, UsedSets].map(take);
     let [p0, p1, p2, p3, p4] = [Pixels0, Pixels1, Pixels2, Pixels3, Pixels4].map(take);
-    let [variant, whole, partial, skipped] = [Variant, Whole, Partial, Skipped].map(take);
+    let [variant, whole, partial, skipped, cut] = [Variant, Whole, Partial, Skipped, Cut].map(take);
     let total = |n: QuadN| QUAD[n as usize].load(Ordering::Relaxed);
     tracing::debug!(
         "  quad sample mask, per frame: {set:.1} set ({other:.1} not all enabled, {used:.1} of those used by a draw, \
@@ -282,7 +285,8 @@ fn quad_report(frames: f64) {
          pipeline's: {:.1} by the pixels of the quad enabled: 1 {p1:.1}, 2 {p2:.1}, 3 {p3:.1}, 4 (fewer samples) \
          {p4:.1}, none {p0:.1} (drawn for their stores); {variant:.1} drawn with the variant, {whole:.1} drawn whole \
          (its variant not made yet, or none), {partial:.1} with a pixel of only some of its samples enabled (drawn as \
-         all of them); {skipped:.1} draws not recorded (no pixel enabled); since the start: {} pixel programs' \
+         all of them); {skipped:.1} draws not recorded (no pixel enabled), {cut:.1} left out by the fade's \
+         rounding while their variant was not made (LARP_QUAD_CUT); since the start: {} pixel programs' \
          variants translated ({} of programs the console depth-tests before they run, {} of those storing through \
          views, which the variant runs for pixels the depth test rejects), {} variant pipelines made ({} given a pixel \
          stage)",
@@ -431,6 +435,12 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// `LARP_OPT_RTV_DEDUP=1`: the host list (its [`HostList::id`]) the
+    /// resolved targets below were last set on with `OMSetRenderTargets`
+    /// (`None`: not known, after [`State::clear`] or [`State::set_again`]).
+    host_targets_list: Option<u64>,
+    host_rtvs: Vec<ResolvedTarget>,
+    host_dsv: Option<ResolvedTarget>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -801,6 +811,44 @@ mod resolved_check {
     }
 }
 
+/// A render target or depth view as set on the host list: the title's
+/// texture, the host texture and the view's description, the key that
+/// leaves out an `OMSetRenderTargets` setting what is set
+/// (`LARP_OPT_RTV_DEDUP=1`, larpcity/larp#6316).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct ResolvedTarget {
+    title: usize,
+    host: usize,
+    has_desc: bool,
+    desc: [u32; 10],
+}
+
+impl ResolvedTarget {
+    fn of<T>(title: usize, host: Option<&ID3D12Resource>, desc: Option<&T>) -> Self {
+        Self {
+            title,
+            host: host.map_or(0, |r| r.as_raw() as usize),
+            has_desc: desc.is_some(),
+            desc: desc.map_or([0u32; 10], crate::descriptor::host::view_words),
+        }
+    }
+}
+
+/// `LARP_OPT_RTV_DEDUP=1` (off unless asked for): the title's render
+/// targets set again as they are set on the host list are not set again
+/// (`OMSetRenderTargets` left out). Port of larpcity/larp#6316 (Koscheiles),
+/// GPL-3.0.
+fn rtv_dedup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_OPT_RTV_DEDUP");
+        if on {
+            tracing::info!(target: "larp_gpu::host", "render targets set again as they are set are left out (LARP_OPT_RTV_DEDUP)");
+        }
+        on
+    })
+}
+
 /// The temporaries of a bind, kept with the list's state so that a bind
 /// allocates none (a run's profile: heap allocation 6% of the recording
 /// threads' samples). Each is emptied where it is filled; what one holds
@@ -816,8 +864,10 @@ struct Scratch {
     /// constants.
     addresses: Vec<u64>,
     constants: Vec<u32>,
-    /// [`State::set_targets`]: the host's render target views.
+    /// [`State::set_targets`]: the host's render target views, and their
+    /// keys (`LARP_OPT_RTV_DEDUP=1`).
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    resolved_rtvs: Vec<ResolvedTarget>,
     /// [`State::table_lists`]: the words of the stage's own lists, where
     /// the stage reads each table's list, and the entries one table
     /// selects.
@@ -830,12 +880,13 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed } = self;
+        let Scratch { values, made, addresses, constants, rtvs, resolved_rtvs, words, starts, selected, viewed } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
+        resolved_rtvs.reuse();
         words.reuse();
         starts.reuse();
         selected.reuse();
@@ -1851,9 +1902,54 @@ struct Span<T = crate::shadow::Shadow> {
 /// order (`11, 10, 11`) cannot move the gate back and admit a frame again.
 /// (`saturating_add(1)` gives `u64::MAX - 1` and `u64::MAX` the same stamp,
 /// admitted once.) (larpcity/larp 549b0df, #4178.)
-fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
-    let stamp = frame.saturating_add(1);
-    last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
+///
+/// Two stamps: `claimed` admits the frame, `completed` says its pass has
+/// made its views and queued its refreshes. The recorder that wins a frame
+/// claims it before it takes `lock`, so the other recorders of that frame
+/// return at once instead of waiting on `lock` for the whole pass (up to
+/// 2-3 ms a frame with 8 recording threads). `lock` still keeps passes of
+/// different frames one at a time, and an earlier frame that gets `lock`
+/// after a newer one has completed is skipped (`completed`).
+/// `early_claim` false (`LARP_OPT_HEAP_PASS_CLAIM=0`) is the gate as it
+/// was: the frame is claimed only once `lock` is held.
+///
+/// Port of larpcity/larp#5504 and #5664 (kdima8398-ctrl), GPL-3.0: always
+/// together, #5504 alone made the siblings wait and cost ~3 fps upstream.
+struct HeapPass<'a> {
+    completed: &'a AtomicU64,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    fn begin(
+        claimed: &AtomicU64,
+        completed: &'a AtomicU64,
+        lock: &'a std::sync::Mutex<()>,
+        frame: u64,
+        early_claim: bool,
+    ) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if claimed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        if early_claim && claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
+            return None;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !early_claim && claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
+            return None;
+        }
+        // A strictly newer frame may have claimed and completed while this
+        // one waited for `lock`: the earlier frame is not run after it.
+        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+    }
+
+    /// After the pass's views are made and its refreshes queued, still
+    /// under `lock`.
+    fn finish(self) {
+        self.completed.fetch_max(self.stamp, Ordering::Release);
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -2044,6 +2140,49 @@ fn mesh_late() -> bool {
         tracing::info!(late, "pipelines: mesh draws of the view do not wait for theirs (LARP_MESH_LATE)");
         late
     })
+}
+
+/// Whether a draw whose quad sample mask leaves out some pixels of the quad
+/// is left out while its quad mask variant cannot be used, instead of being
+/// drawn whole (`LARP_QUAD_CUT=0`: drawn whole, as before). The title fades
+/// objects in and out with these masks, and its level-of-detail changes
+/// cross-fade two meshes with masks that complement each other: the values
+/// one diagnostics run saw (10/12, `quad sample mask: first set`) were the
+/// pixel sets {0} and {1, 2, 3}, {2} and {0, 1, 3}, {1, 2} and {0, 3}, and
+/// all, some 50 to 90 draws a frame for each count of pixels. Drawn whole,
+/// both meshes of a change showed in full for the frames a worker took to
+/// make the variant (334 ms on average when compiled anew, up to 10 s): the
+/// trees and bushes ahead seemed to grow leaves, then lost the old ones at
+/// once. Rounded ([`cut_while_whole`]), one of the two shows at each moment,
+/// the old one up to the fade's middle and the new one from there.
+fn quad_cut() -> bool {
+    static CUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CUT.get_or_init(|| {
+        let cut = parse_quad_cut(std::env::var("LARP_QUAD_CUT").ok().as_deref());
+        tracing::info!(
+            cut,
+            "pipelines: a fading draw whose quad mask variant is not made is rounded to shown or left out (LARP_QUAD_CUT)"
+        );
+        cut
+    })
+}
+
+/// The value of `LARP_QUAD_CUT`: on unless `0`.
+fn parse_quad_cut(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether a fading draw that enables the quad's `pixels` (bit `i`: pixel
+/// `i`, as [`Quad::Pixels`]) is left out while it would be drawn whole
+/// ([`quad_cut`]): with fewer than half of the four, and with exactly half
+/// unless pixel 0 is among them. Of two masks that complement each other,
+/// exactly one is drawn.
+fn cut_while_whole(pixels: u32) -> bool {
+    match (pixels & 0xf).count_ones() {
+        0 | 1 => true,
+        2 => pixels & 1 == 0,
+        _ => false,
+    }
 }
 
 /// Whether a target of this size is one of the view's: at least 1,280 wide
@@ -2438,6 +2577,9 @@ impl State {
             depth_handle,
             targets_set,
             target_views,
+            host_targets_list,
+            host_rtvs,
+            host_dsv,
             depth_view,
             viewports,
             scissors,
@@ -2503,6 +2645,9 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *host_targets_list = None;
+        host_rtvs.reuse();
+        *host_dsv = None;
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -2702,7 +2847,10 @@ impl State {
 
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
     /// and whose first stage stores nothing: it is not recorded (no pixel of
-    /// it exists, and its vertices leave nothing behind).
+    /// it exists, and its vertices leave nothing behind). Also, with
+    /// `LARP_QUAD_CUT` on (the default), one whose mask enables some pixels
+    /// while a worker makes its quad mask variant, if the fade's rounding
+    /// leaves it out ([`cut_while_whole`]) and none of its stages stores.
     fn masked_out(&mut self) -> bool {
         if self.quad_mask.is_none() {
             return false;
@@ -2710,8 +2858,24 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
-            && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+        let stores = |s: &crate::pipeline::host::Stage| s.translated().stores || s.translated().stores_images;
+        let out = match self.quad_class(p) {
+            Quad::Pixels(0, _) => !p.stages.first().is_some_and(stores),
+            Quad::Pixels(pixels, _) => {
+                let cut = quad_cut()
+                    && cut_while_whole(pixels)
+                    && !p.stages.iter().any(stores)
+                    && self.quad_variant_pending();
+                #[cfg(feature = "diagnostics")]
+                if cut {
+                    quad_count(QuadN::Pixels0 as usize + pixels.count_ones() as usize, 1);
+                    quad_count(QuadN::Cut, 1);
+                    self.quad_used();
+                }
+                return cut;
+            }
+            Quad::Whole => false,
+        };
         #[cfg(feature = "diagnostics")]
         if out {
             quad_count(QuadN::Skipped, 1);
@@ -2720,11 +2884,23 @@ impl State {
         out
     }
 
+    /// Whether the quad mask variant of the bound pipeline is still being
+    /// made: not made yet, and not known to be impossible. Queues it on first
+    /// use, as [`State::quad_pipeline`] does. One that cannot be made, or is
+    /// made with other geometry stages than the draw's, is drawn whole for
+    /// good, as before `LARP_QUAD_CUT`: rounded out, an object the title
+    /// holds at a partial mask would never show.
+    fn quad_variant_pending(&self) -> bool {
+        let this = self.pipeline as This;
+        crate::pipeline::quad_pipeline(this).is_none() && !crate::pipeline::quad_cannot_be_made(this)
+    }
+
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
     /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
-    /// or when it cannot be (drawn whole, as without the mask).
+    /// or when it cannot be (drawn whole, as without the mask, where
+    /// [`State::masked_out`] did not round it out: `LARP_QUAD_CUT`).
     fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
@@ -2881,6 +3057,10 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        if rtv_dedup() {
+            self.targets_viewed_once(list, host);
+            return;
+        }
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         for record in &self.target_views {
@@ -2925,6 +3105,94 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+    }
+
+    /// [`State::targets_viewed`] with `LARP_OPT_RTV_DEDUP=1`: the same views,
+    /// and `OMSetRenderTargets` left out where the list has them set already
+    /// (the same list since the targets were set on it, and no pass of the
+    /// layer's left state of its own on it, [`HostList::pass_state_pending`]).
+    fn targets_viewed_once(&mut self, list: &HostList, host: &crate::host::Host) {
+        type Target<'a> = (Option<&'a crate::resource::HostTexture>, Option<D3D12_RENDER_TARGET_VIEW_DESC>);
+        let mut keys = std::mem::take(&mut self.scratch.resolved_rtvs);
+        keys.clear();
+        // The targets for the views, without allocating on the way (eight on
+        // the stack, as larpcity/larp#6316 keeps them; more in `overflow`).
+        let mut stack: [Target<'_>; 8] = [(None, None); 8];
+        let mut overflow: Vec<Target<'_>> = Vec::new();
+        for record in &self.target_views {
+            let Some(copy) = crate::resource::host_texture_ref(record.resource) else {
+                // A typed null view still takes its slot ([`State::targets_viewed`]).
+                let null = record.desc().filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
+                if let Some(desc) = null {
+                    let at = keys.len();
+                    keys.push(ResolvedTarget::of(0, None, Some(&desc)));
+                    if at < stack.len() {
+                        stack[at] = (None, Some(desc));
+                    } else {
+                        overflow.push((None, Some(desc)));
+                    }
+                }
+                continue;
+            };
+            self.targets.push(record.resource as usize);
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(record.resource);
+            let desc = record.desc();
+            let at = keys.len();
+            keys.push(ResolvedTarget::of(record.resource as usize, Some(&copy.texture), desc.as_ref()));
+            if at < stack.len() {
+                stack[at] = (Some(copy), desc);
+            } else {
+                overflow.push((Some(copy), desc));
+            }
+        }
+        self.depth = 0;
+        self.depth_state = DEPTH_WRITE;
+        let depth = self.depth_view.and_then(|record| {
+            let copy = crate::resource::host_texture_ref(record.resource)?;
+            self.depth = record.resource as usize;
+            let desc = record.depth_desc();
+            self.depth_state = depth_state(copy.format(), desc.as_ref());
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(record.resource);
+            Some((ResolvedTarget::of(record.resource as usize, Some(&copy.texture), desc.as_ref()), copy, desc))
+        });
+        self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        let id = list.id();
+        let depth_key = depth.as_ref().map(|d| d.0);
+        if !list.pass_state_pending()
+            && self.host_targets_list == Some(id)
+            && self.host_dsv == depth_key
+            && self.host_rtvs == keys
+        {
+            self.scratch.resolved_rtvs = keys;
+            return;
+        }
+        let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
+        rtvs.clear();
+        let on_stack = keys.len().min(stack.len());
+        for (copy, desc) in stack[..on_stack].iter().chain(&overflow) {
+            let handle = match copy {
+                Some(copy) => host.rtv_for(rtvs.len() as u32, copy, desc.as_ref()),
+                None => host.rtv(rtvs.len() as u32, None, desc.as_ref()),
+            };
+            rtvs.push(handle);
+        }
+        let dsv = depth.as_ref().map(|(_, copy, desc)| host.dsv(&copy.texture, desc.as_ref()));
+        // SAFETY: an open list; the views were just made.
+        unsafe {
+            list.list.OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(std::ptr::from_ref),
+            )
+        };
+        self.scratch.rtvs = rtvs;
+        std::mem::swap(&mut self.host_rtvs, &mut keys);
+        self.scratch.resolved_rtvs = keys;
+        self.host_dsv = depth_key;
+        self.host_targets_list = Some(id);
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -3068,6 +3336,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.host_targets_list = None;
         if list.is_compute() {
             return;
         }
@@ -4012,17 +4281,17 @@ impl State {
         // (larpcity/larp 549b0df, #4178: a gate that only moves forward, so
         // recorders arriving out of order do not admit a frame again, and
         // admitted passes one at a time through the refreshes, so a later
-        // frame's do not overtake an earlier one's.)
-        static FRAME: AtomicU64 = AtomicU64::new(0);
+        // frame's do not overtake an earlier one's.) The frame is claimed
+        // before the lock and completed after the refreshes ([`HeapPass`];
+        // larpcity/larp#5504 and #5664).
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        let early_claim = crate::perf_flags::opt_heap_pass_claim();
+        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame, early_claim) else {
             return Some(gpu);
-        }
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if !admit_heap_pass_frame(&FRAME, frame) {
-            return Some(gpu);
-        }
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4122,7 +4391,12 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            // The pass's own remake of this slot does not name it for the
+            // next pass (larpcity/larp#2839, `HeapPassLook`).
+            let view = handle.and_then(|handle| {
+                let _look = crate::descriptor::host::HeapPassLook::enter(host, index);
+                host.mirror(index, handle, true)
+            });
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4222,7 +4496,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
-        drop(_pass);
+        pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -7434,7 +7708,7 @@ fn split_report(frames: f64) {
         "  indirect dispatches of programs that take their first group's number, per frame: {:.1} executed as the \
          title made them ({cpu:.1} bounded by the CPU's caps, {writer:.1} by their writer's groups, {screen:.1} by \
          the screen's tiles, {unread:.1} with no bound read and nothing read that passes the limit); {split:.1} \
-         executed in two parts through our clamp pass ({} programs), by program, most first: {}",
+         executed in parts through our clamp pass ({} programs), by program, most first: {}",
         cpu + writer + screen + unread,
         by.len(),
         most.join(", "),
@@ -8290,6 +8564,50 @@ mod fixed_state_tests {
 }
 
 #[cfg(test)]
+mod quad_cut_tests {
+    use super::{cut_while_whole, parse_quad_cut};
+
+    /// The pixels a mask enables at one sample, as `State::quad_class_of`
+    /// counts them.
+    fn pixels(mask: u64) -> u32 {
+        (0..4).fold(0, |b, i| b | u32::from((mask >> (16 * i)) & 1 != 0) << i)
+    }
+
+    #[test]
+    fn of_two_complementary_fade_masks_exactly_one_is_drawn() {
+        for m in 1..15u32 {
+            assert_ne!(cut_while_whole(m), cut_while_whole(!m & 0xf), "mask {m:04b}");
+        }
+        // The values a diagnostics run saw (10/12), by pairs.
+        let seen = [
+            (0x0000_0000_0000_ffff_u64, 0xffff_ffff_ffff_0000_u64),
+            (0x0000_ffff_0000_0000, 0xffff_0000_ffff_ffff),
+            (0x0000_ffff_ffff_0000, 0xffff_0000_0000_ffff),
+        ];
+        for (a, b) in seen {
+            assert_eq!(pixels(a) | pixels(b), 0xf);
+            assert_eq!(pixels(a) & pixels(b), 0);
+            assert_ne!(cut_while_whole(pixels(a)), cut_while_whole(pixels(b)));
+        }
+        // A fade in goes {0}, {0, 3}, {0, 1, 3}: shown from its middle on.
+        assert!(cut_while_whole(0b0001));
+        assert!(!cut_while_whole(0b1001));
+        assert!(!cut_while_whole(0b1011));
+        assert!(cut_while_whole(0));
+        assert!(!cut_while_whole(0xf));
+    }
+
+    #[test]
+    fn the_quad_cut_is_on_unless_0() {
+        assert!(parse_quad_cut(None));
+        assert!(parse_quad_cut(Some("1")));
+        assert!(parse_quad_cut(Some("")));
+        assert!(!parse_quad_cut(Some("0")));
+        assert!(!parse_quad_cut(Some(" 0 ")));
+    }
+}
+
+#[cfg(test)]
 mod view_shaped_tests {
     use super::view_shaped;
 
@@ -8313,7 +8631,9 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Picked, Picks, admit_heap_pass_frame};
+    use std::sync::Mutex;
+
+    use super::{HeapPass, Picked, Picks};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -8435,41 +8755,172 @@ mod picks_tests {
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
     }
 
+    fn run_heap_pass(claimed: &AtomicU64, completed: &AtomicU64, lock: &Mutex<()>, frame: u64, early: bool) -> bool {
+        let Some(pass) = HeapPass::begin(claimed, completed, lock, frame, early) else { return false };
+        pass.finish();
+        true
+    }
+
+    #[test]
+    fn heap_pass_publishes_completion_only_after_finish() {
+        for early in [true, false] {
+            let claimed = AtomicU64::new(0);
+            let completed = AtomicU64::new(0);
+            let lock = Mutex::new(());
+            let pass = HeapPass::begin(&claimed, &completed, &lock, 0, early).unwrap();
+            assert_eq!(claimed.load(Ordering::Acquire), 1);
+            // Still making views and queueing refreshes: not completed.
+            assert_eq!(completed.load(Ordering::Acquire), 0);
+            pass.finish();
+            assert_eq!(completed.load(Ordering::Acquire), 1);
+            assert!(HeapPass::begin(&claimed, &completed, &lock, 0, early).is_none());
+        }
+    }
+
+    #[test]
+    fn heap_pass_eight_thread_burst_admits_exactly_one_without_blocking_siblings() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        const THREADS: usize = 8;
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let start = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let skipped = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let claimed = Arc::clone(&claimed);
+            let completed = Arc::clone(&completed);
+            let lock = Arc::clone(&lock);
+            let start = Arc::clone(&start);
+            let winners = Arc::clone(&winners);
+            let skipped = Arc::clone(&skipped);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                if let Some(pass) = HeapPass::begin(&claimed, &completed, &lock, 42, true) {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                    // Holds the lock until every sibling of the frame has
+                    // returned: one waiting on the lock would never end this.
+                    while skipped.load(Ordering::Acquire) < THREADS - 1 {
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(claimed.load(Ordering::Acquire), 43);
+                    assert_eq!(completed.load(Ordering::Acquire), 0);
+                    pass.finish();
+                } else {
+                    skipped.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert_eq!(skipped.load(Ordering::Relaxed), THREADS - 1);
+        assert_eq!(claimed.load(Ordering::Acquire), 43);
+        assert_eq!(completed.load(Ordering::Acquire), 43);
+    }
+
+    #[test]
+    fn heap_pass_serializes_overlapping_different_frames_and_skips_stale() {
+        use std::sync::atomic::AtomicBool;
+
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+
+        let pass10 = HeapPass::begin(&claimed, &completed, &lock, 10, true).unwrap();
+        assert_eq!(claimed.load(Ordering::Acquire), 11);
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+
+        // The next frame's first recorder claims frame 11 and waits for
+        // frame 10's pass on the lock.
+        let t2_entered = Arc::new(AtomicBool::new(false));
+        let t2 = {
+            let claimed = Arc::clone(&claimed);
+            let completed = Arc::clone(&completed);
+            let lock = Arc::clone(&lock);
+            let t2_entered = Arc::clone(&t2_entered);
+            std::thread::spawn(move || {
+                let pass11 = HeapPass::begin(&claimed, &completed, &lock, 11, true).unwrap();
+                assert_eq!(completed.load(Ordering::Acquire), 11);
+                t2_entered.store(true, Ordering::Release);
+                pass11.finish();
+            })
+        };
+
+        while claimed.load(Ordering::Acquire) < 12 {
+            std::thread::yield_now();
+        }
+        // Siblings of both frames return at once meanwhile.
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 10, true).is_none());
+        assert!(HeapPass::begin(&claimed, &completed, &lock, 11, true).is_none());
+        assert!(!t2_entered.load(Ordering::Acquire));
+
+        pass10.finish();
+        t2.join().unwrap();
+        assert!(t2_entered.load(Ordering::Acquire));
+        assert_eq!(completed.load(Ordering::Acquire), 12);
+
+        // An earlier frame that reaches the lock after a newer one completed
+        // is skipped, and `completed` does not go back.
+        let stale_claimed = AtomicU64::new(10);
+        let stale_completed = AtomicU64::new(12);
+        let stale_lock = Mutex::new(());
+        assert!(HeapPass::begin(&stale_claimed, &stale_completed, &stale_lock, 10, true).is_none());
+        assert_eq!(stale_completed.load(Ordering::Acquire), 12);
+    }
+
     #[test]
     fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
-        let gate = AtomicU64::new(0);
-        let frames = [0u64, 0, 11, 10, 11, 12];
-        let admitted: Vec<bool> = frames.iter().map(|&f| admit_heap_pass_frame(&gate, f)).collect();
-        assert_eq!(admitted, vec![true, false, true, false, false, true]);
-        assert_eq!(gate.load(Ordering::Relaxed), 13);
+        for early in [true, false] {
+            let claimed = AtomicU64::new(0);
+            let completed = AtomicU64::new(0);
+            let lock = Mutex::new(());
+            let frames = [0u64, 0, 11, 10, 11, 12];
+            let admitted: Vec<bool> =
+                frames.iter().map(|&f| run_heap_pass(&claimed, &completed, &lock, f, early)).collect();
+            assert_eq!(admitted, vec![true, false, true, false, false, true]);
+            assert_eq!(claimed.load(Ordering::Relaxed), 13);
+            assert_eq!(completed.load(Ordering::Relaxed), 13);
 
-        assert!(admit_heap_pass_frame(&gate, u64::MAX - 2));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX - 1);
-        assert!(admit_heap_pass_frame(&gate, u64::MAX - 1));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX);
-        assert!(!admit_heap_pass_frame(&gate, u64::MAX));
-        assert!(!admit_heap_pass_frame(&gate, 0));
+            assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 2, early));
+            assert_eq!(claimed.load(Ordering::Acquire), u64::MAX - 1);
+            assert_eq!(completed.load(Ordering::Acquire), u64::MAX - 1);
+            assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 1, early));
+            assert_eq!(claimed.load(Ordering::Acquire), u64::MAX);
+            assert_eq!(completed.load(Ordering::Acquire), u64::MAX);
+            assert!(!run_heap_pass(&claimed, &completed, &lock, u64::MAX, early));
+            assert!(!run_heap_pass(&claimed, &completed, &lock, 0, early));
+        }
     }
 
     #[test]
     fn heap_pass_fast_path_and_gate_agree_at_saturation() {
-        let gate = AtomicU64::new(0);
-        let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
+        for early in [true, false] {
+            let claimed = AtomicU64::new(0);
+            let completed = AtomicU64::new(0);
+            let lock = Mutex::new(());
+            let fast_path = |frame: u64| claimed.load(Ordering::Acquire) >= frame.saturating_add(1);
 
-        assert!(!fast_path(u64::MAX - 2));
-        assert!(admit_heap_pass_frame(&gate, u64::MAX - 2));
-        assert!(fast_path(u64::MAX - 2));
+            assert!(!fast_path(u64::MAX - 2));
+            assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 2, early));
+            assert!(fast_path(u64::MAX - 2));
 
-        // Both recorders miss the fast path; by the time the earlier frame
-        // takes the lock, the later one was admitted.
-        assert!(!fast_path(u64::MAX - 1));
-        assert!(!fast_path(u64::MAX));
-        assert!(admit_heap_pass_frame(&gate, u64::MAX));
-        assert!(!admit_heap_pass_frame(&gate, u64::MAX - 1));
+            // Both recorders miss the fast path; by the time the earlier
+            // frame tries to claim, the later one has claimed and completed.
+            assert!(!fast_path(u64::MAX - 1));
+            assert!(!fast_path(u64::MAX));
+            assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX, early));
+            assert!(!run_heap_pass(&claimed, &completed, &lock, u64::MAX - 1, early));
 
-        assert!(fast_path(u64::MAX - 2));
-        assert!(fast_path(u64::MAX - 1));
-        assert!(fast_path(u64::MAX));
+            assert!(fast_path(u64::MAX - 2));
+            assert!(fast_path(u64::MAX - 1));
+            assert!(fast_path(u64::MAX));
+        }
     }
 
     #[test]

@@ -1055,6 +1055,10 @@ extern "system" fn phases_created() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     // The start was taken: `LARP_AUTO_START` presses nothing from now on.
     larp_hle::modules::gameinput::autostart::start_taken();
+    // FAVELA: on a first opening the screen of the second part comes up
+    // now, before the title creates its phases' pipelines (some 14 s of a
+    // black screen before, `larp_gpu::prep`).
+    larp_hle::modules::d3d12x::phases_begin();
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
     result
@@ -1777,7 +1781,11 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    // Asked whatever the pick: the first question takes what the settings
+    // ask, the own upscaler's scale too ([`own_scale`]), which the title
+    // reads right after this.
+    let answers = larp_hle::dlss::answers();
+    let answered = if picked == 6 && caps & 0x40 != 0 && answers { 7 } else { picked };
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -1870,10 +1878,12 @@ extern "system" fn reset_sizes() {
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
-/// Series S the function gives the output size, which no state of the
-/// title renders at (its own upscaler renders at 0.6667 of the output on
-/// both consoles, its Series S branch here too) and whose render targets
-/// the title's write-combined heap has no room for.
+/// Series S the function gives the output size, which the title's own
+/// upscaler renders at only for native ([`own_scale`]; else 0.6667 of the
+/// output on both consoles, its Series S branch here too). Native (1.0:
+/// DLAA, FSR Native AA) fits the write-combined heap as it is grown, on a
+/// Series X only: the title asserts at it on a Series S, where
+/// `larp_gpu::dlss` answers it as Quality.
 /// The render size on the path DLSS or FSR answers is the part of the output size
 /// the settings ask for, on the title's grid (`larp_gpu::dlss`
 /// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
@@ -1890,6 +1900,105 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
+}
+
+/// The stub put in place of the title's store of its own upscaler's scale
+/// (`larp_game::hooks::OWN_SCALE_STORE`, `mov dword [rcx+90h], 2/3`): the
+/// same store, of the `f32` at `scale_at` (`larp_gpu::dlss`
+/// `own_scale_address`). rax is free there: the next instruction calls a
+/// function that takes nothing and returns in xmm0, and no flags are
+/// changed.
+fn own_scale_stub(scale_at: usize) -> Vec<u8> {
+    let mut stub = vec![0x48, 0xB8]; // mov rax, scale_at
+    stub.extend((scale_at as u64).to_le_bytes());
+    stub.extend([0x8B, 0x00]); // mov eax, [rax]
+    stub.extend([0x89, 0x81, 0x90, 0x00, 0x00, 0x00]); // mov [rcx+90h], eax
+    stub.push(0xC3); // ret
+    stub
+}
+
+#[cfg(test)]
+mod population_tests {
+    use super::place_group;
+
+    /// larpcity/larp PR #2563's rule: a group's detours are placed in order
+    /// and the first refusal stops it; it works only if all were placed.
+    #[test]
+    fn a_group_stops_at_its_first_refusal() {
+        let specs = ["a", "b", "c"];
+        assert_eq!(place_group(&specs, |_| true), 3);
+        let mut tried = Vec::new();
+        let placed = place_group(&specs, |name| {
+            tried.push(*name);
+            *name != "b"
+        });
+        assert_eq!((placed, tried), (1, vec!["a", "b"]));
+        assert_eq!(place_group(&specs, |_| false), 0);
+    }
+
+    /// The stand-in's signature is the getters': no argument, a float back.
+    #[test]
+    fn a_stand_in_multiplies_the_original_s_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        extern "C" fn original() -> f32 {
+            0.8
+        }
+        static SLOT: AtomicUsize = AtomicUsize::new(0);
+        SLOT.store(original as *const () as usize, Ordering::Release);
+        assert_eq!(super::density_original(&SLOT), 0.8);
+    }
+}
+
+#[cfg(test)]
+mod own_scale_tests {
+    use super::own_scale_stub;
+
+    /// The stub stores the f32 at the address given where the title stored
+    /// 2/3, run from the bytes as they are: the store and the return.
+    #[test]
+    fn the_stub_stores_the_asked_scale_where_the_title_stored_two_thirds() {
+        let stub = own_scale_stub(0x1122_3344_5566_7788);
+        assert_eq!(&stub[..2], &[0x48, 0xB8]);
+        assert_eq!(&stub[2..10], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&stub[10..12], &[0x8B, 0x00]);
+        // The store's destination is the title's own: `OWN_SCALE_STORE`'s
+        // ModRM and displacement (`[rcx+90h]`), from eax in place of its
+        // immediate (89 /r for C7 /0).
+        assert_eq!(stub[12], 0x89);
+        assert_eq!(&stub[13..18], &larp_game::hooks::OWN_SCALE_STORE[1..6]);
+        assert_eq!(stub.last(), Some(&0xC3));
+        assert_eq!(stub.len(), 19);
+    }
+}
+
+/// Gives the title's own upscaler, in the image at `base`, the scale
+/// `larp_gpu::dlss` asks (`own_scale_address`): the title's 2/3, or the
+/// output's size for native without DLSS or FSR (its own temporal
+/// anti-aliasing at 100%). False if not placed, which leaves the title's
+/// 2/3. Call before the title runs.
+pub fn own_scale(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    let stub = own_scale_stub(larp_hle::dlss::own_scale_address());
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; the ten bytes are compared before the call is written, no
+    // branch enters them but at their first, and no title code runs yet.
+    match unsafe { larp_loader::call_stub(base + mode.own_scale, &larp_game::hooks::OWN_SCALE_STORE, &stub) } {
+        Ok(()) => {
+            larp_hle::dlss::own_scale_hooked();
+            tracing::debug!(
+                "hook: the own upscaler's scale at title+{:#x} (LARP_UPSCALER): the title's 2/3, or native (its TAA at 100%)",
+                mode.own_scale
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "upscaler: the own upscaler's scale at title+{:#x} not placed: {e}; without DLSS or FSR the title \
+                 renders at its 2/3 (no native)",
+                mode.own_scale
+            );
+            false
+        }
+    }
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
@@ -1924,6 +2033,8 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
                 "hook: frame_upscaler_pick_mode at title+{:#x} (LARP_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
                 f.rva
             );
+            // The own upscaler's scale: read where the pick answered its own.
+            own_scale(base, mode);
             // The frame reset last: a change of the settings while the
             // title runs needs it, the start does not.
             let f = &mode.reset_sizes;
@@ -2185,6 +2296,127 @@ extern "system" fn rain_height_range_read() -> usize {
     larp_hle::rainrange::read()
 }
 
+/// FAVELA: the title's own first-person view (`larp_hle::firstperson`, from
+/// larpcity/larp PR #2767), in the image at `base` if its build has the table
+/// and every place compares: the `first_person` option (the menus,
+/// `settings.ini`, `LARP_FIRST_PERSON`) then drives the title's own view
+/// transitions; off, nothing of it acts. After the settings were read (the
+/// prompt is unlocked only with the option on at the start), before the title
+/// runs.
+pub fn first_person(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
+        larp_hle::firstperson::refuse("no hooks for this build (first-person view)");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // thread runs yet; `install` compares every place before it writes.
+    unsafe { larp_hle::firstperson::install(base, p) };
+}
+
+// The crowd's and the traffic's density getters (larpcity/larp PR #2563,
+// ZerefDragnee1l, GPL-3.0; `larp_hle::population`): each original, then
+// multiplied on its way back. Every getter takes no argument and returns its
+// float in xmm0 (read in the player's 1.0.2.1 image), so a plain function of
+// that signature stands in for it (upstream: naked stubs).
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+/// The original getter a detour saved in `slot`, called.
+fn density_original(slot: &AtomicUsize) -> f32 {
+    type Getter = extern "C" fn() -> f32;
+    // SAFETY: the detour saved the original's relay there before it could
+    // run this, with this signature (module comment above).
+    let original: Getter = unsafe { std::mem::transmute(slot.load(Ordering::Acquire)) };
+    original()
+}
+
+extern "C" fn ped_desired_scale_hook() -> f32 {
+    density_original(&ORIG_PED_DESIRED_SCALE) * larp_hle::population::crowd_cap_factor()
+}
+
+extern "C" fn ped_density_hook() -> f32 {
+    density_original(&ORIG_PED_DENSITY) * larp_hle::population::crowd_factor()
+}
+
+extern "C" fn ped_scenario_density_hook() -> f32 {
+    density_original(&ORIG_PED_SCENARIO_DENSITY) * larp_hle::population::crowd_factor()
+}
+
+extern "C" fn vehicle_density_hook() -> f32 {
+    density_original(&ORIG_VEHICLE_DENSITY) * larp_hle::population::traffic_factor()
+}
+
+extern "C" fn vehicle_parked_density_hook() -> f32 {
+    density_original(&ORIG_VEHICLE_PARKED_DENSITY) * larp_hle::population::traffic_factor()
+}
+
+/// Places a group's detours in order and stops at the first that fails
+/// (larpcity/larp PR #2563): how many were placed. The group works only if
+/// that is all of them; those placed before a failure stay (a detour is not
+/// taken back) and multiply by 1, the group being marked refused.
+fn place_group<T>(specs: &[T], mut place: impl FnMut(&T) -> bool) -> usize {
+    specs.iter().take_while(|s| place(s)).count()
+}
+
+/// Detours the crowd's and the traffic's density getters in the image at
+/// `base`, for each group whose density (the settings, read before) is not
+/// the game's own: at 100% nothing of it is placed (`larp_hle::population`).
+/// Every entry is compared before it is written (the loader's detour). Call
+/// before the title runs.
+pub fn population(blake3_hex: &str, base: usize) {
+    use larp_hle::population::{self, Group};
+    let groups = [Group::Crowd, Group::Traffic].into_iter().filter(|g| population::wanted_at_start(*g)).collect::<Vec<_>>();
+    if groups.is_empty() {
+        tracing::debug!("hook: population densities at the game's own (100%): nothing placed");
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population) else {
+        for g in groups {
+            population::mark(g, false);
+        }
+        return;
+    };
+    let place = |&(name, f, hook, slot): &(&str, larp_game::hooks::Function, usize, &AtomicUsize)| {
+        // SAFETY: this build's table (its hash), the image mapped at `base`,
+        // no title thread yet; the detour compares the entry before it writes.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
+            Ok(()) => {
+                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "hook: {name} at title+{:#x} not placed", f.rva);
+                false
+            }
+        }
+    };
+    for g in groups {
+        let placed = match g {
+            Group::Crowd => {
+                let [a, b, c] = p.crowd();
+                let specs = [
+                    (a.0, a.1, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+                    (b.0, b.1, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+                    (c.0, c.1, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+                ];
+                place_group(&specs, &place) == specs.len()
+            }
+            Group::Traffic => {
+                let [a, b] = p.traffic();
+                let specs = [
+                    (a.0, a.1, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+                    (b.0, b.1, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+                ];
+                place_group(&specs, &place) == specs.len()
+            }
+        };
+        population::mark(g, placed);
+    }
+}
+
 /// Detours the rain collision phase's prepare and retargets the height
 /// map build's two reads of the phase's height range in the image at
 /// `base`, if it is a build we have them for: the build then turns a
@@ -2280,6 +2512,69 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+}
+
+/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// option asked for, in the image at `base`, if it is a build we have them
+/// for (`larp_game::hooks::LodScale`). The title's LOD start-up stores 1.0
+/// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
+/// its per-frame consumer divides by it, so either would leave the setting
+/// ignored (or the distances infinite) for the rest of the session. The
+/// check runs inside the settings manager update's condition, which the
+/// title asks every frame in the world; when that is not hooked, a thread
+/// every half second instead. The metres global beside it (+0x6b520b0) is
+/// only written by the title's own settings apply and never clobbered, so
+/// the hold never writes it. Call before the title runs, after
+/// `settings`. `LARP_LOD_HOLD=0` leaves the title's start-up its way.
+///
+/// Port of larpcity/larp #1937 (deebsy), GPL-3.0.
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    if std::env::var("LARP_LOD_HOLD")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    {
+        tracing::info!(target: "larp_gpu::host", "settings: object detail distance not held (LARP_LOD_HOLD=0): {WITHOUT}");
+        return;
+    }
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+        return;
+    };
+    larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_hle::settings::live() {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "settings: object detail distance held at title+{:#x}, at the settings manager's frame ask",
+            r.scale
+        );
+        return;
+    }
+    tracing::info!(
+        target: "larp_gpu::host",
+        "settings: the update's condition is not watched: object detail distance held by a thread"
+    );
+    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| loop {
+        larp_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
+    }
+}
+
+#[cfg(test)]
+mod lod_scale_tests {
+    /// The two globals are where the sweep found every write and read of
+    /// them: the scale the LOD start-up resets and the metres the apply
+    /// makes of it (larpcity/larp #1937).
+    #[test]
+    fn the_globals_are_where_the_title_keeps_them() {
+        let r = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.lod_scale)
+            .expect("the build's entry");
+        assert_eq!(r.scale, 0x0a15_e200);
+        assert_eq!(r.metres, 0x06b5_20b0);
+    }
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts

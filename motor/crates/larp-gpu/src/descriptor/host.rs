@@ -692,10 +692,12 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Every title slot
+        // starts null instead (a sampler heap keeps the linear fallback
+        // samplers written above in `count..size`). Port of larpcity/larp
+        // #4133 (ZerefDragnee1l, da861bfd), as skuza-oss/vodka #1272 (hajrs).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -720,14 +722,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -740,14 +745,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -760,6 +765,22 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// Number of initial slots `fill_null` makes null: a view heap's every slot;
+/// a sampler heap's title slots only, as `count..size` already holds the
+/// linear fallback samplers written when the heap is made.
+#[inline]
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+/// Staging block size for `fill_null`: at most 64K descriptors, and no more
+/// than the slots filled (a 2,048-slot sampler heap gets a 2,048-slot block,
+/// not a 64K one).
+#[inline]
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
 }
 
 /// A plain point sampler at `at`.
@@ -1661,12 +1682,31 @@ impl HostHeap {
             if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
                 w.fetch_or(bit, std::sync::atomic::Ordering::Release);
             }
-            self.mark_changed(index);
+            self.name_for_next_pass(index);
         } else if w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
             && (w.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel) & bit) != 0
         {
-            self.mark_changed(index);
+            self.name_for_next_pass(index);
         }
+    }
+
+    /// Names title slot `index` for the next heap pass
+    /// ([`HostHeap::buffer_changes`]), unless this thread is the heap pass
+    /// itself remaking that very slot while it looks at it
+    /// ([`HeapPassLook`]): the pass resolves the view it finds there, so
+    /// naming the slot again would only make the next pass look at every
+    /// slot of a whole walk a second time (upstream measured 70,149 of
+    /// 72,800 found the same, 57-104 ms of a frame). A title write on any
+    /// thread, and any other slot, is named as before.
+    /// Port of larpcity/larp#2839 (TreXito), GPL-3.0; here narrowed to the
+    /// one slot of the one heap the pass looks at.
+    fn name_for_next_pass(&self, index: u32) {
+        if heap_pass_looks_at(std::ptr::from_ref(self) as usize, index)
+            && crate::perf_flags::opt_heap_pass_skip_echo()
+        {
+            return;
+        }
+        self.mark_changed(index);
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -2841,6 +2881,42 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
     })
 }
 
+/// Bytes a typed or structured buffer view reaches past the last element
+/// the title gave it, within its host copy ([`elements_inside`] still bounds
+/// it there; owned copies are whole 64 KiB). The console does not stop a
+/// typed access at the view's last element: `CS_GenerateRayCoords`
+/// (022eb4531da1421b) appends 80 x 46 ray-tile blocks to a two-class list of
+/// 80 x 45 entries a class, and the classified reconstructions
+/// (d9978c76c746d809, 982f3cccd5c04294) read them back by group. When every
+/// block is one class (open sky), 80 entries land past the view. Dropped on
+/// the host (and read back as zeros), their blocks were never rebuilt and
+/// kept the fog and clouds of two frames before: squares in the sky while
+/// the camera turns. `LARP_VIEW_SLACK=0` gives views the title's count again.
+/// Port of larpcity/larp#5522 (Ortomanic), GPL-3.0.
+const VIEW_SLACK: u64 = 4096;
+
+/// Whether buffer views get [`VIEW_SLACK`] (`LARP_VIEW_SLACK`, on unless
+/// `0`/`off`/`false`/`no`), read once.
+fn view_slack_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = crate::cardmem::switch_on(std::env::var("LARP_VIEW_SLACK").ok().as_deref());
+        if !on {
+            tracing::info!("buffer views: the title's element count, no slack past it (LARP_VIEW_SLACK=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more when
+/// `on`. A view the title made empty stays empty.
+fn with_slack(count: u32, element: u64, on: bool) -> u32 {
+    if !on || element == 0 || count == 0 {
+        return count;
+    }
+    count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
+}
+
 /// How many of `count` elements of `element` bytes from `first` on lie in
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one (and the slot was left null: every read of it zero). A
@@ -3156,6 +3232,10 @@ fn buffer_srv_on(
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        // larpcity/larp#5522: reach VIEW_SLACK bytes past the title's last element.
+        buffer.NumElements = with_slack(buffer.NumElements, unit, view_slack_on());
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -3279,6 +3359,10 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        // larpcity/larp#5522: reach VIEW_SLACK bytes past the title's last element.
+        buffer.NumElements = with_slack(buffer.NumElements, unit, view_slack_on());
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
@@ -4473,6 +4557,25 @@ fn give_back<T>(
 mod tests {
     use super::*;
 
+    /// From larpcity/larp#5522 (Ortomanic), GPL-3.0.
+    #[test]
+    fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {
+        // The fog's two-class ray-tile list: 7200 R32 entries, 80 written past them.
+        let count = with_slack(7200, 4, true);
+        assert!(count >= 7280);
+        // Still bounded by the host copy: a 64 KiB owned copy, and a copy of the view's size.
+        assert_eq!(elements_inside(0, count, 4, 1 << 16), count);
+        assert_eq!(elements_inside(0, count, 4, 28800), 7200);
+        // An empty view stays empty.
+        assert_eq!(with_slack(0, 4, true), 0);
+        // A structured view of 64-byte elements gets 64 more.
+        assert_eq!(with_slack(10, 64, true), 74);
+        // LARP_VIEW_SLACK=0: the title's count.
+        assert_eq!(with_slack(7200, 4, false), 7200);
+        // No overflow at the top.
+        assert_eq!(with_slack(u32::MAX - 1, 4, true), u32::MAX);
+    }
+
     /// From larpcity/larp 4c16968 (#2493).
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
@@ -5145,5 +5248,86 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    #[test]
+    fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
+        assert_eq!(null_fill_count(true, 128, 2048), 128);
+        assert_eq!(null_fill_count(true, 0, 2048), 0);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(2048), 2048);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+}
+
+thread_local! {
+    /// The slot the descriptor heap pass is looking at on this thread: the
+    /// host heap's address and the slot's index (`(0, 0)`: none), see
+    /// [`HostHeap::name_for_next_pass`].
+    static HEAP_PASS_LOOK: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether this thread is the heap pass looking at slot `index` of the host
+/// heap at address `heap`.
+fn heap_pass_looks_at(heap: usize, index: u32) -> bool {
+    heap != 0 && HEAP_PASS_LOOK.with(std::cell::Cell::get) == (heap, index)
+}
+
+/// Marks this thread as the heap pass looking at one slot of one host heap
+/// until dropped (`crate::draw`, around its `HostHeap::mirror`).
+/// Port of larpcity/larp#2839 (TreXito), GPL-3.0.
+pub(crate) struct HeapPassLook {
+    before: (usize, u32),
+}
+
+impl HeapPassLook {
+    pub(crate) fn enter(host: &HostHeap, index: u32) -> Self {
+        Self::at(std::ptr::from_ref(host) as usize, index)
+    }
+
+    fn at(heap: usize, index: u32) -> Self {
+        Self { before: HEAP_PASS_LOOK.with(|c| c.replace((heap, index))) }
+    }
+}
+
+impl Drop for HeapPassLook {
+    fn drop(&mut self) {
+        HEAP_PASS_LOOK.with(|c| c.set(self.before));
+    }
+}
+
+/// Adapted from the tests of larpcity/larp#2839 (TreXito), GPL-3.0.
+#[cfg(test)]
+mod heap_pass_look_tests {
+    use super::{HeapPassLook, heap_pass_looks_at};
+
+    #[test]
+    fn the_look_marks_only_its_own_thread_and_slot_until_dropped() {
+        assert!(!heap_pass_looks_at(0x1000, 7));
+        {
+            let _look = HeapPassLook::at(0x1000, 7);
+            assert!(heap_pass_looks_at(0x1000, 7));
+            // Another slot, or the same slot of another heap: named.
+            assert!(!heap_pass_looks_at(0x1000, 8));
+            assert!(!heap_pass_looks_at(0x2000, 7));
+            // A title thread writing the slot meanwhile is not the pass.
+            assert!(!std::thread::spawn(|| heap_pass_looks_at(0x1000, 7)).join().unwrap());
+        }
+        assert!(!heap_pass_looks_at(0x1000, 7));
+    }
+
+    #[test]
+    fn a_nested_look_gives_back_the_outer_one() {
+        let _outer = HeapPassLook::at(0x1000, 7);
+        {
+            let _inner = HeapPassLook::at(0x1000, 9);
+            assert!(heap_pass_looks_at(0x1000, 9));
+            assert!(!heap_pass_looks_at(0x1000, 7));
+        }
+        assert!(heap_pass_looks_at(0x1000, 7));
+        assert!(!heap_pass_looks_at(0, 0));
     }
 }

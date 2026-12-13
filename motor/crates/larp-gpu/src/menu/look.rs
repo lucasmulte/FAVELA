@@ -197,6 +197,13 @@ fn panel_in(points: egui::Vec2) -> Rect {
     Rect::from_center_size(pos2(points.x / 2.0, points.y / 2.0), size)
 }
 
+/// The tabs' rows in a column `room` points high for `n` tabs: the step from one to the next
+/// (50 points where all fit, else less) and a row's height (6 points less, 24 at the least).
+fn tab_rows(room: f32, n: usize) -> (f32, f32) {
+    let step = (room / n.max(1) as f32).clamp(30.0, 50.0);
+    (step, step - 6.0)
+}
+
 /// The first of rows of `heights` to draw (with `gap` between them) so that
 /// row `at` shows in `room`: from the top while it fits, else the fewest
 /// dropped from the top.
@@ -347,11 +354,13 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
 
     let body = Rect::from_min_max(pos2(inner.min.x, head.max.y + 16.0), pos2(inner.max.x, foot - 22.0));
 
-    // The tabs, down the left side.
+    // The tabs, down the left side: closer together where all do not fit at their size (FAVELA:
+    // twelve since the Mecânicas tab, more than a short picture's panel holds at 50 points each).
     let side = 216.0f32.min(body.width() * 0.35);
+    let (step, tall) = tab_rows(body.height(), screen.tabs.len());
     for (at, tab) in screen.tabs.iter().enumerate() {
-        let row = Rect::from_min_size(pos2(body.min.x, body.min.y + at as f32 * 50.0), vec2(side, 44.0));
-        if row.max.y > body.max.y {
+        let row = Rect::from_min_size(pos2(body.min.x, body.min.y + at as f32 * step), vec2(side, tall));
+        if row.max.y > body.max.y + 0.5 {
             break;
         }
         let here = at == screen.tab;
@@ -363,12 +372,13 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
         }
         let mut x = row.min.x + 14.0;
         if has[icon(tab.icon)].is_some() {
-            let to = Rect::from_min_size(pos2(x, row.center().y - 12.0), vec2(24.0, 24.0));
+            let side = 24.0f32.min(tall - 6.0).max(1.0);
+            let to = Rect::from_min_size(pos2(x, row.center().y - side / 2.0), vec2(side, side));
             p.image(TextureId::User(icon(tab.icon) as u64), to, whole, Color32::WHITE.gamma_multiply(if here { 1.0 } else { 0.7 }));
-            x += 34.0;
+            x += side + 10.0;
         }
         let tone = if here { colour::TEXT } else { colour::TEXT_2 };
-        p.text(pos2(x, row.center().y), Align2::LEFT_CENTER, &tab.name, text(16.0), tone);
+        p.text(pos2(x, row.center().y), Align2::LEFT_CENTER, &tab.name, text(if tall < 32.0 { 14.0 } else { 16.0 }), tone);
     }
 
     // The tab's options, rolling with the chosen one, which shows what it
@@ -458,6 +468,17 @@ mod tests {
             let at = panel_in(size);
             assert!(at.min.x >= 0.0 && at.min.y >= 0.0 && at.max.x <= size.x && at.max.y <= size.y, "{size:?} {at:?}");
         }
+    }
+
+    #[test]
+    fn every_tab_fits_down_the_side_where_there_is_room_for_it() {
+        // A 1080p picture's column holds twelve tabs at their size; a 720p one, closer together.
+        assert_eq!(tab_rows(640.0, 12), (50.0, 44.0));
+        let (step, tall) = tab_rows(500.0, 12);
+        assert!(step * 11.0 + tall <= 500.0 && tall >= 24.0, "{step} {tall}");
+        // Never thinner than a line of text: what does not fit then is not drawn.
+        assert_eq!(tab_rows(100.0, 12), (30.0, 24.0));
+        assert_eq!(tab_rows(640.0, 0), (50.0, 44.0));
     }
 
     #[test]

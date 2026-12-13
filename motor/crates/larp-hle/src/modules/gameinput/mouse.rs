@@ -48,7 +48,14 @@ pub fn mnk_enabled() -> bool {
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+/// The poll after a wheel notch's press shows none ([`wheel_press`]).
+static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// Buttons that went down since the last poll: a click whose up message
+/// came before the poll (the window's messages handled in a burst after a
+/// stall) still shows down to it once ([`mouse_down`]). From larpcity/larp
+/// 7b047157 (Lesloo), GPL-3.0, with [`wheel_press`].
+static MOUSE_PRESSED: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
@@ -376,6 +383,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            MOUSE_PRESSED.store(0, Ordering::Relaxed);
+            WHEEL_GAP.store(false, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
             if let Ok(mut f) = LOOK_FILTER.lock() {
@@ -427,7 +436,7 @@ pub fn handle_window_message(
                 set_capture(hwnd, true);
                 return true;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            mouse_down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -435,7 +444,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
-            MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            mouse_down(MB_RIGHT);
             false
         }
         wm::WM_RBUTTONUP => {
@@ -443,7 +452,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_MBUTTONDOWN => {
-            MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            mouse_down(MB_MIDDLE);
             false
         }
         wm::WM_MBUTTONUP => {
@@ -453,9 +462,9 @@ pub fn handle_window_message(
         wm::WM_XBUTTONDOWN => {
             let hi = (wparam >> 16) as u16;
             if hi == 1 {
-                MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                mouse_down(MB_X1);
             } else if hi == 2 {
-                MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                mouse_down(MB_X2);
             }
             false
         }
@@ -579,6 +588,44 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+/// A mouse button went down (its window message).
+fn mouse_down(bit: u32) {
+    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+    MOUSE_PRESSED.fetch_or(bit, Ordering::Relaxed);
+}
+
+/// The mouse buttons a poll sees: held now, or pressed since the last poll.
+fn polled_mouse_buttons(captured: bool) -> u32 {
+    let pressed = MOUSE_PRESSED.swap(0, Ordering::Relaxed);
+    if captured {
+        MOUSE_BUTTONS.load(Ordering::Relaxed) | pressed
+    } else {
+        0
+    }
+}
+
+/// One wheel notch (`WHEEL_DELTA`, 120) a press, and a poll with none
+/// between two, so quick notches stay presses of their own (`taps` keeps
+/// them for the title) instead of merging into one long press. At most
+/// [`WHEEL_BACKLOG`] notches wait. Up / away from the player is positive.
+fn wheel_press() -> i32 {
+    const NOTCH: i32 = 120;
+    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    let mut notch = 0;
+    let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+        notch = acc.clamp(-NOTCH, NOTCH);
+        let most = WHEEL_BACKLOG * NOTCH;
+        Some((acc - notch).clamp(-most, most))
+    });
+    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
+    notch
+}
+
+/// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
+const WHEEL_BACKLOG: i32 = 8;
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -596,11 +643,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         .filter(|(vk, _)| on(*vk) != 0.0)
         .fold(0u32, |all, (_, bit)| all | bit);
 
-    let mb = if CAPTURED.load(Ordering::Relaxed) {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
-    } else {
-        0
-    };
+    let mb = polled_mouse_buttons(CAPTURED.load(Ordering::Relaxed));
     if mb & MB_MIDDLE != 0 {
         buttons |= RIGHT_STICK;
     }
@@ -611,7 +654,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT_SHOULDER;
     }
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = wheel_press();
     if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -679,6 +722,55 @@ mod tests {
         assert!(!key_held(&keys, 0xA1), "explicit RSHIFT must not match VK_LSHIFT");
         assert!(key_held(&keys, 0x11), "generic CTRL must match VK_RCONTROL");
         assert!(key_held(&keys, 0x12), "generic ALT must match VK_LMENU");
+    }
+
+    /// The tests below share the wheel's and the buttons' statics.
+    static MOUSE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn rest_mouse() {
+        WHEEL_ACCUM.store(0, Ordering::Relaxed);
+        WHEEL_GAP.store(false, Ordering::Relaxed);
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+        MOUSE_PRESSED.store(0, Ordering::Relaxed);
+    }
+
+    // From larpcity/larp 7b047157 (Lesloo).
+    #[test]
+    fn each_wheel_notch_is_a_press_of_its_own_and_a_long_scroll_is_cut_short() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        rest_mouse();
+        // Three notches up between two polls, then one down.
+        WHEEL_ACCUM.store(3 * 120, Ordering::Relaxed);
+        let polls: Vec<i32> = (0..7).map(|_| wheel_press()).collect();
+        assert_eq!(polls, [120, 0, 120, 0, 120, 0, 0]);
+        WHEEL_ACCUM.fetch_add(-120, Ordering::Relaxed);
+        assert_eq!(wheel_press(), -120);
+        // A smooth-scrolling wheel's part notch is a press too.
+        assert_eq!(wheel_press(), 0);
+        WHEEL_ACCUM.store(30, Ordering::Relaxed);
+        assert_eq!(wheel_press(), 30);
+        // Twenty quick notches: one now and the backlog's.
+        rest_mouse();
+        WHEEL_ACCUM.store(20 * 120, Ordering::Relaxed);
+        let presses = (0..60).filter(|_| wheel_press() != 0).count();
+        assert_eq!(presses, 1 + WHEEL_BACKLOG as usize);
+        rest_mouse();
+    }
+
+    // From larpcity/larp 7b047157 (Lesloo): down and up both before a poll
+    // (a burst after a stall): that poll still sees the click, the next one
+    // does not; nor does one with the mouse not captured.
+    #[test]
+    fn a_click_whose_up_came_before_the_poll_reaches_it_once() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        rest_mouse();
+        mouse_down(MB_LEFT);
+        MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+        assert_ne!(polled_mouse_buttons(true) & MB_LEFT, 0);
+        assert_eq!(polled_mouse_buttons(true) & MB_LEFT, 0);
+        mouse_down(MB_RIGHT);
+        assert_eq!(polled_mouse_buttons(false), 0);
+        rest_mouse();
     }
 
     #[test]

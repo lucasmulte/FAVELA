@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
     println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
+    println!("cargo:rerun-if-changed=d3d12ma/test_shim.cpp");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -20,13 +21,18 @@ fn main() {
     // constructor (`_Mtx_init_in_situ`), which every msvcp140 of VS 2015-2022 takes.
     // A static CRT (`static_crt(true)`, /MT) is not used: Rust's own objects are built
     // against the DLL CRT (/MD), and mixing both in one link is refused or duplicates it.
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .cpp(true)
         .std("c++17")
         .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
-        .file("d3d12ma/shim.cpp")
-        .warnings(false)
-        .compile("larp_d3d12ma");
+        .file("d3d12ma/shim.cpp");
+    // The tests' helpers (`test-shim`: on for this crate's tests only, see Cargo.toml).
+    // Port of larpcity/larp#3700 (popgirl993), GPL-3.0.
+    if std::env::var_os("CARGO_FEATURE_TEST_SHIM").is_some() {
+        build.file("d3d12ma/test_shim.cpp");
+    }
+    build.warnings(false).compile("larp_d3d12ma");
 }

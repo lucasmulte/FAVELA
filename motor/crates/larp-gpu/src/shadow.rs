@@ -163,6 +163,15 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy: its buffer is a piece of a card heap
+    /// ([`uploaded_buffer`]), which was not made zeroed: it holds what a
+    /// former buffer left there until the object's bytes go up to it. A
+    /// committed buffer starts as zeros. (larpcity/larp#5119.)
+    unzeroed: bool,
+    /// Of an `unzeroed` copy: zeros for its bytes past the object's (from
+    /// `len` to the buffer's 64 KiB) have gone out with an upload
+    /// ([`OwnedSend::tail`]), the first one.
+    tail_zeroed: std::sync::atomic::AtomicBool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -445,14 +454,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
-        let Some(shadow) = weak.upgrade() else {
-            return false;
-        };
-        let ranges = shadow
+    card_dirty_from(&CARDED, |shadow| {
+        shadow
             .card
             .as_ref()
             .map(|c| {
@@ -463,7 +467,31 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
                 ranges
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    })
+}
+
+/// `shadow` registered in `carded`, entries of copies gone pruned first.
+/// Port of larpcity/larp#5561 (kdima8398-ctrl), GPL-3.0.
+fn note_carded_in<T>(carded: &Mutex<Vec<std::sync::Weak<T>>>, shadow: &Arc<T>) {
+    let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
+    carded.retain(|weak| weak.strong_count() > 0);
+    carded.push(Arc::downgrade(shadow));
+}
+
+/// [`card_dirty`]'s sweep of `carded`, each live copy's ranges taken by
+/// `take_dirty` (larpcity/larp#5561).
+fn card_dirty_from<T>(
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    mut take_dirty: impl FnMut(&T) -> Vec<(usize, usize)>,
+) -> Vec<(Arc<T>, Vec<(usize, usize)>)> {
+    let mut out = Vec::new();
+    let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
+    carded.retain(|weak| {
+        let Some(shadow) = weak.upgrade() else {
+            return false;
+        };
+        let ranges = take_dirty(&shadow);
         if !ranges.is_empty() {
             out.push((shadow, joined(ranges)));
         }
@@ -2005,6 +2033,8 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            unzeroed: false,
+            tail_zeroed: std::sync::atomic::AtomicBool::new(false),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2231,14 +2261,36 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
-    /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    /// The copy of the buffer object `object` (`crate::bufobj`): a buffer
+    /// in the card's memory of the object's size on 64 KiB that no CPU
+    /// maps, counted apart from the copies of memory the GPU owns.
+    ///
+    /// Port of larpcity/larp#5119 (liam-mcelhaney122), GPL-3.0: it is a
+    /// piece of one of the layer's card heaps (`crate::heaps`, pieces up to
+    /// 32 MiB), not a committed buffer of its own: a committed buffer is a
+    /// kernel allocation, and at a world's first frame the recording threads
+    /// make thousands of these copies (about 5,900, 1.1 s of their time, in
+    /// the upstream measured run). A piece is not zeroed, which this copy
+    /// does not need: every byte of the object goes up to it ahead of the
+    /// submission that first uses it ([`first_sends`]), and with them zeros
+    /// for the copy's tail past the object to the next 64 KiB
+    /// ([`OwnedSend::tail`]): views reach into it (a typed view's slack, a
+    /// constant view's 256 bytes), and there a committed buffer has zeros.
+    /// A copy too large for a piece, or one the device refuses to place, is
+    /// committed and zeroed, as before, and so is one asked for `zeroed`:
+    /// the copy whose first upload cannot be made ([`lookup`]), which
+    /// nothing else would fill. If that committed buffer cannot be made, the
+    /// lookup has no copy, as when a copy could not be made at all: a placed
+    /// copy is never handed out unfilled. `LARP_PLACED_UPLOADED_COPIES=0`:
+    /// every copy committed, as before the port.
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
+        // No piece without the zeros its tail takes.
+        let zeroed = zeroed || !crate::perf_flags::placed_uploaded_copies() || host.zeros().is_none();
+        let (buffer, made_zeroed) = uploaded_buffer(&host.device, size, zeroed, committed)?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2246,6 +2298,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.unzeroed = !made_zeroed;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3461,9 +3514,9 @@ impl Shadow {
     }
 }
 
-struct Entry {
+struct Entry<S = Arc<Shadow>> {
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<S>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     taken: bool,
@@ -3708,9 +3761,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
-            told = told.max(old.end);
-        }
+        insert_entry(&mut map, (start, resource), Entry { end, shadow: None, taken, upload, object }, &mut told, &mut stale);
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -3877,6 +3928,10 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Bytes of `copy` past `len` the caller fills with zeros in the same
+    /// submission (`Host::zeros`): the tail of a copy that was not made
+    /// zeroed, with its first upload. 0 otherwise. (larpcity/larp#5119.)
+    pub(crate) tail: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -3994,6 +4049,61 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// What stands for an uploaded copy whose first upload cannot be made
+/// ([`lookup`]). A copy that is not `unzeroed` (a committed buffer: zeros)
+/// stands for itself, as it always did: nothing is let go and nothing is
+/// made. For an `unzeroed` one (a piece of a card heap) it is the copy
+/// `zeroed` makes (a committed buffer, zeros), or none when it makes none:
+/// the piece is let go either way and is never the answer, as it holds a
+/// former buffer's bytes. It is let go first, so that it is back in its
+/// heap before the committed buffer is asked for (memory is short on this
+/// path). Port of larpcity/larp#5119 (liam-mcelhaney122), GPL-3.0.
+fn in_place_of_unfilled<T>(
+    copy: T,
+    unzeroed: bool,
+    zeroed: impl FnOnce() -> Option<T>,
+    let_go: impl FnOnce(T),
+) -> Option<T> {
+    if !unzeroed {
+        return Some(copy);
+    }
+    let_go(copy);
+    zeroed()
+}
+
+/// The buffer of an uploaded copy of `size` bytes
+/// ([`Shadow::uploaded_copy`]): a piece of one of the layer's card heaps,
+/// and `committed`'s when it has to be `zeroed` or no piece is to be had
+/// (a copy past the largest piece, or a device that refuses to place it).
+/// With it, whether it was made zeroed: `committed`'s is, a piece is not.
+/// Port of larpcity/larp#5119 (liam-mcelhaney122), GPL-3.0.
+fn uploaded_buffer(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    size: u64,
+    zeroed: bool,
+    committed: impl FnOnce() -> Option<ID3D12Resource>,
+) -> Option<(ID3D12Resource, bool)> {
+    if zeroed {
+        return committed().map(|buffer| (buffer, true));
+    }
+    let placed = crate::heaps::buffer(
+        device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::Copies,
+        size,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    match placed {
+        Some(buffer) => {
+            // As `Host::uav_buffer` notes the committed ones.
+            crate::host::note_buffer("unordered access, placed", &buffer, size);
+            Some((buffer, false))
+        }
+        None => committed().map(|buffer| (buffer, true)),
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
@@ -4053,8 +4163,18 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    // Once: under `OWNED_SENDS`, with the upload that is ahead of the
+    // copy's first use (larpcity/larp#5119).
+    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+    let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The bytes of a buffer of `width` bytes that an upload of `len` bytes to
+/// its start leaves as they were (larpcity/larp#5119).
+fn unfilled_tail(width: u64, len: u64) -> u64 {
+    width.saturating_sub(len)
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4078,14 +4198,53 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
-pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+/// `entry` in `map` at `key`; an entry it replaces has its end told
+/// (`told`) and its copy pushed to `stale`, retired by the caller after the
+/// table's lock is let go, as every other removal does: dropped here it
+/// would be released under `BUFFERS.write()`, maybe while a submission that
+/// names it still runs. Port of larpcity/larp#5470 (kdima8398-ctrl), GPL-3.0.
+fn insert_entry<S>(
+    map: &mut BTreeMap<(u64, usize), Entry<S>>,
+    key: (u64, usize),
+    entry: Entry<S>,
+    told: &mut u64,
+    stale: &mut Vec<S>,
+) {
+    if let Some(old) = map.insert(key, entry) {
+        *told = (*told).max(old.end);
+        stale.extend(old.shadow);
     }
+}
+
+/// [`unregister`] on the table `lock` gives: the entry's range told
+/// (`on_change`) under the lock, its copy handed to `retire` after it.
+/// Port of larpcity/larp#5470 (kdima8398-ctrl), GPL-3.0.
+fn unregister_from<'a, S: 'a>(
+    lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
+    resource: usize,
+    start: u64,
+    on_change: impl FnOnce(u64, u64),
+    retire: impl FnOnce(S),
+) {
+    let gone = {
+        let mut map = lock();
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            on_change(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = gone {
+        retire(shadow);
+    }
+}
+
+/// The title released it; lists that still hold its copy keep it alive,
+/// and a copy still in the table is retired with the table's lock let go
+/// (larpcity/larp#5470: it was dropped under `BUFFERS.write()`).
+pub(crate) fn unregister(resource: usize, start: u64) {
+    unregister_from(buffers_mut, resource, start, crate::descriptor::stage::changed, crate::host::retire);
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -4608,8 +4767,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+        let mut copy = match plan {
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, false)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -4617,6 +4776,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        // A copy with a card side is registered for the sweeps of what the
+        // CPU changed ([`card_dirty`]) before it is published in the table:
+        // once another thread can find it, it can change it, and a sweep
+        // that ran before the registration missed those ranges. One that is
+        // lost is pruned there. Port of larpcity/larp#5561
+        // (kdima8398-ctrl), GPL-3.0.
+        if copy.card.is_some() {
+            note_carded_in(&CARDED, &copy);
+        }
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -4657,7 +4825,22 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
-                            None => no_memory = true,
+                            None => {
+                                no_memory = true;
+                                // Nothing will fill a buffer object's copy.
+                                // One made zeroed stays, as it always did.
+                                // One that is a piece of a card heap is
+                                // not zeros: a committed one takes its
+                                // place (not stored yet: no list has it),
+                                // and without that one there is no copy: a
+                                // piece is never stored unfilled
+                                // (larpcity/larp#5119).
+                                if let Some(object) = copy.uploaded.clone() {
+                                    let unzeroed = copy.unzeroed;
+                                    let zeroed = || Shadow::uploaded_copy(object, true).map(Arc::new);
+                                    copy = in_place_of_unfilled(copy, unzeroed, zeroed, lost)?;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -4687,9 +4870,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             if let Some(old) = old {
                 crate::host::retire(old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             return Some(copy);
@@ -5003,6 +5183,99 @@ pub(crate) fn near(va: u64) -> String {
 mod tests {
     use super::*;
 
+    /// A placed copy with no first upload is never the answer: the zeroed
+    /// copy stands for it, or nothing does, and it is let go in both cases
+    /// (larpcity/larp#5119).
+    #[test]
+    fn an_unfilled_placed_copy_is_never_stored() {
+        // What happened, in order: the placed copy goes before the zeroed
+        // one is asked for.
+        let did = std::cell::RefCell::new(Vec::new());
+        let make = |made: Option<&'static str>| {
+            did.borrow_mut().push("zeroed asked for");
+            made
+        };
+        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+        let stored = in_place_of_unfilled("placed", true, || make(Some("zeroed")), let_go);
+        assert_eq!(stored, Some("zeroed"));
+        assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+        did.borrow_mut().clear();
+        let stored = in_place_of_unfilled("placed", true, || make(None), let_go);
+        assert_eq!(stored, None, "no committed buffer: no copy, not the placed one");
+        assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+    }
+
+    /// What an upload leaves of a copy: the tail past the object's bytes,
+    /// none where the object fills its buffer or (never made so) is longer
+    /// (larpcity/larp#5119).
+    #[test]
+    fn the_unfilled_tail_is_the_buffer_past_the_upload() {
+        assert_eq!(unfilled_tail(1 << 16, 1024), (1 << 16) - 1024);
+        assert_eq!(unfilled_tail(3 << 16, (2 << 16) + 1), (1 << 16) - 1);
+        assert_eq!(unfilled_tail(1 << 16, 1 << 16), 0);
+        assert_eq!(unfilled_tail(1 << 16, (1 << 16) + 1), 0);
+    }
+
+    /// A copy made zeroed (committed) with no first upload stays the
+    /// answer, as before the placed copies: it is not let go and no second
+    /// buffer is asked for, where memory is short already
+    /// (larpcity/larp#5119).
+    #[test]
+    fn an_unfilled_zeroed_copy_is_kept_and_nothing_else_is_made() {
+        let did = std::cell::RefCell::new(Vec::new());
+        let make = || {
+            did.borrow_mut().push("zeroed asked for");
+            None
+        };
+        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+        let stored = in_place_of_unfilled("committed", false, make, let_go);
+        assert_eq!(stored, Some("committed"));
+        assert!(did.borrow().is_empty(), "nothing let go, nothing made: {:?}", did.borrow());
+    }
+
+    /// What [`Shadow::uploaded_copy`] takes its buffer through: a copy that
+    /// fits a piece is placed and nothing is committed for it; only a copy
+    /// past the largest piece (32 MiB) falls to the committed buffer
+    /// (larpcity/larp#5119). Skipped without a D3D12 device.
+    #[test]
+    fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        for size in [1u64 << 16, 3 << 16, 32 << 20] {
+            let mut committed = false;
+            let buffer = uploaded_buffer(&device, size, false, || {
+                committed = true;
+                None
+            });
+            let (buffer, made_zeroed) = buffer.expect("a placed copy");
+            assert!(!committed, "a copy of {size} bytes is placed, not committed");
+            assert!(!made_zeroed, "a piece is not made zeroed");
+            // SAFETY: a live buffer.
+            assert_eq!(unsafe { buffer.GetDesc() }.Width, size);
+            // The copy with no first upload: the committed, zeroed buffer,
+            // and no piece is taken for it.
+            let mut committed = false;
+            let none = uploaded_buffer(&device, size, true, || {
+                committed = true;
+                None
+            });
+            assert!(committed && none.is_none(), "a copy of {size} bytes that must be zeroed is the committed one");
+        }
+        let mut committed = false;
+        let none = uploaded_buffer(&device, (32 << 20) + (1 << 16), false, || {
+            committed = true;
+            None
+        });
+        assert!(committed && none.is_none(), "past the largest piece the copy is the committed one");
+    }
+
     /// (larpcity/larp 549b0df.)
     #[test]
     fn whole_due_admits_frame_zero_and_rejects_stale_or_duplicate_frames() {
@@ -5139,5 +5412,168 @@ mod tests {
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    // Tests of larpcity/larp#5470 (kdima8398-ctrl), GPL-3.0.
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    use super::{Entry, insert_entry, unregister_from};
+
+    struct TrackDrop(Arc<AtomicBool>);
+
+    impl Drop for TrackDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
+        Entry { end, shadow, taken: false, upload: false, object: None }
+    }
+
+    #[test]
+    fn unregister_retires_shadow_after_releasing_buffers_lock() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let table = RwLock::new(BTreeMap::from([((0x1000, 0x2000), test_entry(0x1400, Some(TrackDrop(Arc::clone(&dropped)))))]));
+
+        let mut changed_range = None;
+        let mut retired = None;
+        unregister_from(
+            || table.write().unwrap(),
+            0x2000,
+            0x1000,
+            |start, end| {
+                assert!(table.try_read().is_err(), "stage::changed must still run while BUFFERS write lock is held");
+                assert!(!dropped.load(Ordering::SeqCst), "shadow must not drop under BUFFERS write lock");
+                changed_range = Some((start, end));
+            },
+            |shadow| {
+                assert!(table.try_write().is_ok(), "BUFFERS write lock must be released before retiring shadow");
+                assert!(!dropped.load(Ordering::SeqCst), "shadow must reach retire alive");
+                retired = Some(shadow);
+            },
+        );
+
+        assert_eq!(changed_range, Some((0x1000, 0x1400)));
+        assert!(retired.is_some());
+        assert!(table.read().unwrap().is_empty());
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(retired);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn insert_entry_collects_replaced_shadow_for_retirement() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut map = BTreeMap::from([((0x4000, 0x5000), test_entry(0x4800, Some(TrackDrop(Arc::clone(&dropped)))))]);
+        let mut told = 0x4400;
+        let mut stale = Vec::new();
+
+        insert_entry(&mut map, (0x4000, 0x5000), test_entry(0x4400, None), &mut told, &mut stale);
+
+        assert_eq!(told, 0x4800);
+        assert_eq!(stale.len(), 1);
+        assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
+        drop(stale);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod carded_tests {
+    // Tests of larpcity/larp#5561 (kdima8398-ctrl), GPL-3.0.
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, RwLock, Weak};
+    use std::thread;
+
+    use super::{Entry, card_dirty_from, note_carded_in};
+
+    #[derive(Default)]
+    struct MockCard {
+        dirty: Mutex<Vec<(usize, usize)>>,
+    }
+
+    fn take_mock_dirty(card: &MockCard) -> Vec<(usize, usize)> {
+        std::mem::take(&mut *card.dirty.lock().unwrap())
+    }
+
+    #[test]
+    fn note_carded_and_card_dirty_prune_dropped_losers_and_coalesce_ranges() {
+        let carded: Mutex<Vec<Weak<MockCard>>> = Mutex::new(Vec::new());
+        let loser = Arc::new(MockCard::default());
+        note_carded_in(&carded, &loser);
+        drop(loser);
+
+        let winner = Arc::new(MockCard::default());
+        note_carded_in(&carded, &winner);
+        // `loser` should already be pruned on the next `note_carded_in`.
+        assert_eq!(carded.lock().unwrap().len(), 1);
+
+        winner.dirty.lock().unwrap().extend([(64, 128), (0, 64), (256, 512)]);
+        let dirty = card_dirty_from(&carded, take_mock_dirty);
+        assert_eq!(dirty.len(), 1);
+        assert!(Arc::ptr_eq(&dirty[0].0, &winner));
+        assert_eq!(dirty[0].1, vec![(0, 128), (256, 512)]);
+
+        drop(dirty);
+        drop(winner);
+        assert!(card_dirty_from(&carded, take_mock_dirty).is_empty());
+        assert!(carded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn carded_registration_is_visible_as_soon_as_shadow_is_published() {
+        let carded: Arc<Mutex<Vec<Weak<MockCard>>>> = Arc::new(Mutex::new(Vec::new()));
+        let table: Arc<RwLock<BTreeMap<(u64, usize), Entry<Arc<MockCard>>>>> = Arc::new(RwLock::new(
+            (0..64u64)
+                .map(|i| {
+                    (
+                        (0x1000 * (i + 1), 1),
+                        Entry { end: 0x1000 * (i + 1) + 0x1000, shadow: None, taken: false, upload: false, object: None },
+                    )
+                })
+                .collect(),
+        ));
+
+        let carded_writer = Arc::clone(&carded);
+        let table_writer = Arc::clone(&table);
+        let writer = thread::spawn(move || {
+            for i in 0..64u64 {
+                let key = (0x1000 * (i + 1), 1);
+                let copy = Arc::new(MockCard::default());
+                note_carded_in(&carded_writer, &copy);
+                let mut map = table_writer.write().unwrap();
+                map.get_mut(&key).unwrap().shadow = Some(Arc::clone(&copy));
+                drop(map);
+                // Work after the unlock (`owned_upload_held`, `retire`) that
+                // used to run before the registration, widening the window.
+                thread::yield_now();
+            }
+        });
+
+        for i in 0..64u64 {
+            let key = (0x1000 * (i + 1), 1);
+            let seen = loop {
+                let map = table.read().unwrap();
+                if let Some(shadow) = map.get(&key).and_then(|e| e.shadow.clone()) {
+                    break shadow;
+                }
+                drop(map);
+                thread::yield_now();
+            };
+            seen.dirty.lock().unwrap().push((i as usize * 16, i as usize * 16 + 16));
+            let flushed = card_dirty_from(&carded, take_mock_dirty);
+            assert!(
+                flushed.iter().any(|(s, r)| Arc::ptr_eq(s, &seen) && r == &vec![(i as usize * 16, i as usize * 16 + 16)]),
+                "published carded copy #{i} was missing from card_dirty sweep"
+            );
+        }
+
+        writer.join().expect("writer completed");
     }
 }

@@ -57,6 +57,43 @@ pub(crate) fn opt_fixed_state_dedup() -> bool {
     env_bool(&ON, "LARP_OPT_FIXED_STATE_DEDUP", "fixed-function state dedup")
 }
 
+/// Whether the recorder that wins a frame's descriptor heap pass claims the
+/// frame before it takes the pass's lock, so the other recording threads of
+/// that frame do not wait on it for the whole pass (`draw::HeapPass`).
+/// Port of larpcity/larp#5504 and #5664 (kdima8398-ctrl), GPL-3.0.
+#[inline]
+pub(crate) fn opt_heap_pass_claim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_HEAP_PASS_CLAIM", "heap pass frame claimed before its lock")
+}
+
+/// Whether the descriptor heap pass leaves out of the next pass the slots it
+/// remade itself while it looked at them (`HostHeap::note_buffer`).
+/// Port of larpcity/larp#2839 (TreXito), GPL-3.0.
+#[inline]
+pub(crate) fn opt_heap_pass_skip_echo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_HEAP_PASS_SKIP_ECHO", "heap pass does not name its own slots again")
+}
+
+/// Whether `Host::mips_send` records the mip handles' uploads and card
+/// copies in barrier waves, one `ResourceBarrier` for every texture the
+/// next copies need moved, instead of one per op (larpcity/larp#4404).
+#[inline]
+pub(crate) fn opt_mips_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_MIPS_WAVES", "mip handles' copies in barrier waves")
+}
+
+/// Whether the mip handles' host textures whose upload was detiled are
+/// made ahead of their drain on one thread of their own, at most 256 and
+/// 64 MiB waiting (larpcity/larp#3092); off: each is made by its drain.
+#[inline]
+pub(crate) fn opt_mips_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_MIPS_AHEAD", "mip handles' textures made ahead of their drain")
+}
+
 /// Whether to install the title's native fence wait detour on supported
 /// builds (larpcity/larp 25234f6, #4477).
 pub fn opt_fence_wait() -> bool {
@@ -76,4 +113,15 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
         tracing::info!(on, "perf: skip submitting untouched title command lists ({var})");
         on
     })
+}
+
+/// Whether a buffer object's uploaded copy (`crate::shadow`'s
+/// `Shadow::uploaded_copy`) is a piece of one of the layer's card heaps
+/// (`crate::heaps`) instead of a committed buffer of its own. Port of
+/// larpcity/larp#5119 (the upstream change has no switch; this one is
+/// FAVELA's, to go back: `LARP_PLACED_UPLOADED_COPIES=0`).
+#[inline]
+pub(crate) fn placed_uploaded_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PLACED_UPLOADED_COPIES", "buffer objects' uploaded copies placed in card heaps")
 }

@@ -68,6 +68,14 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
 /// The line a run begins with in [`DRAWN_FILE`].
 const NEW_RUN: &str = "#";
+/// `LARP_PREP_ENTRY=1`: the line in [`DRAWN_FILE`] after the keys a play's
+/// draws first asked for in its world's first 90 s ([`entry_keys`]). A line
+/// that begins with `@` is no key: a list without it reads as before.
+const ENTRY_MARK: &str = "@mundo+90";
+/// The keys of the drawn pipelines that draw to no render target (shadows,
+/// depth), a line each: the first kept with `LARP_KEEP_ORDER=1`
+/// ([`drawn_before`]).
+const DEPTH_FILE: &str = "drawn-depth.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -165,6 +173,8 @@ struct Noted {
     fresh_quads: Vec<String>,
     /// Each is noted once, at its first ask: no set beside the list.
     fresh_drawn: Vec<String>,
+    /// Of those, the ones that draw to no render target ([`DEPTH_FILE`]).
+    fresh_depth: Vec<String>,
 }
 
 impl Noted {
@@ -216,6 +226,26 @@ pub(crate) fn note_drawn(key: &str) {
     noted.get_or_insert_with(Noted::default).fresh_drawn.push(key.to_owned());
 }
 
+/// The pipeline with `key` a draw asked for draws to no render target
+/// (shadows, depth): kept first with `LARP_KEEP_ORDER=1`.
+pub(crate) fn note_drawn_depth(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.get_or_insert_with(Noted::default).fresh_depth.push(key.to_owned());
+}
+
+/// `LARP_PREP_ENTRY=1`: the world's first 90 s are over; the keys asked for
+/// so far in this run are its entry set ([`ENTRY_MARK`]).
+pub(crate) fn note_entry_end() {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.get_or_insert_with(Noted::default).fresh_drawn.push(ENTRY_MARK.to_owned());
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| {
@@ -234,6 +264,7 @@ struct Disk {
     shaders_whole: u64,
     quads: HashSet<String>,
     drawn: HashSet<String>,
+    depth: HashSet<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -256,6 +287,7 @@ impl Disk {
             shaders_whole,
             quads: read_keys(&dir.join(QUADS_FILE)),
             drawn: HashSet::new(),
+            depth: read_keys(&dir.join(DEPTH_FILE)),
         })
     }
 }
@@ -366,7 +398,7 @@ fn save_to(
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_depth) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -374,9 +406,20 @@ fn save_to(
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut noted.fresh_depth),
         )
     };
+    // (the keys that draw to no target are small and written apart, after the
+    // rest; one not written is put back for the next save)
+    let depth_back = |depth: Vec<String>| {
+        if !depth.is_empty()
+            && let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            noted.fresh_depth.extend(depth);
+        }
+    };
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
+        depth_back(fresh_depth);
         return None;
     }
     let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
@@ -393,6 +436,7 @@ fn save_to(
             Ok(index) => slot.insert(index),
             Err(error) => {
                 put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn);
+                depth_back(fresh_depth);
                 return Some(Err(error));
             }
         },
@@ -409,6 +453,7 @@ fn save_to(
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn);
+                depth_back(fresh_depth);
                 return Some(Err(e));
             }
         }
@@ -418,6 +463,7 @@ fn save_to(
             Ok(whole) => disk.whole = whole,
             Err(e) => {
                 put_back(Vec::new(), new, new_quads, new_drawn);
+                depth_back(fresh_depth);
                 return Some(Err(e));
             }
         }
@@ -429,6 +475,7 @@ fn save_to(
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
+                depth_back(fresh_depth);
                 return Some(Err(e));
             }
         }
@@ -444,8 +491,18 @@ fn save_to(
             Ok(()) => disk.drawn.extend(new_drawn),
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+                depth_back(fresh_depth);
                 return Some(Err(e));
             }
+        }
+    }
+    let mut new_depth: Vec<String> = fresh_depth.into_iter().filter(|key| !disk.depth.contains(key)).collect();
+    new_depth.sort_unstable();
+    new_depth.dedup();
+    if !new_depth.is_empty() {
+        match append_keys(&dir.join(DEPTH_FILE), &new_depth) {
+            Ok(()) => disk.depth.extend(new_depth),
+            Err(_) => depth_back(new_depth),
         }
     }
     Some(Ok((count, disk.keys.len())))
@@ -552,8 +609,47 @@ fn read_keys(path: &Path) -> HashSet<String> {
 /// them (07/12) is what is known to fit.
 const KEEP_DRAWN: usize = 2500;
 
-fn keep_drawn(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(KEEP_DRAWN)
+/// The driver's shader memory for this program, in MiB, as its NVIDIA
+/// profile sets it (`larp nv-profile`); unset: not known, or the driver's
+/// default of 512 MiB ([`configure_shader_heap`]).
+static SHADER_HEAP_MB: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+
+/// Says the driver's shader memory for this program, before any pipeline
+/// is made: with 1 GiB or more, more of the pipelines earlier runs drew
+/// with are kept ([`keep_drawn`]).
+pub fn configure_shader_heap(mb: Option<u32>) {
+    if SHADER_HEAP_MB.set(mb).is_ok() {
+        tracing::info!(shader_heap_mb = mb, "pipelines: the driver's shader memory for this program");
+    }
+}
+
+/// How many of the pipelines earlier runs drew with are kept: what
+/// `LARP_KEEP_DRAWN` (`value`) says; else [`KEEP_DRAWN`] for each 512 MiB
+/// of the driver's shader memory (`heap_mb`, set by `larp nv-profile`: 5,000
+/// with 1 GiB, 10,000 with 2 GiB, which is every one the last eight plays
+/// drew with: 4,219 on 11/12), unless `LARP_KEEP_DRAWN_HEAP=0` (`by_heap`
+/// false). At the driver's default it stays [`KEEP_DRAWN`]. Each one past
+/// it that a mesh draw of the view asks for is left out of the frames
+/// until a worker has loaded it (`crate::draw`, `LARP_MESH_LATE`), 80 ms on
+/// average and up to 1.1 s: in a long play on 11/12 (`kept=2500`), 1,393 of
+/// the 2,649 pipelines drawn with and not kept were known from earlier runs,
+/// and the objects with them (trees, bushes, a new level of detail) showed
+/// some frames late, every start anew. Ported in spirit from larpcity's
+/// `drawn_before` (GPL-3.0-or-later), which keeps every one drawn with:
+/// there the commit guard is the only bound, as here beside this one.
+fn keep_drawn(value: Option<&str>, heap_mb: Option<u32>, by_heap: bool) -> usize {
+    if let Some(most) = value.and_then(|v| v.trim().parse().ok()) {
+        return most;
+    }
+    match heap_mb {
+        Some(mb) if by_heap && mb >= 1024 => KEEP_DRAWN.saturating_mul((mb / 512) as usize),
+        _ => KEEP_DRAWN,
+    }
+}
+
+/// The value of `LARP_KEEP_DRAWN_HEAP`: on unless `0`.
+fn parse_keep_drawn_heap(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// How many plays [`last_runs`] goes back.
@@ -565,18 +661,25 @@ const PLAY: usize = 500;
 /// The runs of a [`DRAWN_FILE`], the newest first, back to the last
 /// [`PLAYS`] plays: the keys of each, with how many plays came after it.
 fn last_runs(listed: &str) -> Vec<(usize, Vec<&str>)> {
+    last_runs_with(listed, false)
+}
+
+/// [`last_runs`], with the lines that are no key (`@`, [`ENTRY_MARK`]) in
+/// their place when `marks` (to write the runs anew, [`forget_old_runs`]).
+fn last_runs_with(listed: &str, marks: bool) -> Vec<(usize, Vec<&str>)> {
     let mut runs = vec![Vec::new()];
-    for line in listed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in listed.lines().map(str::trim).filter(|l| !l.is_empty() && (marks || !l.starts_with('@'))) {
         match runs.last_mut() {
             Some(run) if line != NEW_RUN => run.push(line),
             _ => runs.push(Vec::new()),
         }
     }
+    let keys = |run: &Vec<&str>| run.iter().filter(|l| !l.starts_with('@')).count();
     let mut plays = 0;
-    let newest_first = runs.into_iter().rev().filter(|run| !run.is_empty());
+    let newest_first = runs.into_iter().rev().filter(|run| keys(run) > 0);
     let aged = newest_first.map(|run| {
         let age = plays;
-        plays += usize::from(run.len() >= PLAY);
+        plays += usize::from(keys(&run) >= PLAY);
         (age, run)
     });
     aged.take_while(|(age, _)| *age < PLAYS).collect()
@@ -586,7 +689,13 @@ fn last_runs(listed: &str) -> Vec<(usize, Vec<&str>)> {
 /// run that drew with a key counts for it, the last play most (the next one
 /// goes on from there), the one before half as much, and so on; between
 /// equals, the one asked for earlier in its last run.
+#[cfg(test)]
 fn most_used(listed: &str, most: usize) -> HashSet<String> {
+    ranked(listed).into_iter().take(most).collect()
+}
+
+/// Every key of a [`DRAWN_FILE`]'s last runs, likeliest first ([`most_used`]).
+fn ranked(listed: &str) -> Vec<String> {
     let mut counted: HashMap<&str, (f32, (usize, usize))> = HashMap::new();
     for (nth, (age, run)) in last_runs(listed).into_iter().enumerate() {
         let in_run: HashSet<&str> = run.iter().copied().collect();
@@ -601,7 +710,59 @@ fn most_used(listed: &str, most: usize) -> HashSet<String> {
     }
     let mut keys: Vec<_> = counted.into_iter().collect();
     keys.sort_by(|(_, a), (_, b)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    keys.into_iter().take(most).map(|(key, _)| key.to_owned()).collect()
+    keys.into_iter().map(|(key, _)| key.to_owned()).collect()
+}
+
+/// `LARP_KEEP_ORDER=1` ([`drawn_before`]): of `ranked` (likeliest first),
+/// the `most` kept are taken in this order: those that draw to no render
+/// target (`depth`: shadows and depth, whose late load leaves a shadow out),
+/// then those the last play loaded from their blob past the budget
+/// (`late`, `tardios.txt`: proved needed, and late), then the likeliest.
+/// (In the plan's order, the late ones after the likeliest, they would be
+/// cut where they were cut before: they are the next ones of `ranked`.)
+fn ordered(ranked: &[String], depth: &HashSet<String>, late: &HashSet<String>, most: usize) -> Vec<String> {
+    let mut taken = HashSet::new();
+    let tiers = [
+        ranked.iter().filter(|k| depth.contains(*k)).collect::<Vec<_>>(),
+        ranked.iter().filter(|k| late.contains(*k)).collect(),
+        ranked.iter().collect(),
+    ];
+    let mut out = Vec::new();
+    for key in tiers.into_iter().flatten() {
+        if out.len() >= most {
+            break;
+        }
+        if taken.insert(key.as_str()) {
+            out.push(key.clone());
+        }
+    }
+    out
+}
+
+/// The entry set of `listed` ([`ENTRY_MARK`]): the keys before the mark in
+/// the newest two runs that have one.
+fn entry_of(listed: &str) -> HashSet<String> {
+    let mut runs: Vec<(Vec<&str>, bool)> = Vec::new();
+    for line in listed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line == NEW_RUN {
+            runs.push((Vec::new(), false));
+        } else if let Some((run, marked)) = runs.last_mut() {
+            if line == ENTRY_MARK {
+                *marked = true;
+            } else if !*marked && !line.starts_with('@') {
+                run.push(line);
+            }
+        }
+    }
+    runs.iter().rev().filter(|(_, marked)| *marked).take(2).flat_map(|(run, _)| run.iter().map(|k| (*k).to_owned())).collect()
+}
+
+/// `LARP_PREP_ENTRY=1`: the keys the last plays' draws first asked for in
+/// their world's first 90 s ([`entry_of`]).
+pub(crate) fn entry_keys() -> HashSet<String> {
+    super::blobs::dir()
+        .map(|dir| entry_of(&std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default()))
+        .unwrap_or_default()
 }
 
 /// Writes the [`DRAWN_FILE`] at `path` anew without the runs
@@ -612,7 +773,8 @@ fn forget_old_runs(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let kept = last_runs(&listed);
+    // (the marks of the entry sets, `LARP_PREP_ENTRY=1`, stay where they were)
+    let kept = last_runs_with(&listed, true);
     let lines: usize = kept.iter().map(|(_, run)| run.len()).sum();
     if listed.lines().count() <= 2 * (lines + kept.len()) {
         // A line a kill cut short is not to run into the next one.
@@ -636,22 +798,59 @@ fn forget_old_runs(path: &Path) -> io::Result<()> {
 /// on average and up to 1.1 s, on the title's recording thread, and every
 /// start paid it anew for the same pipelines.
 pub(crate) fn drawn_before(key: &str) -> bool {
-    static DRAWN: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            let most = keep_drawn(std::env::var("LARP_KEEP_DRAWN").ok().as_deref());
-            let listed = super::blobs::dir()
-                .map(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default())
+    drawn().kept.contains(key)
+}
+
+/// Whether the graphics pipeline with `key` is one earlier runs drew with
+/// that is not kept ([`drawn_before`]): past the budget of those kept.
+pub(crate) fn drawn_beyond_budget(key: &str) -> bool {
+    let d = drawn();
+    d.all.contains(key) && !d.kept.contains(key)
+}
+
+/// The drawn ones kept, and every one the last runs drew with.
+struct Drawn {
+    kept: HashSet<String>,
+    all: HashSet<String>,
+}
+
+fn drawn() -> &'static Drawn {
+    static DRAWN: std::sync::OnceLock<Drawn> = std::sync::OnceLock::new();
+    DRAWN.get_or_init(|| {
+        let heap_mb = SHADER_HEAP_MB.get().copied().flatten();
+        let by_heap = parse_keep_drawn_heap(std::env::var("LARP_KEEP_DRAWN_HEAP").ok().as_deref());
+        let most = keep_drawn(std::env::var("LARP_KEEP_DRAWN").ok().as_deref(), heap_mb, by_heap);
+        let dir = super::blobs::dir();
+        let listed = dir.map(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default()).unwrap_or_default();
+        let ranked = ranked(&listed);
+        let order = std::env::var("LARP_KEEP_ORDER").is_ok_and(|v| v.trim() == "1");
+        let (kept, depth_n, late_n): (HashSet<String>, usize, usize) = if order {
+            let depth = dir.map(|d| read_keys(&d.join(DEPTH_FILE))).unwrap_or_default();
+            let late = dir
+                .map(|d| {
+                    let text = std::fs::read_to_string(d.join(crate::prep::TARDIOS_FILE)).unwrap_or_default();
+                    crate::prep::tardios_keys(&text, crate::prep::Tardio::DoBlobForaDoOrcamento, 1)
+                })
                 .unwrap_or_default();
-            let keys = most_used(&listed, most);
-            tracing::info!(
-                kept = keys.len(),
-                most,
-                "pipelines: those earlier runs drew with are kept from the start (LARP_KEEP_DRAWN)"
-            );
-            keys
-        })
-        .contains(key)
+            let kept = ordered(&ranked, &depth, &late, most);
+            let depth_n = kept.iter().filter(|k| depth.contains(*k)).count();
+            let late_n = kept.iter().filter(|k| late.contains(*k)).count();
+            (kept.into_iter().collect(), depth_n, late_n)
+        } else {
+            (ranked.iter().take(most).cloned().collect(), 0, 0)
+        };
+        tracing::info!(
+            kept = kept.len(),
+            most,
+            shader_heap_mb = heap_mb,
+            by_heap,
+            order,
+            kept_depth = depth_n,
+            kept_late = late_n,
+            "pipelines: those earlier runs drew with are kept from the start (LARP_KEEP_DRAWN, LARP_KEEP_DRAWN_HEAP, LARP_KEEP_ORDER)"
+        );
+        Drawn { kept, all: ranked.into_iter().collect() }
+    })
 }
 
 /// One creation read back from the file.
@@ -879,6 +1078,25 @@ mod tests {
     }
 
     #[test]
+    fn more_drawn_keys_are_kept_with_a_larger_shader_heap() {
+        // The driver's default (or no NVIDIA driver): the limit stays.
+        assert_eq!(keep_drawn(None, None, true), KEEP_DRAWN);
+        assert_eq!(keep_drawn(None, Some(512), true), KEEP_DRAWN);
+        assert_eq!(keep_drawn(None, Some(768), true), KEEP_DRAWN);
+        // `larp nv-profile`: one limit for each 512 MiB.
+        assert_eq!(keep_drawn(None, Some(1024), true), 2 * KEEP_DRAWN);
+        assert_eq!(keep_drawn(None, Some(2048), true), 4 * KEEP_DRAWN);
+        assert_eq!(keep_drawn(None, Some(4096), true), 8 * KEEP_DRAWN);
+        // `LARP_KEEP_DRAWN_HEAP=0`, and `LARP_KEEP_DRAWN` over both.
+        assert_eq!(keep_drawn(None, Some(2048), false), KEEP_DRAWN);
+        assert_eq!(keep_drawn(Some("3000"), Some(2048), true), 3000);
+        assert_eq!(keep_drawn(Some("all"), Some(2048), true), 4 * KEEP_DRAWN);
+        assert!(parse_keep_drawn_heap(None));
+        assert!(parse_keep_drawn_heap(Some("1")));
+        assert!(!parse_keep_drawn_heap(Some(" 0")));
+    }
+
+    #[test]
     fn the_most_used_drawn_keys_are_kept_up_to_the_limit() {
         let set = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<HashSet<_>>();
         // One run, with a line twice and one of another editor's: all of them, or the first.
@@ -888,10 +1106,10 @@ mod tests {
         assert_eq!(most_used("", 5), set(&[]));
         // What every run draws with stays, however old; of the rest, the last run's.
         assert_eq!(most_used("menu\nold\n#\nnew\nmenu\n", 2), set(&["menu", "new"]));
-        assert_eq!(keep_drawn(None), KEEP_DRAWN);
-        assert_eq!(keep_drawn(Some("0")), 0);
-        assert_eq!(keep_drawn(Some(" 900 ")), 900);
-        assert_eq!(keep_drawn(Some("all")), KEEP_DRAWN);
+        assert_eq!(keep_drawn(None, None, true), KEEP_DRAWN);
+        assert_eq!(keep_drawn(Some("0"), None, true), 0);
+        assert_eq!(keep_drawn(Some(" 900 "), None, true), 900);
+        assert_eq!(keep_drawn(Some("all"), None, true), KEEP_DRAWN);
     }
 
     /// A run of `keys` keys named after `name`.
@@ -948,6 +1166,28 @@ mod tests {
     }
 
     #[test]
+    fn old_runs_forgotten_keep_the_entry_marks() {
+        let scratch = registration_tests::TestDir::new();
+        let path = scratch.0.join(DRAWN_FILE);
+        // A play whose first 90 s end after its tenth key ([`ENTRY_MARK`]).
+        let marked = |n: usize| {
+            let play = run(&format!("play{n}"), PLAY);
+            let (head, tail) = play.split_at(play.match_indices('\n').nth(10).map_or(play.len(), |(i, _)| i + 1));
+            format!("{head}{ENTRY_MARK}\n{tail}")
+        };
+        let plays: String = (0..2 * PLAYS + 1).map(marked).collect();
+        let entry = entry_of(&plays);
+        assert_eq!(entry.len(), 20, "the newest two marked runs, ten keys each");
+        std::fs::write(&path, &plays).unwrap();
+        forget_old_runs(&path).unwrap();
+        let anew = std::fs::read_to_string(&path).unwrap();
+        // The old runs are gone, the kept ones as they were, with their marks.
+        assert_eq!(anew, (PLAYS + 1..2 * PLAYS + 1).map(marked).collect::<String>());
+        assert_eq!(entry_of(&anew), entry);
+        assert_eq!(ranked(&anew), ranked(&plays));
+    }
+
+    #[test]
     fn listed_shaders_share_live_creations_and_ignore_a_torn_last_record() {
         let data = b"synthetic listed shader";
         let mut file = SHADERS_TAG.to_vec();
@@ -991,5 +1231,63 @@ mod tests {
             assert_eq!(expected.get_or_insert(digest), &digest);
             println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+
+    #[test]
+    fn old_list_without_marker_reads_same() {
+        let set = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<HashSet<_>>();
+        let old = "#\nmenu\nold\n#\nnew\nmenu\n";
+        let marked = "#\nmenu\nold\n#\nnew\n@mundo+90\nmenu\n";
+        // The mark is no key, and a list with it keeps what one without keeps.
+        assert_eq!(most_used(old, 10), most_used(marked, 10));
+        assert_eq!(ranked(old), ranked(marked));
+        assert!(!most_used(marked, 10).contains(ENTRY_MARK));
+        assert_eq!(last_runs(marked), last_runs(old));
+        // A list without a mark has no entry set.
+        assert!(entry_of(old).is_empty());
+        assert_eq!(entry_of(marked), set(&["new"]));
+    }
+
+    #[test]
+    fn the_entry_set_is_the_newest_two_marked_runs_before_their_mark() {
+        let set = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<HashSet<_>>();
+        let list = "#\na\n@mundo+90\nz\n#\nb\n@mundo+90\ny\n#\nmenu\n#\nc\nd\n@mundo+90\nx\n";
+        assert_eq!(entry_of(list), set(&["b", "c", "d"]));
+    }
+
+    #[test]
+    fn keep_order_takes_depth_then_late_then_the_likeliest() {
+        let s = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        let set = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<HashSet<_>>();
+        let ranked = s(&["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(ordered(&ranked, &set(&[]), &set(&[]), 3), s(&["a", "b", "c"]));
+        assert_eq!(ordered(&ranked, &set(&["e"]), &set(&["f"]), 3), s(&["e", "f", "a"]));
+        // A key in both tiers is taken once; one not in the runs is not taken.
+        assert_eq!(ordered(&ranked, &set(&["d", "zz"]), &set(&["d", "c"]), 4), s(&["d", "c", "a", "b"]));
+        assert_eq!(ordered(&ranked, &set(&["a"]), &set(&[]), 0), s(&[]));
+        assert_eq!(ordered(&ranked, &set(&[]), &set(&[]), 99).len(), 6);
+    }
+
+    #[test]
+    fn depth_keys_are_saved_once_beside_the_drawn() {
+        let scratch = registration_tests::TestDir::new();
+        let dir = scratch.0.as_path();
+        let noted = |drawn: &[&str], depth: &[&str]| {
+            Mutex::new(Some(Noted {
+                fresh_drawn: drawn.iter().map(|k| (*k).to_owned()).collect(),
+                fresh_depth: depth.iter().map(|k| (*k).to_owned()).collect(),
+                ..Noted::default()
+            }))
+        };
+        let mut disk = None;
+        save_to(dir, &mut disk, &noted(&["k1", "k2"], &["k2"]), append_shaders).unwrap().unwrap();
+        save_to(dir, &mut disk, &noted(&["k3"], &["k2", "k3"]), append_shaders).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(DEPTH_FILE)).unwrap(), "k2\nk3\n");
+        let mut disk = None;
+        save_to(dir, &mut disk, &noted(&["k4"], &["k3"]), append_shaders).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(DEPTH_FILE)).unwrap(), "k2\nk3\n");
+        // The mark is saved in the drawn list as a line of its own.
+        save_to(dir, &mut disk, &noted(&[ENTRY_MARK], &[]), append_shaders).unwrap().unwrap();
+        assert!(std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap().ends_with("k4\n@mundo+90\n"));
     }
 }

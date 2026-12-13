@@ -7,6 +7,7 @@
 Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
 ### Capturing & Releasing the Mouse
+- Every key or mouse-button press that drives the pad reaches the game, also through a hitch: a press and release between two of the game's reads arrives as one press, several as that many (down, up, down, ...), and a press waits up to 1 s for the game to read it, at most 8 per button (from larpcity/larp, commits 7b047157 and a5be5808). Without `LARP_MNK=1`, each mouse wheel notch is a press of its own and a click whose down and up messages arrive together still counts. This does not change key bindings or extend mouse movement.
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
@@ -42,7 +43,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 2. Edit any key or sensitivity value and restart the game.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) the prompts follow the device you touch last, the ones already on screen included: key caps after a key, a mouse click or a deliberate move of a physical mouse (in menus too; motion a remapper or Steam Input injects does not count); PlayStation symbols after a DualSense/DS4 (USB or Bluetooth); Xbox pictures after another pad. System shortcuts (Alt+Tab, Win+G) and F6, `[` and `]` do not switch.
+With `LARP_PROMPTS=auto` (the default) the prompts follow the device you touch last, the ones already on screen included: key caps after a key, a mouse click or a deliberate move of a physical mouse (in menus too; motion a remapper or Steam Input injects does not count); PlayStation symbols after a DualSense/DS4 (USB or Bluetooth); Xbox pictures after another pad. System shortcuts (Alt+Tab, Win+G) and F6, `[` and `]` do not switch, nor does mouse motion alone while a pad is connected, nor anything the mouse does under the loading screen. Before anything is pressed the prompts show the connected pad (PlayStation or Xbox), or key caps with no pad; the HUD's hints keep the pictures they got when the HUD loaded.
 To always show PC Keyboard key caps instead, set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'

@@ -25,10 +25,10 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, Mechanic, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use api::{Applies, Changed, RESTART_CODE, Refused, Row, apply_profile, chosen, profile, restart_now, restart_pending, row_of, rows, set, set_text};
 pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PIN, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, input, is_open};
@@ -152,6 +152,39 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title's settings manager update's condition was hooked: a change
+/// made while the title runs takes effect at once, and [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The key of the option whose value the world LOD scale is held at
+/// ([`lod_scale_once`]). (larpcity/larp renamed theirs
+/// `object_detail_distance` in its #2309; ours is still `lod_scale`, and
+/// their 68ea643b was the hold following the renamed key.)
+const LOD_KEY: &str = "lod_scale";
+/// The world LOD scale the [`LOD_KEY`] option asked for, as f32 bits (`0` =
+/// nothing asked): the title's LOD start-up stores 1.0 over it and a
+/// subsystem init 0.0, and its per-frame consumer divides by it, so
+/// [`lod_scale_once`] puts the asked value back. Set at each of the title's
+/// applies ([`applying`]) and when a live change is handed over
+/// ([`asking`]), which the title's set may take as no change (no apply
+/// follows then).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0`
+/// until `apps/larp` `hooks.rs` `lod_scale` installed it).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// Corrections made so far (for the proof line).
+static LOD_PUT_BACK: AtomicU64 = AtomicU64::new(0);
+/// The most the hold puts above 1.0 on this card, as f32 bits (`0`: no
+/// cap; [`LOD_CAP_UNDECIDED`] until the host's adapter could be asked).
+static LOD_CAP: AtomicU32 = AtomicU32::new(LOD_CAP_UNDECIDED);
+const LOD_CAP_UNDECIDED: u32 = u32::MAX;
+/// When the next proof line is due ([`lod_proof`]), in `GetTickCount64`
+/// milliseconds (`0`: at the next look).
+static LOD_NEXT_PROOF: AtomicU64 = AtomicU64::new(0);
+/// How often the hold says what it holds.
+const LOD_PROOF_EVERY_MS: u64 = 180_000;
 /// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
 /// when DLSS, FSR, or DittoSR is active instead of bypassing it.
 fn keep_game_taa() -> bool {
@@ -195,8 +228,25 @@ fn held_ray_option(s: &Setting, rays: bool) -> Option<f64> {
     s.choices.iter().find(|c| c.text == held.1).map(|c| c.value)
 }
 
+/// The settings of this run, locked.
+///
+/// For test authors: a test that installs or changes [`STATE`] (through this,
+/// or through [`applying`], [`asking`] or the menu's input), or reads or writes
+/// [`LOD_WANT`], [`LOD_SCALE_AT`] or [`QUEUED`], must hold `test_globals()`
+/// for its whole run. The harness runs tests on parallel threads, and this
+/// lock alone does not keep another test's state from replacing its own.
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by every test that installs [`STATE`] or reads or writes the LOD
+/// hold's globals ([`LOD_WANT`], [`LOD_SCALE_AT`], [`QUEUED`]): the test
+/// harness runs tests on parallel threads, and these are the process's.
+/// (larpcity/larp 68ea643b.)
+#[cfg(test)]
+pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: Mutex<()> = Mutex::new(());
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
@@ -301,12 +351,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Reflex | Target::FpsCounter | Target::Console | Target::NeuralRendering => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
+        // FAVELA: off (also `default`, 0) or on (1).
+        Target::FrameWarp => larp_gpu::framewarp::word(&text).map(f64::from),
         // Off or on, by the text or as 0 and 1.
-        Target::AntiLag => match text.trim() {
+        Target::AntiLag | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // FAVELA: one of the option's percentages (`50%`), or the same
+        // number without its sign (`50`).
+        Target::CrowdDensity | Target::TrafficDensity => density_value(s, &text),
+        // FAVELA: the gameplay mechanics (`crate::mechanics`).
+        Target::Mechanic(m) => mechanic_env_value(s, m, &text),
         // Off, or one of the option's rates (0 is off).
         Target::AntiLagMaxFps => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
@@ -360,6 +417,44 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// FAVELA: a density's value of a variable's text: one of the option's
+/// choices by its text (`50%`), or by its percentage without the sign
+/// (`50`); anything else is none.
+fn density_value(s: &Setting, text: &str) -> Option<f64> {
+    let t = text.trim();
+    let percent = t.strip_suffix('%').unwrap_or(t).trim();
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(t))
+        .or_else(|| {
+            let n: f64 = percent.parse().ok()?;
+            s.choices.iter().find(|c| (c.value * 100.0 - n).abs() < 1e-6)
+        })
+        .map(|c| c.value)
+}
+
+/// FAVELA: the value of a gameplay mechanic's variable (`crate::mechanics`): a field of view by
+/// its degrees (one of the row's), the vehicle camera's auto-center by its word (`on`, `auto`,
+/// `off`; also 1 and 0, as `LARP_VEHICLE_AUTO_CENTER` of mouse and keyboard read them, and `true`
+/// and `false`), the cinema bars by `off` or `on` (0 and 1).
+fn mechanic_env_value(s: &Setting, m: Mechanic, text: &str) -> Option<f64> {
+    let t = text.trim();
+    let by_text = || s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value);
+    match m {
+        Mechanic::Fov(_) => t.parse::<f64>().ok().and_then(|n| s.choices.iter().find(|c| (c.value - n).abs() < 1e-4)).map(|c| c.value),
+        Mechanic::VehicleAutoCenter => match t.to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(0.0),
+            "0" | "false" => Some(2.0),
+            _ => by_text(),
+        },
+        Mechanic::NoLetterbox => match t {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            _ => by_text(),
+        },
+    }
+}
+
 /// FAVELA: the frame generation backend's value of a word (`LARP_FG_BACKEND`):
 /// 0 ours (`ngx`, `0`), 1 Streamline (`streamline`, `sl`, `1`). Read by
 /// `larp_gpu::slfg::backend_word`, the reader of the variable there, so the
@@ -387,6 +482,11 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
             _ => Mode::On,
         }),
         Target::AntiLag => larp_gpu::antilag::set(value == Some(1.0)),
+        Target::FrameWarp => larp_gpu::framewarp::set(value == Some(1.0)),
+        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::CrowdDensity => crate::population::set(crate::population::Group::Crowd, value),
+        Target::TrafficDensity => crate::population::set(crate::population::Group::Traffic, value),
+        Target::Mechanic(m) => crate::mechanics::set(m, value),
         Target::AntiLagMaxFps => larp_gpu::antilag::set_max_fps(value.unwrap_or(0.0) as u32),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
@@ -497,14 +597,31 @@ fn profile_line(console: (&str, &str), rt: (bool, &str), upscaler: (&str, &str))
     )
 }
 
+/// The name of the native mode (a render of the output's size) under
+/// `upscaler` (`larp_gpu::dlss` `OWN`, `DLSS`, `FSR`): the title's own
+/// temporal anti-aliasing at 100%, DLAA, or FSR Native AA.
+fn native_key(upscaler: u32) -> &'static str {
+    match upscaler {
+        larp_gpu::dlss::DLSS => "menu.choice.native_dlaa",
+        larp_gpu::dlss::FSR => "menu.choice.native_fsr",
+        _ => "menu.choice.native_own",
+    }
+}
+
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    // FAVELA: a field of view's degrees.
+    if matches!(target, Target::Mechanic(Mechanic::Fov(_))) && text.parse::<u32>().is_ok() {
+        return format!("{text}°");
     }
     let key = match text {
         // Names, the same in every language.
         "series-x" => return "Xbox Series X".to_owned(),
         "series-s" => return "Xbox Series S".to_owned(),
+        // Native is three things, by the upscaler asked now (FAVELA 12/12).
+        "native" if target == Target::UpscalerScale => Some(native_key(larp_gpu::dlss::asked_kind())),
         "off" => Some("menu.choice.off"),
         // (the ray tracing's `on` is the ray-tracing cores)
         "on" if target == Target::HostRt => Some("menu.choice.rt_cores"),
@@ -533,6 +650,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "fullscreen" => Some("menu.choice.fullscreen"),
         "borderless" => Some("menu.choice.borderless"),
         "windowed" => Some("menu.choice.windowed"),
+        // FAVELA: the game's own (a gameplay mechanic's default).
+        "game" => Some("menu.choice.game"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -561,6 +680,11 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::AntiLag => larp_gpu::antilag::status(),
+        Target::FrameWarp => larp_gpu::framewarp::status(),
+        Target::FirstPerson => crate::firstperson::status(),
+        Target::CrowdDensity => crate::population::status(crate::population::Group::Crowd),
+        Target::TrafficDensity => crate::population::status(crate::population::Group::Traffic),
+        Target::Mechanic(m) => crate::mechanics::status(m),
         Target::AntiLagMaxFps => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::FrameGenerationTarget => larp_gpu::dlssfg::target_status(),
@@ -657,6 +781,27 @@ mod layer_tests {
             super::display_choice(larp_game::settings::Target::Reflex, "on"),
             larp_core::i18n::text("menu.choice.on")
         );
+    }
+
+    /// FAVELA 12/12: native is named by the upscaler it runs under, and
+    /// every other mode keeps its name.
+    #[test]
+    fn native_is_named_by_its_upscaler() {
+        use larp_core::i18n::text;
+        use larp_gpu::dlss::{DLSS, FSR, OWN};
+        assert_eq!(super::native_key(OWN), "menu.choice.native_own");
+        assert_eq!(super::native_key(DLSS), "menu.choice.native_dlaa");
+        assert_eq!(super::native_key(FSR), "menu.choice.native_fsr");
+        let def = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+        assert!(def.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
+        // (in the tests neither DLSS nor FSR is ready: the title's own answers)
+        assert_eq!(super::display_choice(def.target, "native"), text("menu.choice.native_own"));
+        assert_eq!(super::display_choice(def.target, "quality"), text("menu.choice.quality"));
+        for key in ["menu.choice.native_own", "menu.choice.native_dlaa", "menu.choice.native_fsr"] {
+            assert!(larp_core::i18n::lookup(key).is_some_and(|t| t.contains("100%")), "{key}");
+        }
+        // (another option's `native`, if one had it, is not the upscaler's)
+        assert_eq!(super::display_choice(larp_game::settings::Target::Sharpening, "native"), "native");
     }
 
     #[test]
@@ -1051,6 +1196,7 @@ pub fn load(path: PathBuf) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -1059,6 +1205,182 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+// The world LOD scale's hold: port of larpcity/larp #1937 (deebsy, merged
+// as 58a733c) and its follow-up 68ea643b (Aiden: the hold follows the key
+// and live F10 changes), GPL-3.0. The places and globals are
+// ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage 14"). FAVELA: the cap above
+// 1.0 by the card's memory ([`lod_cap_for`]) and the proof line
+// ([`lod_proof`]) are ours; upstream has no cap (larpcity/larp #6083: 4 on
+// an 8 GB card went ~2 GB over its budget once the hold made it real).
+
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the [`LOD_KEY`] option asks this run for, `None` for the
+/// title's own: as much of it as the hold needs (`0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// The most the hold puts on a card with `mb` MB of its own memory, `None`
+/// for no cap. Only values above 1.0 (the title's own) are ever capped, and
+/// never below 1.0: under 10 GB (8 GB cards, and a card that cannot be
+/// asked) 1.0, as those ran before the hold existed; under 15 GB (10 to
+/// 12 GB cards) 2.0; 16 GB and more, none.
+fn lod_cap_for(mb: Option<u64>) -> Option<f32> {
+    match mb {
+        None | Some(0) => Some(1.0),
+        Some(mb) if mb < 10 * 1024 => Some(1.0),
+        Some(mb) if mb < 15 * 1024 => Some(2.0),
+        Some(_) => None,
+    }
+}
+
+/// [`LOD_CAP`], decided the first time a value above 1.0 is held, once the
+/// host's adapter can be asked (`LARP_LOD_SCALE_UNCAPPED=1`: none).
+fn lod_cap() -> u32 {
+    let cap = LOD_CAP.load(Ordering::Relaxed);
+    if cap != LOD_CAP_UNDECIDED {
+        return cap;
+    }
+    let uncapped = std::env::var("LARP_LOD_SCALE_UNCAPPED")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+    let mb = larp_gpu::adapter_memory_mb();
+    let cap = if uncapped { None } else { lod_cap_for(mb) };
+    let bits = cap.map_or(0, f32::to_bits);
+    // (A card not asked yet: capped for now, decided at a later look.)
+    if mb.is_none() && !uncapped {
+        return bits;
+    }
+    LOD_CAP.store(bits, Ordering::Relaxed);
+    let mb = mb.unwrap_or(0);
+    match cap {
+        Some(cap) => tracing::info!(
+            target: "larp_gpu::host",
+            "settings: object detail distance above {cap} is held at {cap} on this card ({mb} MB of its own memory; \
+             LARP_LOD_SCALE_UNCAPPED=1 lifts the cap)"
+        ),
+        None => tracing::info!(
+            target: "larp_gpu::host",
+            "settings: object detail distance held as asked, not capped ({mb} MB of its own memory{})",
+            if uncapped { ", LARP_LOD_SCALE_UNCAPPED" } else { "" }
+        ),
+    }
+    bits
+}
+
+/// What the hold puts for `want` (f32 bits, `0` = nothing asked): `want`,
+/// or the card's cap when `want` is above 1.0 and above the cap.
+fn lod_target(want: u32) -> u32 {
+    if want == 0 || f32::from_bits(want) <= 1.0 {
+        return want;
+    }
+    lod_capped(want, lod_cap())
+}
+
+/// `want` held to `cap` (f32 bits, `0` = no cap).
+fn lod_capped(want: u32, cap: u32) -> u32 {
+    if cap != 0 && f32::from_bits(want) > f32::from_bits(cap) { cap } else { want }
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the [`LOD_KEY`] option
+/// asked for (capped by [`lod_target`]) is put back whenever the title has
+/// replaced it (its LOD start-up stores 1.0 at +0x1df504d, a subsystem init
+/// 0.0 at +0x5c7c855, and the per-frame consumer divides by it, so 0.0 is
+/// worse than 1.0).
+///
+/// Called at the end of the settings manager update's condition, which the
+/// title asks every frame in the world, so the correction lands before the
+/// next frame; from a thread's loop when that condition is not watched (no
+/// hook of it in this build).
+pub fn lod_scale_once() {
+    let at = LOD_SCALE_AT.load(Ordering::Relaxed);
+    if at == 0 {
+        return;
+    }
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let target = lod_target(want);
+    if let Some(was) = lod_hold(target, at) {
+        LOD_PUT_BACK.fetch_add(1, Ordering::Relaxed);
+        if lod_say(&LOD_SAID) {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+                f32::from_bits(target),
+                f32::from_bits(was)
+            );
+        }
+    }
+    lod_proof(want, target, at);
+}
+
+/// Every [`LOD_PROOF_EVERY_MS`], under `larp_gpu::host`: what the hold
+/// holds, and the title's value at that moment.
+fn lod_proof(want: u32, target: u32, at: usize) {
+    // SAFETY: a plain query.
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    if now < LOD_NEXT_PROOF.load(Ordering::Relaxed) {
+        return;
+    }
+    LOD_NEXT_PROOF.store(now + LOD_PROOF_EVERY_MS, Ordering::Relaxed);
+    // SAFETY: as in [`lod_hold`].
+    let now_there = f32::from_bits(unsafe { (at as *const u32).read_volatile() });
+    let put_back = LOD_PUT_BACK.load(Ordering::Relaxed);
+    if want == 0 {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "settings: lod hold idle ({LOD_KEY} at default): the title's world LOD scale is {now_there}"
+        );
+    } else {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "settings: lod hold: {LOD_KEY} {} asked, held at {} (the title's world LOD scale is {now_there}; put back {put_back} times)",
+            f32::from_bits(want),
+            f32::from_bits(target)
+        );
     }
 }
 
@@ -1195,6 +1517,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::AntiLag
             | Target::AntiLagMaxFps
             | Target::Upscaler
@@ -1208,6 +1531,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerationBackend
             | Target::NeuralRendering
             | Target::TextureDetail
+            | Target::FirstPerson
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::Mechanic(_)
             | Target::FpsCounter
             | Target::Console
             | Target::HostRt
@@ -1244,6 +1571,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::AntiLag
             | Target::AntiLagMaxFps
             | Target::Upscaler
@@ -1257,6 +1585,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerationBackend
             | Target::NeuralRendering
             | Target::TextureDetail
+            | Target::FirstPerson
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::Mechanic(_)
             | Target::FpsCounter
             | Target::Console
             | Target::HostRt
@@ -1385,6 +1717,11 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // The LOD scale's hold follows what this apply leaves the option at
+    // (adopted from the title's menu included).
+    if let Some(o) = s.opts.iter().find(|o| o.def.key == LOD_KEY) {
+        lod_want(o.written());
+    }
     adopt::end(&held_now, adopted);
     if first {
         println!(
@@ -1436,6 +1773,13 @@ pub unsafe fn updating(manager: usize) {
 /// the update commits the change in the same frame. A change of the
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
+/// The frame's ask is also where the world LOD scale is held
+/// ([`lod_scale_once`]): every frame, whichever way the hand-over ends, so
+/// a frame that hands nothing over still corrects the scale the title's
+/// LOD start-up or its subsystem init has replaced; and after it, so the
+/// frame that hands over a change of [`LOD_KEY`] holds the new value, not
+/// the one it replaces.
+///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
@@ -1443,6 +1787,16 @@ pub unsafe fn asking(manager: usize) {
     // (`LARP_MENU_JOGO_PROBE=1`, once, log only: nothing but a flag otherwise.)
     // SAFETY: the caller's manager.
     unsafe { crate::menu_jogo::probe::manager_asked(manager) };
+    // SAFETY: the caller's.
+    unsafe { hand_over(manager) };
+    lod_scale_once();
+}
+
+/// [`asking`]'s hand-over of a waiting change to the manager's set.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1482,6 +1836,13 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        // The hold follows the change now: the set may take it as no change
+        // (the title's block already held that value), and then no apply
+        // ([`applying`]) follows to update it, e.g. `1` to `default` with the
+        // title's own `1`.
+        if o.def.key == LOD_KEY {
+            lod_want(o.written());
+        }
         if o.def.target.in_block()
             && let Some(v) = held_ray_option(o.def, rays)
                 .or_else(|| {
@@ -1684,5 +2045,246 @@ mod frame_generation_tests {
         for (text, v) in [("sl", Some(1.0)), ("SL", Some(1.0)), (" streamline\r", Some(1.0)), ("1", Some(1.0)), ("ngx", Some(0.0)), ("0", Some(0.0)), ("dlss", None), ("", None)] {
             assert_eq!(super::backend_value(text), v, "{text:?}");
         }
+    }
+}
+
+/// The world LOD scale's hold: larpcity/larp #1937 and 68ea643b's tests,
+/// GPL-3.0, on our key; the card's cap is ours.
+#[cfg(test)]
+mod lod_hold_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting};
+
+    use super::{
+        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, file, lod_cap_for, lod_capped,
+        lod_hold, lod_say, menu, state, test_globals,
+    };
+
+    /// The hold writes only when the title's value differs from what was
+    /// asked for: a correction says its line once, an equal value and a run
+    /// with nothing asked for are silent, and the log stops at sixteen.
+    #[test]
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        // SAFETY: `cell`, alive for the test.
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // Already the asked value: nothing written, nothing said.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        // Nothing asked for: the title's own value stays as it is.
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // No global installed yet: nothing.
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let said = std::sync::atomic::AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// FAVELA: above 1.0 the hold is capped by the card's memory, never
+    /// below the title's own 1.0, and nothing at or below 1.0 is touched.
+    #[test]
+    fn the_lod_cap_follows_the_cards_memory() {
+        assert_eq!(lod_cap_for(None), Some(1.0), "a card not asked: the title's own");
+        assert_eq!(lod_cap_for(Some(0)), Some(1.0));
+        assert_eq!(lod_cap_for(Some(8192)), Some(1.0), "8 GB (larpcity/larp #6083)");
+        assert_eq!(lod_cap_for(Some(10240)), Some(2.0), "10 GB");
+        assert_eq!(lod_cap_for(Some(12282)), Some(2.0), "12 GB");
+        assert_eq!(lod_cap_for(Some(16376)), None, "16 GB");
+        assert_eq!(lod_cap_for(Some(24137)), None, "24 GB");
+        let bits = f32::to_bits;
+        assert_eq!(lod_capped(bits(4.0), bits(1.0)), bits(1.0));
+        assert_eq!(lod_capped(bits(4.0), bits(2.0)), bits(2.0));
+        assert_eq!(lod_capped(bits(1.5), bits(2.0)), bits(1.5));
+        assert_eq!(lod_capped(bits(4.0), 0), bits(4.0), "no cap");
+        // (`lod_target` caps only above 1.0: 0.25 and 1 go through as asked.)
+        assert_eq!(super::lod_target(bits(0.25)), bits(0.25));
+        assert_eq!(super::lod_target(bits(1.0)), bits(1.0));
+        assert_eq!(super::lod_target(0), 0);
+    }
+
+    /// The option the LOD hold follows, and the index of its choice `text`.
+    fn lod_setting() -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == LOD_KEY).expect("the LOD hold's option exists")
+    }
+
+    fn lod_choice(text: &str) -> usize {
+        lod_setting().choices.iter().position(|c| c.text == text).expect("a choice of it")
+    }
+
+    fn lod_opt(pick: Pick) -> Opt {
+        Opt { def: lod_setting(), wanted: pick, running: pick, queued: None, title: None, env: None }
+    }
+
+    fn install(opts: Vec<Opt>, manager: Option<&'static larp_game::hooks::SettingsManager>) {
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            menu: menu::Menu::default(),
+            manager,
+            live: manager.is_some(),
+            applied: false,
+        });
+    }
+
+    /// The LOD hold's globals as a test found them, put back however it
+    /// ends (a panic included), so no other test sees its values.
+    struct LodGlobals(u32, usize, bool);
+
+    impl LodGlobals {
+        fn save() -> Self {
+            Self(LOD_WANT.load(Ordering::Relaxed), LOD_SCALE_AT.load(Ordering::Relaxed), QUEUED.load(Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for LodGlobals {
+        fn drop(&mut self) {
+            LOD_WANT.store(self.0, Ordering::Relaxed);
+            LOD_SCALE_AT.store(self.1, Ordering::Relaxed);
+            QUEUED.store(self.2, Ordering::Relaxed);
+            state().take();
+        }
+    }
+
+    /// The hold follows the option by its key, so the key must name an
+    /// option of the title's block that carries a scale (ours is still
+    /// `lod_scale`; larpcity/larp's is `object_detail_distance`).
+    #[test]
+    fn the_lod_hold_follows_an_option_that_exists() {
+        let s = lod_setting();
+        assert_eq!(s.key, "lod_scale");
+        assert!(s.target.in_block());
+        for text in ["0.25", "0.5", "0.75", "1", "4"] {
+            let _ = lod_choice(text);
+        }
+    }
+
+    /// The title's apply sets what the hold wants: the option's value when
+    /// one is configured, nothing (`0`) at default.
+    #[test]
+    fn applying_sets_the_lod_want_from_the_option() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let want_after_apply = |pick: Pick| {
+            install(vec![lod_opt(pick)], None);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe { applying(copy.as_mut_ptr().cast::<u8>()) };
+            state().take();
+            LOD_WANT.load(Ordering::Relaxed)
+        };
+        LOD_WANT.store(0, Ordering::Relaxed);
+        assert_eq!(want_after_apply(Some(lod_choice("0.75"))), 0.75f32.to_bits());
+        assert_eq!(want_after_apply(None), 0, "default asks for nothing");
+        assert_eq!(want_after_apply(Some(lod_choice("1"))), 1.0f32.to_bits());
+        assert_eq!(want_after_apply(Some(lod_choice("4"))), 4.0f32.to_bits(), "the cap is the hold's, not the want's");
+    }
+
+    /// Sets made by the fake manager's set ([`fake_set`]).
+    static SETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The title's set as it answers when the block equals its current one:
+    /// no change, so no apply follows.
+    extern "system" fn fake_set(_manager: usize, _block: usize) -> u8 {
+        SETS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    /// A live change of the option in the F10 menu, handed over at the
+    /// manager's condition ([`asking`]), moves the hold at once and in the
+    /// same frame, even when the title's set takes it as no change (no
+    /// apply follows): 0.75 to 0.5, then 1 to default with the title's own
+    /// value 1. A frame whose hand-over waits (the manager busy) still holds
+    /// the value it had.
+    #[test]
+    fn a_live_change_moves_the_lod_hold_in_its_own_frame() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        // The manager: its vtable at +0, its flags at +8 and +9, its current
+        // block from +16. Leaked, as the title's is never freed.
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        // SAFETY: the pending flag's byte of our manager.
+        let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
+        // The title's global, leaked: the hold may write it from any frame.
+        let scale: &'static std::sync::atomic::AtomicU32 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())));
+        LOD_SCALE_AT.store(scale.as_ptr() as usize, Ordering::Relaxed);
+        let held = || f32::from_bits(scale.load(Ordering::Relaxed));
+        let want = || LOD_WANT.load(Ordering::Relaxed);
+        let queue = |pick: Pick| {
+            state().as_mut().unwrap().opts[0].queued = Some(pick);
+            QUEUED.store(true, Ordering::Release);
+        };
+        let running = || state().as_ref().unwrap().opts[0].running;
+        // SAFETY: our manager, laid out as `m` says.
+        let frame = || unsafe { asking(at) };
+
+        let mut opt = lod_opt(Some(lod_choice("0.75")));
+        opt.title = Some(1.0);
+        install(vec![opt], Some(m));
+        QUEUED.store(false, Ordering::Release);
+        super::lod_want(Some(0.75));
+        // A frame with nothing to hand over still holds the scale.
+        frame();
+        assert_eq!(held(), 0.75);
+
+        // 0.75 to 0.5 while the manager is busy: nothing handed over, the
+        // old value held.
+        queue(Some(lod_choice("0.5")));
+        busy(true);
+        scale.store(1.0f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 0.75, "the hold runs on the frame that waits");
+        assert_eq!(want(), 0.75f32.to_bits());
+        assert!(QUEUED.load(Ordering::Acquire));
+        // Then handed over: the new value held in that frame.
+        busy(false);
+        let sets = SETS.load(Ordering::Relaxed);
+        frame();
+        assert_eq!(SETS.load(Ordering::Relaxed), sets + 1, "handed to the set");
+        assert!(!QUEUED.load(Ordering::Acquire));
+        assert_eq!(running(), Some(lod_choice("0.5")));
+        assert_eq!(want(), 0.5f32.to_bits());
+        assert_eq!(held(), 0.5, "the transition frame holds the new value");
+
+        // 0.5 to 1, then 1 to default, the title's own value 1: the set sees
+        // no change, no apply follows, and the hold lets go.
+        queue(Some(lod_choice("1")));
+        frame();
+        assert_eq!(want(), 1.0f32.to_bits());
+        assert_eq!(held(), 1.0);
+        queue(None);
+        frame();
+        assert_eq!(running(), None);
+        assert_eq!(want(), 0, "default asks for nothing");
+        // The title's own LOD start-up or init now has its way.
+        scale.store(0.25f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 0.25);
     }
 }

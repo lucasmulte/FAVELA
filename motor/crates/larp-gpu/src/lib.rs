@@ -103,6 +103,8 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+/// FAVELA: NVIDIA Reflex 2 Frame Warp, experimental, off by default.
+pub mod framewarp;
 pub mod regions;
 mod residency;
 pub mod resource;
@@ -133,6 +135,7 @@ mod texlevels;
 mod texture;
 mod titleviews;
 pub mod planes;
+mod prep;
 pub mod splash;
 mod stall;
 pub use stall::write_dump;
@@ -145,7 +148,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{HostCheck, check_host_device};
+pub use host::{HostCheck, adapter_memory_mb, check_host_device};
 pub use display_mode::{DisplayFrom, DisplayMode, ask_display_mode, display_mode_status};
 pub use host::{alt_enter, on_close, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::title_wc_heap;

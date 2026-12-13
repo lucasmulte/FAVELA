@@ -171,6 +171,8 @@ fn localize_start_reason(why: &str) -> &str {
         "the title asks which console it runs on once, at start" => "setting.start_reason.console",
         "the shaders are made with or without rays once, at start" => "setting.start_reason.host_rt",
         larp_game::settings::FRAME_GENERATION_BACKEND_WHEN => "setting.start_reason.fg_backend",
+        "the game's code is changed before it runs, once, at start" => "setting.start_reason.code_patch",
+        larp_game::settings::REFLECTION_QUALITY_WHEN => "setting.start_reason.reflections",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -253,6 +255,15 @@ pub(super) fn default_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reflections_start_reason_has_a_text() {
+        // vodka v0.7.0 (ad61e457, issue #931): the menu says why reflections wait for the
+        // next start in the player's language, as it does for the other reasons.
+        let key = "setting.start_reason.reflections";
+        assert!(larp_core::i18n::lookup(key).is_some(), "{key} has no text");
+        assert!(localize_start_reason(larp_game::settings::REFLECTION_QUALITY_WHEN) == larp_core::i18n::text(key));
+    }
 
     #[test]
     fn a_byte_order_mark_does_not_hide_the_first_line() {

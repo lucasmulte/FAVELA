@@ -30,6 +30,8 @@ macro_rules! assert_layout {
 
 mod audio_class;
 pub mod exit_item;
+pub mod firstperson;
+pub mod mechanics;
 pub mod menu_jogo;
 mod host;
 pub mod modules;
@@ -37,6 +39,7 @@ pub mod mods;
 pub mod mods_engine;
 pub mod mousehook;
 pub mod pause_sair;
+pub mod population;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

@@ -20,11 +20,22 @@
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
 //! - Entries are written once, by one writer thread below normal priority
+//!   (two with eight logical processors or more, `LARP_BLOB_WRITERS`)
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
 //!   creation is the map of blobs still queued, held for a lookup, an
 //!   insert or a removal and never over a disk call. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
+//! - The bytes queued for the writers have a cap ([`pending_cap`]: 256 MiB
+//!   with 16 GiB of RAM or less, 512 MiB up to 32 GiB, 1 GiB above;
+//!   `LARP_BLOB_QUEUE_MB`): over it a creation waits for the writers before
+//!   it queues its blob (after skuza-oss/vodka 9ce1d887, GPL-3.0). With room
+//!   to spare it never waits; on a slow disk with little memory the queue
+//!   no longer grows without end.
+//! - Whether an entry is on disk can be told by an index of the entries'
+//!   names, read at the start on a thread of its own ([`Index`],
+//!   `LARP_BLOB_INDEX=1`, or `verify` to check it against the disk), instead
+//!   of a look at the disk for each pipeline. Off by default until proved.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
@@ -40,11 +51,11 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -101,6 +112,10 @@ struct Store {
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
+    /// The names of the entries on disk, once read ([`Index`]); none when
+    /// it is off (`LARP_BLOB_INDEX`).
+    index: Option<Arc<Index>>,
+    index_mode: IndexMode,
 }
 
 impl Store {
@@ -116,16 +131,29 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default() }
+        Self { entries, pending: Arc::default(), index: None, index_mode: IndexMode::Off }
     }
 
+    /// Whether the entry named `name` is queued or on disk: the queue, then
+    /// the index once it is read, else a look at the disk.
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        let Some(dir) = self.entries.as_ref() else { return false };
+        let on_disk = || std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
+        let indexed = self.index.as_ref().and_then(|index| index.contains(name));
+        match (indexed, self.index_mode) {
+            (Some(indexed), IndexMode::Verify) => {
+                let found = on_disk();
+                if found != indexed && INDEX_DISAGREED.fetch_add(1, Relaxed) < 8 {
+                    tracing::warn!(name, indexed, on_disk = found, "pipeline blobs: the index and the disk disagree (LARP_BLOB_INDEX=verify)");
+                }
+                found
+            }
+            (Some(indexed), _) => indexed,
+            (None, _) => on_disk(),
+        }
     }
 }
 
@@ -142,9 +170,16 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let store = Store::new(dir, scope);
-        if let Some(entries) = &store.entries {
+        let mut store = Store::new(dir, scope);
+        if let Some(entries) = store.entries.clone() {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            let mode = index_mode();
+            if mode != IndexMode::Off {
+                let index = Arc::new(Index::new());
+                Index::start(&index, entries);
+                store.index = Some(index);
+                store.index_mode = mode;
+            }
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
@@ -403,10 +438,44 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// A cached blob, kept in the storage it was found in until the driver's
+/// creation call returns: a disk entry is the file's own buffer (header
+/// included, the payload borrowed past it), not a copy of its payload.
+/// From skuza-oss/vodka #1321 (borxR), GPL-3.0.
+enum CachedBlob {
+    /// A whole disk entry, checked by [`whole_entry`].
+    Disk(Vec<u8>),
+    /// A blob still in the writer's queue.
+    Pending(Arc<[u8]>),
+}
+
+impl CachedBlob {
+    fn from_disk(entry: Vec<u8>) -> Option<Self> {
+        whole_entry(&entry).then_some(Self::Disk(entry))
+    }
+
+    /// The driver's bytes.
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Disk(entry) => &entry[HEADER..],
+            Self::Pending(blob) => blob,
+        }
+    }
+}
+
+/// Whether `bytes` is a whole entry: [`TAG`], the length of what follows the
+/// header and its hash, and a blob of at least one byte.
+fn whole_entry(bytes: &[u8]) -> bool {
+    bytes.len() > HEADER
+        && &bytes[..8] == TAG
+        && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+        && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16]
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(CachedBlob),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -416,7 +485,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(CachedBlob::Pending(blob.clone()));
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -425,13 +494,7 @@ fn read(store: &Store, name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
-        }
+        Ok(bytes) => CachedBlob::from_disk(bytes).map_or(Found::Damaged, Found::Blob),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -481,6 +544,8 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// Creations that waited for room under the queue's cap.
+    queue_waits: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -501,6 +566,7 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_waits: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -543,15 +609,16 @@ fn pipeline_in<T>(
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
+            let payload = blob.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Some(payload))
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -639,17 +706,28 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
-    /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    /// (`replace`: the one there was refused or damaged); the index has it
+    /// once it is.
+    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool, index: Option<Arc<Index>> },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
-/// Publishes the blob for this process and, when scoped, for later runs.
+/// Publishes the blob for this process and, when scoped, for later runs:
+/// when the writers' queue is at its cap ([`pending_cap`]), after they have
+/// written enough of it.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    let Some(dir) = &store.entries else {
+        store.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), blob);
+        return;
+    };
+    let bytes = blob.len() as u64;
+    // (Before the queue's lock, which the writers take to finish a job.)
+    if GATE.admit(bytes, pending_cap(), GATE_LONGEST) {
+        COUNTS.queue_waits.fetch_add(1, Relaxed);
+    }
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
-    let Some(dir) = &store.entries else { return };
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
@@ -657,9 +735,11 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         name: name.to_owned(),
         blob,
         replace,
+        index: store.index.clone(),
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        GATE.release(bytes);
     }
 }
 
@@ -668,13 +748,134 @@ pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
+/// The bytes of the blobs queued for the writers now.
+pub(crate) fn queued_write_bytes() -> u64 {
+    GATE.bytes()
+}
+
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+            pending.remove(name);
+        }
+        COUNTS.queue.fetch_sub(1, Relaxed);
     }
-    COUNTS.queue.fetch_sub(1, Relaxed);
+    GATE.release(blob.len() as u64);
+}
+
+/// The bytes queued for the writers, and a wait for room under their cap.
+struct Gate {
+    bytes: Mutex<u64>,
+    freed: Condvar,
+}
+
+/// The longest one creation waits for room under the cap: past it, it
+/// queues all the same (a writer that stopped never holds the title).
+const GATE_LONGEST: Duration = Duration::from_secs(10);
+
+static GATE: Gate = Gate::new();
+
+impl Gate {
+    const fn new() -> Gate {
+        Gate { bytes: Mutex::new(0), freed: Condvar::new() }
+    }
+
+    /// Counts `n` more bytes once they fit under `cap` (none: no cap; one
+    /// blob alone always fits), waiting at most `longest` for the writers
+    /// to make room. Whether it waited.
+    fn admit(&self, n: u64, cap: Option<u64>, longest: Duration) -> bool {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        if let Some(cap) = cap {
+            let began = Instant::now();
+            while *bytes != 0 && bytes.saturating_add(n) > cap {
+                let Some(left) = longest.checked_sub(began.elapsed()) else {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    let queued_mb = *bytes >> 20;
+                    SAID.call_once(|| {
+                        tracing::warn!(queued_mb, cap_mb = cap >> 20, "pipeline blobs: the writers made no room in time, a blob is queued over the cap")
+                    });
+                    break;
+                };
+                waited = true;
+                bytes = self.freed.wait_timeout(bytes, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        *bytes = bytes.saturating_add(n);
+        waited
+    }
+
+    /// `n` bytes were written (or not queued): room for those waiting.
+    fn release(&self, n: u64) {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *bytes = bytes.saturating_sub(n);
+        drop(bytes);
+        self.freed.notify_all();
+    }
+
+    fn bytes(&self) -> u64 {
+        *self.bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The cap of the bytes queued for the writers, from the installed RAM
+/// `total` (0: not known) and `LARP_BLOB_QUEUE_MB` (`value`): 256 MiB with
+/// 16 GiB or less, 512 MiB up to 32 GiB, 1 GiB above; a number of MiB in
+/// its place; `0` or `off`: none, as before.
+fn cap_for(total: u64, value: Option<&str>) -> Option<u64> {
+    const GIB: u64 = 1 << 30;
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "no") => return None,
+        Some(v) if !v.is_empty() && v != "auto" => {
+            if let Ok(mb) = v.parse::<u64>() {
+                return Some(mb.max(1) << 20);
+            }
+        }
+        _ => {}
+    }
+    // (A machine of 16 GB says a little less: up to 16.5 GiB is 16.)
+    Some(match total {
+        t if t <= 16 * GIB + GIB / 2 => 256 << 20,
+        t if t <= 32 * GIB + GIB / 2 => 512 << 20,
+        _ => 1 << 30,
+    })
+}
+
+/// The cap in effect ([`cap_for`]).
+fn pending_cap() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = cap_for(total_ram(), std::env::var("LARP_BLOB_QUEUE_MB").ok().as_deref());
+        tracing::info!(cap_mb = cap.map_or(0, |c| c >> 20), "pipeline blobs: the writers' queue has a cap (LARP_BLOB_QUEUE_MB; 0: none)");
+        cap
+    })
+}
+
+/// Installed physical RAM in bytes, 0 if not known.
+fn total_ram() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a plain structure of integers, its length set before the call.
+    let mut mem = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
+    // SAFETY: `dwLength` is the structure's size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 { mem.ullTotalPhys } else { 0 }
+}
+
+/// How many writers, from the logical processors and `LARP_BLOB_WRITERS`
+/// (`value`): two with eight or more, else one; a number (1 to 8) in its
+/// place.
+fn writers_for(logical: usize, value: Option<&str>) -> usize {
+    match value.map(str::trim).and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) if n >= 1 => n.min(8),
+        _ => {
+            if logical >= 8 {
+                2
+            } else {
+                1
+            }
+        }
+    }
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
@@ -682,49 +883,67 @@ fn send(job: Job) -> bool {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
-                    }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
+        let jobs = Arc::new(Mutex::new(jobs));
+        let logical = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let writers = writers_for(logical, std::env::var("LARP_BLOB_WRITERS").ok().as_deref());
+        let mut started = 0;
+        for i in 0..writers {
+            let jobs = jobs.clone();
+            let spawned = std::thread::Builder::new().name(format!("larp-pipeline-blobs-{i}")).spawn(move || {
+                // Below the title's threads and ours that it waits for.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                loop {
+                    // (One writer waits for the next job at a time.)
+                    let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(job) = job else { break };
+                    match job {
+                        Job::Entry { dir, pending, name, blob, replace, index } => {
+                            write(&dir, &name, &blob, replace, index.as_deref());
+                            forget(&pending, &name, &blob);
+                        }
+                        Job::Created => {
+                            save_created();
+                            say("a save of the list");
+                        }
                     }
                 }
-            }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
+            });
+            match spawned {
+                Ok(_) => started += 1,
+                Err(e) => tracing::warn!(error = %e, "pipeline blobs: a writer thread was not started"),
             }
         }
+        if started == 0 {
+            tracing::warn!("pipeline blobs: no thread to write them, pipelines are not kept");
+            return None;
+        }
+        tracing::debug!(writers = started, logical, "pipeline blobs: writer threads (LARP_BLOB_WRITERS)");
+        Some(Mutex::new(sender))
     });
     writer
         .as_ref()
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+/// Writes the entry named `name` (a writer's thread): to a temporary
+/// name beside it (its own, for two writers), renamed over it when whole;
+/// `index` has it then.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool, index: Option<&Index>) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
+        if let Some(index) = index {
+            index.insert(name);
+        }
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    static TMP: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), TMP.fetch_add(1, Relaxed)));
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
@@ -740,6 +959,9 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            if let Some(index) = index {
+                index.insert(name);
+            }
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -755,10 +977,22 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 /// entries were written since the last time, the writer appends to the
 /// list and says the counts.
 pub(crate) fn save_soon() {
+    save_soon_every(20_000);
+}
+
+/// [`save_soon`] without its 20 s: the opening's progress asks it at its
+/// own moments, at most every 4 s (`crate::prep::SaveSoon`), not only by
+/// the host's sweep (M3a.5).
+pub(crate) fn save_soon_now() {
+    save_soon_every(0);
+}
+
+/// [`save_soon`], at most once each `gap_ms` (the two share the last time).
+fn save_soon_every(gap_ms: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    if now < LAST.load(Relaxed) + gap_ms {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
@@ -778,6 +1012,18 @@ pub(crate) fn end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     say("the end");
+    // The late ones of this run, and their ledger for the next opening.
+    super::make::say_late("the end");
+}
+
+/// The mean milliseconds of a creation with its blob and of one without,
+/// since the start (for the opening's lines of proof).
+pub(crate) fn create_ms_avg() -> (f64, f64) {
+    let avg = |timed: &[Timed; 3]| {
+        let (n, us) = timed.iter().fold((0u64, 0u64), |(n, us), t| (n + t.0[0].load(Relaxed), us + t.0[1].load(Relaxed)));
+        if n == 0 { 0.0 } else { us as f64 / n as f64 / 1e3 }
+    };
+    (avg(&COUNTS.with_blob), avg(&COUNTS.without))
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -813,6 +1059,8 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queued_mb = format_args!("{:.1}", queued_write_bytes() as f64 / 1e6),
+        waited_for_room = COUNTS.queue_waits.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
@@ -830,4 +1078,289 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+/// `LARP_BLOB_INDEX`: whether an entry is on disk is told by the index
+/// ([`Index`]) once it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexMode {
+    /// A look at the disk for each (the default until proved).
+    Off,
+    On,
+    /// Both, and the log says when they disagree (the disk's answer is taken).
+    Verify,
+}
+
+fn parse_index_mode(value: Option<&str>) -> IndexMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "yes") => IndexMode::On,
+        Some("verify") => IndexMode::Verify,
+        _ => IndexMode::Off,
+    }
+}
+
+fn index_mode() -> IndexMode {
+    static MODE: OnceLock<IndexMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_index_mode(std::env::var("LARP_BLOB_INDEX").ok().as_deref()))
+}
+
+/// Times the index and the disk disagreed (`LARP_BLOB_INDEX=verify`).
+static INDEX_DISAGREED: AtomicU64 = AtomicU64::new(0);
+
+/// The names of the entries on disk (whole ones: longer than the header),
+/// read once at the start from the 256 folders of a scope, eight at a
+/// time, then kept with each entry written; asked instead of the disk once
+/// it is read.
+struct Index {
+    names: Mutex<HashSet<[u8; 16]>>,
+    ready: AtomicBool,
+}
+
+/// An entry's name ([`name`], 32 hex digits) as 16 bytes.
+fn key(name: &str) -> Option<[u8; 16]> {
+    let bytes = name.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    let mut key = [0u8; 16];
+    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+        key[i] = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Some(key)
+}
+
+impl Index {
+    fn new() -> Index {
+        Index { names: Mutex::new(HashSet::new()), ready: AtomicBool::new(false) }
+    }
+
+    /// Reads `dir`'s entries on a thread of its own.
+    fn start(index: &Arc<Index>, dir: PathBuf) {
+        let index = index.clone();
+        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs-index".into()).spawn(move || {
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let began = Instant::now();
+            let entries = index.fill(&dir);
+            tracing::info!(entries, ms = began.elapsed().as_millis() as u64, "blobs: index ready");
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "pipeline blobs: no thread for the index, the disk is asked for each entry");
+        }
+    }
+
+    /// Reads `dir`'s entries into the index, which is ready from then;
+    /// how many it has.
+    fn fill(&self, dir: &Path) -> usize {
+        const FOLDERS: usize = 256;
+        const AT_ONCE: usize = 8;
+        let found: Vec<[u8; 16]> = std::thread::scope(|scope| {
+            let parts: Vec<_> = (0..AT_ONCE)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let mut found = Vec::new();
+                        for folder in (part..FOLDERS).step_by(AT_ONCE) {
+                            list_folder(dir, folder as u8, &mut found);
+                        }
+                        found
+                    })
+                })
+                .collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
+        });
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.extend(found);
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        names.len()
+    }
+
+    /// Whether the entry named `name` is on disk; none until the index is read.
+    fn contains(&self, name: &str) -> Option<bool> {
+        if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let key = key(name)?;
+        Some(self.names.lock().unwrap_or_else(|e| e.into_inner()).contains(&key))
+    }
+
+    /// The entry named `name` is on disk now.
+    fn insert(&self, name: &str) {
+        if let Some(key) = key(name) {
+            self.names.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
+    }
+}
+
+/// The whole entries in `dir`'s folder of the names starting with
+/// `folder` (two hex digits), into `found`.
+fn list_folder(dir: &Path, folder: u8, found: &mut Vec<[u8; 16]>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+        FindNextFileW, WIN32_FIND_DATAW,
+    };
+    let prefix = format!("{folder:02x}");
+    let pattern: Vec<u16> = dir.join(&prefix).join("*").as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: a plain structure of integers.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: a pattern ending in a zero and our structure; the search is closed below.
+    let find = unsafe {
+        FindFirstFileExW(
+            pattern.as_ptr(),
+            FindExInfoBasic,
+            (&raw mut data).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if find == INVALID_HANDLE_VALUE || find.is_null() {
+        return;
+    }
+    loop {
+        let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+        if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && size > HEADER as u64 {
+            let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+            let rest = String::from_utf16_lossy(&data.cFileName[..len]);
+            // A temporary (`<rest>.<pid>.<n>.tmp`) or another file is no entry.
+            if let Some(key) = key(&format!("{prefix}{rest}")) {
+                found.push(key);
+            }
+        }
+        // SAFETY: the open search and our structure.
+        if unsafe { FindNextFileW(find, &mut data) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: the search opened above, closed once.
+    unsafe { FindClose(find) };
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn writer_backpressure_blocks_over_cap_and_resumes_after_forget() {
+        let gate = Arc::new(Gate::new());
+        let long = Duration::from_secs(30);
+        // Under the cap: no wait.
+        assert!(!gate.admit(60, Some(100), long));
+        assert_eq!(gate.bytes(), 60);
+        // One more over it waits until the writers forget the first.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let waited = gate.admit(60, Some(100), long);
+                done_tx.send(waited).unwrap();
+            })
+        };
+        assert!(done_rx.recv_timeout(Duration::from_millis(300)).is_err(), "it waits while the queue is full");
+        assert_eq!(gate.bytes(), 60);
+        gate.release(60);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        waiter.join().unwrap();
+        assert_eq!(gate.bytes(), 60);
+        // A blob larger than the cap alone goes when the queue is empty.
+        gate.release(60);
+        assert!(!gate.admit(500, Some(100), long));
+        gate.release(500);
+        // No cap: never waits.
+        assert!(!gate.admit(u64::MAX / 4, None, long));
+        assert!(!gate.admit(u64::MAX / 4, None, long));
+        gate.release(u64::MAX);
+        assert_eq!(gate.bytes(), 0);
+        // A writer that never makes room holds a creation at most so long.
+        assert!(!gate.admit(90, Some(100), long));
+        let began = Instant::now();
+        assert!(gate.admit(90, Some(100), Duration::from_millis(100)));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(gate.bytes(), 180);
+    }
+
+    #[test]
+    fn writers_two_from_eight_logical() {
+        assert_eq!(writers_for(4, None), 1);
+        assert_eq!(writers_for(7, None), 1);
+        assert_eq!(writers_for(8, None), 2);
+        assert_eq!(writers_for(32, None), 2);
+        assert_eq!(writers_for(32, Some("1")), 1);
+        assert_eq!(writers_for(4, Some(" 3 ")), 3);
+        assert_eq!(writers_for(4, Some("99")), 8);
+        assert_eq!(writers_for(16, Some("0")), 2);
+        assert_eq!(writers_for(16, Some("auto")), 2);
+        // The cap by RAM.
+        const GIB: u64 = 1 << 30;
+        assert_eq!(cap_for(16 * GIB - GIB / 4, None), Some(256 << 20));
+        assert_eq!(cap_for(16 * GIB, Some("auto")), Some(256 << 20));
+        assert_eq!(cap_for(32 * GIB - GIB / 4, None), Some(512 << 20));
+        assert_eq!(cap_for(63 * GIB, None), Some(1 << 30));
+        assert_eq!(cap_for(0, None), Some(256 << 20));
+        assert_eq!(cap_for(63 * GIB, Some("64")), Some(64 << 20));
+        assert_eq!(cap_for(63 * GIB, Some("0")), None);
+        assert_eq!(cap_for(63 * GIB, Some("off")), None);
+        assert_eq!(parse_index_mode(None), IndexMode::Off);
+        assert_eq!(parse_index_mode(Some("1")), IndexMode::On);
+        assert_eq!(parse_index_mode(Some("verify")), IndexMode::Verify);
+        assert_eq!(parse_index_mode(Some("0")), IndexMode::Off);
+    }
+
+    #[test]
+    fn blob_index_matches_metadata() {
+        let root = std::env::temp_dir().join(format!("larp-blob-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("entries");
+        let whole = name("compute", b"root", &[b"a".as_slice()], "");
+        let short = name("compute", b"root", &[b"b".as_slice()], "");
+        let absent = name("compute", b"root", &[b"c".as_slice()], "");
+        let queued = name("compute", b"root", &[b"d".as_slice()], "");
+        let later = name("compute", b"root", &[b"e".as_slice()], "");
+        write(&dir, &whole, &[7u8; 100], false, None);
+        // An entry no longer than the header is no entry; nor a temporary.
+        let short_path = path_of(&dir, &short);
+        std::fs::create_dir_all(short_path.parent().unwrap()).unwrap();
+        std::fs::write(&short_path, [0u8; HEADER]).unwrap();
+        let tmp = path_of(&dir, &absent).with_extension("123.0.tmp");
+        std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+        std::fs::write(&tmp, [0u8; 200]).unwrap();
+        let mut store = Store::new(&root, Scope::Wine { pix: false, vkd3d: None });
+        store.entries = Some(dir.clone());
+        let by_disk = Store { entries: Some(dir.clone()), pending: store.pending.clone(), index: None, index_mode: IndexMode::Off };
+        let index = Arc::new(Index::new());
+        store.index = Some(index.clone());
+        store.index_mode = IndexMode::On;
+        // Before it is read the disk answers.
+        assert_eq!(index.contains(&whole), None);
+        assert!(store.on_disk(&whole));
+        assert_eq!(index.fill(&dir), 1);
+        for n in [&whole, &short, &absent, &queued, &later] {
+            assert_eq!(store.on_disk(n), by_disk.on_disk(n), "{n}");
+        }
+        assert_eq!(index.contains(&whole), Some(true));
+        assert_eq!(index.contains(&short), Some(false));
+        // Queued for the writers: on disk for both.
+        store.pending.lock().unwrap().insert(queued.clone(), Arc::from(&[1u8; 50][..]));
+        assert!(store.on_disk(&queued) && by_disk.on_disk(&queued));
+        // Written after the index was read: the index has it.
+        write(&dir, &later, &[9u8; 64], false, Some(&index));
+        assert_eq!(index.contains(&later), Some(true));
+        assert!(store.on_disk(&later) && by_disk.on_disk(&later));
+        // Verify mode takes the disk's answer.
+        store.index_mode = IndexMode::Verify;
+        for n in [&whole, &short, &absent, &later] {
+            assert_eq!(store.on_disk(n), by_disk.on_disk(n), "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

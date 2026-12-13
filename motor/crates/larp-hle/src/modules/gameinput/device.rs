@@ -18,7 +18,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::PadState;
+use super::{PadState, Used};
 
 /// A stick counts as moved out past this (of 1) from inside
 /// [`STICK_REARM`]: drift of a worn stick stays inside it.
@@ -158,6 +158,34 @@ fn motion_counts(stirred: u64, now: u64) -> bool {
     stirred == 0 || now.saturating_sub(stirred) >= PAD_HOLDS_MOUSE_US
 }
 
+/// FAVELA (12/12): whether something the mouse did picks the key caps.
+/// Nothing does while the loading screen covers the game (the keys are not
+/// read then either: `keys()`), and motion alone does not while a host pad
+/// is connected: a mouse slid on the desk, or moved out of the way, is no
+/// switch away from the pad. A click or the wheel still is, and any key.
+/// (12/12, the user's run of 11/12: a stray mouse move under the loading
+/// screen, 0.8 s after the DualSense was listed, picked the key caps just
+/// before the HUD loaded its button pictures, and its hints kept them.)
+pub(super) fn mouse_picks_keys(motion_only: bool, covering: bool, pad_connected: bool) -> bool {
+    !covering && !(motion_only && pad_connected)
+}
+
+/// FAVELA (12/12): the device to show before anything is used, from what
+/// is connected: a PlayStation pad's symbols, another pad's (Xbox)
+/// pictures, the key caps with no pad at all. `None` until the host's pads
+/// have been listed.
+pub(super) fn at_start(playstation: bool, pad: bool, listed: bool) -> Option<Used> {
+    if playstation {
+        Some(Used::PlayStation)
+    } else if !listed {
+        None
+    } else if pad {
+        Some(Used::Pad)
+    } else {
+        Some(Used::Keys)
+    }
+}
+
 /// SDL3's `SDL_GamepadType` values of the PlayStation pads (`SDL_gamepad.h`):
 /// PS3, PS4, PS5.
 const SDL_TYPE_PLAYSTATION: [i32; 3] = [4, 5, 6];
@@ -178,8 +206,30 @@ pub(super) fn sdl_playstation(vendor: u16, kind: i32, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyWatch, PadWatch, Read, motion_counts, sdl_playstation};
+    use super::{KeyWatch, PadWatch, Read, at_start, motion_counts, mouse_picks_keys, sdl_playstation};
     use super::super::{PadState, Used, pad_in_use};
+
+    #[test]
+    fn a_mouse_moved_with_a_pad_connected_or_under_the_loading_screen_is_no_switch() {
+        // motion_only, covering, pad_connected
+        assert!(!mouse_picks_keys(true, false, true), "a stray move with the DualSense connected");
+        assert!(mouse_picks_keys(true, false, false), "keyboard and mouse only: a move is the player");
+        assert!(mouse_picks_keys(false, false, true), "a click or the wheel switches, pad or not");
+        for (motion_only, pad) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(!mouse_picks_keys(motion_only, true, pad), "loading screen: {motion_only} {pad}");
+        }
+    }
+
+    #[test]
+    fn before_anything_is_used_the_prompts_show_what_is_connected() {
+        // playstation, pad, listed
+        assert_eq!(at_start(true, true, true), Some(Used::PlayStation), "the DualSense (and its XInput copy)");
+        assert_eq!(at_start(true, false, false), Some(Used::PlayStation), "found over HID before the poll");
+        assert_eq!(at_start(false, true, true), Some(Used::Pad), "an Xbox pad: its own pictures");
+        assert_eq!(at_start(false, false, true), Some(Used::Keys), "no pad: the keyboard");
+        assert_eq!(at_start(false, false, false), None, "pads not listed yet: the start style");
+        assert_eq!(at_start(false, true, false), None);
+    }
 
     const A: u32 = 0x4;
     const B: u32 = 0x8;

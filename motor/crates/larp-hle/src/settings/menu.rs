@@ -1,6 +1,7 @@
 //! The menu over the game (FAVELA's, drawn by `larp_gpu::menu`): the mods of
 //! the story mode first ([`crate::mods`]), then the pad's chord that opens it
-//! (the "Controle" tab, [`chord`]), then the settings.
+//! (the "Controle" tab, [`chord`]), then the gameplay mechanics (the "Mecânicas"
+//! tab: the first-person view and `crate::mechanics`), then the settings.
 //!
 //! toggled with F10 or the pad's chord, driven by a pad's d-pad or left stick, A and B, X and Y
 //! and the shoulders, or by the keyboard's arrows, Enter, Escape, Delete,
@@ -59,6 +60,11 @@ const MODS_TAB: usize = 0;
 /// The tab of the pad's chord that opens the menu ([`chord`]): its lines are
 /// the menu's own keys of the file ([`CHORD_KEY`], [`HOLD_KEY`]).
 const CONTROL_TAB: usize = 1;
+/// FAVELA: the tab of the gameplay mechanics (Mecânicas): the first-person view and every
+/// mechanic of `crate::mechanics` (`larp_game::settings::is_mechanic`), options of the file's.
+const MECHANICS_TAB: usize = 2;
+/// The first tab of the graphics settings ([`settings_tab_of`] counts from it).
+const FIRST_SETTINGS_TAB: usize = 3;
 
 /// The menu's own keys in the settings file (`file::MENU_SECTION`): the
 /// pad's chord ([`chord::parse`]) and how long it is held, in ms.
@@ -74,9 +80,10 @@ const ROW_RECORD: usize = 1;
 const ROW_HOLD: usize = 2;
 
 /// The tabs: each's name (a key of the locales) and picture.
-const TABS: [(&str, Icon); 11] = [
+const TABS: [(&str, Icon); 12] = [
     ("menu.tab.mods", Icon::Mods),
     ("menu.tab.controle", Icon::Controle),
+    ("menu.tab.mechanics", Icon::Mechanics),
     ("menu.tab.nvidia", Icon::Upscaling),
     ("menu.tab.image", Icon::Image),
     ("menu.tab.light", Icon::Light),
@@ -88,10 +95,13 @@ const TABS: [(&str, Icon); 11] = [
     ("menu.tab.screen", Icon::Screen),
 ];
 
-/// The tab an option is in, by its key. An option not named here is in the
-/// picture's.
+/// The tab an option is in, by its key: a gameplay mechanic's in Mecânicas, else by
+/// [`settings_tab_of`] (an option not named there is in the picture's).
 fn tab_of(key: &str) -> usize {
-    2 + settings_tab_of(key)
+    if larp_game::settings::is_mechanic(key) {
+        return MECHANICS_TAB;
+    }
+    FIRST_SETTINGS_TAB + settings_tab_of(key)
 }
 
 /// [`tab_of`] among the tabs of the settings alone (the first of them 0).
@@ -106,6 +116,7 @@ fn settings_tab_of(key: &str) -> usize {
         | "frame_generation_backend"
         | "dlss5"
         | "reflex"
+        | "frame_warp"
         | "anti_lag"
         | "anti_lag_max_fps" => 0,
         "ambient_light"
@@ -135,7 +146,9 @@ fn settings_tab_of(key: &str) -> usize {
         | "tree_tessellation_enabled"
         | "imposter_quality"
         | "vehicle_lod_bias"
-        | "vehicle_hd_count" => 3,
+        | "vehicle_hd_count"
+        | larp_game::settings::CROWD_DENSITY_KEY
+        | larp_game::settings::TRAFFIC_DENSITY_KEY => 3,
         "texture_detail" | "texture_quality" | "decoration_resolution_shift" | "max_tex_upgrades_per_frame"
         | "texture_streaming_quality" | "manual_mip_bias" => 4,
         k if k.starts_with("tex_lod_scale_") || k.ends_with("_max_texture_quality") => 4,
@@ -908,7 +921,7 @@ fn show(s: &State) {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTROL_ROWS, CONTROL_TAB, DOWN, LEFT, MODS_TAB, RIGHT, TABS, UP, chord, chord_choices, chord_value, hold_choices,
+        CONTROL_ROWS, CONTROL_TAB, DOWN, LEFT, MECHANICS_TAB, MODS_TAB, RIGHT, TABS, UP, chord, chord_choices, chord_value, hold_choices,
         mod_state_text, next_in, parse_hold, repeats, tab_of,
     };
     use larp_game::settings::SETTINGS;
@@ -924,10 +937,16 @@ mod tests {
             assert!(larp_core::i18n::lookup(name).is_some(), "{name} has no text");
         }
         assert!(SETTINGS.iter().all(|s| tab_of(s.key) != MODS_TAB && tab_of(s.key) != CONTROL_TAB));
-        assert_eq!(tab_of("rt_local_shadows"), 8);
-        assert_eq!(tab_of("shadow_soft_shadows"), 4);
-        assert_eq!(tab_of("vehicle_max_texture_quality"), 6);
-        assert_eq!(tab_of("gamma"), 3);
+        assert_eq!(tab_of("rt_local_shadows"), 9);
+        assert_eq!(tab_of("shadow_soft_shadows"), 5);
+        assert_eq!(tab_of("vehicle_max_texture_quality"), 7);
+        assert_eq!(tab_of("gamma"), 4);
+        assert_eq!(tab_of("resolution"), 11);
+        // FAVELA: the first-person view and the gameplay mechanics, in Mecânicas only.
+        for key in ["first_person", "fov_third_on_foot", "fov_first_vehicle", "vehicle_auto_center", "no_letterbox"] {
+            assert_eq!(tab_of(key), MECHANICS_TAB, "{key}");
+        }
+        assert_eq!(TABS[MECHANICS_TAB].0, "menu.tab.mechanics");
     }
 
     #[test]

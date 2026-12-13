@@ -291,7 +291,10 @@ const HOST: Host = Host {
 };
 
 /// The host's first group is the page this build registers no tab for
-/// (`Graphics`), so the row shows once, on our page.
+/// (`Graphics`), so the row shows once, on our page. With
+/// `LARP_MENU_JOGO_TAB=1` that page is registered (`super::tab`) and is ours:
+/// both keys of the group name it, and the row still shows once (the
+/// visitor stops at the first that matches).
 const GROUP_FIRST: [u8; 4] = [0x2D, 0xCA, 0x62, 0x7A];
 
 /// The most choosers at once (one function of each kind is made for each).
@@ -746,6 +749,39 @@ unsafe fn provider_of(reference: *const [usize; 3]) -> usize {
     }
 }
 
+/// The group record a member's provider answers with (`{page key, page
+/// key}`; 0: none), asked as the visitor asks for it: the provider found as
+/// [`provider_of`] finds it, then its second function with the group's
+/// selector.
+///
+/// # Safety
+/// `reference` is the visitor's reference to a member (what it gives the
+/// factory, or its own second argument); `base` is the image whose
+/// [`PROVIDER`] and [`GROUP_ASK`] compared ([`visitor_differs`]).
+pub(super) unsafe fn group_of(base: usize, reference: *const [usize; 3]) -> usize {
+    // SAFETY: the caller's; the provider's second function with the group's
+    // selector, as the visitor calls it on this same provider.
+    unsafe {
+        let provider = provider_of(reference);
+        if provider == 0 {
+            return 0;
+        }
+        let table = (provider as *const usize).read_unaligned();
+        let get: Get = std::mem::transmute(((table + 8) as *const usize).read_unaligned());
+        get(provider, ((base + GROUP_SELECTOR) as *const u32).read_unaligned()) as usize
+    }
+}
+
+/// The host's group record (`desiredFPS`'s, whose row is the first
+/// chooser's), as an RVA.
+pub(super) const HOST_GROUP: usize = HOST.group;
+
+/// Which of the places [`group_of`] relies on differs from build 1.0.2.1,
+/// by `read` (an RVA and how many bytes).
+pub(super) fn visitor_differs(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>) -> Option<&'static str> {
+    [&PROVIDER, &GROUP_ASK].into_iter().find(|site| read(site.rva, site.bytes.len()).as_deref() != Some(site.bytes)).map(|site| site.what)
+}
+
 /// Gives a row the factory made for the host's member chooser `c`'s tables
 /// and words, if it is of the numbers' class (else changes nothing).
 ///
@@ -801,19 +837,10 @@ unsafe extern "system" fn factory(reference: *const [usize; 3]) -> *mut u8 {
     if row.is_null() || reference.is_null() {
         return row;
     }
-    // SAFETY: the reference the visitor made; the provider's second
-    // function with the group's selector, as the visitor has just called it
-    // on this same provider.
-    let group = unsafe {
-        let provider = provider_of(reference);
-        if provider == 0 {
-            return row;
-        }
-        let table = (provider as *const usize).read_unaligned();
-        let get: Get = std::mem::transmute(((table + 8) as *const usize).read_unaligned());
-        get(provider, ((base + GROUP_SELECTOR) as *const u32).read_unaligned()) as usize
-    };
-    if group != base + HOST.group {
+    // SAFETY: the reference the visitor made; the places compared at the
+    // start (all of `SITES`, these among them).
+    let group = unsafe { group_of(base, reference) };
+    if group == 0 || group != base + HOST.group {
         return row;
     }
     // SAFETY: a row the factory has just made, on the builder's thread.
@@ -1278,7 +1305,11 @@ mod tests {
         // The title's frame-rate cap and the window keep theirs.
         assert_eq!(Chooser::named("fps").expect("fps").words().last(), Some(&"default"));
         assert_eq!(Chooser::named("window").expect("window").words(), vec!["fullscreen", "borderless", "windowed", "default"]);
-        assert_eq!(Chooser::Profile.words(), vec!["low", "medium", "high", "ultra", "custom"]);
+        assert_eq!(Chooser::Profile.words(), vec!["xbox360", "minimo", "low", "medium", "high", "ultra", "custom"]);
+        // (each profile's name in the title's menu is a text of its own)
+        for word in Chooser::Profile.words() {
+            assert!(larp_core::i18n::lookup(&format!("game_menu.profile.{word}")).is_some(), "{word}");
+        }
         assert_eq!(Chooser::Console.words(), vec!["series-x", "series-s"], "no `default` of its own: it is the Series X");
         assert_eq!(Chooser::Console.option(), Some(CONSOLE_KEY));
         assert_eq!(Chooser::Profile.option(), None);

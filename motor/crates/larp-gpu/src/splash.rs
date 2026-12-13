@@ -10,15 +10,20 @@
 //! window, which is shown under it, and fades.
 //!
 //! Whatever goes wrong, the game is shown: if the screen's thread ends, if no
-//! list is queued ([`NO_COUNT`]), if no frame comes ([`NO_FRAME`]), after
-//! [`MOST`] in all, and at once for the user with Esc.
+//! list is queued in the first part ([`NO_COUNT`]), if no frame comes
+//! ([`NO_FRAME`]), and for the user with Esc held for two seconds (a short
+//! Esc minimizes the screen and the preparation goes on;
+//! `LARP_SPLASH_ESC=mostrar`: at once, as before). Never by the time it
+//! takes: a slow PC may take long, and the game is not shown half made.
 //!
-//! A first run of a cache has two parts. The first is the list of earlier
-//! runs (none: the title's menu batch, some 60,000 pipelines); the second comes
-//! after the start is pressed, when the title's render phases create some
-//! 23,000 more and wait for them ([`second_batch`]). The screen then comes
-//! back over the game's windows, with the count of that part, and goes when
-//! [`second_batch_done`] says so. A warm cache has one part only.
+//! A first run of a cache has two parts (`crate::prep`). The first is the
+//! list of earlier runs (none: the title's menu batch, some 60,000
+//! pipelines); the second comes after the start is pressed, when the title's
+//! render phases create some 23,000 more and wait for them. The screen then
+//! comes back over the game's windows before the title creates them
+//! ([`second_batch_counting`], from the detour of the phases), counts them
+//! ([`second_batch`]), and goes when [`second_batch_done`] says so, at the
+//! game's second frame after it. A warm cache has one part only.
 //!
 //! `LARP_SPLASH=0` leaves it out. `LARP_SPLASH_IMAGE` names the picture, a PNG
 //! read when the screen opens; none is part of this repository or program.
@@ -54,13 +59,19 @@ const SHOW: Duration = Duration::from_millis(240);
 const GROW: Duration = Duration::from_millis(420);
 const STAY: Duration = Duration::from_millis(80);
 const FADE: Duration = Duration::from_millis(260);
+/// The same over the game's window in the second part: it fades in slower
+/// over the hidden game, and stays a little longer over its first frames.
+const SHOW_P2: Duration = Duration::from_millis(400);
+const STAY_P2: Duration = Duration::from_millis(150);
 
-/// With no count of pipelines for this long, the game is shown as it is.
+/// With no count of pipelines for this long in the first part, the game is
+/// shown as it is (in the second, no count is normal while the title
+/// creates its phases).
 const NO_COUNT: Duration = Duration::from_secs(180);
 /// The longest wait for a frame once the title has its input.
 const NO_FRAME: Duration = Duration::from_secs(8);
-/// The longest the game is hidden in all.
-const MOST: Duration = Duration::from_secs(1800);
+/// How long Esc is held to show the game.
+const ESC_HOLD: Duration = Duration::from_secs(2);
 
 /// The screen's window; 0 while there is none.
 static SCREEN: AtomicIsize = AtomicIsize::new(0);
@@ -95,6 +106,20 @@ static BUTTONS: Mutex<Buttons> = Mutex::new(Buttons::new());
 /// A window of the title's was hidden since the last tick: its button is
 /// taken at the next.
 static BUTTONS_ASKED: AtomicBool = AtomicBool::new(false);
+/// The screen of the second part was opened before the title created it
+/// ([`second_batch_counting`]).
+static P2_EARLY: AtomicBool = AtomicBool::new(false);
+/// The second part's screen is up and the title still creates its phases:
+/// the count grows as it does, with no time left yet.
+static COUNTING: AtomicBool = AtomicBool::new(false);
+/// Frames presented since the title got its input in this part, until the
+/// game's is taken ([`takes_game`]).
+static FRAMES_SINCE_READY: AtomicU8 = AtomicU8::new(0);
+/// Milliseconds from the title's input to the frame the game is shown with;
+/// `u64::MAX` before it.
+static HANDOFF_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Esc is held now (the screen says to keep holding it).
+static ESC_HELD: AtomicBool = AtomicBool::new(false);
 
 /// How soon the game's windows' buttons are taken again after one of them
 /// came or was put in front (the taskbar adds a button when a window is
@@ -361,28 +386,53 @@ pub(crate) fn count(made: u64, of: u64) -> bool {
     while samples.front().is_some_and(|s| now.duration_since(s.0) > Duration::from_secs(15)) {
         samples.pop_front();
     }
-    let left = samples.front().and_then(|s| eta(now.duration_since(s.0), made.saturating_sub(s.1), of.saturating_sub(made)));
+    // The time left is the preparation's (`crate::prep::Eta`: by kind, with
+    // what is made at once, shown only going down); the rate of the count is
+    // the fall-back only where nothing of it runs.
+    let left = if crate::prep::stage() == crate::prep::Stage::Boot {
+        samples.front().and_then(|s| eta(now.duration_since(s.0), made.saturating_sub(s.1), of.saturating_sub(made)))
+    } else {
+        crate::prep::eta_shown()
+    };
     LEFT_S.store(left.unwrap_or(u64::MAX), Ordering::Relaxed);
     true
 }
 
-/// The title has its input: the game is shown at its next frame.
+/// The title has its input: the game is shown at its next frame (in the
+/// second part, at its second: [`takes_game`]).
 pub(crate) fn ready() {
     let first = {
         let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
         let first = ready.is_none();
         if first {
+            FRAMES_SINCE_READY.store(0, Ordering::Relaxed);
+            HANDOFF_MS.store(u64::MAX, Ordering::Relaxed);
             *ready = Some(Instant::now());
         }
         first
     };
     if first {
+        if PART.load(Ordering::Acquire) == 1 {
+            crate::prep::on(crate::prep::Event::HoldReleased);
+        }
+        // No screen to hand over from: the game is what is seen already.
+        if !covering() {
+            crate::prep::on(crate::prep::Event::GameFrame);
+        }
         HINT_ONCE.call_once(|| {
             crate::menu::hint::start();
             // FAVELA: the seconds of play the achievements count, from here on.
             crate::achievements::start();
         });
     }
+}
+
+/// Whether the game's window is taken at the `frames`-th frame presented
+/// since the title got its input in `part`: the first in the first part;
+/// the second in the second, so that a whole frame of the game's is under
+/// the screen when it fades (never a black one).
+fn takes_game(part: u8, frames: u8) -> bool {
+    frames >= if part == 2 { 2 } else { 1 }
 }
 
 /// The title presented a frame in `window`.
@@ -393,29 +443,84 @@ pub(crate) fn presented(window: usize) {
     if LAST_SEEN.swap(window as isize, Ordering::Relaxed) != window as isize {
         remember(window as isize);
     }
-    if covering() && ready_at().is_some() && GAME.load(Ordering::Relaxed) == 0 {
-        GAME.store(window as isize, Ordering::Release);
+    if covering() && GAME.load(Ordering::Relaxed) == 0
+        && let Some(ready) = ready_at()
+    {
+        let frames = FRAMES_SINCE_READY.load(Ordering::Relaxed).saturating_add(1);
+        FRAMES_SINCE_READY.store(frames, Ordering::Relaxed);
+        if takes_game(PART.load(Ordering::Acquire), frames) {
+            HANDOFF_MS.store(ready.elapsed().as_millis() as u64, Ordering::Relaxed);
+            GAME.store(window as isize, Ordering::Release);
+            crate::prep::on(crate::prep::Event::GameFrame);
+        }
     }
 }
 
-/// How many pipelines the list of earlier runs named: none is the first
-/// opening of the cache, whose load has two parts.
+/// How many pipelines the list of earlier runs named; the preparation
+/// decides from it, and its journal, whether the load has two parts
+/// (`crate::prep::parts_for`: no list, or a first opening cut short).
 pub(crate) fn listed(count: u64) {
-    COLD.store(count == 0, Ordering::Relaxed);
+    crate::prep::on(crate::prep::Event::Listed(count));
+    COLD.store(crate::prep::parts() >= 2, Ordering::Relaxed);
+}
+
+/// The count of the part the screen has now (0: not known).
+pub(crate) fn total_now() -> u64 {
+    TOTAL.load(Ordering::Relaxed)
+}
+
+/// The detour of the title's render phases is called, before the title
+/// creates them: on an opening of two parts the screen comes back over the
+/// game's windows now, counting (`crate::prep::phases_begin`). Whether it
+/// did.
+pub(crate) fn second_batch_counting() -> bool {
+    if !on() || seen() || covering() {
+        return false;
+    }
+    let made = open_part2(None);
+    P2_EARLY.store(made, Ordering::Release);
+    COUNTING.store(made, Ordering::Relaxed);
+    made
 }
 
 /// The title's render phases queue `queued` more pipelines and wait for them
 /// (the second batch of a first opening, after the start is pressed): the
-/// screen comes back over the game's windows with that part's count.
-/// Whether it did.
+/// screen has that part's count now, coming back over the game's windows
+/// if it is not up already. Whether it shows it.
 pub(crate) fn second_batch(queued: u64) -> bool {
     if !on() {
         return false;
+    }
+    if P2_EARLY.load(Ordering::Acquire) {
+        if !seen() {
+            tracing::info!(queued, "splash: the second part's screen was taken away by the user: it is not opened again");
+            return false;
+        }
+        // The count since the detour's call goes on as it is (the progress
+        // thread's: what the title's creations made meanwhile stays made);
+        // the time left begins now.
+        COUNTING.store(false, Ordering::Relaxed);
+        LEFT_S.store(u64::MAX, Ordering::Relaxed);
+        SAMPLES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        crate::prep::on(crate::prep::Event::PhasesCounted(queued));
+        return true;
     }
     if seen() || covering() {
         tracing::info!(queued, "splash: the second part comes while the screen is still up: it goes on as it is");
         return false;
     }
+    let made = open_part2(Some(queued));
+    if made {
+        crate::prep::on(crate::prep::Event::PhasesCounted(queued));
+    }
+    made
+}
+
+/// The screen of the second part over the game's windows, with `total`
+/// pipelines to make (none: the title is still creating them, the screen
+/// counts). Whether it is up.
+fn open_part2(total: Option<u64>) -> bool {
+    let queued = total.unwrap_or(0);
     let windows: Vec<isize> = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&w| screen::exists(w)).collect();
     let Some(&last) = windows.last() else {
         tracing::info!(queued, "splash: no window of the game is known: no screen for the second part, the bar at the top has the count");
@@ -431,22 +536,146 @@ pub(crate) fn second_batch(queued: u64) -> bool {
     let over = screen::window_rect(last);
     let made = open_screen(over);
     if made {
-        for window in windows {
+        for &window in &windows {
             hide(window);
+        }
+        if !p2_topmost() {
+            screen::below_screen(&windows);
         }
     } else {
         PART.store(1, Ordering::Release);
         *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
-    tracing::info!(queued, shown = made, covering_rect = ?over, "splash: the second part (pipelines the title's render phases create) is on the screen again");
+    tracing::info!(
+        queued,
+        shown = made,
+        counting = total.is_none(),
+        covering_rect = ?over,
+        "splash: the second part (pipelines the title's render phases create) is on the screen again"
+    );
     made
 }
 
-/// The second batch is made: the game is shown again at its next frame.
+/// The second batch is made: the game is shown again at its next frames.
+/// Called at the end of every wait for the title's phases (a warm opening's
+/// too, which has nothing to show).
 pub(crate) fn second_batch_done() {
+    COUNTING.store(false, Ordering::Relaxed);
+    crate::prep::on(crate::prep::Event::PhasesReleased);
     if PART.load(Ordering::Acquire) == 2 {
         ready();
+    } else {
+        crate::prep::on(crate::prep::Event::GameFrame);
     }
+}
+
+/// `LARP_SPLASH_P2_TOPMOST`: the screen of the second part stays above
+/// every window (default on, as before); `0`: only above the game's, which
+/// is put under it, so another program can come in front.
+fn p2_topmost() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SPLASH_P2_TOPMOST").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "no")))
+}
+
+/// What Esc does on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscMode {
+    /// A short press minimizes it, the preparation goes on; held for
+    /// [`ESC_HOLD`] the game is shown (its hold and wait go on).
+    Minimize,
+    /// `LARP_SPLASH_ESC=mostrar`: the game is shown at once, as before.
+    Show,
+}
+
+fn esc_mode() -> EscMode {
+    static MODE: std::sync::OnceLock<EscMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_esc_mode(std::env::var("LARP_SPLASH_ESC").ok().as_deref()))
+}
+
+fn parse_esc_mode(value: Option<&str>) -> EscMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("mostrar" | "show" | "reveal" | "old") => EscMode::Show,
+        _ => EscMode::Minimize,
+    }
+}
+
+/// What a press of Esc does at a tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscDoes {
+    Nothing,
+    Minimize,
+    Reveal,
+}
+
+/// Esc on the screen, looked at each tick.
+#[derive(Debug, Default)]
+struct Esc {
+    /// Since when it is held.
+    since: Option<Instant>,
+    /// This press already showed the game.
+    acted: bool,
+}
+
+impl Esc {
+    /// At `now`, with Esc `down` or not: what it does.
+    fn look(&mut self, now: Instant, down: bool, mode: EscMode) -> EscDoes {
+        if down {
+            let since = *self.since.get_or_insert(now);
+            if self.acted {
+                return EscDoes::Nothing;
+            }
+            if mode == EscMode::Show || now.saturating_duration_since(since) >= ESC_HOLD {
+                self.acted = true;
+                return EscDoes::Reveal;
+            }
+            return EscDoes::Nothing;
+        }
+        let was = self.since.take();
+        let acted = std::mem::take(&mut self.acted);
+        if was.is_some() && !acted && mode == EscMode::Minimize { EscDoes::Minimize } else { EscDoes::Nothing }
+    }
+
+    /// Whether it is held long enough for the screen to say to keep holding.
+    fn held(&self, now: Instant) -> bool {
+        !self.acted && self.since.is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(300))
+    }
+}
+
+/// Why the screen leaves now, from what it knows: the title's input since
+/// `ready_for` (none: still loading), the game's frame `game` taken, the
+/// count `total` and the time the screen is up `open_for` in `part`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Stay,
+    /// The game's frame came.
+    Game,
+    /// The game is shown before its first ready frame, for this reason.
+    Early(&'static str),
+}
+
+fn leave_reason(part: u8, ready_for: Option<Duration>, game: bool, total: u64, open_for: Duration) -> Leave {
+    match ready_for {
+        Some(_) if game => Leave::Game,
+        Some(r) if r >= NO_FRAME => Leave::Early("no frame came once it had its input"),
+        Some(_) => Leave::Stay,
+        None if part == 1 && total == 0 && open_for >= NO_COUNT => Leave::Early("no shaders were listed"),
+        None => Leave::Stay,
+    }
+}
+
+/// Whether the screen takes the user's focus when it opens: when nothing
+/// is in front, or one of ours, or the program that started this one (the
+/// launcher); else it opens behind and its taskbar button flashes.
+fn should_activate(front_none: bool, ours: bool, launcher: bool) -> bool {
+    front_none || ours || launcher
+}
+
+/// What the system is told a press on the screen is (`WM_NCHITTEST`): in
+/// the first part it is dragged by any point; over the game's window in
+/// the second it is not dragged.
+fn hit_test(part: u8) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT};
+    if part == 2 { HTCLIENT } else { HTCAPTION }
 }
 
 /// The seconds `left` pipelines take at the rate of `made` in `dt`: `None`
@@ -484,6 +713,8 @@ fn thousands(n: u64) -> String {
 /// is a first opening (`cold`: two parts) tell the rest.
 fn status_key(ready: bool, part: u8, cold: bool, total: u64) -> &'static str {
     match (ready, total) {
+        // The second part before its count: the title is still creating it.
+        (false, 0) if part == 2 => "splash.counting",
         (false, 0) => "splash.starting",
         (true, _) => "splash.opening",
         (false, _) => match (cold, part) {
@@ -513,6 +744,10 @@ struct View {
     times: Option<String>,
     /// What Esc does: none once the title has its input.
     skip: Option<&'static str>,
+    /// The line above: a notice (a big shader, memory, the battery) or why
+    /// this opening loads (`crate::prep::note_line`); none once the title
+    /// has its input.
+    note: Option<String>,
 }
 
 /// The screen's bar.
@@ -529,7 +764,8 @@ fn view(opened: Instant) -> View {
     let (made, total) = (MADE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed));
     let ready = ready_at().is_some();
     let part = PART.load(Ordering::Relaxed);
-    let key = status_key(ready, part, COLD.load(Ordering::Relaxed), total);
+    let counting = !ready && part == 2 && COUNTING.load(Ordering::Relaxed);
+    let key = if counting { "splash.counting" } else { status_key(ready, part, COLD.load(Ordering::Relaxed), total) };
     let count = if total == 0 { String::new() } else { format!("{} / {}", thousands(made), thousands(total)) };
     let bar = if ready || total != 0 {
         Bar::Share(made, total)
@@ -540,8 +776,28 @@ fn view(opened: Instant) -> View {
         let left = LEFT_S.load(Ordering::Relaxed);
         format!("{} · {}", says_left((left != u64::MAX).then_some(left)), says_elapsed(opened.elapsed().as_secs()))
     });
-    let skip = (!ready).then(|| larp_core::i18n::text(if part == 2 { "splash.skip_part2" } else { "splash.skip" }));
-    View { said: larp_core::i18n::text(key), count, bar, times, skip }
+    let skip = (!ready).then(|| larp_core::i18n::text(skip_key(esc_mode(), part, ESC_HELD.load(Ordering::Relaxed))));
+    let note = if ready {
+        None
+    } else {
+        crate::prep::note_now(part).map(|(key, n)| match n {
+            Some(n) => larp_core::i18n::format(key, &[&thousands(n)]),
+            None => larp_core::i18n::text(key).into(),
+        })
+    };
+    View { said: larp_core::i18n::text(key), count, bar, times, skip, note }
+}
+
+/// What the screen says Esc does (an i18n key): a short press puts it in
+/// the background and, held, shows the game (`held`: it is being held);
+/// `LARP_SPLASH_ESC=mostrar`: as before.
+fn skip_key(mode: EscMode, part: u8, held: bool) -> &'static str {
+    match (mode, held) {
+        (EscMode::Minimize, true) => "splash.esc_hold_show",
+        (EscMode::Minimize, false) => "splash.esc_background",
+        (EscMode::Show, _) if part == 2 => "splash.skip_part2",
+        (EscMode::Show, _) => "splash.skip",
+    }
 }
 
 /// The shortest time between two paints of the screen: about 30 a second
@@ -559,7 +815,7 @@ fn repaint_due(last: Option<&View>, now: &View, since: Duration) -> bool {
 
 /// The part of a `width` by `height` screen that changes as it loads (left,
 /// top, right, bottom), inside it: the text's line, the bar and the line
-/// of the times and Esc (`screen::draw`: 402 to 467 high, 32 to 448 wide
+/// of the times and Esc, and the note above (`screen::draw`: 382 to 467 high, 32 to 448 wide
 /// in its square of `BASE`), with two pixels more round it for the bar's
 /// soft edge. Only that is painted again; the rest is the background.
 fn band(width: i32, height: i32) -> [i32; 4] {
@@ -568,7 +824,7 @@ fn band(width: i32, height: i32) -> [i32; 4] {
     let (ox, oy) = ((width as f32 - screen::BASE * unit) * 0.5, (height as f32 - screen::BASE * unit) * 0.5);
     let r = [
         (ox + 32.0 * unit).floor() as i32 - MARGIN,
-        (oy + 402.0 * unit).floor() as i32 - MARGIN,
+        (oy + 380.0 * unit).floor() as i32 - MARGIN,
         (ox + 448.0 * unit).ceil() as i32 + MARGIN,
         (oy + 467.0 * unit).ceil() as i32 + MARGIN,
     ];
@@ -1058,6 +1314,38 @@ mod screen {
         layered: bool,
         /// What is in front, for the log.
         watch: super::Watch,
+        /// Esc on the screen.
+        esc: super::Esc,
+        /// Whether this thread keeps the PC from sleeping now
+        /// (`crate::prep::keeps_awake`; the state is the thread's).
+        awake: bool,
+        /// What the taskbar's button shows of the progress.
+        progress: Option<super::taskbar::Progress>,
+        /// When the power was last looked at ([`on_battery`]).
+        power_looked: Option<Instant>,
+    }
+
+    /// Whether the PC runs on its battery now (`GetSystemPowerStatus`).
+    fn on_battery() -> bool {
+        #[repr(C)]
+        #[derive(Default)]
+        struct PowerStatus {
+            ac_line: u8,
+            battery_flag: u8,
+            battery_percent: u8,
+            saver: u8,
+            life_time: u32,
+            full_life_time: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemPowerStatus(status: *mut PowerStatus) -> i32;
+        }
+        let mut status = PowerStatus::default();
+        // SAFETY: a SYSTEM_POWER_STATUS of its size, written by the system.
+        let ok = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+        // (0: offline, the battery; 1: on the mains; 255: not known)
+        ok && status.ac_line == 0
     }
 
     thread_local! {
@@ -1095,6 +1383,110 @@ mod screen {
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
             process == windows::Win32::System::Threading::GetCurrentProcessId()
         }
+    }
+
+    /// Whether `process` started this one: its parent, or the parent's
+    /// parent and so on, a few steps up (the launcher may start it through
+    /// a script).
+    fn launcher(process: u32) -> bool {
+        #[repr(C)]
+        struct ProcessEntry {
+            size: u32,
+            usage: u32,
+            process: u32,
+            heap: usize,
+            module: u32,
+            threads: u32,
+            parent: u32,
+            priority: i32,
+            flags: u32,
+            exe: [u16; 260],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> isize;
+            fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
+            fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        const SNAP_PROCESS: u32 = 0x2;
+        let mut parents = std::collections::HashMap::new();
+        // SAFETY: a snapshot of the processes, read into our structure of its
+        // size, and closed.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(SNAP_PROCESS, 0);
+            if snapshot == -1 || snapshot == 0 {
+                return false;
+            }
+            let mut entry: ProcessEntry = std::mem::zeroed();
+            entry.size = size_of::<ProcessEntry>() as u32;
+            let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+            while more {
+                parents.insert(entry.process, entry.parent);
+                more = Process32NextW(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+        let mut at = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+        for _ in 0..4 {
+            match parents.get(&at) {
+                Some(&parent) if parent != 0 && parent != at => {
+                    if parent == process {
+                        return true;
+                    }
+                    at = parent;
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// Flashes `window`'s taskbar button until it is in front.
+    pub(super) fn flash(window: HWND) {
+        let info = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd: window, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
+        // SAFETY: a description of plain values; a window that is gone is refused.
+        let _ = unsafe { FlashWindowEx(&info) };
+    }
+
+    /// Puts the game's `windows` under the screen (not activated, without
+    /// waiting for their thread): the screen of the second part is above
+    /// them without being above every program (`LARP_SPLASH_P2_TOPMOST=0`).
+    pub(super) fn below_screen(windows: &[isize]) {
+        let screen = SCREEN.load(Ordering::Acquire);
+        if screen == 0 {
+            return;
+        }
+        for &window in windows {
+            // SAFETY: the place in the order of a window of this process (one
+            // that is gone is refused); its thread is not waited for.
+            let _ = unsafe {
+                SetWindowPos(
+                    HWND(window as *mut _),
+                    Some(HWND(screen as *mut _)),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                )
+            };
+        }
+    }
+
+    /// Keeps the PC from sleeping (`on`) or lets it, for this thread: the
+    /// system's state is by thread, so the screen's thread sets it and
+    /// takes it back.
+    fn keep_awake(on: bool) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        const CONTINUOUS: u32 = 0x8000_0000;
+        const SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        // SAFETY: a plain call on this thread's own state.
+        let before = unsafe { SetThreadExecutionState(CONTINUOUS | if on { SYSTEM_REQUIRED } else { 0 }) };
+        tracing::info!(on, done = before != 0, "prep: the PC is kept from sleeping while the shaders are prepared (LARP_PREP_KEEP_AWAKE=0: never)");
     }
 
     /// Makes the screen's window on this thread.
@@ -1154,6 +1546,10 @@ mod screen {
                     cost: super::PaintCost::default(),
                     layered: true,
                     watch: super::Watch::new(),
+                    esc: super::Esc::default(),
+                    awake: false,
+                    progress: None,
+                    power_looked: None,
                 })
             });
             let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, CLASS, w!("FAVELA"), WS_POPUP, x, y, wide, high, None, None, Some(instance), None);
@@ -1166,11 +1562,28 @@ mod screen {
             crate::icon::put_on(hwnd.0 as isize);
             SCREEN.store(hwnd.0 as isize, Ordering::Release);
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            if over.is_some() {
+            // The user's focus only if it is ours or the launcher's to give:
+            // another program in front keeps it, and the button flashes.
+            let front = GetForegroundWindow();
+            let front_process = if front.0.is_null() {
+                0
+            } else {
+                let mut process = 0;
+                GetWindowThreadProcessId(front, Some(&mut process));
+                process
+            };
+            let ours = front_process != 0 && front_process == windows::Win32::System::Threading::GetCurrentProcessId();
+            let activate = super::should_activate(front.0.is_null(), ours, front_process != 0 && launcher(front_process));
+            let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            if over.is_some() && super::p2_topmost() {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
-            let _ = SetForegroundWindow(hwnd);
+            if activate {
+                let _ = SetForegroundWindow(hwnd);
+            } else {
+                flash(hwnd);
+                tracing::info!("splash: another program is in front: the screen opens behind it, its taskbar button flashes");
+            }
             let _ = SetTimer(Some(hwnd), TIMER, 16, None);
             true
         }
@@ -1213,6 +1626,17 @@ mod screen {
         reveal: bool,
         /// The game's window to put in front (0: none), and the screen's end.
         close: Option<isize>,
+        /// Esc was pressed: the screen is minimized.
+        minimize: bool,
+        /// The PC kept from sleeping, or let sleep.
+        awake: Option<bool>,
+        /// What the taskbar's button shows of the progress.
+        progress: Option<super::taskbar::Progress>,
+    }
+
+    /// Whether the screen is over the game's own window (the second part).
+    fn over_game() -> bool {
+        STATE.with(|s| s.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|s| s.over_game)))
     }
 
     /// Which window is in front, for the log and the workers' headroom.
@@ -1290,16 +1714,47 @@ mod screen {
     }
 
     /// Why the game is shown now, if it is to be: its window (0: not known).
-    fn leaves(s: &Screen) -> Option<isize> {
+    /// Esc (`super::Esc`): a short press minimizes the screen (`minimize`
+    /// is set), one held shows the game; the title's hold and its wait for
+    /// the phases go on either way (only the screen goes).
+    fn leaves(hwnd: HWND, s: &mut Screen, now: Instant, minimize: &mut bool) -> Option<isize> {
         let game = super::GAME.load(Ordering::Acquire);
         let any = || super::HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|h| h.last().copied()).unwrap_or(0);
-        let why = match super::ready_at() {
-            Some(_) if game != 0 => return Some(game),
-            Some(ready) if ready.elapsed() >= super::NO_FRAME => "no frame came once it had its input",
-            // SAFETY: a plain query of a key. (In the second part Esc only takes the screen away: the game goes on waiting.)
-            None if unsafe { GetAsyncKeyState(ESCAPE) } < 0 && in_front() => "Esc",
-            None if super::TOTAL.load(Ordering::Relaxed) == 0 && s.opened.elapsed() >= super::NO_COUNT => "no shaders were listed",
-            _ if s.opened.elapsed() >= super::MOST => "it took too long",
+        let part = super::PART.load(Ordering::Relaxed);
+        let ready = super::ready_at();
+        let leave = super::leave_reason(part, ready.map(|r| r.elapsed()), game != 0, super::TOTAL.load(Ordering::Relaxed), s.opened.elapsed());
+        let mode = super::esc_mode();
+        // The key only counts with the screen in front (minimized, or another
+        // program's, Esc is not ours); the old way, with any of our windows.
+        let ours = match mode {
+            super::EscMode::Minimize => front_now(hwnd) == super::Front::Screen,
+            super::EscMode::Show => in_front(),
+        };
+        // SAFETY: a plain query of a key.
+        let down = ready.is_none() && ours && unsafe { GetAsyncKeyState(ESCAPE) } < 0;
+        let esc = s.esc.look(now, down, mode);
+        super::ESC_HELD.store(s.esc.held(now), Ordering::Relaxed);
+        let why = match (leave, esc) {
+            (super::Leave::Game, _) => {
+                let ms = super::HANDOFF_MS.load(Ordering::Relaxed);
+                let (stay, fade) = (if s.over_game { super::STAY_P2 } else { super::STAY }, super::FADE);
+                tracing::info!(
+                    "splash: handoff ready_to_game_frame_ms={} second_frame={} stay_ms={} fade_ms={} part={part}",
+                    if ms == u64::MAX { 0 } else { ms },
+                    super::FRAMES_SINCE_READY.load(Ordering::Relaxed) >= 2,
+                    stay.as_millis(),
+                    fade.as_millis()
+                );
+                return Some(game);
+            }
+            (super::Leave::Early(why), _) => why,
+            (_, super::EscDoes::Reveal) if mode == super::EscMode::Show => "Esc",
+            (_, super::EscDoes::Reveal) => "Esc held: the user's choice; the title still waits for its pipelines",
+            (_, super::EscDoes::Minimize) => {
+                *minimize = true;
+                tracing::info!(part, "splash: Esc: the screen is minimized, the shaders go on being prepared");
+                return None;
+            }
             _ => return None,
         };
         tracing::info!("splash: the game is shown before its first ready frame ({why})");
@@ -1386,9 +1841,10 @@ mod screen {
             let mut s = s.borrow_mut();
             let s = s.as_mut()?;
             let mut asked = Asked::default();
-            let mut alpha = (255.0 * super::ease(now.duration_since(s.opened).as_secs_f32() / SHOW.as_secs_f32())) as u8;
+            let show = if s.over_game { super::SHOW_P2 } else { SHOW };
+            let mut alpha = (255.0 * super::ease(now.duration_since(s.opened).as_secs_f32() / show.as_secs_f32())) as u8;
             if s.leaving.is_none()
-                && let Some(game) = leaves(s)
+                && let Some(game) = leaves(hwnd, s, now, &mut asked.minimize)
             {
                 let from = rect(hwnd)?;
                 let to = (game != 0 && in_front() && !s.over_game)
@@ -1410,7 +1866,8 @@ mod screen {
                         asked.reveal = true;
                     }
                 } else if let Some(over) = l.over {
-                    let t = now.duration_since(over).saturating_sub(super::STAY).as_secs_f32() / super::FADE.as_secs_f32();
+                    let stay = if s.over_game { super::STAY_P2 } else { super::STAY };
+                    let t = now.duration_since(over).saturating_sub(stay).as_secs_f32() / super::FADE.as_secs_f32();
                     if t >= 1.0 {
                         asked.close = Some(l.game);
                         return Some(asked);
@@ -1447,18 +1904,55 @@ mod screen {
                 }
             }
             watch(hwnd, s, now);
+            // The PC kept awake while a part is prepared, from this thread.
+            let awake = s.leaving.is_none() && crate::prep::keeps_awake();
+            if awake != s.awake {
+                s.awake = awake;
+                asked.awake = Some(awake);
+            }
+            // The taskbar's button has the progress of the part.
+            let (made, total) = (super::MADE.load(Ordering::Relaxed), super::TOTAL.load(Ordering::Relaxed));
+            let progress = match super::taskbar::Progress::of(s.leaving.is_some() || super::ready_at().is_some(), made, total) {
+                super::taskbar::Progress::Share(share) if crate::prep::notice(crate::prep::Notice::BigShader) => {
+                    super::taskbar::Progress::Paused(share)
+                }
+                other => other,
+            };
+            // On battery: said beside the count (looked at every 5 s).
+            if s.power_looked.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(5)) {
+                s.power_looked = Some(now);
+                crate::prep::set_notice(crate::prep::Notice::OnBattery, s.leaving.is_none() && on_battery());
+            }
+            if s.progress != Some(progress) {
+                s.progress = Some(progress);
+                asked.progress = Some(progress);
+            }
             Some(asked)
         });
         let Some(asked) = asked else { return };
+        crate::prep::tick();
+        if let Some(on) = asked.awake {
+            keep_awake(on);
+        }
+        if let Some(progress) = asked.progress {
+            super::taskbar::progress(hwnd.0 as isize, progress);
+        }
         // SAFETY: calls on our own window and the title's, the state let go.
         unsafe {
             if let Some(game) = asked.close {
                 super::reveal();
-                if game != 0 && in_front() {
+                if game != 0 && IsIconic(hwnd).as_bool() {
+                    // Minimized: the game is shown minimized too, its button flashing.
+                    let _ = ShowWindowAsync(HWND(game as *mut _), SW_SHOWMINNOACTIVE);
+                    flash(HWND(game as *mut _));
+                } else if game != 0 && in_front() {
                     let _ = SetForegroundWindow(HWND(game as *mut _));
                 }
                 let _ = DestroyWindow(hwnd);
                 return;
+            }
+            if asked.minimize {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
             if asked.above {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1527,19 +2021,40 @@ mod screen {
                 }),
                 WM_PAINT => guarded(|| paint(hwnd)),
                 WM_ERASEBKGND => LRESULT(1),
-                // Dragged by any point.
-                WM_NCHITTEST => LRESULT(HTCAPTION as isize),
+                // Dragged by any point in the first part; not over the game's window.
+                WM_NCHITTEST => LRESULT(super::hit_test(super::PART.load(Ordering::Relaxed)) as isize),
                 WM_SETCURSOR => {
                     let _ = SetCursor(LoadCursorW(None, IDC_APPSTARTING).ok());
                     LRESULT(1)
                 }
                 WM_CLOSE => {
-                    super::reveal();
-                    let _ = DestroyWindow(hwnd);
+                    // Its X (the taskbar's) or Alt+F4 closes the game as the
+                    // game's own window does: the title ends safely. Before
+                    // the game's device there is nothing to end yet.
+                    if crate::host::close_requested() {
+                        tracing::info!("splash: closed by the user: the game ends");
+                    } else {
+                        super::reveal();
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_DISPLAYCHANGE | WM_DPICHANGED if over_game() => {
+                    // Over the game's window: where that window is now.
+                    let game = [super::GAME.load(Ordering::Acquire), super::LAST_SEEN.load(Ordering::Relaxed)]
+                        .into_iter()
+                        .find(|&w| w != 0 && exists(w));
+                    if let Some([l, t, r, b]) = game.and_then(window_rect) {
+                        let _ = SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
                     LRESULT(0)
                 }
                 WM_DESTROY => {
                     let _ = KillTimer(Some(hwnd), TIMER);
+                    let awake = STATE.with(|s| s.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|s| s.awake)));
+                    if awake {
+                        keep_awake(false);
+                    }
                     SCREEN.store(0, Ordering::Release);
                     // The workers have every core again.
                     crate::pipeline::leave_cores(false, 0);
@@ -1861,6 +2376,9 @@ mod screen {
             let ((l, t), (rr, bb)) = (at(32.0, y - half), at(448.0, y + half));
             RECT { left: l as i32, top: t as i32, right: rr as i32, bottom: bb as i32 }
         };
+        if let Some(note) = &view.note {
+            text(dc, frame.fonts.small, tint::DIM, note, line(392.0, 10.0), DT_LEFT | DT_END_ELLIPSIS);
+        }
         text(dc, frame.fonts.title, tint::TEXT, view.said, line(414.0, 12.0), DT_LEFT | DT_END_ELLIPSIS);
         text(dc, frame.fonts.count, tint::COUNT, &view.count, line(414.0, 12.0), DT_RIGHT);
         if let Some(times) = &view.times {
@@ -1890,11 +2408,15 @@ mod taskbar {
     const CLASS: Guid = Guid(0x56FD_F344, 0xFD6D, 0x11D0, [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90]);
     /// `IID_ITaskbarList`, {56FDF342-FD6D-11D0-958A-006097C9A090}.
     const INTERFACE: Guid = Guid(0x56FD_F342, 0xFD6D, 0x11D0, [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90]);
+    /// `IID_ITaskbarList3`, {EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}: the same
+    /// and the button's progress.
+    const INTERFACE3: Guid = Guid(0xEA1A_FB91, 0x9E28, 0x4B86, [0x90, 0xE9, 0x9E, 0x9F, 0x8A, 0x5E, 0xEF, 0xAF]);
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const CLSCTX_INPROC_SERVER: u32 = 0x1;
 
-    /// The first functions of `ITaskbarList`, in its order (`IUnknown`'s
-    /// three first); the rest are not used.
+    /// The functions of `ITaskbarList3`, in its order (`IUnknown`'s three
+    /// first, then `ITaskbarList`'s and `ITaskbarList2`'s); past
+    /// `delete_tab` only when the object is one ([`THREE`]).
     #[repr(C)]
     struct Functions {
         _query_interface: usize,
@@ -1903,6 +2425,36 @@ mod taskbar {
         hr_init: unsafe extern "system" fn(this: *mut c_void) -> i32,
         add_tab: unsafe extern "system" fn(this: *mut c_void, window: isize) -> i32,
         delete_tab: unsafe extern "system" fn(this: *mut c_void, window: isize) -> i32,
+        _activate_tab: usize,
+        _set_active_alt: usize,
+        _mark_fullscreen_window: usize,
+        set_progress_value: unsafe extern "system" fn(this: *mut c_void, window: isize, done: u64, total: u64) -> i32,
+        set_progress_state: unsafe extern "system" fn(this: *mut c_void, window: isize, flags: u32) -> i32,
+    }
+
+    /// What the screen's button shows of the progress.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Progress {
+        /// Nothing (the game is about to be shown).
+        None,
+        /// Moving, with no count yet.
+        Moving,
+        /// Thousandths made.
+        Share(u32),
+        /// Thousandths made, paused: a big shader takes its time.
+        Paused(u32),
+    }
+
+    impl Progress {
+        /// For `made` of `total`, or nothing once `done` (the title has its
+        /// input, or the screen leaves).
+        pub(super) fn of(done: bool, made: u64, total: u64) -> Progress {
+            match (done, total) {
+                (true, _) => Progress::None,
+                (false, 0) => Progress::Moving,
+                (false, total) => Progress::Share((made.min(total) * 1000 / total) as u32),
+            }
+        }
     }
 
     #[link(name = "ole32")]
@@ -1921,6 +2473,8 @@ mod taskbar {
         static LIST: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
         /// Whether COM was started here (and is to be ended).
         static COM: Cell<bool> = const { Cell::new(false) };
+        /// Whether the object is an `ITaskbarList3` (has the progress).
+        static THREE: Cell<bool> = const { Cell::new(false) };
     }
 
     /// This thread is the screen's.
@@ -1950,7 +2504,12 @@ mod taskbar {
                 let started = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
                 COM.with(|c| c.set(started >= 0));
                 let mut object: *mut c_void = std::ptr::null_mut();
-                let made = CoCreateInstance(&CLASS, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &INTERFACE, &mut object);
+                let mut made = CoCreateInstance(&CLASS, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &INTERFACE3, &mut object);
+                THREE.with(|t| t.set(made >= 0 && !object.is_null()));
+                if made < 0 || object.is_null() {
+                    object = std::ptr::null_mut();
+                    made = CoCreateInstance(&CLASS, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &INTERFACE, &mut object);
+                }
                 if made < 0 || object.is_null() {
                     tracing::warn!(result = format_args!("{made:#010x}"), "splash: no taskbar list: the screen and the game may each have a button");
                 } else {
@@ -1984,6 +2543,39 @@ mod taskbar {
         result >= 0
     }
 
+    /// Shows `progress` on `window`'s button (the screen's); nothing if the
+    /// shell has no `ITaskbarList3`.
+    pub(super) fn progress(window: isize, progress: Progress) {
+        let Some(object) = list() else { return };
+        if !THREE.with(Cell::get) {
+            return;
+        }
+        const NO_PROGRESS: u32 = 0;
+        const INDETERMINATE: u32 = 0x1;
+        const NORMAL: u32 = 0x2;
+        // SAFETY: this thread's live `ITaskbarList3`; a window that is gone is refused.
+        unsafe {
+            let f = functions(object);
+            match progress {
+                Progress::None => {
+                    (f.set_progress_state)(object, window, NO_PROGRESS);
+                }
+                Progress::Moving => {
+                    (f.set_progress_state)(object, window, INDETERMINATE);
+                }
+                Progress::Share(share) => {
+                    (f.set_progress_state)(object, window, NORMAL);
+                    (f.set_progress_value)(object, window, u64::from(share), 1000);
+                }
+                Progress::Paused(share) => {
+                    const PAUSED: u32 = 0x8;
+                    (f.set_progress_state)(object, window, PAUSED);
+                    (f.set_progress_value)(object, window, u64::from(share), 1000);
+                }
+            }
+        }
+    }
+
     /// Lets the object and COM go, at the end of the screen's thread.
     pub(super) fn end() {
         let object = LIST.with(|l| l.replace(std::ptr::null_mut()));
@@ -1996,6 +2588,7 @@ mod taskbar {
             unsafe { CoUninitialize() };
         }
         TRIED.with(|t| t.set(false));
+        THREE.with(|t| t.set(false));
     }
 }
 
@@ -2136,6 +2729,113 @@ mod tests {
         assert_eq!(status_key(false, 2, false, 5_000), "splash.loading");
         assert_eq!(status_key(true, 1, true, 60_621), "splash.opening");
         assert_eq!(status_key(true, 2, true, 22_900), "splash.opening");
+        // The second part's screen up before the title created it: counting.
+        assert_eq!(status_key(false, 2, true, 0), "splash.counting");
+    }
+
+    #[test]
+    fn part2_counting_ignores_no_count() {
+        let s = Duration::from_secs;
+        // The first part with nothing listed for 3 minutes: the game is shown.
+        assert_eq!(leave_reason(1, None, false, 0, s(180)), Leave::Early("no shaders were listed"));
+        assert_eq!(leave_reason(1, None, false, 0, s(179)), Leave::Stay);
+        // The second part counting (no total while the title creates it): never.
+        assert_eq!(leave_reason(2, None, false, 0, s(180)), Leave::Stay);
+        assert_eq!(leave_reason(2, None, false, 0, s(3600)), Leave::Stay);
+    }
+
+    #[test]
+    fn no_most_never_reveals_by_total_time() {
+        let s = Duration::from_secs;
+        // However long a part takes (a slow PC: hours), the screen stays while it loads.
+        for part in [1, 2] {
+            for open in [s(1800), s(3 * 3600), s(24 * 3600)] {
+                assert_eq!(leave_reason(part, None, false, 21_579, open), Leave::Stay, "part {part}, {open:?}");
+            }
+        }
+        // Once the title has its input: its frame, or no frame for too long.
+        assert_eq!(leave_reason(2, Some(s(1)), true, 21_579, s(9000)), Leave::Game);
+        assert_eq!(leave_reason(2, Some(s(1)), false, 21_579, s(9000)), Leave::Stay);
+        assert_eq!(leave_reason(2, Some(NO_FRAME), false, 21_579, s(9000)), Leave::Early("no frame came once it had its input"));
+    }
+
+    #[test]
+    fn game_registered_on_second_frame_after_ready() {
+        // The first part: its first frame.
+        assert!(!takes_game(1, 0));
+        assert!(takes_game(1, 1));
+        // The second, over the game's window: its second, so a whole frame
+        // of the game's is under the screen as it fades.
+        assert!(!takes_game(2, 1));
+        assert!(takes_game(2, 2));
+        assert!(takes_game(2, 3));
+    }
+
+    #[test]
+    fn esc_short_minimizes_long_reveals_hold_stays() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut esc = Esc::default();
+        // A short press: nothing while held, minimized when let go.
+        assert_eq!(esc.look(ms(0), true, EscMode::Minimize), EscDoes::Nothing);
+        assert_eq!(esc.look(ms(200), true, EscMode::Minimize), EscDoes::Nothing);
+        assert!(!esc.held(ms(200)));
+        assert_eq!(esc.look(ms(250), false, EscMode::Minimize), EscDoes::Minimize);
+        assert_eq!(esc.look(ms(300), false, EscMode::Minimize), EscDoes::Nothing);
+        // Held: the screen says to keep holding, and at 2 s the game is shown, once.
+        assert_eq!(esc.look(ms(1000), true, EscMode::Minimize), EscDoes::Nothing);
+        assert!(esc.held(ms(1400)));
+        assert_eq!(esc.look(ms(2999), true, EscMode::Minimize), EscDoes::Nothing);
+        assert_eq!(esc.look(ms(3000), true, EscMode::Minimize), EscDoes::Reveal);
+        assert!(!esc.held(ms(3100)));
+        assert_eq!(esc.look(ms(3100), true, EscMode::Minimize), EscDoes::Nothing);
+        // Let go after showing it: no minimize on top.
+        assert_eq!(esc.look(ms(3200), false, EscMode::Minimize), EscDoes::Nothing);
+        // The old way: at once.
+        let mut old = Esc::default();
+        assert_eq!(old.look(ms(0), true, EscMode::Show), EscDoes::Reveal);
+        assert_eq!(old.look(ms(10), false, EscMode::Show), EscDoes::Nothing);
+        assert_eq!(parse_esc_mode(None), EscMode::Minimize);
+        assert_eq!(parse_esc_mode(Some("minimizar")), EscMode::Minimize);
+        assert_eq!(parse_esc_mode(Some(" Mostrar ")), EscMode::Show);
+        // What the screen says.
+        assert_eq!(skip_key(EscMode::Minimize, 1, false), "splash.esc_background");
+        assert_eq!(skip_key(EscMode::Minimize, 2, true), "splash.esc_hold_show");
+        assert_eq!(skip_key(EscMode::Show, 1, false), "splash.skip");
+        assert_eq!(skip_key(EscMode::Show, 2, false), "splash.skip_part2");
+        // Showing the game takes the screen away only: the title's hold and
+        // its wait are the pipelines' (`crate::pipeline`), and nothing here
+        // writes them.
+        let holding = crate::pipeline::holding_input();
+        let _ = esc.look(ms(9000), true, EscMode::Show);
+        assert_eq!(crate::pipeline::holding_input(), holding);
+    }
+
+    #[test]
+    fn should_activate_cases() {
+        // Nothing in front, ours, or the launcher's: the screen takes the focus.
+        assert!(should_activate(true, false, false));
+        assert!(should_activate(false, true, false));
+        assert!(should_activate(false, false, true));
+        // Another program the user went to: it keeps it.
+        assert!(!should_activate(false, false, false));
+    }
+
+    #[test]
+    fn part2_hit_test_is_client() {
+        use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT};
+        assert_eq!(hit_test(1), HTCAPTION);
+        assert_eq!(hit_test(2), HTCLIENT);
+    }
+
+    #[test]
+    fn the_taskbar_button_has_the_share_made() {
+        use taskbar::Progress;
+        assert_eq!(Progress::of(false, 0, 0), Progress::Moving);
+        assert_eq!(Progress::of(false, 500, 1000), Progress::Share(500));
+        assert_eq!(Progress::of(false, 21_579, 21_579), Progress::Share(1000));
+        assert_eq!(Progress::of(false, 30, 20), Progress::Share(1000));
+        assert_eq!(Progress::of(true, 5, 10), Progress::None);
     }
 
     #[test]
@@ -2148,8 +2848,26 @@ mod tests {
             "\"splash.loading\": \"Carregando pipelines\"",
             "\"splash.elapsed\": \"decorrido {0}\"",
             "\"overlay.compiling_hint\"",
+            "\"splash.counting\": \"Parte 2 de 2: o jogo está pedindo os shaders do mundo…\"",
         ] {
             assert!(pt.contains(text), "pt-BR: {text}");
+        }
+        for key in [
+            "splash.counting",
+            "splash.part2_next",
+            "splash.reason_cold",
+            "splash.reason_resume",
+            "splash.reason_newbuild",
+            "splash.reason_newdriver",
+            "splash.slow_memory",
+            "splash.on_battery",
+            "splash.big_shader",
+            "splash.esc_background",
+            "splash.esc_hold_show",
+            "splash.new_since_last",
+        ] {
+            let quoted = format!("\"{key}\":");
+            assert!(pt.contains(&quoted) && en.contains(&quoted), "{key}");
         }
         for text in [
             "\"splash.part1\": \"Part 1 of 2: preparing shaders\"",
@@ -2169,6 +2887,7 @@ mod tests {
             bar: if total == 0 { Bar::Moving(0.25) } else { Bar::Share(made, total) },
             times: times.map(Into::into),
             skip: Some("Esc: seguir sem esperar"),
+            note: None,
         }
     }
 
@@ -2206,7 +2925,7 @@ mod tests {
             let unit = w.min(h) as f32 / screen::BASE;
             let (ox, oy) = ((w as f32 - screen::BASE * unit) * 0.5, (h as f32 - screen::BASE * unit) * 0.5);
             let at = |x: f32, y: f32| (ox + x * unit, oy + y * unit);
-            for (y, half) in [(414.0, 12.0), (457.0, 10.0)] {
+            for (y, half) in [(392.0, 10.0), (414.0, 12.0), (457.0, 10.0)] {
                 let ((tl, tt), (tr, tb)) = (at(32.0, y - half), at(448.0, y + half));
                 assert!(l <= tl as i32 && t <= tt as i32 && tr as i32 <= r && tb as i32 <= b, "{w}x{h}: line {y}");
             }

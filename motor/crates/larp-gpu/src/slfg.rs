@@ -30,8 +30,21 @@
 //! `<exe>\streamline` and `<exe>\dlss` (and `LARP_DLSS_PATH`) that holds
 //! `sl.interposer.dll`. `LARP_STREAMLINE_VERIFY=0` skips the signature check
 //! of the interposer. `LARP_STREAMLINE_LOG=<folder>`: Streamline's own
-//! verbose log there. `LARP_SL_BUFFERS` (2..8, default 4): back buffers of
-//! the swap chain while Streamline owns it.
+//! verbose log there. `LARP_SL_BUFFERS` (2..8, default 4; 2 with
+//! `LARP_SL_DEFAULT`): back buffers of the swap chain while Streamline owns
+//! it.
+//!
+//! FAVELA, halo test (12/12), each for an A/B in the game:
+//! `LARP_SL_TAG_NOW=1` tags the inputs `eOnlyValidNow` on the present's list
+//! (vodka v0.5.2), `LARP_SL_HUDLESS=1` (with it) adds the colour without
+//! the interface, `LARP_SL_NEED_CAMERA=1` does not generate to frames
+//! without the title's camera, `LARP_SL_RING_ALL=1` takes the input copies
+//! from the ring on every list, `LARP_SL_MVEC_INVALID_ZERO=1` gives back the
+//! old 0.0 for invalid vectors (now Streamline's `INVALID_FLOAT`), and
+//! `LARP_SL_DEFAULT=1` makes Streamline the backend on NVIDIA where its
+//! files are there and `LARP_FG_BACKEND` names none (the settings' ngx, their
+//! default, is not told apart from no choice: it gives way; prepared, not the
+//! default).
 //!
 //! What is generated follows the layer's frame generation setting
 //! ([`Want`]): 2x to 6x fixed (`DLSSGMode::eOn`, within what DLSS-G says the
@@ -86,6 +99,31 @@ macro_rules! once {
 static ASK_BACKEND: AtomicBool = AtomicBool::new(false);
 /// The choice of this run, made once when the host device is made.
 static DECIDED: OnceLock<bool> = OnceLock::new();
+/// FAVELA: Streamline came in by [`default_switch`], neither the variable
+/// nor the settings asking for it.
+static DEFAULTED: AtomicBool = AtomicBool::new(false);
+
+/// FAVELA (prepared 12/12, not the default yet): `LARP_SL_DEFAULT=1`:
+/// Streamline is the backend where `LARP_FG_BACKEND` names none (the
+/// settings' `frame_generation_backend` is a yes or no to Streamline, so
+/// their ngx, the default, gives way to this; `LARP_FG_BACKEND=ngx` keeps
+/// ours), the first card is NVIDIA's and Streamline's files are
+/// there ([`find_runtime`]; the interposer's signature is checked by
+/// [`init`] as ever), with 2 back buffers unless `LARP_SL_BUFFERS` says
+/// otherwise ([`buffers`]). Anything that fails after that leaves our NGX
+/// path, as with the backend asked for.
+fn default_switch() -> bool {
+    larp_core::switch::on("LARP_SL_DEFAULT")
+}
+
+/// The backend with the default: the variable's when it names one, else
+/// Streamline where the settings ask for it or the default applies.
+fn chosen_with_default(env: Option<bool>, asked: bool, default_applies: bool) -> bool {
+    env.unwrap_or(asked || default_applies)
+}
+
+/// NVIDIA's PCI vendor id.
+const NVIDIA: u32 = 0x10de;
 
 /// FAVELA: asks for the Streamline backend (true) or ours (false), from the
 /// settings (`frame_generation_backend`). Taken when the host device is made;
@@ -97,7 +135,7 @@ pub fn ask_backend(streamline: bool) {
 /// FAVELA: for the settings menu: how the backend stands against what was
 /// asked; empty when this run has what was asked.
 pub fn backend_status() -> String {
-    let asked = ASK_BACKEND.load(Acquire);
+    let asked = ASK_BACKEND.load(Acquire) || DEFAULTED.load(Acquire);
     match DECIDED.get() {
         Some(&run) if run != asked => larp_core::i18n::text("status.taken_next_start").to_owned(),
         Some(&true) => match WHY_NOT.get() {
@@ -114,8 +152,24 @@ pub fn backend_status() -> String {
 pub fn backend_streamline() -> bool {
     *DECIDED.get_or_init(|| {
         let env = backend_word(std::env::var_os("LARP_FG_BACKEND").as_deref());
-        let on = chosen(env, ASK_BACKEND.load(Acquire));
-        if on {
+        let asked = ASK_BACKEND.load(Acquire);
+        let on = chosen(env, asked);
+        // FAVELA: `LARP_SL_DEFAULT=1` (not the default yet): Streamline on
+        // NVIDIA where its files are there and the variable named none (the
+        // settings' ngx is their default, not told apart: it gives way).
+        let defaulted = !on
+            && env.is_none()
+            && default_switch()
+            && first_card().is_some_and(|desc| desc.VendorId == NVIDIA)
+            && find_runtime().inspect_err(|missing| tracing::info!("LARP_SL_DEFAULT=1: Streamline stays out: {missing}")).is_ok();
+        let on = chosen_with_default(env, asked, defaulted);
+        if defaulted {
+            DEFAULTED.store(true, Release);
+            tracing::info!(
+                "frame generation: Streamline backend by default (LARP_SL_DEFAULT=1: NVIDIA card, Streamline's files there), \
+                 2 back buffers unless LARP_SL_BUFFERS says otherwise"
+            );
+        } else if on {
             tracing::info!(
                 from = if env.is_some() { "LARP_FG_BACKEND" } else { "frame_generation_backend" },
                 "frame generation: Streamline backend asked for"
@@ -252,12 +306,169 @@ pub(crate) fn why_not_line() -> String {
     }
 }
 
-/// The back buffers of a swap chain Streamline owns.
+/// The back buffers of a swap chain Streamline owns. FAVELA: 2 where
+/// Streamline came in by [`default_switch`] and `LARP_SL_BUFFERS` says
+/// nothing (vodka v0.5.2: pacing restored with two on an RTX 5090, 4K, DLSS
+/// Quality); kept once the backend is decided.
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(4)
+    if let Some(&n) = N.get() {
+        return n;
+    }
+    let n = buffer_count(
+        std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()),
+        DEFAULTED.load(Acquire),
+    );
+    if DECIDED.get().is_some() {
+        let _ = N.set(n);
+    }
+    n
+}
+
+/// FAVELA: the back buffers for a `LARP_SL_BUFFERS` of `asked` (2..8 taken),
+/// where Streamline came in by default or not.
+fn buffer_count(asked: Option<u32>, defaulted: bool) -> u32 {
+    asked.filter(|n| (2..=8).contains(n)).unwrap_or(if defaulted { 2 } else { 4 })
+}
+
+/// FAVELA: an on/off switch of the environment with a default where it is
+/// unset (`larp_core::switch` words where it is set).
+fn switch_or(name: &str, default: bool) -> bool {
+    if std::env::var_os(name).is_some() { larp_core::switch::on(name) } else { default }
+}
+
+/// FAVELA (halo test, 12/12): `LARP_SL_TAG_NOW=1`: the frame's depth and
+/// motion vectors (and the colour without the interface, [`hudless_on`])
+/// are tagged `eOnlyValidNow` on the present's own list, which Streamline
+/// copies them on before the present (vodka's `tag`, v0.5.2, GPL-3.0),
+/// instead of `eValidUntilPresent` without a list, where DLSS-G reads our
+/// copies when it runs. Off unless set. Read once.
+pub(crate) fn tag_now() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_or("LARP_SL_TAG_NOW", false);
+        if on {
+            tracing::info!("Streamline: inputs tagged eOnlyValidNow on the present's list, copied there by Streamline (LARP_SL_TAG_NOW=1)");
+        }
+        on
     })
+}
+
+/// FAVELA (halo test, 12/12): `LARP_SL_HUDLESS=1`, with [`tag_now`]: the
+/// colour without the title's interface (`crate::hudless`) is tagged as
+/// DLSS-G's `kBufferTypeHUDLessColor`, so the interface is left out of what
+/// it moves. Off unless set. Read once.
+pub(crate) fn hudless_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_or("LARP_SL_HUDLESS", false);
+        if on && !tag_now() {
+            tracing::warn!("Streamline: LARP_SL_HUDLESS=1 needs LARP_SL_TAG_NOW=1; the colour without the interface is not tagged");
+        } else if on {
+            tracing::info!("Streamline: the colour without the interface is tagged for DLSS-G (LARP_SL_HUDLESS=1)");
+        }
+        on && tag_now()
+    })
+}
+
+/// FAVELA: the colour without the interface is captured for Streamline's
+/// frame generation (`crate::hudless::wanted`): it runs, generation is asked
+/// for, and [`hudless_on`].
+#[inline]
+pub(crate) fn wants_hudless() -> bool {
+    live() && crate::dlssfg::asked_any() && hudless_on()
+}
+
+/// FAVELA (halo test, 12/12): `LARP_SL_NEED_CAMERA=1`: a frame whose camera
+/// was not read is not generated to (null tags, DLSS-G off for it, as vodka
+/// does), instead of given identity transforms and a camera at the origin.
+/// Off unless set. Read once.
+fn need_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_or("LARP_SL_NEED_CAMERA", false);
+        if on {
+            tracing::info!("Streamline: frames without the title's camera are not generated to (LARP_SL_NEED_CAMERA=1)");
+        }
+        on
+    })
+}
+
+/// FAVELA (halo test, 12/12): `LARP_SL_RING_ALL=1`: the input copies of
+/// `crate::dlssfg` come from its ring on every list, not only on compute
+/// lists. Off unless set. Read once.
+pub(crate) fn ring_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_or("LARP_SL_RING_ALL", false);
+        if on {
+            tracing::info!("Streamline: the input copies come from the ring on every list (LARP_SL_RING_ALL=1)");
+        }
+        on
+    })
+}
+
+/// FAVELA (halo test, 12/12): `sl::Constants::motionVectorsInvalidValue`:
+/// Streamline's default (`INVALID_FLOAT`), as vodka went back to in v0.5.2;
+/// `LARP_SL_MVEC_INVALID_ZERO=1`: 0.0, as before. Read once.
+pub(crate) fn mvec_invalid_value() -> f32 {
+    static V: OnceLock<f32> = OnceLock::new();
+    *V.get_or_init(|| {
+        let zero = switch_or("LARP_SL_MVEC_INVALID_ZERO", false);
+        if zero {
+            tracing::info!("Streamline: motion vectors' invalid value 0.0, as before (LARP_SL_MVEC_INVALID_ZERO=1)");
+        }
+        invalid_value(zero)
+    })
+}
+
+fn invalid_value(zero: bool) -> f32 {
+    if zero { 0.0 } else { abi::INVALID_FLOAT }
+}
+
+/// FAVELA: frames given to Streamline without the title's camera.
+static NO_CAMERA_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Port of larpcity/larp#4409 (chrisohearn), GPL-3.0: the input copies
+/// tagged at earlier presents ([`State::kept`]) are kept for the swap
+/// chain's depth plus two presents in flight ([`kept_limit`]), and one let
+/// go of waits for the host's submissions sent by then to finish
+/// (`crate::host::retire_submitted`) instead of being dropped on the spot.
+/// `LARP_SL_KEPT_RETIRE=0`: as before, the last four, dropped at once.
+/// Read once.
+pub(crate) fn kept_retire() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_SL_KEPT_RETIRE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        if off {
+            tracing::info!("Streamline: LARP_SL_KEPT_RETIRE=0, the last four input copies kept and dropped at once (as before)");
+        }
+        !off
+    })
+}
+
+/// Port of larpcity/larp#4409 (chrisohearn), GPL-3.0: how many earlier
+/// presents' input copies are kept: the swap chain's depth plus two frames
+/// in flight (4 with `LARP_SL_BUFFERS=2`, as the fixed 4 before; 6 with
+/// the default 4 buffers).
+fn kept_limit(swapchain_buffers: u32) -> usize {
+    (swapchain_buffers as usize).saturating_add(2)
+}
+
+/// The kept window in use ([`kept_retire`] on: [`kept_limit`] of
+/// [`buffers`]; off: 4, as before).
+fn kept_most() -> usize {
+    if kept_retire() { kept_limit(buffers()) } else { 4 }
+}
+
+/// FAVELA: the most pairs of input copies `crate::dlssfg`'s ring for
+/// Streamline may hold: the kept window, the pair of the present now and of
+/// the dispatch submitted after it, and two still waiting for their
+/// submissions to finish after being let go of (never below the 6 there
+/// were). Past it the ring writes over a pair still held, so it must cover
+/// the window.
+pub(crate) fn input_pairs_most() -> usize {
+    if kept_retire() { (kept_most() + 4).max(6) } else { 6 }
 }
 
 /// The folder Streamline is loaded from: `LARP_STREAMLINE_DIR`, else the
@@ -519,6 +730,14 @@ fn describe(r: &abi::FeatureRequirements) -> String {
 /// first card. On a hybrid laptop DXGI's first card is often the integrated
 /// GPU, which Streamline was asked about before (larpcity/larp #617).
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    let desc = first_card()?;
+    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+}
+
+/// FAVELA: the description of [`default_adapter`]'s card (also for its
+/// vendor, [`default_switch`]).
+fn first_card() -> Option<DXGI_ADAPTER_DESC1> {
     // SAFETY: plain factory and adapter queries.
     unsafe {
         let mut listed = Vec::new();
@@ -542,8 +761,7 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
                 .GetDesc1()
                 .ok()?,
         };
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        Some(desc)
     }
 }
 
@@ -555,6 +773,13 @@ fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
     })
 }
 
+/// Port of larpcity/larp#4409 (chrisohearn), GPL-3.0: Streamline's line
+/// at every present under Wine, whose dxvk-nvapi lacks
+/// `NvAPI_D3D_SetReflexSync`.
+fn is_wine_rsync_mfg_noise(text: &str) -> bool {
+    text.contains("setDynamicMFGParams failed")
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -564,6 +789,20 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
+        return;
+    }
+    // Port of larpcity/larp#4409 (chrisohearn), GPL-3.0: under Wine,
+    // dxvk-nvapi has no `NvAPI_D3D_SetReflexSync` and Streamline says so at
+    // every present; said once, it no longer uses up the bound below and
+    // hides the errors after it.
+    if is_wine_rsync_mfg_noise(text) && crate::host::on_wine() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                target: "streamline",
+                "{text} (said once: Wine's dxvk-nvapi has no NvAPI_D3D_SetReflexSync)"
+            );
+        });
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1042,6 +1281,156 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// FAVELA: with [`tag_now`], what [`tag_on_list`] did for the present
+    /// under way, for its [`before_present`].
+    pending: Option<Pending>,
+}
+
+/// FAVELA: a frame tagged on the present's list ([`tag_on_list`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pending {
+    /// Its Reflex frame number.
+    frame: u64,
+    tagged: bool,
+    /// Render, motion-vector and output sizes, where it had inputs.
+    sizes: Option<[[u32; 2]; 3]>,
+}
+
+/// FAVELA: what [`before_present`] takes of a [`Pending`] for frame
+/// `frame`: whether it was tagged and its sizes; nothing tagged where the
+/// pending one is of another frame or there is none.
+fn pending_for(pending: Option<Pending>, frame: u64) -> (bool, Option<[[u32; 2]; 3]>) {
+    match pending {
+        Some(p) if p.frame == frame => (p.tagged, p.sizes),
+        _ => (false, None),
+    }
+}
+
+/// `D3D12_RESOURCE_STATE_COPY_DEST`: the state of rest of the colour
+/// without the interface (`crate::hudless`).
+const HUDLESS_STATE: u32 = 0x400;
+
+/// Sets frame `token`'s constants for the inputs `f` and tags them: on
+/// `list`, which runs before the present, `eOnlyValidNow` (Streamline
+/// copies them there), else `eValidUntilPresent` without a list. With
+/// `hudless` (a texture of the back buffer's `size`), the colour without
+/// the interface too. Whether both took.
+#[allow(clippy::too_many_arguments)]
+fn tag_frame(
+    sl: &Sl,
+    token: *mut abi::FrameToken,
+    viewport: &abi::ViewportHandle,
+    f: &crate::dlssfg::ForStreamline,
+    sizes_changed: bool,
+    size: [u32; 2],
+    list: Option<&ID3D12GraphicsCommandList>,
+    hudless: Option<&ID3D12Resource>,
+) -> bool {
+    if f.camera_missing() {
+        let n = NO_CAMERA_FRAMES.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(600) {
+            tracing::info!(
+                frames = n,
+                generated = !need_camera(),
+                "Streamline: frames without the title's camera so far (identity transforms; LARP_SL_NEED_CAMERA=1 \
+                 does not generate to them)"
+            );
+        }
+        if need_camera() {
+            return false;
+        }
+    }
+    let constants = f.constants(sizes_changed);
+    // SAFETY: constants for this frame and viewport.
+    let code = unsafe { (sl.set_constants)(&constants, token, viewport) };
+    if code != 0 {
+        once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
+        return false;
+    }
+    let lifecycle = if list.is_some() { abi::ONLY_VALID_NOW } else { abi::VALID_UNTIL_PRESENT };
+    let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
+    let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+    let mut hud = hudless.map(|t| abi::Resource::texture(t.as_raw(), HUDLESS_STATE));
+    let mut tags = vec![
+        abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, lifecycle, abi::Extent::sized(f.render)),
+        abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, lifecycle, abi::Extent::sized(f.vectors_size)),
+    ];
+    match hud.as_mut() {
+        Some(hud) => tags.push(abi::ResourceTag::new(hud, abi::BUFFER_HUDLESS_COLOR, lifecycle, abi::Extent::sized(size))),
+        // A frame without it: none, not an earlier frame's.
+        None if hudless_on() => tags.push(abi::ResourceTag::new(
+            std::ptr::null_mut(),
+            abi::BUFFER_HUDLESS_COLOR,
+            abi::VALID_UNTIL_PRESENT,
+            abi::Extent::sized(size),
+        )),
+        None => {}
+    }
+    let raw_list = list.map_or(std::ptr::null_mut(), |l| l.as_raw());
+    // SAFETY: tags of live textures of ours in their state of rest; with a
+    // list, an open one of ours that runs before this present, else the
+    // lists that wrote them were submitted before this present.
+    let code = unsafe { (sl.set_tag_for_frame)(token, viewport, tags.as_ptr(), tags.len() as u32, raw_list) };
+    if code != 0 {
+        once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
+        return false;
+    }
+    once!(
+        info,
+        render = ?f.render,
+        motion_vectors = ?f.vectors_size,
+        back_buffer = ?size,
+        camera = f.has_camera(),
+        near = constants.camera_near,
+        far = constants.camera_far,
+        fov = constants.camera_fov,
+        depth_inverted = constants.depth_inverted,
+        jitter = ?constants.jitter_offset,
+        mvec_scale = ?constants.mvec_scale,
+        mvec_invalid = constants.motion_vectors_invalid_value,
+        lifecycle = if list.is_some() { "eOnlyValidNow on the present's list" } else { "eValidUntilPresent" },
+        hudless = hudless.is_some(),
+        "Streamline: the first frame with depth and motion vectors tagged"
+    );
+    true
+}
+
+/// FAVELA (halo test, 12/12), with [`tag_now`]: on `list`, the present's
+/// own list (open, its last commands, run before the present of frame
+/// `frame` of a back buffer of `size`), the frame's constants are set and
+/// its inputs tagged `eOnlyValidNow`, so Streamline copies them there (vodka
+/// v0.5.2's `tag`, GPL-3.0). `hudless`: the colour without the interface of
+/// this present, tagged where [`hudless_on`] and of the back buffer's size.
+/// What the list names comes back, for the caller to hold until the list
+/// has run; `None` where this does not run.
+pub(crate) fn tag_on_list(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    size: [u32; 2],
+    hudless: Option<crate::hudless::HudlessCopy>,
+) -> Option<Box<dyn std::any::Any + Send>> {
+    if !live() || !tag_now() {
+        return None;
+    }
+    let sl = SL.get()?;
+    let want = crate::dlssfg::sl_want();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = state.get_or_insert_with(State::default);
+    state.pending = None;
+    let inputs = crate::dlssfg::for_streamline(want != Want::Off && frame != 0);
+    let token = if frame != 0 { frame_token(sl, index(frame)) } else { None };
+    if let (Some(f), Some(token)) = (inputs.as_ref(), token) {
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        let sizes = Some([f.render, f.vectors_size, size]);
+        let hud = hudless.as_ref().map(|h| &h.texture).filter(|t| {
+            // SAFETY: a live texture of ours.
+            let desc = unsafe { t.GetDesc() };
+            desc.Width == u64::from(size[0]) && desc.Height == size[1]
+        });
+        let tagged = tag_frame(sl, token, &viewport, f, state.previous_sizes != sizes, size, Some(list), hud);
+        state.pending = Some(Pending { frame, tagged, sizes });
+    }
+    Some(Box::new((inputs.map(|f| f.keep), hudless)))
 }
 
 impl State {
@@ -1071,7 +1460,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let want = crate::dlssfg::sl_want();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(want != Want::Off && frame != 0);
+    // FAVELA: with `LARP_SL_TAG_NOW=1` the frame's inputs were taken and
+    // tagged on the present's list already ([`tag_on_list`]).
+    let now = tag_now();
+    let pending = state.pending.take();
+    let inputs = if now { None } else { crate::dlssfg::for_streamline(want != Want::Off && frame != 0) };
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
@@ -1087,56 +1480,39 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-    let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
-        // SAFETY: constants for this frame and viewport.
-        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-        if code != 0 {
-            once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            return false;
-        }
-        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-        let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-        ];
-        // SAFETY: tags of live textures of ours in their state of rest;
-        // the lists that wrote them were submitted before this present.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-        if code != 0 {
-            once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            return false;
-        }
-        once!(
-            info,
-            render = ?f.render,
-            motion_vectors = ?f.vectors_size,
-            back_buffer = ?size,
-            camera = f.has_camera(),
-            near = constants.camera_near,
-            far = constants.camera_far,
-            fov = constants.camera_fov,
-            depth_inverted = constants.depth_inverted,
-            jitter = ?constants.jitter_offset,
-            mvec_scale = ?constants.mvec_scale,
-            "Streamline: the first frame with depth and motion vectors tagged"
-        );
-        true
-    });
+    let (tagged, sizes) = if now {
+        pending_for(pending, frame)
+    } else {
+        let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+        let tagged = inputs.as_ref().is_some_and(|f| tag_frame(sl, token, &viewport, f, previous_sizes != sizes, size, None, None));
+        (tagged, sizes)
+    };
     if !tagged && state.on() {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        // (The colour without the interface only where it is tagged at all.)
+        let tags = &tags[..if hudless_on() { 3 } else { 2 }];
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        // Port of larpcity/larp#4409 (chrisohearn), GPL-3.0: a window as
+        // deep as the swap chain plus two, and what leaves it waits for the
+        // host's submissions sent by now ([`kept_retire`]). FAVELA: not
+        // `retire`'s three frames more, as upstream: here a copy let go of
+        // is only free to be written again by `crate::dlssfg`'s ring (which
+        // holds it too, and every list naming it holds a share of its own),
+        // so the GPU having run what was sent by now is what matters, and
+        // fewer pairs stay held.
+        let most = kept_most();
+        while state.kept.len() > most {
+            let old = state.kept.remove(0);
+            if kept_retire() {
+                crate::host::retire_submitted(old);
+            }
         }
     }
     switch(functions, state, tagged, want, size);
@@ -1485,18 +1861,46 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}, {} without the camera since the start",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
+        NO_CAMERA_FRAMES.load(Relaxed),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Port of larpcity/larp#4409 (chrisohearn), GPL-3.0.
+    #[test]
+    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
+        assert_eq!(kept_limit(0), 2);
+        assert_eq!(kept_limit(2), 4);
+        assert_eq!(kept_limit(4), 6);
+        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
+    }
+
+    #[test]
+    fn input_pairs_cover_the_kept_window() {
+        // The ring of input pairs never holds fewer than the window plus
+        // the present's and the next dispatch's pairs.
+        assert!(input_pairs_most() >= kept_most() + 2);
+        assert!(input_pairs_most() >= 6);
+    }
+
+    // Port of larpcity/larp#4409 (chrisohearn), GPL-3.0.
+    #[test]
+    fn suppresses_only_wine_rsync_dynamic_mfg_noise() {
+        assert!(is_wine_rsync_mfg_noise(
+            "[20-14-47][streamline][error][tid:612][3s:687ms:391us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        ));
+        assert!(!is_wine_rsync_mfg_noise("generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3"));
+        assert!(!is_wine_rsync_mfg_noise("sl.dlss_g: DLSS Frame Generation present failed"));
+    }
 
     #[test]
     fn backend_variable_names_streamline_or_ours() {
@@ -1533,6 +1937,64 @@ mod tests {
         assert!(!live() && !ready() && !reflex_ready());
         assert_eq!(shown_per_frame(), 1);
         assert_eq!(status(), None);
+    }
+
+    /// FAVELA: `LARP_SL_DEFAULT=1` only where nothing named a backend.
+    #[test]
+    fn the_default_switch_gives_way_to_what_is_named() {
+        assert!(chosen_with_default(None, false, true), "nothing named, the default applies");
+        assert!(!chosen_with_default(None, false, false), "the default does not apply: ours");
+        assert!(!chosen_with_default(Some(false), false, true), "LARP_FG_BACKEND=ngx wins");
+        assert!(chosen_with_default(Some(true), false, false), "LARP_FG_BACKEND=streamline");
+        assert!(chosen_with_default(None, true, false), "the settings' streamline");
+    }
+
+    /// FAVELA: 4 back buffers as before; 2 where Streamline came by default;
+    /// `LARP_SL_BUFFERS` (2..8) over both.
+    #[test]
+    fn back_buffers_are_two_where_streamline_came_by_default() {
+        assert_eq!(buffer_count(None, false), 4);
+        assert_eq!(buffer_count(None, true), 2);
+        assert_eq!(buffer_count(Some(3), true), 3);
+        assert_eq!(buffer_count(Some(2), false), 2);
+        assert_eq!(buffer_count(Some(9), true), 2, "out of range: the default");
+        assert_eq!(buffer_count(Some(1), false), 4);
+    }
+
+    /// FAVELA: Streamline's `INVALID_FLOAT` (its default and vodka's), 0.0
+    /// with `LARP_SL_MVEC_INVALID_ZERO=1`.
+    #[test]
+    fn invalid_motion_vectors_are_streamlines_default_unless_zero_is_asked() {
+        assert_eq!(invalid_value(false), f32::MAX);
+        assert_eq!(invalid_value(false), abi::INVALID_FLOAT);
+        assert_eq!(invalid_value(true), 0.0);
+    }
+
+    /// FAVELA: a present takes what was tagged on its own list only.
+    #[test]
+    fn a_present_takes_only_its_own_frames_tags() {
+        let sizes = Some([[2560, 1440], [2560, 1440], [3840, 2160]]);
+        let pending = Some(Pending { frame: 7, tagged: true, sizes });
+        assert_eq!(pending_for(pending, 7), (true, sizes));
+        assert_eq!(pending_for(pending, 8), (false, None), "another frame's");
+        assert_eq!(pending_for(None, 7), (false, None), "none tagged");
+        let refused = Some(Pending { frame: 7, tagged: false, sizes });
+        assert_eq!(pending_for(refused, 7), (false, sizes));
+    }
+
+    /// FAVELA: the new switches are off without the environment (no test
+    /// sets them), so nothing changes unless they are asked for.
+    #[test]
+    fn the_halo_switches_are_off_unless_set() {
+        for name in ["LARP_SL_TAG_NOW", "LARP_SL_HUDLESS", "LARP_SL_NEED_CAMERA", "LARP_SL_RING_ALL", "LARP_SL_DEFAULT"] {
+            if std::env::var_os(name).is_none() {
+                assert!(!switch_or(name, false), "{name}");
+            }
+        }
+        if std::env::var_os("LARP_SL_TAG_NOW").is_none() {
+            assert!(!tag_now() && !hudless_on() && !wants_hudless());
+        }
+        assert!(switch_or("LARP_SL_A_NAME_NEVER_SET_12_12", true), "unset: the default");
     }
 
     #[test]

@@ -468,7 +468,31 @@ pub(crate) fn present_begin() -> u64 {
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
+    PRESENTING_TICKED.store(ticked, Relaxed);
     frame
+}
+
+/// FAVELA: whether the frame being presented has a tick's number (one a
+/// game tick built), for `crate::framewarp`.
+static PRESENTING_TICKED: AtomicBool = AtomicBool::new(false);
+
+/// FAVELA: the number of the game tick the frame being presented was built
+/// in, while the mode is on (`crate::framewarp` puts the frame beside the
+/// input that tick took).
+pub(crate) fn presenting_tick() -> Option<u64> {
+    let frame = presenting();
+    (frame != 0 && PRESENTING_TICKED.load(Relaxed)).then_some(frame)
+}
+
+/// FAVELA: the number of the game tick under way on the update thread (0:
+/// none, or the mode off).
+pub(crate) fn tick_now() -> u64 {
+    TICK.load(Relaxed)
+}
+
+/// FAVELA: whether the driver has the low latency mode on.
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
 }
 
 /// The number of the frame being presented (0: none, Reflex inactive), for

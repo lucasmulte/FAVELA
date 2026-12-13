@@ -50,12 +50,24 @@ fn asked(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
-/// What a host list holds of the title's waits ([`on`]).
+/// Whether anything of the title's barriers may be held on a host list:
+/// its global waits ([`on`]) or its barrier calls
+/// (`LARP_BARRIER_COALESCE`, `LARP_SYNC_AFTER_COMPUTE`: [`super::coalesce`],
+/// which shares this module's flush points). The callers of [`flush`] ask it
+/// first.
+pub(crate) fn active() -> bool {
+    on() || super::coalesce::holds()
+}
+
+/// What a host list holds of the title's waits ([`on`]) and barrier calls
+/// ([`super::coalesce`]).
 #[derive(Default)]
 pub(crate) struct Waits {
-    /// A wait is kept: read on every call on the list without the lock.
+    /// A wait or barrier call is kept: read on every call on the list
+    /// without the lock.
     kept: AtomicBool,
     held: Mutex<Option<Global>>,
+    pending: Mutex<super::coalesce::Pending>,
 }
 
 impl Waits {
@@ -63,10 +75,29 @@ impl Waits {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The barrier calls held ([`super::coalesce`]).
+    pub(crate) fn pending(&self) -> std::sync::MutexGuard<'_, super::coalesce::Pending> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Something is kept.
+    pub(crate) fn keep(&self) {
+        self.kept.store(true, Relaxed);
+    }
+
+    /// The held wait of [`on`], if any, recorded on `list` (before a barrier
+    /// call is held behind it).
+    pub(crate) fn put_held(&self, list: &HostList) {
+        if let Some(kept) = self.held().take() {
+            put(list, kept);
+        }
+    }
+
     /// As a list opened: nothing kept.
     pub(crate) fn opened(&self) {
         self.kept.store(false, Relaxed);
         *self.held() = None;
+        self.pending().clear();
     }
 }
 
@@ -112,6 +143,10 @@ fn keep(kept: &mut Option<Global>, g: Global, mut put: impl FnMut(Global)) -> bo
 /// no texture entry: kept ([`on`]), each joined to the one kept.
 pub(crate) fn hold(list: &HostList, globals: &[Global]) {
     let waits = list.waits();
+    // Barrier calls held before it are recorded first, in order.
+    if super::coalesce::holds() {
+        super::coalesce::flush_all(list, &mut waits.pending());
+    }
     let mut held = waits.held();
     for &g in globals {
         count(ASKED);
@@ -146,6 +181,9 @@ pub(crate) fn flush(list: &HostList) {
     if let Some(kept) = waits.held().take() {
         put(list, kept);
     }
+    if super::coalesce::holds() {
+        super::coalesce::flush_all(list, &mut waits.pending());
+    }
     waits.kept.store(false, Relaxed);
 }
 
@@ -155,10 +193,21 @@ pub(crate) fn flush(list: &HostList) {
 /// `ExecuteIndirect` and the ray dispatches are left out of the count, so
 /// it is a little low). `LARP_CARD_TIMES`.
 pub(crate) fn flush_before_dispatch(list: &HostList) {
-    if list.waits().kept.load(Relaxed) {
-        count(MET_DISPATCH);
+    let waits = list.waits();
+    if !waits.kept.load(Relaxed) {
+        return;
     }
-    flush(list);
+    count(MET_DISPATCH);
+    if !super::coalesce::sync_after_compute() {
+        flush(list);
+        return;
+    }
+    // `LARP_SYNC_AFTER_COMPUTE=1`: the held calls narrowed for the dispatch,
+    // a graphics wait left held ([`super::coalesce::flush_dispatch`]).
+    waits.put_held(list);
+    let mut pending = waits.pending();
+    super::coalesce::flush_dispatch(list, &mut pending);
+    waits.kept.store(pending.any(), Relaxed);
 }
 
 /// One global barrier that orders all that `a` and `b` order, if D3D12

@@ -346,6 +346,14 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     Some(bytes.map(|b| b >> 20))
 }
 
+/// The shader heap this program's own NVIDIA profile sets, in MiB; `None`
+/// with no NVIDIA driver or at the driver's default (512 MiB). Read-only,
+/// as [`query_heap_mb`].
+pub fn own_heap_mb() -> Option<u32> {
+    let own = std::env::current_exe().ok()?.file_name()?.to_string_lossy().into_owned();
+    query_heap_mb(&own).flatten()
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");

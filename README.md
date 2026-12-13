@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão de teste 0.6.10" src="https://img.shields.io/badge/vers%C3%A3o%20de%20teste-0.6.10-107c10">
+  <img alt="Versão 0.6.11" src="https://img.shields.io/badge/vers%C3%A3o-0.6.11-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
@@ -85,11 +85,11 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 3. **Escolha o seu jogo.** Na primeira abertura o FAVELA procura o jogo sozinho; se não achar, use **Escolher a pasta eu mesmo**.
 4. **Instale a sua tabela BCPack** com o botão **Escolher o meu arquivo BCPack…** do lançador (veja [Como instalar a sua tabela BCPack](#tabela-bcpack)).
 5. **DLSS / FSR:** na aba **DLSS**, baixe as bibliotecas oficiais (NVIDIA ou AMD). Elas vêm dos repositórios oficiais, depois do seu clique, com a assinatura conferida.
-6. Escolha a **predefinição** (Baixo, Médio, Alto ou Ultra) e clique em **JOGAR**.
+6. Escolha a **predefinição** (Xbox 360, Mínimo · Xbox One, Baixo, Médio, Alto ou Ultra) e clique em **JOGAR**.
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
 
-**Versão de teste 0.6.10:** inclui o lançador e o motor FAVELA-26. Conforme as notas da versão, o instalador foi compilado, mas ainda não foi validado interativamente com o jogo; a atualização automática estável permanece na versão anterior. Consulte sempre as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.10).
+**Versão 0.6.11:** lançador 0.6.11 e motor FAVELA-28: −1,6 ms por quadro medido no jogo (cópias pela fila de cópia), abertura completa (a telinha cobre as duas levas de shaders), árvores corrigidas, ligações no alto-falante do DualSense e a distância de detalhe da predefinição mantida. Veja o que mudou e o que ainda não foi testado nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.11) e no [CHANGELOG](CHANGELOG.md).
 
 ### Como instalar a sua tabela BCPack
 
@@ -106,17 +106,18 @@ Se preferir fazer à mão: crie a pasta `%LOCALAPPDATA%\FAVELA\bcpack\` e copie 
 
 ### Primeira abertura
 
-Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos**; das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita.
+Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita.
 
 ## Recursos
 
 <a id="recursos"></a>
 
 - **Ray tracing nos RT Cores** da placa: as sombras do jogo traçadas em hardware.
-- **DLSS** (Qualidade, DLAA e outros modos), **geração de quadros 2x a 6x** (5x e 6x nas RTX 50), **Dinâmico (NVIDIA)** e **Dinâmico (FAVELA)** com alvo de FPS, **Reflex**.
+- **DLSS** (Qualidade, DLAA e outros modos), **Nativo** sem IA (o TAA do jogo em 100%), **Reflex 2** experimental, **geração de quadros 2x a 6x** (5x e 6x nas RTX 50), **Dinâmico (NVIDIA)** e **Dinâmico (FAVELA)** com alvo de FPS, **Reflex**.
 - **AMD:** **FSR 4** (RX 9000) e **FSR 3.1**, com geração de quadros, e **Anti-Lag 2**.
 - **HDR**, **tela cheia**, janela sem borda ou janela.
-- **Predefinições** Baixo, Médio, Alto e Ultra, com o gráfico do **Series X** ou do **Series S**.
+- **Predefinições** Xbox 360 e Mínimo · Xbox One (para PC fraco), Baixo, Médio, Alto e Ultra, com o gráfico do **Series X** ou do **Series S**; densidade de pedestres e de trânsito.
+- **Mecânicas** (F10): primeira pessoa, campo de visão, câmera do veículo ao centro e sem barras de cinema, tudo desligado por padrão.
 - **Controles:** DualSense com gatilhos adaptativos, luz, vibração HD e alto-falante (USB e Bluetooth); ícones de botão que **trocam sozinhos** entre PlayStation, Xbox e teclado; teclado e mouse como no PC.
 - **Menu F10** (ou **△ + ↑** no controle): opções do motor e **mods do modo história** (modo Deus, sem polícia, consertar carro, gerar veículo, teleporte e mais), com favoritos.
 - **Saves com foto e porcentagem**, pontos para voltar e **Desfazer**; saves protegidos contra quedas no meio do salvamento.

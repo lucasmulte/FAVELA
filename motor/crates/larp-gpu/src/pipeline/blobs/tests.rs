@@ -204,7 +204,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         ("blobs-pix", b"legacy PIX blob".as_slice()),
     ];
     for (folder, blob) in legacy_blobs {
-        write(&scratch.0.join(folder), PSO, blob, false);
+        write(&scratch.0.join(folder), PSO, blob, false, None);
     }
 
     let memory = Store::new(&scratch.0, Scope::NativeWindows(None));
@@ -270,7 +270,7 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 
     let incompatible = b"intact blob the test driver will reject";
-    write(a.entries.as_deref().unwrap(), PSO, incompatible, true);
+    write(a.entries.as_deref().unwrap(), PSO, incompatible, true, None);
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Rejected(incompatible), Call::Compiled]);
     await_persistence(&a, BLOB_A);
@@ -294,7 +294,7 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         (true, Some(build), "blobs-pix"),
     ] {
         let legacy = scratch.0.join(folder);
-        write(&legacy, PSO, BLOB_A, false);
+        write(&legacy, PSO, BLOB_A, false, None);
         let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d });
         assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
         assert!(driver.request(&store, BLOB_A, true));
@@ -302,4 +302,40 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.request(&store, BLOB_A, false);
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
+}
+
+/// From skuza-oss/vodka #1321 (borxR), GPL-3.0.
+#[test]
+fn cached_payload_borrows_the_original_storage() {
+    let data = b"driver bytes";
+    let mut entry = header(data).to_vec();
+    entry.extend_from_slice(data);
+    let original = entry[HEADER..].as_ptr();
+    let disk = CachedBlob::from_disk(entry).unwrap();
+    assert_eq!(disk.payload(), data);
+    assert_eq!(disk.payload().as_ptr(), original);
+
+    let queued = Arc::<[u8]>::from(data.as_slice());
+    let pending = CachedBlob::Pending(queued.clone());
+    assert_eq!(pending.payload().as_ptr(), queued.as_ptr());
+    drop(queued);
+    assert_eq!(pending.payload(), data);
+}
+
+/// From skuza-oss/vodka #1321 (borxR), GPL-3.0.
+#[test]
+fn disk_blob_rejects_invalid_entries_before_exposing_bytes() {
+    let mut entry = header(b"x").to_vec();
+    entry.push(b'x');
+    for len in 0..entry.len() {
+        assert!(CachedBlob::from_disk(entry[..len].to_vec()).is_none());
+    }
+    assert!(CachedBlob::from_disk(header(b"").to_vec()).is_none());
+    for offset in [0, 8, 16, HEADER] {
+        let mut damaged = entry.clone();
+        damaged[offset] ^= 1;
+        assert!(CachedBlob::from_disk(damaged).is_none());
+    }
+    entry.push(0);
+    assert!(CachedBlob::from_disk(entry).is_none());
 }

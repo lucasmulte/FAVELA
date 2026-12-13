@@ -19,7 +19,7 @@ larp-pipeline.workspace = true
 larp-shader.workspace = true
 egui.workspace = true
 png.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
@@ -40,12 +40,17 @@ cc = "1"
 
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }
+# Turns `test-shim` on for this crate's tests and for nothing else (larpcity/larp#3700).
+larp-gpu = { path = ".", features = ["test-shim"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
+# Test support only: compiles `d3d12ma/test_shim.cpp` (heaps on virtual blocks for
+# `texheap`'s tests). Turned on by the dev-dependency above; not for a build.
+test-shim = []
 
 [lints]
 workspace = true

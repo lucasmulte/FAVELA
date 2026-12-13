@@ -40,11 +40,13 @@ pub enum Icon {
     Mods,
     /// The pad's chord that opens the menu.
     Controle,
+    /// FAVELA: the gameplay mechanics (first person, field of view, ...).
+    Mechanics,
 }
 
 /// The icons' files, in [`Icon`]'s order. One the folder does not have is
 /// looked for under its stand-in's name ([`ICON_STAND_IN`]).
-const ICONS: [&str; 11] = [
+const ICONS: [&str; 12] = [
     "ic-upscaling-64.png",
     "ic-imagem-64.png",
     "ic-motores-64.png",
@@ -56,11 +58,13 @@ const ICONS: [&str; 11] = [
     "ic-medidores-64.png",
     "ic-trapacas-64.png",
     "ic-controle-64.png",
+    "ic-mecanicas-64.png",
 ];
 
 /// The kit's file drawn for an icon whose own file is not there: the
-/// Controle tab's has none yet in the launcher's kit.
-pub(crate) const ICON_STAND_IN: [(Icon, &str); 1] = [(Icon::Controle, "ic-medidores-64.png")];
+/// Controle and Mecânicas tabs' have none yet in the launcher's kit.
+pub(crate) const ICON_STAND_IN: [(Icon, &str); 2] =
+    [(Icon::Controle, "ic-medidores-64.png"), (Icon::Mechanics, "ic-motores-64.png")];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
@@ -424,6 +428,7 @@ pub(crate) mod tests {
             tabs: [
                 ("Mods", Icon::Mods),
                 ("Controle", Icon::Controle),
+                ("Mecânicas", Icon::Mechanics),
                 ("NVIDIA e DLSS", Icon::Upscaling),
                 ("Imagem", Icon::Image),
                 ("Luz e sombras", Icon::Light),
@@ -436,7 +441,7 @@ pub(crate) mod tests {
             ]
             .map(|(name, icon)| Tab { name: name.into(), icon })
             .into(),
-            tab: 2,
+            tab: 3,
             lines: (0..n).map(line).collect(),
             at,
             note: Some(("Reiniciar agora? F12 ou △ de novo confirma.".into(), Tone::Later)),

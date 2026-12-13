@@ -111,6 +111,8 @@ pub(crate) fn wake_address(addr: *const c_void) {
 /// bytes for the full duration of the call, and `size` must be one of the
 /// widths accepted by `WaitOnAddress` (1, 2, 4, or 8 bytes).
 pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
+    // A word a thread of the CPU waits on (`LARP_LIST_JOIN`).
+    crate::list::cpu_waits(addr as u64);
     if let Some(wait) = address_wait().wait {
         // SAFETY: the caller passes live equally sized values.
         unsafe { wait(addr, cmp, size, timeout_ms) != 0 }

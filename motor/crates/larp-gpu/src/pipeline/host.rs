@@ -150,6 +150,15 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// The render targets' count and formats and the depth format a graphics
+/// pipeline draws to ([`GraphicsState::target_set`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TargetSet {
+    count: u8,
+    formats: [i32; 8],
+    depth: i32,
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -158,6 +167,17 @@ impl GraphicsState {
     /// never get one asked for.
     pub(crate) fn takes_quad_mask(&self) -> bool {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
+    }
+
+    /// What it draws to: its render targets' count and formats and its depth
+    /// format (`LARP_QUAD_PREWARM=targets`, `super::make::listed`).
+    pub(crate) fn target_set(&self) -> TargetSet {
+        let count = self.targets.NumRenderTargets.min(8) as usize;
+        let mut formats = [0i32; 8];
+        for (to, from) in formats.iter_mut().zip(&self.targets.RTFormats[..count]) {
+            *to = from.0;
+        }
+        TargetSet { count: count as u8, formats, depth: self.depth_format.0 }
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -1344,6 +1364,30 @@ mod quad_mask_tests {
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(3);
         g.samples.Count = 1;
         g
+    }
+
+    #[test]
+    fn the_target_set_is_the_targets_in_use_and_the_depth_format() {
+        let two = || {
+            let mut g = eligible();
+            g.targets.NumRenderTargets = 2;
+            g.targets.RTFormats[0] = DXGI_FORMAT(28);
+            g.targets.RTFormats[1] = DXGI_FORMAT(10);
+            g
+        };
+        let a = two();
+        let mut b = two();
+        // A format past the count is no target.
+        b.targets.RTFormats[5] = DXGI_FORMAT(2);
+        assert_eq!(a.target_set(), b.target_set());
+        b.targets.RTFormats[1] = DXGI_FORMAT(24);
+        assert_ne!(a.target_set(), b.target_set());
+        let mut c = two();
+        c.depth_format = DXGI_FORMAT(40);
+        assert_ne!(a.target_set(), c.target_set());
+        let mut d = two();
+        d.targets.NumRenderTargets = 1;
+        assert_ne!(a.target_set(), d.target_set());
     }
 
     #[test]

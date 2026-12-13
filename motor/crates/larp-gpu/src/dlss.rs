@@ -37,6 +37,13 @@
 //! freed (the cascade shadows' shader instance, for one). Raised on the
 //! render thread at its frame's begin, the request is there at the first test.
 //!
+//! Native (a scale of 1.0, [`NATIVE`]) is three things: DLAA under DLSS,
+//! Native AA under FSR, and with neither (the upscaler off) the title's own
+//! temporal anti-aliasing at the output's size, by the scale its own
+//! upscaler is given in place of its 2/3 ([`own_scale_address`]), taken at
+//! the same frame reset. All three are Series X only: on a Series S native
+//! is answered as Quality ([`asked_scale`]).
+//!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
@@ -132,7 +139,112 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    u64::from(asked_scale().to_bits()) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+}
+
+/// A render-to-output ratio at or above this is native: DLAA under DLSS
+/// ([`perf_quality`]), Native AA under FSR (its render size is the
+/// output's), and with neither the title's own temporal anti-aliasing at
+/// the output's size ([`own_scale_address`]).
+pub const NATIVE: f32 = 0.98;
+
+/// Quality's part of the output size: what a native scale is answered with
+/// where the console cannot take it ([`asked_scale`]).
+const QUALITY: f32 = 2.0 / 3.0;
+
+/// Whether this run is a Series S (`crate::console`).
+fn series_s() -> bool {
+    crate::console::current() == crate::console::Console::SeriesS
+}
+
+/// Whether a native scale is asked for on a Series S, where it is answered
+/// as Quality ([`asked_scale`]).
+fn native_refused() -> bool {
+    f32::from_bits(ASKED_SCALE.load(Relaxed)) >= NATIVE && series_s()
+}
+
+/// The scale asked for, as the console can take it. The title asserts
+/// (`+0x2219650`) on a Series S rendering at the output's size, so there a
+/// native scale (DLAA, FSR Native AA, or the title's own at 100%) is
+/// answered as Quality, said once in the log and in the menu ([`status`]).
+/// (vodka 5fc8088, "Native / DLAA upscaler mode (Series X only)".)
+fn asked_scale() -> f32 {
+    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    if scale >= NATIVE && series_s() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "upscaler: native (DLAA, FSR Native AA, or the title's own at 100%) is not supported on a Series S, \
+                 where the title stops at a render of the output's size; Quality (0.667) is used instead"
+            );
+        }
+        return QUALITY;
+    }
+    scale
+}
+
+/// The title's own upscaler's scale (its method `title+0x28f1e70`, which
+/// stores 2/3 as an immediate): the part of the output size it renders at
+/// on a Series X, where its largest render size is the same.
+const TITLE_OWN_SCALE: f32 = 2.0 / 3.0;
+
+/// What the title's own upscaler renders at, an `f32`'s bits read by the
+/// title's code: `apps/larp` puts a stub in place of the store of
+/// [`TITLE_OWN_SCALE`] that stores this instead ([`own_scale_address`]).
+/// The title runs that method each time it asks for its render size (at
+/// its start and at every frame reset, right after [`resetting`]), and then
+/// makes its largest render size the larger of the scale and its device's
+/// floor (2/3 on a Series X), so the render targets follow.
+static OWN_SCALE: AtomicU32 = AtomicU32::new(0x3F2A_AAAB);
+
+/// The stub that stores [`OWN_SCALE`] is in place ([`own_scale_hooked`]).
+static OWN_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// The scale the title's own upscaler renders at for what is taken: the
+/// output's size (native, its own temporal anti-aliasing at 100%) where the
+/// title's own answers and a native scale is taken, else the title's 2/3.
+/// (A Series S never takes a native scale: [`asked_scale`].)
+fn own_scale_of(taken: u64) -> f32 {
+    if upscaler_of(taken) == OWN && f32::from_bits(taken as u32) >= NATIVE { 1.0 } else { TITLE_OWN_SCALE }
+}
+
+/// The address of the `f32` (as bits) the title's own upscaler renders at,
+/// for the stub `apps/larp` puts over the title's store of 2/3.
+pub fn own_scale_address() -> usize {
+    OWN_SCALE.as_ptr() as usize
+}
+
+/// The stub that gives the title's own upscaler [`OWN_SCALE`] is in place:
+/// native without DLSS or FSR can be taken (at the title's first question,
+/// which the pick's detour asks, and at every frame reset).
+pub fn own_scale_hooked() {
+    OWN_HOOKED.store(true, Relaxed);
+}
+
+/// What is asked is taken now, if the title has not asked yet: where
+/// neither the pick nor the frame reset is hooked (neither DLSS nor FSR
+/// can answer), the title's own upscaler is given its scale at the start
+/// this way, and only then.
+pub fn take_now() {
+    let _ = taken();
+}
+
+/// Whether the title's own upscaler renders at the output's size (native,
+/// its own temporal anti-aliasing) as the title was last told, or as asked
+/// before it was told anything.
+pub fn own_native() -> bool {
+    OWN_HOOKED.load(Relaxed)
+        && own_scale_of(match TAKEN.load(Relaxed) {
+            NOT_TAKEN => asked_for(),
+            taken => taken,
+        }) >= NATIVE
+}
+
+/// The upscaler that answers as asked now (the menu's choice as this run
+/// can take it): [`OWN`], [`DLSS`] or [`FSR`]. For the menu's names of the
+/// native mode (the title's own TAA, DLAA, or FSR Native AA).
+pub fn asked_kind() -> u32 {
+    asked_upscaler()
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -201,10 +313,17 @@ pub fn neural_rendering() -> bool {
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
 pub fn status() -> String {
-    if let Some(why) = NOT_USED.get() {
-        return larp_core::i18n::format("status.not_there", &[why]);
-    }
     let mut said = Vec::new();
+    if native_refused() {
+        said.push(larp_core::i18n::text("status.native_series_s").to_owned());
+    }
+    if let Some(why) = NOT_USED.get() {
+        said.push(larp_core::i18n::format("status.not_there", &[why]));
+        if own_native() {
+            said.push(larp_core::i18n::text("status.native_own_answers").to_owned());
+        }
+        return said.join(" ");
+    }
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
@@ -218,14 +337,28 @@ pub fn status() -> String {
             let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
             said.push(larp_core::i18n::text(key).to_owned());
         }
-        taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
-            FSR => said.push(match crate::fsr::version() {
-                Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
-                None => larp_core::i18n::text("status.fsr_answers").to_owned(),
-            }),
-            _ => {}
-        },
+        taken => {
+            let taken = if taken == NOT_TAKEN { asked_for() } else { taken };
+            let native = f32::from_bits(taken as u32) >= NATIVE;
+            match upscaler_of(taken) {
+                DLSS if native => said.push(larp_core::i18n::text("status.dlaa_answers").to_owned()),
+                DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
+                FSR => {
+                    said.push(match crate::fsr::version() {
+                        Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
+                        None => larp_core::i18n::text("status.fsr_answers").to_owned(),
+                    });
+                    if native {
+                        said.push(larp_core::i18n::text("status.fsr_native_aa").to_owned());
+                    }
+                }
+                _ if native && OWN_HOOKED.load(Relaxed) => {
+                    said.push(larp_core::i18n::text("status.native_own_answers").to_owned())
+                }
+                _ if native => said.push(larp_core::i18n::text("status.native_own_unhooked").to_owned()),
+                _ => said.push(larp_core::i18n::text("status.own_two_thirds").to_owned()),
+            }
+        }
     }
     said.join(" ")
 }
@@ -235,7 +368,10 @@ pub fn status() -> String {
 fn taken() -> u64 {
     let asked = asked_for();
     match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {
-        Ok(_) => asked,
+        Ok(_) => {
+            OWN_SCALE.store(own_scale_of(asked).to_bits(), Relaxed);
+            asked
+        }
         Err(taken) => taken,
     }
 }
@@ -284,10 +420,13 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    let own = own_scale_of(asked);
+    OWN_SCALE.store(own.to_bits(), Relaxed);
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
+            own_scale = if OWN_HOOKED.load(Relaxed) { own } else { TITLE_OWN_SCALE },
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     }
@@ -360,6 +499,42 @@ pub(crate) type CreateFeature =
 pub(crate) type EvaluateFeature =
     unsafe extern "C" fn(list: *mut c_void, handle: *const c_void, params: *const Params, progress: *const c_void) -> u32;
 pub(crate) type ReleaseFeature = unsafe extern "C" fn(handle: *mut c_void) -> u32;
+/// `NVSDK_NGX_UpdateFeature`: asks NVIDIA's update service for a feature's
+/// newest model (`nvsdk_ngx.h`; the application named as at init).
+type UpdateFeature = unsafe extern "C" fn(application: *const ApplicationId, feature: i32) -> u32;
+
+/// `NVSDK_NGX_ProjectIdDescription`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProjectId {
+    project: *const u8,
+    engine: i32,
+    engine_version: *const u8,
+}
+
+/// `NVSDK_NGX_Application_Identifier`'s union.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union ApplicationIdOf {
+    project: ProjectId,
+    /// The other member (an identifier NVIDIA hands out), for the size.
+    #[allow(dead_code)]
+    application: u64,
+}
+
+/// `NVSDK_NGX_Application_Identifier`.
+#[repr(C)]
+struct ApplicationId {
+    kind: i32,
+    of: ApplicationIdOf,
+}
+
+/// `NVSDK_NGX_Application_Identifier_Type_Project_Id`.
+const APPLICATION_BY_PROJECT: i32 = 1;
+/// A project identifier of ours (GUID form), engine "custom": the one NGX's
+/// init and its update requests name.
+const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
+const ENGINE_VERSION: &std::ffi::CStr = c"1.0";
 type LogCallback = unsafe extern "C" fn(message: *const u8, level: u32, feature: i32);
 
 /// `NVSDK_NGX_FeatureCommonInfo`.
@@ -507,6 +682,8 @@ pub(crate) struct Ngx {
     pub(crate) create: CreateFeature,
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
+    /// `NVSDK_NGX_UpdateFeature`, where the core has it.
+    update: Option<UpdateFeature>,
     pub(crate) layout: Layout,
     preset: u32,
     negate_jitter: bool,
@@ -652,6 +829,9 @@ pub fn prepare() -> Result<String, String> {
     let create = export(module, c"NVSDK_NGX_D3D12_CreateFeature")?;
     let evaluate = export(module, c"NVSDK_NGX_D3D12_EvaluateFeature")?;
     let release = export(module, c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+    // FAVELA: only Frame Warp asks for an update (`crate::framewarp`); a
+    // core without the export leaves DLSS as it is.
+    let update = export(module, c"NVSDK_NGX_UpdateFeature").ok();
     // SAFETY: the core's exports, of these signatures (`nvsdk_ngx.h`).
     let (init, get_capability, allocate, destroy, create, evaluate, release): (
         InitProjectId,
@@ -676,9 +856,16 @@ pub fn prepare() -> Result<String, String> {
     // or one put together of the components' own (`crate::ngxfiles`).
     let picked = crate::ngxfiles::picked();
     let model = picked.folder.as_ref().map(|f| f.to_string_lossy().into_owned());
-    // Kept for the run: NGX may look in the folder after init returns.
+    // FAVELA: and the folder of Frame Warp's component, where it is checked
+    // NVIDIA's and in a folder NGX would not search (`crate::framewarp`).
+    let latewarp = crate::framewarp::ngx_folder().map(|f| f.to_string_lossy().into_owned());
+    // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model
+            .iter()
+            .chain(latewarp.iter())
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -691,15 +878,13 @@ pub fn prepare() -> Result<String, String> {
     }));
     // NGX writes its own files (logs) under this folder.
     let data = wide(&std::env::temp_dir().to_string_lossy());
-    // A project identifier of ours (GUID form), engine "custom".
-    const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
     // SAFETY: the export, with terminated strings, the live host device and
     // an information block that outlives the call.
     let result = unsafe {
         init(
             PROJECT.as_ptr().cast(),
             NGX_ENGINE_CUSTOM,
-            c"1.0".as_ptr().cast(),
+            ENGINE_VERSION.as_ptr().cast(),
             data.as_ptr(),
             host.device.as_raw(),
             NGX_VERSION_API,
@@ -741,17 +926,45 @@ pub fn prepare() -> Result<String, String> {
         create,
         evaluate,
         release,
+        // SAFETY: the export, of this signature (`nvsdk_ngx.h`).
+        update: update.map(|f| unsafe { std::mem::transmute::<usize, UpdateFeature>(f) }),
         layout,
         preset,
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}{}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
+        latewarp.as_deref().map(|f| format!(", Frame Warp's folder {f}")).unwrap_or_default(),
         preset_name(preset),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ) + &format!("; {}", picked.line))
+}
+
+/// FAVELA: asks NVIDIA's update service, through NGX, for `feature`'s newest
+/// model (`NVSDK_NGX_UpdateFeature`, the application named as at init). The
+/// driver fetches it in the background into its own models folder. Err: why
+/// it was not asked, or what NGX answered.
+pub(crate) fn update_feature(feature: i32) -> Result<(), String> {
+    let ngx = ngx().ok_or("NGX is not ready")?;
+    let update = ngx.update.ok_or("the NGX core has no NVSDK_NGX_UpdateFeature")?;
+    let application = ApplicationId {
+        kind: APPLICATION_BY_PROJECT,
+        of: ApplicationIdOf {
+            project: ProjectId {
+                project: PROJECT.as_ptr().cast(),
+                engine: NGX_ENGINE_CUSTOM,
+                engine_version: ENGINE_VERSION.as_ptr().cast(),
+            },
+        },
+    };
+    let result = {
+        let _held = lock();
+        // SAFETY: the export, with an identifier whose strings are static.
+        unsafe { update(&application, feature) }
+    };
+    if succeeded(result) { Ok(()) } else { Err(format!("NVSDK_NGX_UpdateFeature returned {result:#x}")) }
 }
 
 /// The title's mode pick went through the detour: `picked` is what the
@@ -1126,7 +1339,7 @@ fn once_failed(what: &str, result: u32) {
 /// ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
-        r if r >= 0.98 => 5,  // DLAA
+        r if r >= NATIVE => 5, // DLAA
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)
@@ -1628,6 +1841,59 @@ mod sanitize_tests {
         assert_eq!(sanitize_fsr_mv_scale([f32::NAN, f32::NEG_INFINITY]), [1.0, 1.0]);
         let (pre, ms) = sanitize_scalars(1e-30, 1e30);
         assert_eq!((pre.to_bits(), ms.to_bits()), (1e-30f32.to_bits(), 1e30f32.to_bits()));
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use crate::console::{self, Console};
+
+    fn own(scale: f32, upscaler: u32) -> f32 {
+        own_scale_of(u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT)
+    }
+
+    /// FAVELA 12/12: native without DLSS or FSR is the title's own upscaler
+    /// at the output's size; any other mode, or native under DLSS (DLAA) or
+    /// FSR (Native AA), leaves the title's own at its 2/3, the very value its
+    /// code stores (so the stub changes nothing until native is asked).
+    #[test]
+    fn native_is_the_titles_own_at_full_size_only_without_dlss_or_fsr() {
+        assert_eq!(own(1.0, OWN), 1.0);
+        assert_eq!(own(NATIVE, OWN), 1.0);
+        for scale in [0.85, 2.0 / 3.0, 0.5, 1.0 / 3.0] {
+            assert_eq!(own(scale as f32, OWN), TITLE_OWN_SCALE, "{scale}");
+        }
+        assert_eq!(own(1.0, DLSS), TITLE_OWN_SCALE);
+        assert_eq!(own(1.0, FSR), TITLE_OWN_SCALE);
+        // (the title's immediate, `larp_game::hooks::OWN_SCALE_STORE`'s last four bytes)
+        assert_eq!(TITLE_OWN_SCALE.to_bits(), 0x3F2A_AAAB);
+        assert_eq!(TITLE_OWN_SCALE.to_le_bytes(), [0xAB, 0xAA, 0x2A, 0x3F]);
+        assert_eq!(perf_quality(1.0), 5, "DLAA");
+        assert_eq!(perf_quality(2.0 / 3.0), 2, "Quality");
+    }
+
+    /// The title asserts at a render of the output's size on a Series S:
+    /// native is answered there as Quality, and the menu says why.
+    #[test]
+    fn a_series_s_takes_quality_for_native() {
+        let (was_console, was_scale) = (console::current(), ASKED_SCALE.load(Relaxed));
+        ask_scale(1.0);
+        console::set(Console::SeriesS);
+        assert_eq!(asked_scale(), QUALITY);
+        assert!(native_refused());
+        assert!(own_scale_of(asked_for() & !(u64::from(u32::MAX) << UPSCALER_SHIFT)) < NATIVE);
+        assert!(status().contains(larp_core::i18n::text("status.native_series_s")));
+        console::set(Console::SeriesX);
+        assert_eq!(asked_scale(), 1.0);
+        assert!(!native_refused());
+        // (a mode below native is the same on both)
+        ask_scale(0.5);
+        console::set(Console::SeriesS);
+        assert_eq!(asked_scale(), 0.5);
+        assert!(!native_refused());
+        console::set(was_console);
+        ASKED_SCALE.store(was_scale, Relaxed);
     }
 }
 

@@ -627,6 +627,13 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// Whether the quad mask variant of a title pipeline's host pipeline was
+/// queued and cannot be made: [`quad_pipeline`] answers `None` for good, not
+/// only while a worker makes it.
+pub(crate) fn quad_cannot_be_made(this: This) -> bool {
+    !this.is_null() && pipeline(this).quad.get().is_some_and(|q| make::cannot_be_made(q))
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
@@ -1015,6 +1022,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use created::configure_shader_heap;
 
 /// While the loading screen is in front (`on`), the pipeline workers leave
 /// `cores` of the fastest cores to the rest of the PC; off, they have every
@@ -1051,6 +1059,7 @@ pub fn wait_until_all_made() {
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
     make::render_phases_hooked();
+    crate::prep::hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
@@ -1168,4 +1177,36 @@ mod stream_tests {
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
+}
+
+/// FAVELA: called in the detour of the title's render phases, before the
+/// title creates them (`crate::prep::phases_begin`): on a first opening
+/// the screen of the second part comes up now.
+pub fn phases_begin() {
+    crate::prep::phases_begin();
+}
+
+/// FAVELA: the title is ending (`larp-hle`'s lifecycle, `end_title`):
+/// nothing waits for the preparation any more (`crate::prep`).
+pub fn ending_begins() {
+    crate::prep::ending_begins();
+}
+
+/// The detour of the render phases is called (`crate::prep::phases_begin`):
+/// the second part's count begins, and parked workers come back
+/// (`make::phases_began`).
+pub(crate) fn phases_began() {
+    make::phases_began();
+}
+
+/// The folder the pipelines and their lists are kept in, if any
+/// (`blobs::dir`), for `crate::prep`'s journal.
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
+/// The name of this card's and driver's folder of blobs, if they are kept
+/// on disk (`blobs::entries`), for `crate::prep`'s journal.
+pub(crate) fn blob_folder() -> Option<String> {
+    blobs::entries().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
 }

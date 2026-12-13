@@ -165,6 +165,12 @@ pub(super) fn bt_config() -> &'static BtConfig {
     CONFIG.get_or_init(|| BtConfig::from_vars(|k| std::env::var(k).ok()))
 }
 
+/// FAVELA: whether a Bluetooth variable asks for anything: then a DualSense
+/// SDL owns on Bluetooth gets a stream too (`super::super::sdl`).
+pub(in super::super) fn wanted() -> bool {
+    bt_config().any()
+}
+
 /// `LARP_DS_BT_HAPTICS=1`: a DualSense on Bluetooth gets the title's
 /// haptics as HD haptics, so its reader sets the rumble emulation bits only
 /// while a motor runs (as with `LARP_DS_HAPTICS` on USB).

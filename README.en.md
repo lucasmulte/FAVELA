@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Bring your own game" src="https://img.shields.io/badge/bring%20your%20own-game-f0a060">
   <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue">
-  <img alt="Version 0.6.9" src="https://img.shields.io/badge/version-0.6.9-107c10">
+  <img alt="Version 0.6.11" src="https://img.shields.io/badge/version-0.6.11-107c10">
 </p>
 
 <p align="center"><a href="README.md">Português</a> · <b>English</b> · <a href="#install">Install</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="#privacy">Privacy</a> · <a href="CREDITOS.md">Credits</a></p>
@@ -49,11 +49,13 @@
 3. **Pick your game** (FAVELA looks for it by itself on first start).
 4. **Install your BCPack table** with the launcher's **Choose my BCPack file…** button (see [How to install your BCPack table](#bcpack-table)).
 5. **DLSS / FSR:** in the **DLSS** tab, download the official libraries (NVIDIA or AMD), signature-checked.
-6. Choose a **preset** (Low, Medium, High or Ultra) and press **PLAY**.
+6. Choose a **preset** (Xbox 360, Minimum · Xbox One, Low, Medium, High or Ultra) and press **PLAY**.
 
 **Updates:** when a new version comes out, the launcher tells you and updates with **one click**.
 
-On first start a small screen **prepares the shaders** for a few minutes; later starts are much faster.
+On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster.
+
+**Version 0.6.11:** launcher 0.6.11 and engine FAVELA-28: −1.6 ms a frame measured in game (copies on the copy queue), full opening (the screen covers both shader batches), trees fixed, phone calls on the DualSense speaker and the preset's detail distance kept. See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.11) and the [CHANGELOG](CHANGELOG.md).
 
 ### How to install your BCPack table
 
@@ -74,7 +76,8 @@ To do it by hand instead: create the folder `%LOCALAPPDATA%\FAVELA\bcpack\` and 
 
 - **Ray tracing on the RT Cores**; **DLSS** (Quality, DLAA and more), **frame generation 2x–6x** (5x/6x on RTX 50), **dynamic (NVIDIA)** and **dynamic (FAVELA)** with an FPS target, **Reflex**.
 - **AMD:** **FSR 4** (RX 9000) and **FSR 3.1** with frame generation, **Anti-Lag 2**.
-- **HDR**, **full screen**, borderless or windowed; **presets** Low/Medium/High/Ultra with the **Series X** or **Series S** look.
+- **HDR**, **full screen**, borderless or windowed; **presets** Xbox 360 and Minimum · Xbox One (for weak PCs), Low/Medium/High/Ultra with the **Series X** or **Series S** look; crowd and traffic density.
+- **Mechanics** (F10): first person, field of view, vehicle camera auto-center and no cinema bars, all off by default; **Native** without AI (the game's TAA at 100%) apart from DLAA; **Reflex 2** experimental.
 - **Controls:** DualSense with adaptive triggers, light bar, HD haptics and speaker (USB and Bluetooth); button prompts that **switch by themselves** between PlayStation, Xbox and keyboard; PC-style keyboard and mouse.
 - **F10 menu** (or **△ + ↑** on the pad): engine options and **story-mode mods**, with favourites.
 - **Saves with photo and percentage**, restore points and **Undo**; saves protected against crashes mid-save; **photo mode** gallery; achievements; file mods; a safe **Exit game** in the game's own menu.

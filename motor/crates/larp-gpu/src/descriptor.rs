@@ -595,6 +595,10 @@ struct Views {
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// One bit an entry: an entry of [`Views::ownerless`] asked for again
+    /// since it was queued or last passed over ([`Views::entry_kept`]).
+    /// Port of larpcity/larp#3438 (BeegSchmooze), GPL-3.0.
+    asked_again: Vec<u64>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -606,6 +610,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -897,6 +902,21 @@ fn ownerless_cap() -> usize {
     })
 }
 
+/// Whether an entry of [`Views::ownerless`] the title asks for again gets a
+/// second chance past the cap ([`Views::entry_kept`]): `LARP_VIEW_SECOND_CHANCE`,
+/// on unless `0`/`off`/`false`/`no`, read once. Off, the oldest goes by
+/// creation alone, as before. Port of larpcity/larp#3438 (BeegSchmooze), GPL-3.0.
+fn second_chance() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = crate::cardmem::switch_on(std::env::var("LARP_VIEW_SECOND_CHANCE").ok().as_deref());
+        if !on {
+            tracing::info!("views' table: entries without a resource go by creation alone (LARP_VIEW_SECOND_CHANCE=0)");
+        }
+        on
+    });
+    *ON
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -920,22 +940,56 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_cap())
+        self.entry_kept(view, ownerless_cap(), second_chance())
     }
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
     /// without a resource (0: all).
-    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+    ///
+    /// Past the cap the oldest entry goes, unless (with `chance`) the title
+    /// asked for its view again since it was queued: that one is queued
+    /// again (a second chance, CLOCK) and the next oldest is looked at.
+    /// Evicting by creation alone dropped a view the title was still using,
+    /// as on a drive back into an area seen before, whose slots then read
+    /// as no view (low mips). The cap, and so the memory, stay as they
+    /// were; each entry is passed over at most once for each time it is
+    /// asked for again. Port of larpcity/larp#3438 (BeegSchmooze), GPL-3.0.
+    fn entry_kept(&mut self, view: View, cap: usize, chance: bool) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
         let fresh = !self.index.contains_key(&view);
         let words = self.entry_made(view);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+        if !ownerless {
+            return words;
+        }
+        let i = words[0] as usize;
+        let bit = 1u64 << (i % 64);
+        if !fresh {
+            if cap != 0 && chance {
+                if self.asked_again.len() <= i / 64 {
+                    self.asked_again.resize(i / 64 + 1, 0);
+                }
+                self.asked_again[i / 64] |= bit;
+            }
+            return words;
+        }
+        // A freed entry made again for another view starts without a chance.
+        if let Some(word) = self.asked_again.get_mut(i / 64) {
+            *word &= !bit;
+        }
+        // Room is made before the new entry is queued, so it is never the
+        // one passed over to.
+        while cap != 0 && self.ownerless.len() >= cap {
+            let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
+            let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+            let current = self.list.get(i as usize).is_some_and(|&(_, g)| g == generation);
+            if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
+                self.asked_again[word] &= !bit;
+                self.ownerless.push_back((i, generation));
+            } else {
                 self.free_ownerless(i, generation);
             }
         }
+        self.ownerless.push_back((words[0], words[1]));
         words
     }
 
@@ -1041,6 +1095,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
+            + views.asked_again.capacity() as u64 * 8
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
             + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
@@ -1432,9 +1487,22 @@ pub(crate) fn records_line(frames: f64) {
 static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+/// Entries [`ENDED`] keeps ([`ended_cap`]): after more releases than this
+/// between two asks, the asker is told that it does not have them all, and
+/// the pass looks at every buffer slot of the heap. A streaming burst
+/// (aiming: 14,000-16,000 streamed buffers made a frame, 34,000-42,000
+/// views) can end more than 16,384 when the title lets the buffers it
+/// streamed before go. 262,144 holds such a frame several times over; at
+/// 16 bytes an entry the log holds 4 MiB once full.
+/// Port of larpcity/larp#4910 (s3lverd), GPL-3.0.
+const ENDED_LOG: usize = 1 << 18;
+/// The log's size before larpcity/larp#4910 (`LARP_LONG_VIEW_LOGS=0`).
+const ENDED_LOG_SHORT: usize = 1 << 14;
+
+/// The entries [`ENDED`] keeps ([`stage::long_logs`]).
+fn ended_cap() -> usize {
+    if stage::long_logs() { ENDED_LOG } else { ENDED_LOG_SHORT }
+}
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1448,11 +1516,24 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
-        return None;
+    ended_from(&ENDED.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
+}
+
+/// [`ended_in`] of `log`, newest first: the counts are contiguous from the
+/// front (given under the log's lock in [`forget`]), so the window is found
+/// by its place ([`stage::counted`]). From larpcity/larp#4910 (s3lverd),
+/// GPL-3.0.
+fn ended_from(log: &std::collections::VecDeque<(u64, u32)>, after: u64, upto: u64) -> Option<Vec<u32>> {
+    let places = stage::counted(log, |e| e.0, after, upto)?;
+    Some(log.range(places).rev().map(|e| e.1).collect())
+}
+
+/// Adds `ended` (count after it, entry) to `log`, which keeps the last `cap`.
+fn log_ended(log: &mut std::collections::VecDeque<(u64, u32)>, ended: (u64, u32), cap: usize) {
+    while log.len() >= cap.max(1) {
+        log.pop_front();
     }
-    Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    log.push_back(ended);
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of
@@ -1492,11 +1573,9 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
         // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        let count = ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        log_ended(&mut ended, (count, i), ended_cap());
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
@@ -1975,7 +2054,169 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{ENDED_LOG, ENDED_LOG_SHORT, View, Views, ended_from, log_ended, normalize_placed_desc, shape_of};
+
+    /// A frame of a streaming burst ends more entries than the old log's
+    /// 16,384: the next pass still hears of every one, and the oldest go
+    /// once the log is full. From larpcity/larp#4910 (s3lverd), GPL-3.0,
+    /// adapted (the cap is a parameter here).
+    #[test]
+    fn ended_log_keeps_a_burst_and_says_when_it_lost_some() {
+        let mut log = std::collections::VecDeque::new();
+        let burst = 3 * (1u64 << 14);
+        for count in 1..=burst {
+            log_ended(&mut log, (count, count as u32), ENDED_LOG);
+        }
+        let all = ended_from(&log, 0, burst).expect("the whole burst is kept");
+        assert_eq!(all.len() as u64, burst);
+        assert_eq!((all[0], all[all.len() - 1]), (burst as u32, 1));
+        assert_eq!(ended_from(&log, burst - 2, burst - 1), Some(vec![(burst - 1) as u32]));
+        let full = ENDED_LOG as u64 + 10;
+        for count in burst + 1..=full {
+            log_ended(&mut log, (count, count as u32), ENDED_LOG);
+        }
+        assert_eq!(log.len(), ENDED_LOG);
+        assert_eq!(ended_from(&log, 9, full), None);
+        assert_eq!(ended_from(&log, 10, full).map(|v| v.len()), Some(ENDED_LOG));
+        assert_eq!(ended_from(&log, 10, 11), Some(vec![11]));
+        assert_eq!(ended_from(&log, 12, 15), Some(vec![15, 14, 13]));
+        let wrap = ENDED_LOG as u64;
+        assert_eq!(
+            ended_from(&log, wrap - 2, wrap + 2),
+            Some(vec![(wrap + 2) as u32, (wrap + 1) as u32, wrap as u32, (wrap - 1) as u32])
+        );
+        assert_eq!(ended_from(&log, full, full + 5), Some(Vec::new()));
+        assert_eq!(ended_from(&log, 15, 12), Some(Vec::new()));
+        assert_eq!(ended_from(&std::collections::VecDeque::new(), 0, 1), None);
+    }
+
+    /// `LARP_LONG_VIEW_LOGS=0`: 16,384 kept, and the burst is told as lost.
+    #[test]
+    fn the_short_ended_log_loses_a_burst_as_before() {
+        let mut log = std::collections::VecDeque::new();
+        let burst = 3 * (1u64 << 14);
+        for count in 1..=burst {
+            log_ended(&mut log, (count, count as u32), ENDED_LOG_SHORT);
+        }
+        assert_eq!(log.len(), ENDED_LOG_SHORT);
+        assert_eq!(ended_from(&log, 0, burst), None);
+        let last = burst - ENDED_LOG_SHORT as u64;
+        assert_eq!(ended_from(&log, last, burst).map(|v| v.len()), Some(ENDED_LOG_SHORT));
+    }
+
+    // Second chance for views without a resource: from larpcity/larp#3438
+    // (BeegSchmooze), GPL-3.0, adapted (the switch is a parameter here).
+    fn views() -> Views {
+        Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            asked_again: Vec::new(),
+            shapes: 0,
+        }
+    }
+
+    /// A view with no resource, told apart by `n`.
+    fn ownerless(n: u64) -> View {
+        View::Constant(0x1_0000 + n * 256, 256)
+    }
+
+    fn kept(views: &Views, n: u64) -> bool {
+        views.index.contains_key(&ownerless(n))
+    }
+
+    #[test]
+    fn unlimited_hits_do_not_allocate_second_chance_bits() {
+        let mut v = views();
+        for n in 0..130 {
+            let words = v.entry_kept(ownerless(n), 0, true);
+            assert_eq!(v.entry_kept(ownerless(n), 0, true), words);
+        }
+        assert_eq!(v.ownerless.len(), 130);
+        assert_eq!(v.asked_again.capacity(), 0);
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_view_not_asked_for_again_goes() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4, true);
+        }
+        // View 0 is asked for again (the title came back to it); then a
+        // fifth is made: view 1, the oldest not asked for again, goes.
+        v.entry_kept(ownerless(0), 4, true);
+        v.entry_kept(ownerless(4), 4, true);
+        assert!(kept(&v, 0), "a view asked for again keeps its entry");
+        assert!(!kept(&v, 1));
+        assert!((2..5).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    /// LARP_VIEW_SECOND_CHANCE=0: by creation alone, as before the port.
+    #[test]
+    fn without_the_second_chance_the_oldest_goes_by_creation() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4, false);
+        }
+        v.entry_kept(ownerless(0), 4, false);
+        v.entry_kept(ownerless(4), 4, false);
+        assert!(!kept(&v, 0));
+        assert!((1..5).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+        assert!(v.asked_again.iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn a_second_chance_is_used_up_when_not_asked_for_again() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4, true);
+        }
+        v.entry_kept(ownerless(0), 4, true);
+        // Four new views: view 0 is passed over once, then goes in its turn.
+        for n in 4..8 {
+            v.entry_kept(ownerless(n), 4, true);
+        }
+        assert!(!kept(&v, 0));
+        assert!((4..8).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn every_view_asked_for_again_still_keeps_the_cap() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4, true);
+        }
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4, true);
+        }
+        v.entry_kept(ownerless(4), 4, true);
+        assert_eq!(v.ownerless.len(), 4);
+        assert_eq!((0..5).filter(|&n| kept(&v, n)).count(), 4);
+        // All were passed over once; the oldest of them went.
+        assert!(!kept(&v, 0) && kept(&v, 4));
+    }
+
+    #[test]
+    fn a_freed_entry_made_again_for_another_view_starts_without_a_chance() {
+        let mut v = views();
+        for n in 0..2 {
+            v.entry_kept(ownerless(n), 2, true);
+        }
+        v.entry_kept(ownerless(1), 2, true);
+        // View 0 goes; its entry is made again for view 2.
+        v.entry_kept(ownerless(2), 2, true);
+        assert!(!kept(&v, 0));
+        let [i, _] = v.entry_kept(ownerless(3), 2, true);
+        // View 1 had a chance (passed over), view 2 had none: view 2 went
+        // now, and view 3 took its freed entry.
+        assert!(kept(&v, 1) && !kept(&v, 2) && kept(&v, 3));
+        assert_eq!(v.list[i as usize].0, ownerless(3));
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

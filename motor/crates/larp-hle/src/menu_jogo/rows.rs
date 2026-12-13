@@ -8,6 +8,13 @@
 //! choosers after the first (`super::lists`, which made them with the host's
 //! row), even with this switch off, or gives them back to the title's pool.
 //!
+//! `LARP_MENU_JOGO_1P` (on unless `0`; 12/12/2026): the row "Primeira pessoa"
+//! (the option `first_person`, `crate::firstperson`, off by default) under the
+//! heading of ours, above "Sair do jogo", shown the same way as the exit's row
+//! (also with `LARP_MENU_JOGO_ROWS` not given). The row is the option: on
+//! means the title's first-person view is in use (its own prompt switches the
+//! view for the session only and leaves the row as it is).
+//!
 //! `LARP_MENU_JOGO_SAIR` (on unless `0`; 10/12/2026): a row "Sair do jogo"
 //! last under the heading of ours, with either mode above and also alone
 //! when `LARP_MENU_JOGO_ROWS` is not given (it then turns the texts and this
@@ -212,8 +219,9 @@ impl RowDef {
 pub(super) const CONSOLE_NAME: &str = "console_menu";
 
 /// The rows, in the order shown (but for the console's and the restart's,
-/// [`leads`]). The first alone is step 4; the exit is last, and the one row
-/// with `LARP_MENU_JOGO_ROWS` not given.
+/// [`leads`]). The first alone is step 4; the exit is last, and with the
+/// first-person view's right above it the rows shown with
+/// `LARP_MENU_JOGO_ROWS` not given.
 const ROWS: &[RowDef] = &[
     // (On is the small counter: the whole panel is F9's alone, for the session.)
     RowDef { does: Does::Set("fps_counter"), on: "small", off: "off", name: "fps_counter" },
@@ -222,10 +230,14 @@ const ROWS: &[RowDef] = &[
     RowDef { does: Does::Set("ambient_light"), on: "default", off: "off", name: "ambient_light" },
     RowDef { does: Does::Set("console"), on: "series-s", off: "series-x", name: CONSOLE_NAME },
     RowDef { does: Does::Restart, on: "", off: "", name: "restart" },
+    // (FAVELA, 12/12: the title's own first-person view, off by default.)
+    RowDef { does: Does::Set(larp_game::settings::FIRST_PERSON_KEY), on: "on", off: "off", name: "first_person" },
     RowDef { does: Does::Exit, on: "", off: "", name: "exit" },
 ];
 /// Which of [`ROWS`] is the exit's.
 const EXIT_ROW: usize = ROWS.len() - 1;
+/// Which of [`ROWS`] is the first-person view's.
+const FIRST_PERSON_ROW: usize = ROWS.len() - 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Mode {
@@ -258,14 +270,25 @@ fn exit_row() -> bool {
     *EXIT.get_or_init(|| exit_of(std::env::var("LARP_MENU_JOGO_SAIR").ok().as_deref()))
 }
 
+/// `LARP_MENU_JOGO_1P`: the first-person view's row is shown unless it is `0`.
+fn first_person_row() -> bool {
+    static FIRST_PERSON: OnceLock<bool> = OnceLock::new();
+    *FIRST_PERSON.get_or_init(|| exit_of(std::env::var("LARP_MENU_JOGO_1P").ok().as_deref()))
+}
+
 /// The rows of [`ROWS`] shown (by their place in it), in order: those of
-/// `mode`, the exit's always last if `exit`; but for the exit, never twice.
-fn shown_of(mode: Option<Mode>, exit: bool) -> Vec<usize> {
+/// `mode`, the first-person view's if `first_person` (whatever the mode, and
+/// in no mode if not), the exit's always last if `exit`; none twice.
+fn shown_of(mode: Option<Mode>, first_person: bool, exit: bool) -> Vec<usize> {
     let mut rows: Vec<usize> = match mode {
         None => Vec::new(),
         Some(Mode::One) => vec![0],
         Some(Mode::All) => (0..EXIT_ROW).collect(),
     };
+    rows.retain(|r| first_person || *r != FIRST_PERSON_ROW);
+    if first_person && !rows.contains(&FIRST_PERSON_ROW) {
+        rows.push(FIRST_PERSON_ROW);
+    }
     if exit {
         rows.push(EXIT_ROW);
     }
@@ -275,7 +298,7 @@ fn shown_of(mode: Option<Mode>, exit: bool) -> Vec<usize> {
 /// The rows of this run.
 fn shown() -> &'static [usize] {
     static SHOWN: OnceLock<Vec<usize>> = OnceLock::new();
-    SHOWN.get_or_init(|| shown_of(mode(), exit_row()))
+    SHOWN.get_or_init(|| shown_of(mode(), first_person_row(), exit_row()))
 }
 
 /// Whether any row of ours is to be put (the texts wait for this too).
@@ -705,7 +728,8 @@ unsafe extern "C" fn built(regs: *mut Regs) {
             exit_row = exit_put,
             saves_idle = crate::modules::xgamesave::idle(),
             page = format_args!("{:#010x}", super::tab::page()),
-            "menu rows: our page was made with rows of ours (a row is never freed: see the module; chosen: choosers' copies put before them; exit_row: \"Sair do jogo\" is last among them)"
+            hidden = super::tab::hidden(),
+            "menu rows: our page was made with rows of ours (a row is never freed: see the module; chosen: choosers' copies put before them; exit_row: \"Sair do jogo\" is last among them; hidden: the title's rows left out of the Graphics page so far)"
         );
     }
 }
@@ -733,7 +757,7 @@ pub(super) unsafe fn install(base: usize) {
     // (The choosers after the first are put in here too.)
     let mode = mode();
     if !active() && !super::lists::copies_asked() {
-        tracing::info!("menu rows: none (LARP_MENU_JOGO_ROWS not given, LARP_MENU_JOGO_SAIR=0, no copies of choosers): the title's menu is left as it is");
+        tracing::info!("menu rows: none (LARP_MENU_JOGO_ROWS not given, LARP_MENU_JOGO_1P=0, LARP_MENU_JOGO_SAIR=0, no copies of choosers): the title's menu is left as it is");
         return;
     }
     if !super::text::wrapped() {
@@ -779,6 +803,7 @@ pub(super) unsafe fn install(base: usize) {
             mode = ?mode,
             rows = shown().len(),
             exit_row = shown().contains(&EXIT_ROW),
+            first_person_row = shown().contains(&FIRST_PERSON_ROW),
             side_tables = format_args!("{}+{}", side1.len(), side2.len()),
             page = format_args!("{:#010x}", super::tab::page()),
             "menu rows: the title's page (Display 0x8cb118f1, or our tab) gets rows of ours under a heading of ours (LARP_MENU_JOGO_ROWS; the choosers' copies, LARP_MENU_JOGO_LISTS; LARP_MENU_JOGO_SAIR, on unless 0: \"Sair do jogo\" last, Configurações > Tela or our tab > Motor FAVELA)"
@@ -866,8 +891,8 @@ mod tests {
         }
         assert_eq!(ROWS[0].key(), Some("fps_counter"), "step 4 is the FPS counter's row");
         assert_eq!((ROWS[0].on, ROWS[0].off), ("small", "off"), "on: the small counter, never the whole panel");
-        assert_eq!(shown_of(Some(Mode::One), false), vec![0]);
-        assert_eq!(shown_of(Some(Mode::All), true).len(), ROWS.len());
+        assert_eq!(shown_of(Some(Mode::One), false, false), vec![0]);
+        assert_eq!(shown_of(Some(Mode::All), true, true).len(), ROWS.len());
     }
 
     #[test]
@@ -888,15 +913,15 @@ mod tests {
         assert!(!exit_of(Some("0")));
         assert!(!exit_of(Some(" 0 ")));
         // Alone with no `LARP_MENU_JOGO_ROWS`; last with either mode.
-        assert_eq!(shown_of(None, true), vec![EXIT_ROW]);
-        assert_eq!(shown_of(Some(Mode::One), true), vec![0, EXIT_ROW]);
-        let all = shown_of(Some(Mode::All), true);
+        assert_eq!(shown_of(None, false, true), vec![EXIT_ROW]);
+        assert_eq!(shown_of(Some(Mode::One), false, true), vec![0, EXIT_ROW]);
+        let all = shown_of(Some(Mode::All), true, true);
         assert_eq!(all.last(), Some(&EXIT_ROW));
         assert_eq!(all.iter().filter(|r| **r == EXIT_ROW).count(), 1);
         assert_eq!(all, (0..ROWS.len()).collect::<Vec<_>>(), "every row, in order");
         // Turned off: nothing of ours with no mode, the rest as before.
-        assert!(shown_of(None, false).is_empty());
-        assert!(!shown_of(Some(Mode::All), false).contains(&EXIT_ROW));
+        assert!(shown_of(None, false, false).is_empty());
+        assert!(!shown_of(Some(Mode::All), true, false).contains(&EXIT_ROW));
         // The exit's row is the one that exits; no other does, and it is
         // no option and never the restart.
         assert_eq!(ROWS[EXIT_ROW].does, Does::Exit);
@@ -905,6 +930,28 @@ mod tests {
         assert_eq!(ROWS.iter().filter(|r| r.does == Does::Exit).count(), 1);
         assert_ne!(ROWS[EXIT_ROW].does, Does::Restart);
         assert!(!is_on(&ROWS[EXIT_ROW], Some("on")), "a trigger: never shown on");
+    }
+
+    #[test]
+    fn the_first_person_row_is_there_unless_turned_off_once_and_right_above_the_exit() {
+        let def = &ROWS[FIRST_PERSON_ROW];
+        assert_eq!(def.key(), Some(larp_game::settings::FIRST_PERSON_KEY));
+        assert_eq!((def.on, def.off, def.name), ("on", "off", "first_person"));
+        // The option is off by default: the row shows off with no settings.
+        assert!(!is_on(def, None));
+        assert!(!is_on(def, Some("off")));
+        assert!(is_on(def, Some("on")));
+        // Shown by default (`LARP_MENU_JOGO_1P` unset), with no mode, right above the exit.
+        assert_eq!(shown_of(None, true, true), vec![FIRST_PERSON_ROW, EXIT_ROW]);
+        assert_eq!(shown_of(None, true, false), vec![FIRST_PERSON_ROW]);
+        assert_eq!(shown_of(Some(Mode::One), true, true), vec![0, FIRST_PERSON_ROW, EXIT_ROW]);
+        let all = shown_of(Some(Mode::All), true, true);
+        assert_eq!(all.iter().filter(|r| **r == FIRST_PERSON_ROW).count(), 1);
+        // `LARP_MENU_JOGO_1P=0`: in no mode.
+        assert!(!shown_of(Some(Mode::All), false, true).contains(&FIRST_PERSON_ROW));
+        assert_eq!(shown_of(None, false, true), vec![EXIT_ROW]);
+        // No row leads it away from its place.
+        assert!(!leads(def));
     }
 
     #[test]

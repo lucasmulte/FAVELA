@@ -174,7 +174,11 @@ unsafe extern "system" fn lookup(table: *const u64, key: u32, empty_if_missing: 
     // SAFETY: as the title called it.
     let found = unsafe { original(table, key, empty_if_missing) };
     // SAFETY: the title's answer.
-    if !unsafe { missing(found) } {
+    let title = !unsafe { missing(found) };
+    if super::tab::names(key) {
+        super::tab::name_asked(key, title);
+    }
+    if title {
         if crate::pause_sair::texts_watched() {
             // SAFETY: the title's text, ending in a zero (not empty).
             unsafe { crate::pause_sair::text_seen(table as usize, key, empty_if_missing, found.cast()) };

@@ -839,8 +839,10 @@ pub(super) enum SpeakerRoute {
 /// and 0x80 (audio control), valid_flag1 0x80 (audio control 2), the
 /// speaker volume at +5, the audio control at +7 (output path in bits 4..5:
 /// 3 the speaker) and audio control 2 at +37 (the speaker's preamp gain,
-/// 3). The way back to the jack: audio control 0 alone.
-fn apply_route(r: &mut [u8], common: usize, route: SpeakerRoute) {
+/// 3). The way back to the jack: audio control 0 alone. FAVELA: also SDL's
+/// `DS5EffectsState_t`, which is that shared part (`common` 0), for a
+/// DualSense SDL owns (`super::sdl`).
+pub(super) fn apply_route(r: &mut [u8], common: usize, route: SpeakerRoute) {
     match route {
         SpeakerRoute::Speaker { volume, noise_cancel } => {
             r[common] |= 0x20 | 0x80;
@@ -966,8 +968,30 @@ pub(super) fn output_report(
 
 #[cfg(windows)]
 pub(super) use host::{
-    ending, hid_paths, pad_alive, pads, reader_writing, rumble, set_haptic_rumble, set_speaker_route, stop_rumble,
+    adopt, ending, forsake, hid_paths, output_len, pad_alive, pads, reader_writing, route_wanted, rumble,
+    set_haptic_rumble, set_speaker_route, stop_rumble,
 };
+
+/// FAVELA: whether a HID device path is a DualSense (or DualSense Edge) on
+/// Bluetooth: Sony's ids and the Bluetooth HID service in the path, as the
+/// pad readers tell it (`{00001124-...}`).
+pub(super) fn bluetooth_dualsense(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("{00001124-") && in_path(path) == Some(Sony::DualSense)
+}
+
+/// FAVELA: which of `candidates` (the HID paths of the DualSense pads on
+/// Bluetooth that no stream has yet) is the pad SDL just opened over
+/// Bluetooth: the one SDL names (`SDL_GetGamepadPath`, any case), else the
+/// only candidate there is; `None` when that cannot be told (none, or
+/// several and SDL names none of them).
+pub(super) fn pick_bluetooth_path(sdl: Option<&str>, candidates: &[String]) -> Option<usize> {
+    if let Some(named) = sdl.filter(|p| bluetooth_dualsense(p))
+        && let Some(at) = candidates.iter().position(|c| c.eq_ignore_ascii_case(named))
+    {
+        return Some(at);
+    }
+    (candidates.len() == 1).then_some(0)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1121,6 +1145,71 @@ mod host {
 
     /// The open pads, in the order they were found.
     static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
+
+    /// Connection ids, for the pads the readers open and those SDL owns
+    /// ([`adopt`]) alike.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    /// FAVELA: a DualSense SDL owns (`super::super::sdl`), on Bluetooth: no
+    /// reader of ours opens it, so the Bluetooth audio stream
+    /// (`haptics::bt`, which `scan` starts for a pad a reader has) would
+    /// never run for it. Listed here under a connection id of its own, it
+    /// gets one: [`pad_alive`] holds until [`forsake`], and the audio route
+    /// the stream asks for ([`set_speaker_route`], [`stop_rumble`]'s way
+    /// back to the jack) is read by the SDL thread ([`route_wanted`]) and
+    /// sent through SDL. It never reports (its state stays `None`, so
+    /// [`pads`] leaves it out) and its path is skipped by `scan`.
+    pub(in super::super) fn adopt(path: Vec<u16>) -> u64 {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        lock().push(Pad {
+            id,
+            path,
+            mac: None,
+            state: None,
+            rumble: (0, 0),
+            haptic_rumble: (0, 0),
+            route: None,
+        });
+        id
+    }
+
+    /// FAVELA: the DualSense SDL owned under connection `id` went: its
+    /// stream stops at its next cycle.
+    pub(in super::super) fn forsake(id: u64) {
+        lock().retain(|pad| pad.id != id);
+    }
+
+    /// FAVELA: the audio route connection `id` should have (for SDL to send).
+    pub(in super::super) fn route_wanted(id: u64) -> Option<SpeakerRoute> {
+        lock().iter().find(|pad| pad.id == id).and_then(|pad| pad.route)
+    }
+
+    /// FAVELA: the longest output report of the HID device at `path`, asked
+    /// without reading or writing it (the Bluetooth stream pads its writes
+    /// to it when the report's own length is refused).
+    pub(in super::super) fn output_len(path: &[u16]) -> Option<usize> {
+        let mut name = path.to_vec();
+        name.push(0);
+        // SAFETY: a terminated path; no access asked, only queries.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let output = Reports::for_device(handle).map(|r| r.output).filter(|&n| n > 0);
+        // SAFETY: opened above, nothing else has this handle.
+        unsafe { CloseHandle(handle) };
+        output
+    }
 
     fn lock() -> std::sync::MutexGuard<'static, Vec<Pad>> {
         PADS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1403,7 +1492,6 @@ mod host {
                 continue;
             }
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
-            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let id = {
                 let mut pads = lock();
                 let twin = mac.is_some() && pads.iter().any(|pad| pad.mac == mac);
@@ -1825,6 +1913,28 @@ mod tests {
         let headphones = r"\\?\hid#{0000111e-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0d58#a&2&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         assert_eq!(in_path(headphones), None);
         assert_eq!(in_path("no ids here"), None);
+    }
+
+    #[test]
+    fn an_sdl_dualsense_on_bluetooth_finds_its_hid_path() {
+        use super::{bluetooth_dualsense, pick_bluetooth_path};
+        let bt = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&1a2b&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let bt2 = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0df2#9&3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let usb = r"\\?\HID#VID_054C&PID_0CE6&MI_03#8&2f&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let ds4_bt = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#9&5e&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert!(bluetooth_dualsense(bt) && bluetooth_dualsense(bt2));
+        assert!(bluetooth_dualsense(&bt.to_ascii_uppercase()));
+        assert!(!bluetooth_dualsense(usb), "a DualSense on USB has its sound card");
+        assert!(!bluetooth_dualsense(ds4_bt), "no DualShock 4");
+        let both = vec![bt.to_owned(), bt2.to_owned()];
+        // SDL names it (any case): that one.
+        assert_eq!(pick_bluetooth_path(Some(&bt2.to_ascii_uppercase()), &both), Some(1));
+        // SDL names none, or another device: only a sole candidate is sure.
+        assert_eq!(pick_bluetooth_path(None, &both), None);
+        assert_eq!(pick_bluetooth_path(Some(usb), &both), None);
+        assert_eq!(pick_bluetooth_path(None, &both[..1]), Some(0));
+        assert_eq!(pick_bluetooth_path(Some("XInput#0"), &both[1..]), Some(0));
+        assert_eq!(pick_bluetooth_path(Some(bt), &[]), None);
     }
 
     use super::*;
