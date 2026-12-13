@@ -799,8 +799,19 @@ pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines
 /// The settings file's keys that are the F10 menu's own and no option of the
 /// title's: the pad's chord that opens it, and how long it is held (its
 /// Controle tab writes them, in their own section, `file::MENU_SECTION`), and
-/// the mods kept on top of the mods' tab.
-pub const MENU_KEYS: &[&str] = &[menu::CHORD_KEY, menu::HOLD_KEY, menu::FAVORITES_KEY];
+/// the mods kept on top of the mods' tab, the small window of mods' keys
+/// and the ping beside the fps counter (0.6.12 wrote these four and the
+/// ping but read them back as unknown keys, with a warning each).
+pub const MENU_KEYS: &[&str] = &[
+    menu::CHORD_KEY,
+    menu::HOLD_KEY,
+    menu::FAVORITES_KEY,
+    menu::WINDOW_KEY,
+    menu::WINDOW_SIDE,
+    menu::WINDOW_PAD,
+    menu::WINDOW_HOLD,
+    menu::PING_KEY,
+];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without

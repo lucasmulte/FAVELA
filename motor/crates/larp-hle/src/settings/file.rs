@@ -265,7 +265,11 @@ pub(super) fn default_text() -> String {
          mods_window_pad = default\n\
          \n\
          ; How long View or Menu is held alone, in milliseconds. Values: default (1000), 500, 1000, 1500.\n\
-         mods_window_hold = default\n",
+         mods_window_hold = default\n\
+         \n\
+         ; The ping beside the fps counter in an online session (the Rede tab's switch).\n\
+         ; Values: default (off), off, on. Takes effect at once.\n\
+         online_ping = default\n",
     );
     out
 }

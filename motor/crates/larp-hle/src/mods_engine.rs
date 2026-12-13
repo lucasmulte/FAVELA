@@ -534,6 +534,11 @@ fn carry_out() {
                 Order::Pick(i, value) => {
                     let key = MODS[i].key;
                     match pick(base, ped, key, value) {
+                        // (Handed to the script executor: its job says how it went.)
+                        Ok(()) if crate::mods_script::waits(key) => {
+                            println!("mods           {key}: under way ({value:#x}); the script executor says how it goes");
+                            mods::report(key, true, "under way");
+                        }
                         Ok(()) => {
                             println!("mods           {key}: done ({value:#x})");
                             mods::report(key, true, "done");
@@ -554,7 +559,16 @@ fn carry_out() {
             let done = set_or_do(base, ped, key, on, once);
             match done {
                 Ok(()) => {
-                    let said = if once { "done" } else if on { "on" } else { "off" };
+                    let said = if key == "become_original" && crate::mods_script::waits("become") {
+                        // (Handed to the script executor, as `become` is.)
+                        "under way"
+                    } else if once {
+                        "done"
+                    } else if on {
+                        "on"
+                    } else {
+                        "off"
+                    };
                     println!("mods           {key}: {said}");
                     mods::report(key, true, said);
                     if !once {
@@ -580,6 +594,8 @@ fn carry_out() {
         }
         pending_steps(base, ped, now);
         become_step(base, ped, now);
+        // (A job no script thread ran in time is dropped and said.)
+        crate::mods_script::look_after();
         if sized() {
             keep_size(ped);
         }
@@ -3064,31 +3080,52 @@ fn post_become(model: u64) -> Result<(), &'static str> {
         return Err("a model is loading already");
     }
     let mut asked: Option<u64> = None;
-    let mut looked = 0u64;
+    let (mut looked, mut first) = (0u64, None::<u64>);
     crate::mods_script::post(
         "become",
         Box::new(move |t| {
+            let first = *first.get_or_insert(t.now);
             if asked.is_some() && t.now.saturating_sub(looked) < LOOK_AGAIN_MS {
                 return false;
             }
             looked = t.now;
             // SAFETY: a job of the script executor, on its thread.
-            unsafe { become_job(t, model, &mut asked) }
+            unsafe { become_job(t, model, first, &mut asked) }
         }),
     )?;
-    println!("mods           become: {model:#018x} handed to the script executor");
+    println!(
+        "mods           become: {model:#018x} handed to the script executor (dropped if no script runs it in {} s)",
+        crate::mods_script::UNRUN_MS / 1000
+    );
     Ok(())
 }
 
-/// One turn of [`post_become`]'s job: true once it is over.
+/// Whether [`post_become`]'s job gives up waiting, at `now`: for the model,
+/// [`BECOME_WAIT_MS`] after it was asked for; for a player (none during a
+/// loading), as long after the job first ran when it was not asked yet.
+fn become_late(first: u64, asked: Option<u64>, now: u64) -> bool {
+    now.saturating_sub(asked.unwrap_or(first)) > BECOME_WAIT_MS
+}
+
+/// One turn of [`post_become`]'s job (first run at `first`): true once it
+/// is over, each end said in the log and to the mod.
 ///
 /// # Safety
 /// A job of the script executor, on its thread.
-unsafe fn become_job(t: &crate::mods_script::Tick, model: u64, asked: &mut Option<u64>) -> bool {
+unsafe fn become_job(t: &crate::mods_script::Tick, model: u64, first: u64, asked: &mut Option<u64>) -> bool {
     let base = t.base;
     let Some(ped) = (unsafe { player(base) }) else {
         // (No player now: a loading; waited for as long as the model is.)
-        return asked.is_some_and(|a| t.now.saturating_sub(a) > BECOME_WAIT_MS);
+        if !become_late(first, *asked, t.now) {
+            return false;
+        }
+        if asked.is_some() {
+            // SAFETY: as the caller says.
+            let _ = unsafe { invoke(base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[model]) };
+        }
+        println!("mods           become: given up (no player came back in {} s)", BECOME_WAIT_MS / 1000);
+        mods::report("become", false, "no player came back in time");
+        return true;
     };
     // SAFETY: as the caller says; each command takes these cells.
     let turn = unsafe {
@@ -3116,9 +3153,9 @@ unsafe fn become_job(t: &crate::mods_script::Tick, model: u64, asked: &mut Optio
                 return Ok(false);
             };
             if invoke(base, "HAS_MODEL_LOADED", &[model])?[0] as u8 == 0 {
-                if t.now.saturating_sub(when) > BECOME_WAIT_MS {
+                if become_late(first, Some(when), t.now) {
                     invoke(base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[model])?;
-                    return Err("the model did not load");
+                    return Err("the model did not load in time");
                 }
                 return Ok(false);
             }
@@ -3412,6 +3449,20 @@ fn beside(vehicle: usize) -> Option<([f32; 3], (f32, f32))> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Becoming someone gives up in time whatever it waits for: a model
+    /// that never loads (from when it was asked for), or a player during a
+    /// loading before it was asked for (from the job's first run).
+    #[test]
+    fn becoming_someone_gives_up_in_time() {
+        let (first, asked) = (1_000, 2_000);
+        assert!(!become_late(first, None, first + BECOME_WAIT_MS));
+        assert!(become_late(first, None, first + BECOME_WAIT_MS + 1));
+        assert!(!become_late(first, Some(asked), first + BECOME_WAIT_MS + 1), "the model's time runs from its asking");
+        assert!(become_late(first, Some(asked), asked + BECOME_WAIT_MS + 1));
+        // (And a job no script thread ran is dropped by the executor itself.)
+        assert_eq!(crate::mods_script::UNRUN_MS, BECOME_WAIT_MS);
+    }
 
     #[test]
     fn the_next_time_of_day_goes_round() {

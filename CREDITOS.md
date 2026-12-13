@@ -17,6 +17,24 @@ O motor FAVELA é **trabalho de outras pessoas com mais coisas por cima**. Sem e
 
 O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md` do motor, dentro dessa pasta, trazem os nomes e os créditos mais detalhados. Foram trechos portados com crédito do VIctory-NVIDIA (GPL-3.0), que também é citado lá. / The commit history in [`motor/`](motor/) and the engine's own `README.md` and `CHANGELOG.md` inside it carry the more detailed names and credits. Some parts were ported with credit from VIctory-NVIDIA (GPL-3.0), also cited there.
 
+## Portes da 0.6.13 (motor FAVELA-30) / Ports in 0.6.13 (engine FAVELA-30)
+
+Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.
+
+**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+
+| Área / Area | PRs ou commits (autor / author) |
+|---|---|
+| Vistas RGB32 do heap gráfico, sombra do sol / RGB32 views of the fed graphics heap, sun shadow (`LARP_LOOSE_RGB32`) | a582c51 (#827, smacket-dev) |
+| Limites e contas do paginador / pager bounds and counter arithmetic | #6541 (ExzoTikStyle; substitui / supersedes #4177) |
+| Vistas aposentadas quando a textura é liberada / staged views retired on resource release | #6491 (ExzoTikStyle; substitui / supersedes #4831 de / by ZorionTen, com a correção de ordem das travas de / with the lock-order fix by Altroo; issue #4810) |
+| Leitura de mips com AVX2 / AVX2 mip reads (`LARP_MIP_AVX2`) | #6555 (vanya890), com a otimização original de / carrying the original optimization by ows (#4969) |
+
+**[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** e colaboradores / and contributors:
+
+- Linhas de sobra antes da cópia para as vistas RGB32 / spare lines before the copy for RGB32 views: #1615 (hodenbaer), a mesma ideia do / the same idea as larpcity/larp a582c51.
+- `LARP_COPY_SLAB=0`, cada cópia reservada sozinha / each owned copy committed on its own: #1634 (VGLALALA; de / from VGLALALA/vodka-rdna v1.4.0).
+
 ## Portes da 0.6.12 (motor FAVELA-29) / Ports in 0.6.12 (engine FAVELA-29)
 
 Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit e nos comentários do código em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit and the code comments in [`motor/`](motor/) name the author and the source PR or commit.

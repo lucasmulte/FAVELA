@@ -12,7 +12,7 @@
 //!   reader already sends (it takes the larger of this and the title's own
 //!   rumble): the PS5's "compatible vibration", coarse but sure to work.
 //! - `LARP_DS_BT_SPEAKER=1`: the speaker's groups (`LARP_DS_SPEAKER_GROUPS`,
-//!   the police scanner by default) on the pad's speaker: one 10 ms Opus
+//!   the police scanner and phone calls by default) on the pad's speaker: one 10 ms Opus
 //!   frame in report 0x35 (334 bytes; `LARP_DS_BT_REPORT=36` for 0x36, 398),
 //!   with the haptics block in the same report, and the speaker route and
 //!   volume set once in the 0x31 report.

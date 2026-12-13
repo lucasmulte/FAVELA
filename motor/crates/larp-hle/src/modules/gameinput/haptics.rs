@@ -10,8 +10,9 @@
 //!   PS5 plays the police radio and phone calls on the pad. The TV keeps
 //!   playing them as before: this is a copy, the title's buffers are only
 //!   read. `LARP_DS_SPEAKER_GROUPS=name,name,0xhash` picks the groups
-//!   (default `ScannerPos,ScannerFE,SpchDsp_3`, the police scanner and the
-//!   phone call);
+//!   (`SpchDsp_*` stands for all sixteen `SpchDsp_0`..`SpchDsp_15`; default
+//!   `ScannerPos,ScannerFE,SpchDsp_*`, the police scanner and the phone
+//!   call, whichever `SpchDsp` slot the title gives the call);
 //!   `LARP_SPEAKER_GAIN_DB` (default 0).
 //! - `LARP_MIX_PROBE=1` (read only): once a second, one log line per mix
 //!   group that sounded, with its index, name hash, resolved name and RMS
@@ -49,12 +50,14 @@
 //! shared mode. A group with nothing to play is skipped by the title, and
 //! the endpoint then plays silence.
 //!
-//! The phone call: no group is known for it yet (the probe is for that).
-//! The forks say the world's speakers, TVs and phone calls, go through the
-//! convolution DSP (`modules::dsp`, `XDspSubmitCommand`), which our HLE
-//! runs, before coming back into the mixer. If the probe shows the call in
-//! a group shared with other voices (`Speech`), the other capture point is
-//! the DSP's own output: the stream whose impulse response is the phone's,
+//! The phone call: FAVELA 13/12, one of the sixteen `SpchDsp` groups,
+//! whichever the title gives it (see [`DEFAULT_SPEAKER_GROUPS`]); what
+//! follows was written before the probe found it. The forks say the
+//! world's speakers, TVs and phone calls, go through the convolution DSP
+//! (`modules::dsp`, `XDspSubmitCommand`), which our HLE runs, before
+//! coming back into the mixer. If the probe shows the call in a group
+//! shared with other voices (`Speech`), the other capture point is the
+//! DSP's own output: the stream whose impulse response is the phone's,
 //! copied in `ConvolutionState::process` into [`speaker_push`]. Not wired
 //! (`dsp.rs` is not touched here); a call over a known group goes by name.
 //!
@@ -107,21 +110,46 @@ const RING: usize = 4096;
 const BACKLOG: usize = 2048;
 const DEFAULT_HAPTICS_GAIN_DB: f32 = 8.0;
 const DEFAULT_SPEAKER_GAIN_DB: f32 = 0.0;
-/// Most groups sent to the speaker.
-const MOST_SPEAKER_GROUPS: usize = 8;
-/// A speaker frame waits this long for the rest of its groups.
+/// Most groups sent to the speaker: one bit each in [`SpeakerMix`]'s
+/// `seen`, so at most 32. (It was 8 while the default list had three
+/// names; the list is now the scanner's two groups and the sixteen
+/// `SpchDsp` slots.) The list's length costs nothing per frame: a frame
+/// never waits for a listed group that does not come (see [`SpeakerMix`]).
+const MOST_SPEAKER_GROUPS: usize = 32;
+const _: () = assert!(MOST_SPEAKER_GROUPS <= u32::BITS as usize);
+/// A frame that no later group closes (the speaker's groups all went
+/// quiet) goes out once it is this old: a little over one mixer frame
+/// (256 samples at 48 kHz, 5.3 ms). It is not a wait for the list's other
+/// groups: a group the title does not run that frame is never waited for.
 const SPEAKER_HOLD: Duration = Duration::from_millis(6);
 
 /// The mix groups' names in build b99f876b (the functions that create them
 /// lie between title+0x5cb1ab0 and +0x5cb3108), for the probe's lines and
-/// the speaker's list. `SpchDsp_%d` is expanded below.
+/// the speaker's list. `SpchDsp_%d` is [`SPEECH_DSP_GROUPS`].
 const KNOWN_GROUPS: &[&str] = &["PadHaptics", "ScannerPos", "ScannerFE", "Speech", "Filtered Bandpass", "HdSt"];
+/// The title's sixteen speech-DSP groups, `SpchDsp_0`..`SpchDsp_15`
+/// (`SpchDsp_3` was mix group 120 and `SpchDsp_6` 123 on 13/12). `SpchDsp_*` in
+/// `LARP_DS_SPEAKER_GROUPS` stands for all of them.
+const SPEECH_DSP_GROUPS: usize = 16;
+const SPEECH_DSP_PREFIX: &str = "SpchDsp_";
 /// The speaker's groups when `LARP_DS_SPEAKER_GROUPS` names none: the
-/// police scanner and the phone call. The call is `SpchDsp_3`: on 13/12 the
-/// probe (`LARP_MIX_PROBE=1`) saw it sound for the whole of a 45 s call in
-/// the story (and nowhere else in the run), while `Speech` carried the rest
-/// of the dialogue.
-const DEFAULT_SPEAKER_GROUPS: &[&str] = &["ScannerPos", "ScannerFE", "SpchDsp_3"];
+/// police scanner and the phone call. The call has no fixed group: it gets
+/// one of the `SpchDsp` slots. On 13/12 the probe (`LARP_MIX_PROBE=1`) saw
+/// the story's 45 s call sound in `SpchDsp_3` (index 120) and nowhere else
+/// in the run, while `Speech` carried the rest of the dialogue; the same
+/// call in the evening's 0.6.12 run sounded in `SpchDsp_6` (index 123, the
+/// finder's line at the call's time, same +2.8 dB peak) and so missed the
+/// speaker, whose list then had `SpchDsp_3` alone. In both runs that log
+/// the groups (that probe's and that finder's) a `SpchDsp` group sounded
+/// only during the call, one slot at a time, so all sixteen are listed:
+/// the slots that are not in use are not run by the title and cost
+/// nothing (see [`SpeakerMix`]).
+const DEFAULT_SPEAKER_GROUPS: &[&str] = &["ScannerPos", "ScannerFE", "SpchDsp_*"];
+
+/// `SpchDsp_N`'s name.
+fn speech_dsp_name(n: usize) -> String {
+    format!("{SPEECH_DSP_PREFIX}{n}")
+}
 
 /// The finder: the silence after which a group sounding again is a line,
 /// and the most lines a group and a run get.
@@ -148,7 +176,7 @@ fn group_name(hash: u32) -> Option<String> {
     KNOWN_GROUPS
         .iter()
         .map(|n| (*n).to_owned())
-        .chain((0..16).map(|i| format!("SpchDsp_{i}")))
+        .chain((0..SPEECH_DSP_GROUPS).map(speech_dsp_name))
         .find(|n| joaat(n) == hash)
 }
 
@@ -176,28 +204,29 @@ fn gain(raw: Option<&str>, default_db: f32) -> f32 {
 }
 
 /// The speaker's groups: names (hashed, any case) or `0x` hashes, comma
-/// separated; the defaults when none is given. At most
+/// separated, `SpchDsp_*` (any case) for the sixteen `SpchDsp` groups; the
+/// defaults ([`DEFAULT_SPEAKER_GROUPS`]) when none is given. At most
 /// [`MOST_SPEAKER_GROUPS`], without repeats.
 fn speaker_groups(raw: Option<&str>) -> Vec<u32> {
     let mut hashes = Vec::new();
-    let given = raw.unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty());
+    let given: Vec<&str> = raw.unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let items = if given.is_empty() { DEFAULT_SPEAKER_GROUPS } else { &given[..] };
     let mut add = |h: u32| {
         if !hashes.contains(&h) && hashes.len() < MOST_SPEAKER_GROUPS {
             hashes.push(h);
         }
     };
-    let mut any = false;
-    for item in given {
-        any = true;
+    for &item in items {
         let hex = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X"));
+        let all_speech_dsp = item.len() == SPEECH_DSP_PREFIX.len() + 1
+            && item.ends_with('*')
+            && item.get(..SPEECH_DSP_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(SPEECH_DSP_PREFIX));
         match hex.map(|h| u32::from_str_radix(h, 16)) {
             Some(Ok(h)) => add(h),
             Some(Err(_)) => tracing::warn!(item, "LARP_DS_SPEAKER_GROUPS: not a hash; left out"),
+            None if all_speech_dsp => (0..SPEECH_DSP_GROUPS).for_each(|n| add(joaat(&speech_dsp_name(n)))),
             None => add(joaat(item)),
         }
-    }
-    if !any {
-        DEFAULT_SPEAKER_GROUPS.iter().for_each(|n| add(joaat(n)));
     }
     hashes
 }
@@ -379,8 +408,16 @@ impl Ring {
 }
 
 /// One mixer frame of the speaker's groups, summed. The groups come one
-/// call each; a group seen again starts the next frame, and a frame no
-/// other group joins within [`SPEAKER_HOLD`] goes out alone.
+/// call each, and only the groups the title runs that frame: a group with
+/// nothing to play is skipped by the title, so a listed group that is
+/// silent (a `SpchDsp` slot no call uses) never comes at all. A frame is
+/// therefore never held for the list's other groups: nothing counts them.
+/// It closes when a group already in it comes again (the next mixer
+/// frame's first speaker group, one frame later), or, when no speaker
+/// group comes any more, once it is [`SPEAKER_HOLD`] old (checked at any
+/// group's output step). One frame out per mixer frame, whatever the
+/// list's length; a group that starts sounding in the middle of the
+/// title's order may land one mixer frame early (5.3 ms), never twice.
 struct SpeakerMix {
     left: [f32; FRAME],
     right: [f32; FRAME],
@@ -1250,7 +1287,7 @@ mod tests {
     fn haptics_variables() {
         let none = Config::from_vars(|_| None);
         assert!(!none.haptics && !none.speaker && !none.probe && !none.log && !none.plays());
-        assert_eq!(none.speaker_groups, vec![joaat("scannerpos"), joaat("scannerfe"), joaat("spchdsp_3")]);
+        assert_eq!(none.speaker_groups, speaker_groups(Some("ScannerPos,ScannerFE,SpchDsp_*")));
         assert!((none.haptics_gain - 10f32.powf(0.4)).abs() < 1e-5);
         assert_eq!(none.speaker_gain, 1.0);
         let c = Config::from_vars(|k| {
@@ -1268,8 +1305,88 @@ mod tests {
         assert!((c.speaker_gain - 10f32.powf(24.0 / 20.0)).abs() < 1e-3);
         assert!((c.haptics_gain - 10f32.powf(0.4)).abs() < 1e-5);
         assert_eq!(c.speaker_groups, vec![joaat("speech"), 0xdead_beef, joaat("bad?")]);
-        let many = speaker_groups(Some("a,b,c,d,e,f,g,h,i,j"));
+        // Over the cap: the first ones kept, in order.
+        let names: Vec<String> = (0..MOST_SPEAKER_GROUPS + 8).map(|i| format!("group{i}")).collect();
+        let many = speaker_groups(Some(&names.join(",")));
         assert_eq!(many.len(), MOST_SPEAKER_GROUPS);
+        assert_eq!(many[0], joaat("group0"));
+        assert_eq!(many[MOST_SPEAKER_GROUPS - 1], joaat(&format!("group{}", MOST_SPEAKER_GROUPS - 1)));
+        // The variable still overrides the defaults.
+        let one = Config::from_vars(|k| (k == "LARP_DS_SPEAKER_GROUPS").then(|| "SpchDsp_6".into()));
+        assert_eq!(one.speaker_groups, vec![joaat("spchdsp_6")]);
+    }
+
+    #[test]
+    fn haptics_default_speaker_groups_hold_every_speech_dsp_slot() {
+        let groups = speaker_groups(None);
+        assert_eq!(groups, speaker_groups(Some("  ")), "an empty variable is the defaults");
+        assert_eq!(&groups[..2], &[joaat("ScannerPos"), joaat("ScannerFE")]);
+        for n in 0..SPEECH_DSP_GROUPS {
+            let name = format!("SpchDsp_{n}");
+            assert!(groups.contains(&joaat(&name)), "{name} is not in the defaults");
+            assert_eq!(group_name(joaat(&name)).as_deref(), Some(name.as_str()));
+        }
+        // The two slots the call was seen in on 13/12, by their hashes in
+        // the logs.
+        assert!(groups.contains(&0x7fce_43ef) && groups.contains(&0xda69_f925));
+        assert_eq!(groups.len(), 2 + SPEECH_DSP_GROUPS);
+        assert!(groups.len() <= MOST_SPEAKER_GROUPS);
+        // `SpchDsp_*` in any case, with other names, without repeats.
+        let mixed = speaker_groups(Some("spchdsp_3, SPCHDSP_*,Speech"));
+        assert_eq!(mixed.len(), 1 + SPEECH_DSP_GROUPS);
+        assert_eq!(mixed[0], joaat("SpchDsp_3"));
+        assert_eq!(mixed[SPEECH_DSP_GROUPS], joaat("Speech"));
+        // Not the wildcard: hashed as a name (no panic on other text).
+        assert_eq!(speaker_groups(Some("SpchDsp_**,Spch\u{e9}sp_*")), vec![joaat("SpchDsp_**"), joaat("Spch\u{e9}sp_*")]);
+    }
+
+    #[test]
+    fn haptics_a_silent_listed_group_never_holds_a_speaker_frame() {
+        // The default list (18 groups); the title runs only the scanner
+        // (silent but live) and the call's slot (SpchDsp_6, as on 13/12):
+        // the other sixteen never come.
+        let groups = speaker_groups(None);
+        let scanner = groups.iter().position(|&h| h == joaat("ScannerPos")).unwrap();
+        let call = groups.iter().position(|&h| h == joaat("SpchDsp_6")).unwrap();
+        let mut ring = Ring::new(RING);
+        let mut mix = SpeakerMix::new();
+        let t = Instant::now();
+        let quiet = [0f32; FRAME];
+        let voice = [0.5f32; FRAME];
+        // Every mixer frame comes at the same instant: the hold never
+        // fires, so only the frames' own groups can close them.
+        for frame in 0..10 {
+            mix.add(scanner, &quiet, &quiet, t, &mut ring);
+            mix.add(call, &voice, &voice, t, &mut ring);
+            assert_eq!(ring.len, frame * FRAME, "frame {frame}: one frame out per mixer frame, none held");
+        }
+        let mut out = [[0.0; 2]; FRAME];
+        while ring.pop_into(&mut out) > 0 {
+            assert!(out.iter().all(|f| *f == [0.5, 0.5]));
+        }
+        // The call ends: the scanner alone, still one frame per mixer
+        // frame, the call's last frame not lost.
+        for _ in 0..3 {
+            mix.add(scanner, &quiet, &quiet, t, &mut ring);
+        }
+        assert_eq!(ring.len, 3 * FRAME);
+        ring.pop_into(&mut out);
+        assert!(out.iter().all(|f| *f == [0.5, 0.5]), "the call's last frame");
+        ring.clear();
+        // Everything quiet: the last frame goes out with the hold, not
+        // later.
+        mix.flush_if_old(t + SPEAKER_HOLD, &mut ring);
+        assert_eq!(ring.len, FRAME);
+        // The list's last slot (bit 31) works as the first.
+        let mut mix = SpeakerMix::new();
+        ring.clear();
+        for _ in 0..3 {
+            mix.add(MOST_SPEAKER_GROUPS - 1, &voice, &voice, t, &mut ring);
+            mix.add(0, &voice, &voice, t, &mut ring);
+        }
+        assert_eq!(ring.len, 2 * FRAME);
+        ring.pop_into(&mut out);
+        assert!(out.iter().all(|f| *f == [1.0, 1.0]));
     }
 
     #[test]

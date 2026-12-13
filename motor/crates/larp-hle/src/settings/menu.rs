@@ -114,6 +114,25 @@ const WINDOW_SIDE_TEXTS: [&str; 2] = ["right", "left"];
 /// The small window's settings, by their mods' keys.
 const WINDOW_SETTINGS: [&str; 4] = ["window_key", "window_side", "window_pad", "window_hold"];
 
+/// Which of a small window's setting's `texts` the file's `text` is: case,
+/// spaces, `_`, `-` and `+` aside, and `PgUp`, `PgDn`, `Ins`, `Numpad` as
+/// `PageUp`, `PageDown`, `Insert`, `Num` (as a hand, or the launcher, may
+/// write them).
+fn window_choice(texts: &[&str], text: &str) -> Option<usize> {
+    fn plain(t: &str) -> String {
+        let s: String = t.chars().filter(|c| !matches!(c, ' ' | '_' | '-' | '+')).flat_map(char::to_lowercase).collect();
+        let s = s.replacen("numpad", "num", 1);
+        match s.as_str() {
+            "pgup" => "pageup".to_owned(),
+            "pgdn" | "pgdown" => "pagedown".to_owned(),
+            "ins" => "insert".to_owned(),
+            _ => s,
+        }
+    }
+    let want = plain(text);
+    texts.iter().position(|t| plain(t) == want)
+}
+
 /// The file's key and texts of a small window's setting (by its mod's key).
 fn window_setting(key: &str) -> Option<(&'static str, &'static [&'static str])> {
     match key {
@@ -343,7 +362,7 @@ impl Menu {
         for key in WINDOW_SETTINGS {
             let Some((file_key, texts)) = window_setting(key) else { continue };
             let Some(text) = value(file_key).filter(|t| !t.trim().eq_ignore_ascii_case("default")) else { continue };
-            match texts.iter().position(|t| t.eq_ignore_ascii_case(text.trim())) {
+            match window_choice(texts, &text) {
                 Some(at) => crate::mods::index_of(key).into_iter().for_each(|i| crate::mods::choose(i, at)),
                 None => tracing::warn!("settings: {file_key} = {text} is none of {}; the default is used", texts.join(", ")),
             }
@@ -1506,6 +1525,27 @@ mod tests {
         }
         assert_eq!(ROW_WINDOW + CONTROL_WINDOW.len(), super::CONTROL_ROWS);
         assert!(ROW_SHORTCUTS < ROW_WINDOW);
+    }
+
+    /// 0.6.12 wrote the small window's keys and read them back as unknown
+    /// keys: each is the menu's own now (no warning, in any section), and
+    /// its values are read however they are spelled.
+    #[test]
+    fn the_small_window_s_keys_are_the_menu_s_own_and_read_however_spelled() {
+        use super::{PING_KEY, WINDOW_HOLD, WINDOW_KEY, WINDOW_PAD, WINDOW_SIDE, window_choice};
+        for key in [WINDOW_KEY, WINDOW_SIDE, WINDOW_PAD, WINDOW_HOLD, PING_KEY] {
+            assert!(crate::settings::MENU_KEYS.contains(&key), "{key}");
+        }
+        let keys = &crate::mods::WINDOW_KEY_FILE;
+        let at = |t: &str| keys.iter().position(|k| *k == t);
+        for (text, want) in [("F1", "F1"), ("f1", "F1"), (" F11 ", "F11"), ("Page Up", "PageUp"), ("PgDn", "PageDown"), ("numpad_5", "Num5"), ("Num 0", "Num0"), ("ins", "Insert")] {
+            assert_eq!(window_choice(keys, text), at(want), "{text}");
+        }
+        assert_eq!(window_choice(keys, "F10"), None, "F10 is the menu's");
+        let pads = &crate::mods::WINDOW_PAD_FILE;
+        for (text, want) in [("rb+down", 1), ("RB + Down", 1), ("lb_down", 2), ("hold-view", 3), ("hold_menu", 4), ("Hold Menu", 4), ("off", 0)] {
+            assert_eq!(window_choice(pads, text), Some(want), "{text}");
+        }
     }
 
     #[test]

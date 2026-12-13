@@ -2,6 +2,46 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.13
+
+Lançador 0.6.13 + motor **FAVELA-30** (commit 8b8a694, código em [`motor/`](motor/)). Quem está na 0.6.12 atualiza com um clique no próprio lançador.
+
+> **Desempenho:** esta versão **não promete ms a menos**. No teste no jogo desta versão, em 4K com ray tracing, DLSS Qualidade e geração de quadros 2x, com as opções do testador quase todas no Ultra, o jogo ficou em **cerca de 40 ms por quadro**. A leitura de mips com AVX2 (abaixo) só foi medida fora do jogo.
+
+### Imagem
+- **Sombra do sol em degraus e piscando:** parte das caixas que o jogo usa para decidir onde há sombra (vistas de 12 bytes no heap gráfico) ficava vazia, e o shader lia zeros ali. Agora essas vistas são feitas (porte do larpcity/larp a582c51, de smacket-dev, PR #827; a mesma ideia está no vodka #1615, de hodenbaer). No teste no jogo, **0 vistas vazias por minuto**. Se a escada e as piscadas sumiram de vez na tela ainda precisa de mais gente conferindo: se você ainda vê, conte para nós pelo **Reportar problema**. `LARP_LOOSE_RGB32=0` volta ao jeito antigo.
+
+### Controle
+- **Voz das ligações no alto-falante do DualSense** em qualquer canal de voz do jogo (os 16, `SpchDsp_0` a `SpchDsp_15`). O jogo escolhe um canal diferente para cada ligação, e antes só alguns iam para o controle: a ligação que caía em outro tocava só no som do PC. Conferido nos testes automáticos. `LARP_DS_SPEAKER_GROUPS` ainda deixa escolher a lista.
+
+### Mods extremos
+- **Virar personagem ou animal** e **gerar pessoa ou animal:** na 0.6.12 o executor de scripts dos mods nunca rodava, então o pedido dizia "feito", nada mudava, e todo pedido seguinte era recusado com "já tem um modelo carregando". A 0.6.13 mexe nesse executor, mas **virar e gerar ainda não funcionam no jogo**: no teste no jogo com este mesmo código, o executor não rodou nenhum pedido e a troca não aconteceu. O que já se viu funcionando: o pedido **não trava mais** em "carregando"; ele se solta sozinho (cerca de 16 a 20 segundos no teste), avisa, e o próximo pedido é aceito.
+- As teclas da janelinha de mods e o ping do Online agora são chaves do próprio menu (a 0.6.12 gravava essas chaves e, na abertura seguinte, avisava que não as conhecia).
+
+### Lançador
+- **Opções iguais no lançador e no F10** em todos os modos (Single, Multiplayer e Co-op): o que você muda num aparece no outro. Os saves continuam separados.
+- As opções da aba Jogar **não ficam mais cinza** depois de fechar o jogo.
+- **Configurar para o meu PC > Desfazer** não volta mais uma cópia antiga por cima de opções que você mudou depois (no lançador ou no F10): nesse caso ele recusa e não grava nada.
+- **Convite pela internet ligado de fábrica** (o serviço de convites foi publicado).
+- **Arte do jogo no painel "Preparando os shaders":** a imagem é lida da pasta do seu próprio jogo, no seu PC. O FAVELA não distribui nenhuma arte do jogo.
+
+### Motor e estabilidade
+- **Paginador de memória mais seguro:** limites e contas conferidos para nunca passar do fim nem dar a volta (porte do larpcity/larp #6541, de ExzoTikStyle).
+- **Texturas pretas e verdes ou falha da placa depois de muitas trocas de textura:** vistas que ainda apontavam para uma textura já liberada agora são aposentadas na hora (porte do larpcity/larp #6491, de ExzoTikStyle; substitui o #4831, de ZorionTen, com a correção de ordem das travas de Altroo; issue #4810).
+- **Leitura de mips com AVX2** quando o jogo lê de volta um nível de textura que ainda não foi enviado à placa (porte do larpcity/larp #6555, de vanya890, com a otimização original de ows, #4969). Fora do jogo, na memória de envio (write-combined), essa leitura ficou cerca de 20 a 35 vezes mais rápida; **no jogo não foi medido**. Os bytes são os mesmos (testado). `LARP_MIP_AVX2=0` desliga.
+- **`LARP_COPY_SLAB=0`** (para diagnóstico): cada cópia do jogo é reservada sozinha na placa, sem as "lajes" de cópias (porte do vodka #1634, de VGLALALA). Sem a chave, nada muda.
+
+Os autores de cada porte estão em [CREDITOS.md](CREDITOS.md).
+
+### Pendentes conhecidos
+- **Halo da geração de quadros:** o contorno fino em volta do personagem com a geração de quadros da NVIDIA continua.
+- **Virar e gerar nos Mods extremos:** ainda não funcionam no jogo (no teste, nenhum pedido rodou); a correção continua.
+- **Sombra em degraus:** a causa achada no registro foi corrigida (0 vistas vazias no teste), mas ainda precisa de mais gente conferindo na tela.
+
+### Testes
+- **No jogo, nesta versão:** a correção da sombra (0 vistas vazias por minuto), o teste dos Mods extremos (acima) e o tempo do quadro (cerca de 40 ms em 4K com ray tracing, DLSS Qualidade e geração de quadros 2x).
+- Cada porte e correção do motor veio com testes automáticos das partes que muda; a sincronia das opções do lançador tem um autoteste novo.
+
 ## 0.6.12
 
 Lançador 0.6.12 + motor **FAVELA-29** (commit d8c7313, código em [`motor/`](motor/)). Quem está na 0.6.11 atualiza com um clique no próprio lançador.

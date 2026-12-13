@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Bring your own game" src="https://img.shields.io/badge/bring%20your%20own-game-f0a060">
   <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue">
-  <img alt="Version 0.6.12" src="https://img.shields.io/badge/version-0.6.12-107c10">
+  <img alt="Version 0.6.13" src="https://img.shields.io/badge/version-0.6.13-107c10">
 </p>
 
 <p align="center"><a href="README.md">Português</a> · <b>English</b> · <a href="#install">Install</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="docs/FAQ.md">Common questions</a> · <a href="#privacy">Privacy</a> · <a href="CREDITOS.md">Credits</a></p>
@@ -55,7 +55,7 @@
 
 On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **In 0.6.12 the shader translator changed, so after updating this preparation runs once more.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
 
-**Version 0.6.12:** launcher 0.6.12 and engine FAVELA-29: ported image fixes (shadows, black water at GI Ultra, clouds), DLAA on the Series S, 16:10 and 1600x900 outputs, console-named presets up to PS5 Pro and PC, an F10 menu that applies without Enter, extreme mods and a small mods window, a new Online screen with separate saves and ping, FSR included, a first-run guide, Prepare the PC, Prepare the game now, Set up for my PC, Go back to the previous version and automatic reports with your consent. **Much of it is new and still little tested in game**, and this version promises no ms gains (the week's measured gain, −1.6 ms, already shipped in 0.6.11). See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.12) and the [CHANGELOG](CHANGELOG.md).
+**Version 0.6.13:** launcher 0.6.13 and engine FAVELA-30: a fix for the stepped and flickering sun shadow (in the in-game test, no empty view per minute; it still needs more people checking on screen), phone call voices on the DualSense speaker on any voice channel, become and spawn requests in Extreme mods that no longer get stuck on "loading" (the swap itself does not work in game yet), the same options in the launcher and in F10 in every mode, options that no longer stay grey after playing, internet invites on by default, art from your own game in the "Preparing the shaders" panel and stability ports from larpcity/larp and vodka. This version **promises no ms gains**: in the in-game test, at 4K with ray tracing, DLSS Quality and 2x frame generation, it ran at about 40 ms a frame. See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.13) and the [CHANGELOG](CHANGELOG.md).
 
 ### How to install your BCPack table
 

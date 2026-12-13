@@ -2159,17 +2159,71 @@ impl Mine {
     }
 }
 
+/// Clears entry `e`'s published key if it still answers `generation`.
+fn clear_released_key(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// Called with the view table locked; returns whether entry `i`'s page
+/// exists, so the caller retires its kept view ([`retire_released`]) once
+/// the view table is unlocked.
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    let Some(e) = entry_made(i) else {
+        return false;
+    };
+    clear_released_key(e, generation);
+    true
+}
+
+/// Ends table entry `i`'s kept view of `generation`, with the view table
+/// unlocked ([`take_kept`] holds the entry's lock while it reads the view
+/// table, so this must not be called under it). The kept view's own
+/// generation is checked again under the entry's lock, so an entry already
+/// made again for a newer generation stands; a key published while the
+/// view table was unlocked is cleared before the entry's place, and a kept
+/// view whose key [`changed`] cleared already ends as well. What ended, for
+/// the caller to retire ([`retire_all`]). After larpcity/larp #6491.
+fn forgot_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, generation: u32) -> Option<Ended> {
+    let e = table.made(i)?;
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if (held.as_ref()?.key >> 32) as u32 != generation {
+        return None;
+    }
+    clear_released_key(e, generation);
+    // Its key cleared, then its place: it answers no more, and ends.
+    e.used.store(0, Relaxed);
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    // Under the entry's lock: a making of it inserts its range so.
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// The kept views of the `(entry, generation)` pairs [`forgot`] found while
+/// the view table was locked end now, together ([`retire_all`]), instead of
+/// at a later [`sweep`]: their staged slots stop naming the released
+/// resource once no live list may still read them. Called with the view
+/// table unlocked. After larpcity/larp #6491 (ExzoTikStyle; #4831 by
+/// ZorionTen and Altroo; issue #4810).
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let retired: Vec<Ended> =
+        entries.iter().filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation)).collect();
+    if !retired.is_empty() {
+        retire_all(retired);
     }
 }
 
@@ -2742,5 +2796,135 @@ mod tests {
                 assert_eq!(changes_from(&log, after, upto), scan(after, upto), "({after}, {upto}]");
             }
         }
+    }
+
+    // Release-time retirement of kept views, after larpcity/larp #6491 (ExzoTikStyle;
+    // #4831 by ZorionTen and Altroo; issue #4810). The upstream subprocess test of the
+    // lock order against `take_kept` is not ported: it drives the global view table.
+
+    fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 0,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view: View::Shader(0, None),
+            key,
+            range,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    /// Entry `idx` of `table` holding a kept view of `key`, as `put_kept` leaves it: the
+    /// kept view, then its place, then the key.
+    fn put_entry(
+        table: &Table,
+        ranged: &Mutex<Option<Ranged<u32, u32>>>,
+        idx: u32,
+        used: u64,
+        key_val: u64,
+        range: Option<(u64, u64)>,
+    ) {
+        let e = table.entry(idx).expect("valid page index");
+        e.used.store(used, Relaxed);
+        if let Some((a, b)) = range {
+            ranged.lock().unwrap().get_or_insert_with(Ranged::default).insert(idx, (key_val >> 32) as u32, a, b);
+        }
+        let kept = fake_kept(key_val | u64::from(idx), range);
+        let view_ptr = Arc::as_ptr(&kept).cast_mut();
+        *e.kept.lock().unwrap() = Some(kept);
+        e.view.store(view_ptr, Release);
+        e.key.store(key_val, Release);
+    }
+
+    #[test]
+    fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 7u32;
+        let generation = 3u32;
+        let key_val = u64::from(generation) << 32;
+        put_entry(&table, &ranged, idx, 10, key_val, Some((0x2000, 0x2100)));
+        let e = table.made(idx).expect("page just made");
+        assert!(!e.view.load(Acquire).is_null(), "put_entry must leave a view in place");
+
+        // Wrong generation leaves the entry and its range index intact.
+        assert!(forgot_in(&table, &ranged, idx, generation + 1).is_none());
+        assert_eq!(e.key.load(Acquire), key_val);
+        assert_eq!(e.used.load(Relaxed), 10);
+        assert!(!e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_some());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 1);
+
+        // Matching release retires the kept view immediately instead of waiting for sweep.
+        let ended = forgot_in(&table, &ranged, idx, generation)
+            .expect("matching generation should retire its kept view immediately");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+
+        // Idempotent once already retired.
+        assert!(forgot_in(&table, &ranged, idx, generation).is_none());
+
+        // An entry whose published key was already cleared (`changed`) still retires its kept view.
+        let idx2 = 8u32;
+        put_entry(&table, &ranged, idx2, 12, key_val, Some((0x3000, 0x3100)));
+        let e2 = table.made(idx2).expect("page already made");
+        e2.key.store(0, Release);
+        let ended2 =
+            forgot_in(&table, &ranged, idx2, generation).expect("cleared key must still retire held kept view");
+        assert!(matches!(ended2, Ended::Kept(_)));
+        assert_eq!(e2.used.load(Relaxed), 0);
+        assert!(e2.view.load(Acquire).is_null());
+        assert!(e2.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+
+        // An entry whose page was never made has nothing to retire.
+        assert!(forgot_in(&table, &ranged, (PAGES * PAGE - 1) as u32, generation).is_none());
+    }
+
+    #[test]
+    fn forgot_preserves_reused_entry_of_newer_generation() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 9u32;
+        let old_gen = 3u32;
+        let new_gen = 4u32;
+        let new_key = u64::from(new_gen) << 32;
+        // Slot `idx` already made again at `new_gen` before the stale `old_gen` retirement runs.
+        put_entry(&table, &ranged, idx, 25, new_key, Some((0x4000, 0x4100)));
+        let e = table.made(idx).expect("page just made");
+
+        assert!(forgot_in(&table, &ranged, idx, old_gen).is_none());
+        assert_eq!(e.key.load(Acquire), new_key, "newer generation key must stay published");
+        assert_eq!(e.used.load(Relaxed), 25, "newer generation used stamp must stay intact");
+        assert!(!e.view.load(Acquire).is_null(), "newer generation view pointer must stay intact");
+        assert!(
+            e.kept.lock().unwrap().as_ref().is_some_and(|k| (k.key >> 32) as u32 == new_gen),
+            "newer generation kept view must remain installed"
+        );
+        assert!(
+            ranged.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)),
+            "newer generation range entry must stay indexed"
+        );
+
+        // Positive control: retiring the newer generation itself clears and returns it.
+        let ended = forgot_in(&table, &ranged, idx, new_gen).expect("matching newer generation must retire");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert!(!ranged.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)));
     }
 }

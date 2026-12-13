@@ -86,7 +86,7 @@ LARP_HAPTICS_LOG=1 e, numa vez, LARP_MIX_PROBE=1.
 | LARP_DS_POLICE | ligado | `0`/`off`: a luz não pisca com a polícia |
 | LARP_DS_HAPTICS | desligado | `1` hápticos de áudio (só USB) |
 | LARP_DS_SPEAKER | desligado | `1` alto-falante do controle (só USB) |
-| LARP_DS_SPEAKER_GROUPS | ScannerPos,ScannerFE | grupos de áudio que vão ao alto-falante |
+| LARP_DS_SPEAKER_GROUPS | ScannerPos,ScannerFE,SpchDsp_* | grupos de áudio que vão ao alto-falante (`SpchDsp_*` = os 16 grupos da chamada) |
 | LARP_HAPTICS_GAIN_DB | 8 | ganho dos hápticos (±24 dB) |
 | LARP_SPEAKER_GAIN_DB | 0 | ganho do alto-falante (±24 dB) |
 | LARP_MIX_PROBE | desligado | `1` registra os grupos de áudio (para achar o telefone) |

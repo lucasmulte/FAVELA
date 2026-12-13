@@ -184,16 +184,83 @@ pub(crate) struct Shadow {
     slab: Option<crate::ownedslab::Placed>,
 }
 
-/// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
+/// The host heap a copy's buffer is placed in, from `lead` to its end, and
+/// the buffers placed in it from another 64 KiB line on
+/// ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// The heap's bytes below the copy's buffer: [`LEAD`], or 0 with
+    /// `LARP_LOOSE_RGB32=0` ([`loose_rgb32_on`]).
+    lead: u64,
+    /// The copy's buffer's bytes; the heap has `lead` more below them.
     bytes: u64,
-    /// By line: the buffer from that line to the heap's end. Made at the
-    /// first view that needs the line and kept while the copy stands.
+    /// By the heap byte it starts at: the buffer from there to the heap's
+    /// end. Made at the first view that needs it and kept while the copy
+    /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
+
+/// One 64 KiB line of a host heap: a buffer placed in one starts on one.
+const GRID_LINE: u64 = 1 << 16;
+
+/// Bytes of the fed heap's host heap below its copy's buffer: two 64 KiB
+/// lines, from which buffers start before the copy, for typed views in its
+/// first lines off the copy's element grid (12-byte `R32G32B32` elements
+/// move 4 bytes a line, so two lines below reach every dword)
+/// ([`grid_start`]). Ported from larpcity/larp a582c51 (smacket-dev; the
+/// same spare lines skuza-oss/vodka #1615, hodenbaer, puts before its loose
+/// windows). The cost is 128 KiB of card memory, once.
+const LEAD: u64 = 2 * GRID_LINE;
+
+/// Whether the fed heap's copy is placed [`LEAD`] bytes into its host heap
+/// (`LARP_LOOSE_RGB32`, on unless `0`/`off`): its typed views of 12-byte
+/// elements in its first two lines are made instead of left null (the
+/// entity boxes `CS_ShadowTileClassify` reads; 0.6.12 logged one at offset
+/// 72,800, 8 bytes past an element). Off, the copy lies at its heap's start
+/// as in 0.6.12. Only views 0.6.12 left null are made otherwise: views
+/// further up keep the line above the copy they had.
+pub(crate) fn loose_rgb32_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::cardmem::switch_on(std::env::var("LARP_LOOSE_RGB32").ok().as_deref()));
+    *ON
+}
+
+/// For a view `offset` bytes into a copy placed `lead` bytes into its host
+/// heap, with elements of `element` bytes: the heap byte, on a 64 KiB line
+/// and not the copy's own first byte, from which a buffer has the view's
+/// first byte a whole number of elements in. Lines above the copy's start
+/// are tried before those below it, nearest first, so a view that had a
+/// line with no lead keeps it. `None` if no line up to the view's byte has
+/// it, or `element` is 0. (larpcity/larp a582c51.)
+fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
+    if element == 0 {
+        return None;
+    }
+    let at = lead.checked_add(offset)?;
+    // The grid repeats within `element` lines either way.
+    let above = (1..element).map(|k| lead + k * GRID_LINE);
+    let below = (1..element).filter_map(|k| lead.checked_sub(k * GRID_LINE));
+    above.chain(below).find(|&from| from <= at && (at - from).is_multiple_of(element))
+}
+
+/// For a view `offset` bytes into a copy of `bytes` bytes placed `lead`
+/// bytes into its host heap, off the copy's element grid: the heap byte the
+/// buffer it is made on starts at ([`grid_start`]), the view's first byte in
+/// that buffer (a whole number of elements in), and the buffer's bytes (to
+/// the copy's end, the heap's). `None` where [`grid_start`] has no line or
+/// the line lies past the copy.
+fn alias_in_heap(offset: u64, element: u64, lead: u64, bytes: u64) -> Option<(u64, u64, u64)> {
+    let from = grid_start(offset, element, lead)?;
+    let end = lead.checked_add(bytes)?;
+    if from >= end {
+        return None;
+    }
+    Some((from, lead + offset - from, end - from))
+}
+
+/// Typed views made on a buffer from the lines below the fed heap's copy
+/// (views 0.6.12 left null): so far, and of 12-byte elements.
+pub(crate) static BELOW_COPY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
@@ -1704,6 +1771,51 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
     out
 }
 
+/// The counts of [`off_grid_minute`] since the start, as last said.
+static OFF_GRID_SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// From the counts since the start (`now`) and those last said (`said`),
+/// both [views left null off their element grid, of 12-byte elements,
+/// unordered, made from the lines below the fed heap's copy, of 12-byte
+/// elements left null in the fed heap]: those since.
+fn off_grid_minute(now: [u64; 5], said: [u64; 5]) -> [u64; 5] {
+    std::array::from_fn(|i| now[i].saturating_sub(said[i]))
+}
+
+/// The memory line's count of buffer views left null off their host copy's
+/// element grid in the last minute (the "not on an element of its host copy,
+/// left null" warning is said once), and of those `LARP_LOOSE_RGB32` made
+/// from the lines below the fed heap's copy: a run with the switch on should
+/// say 0 of 12-byte elements left null in the fed heap each minute (views of
+/// other copies off their elements are left null either way).
+fn off_grid_line() {
+    let null = &crate::descriptor::host::OFF_ELEMENT_NULL;
+    let now = [
+        null[0].load(Ordering::Relaxed),
+        null[1].load(Ordering::Relaxed),
+        null[2].load(Ordering::Relaxed),
+        BELOW_COPY[0].load(Ordering::Relaxed),
+        null[3].load(Ordering::Relaxed),
+    ];
+    let said = std::array::from_fn(|i| OFF_GRID_SAID[i].swap(now[i], Ordering::Relaxed));
+    let minute = off_grid_minute(now, said);
+    tracing::info!(
+        target: "larp_gpu::host",
+        "buffer views left null off their host copy's element grid in the last minute: {} ({} of 12-byte elements, {} of \
+         them in the fed heap), \
+         unordered {}; so far {}; made from the spare lines below the fed heap's copy in the last minute {}, so far {} \
+         (LARP_LOOSE_RGB32 {})",
+        minute[0],
+        minute[1],
+        minute[4],
+        minute[2],
+        now[0],
+        minute[3],
+        now[3],
+        if loose_rgb32_on() { "on" } else { "off" },
+    );
+}
+
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
@@ -1722,6 +1834,7 @@ pub(crate) fn memory_line() {
             (Arc::as_ptr(s) as usize, s.len, Arc::strong_count(s), crate::host::references(&s.buffer))
         }))
     };
+    off_grid_line();
     let kept: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
@@ -2148,15 +2261,22 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let lead = if loose_rgb32_on() { LEAD } else { 0 };
+        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, lead)?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
+        tracing::info!(
+            target: "larp_gpu::host",
+            lead_kib = lead >> 10,
+            "fed graphics heap: its copy placed this far into its host heap; with spare lines below it, typed views of \
+             12-byte elements in its first lines are made, not left null (LARP_LOOSE_RGB32, 0: none, as 0.6.12)"
+        );
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, lead, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
 
@@ -2181,9 +2301,9 @@ impl Shadow {
     /// the grid by 65,536 mod 12 = 4 bytes, so a buffer from the heap's 0th,
     /// 1st or 2nd line has such a view on an element.
     ///
-    /// The fed heap's copy is placed over a heap of the layer's for this
-    /// ([`Shadow::fed_copy`]): the buffers from its later lines take no
-    /// memory and show the copy's bytes, which
+    /// The fed heap's copy is placed in a heap of the layer's for this
+    /// ([`Shadow::fed_copy`]), [`LEAD`] bytes up: the buffers from its other
+    /// lines take no memory and show the copy's bytes, which
     /// reach the card through the copy's own buffer alone (the feed's
     /// copies, in submissions of their own ahead of the lists'; shaders'
     /// writes). No aliasing barrier is recorded between a list's write
@@ -2192,30 +2312,39 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// A view in the heap's first line (or its first two, where its bytes
-    /// lie 8 past an element) has no line below it to start from, and is
-    /// left null. Every other copy is a buffer of its own with no heap to
-    /// place in: its views off its elements are left null. Unordered views
-    /// off an element are not made here at all (`crate::descriptor::host`
-    /// `buffer_uav`).
+    /// A view in the copy's first lines has no line above the copy's start
+    /// below it: its buffer starts in the [`LEAD`] lines below the copy,
+    /// whose bytes no view reads (a view begins in the copy). With
+    /// `LARP_LOOSE_RGB32=0` there are none, and such a view (in the first
+    /// line, or the first two where its bytes lie 8 past an element) is left
+    /// null, as in 0.6.12. Every other copy is a buffer of its own with no
+    /// heap to place in: its views off its elements are left null. Unordered
+    /// views off an element are not made here at all
+    /// (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
-            return None;
+        let (from, at, bytes) = alias_in_heap(offset, element, lines.lead, lines.bytes)?;
+        if from < lines.lead {
+            BELOW_COPY[0].fetch_add(1, Ordering::Relaxed);
+            BELOW_COPY[1].fetch_add(u64::from(element == 12), Ordering::Relaxed);
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    target: "larp_gpu::host",
+                    offset,
+                    element,
+                    from,
+                    at,
+                    "buffer view: RGB32 on a loose window placed in the spare lines below the fed heap's copy, not left \
+                     null (LARP_LOOSE_RGB32; skuza-oss/vodka #1615, larpcity/larp a582c51)"
+                );
+            }
         }
-        let bytes = lines.bytes - from;
+        let end = lines.lead + lines.bytes;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+            return Some((buffer.1.clone(), at, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2225,10 +2354,10 @@ impl Shadow {
             "fed graphics heap: a buffer of {} MB placed at {from:#x} of its host heap of {} MB for typed buffer views of \
              {element}-byte elements on its element grid",
             bytes >> 20,
-            lines.bytes >> 20
+            end >> 20
         );
-        made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        made.push((from, buffer.clone()));
+        Some((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -5575,5 +5704,131 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+}
+
+/// The spare lines below the fed heap's copy (`LARP_LOOSE_RGB32`; tests of
+/// larpcity/larp a582c51's `grid_start`, smacket-dev, with this build's
+/// logged offset and the buffer's bytes).
+#[cfg(test)]
+mod grid_start_tests {
+    use super::{GRID_LINE, LEAD, alias_in_heap, grid_start, off_grid_minute};
+
+    const LINE: u64 = GRID_LINE;
+
+    /// The view's first byte lies a whole number of elements into the
+    /// buffer from `from`, on a line, and not the copy's own buffer.
+    fn on_grid(offset: u64, element: u64, from: u64) -> bool {
+        let at = LEAD + offset;
+        from != LEAD && from % LINE == 0 && from <= at && (at - from) % element == 0
+    }
+
+    #[test]
+    fn the_spare_lines_are_two_64_kib_lines() {
+        assert_eq!(LINE, 65_536);
+        assert_eq!(LEAD, 131_072);
+        // A line moves the 12-byte grid by 4 bytes: lines 0, 1 and 2 below
+        // the copy reach residues 0, 4 and 8.
+        assert_eq!(LINE % 12, 4);
+        assert_eq!(LEAD % 12, 8);
+    }
+
+    /// 0.6.12's log: offset 72,800, 8 bytes past a 12-byte element, in the
+    /// copy's second line, left null; and larpcity/larp's two play runs.
+    #[test]
+    fn logged_views_get_a_buffer_from_below_the_copy() {
+        assert_eq!(72_800 % 12, 8);
+        for offset in [72_800, 30_032, 8_656] {
+            assert_eq!(grid_start(offset, 12, 0), None, "offset {offset}: 0.6.12 had none");
+            let from = grid_start(offset, 12, LEAD).expect("a line below the copy");
+            assert!(from < LEAD, "offset {offset}: from {from:#x}");
+            assert!(on_grid(offset, 12, from), "offset {offset}");
+        }
+        // 72,800 + 131,072 - 65,536 = 138,336 = 11,528 elements of 12.
+        let (from, at, bytes) = alias_in_heap(72_800, 12, LEAD, 4 << 20).unwrap();
+        assert_eq!((from, at, bytes), (LINE, 138_336, LEAD + (4 << 20) - LINE));
+        assert_eq!(at % 12, 0);
+    }
+
+    /// Views past the first lines keep the buffer above the copy's start
+    /// they had before (one line up for 4 past an element, two for 8): only
+    /// views 0.6.12 left null change.
+    #[test]
+    fn later_views_keep_their_line_above() {
+        for offset in (2 * LINE..6 * LINE).step_by(4) {
+            if offset % 12 == 0 {
+                continue;
+            }
+            let old = grid_start(offset, 12, 0).unwrap_or_else(|| panic!("offset {offset}: 0.6.12 had a line"));
+            assert_eq!(grid_start(offset, 12, LEAD), Some(old + LEAD), "offset {offset}");
+        }
+    }
+
+    /// Every dword of the copy's first lines (and further) off the grid is
+    /// reached for 12-byte elements, on the grid, inside the copy, with the
+    /// view's bytes to the copy's end.
+    #[test]
+    fn every_dword_is_reached_and_stays_in_the_copy() {
+        let bytes = 4 << 20;
+        for offset in (0..4 * LINE).step_by(4) {
+            if offset % 12 == 0 {
+                continue;
+            }
+            let from = grid_start(offset, 12, LEAD).unwrap_or_else(|| panic!("offset {offset}"));
+            assert!(on_grid(offset, 12, from), "offset {offset}");
+            let (f, at, width) = alias_in_heap(offset, 12, LEAD, bytes).unwrap();
+            assert_eq!(f, from);
+            assert_eq!(f + at, LEAD + offset, "the view's first byte is the title's");
+            assert_eq!(at % 12, 0, "a whole number of elements in");
+            assert_eq!(f + width, LEAD + bytes, "the buffer ends at the copy's end");
+            assert_eq!(width - at, bytes - offset, "the view reaches what it reached");
+        }
+    }
+
+    /// Off (`LARP_LOOSE_RGB32=0`): no lines below, the 0.6.12 lines.
+    #[test]
+    fn without_a_lead_the_old_lines() {
+        for offset in (0..6 * LINE).step_by(4) {
+            if offset % 12 == 0 {
+                continue;
+            }
+            let old = (1..12u64).find(|&k| k * LINE <= offset && (offset - k * LINE) % 12 == 0).map(|k| k * LINE);
+            assert_eq!(grid_start(offset, 12, 0), old, "offset {offset}");
+        }
+    }
+
+    /// Other strides keep a line above where they had one; a line past the
+    /// copy, an element of 0 or a lead that overflows give none.
+    #[test]
+    fn other_strides_and_bad_inputs() {
+        assert_eq!(grid_start(LINE + 20, 20, LEAD), Some(LEAD + LINE));
+        assert_eq!(grid_start(LINE + 20, 20, 0), Some(LINE));
+        assert_eq!(grid_start(100, 0, LEAD), None);
+        assert_eq!(grid_start(4, 12, u64::MAX), None);
+        // A copy of one line: a view 4 past an element would need the line
+        // above, past its end, so it takes one below.
+        let (from, _, _) = alias_in_heap(4, 12, LEAD, LINE).unwrap();
+        assert!(from < LEAD);
+        assert_eq!(grid_start(2 * LINE + 8, 12, 0), Some(LINE));
+        assert_eq!(alias_in_heap(2 * LINE + 8, 12, 0, LINE), None, "the line lies at the copy's end");
+        assert_eq!(alias_in_heap(4, 12, u64::MAX, LINE), None);
+    }
+
+    /// The minute's counts are those since the last line.
+    #[test]
+    fn the_minute_counts_since_the_last_line() {
+        assert_eq!(off_grid_minute([5, 3, 1, 9, 2], [2, 3, 0, 4, 1]), [3, 0, 1, 5, 1]);
+        assert_eq!(off_grid_minute([0; 5], [0; 5]), [0; 5]);
+        assert_eq!(off_grid_minute([1, 0, 0, 0, 0], [2, 0, 0, 0, 0]), [0; 5]);
+    }
+
+    /// The switch is on unless it says off.
+    #[test]
+    fn the_switch_is_on_by_default() {
+        use crate::cardmem::switch_on;
+        assert!(switch_on(None));
+        assert!(switch_on(Some("1")));
+        assert!(!switch_on(Some("0")));
+        assert!(!switch_on(Some("off")));
     }
 }

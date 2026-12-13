@@ -1560,6 +1560,7 @@ pub(crate) fn forget(resource: usize) {
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut staged = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1578,8 +1579,16 @@ pub(crate) fn forget(resource: usize) {
         log_ended(&mut ended, (count, i), ended_cap());
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
-        stage::forgot(i, generation);
+        if stage::forgot(i, generation) {
+            staged.push((i, generation));
+        }
     }
+    // `take_kept` holds an entry's lock while it reads the view table
+    // (`view_at`), so the kept views end after the table is unlocked: now,
+    // not at a later sweep (larpcity/larp #6491, issue #4810).
+    drop(ended);
+    drop(views);
+    stage::retire_released(&staged);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold

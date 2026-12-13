@@ -2823,7 +2823,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             // back only when the buffer is destroyed: `crate::heaps`). The
             // footprints name an upload cut that is not written again; the
             // drain's copy only reads it.
-            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
             drop(buffer);
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
@@ -2981,6 +2981,116 @@ fn upload_footprints(
     Ok(())
 }
 
+/// Whether an unsent level is read from its upload memory with AVX2
+/// streaming loads ([`tight_upload`]): `LARP_MIP_AVX2` is not `0`/`off`
+/// (read once) and the CPU has AVX2. Port of larpcity/larp#6555 (vanya890,
+/// carrying ows' #4969), GPL-3.0. Off: plain reads, as before.
+fn mip_avx2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("LARP_MIP_AVX2").is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2 = false;
+        let on = asked && avx2;
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            asked,
+            avx2,
+            "mips: unsent levels read from upload memory with AVX2 streaming loads (LARP_MIP_AVX2; larpcity/larp#6555)"
+        );
+        on
+    })
+}
+
+/// [`tight`] for an unsent level, read straight from the upload memory
+/// (write-combined on a discrete card, where a plain read of a large level
+/// took tens of milliseconds): with [`mip_avx2`], aligned streaming loads.
+///
+/// # Safety
+/// As [`tight`]; also, the rows are not written during the read, and the
+/// upload producer's writes are ordered before this call.
+unsafe fn tight_upload(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
+    // SAFETY: the caller's.
+    unsafe { tight_upload_with(mip_avx2(), base, parts, rows, row_bytes) }
+}
+
+/// [`tight_upload`] with the switch given: AVX2 when `avx2`, the CPU has
+/// it, a row is at least one vector and every row starts on a 32-byte
+/// boundary (the streaming load's alignment); else [`tight`]. The bytes
+/// are the same either way (`upload_row_tests`).
+///
+/// # Safety
+/// As [`tight_upload`].
+unsafe fn tight_upload_with(
+    avx2: bool,
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if avx2
+        && row_bytes >= 32
+        && std::arch::is_x86_feature_detected!("avx2")
+        && parts.iter().all(|(_, f)| {
+            base.wrapping_add(f.Offset as usize).addr().is_multiple_of(32) && f.Footprint.RowPitch.is_multiple_of(32)
+        })
+    {
+        // SAFETY: AVX2 is there and every row starts on a 32-byte boundary.
+        return unsafe { tight_upload_avx2(base, parts, rows, row_bytes) };
+    }
+    let _ = avx2;
+    // SAFETY: the caller's.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+/// [`tight`] with 32-byte streaming loads (`MOVNTDQA`, which reads a
+/// write-combined line into a streaming buffer instead of a slow uncached
+/// read per access; on ordinary memory a plain load), a plain copy of each
+/// row's tail.
+///
+/// # Safety
+/// As [`tight_upload`]; the CPU has AVX2; `base + Offset` of each part and
+/// each part's `RowPitch` are multiples of 32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tight_upload_avx2(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let mut out = Vec::<u8>::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
+    let end = row_bytes - row_bytes % 32;
+    // SAFETY: the producer's writes are ordered before the call (the MIPS
+    // lock's hand-off); MFENCE drains write-combined stores still pending
+    // before MOVNTDQA reads them. Each aligned vector stays inside its row,
+    // the tail completes it, and `out` has room for every row.
+    unsafe {
+        _mm_mfence();
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                let src = base.add(f.Offset as usize + row * pitch);
+                let dst = out.as_mut_ptr().add(out.len());
+                for at in (0..end).step_by(32) {
+                    _mm256_storeu_si256(dst.add(at).cast(), _mm256_stream_load_si256(src.add(at).cast()));
+                }
+                std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), row_bytes - end);
+                out.set_len(out.len() + row_bytes);
+            }
+        }
+        _mm_mfence();
+    }
+    out
+}
+
 /// The pieces `parts` (footprints from `base`) as one plain image: per
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
@@ -2998,6 +3108,255 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+#[cfg(test)]
+mod upload_row_tests {
+    use super::*;
+
+    /// xorshift64*: test data with no crate.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn footprint(offset: usize, pitch: usize, depth: usize) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset as u64,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch as u32, Depth: depth as u32, ..Default::default() },
+        }
+    }
+
+    /// The image `tight` should give, by slices of `mapped`.
+    fn expected(mapped: &[u8], parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: usize, row_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (_, f) in parts {
+            for row in 0..f.Footprint.Depth as usize * rows {
+                let at = f.Offset as usize + row * f.Footprint.RowPitch as usize;
+                out.extend_from_slice(&mapped[at..at + row_bytes]);
+            }
+        }
+        out
+    }
+
+    /// Writable memory of `len` bytes starting on a 64-byte boundary: on
+    /// the heap, or write-combined pages (`PAGE_WRITECOMBINE`, as an upload
+    /// heap's mapping on a discrete card).
+    struct Mapping {
+        ptr: *mut u8,
+        len: usize,
+        heap: Option<Vec<u8>>,
+    }
+    impl Mapping {
+        fn heap(len: usize) -> Self {
+            let mut v = vec![0u8; len + 64];
+            let skip = v.as_ptr().align_offset(64);
+            // SAFETY: `skip` < 64, inside the 64 extra bytes.
+            let ptr = unsafe { v.as_mut_ptr().add(skip) };
+            Mapping { ptr, len, heap: Some(v) }
+        }
+        fn write_combined(len: usize) -> Option<Self> {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc};
+            // SAFETY: a fresh allocation, freed in `drop`.
+            let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_WRITECOMBINE) };
+            (!ptr.is_null()).then(|| Mapping { ptr: ptr.cast(), len, heap: None })
+        }
+        fn fill(&mut self, rng: &mut Rng) {
+            for chunk in 0..self.len / 8 {
+                // SAFETY: inside the mapping; 8-byte aligned.
+                unsafe { self.ptr.cast::<u64>().add(chunk).write(rng.next()) };
+            }
+            for at in self.len / 8 * 8..self.len {
+                // SAFETY: inside the mapping.
+                unsafe { self.ptr.add(at).write(rng.next() as u8) };
+            }
+        }
+        fn bytes(&self) -> Vec<u8> {
+            // SAFETY: the mapping's own bytes.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }.to_vec()
+        }
+    }
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            if self.heap.is_none() {
+                use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+                // SAFETY: from `VirtualAlloc`, released once.
+                unsafe { VirtualFree(self.ptr.cast(), 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    /// Random footprints over `mapping`: 1 to 3 parts out of order, each of
+    /// 1 to 3 slices of `rows` rows; an offset and pitch on 32 bytes or not
+    /// (`aligned`), the pitch at least the row.
+    fn random_parts(
+        rng: &mut Rng,
+        len: usize,
+        rows: usize,
+        row_bytes: usize,
+        aligned: bool,
+    ) -> Option<Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>> {
+        let count = 1 + rng.below(3);
+        let mut parts = Vec::new();
+        let mut at = rng.below(97);
+        for sub in 0..count {
+            let pad = rng.below(80);
+            let (mut offset, mut pitch) = (at, row_bytes + pad);
+            if aligned {
+                offset = offset.next_multiple_of(32);
+                pitch = pitch.next_multiple_of(32);
+            }
+            let depth = 1 + rng.below(3);
+            let span = (depth * rows - 1) * pitch + row_bytes;
+            if offset + span > len {
+                return None;
+            }
+            parts.push((sub as u32 * 2 + 1, footprint(offset, pitch, depth)));
+            at = offset + span + rng.below(64);
+        }
+        // Out of order, as a level's slices may lie in the upload.
+        for i in (1..parts.len()).rev() {
+            parts.swap(i, rng.below(i + 1));
+        }
+        Some(parts)
+    }
+
+    fn avx2() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    /// The AVX2 read gives byte for byte what the plain read gives, over
+    /// random data, row widths (below, at and past one and several vectors,
+    /// with and without a tail), rows, slices, parts out of order, padding,
+    /// and offsets and pitches on 32 bytes and not; on the heap and on
+    /// write-combined pages. The switch's on and off agree too.
+    #[test]
+    fn avx2_rows_match_plain_rows_over_random_footprints() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut through_avx2 = 0;
+        for write_combined in [false, true] {
+            let len = 64 * 1024;
+            let mut mapping = if write_combined { Mapping::write_combined(len).expect("write-combined pages") } else { Mapping::heap(len) };
+            for round in 0..1500 {
+                if round % 100 == 0 {
+                    mapping.fill(&mut rng);
+                }
+                let bytes = mapping.bytes();
+                let row_bytes = match rng.below(4) {
+                    0 => [1, 2, 4, 8, 16, 31, 32, 33, 48, 49, 63, 64, 65, 81, 95, 96, 97, 128][rng.below(18)],
+                    1 => 1 + rng.below(64),
+                    2 => 32 * (1 + rng.below(16)) + rng.below(2) * rng.below(32),
+                    _ => 1 + rng.below(1200),
+                };
+                let rows = 1 + rng.below(6);
+                let aligned = rng.below(4) != 0;
+                // A base off the mapping's start by up to 63 bytes: rows
+                // aligned to 32 relative to the base may not be in memory.
+                let skew = if rng.below(3) == 0 { rng.below(64) } else { 0 };
+                let Some(parts) = random_parts(&mut rng, len - skew, rows, row_bytes, aligned) else { continue };
+                // SAFETY: every footprint lies inside the mapping past `skew`.
+                let base = unsafe { mapping.ptr.add(skew) };
+                let want = expected(&bytes[skew..], &parts, rows, row_bytes);
+                // SAFETY: as above, and nothing writes the mapping meanwhile.
+                let plain = unsafe { tight(base, &parts, rows as u32, row_bytes as u32) };
+                let on = unsafe { tight_upload_with(true, base, &parts, rows as u32, row_bytes as u32) };
+                let off = unsafe { tight_upload_with(false, base, &parts, rows as u32, row_bytes as u32) };
+                let what = || format!("wc={write_combined} round={round} row_bytes={row_bytes} rows={rows} skew={skew} parts={:?}", parts.iter().map(|(s, f)| (s, f.Offset, f.Footprint.RowPitch, f.Footprint.Depth)).collect::<Vec<_>>());
+                assert_eq!(plain, want, "{}", what());
+                assert_eq!(on, want, "{}", what());
+                assert_eq!(off, want, "{}", what());
+                let on_vectors = row_bytes >= 32
+                    && parts.iter().all(|(_, f)| (base as usize + f.Offset as usize).is_multiple_of(32) && f.Footprint.RowPitch.is_multiple_of(32));
+                if on_vectors && avx2() {
+                    // SAFETY: AVX2 is there; every row starts on 32 bytes.
+                    let direct = unsafe { tight_upload_avx2(base, &parts, rows as u32, row_bytes as u32) };
+                    assert_eq!(direct, want, "{}", what());
+                    through_avx2 += 1;
+                }
+            }
+        }
+        if avx2() {
+            assert!(through_avx2 > 1000, "only {through_avx2} cases took the AVX2 read");
+        }
+    }
+
+    /// Upstream's case (larpcity/larp#6555): two parts in reverse order, two
+    /// slices each, widths around one, two and two and a half vectors,
+    /// aligned and unaligned offsets and pitches.
+    #[test]
+    fn upload_rows_keep_slice_order_and_exclude_padding() {
+        #[repr(align(32))]
+        struct Mapped([u8; 512]);
+        let mapped = Mapped(std::array::from_fn(|i| (i ^ (i >> 4)) as u8));
+        for (offset, pitch) in [(32, 96), (33, 96), (32, 97)] {
+            let parts = [(5, footprint(256 + offset, pitch, 2)), (1, footprint(offset, pitch, 2))];
+            for width in [31, 32, 49, 64, 81] {
+                let want: Vec<u8> = [256 + offset, 256 + offset + pitch, offset, offset + pitch]
+                    .into_iter()
+                    .flat_map(|at| mapped.0[at..at + width].iter().copied())
+                    .collect();
+                for avx2 in [false, true] {
+                    // SAFETY: both footprints hold two rows inside the mapping.
+                    let got = unsafe { tight_upload_with(avx2, mapped.0.as_ptr(), &parts, 1, width as u32) };
+                    assert_eq!(got, want, "offset={offset}, pitch={pitch}, width={width}, avx2={avx2}");
+                }
+            }
+        }
+    }
+
+    /// Nanoseconds of the plain and the AVX2 read of one level, median of
+    /// several runs, on the heap and on write-combined pages (what an
+    /// upload heap is on a discrete card). Not a test: run with
+    /// `--ignored --nocapture mips::upload_row_tests::bench`.
+    #[test]
+    #[ignore]
+    fn bench_unsent_level_read() {
+        assert!(avx2(), "the AVX2 read needs AVX2");
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for (name, width, height) in [("256 KiB", 1024usize, 256usize), ("4 MiB", 4096, 1024), ("16 MiB", 8192, 2048)] {
+            let pitch = width.next_multiple_of(256);
+            let len = pitch * height + 4096;
+            let parts = [(0u32, footprint(512, pitch, 1))];
+            for write_combined in [false, true] {
+                let mut mapping = if write_combined { Mapping::write_combined(len).expect("write-combined pages") } else { Mapping::heap(len) };
+                mapping.fill(&mut rng);
+                let time = |avx2: bool| {
+                    let mut runs: Vec<u128> = (0..9)
+                        .map(|_| {
+                            let began = std::time::Instant::now();
+                            // SAFETY: the footprint lies inside the mapping.
+                            let image = unsafe { tight_upload_with(avx2, mapping.ptr, &parts, height as u32, width as u32) };
+                            let ns = began.elapsed().as_nanos();
+                            std::hint::black_box(image);
+                            ns
+                        })
+                        .collect();
+                    runs.sort_unstable();
+                    runs[runs.len() / 2]
+                };
+                // SAFETY: as above.
+                let same = unsafe {
+                    tight_upload_with(false, mapping.ptr, &parts, height as u32, width as u32)
+                        == tight_upload_with(true, mapping.ptr, &parts, height as u32, width as u32)
+                };
+                let (plain, avx2) = (time(false), time(true));
+                println!(
+                    "bench mips upload read {name} ({}): plain {plain} ns, avx2 {avx2} ns, x{:.2}, same bytes {same}",
+                    if write_combined { "write-combined" } else { "heap" },
+                    plain as f64 / avx2.max(1) as f64
+                );
+                assert!(same);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

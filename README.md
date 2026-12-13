@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.12" src="https://img.shields.io/badge/vers%C3%A3o-0.6.12-107c10">
+  <img alt="Versão 0.6.13" src="https://img.shields.io/badge/vers%C3%A3o-0.6.13-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="docs/PERGUNTAS-COMUNS.md">Perguntas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
@@ -89,7 +89,7 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
 
-**Versão 0.6.12:** lançador 0.6.12 e motor FAVELA-29: correções de imagem portadas (sombras, água preta com GI Ultra, nuvens), DLAA no Series S, resoluções 16:10 e 1600x900, predefinições com nomes de console até PS5 Pro e PC, F10 que aplica sem Enter, mods extremos e janelinha de mods, tela Online nova com saves separados e ping, FSR incluso, guia da primeira abertura, Preparar o PC, Preparar o jogo agora, Configurar para o meu PC, Voltar à versão anterior e relatos automáticos com o seu consentimento. **Muita coisa é nova e ainda pouco testada no jogo**, e esta versão não promete ms a menos (o ganho medido da semana, −1,6 ms, já veio na 0.6.11). Veja tudo nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.12) e no [CHANGELOG](CHANGELOG.md).
+**Versão 0.6.13:** lançador 0.6.13 e motor FAVELA-30: correção da sombra do sol em degraus e piscando (no teste no jogo, nenhuma vista vazia por minuto; ainda precisa de mais gente conferindo na tela), voz das ligações no alto-falante do DualSense em qualquer canal de voz, pedidos de virar e gerar nos Mods extremos que não travam mais em "carregando" (a troca em si ainda não funciona no jogo), opções iguais no lançador e no F10 em todos os modos, opções que não ficam mais cinza depois de jogar, convite pela internet ligado de fábrica, arte do seu próprio jogo no painel "Preparando os shaders" e portes de estabilidade do larpcity/larp e do vodka. Esta versão **não promete ms a menos**: no teste no jogo, em 4K com ray tracing, DLSS Qualidade e geração de quadros 2x, ficou em cerca de 40 ms por quadro. Veja tudo nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.13) e no [CHANGELOG](CHANGELOG.md).
 
 ### Como instalar a sua tabela BCPack
 

@@ -169,6 +169,17 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Buffer views left null off an element of their host copy ("buffer view:
+/// not on an element of its host copy, left null"), since the start: shader
+/// resource views, of them of 12-byte elements, unordered views, and shader
+/// resource views of 12-byte elements in the fed graphics heap (the only
+/// copy with lines to alias, the one `LARP_LOOSE_RGB32` fixes: other copies'
+/// views off their elements stay null either way). Said once a minute with
+/// the count of the last minute (`crate::shadow` `memory_line`), so a run
+/// can show none were.
+pub(crate) static OFF_ELEMENT_NULL: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
@@ -3210,6 +3221,10 @@ fn buffer_srv_on(
                     element,
                     "buffer view: not on an element of its host copy, left null"
                 );
+                OFF_ELEMENT_NULL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                OFF_ELEMENT_NULL[1].fetch_add(u64::from(element == 12), std::sync::atomic::Ordering::Relaxed);
+                OFF_ELEMENT_NULL[3]
+                    .fetch_add(u64::from(element == 12 && shadow.has_grids()), std::sync::atomic::Ordering::Relaxed);
                 let why = match () {
                     () if element == 0 => w::REFUSED,
                     () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
@@ -3350,6 +3365,7 @@ fn buffer_uav(
     } else {
         if element == 0 || offset % element != 0 {
             once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
+            OFF_ELEMENT_NULL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
             null_buffer(w::OFF_ELEMENT);
             return None;
