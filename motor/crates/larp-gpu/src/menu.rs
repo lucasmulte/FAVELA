@@ -87,9 +87,9 @@ pub enum Mark {
     Intel,
 }
 
-/// The marks' pictures, in [`Mark`]'s order: white on clear, 64 pixels high.
-/// NVIDIA, AMD, Xbox, PlayStation and (14/12) Intel are the paths of Simple
-/// Icons 11.15.0 (CC0, the same the launcher draws), the PC's ours; made into
+/// The marks' pictures, in [`Mark`]'s order: white on clear, 64 by 64.
+/// FAVELA (14/12, design 042): our own line drawings on a 24 grid (Codex's
+/// design, not the companies' logos), the grid's margin kept; made into
 /// pictures by `src/menu/marcas/LEIA.md`.
 pub(crate) const MARKS: [&[u8]; 6] = [
     include_bytes!("menu/marcas/marca-nvidia.png"),
@@ -744,11 +744,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_mark_is_a_white_picture_64_high() {
+    fn every_mark_is_a_white_picture_64_square() {
         for (at, bytes) in MARKS.iter().enumerate() {
             let p = look::png(bytes.to_vec()).unwrap_or_else(|| panic!("mark {at} is a picture"));
-            assert_eq!(p.size.1, 64, "mark {at}");
-            assert!(p.size.0 >= 32 && p.size.0 <= 320, "mark {at}: {:?}", p.size);
+            // (14/12, design 042: square, the 24 grid's margin in the picture.)
+            assert_eq!(p.size, (64, 64), "mark {at}");
             // White (premultiplied: each colour the alpha, but for the rounding of the edges) where it is drawn.
             assert!(p.rgba.chunks_exact(4).all(|px| px[..3].iter().all(|c| c.abs_diff(px[3]) <= 3)), "mark {at} is not white");
             assert!(p.rgba.chunks_exact(4).any(|px| px[3] == 255) && p.rgba.chunks_exact(4).any(|px| px[3] == 0), "mark {at}");

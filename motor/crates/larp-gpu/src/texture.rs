@@ -161,9 +161,28 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a skipped copy is never taken as up to date by later draws of the list. Without the
     // switch: no barrier, as before.
     let source_copy = crate::resource::host_side_ref(source).map(|(copy, _)| copy);
+    // larpcity/larp pull request 6697 (vanya890, merged as 98b6413d389b2205d1f2ef7d0866829e555c4282):
+    // the view is refreshed too when the source's write generation in the list moved since the
+    // view was last copied (`HostList::alias_write_epoch`): a read of the source between its write
+    // and this copy leaves its last use a read, which alone would hide the write. The generation
+    // is captured here, before the copy is recorded, and committed after it. `LARP_ALIAS_REFRESH=0`:
+    // as before, by the last use alone ([`alias_refresh`]).
+    // (Off: nothing below is asked or noted, as before the port.)
+    let epoch = if alias_refresh() {
+        match (crate::resource::host_side_ref(placed).map(|(copy, _)| copy), source_copy) {
+            (Some(alias), Some(from)) => {
+                let (dirty, epoch) = list.alias_write_epoch(alias, from);
+                Some((alias, from, dirty, epoch))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let alias_dirty = epoch.is_some_and(|(_, _, dirty, _)| dirty);
     // (With the switch: a view already copied in this list and not written since returns here,
     // before the list's entries are scanned, as below without the switch.)
-    if crate::barriers::keep_srv_layout() && !list.needs_alias_copy(placed as usize, source_copy) {
+    if crate::barriers::keep_srv_layout() && !alias_dirty && !list.needs_alias_copy(placed as usize, source_copy) {
         return true;
     }
     let (to_copy, back_from_copy, source_is_dsr) = match source_copy {
@@ -176,7 +195,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // read, or its write generation moved since the last copy: a read of
+    // it between the write and this copy must not hide the write). The
+    // copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
@@ -191,7 +212,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         };
         list.uses(source, copy, state)
     });
-    if !first && !written {
+    if !first && !written && !alias_dirty {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
@@ -272,8 +293,34 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    if let Some((alias, from, _, epoch)) = epoch {
+        list.alias_refreshed(alias, from, epoch);
+    }
     list.keep(&through.buffer);
     true
+}
+
+/// Whether an alias view is also refreshed when its source's write
+/// generation in the list moved since the view was last copied
+/// ([`alias`]; larpcity/larp pull request 6697 by vanya890, merged as
+/// 98b6413d389b2205d1f2ef7d0866829e555c4282, GPL-3.0-or-later; adapted on 2026-12-14 for FAVELA).
+/// On by default, an image fix: `LARP_ALIAS_REFRESH=0` (`off`, `false`,
+/// `no`) leaves it to the source's last use alone, as before, for an A/B
+/// of the image or the card time (start line under `larp_gpu::host`).
+pub(crate) fn alias_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_ALIAS_REFRESH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if off {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "alias copies: refreshed by the source's last use alone, not its write generation (LARP_ALIAS_REFRESH=0, larpcity #6697 off)"
+            );
+        }
+        !off
+    })
 }
 
 /// A host copy or resolve writes `resource`: its contents are on the host,

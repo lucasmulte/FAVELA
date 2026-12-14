@@ -257,6 +257,12 @@ fn mark_tint(strong: bool) -> Color32 {
     colour::TEXT.gamma_multiply(if strong { 0.78 } else { 0.55 })
 }
 
+/// FAVELA (14/12, design 042): the side of a mark beside a tab's name (the
+/// design's smallest, 16) and beside an option's label (its list size, 18):
+/// square, the 24 grid's margin in the picture, its middle on the text's.
+const MARK_TAB: f32 = 16.0;
+const MARK_LINE: f32 = 18.0;
+
 /// Where mark `m` goes `high` points high with its left side at `x` and its
 /// middle at `y`, if its picture is there: the rectangle (at its own shape).
 fn mark_at(has: &[Option<(u32, u32)>; PICTURES], m: super::Mark, x: f32, y: f32, high: f32) -> Option<Rect> {
@@ -481,13 +487,15 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
         let tone = if here { colour::TEXT } else { colour::TEXT_2 };
         let name = p.text(pos2(x, row.center().y), Align2::LEFT_CENTER, &tab.name, text(if tall < 32.0 { 14.0 } else { 16.0 }), tone);
         // FAVELA (13/12): whose its options are, after the name where there is room.
-        let mut mx = name.max.x + 8.0;
-        let high = 11.0f32.min(tall - 10.0).max(1.0);
+        // (14/12, design 042: the marks are square on the 24 grid with its own
+        // margin: 16 points, the smallest the design allows, beside the name.)
+        let mut mx = name.max.x + 6.0;
+        let high = MARK_TAB.min(tall - 8.0).max(1.0);
         for &m in &tab.marks {
             match mark_at(has, m, mx, row.center().y, high) {
                 Some(to) if to.max.x <= row.max.x - 8.0 => {
                     p.image(TextureId::User(mark(m) as u64), to, whole, mark_tint(here));
-                    mx = to.max.x + 6.0;
+                    mx = to.max.x + 4.0;
                 }
                 _ => break,
             }
@@ -545,7 +553,7 @@ fn paint(ctx: &egui::Context, screen: &Screen, points: egui::Vec2, has: &[Option
         let label = p.text(pos2(row.min.x + 16.0, row.min.y + 20.0), Align2::LEFT_CENTER, &line.label, text(17.0), colour::TEXT);
         // FAVELA (13/12): whose the option is, after its label (the labels stay in line).
         if let Some(m) = line.mark
-            && let Some(to) = mark_at(has, m, label.max.x + 10.0, row.min.y + 20.0, 13.0)
+            && let Some(to) = mark_at(has, m, label.max.x + 8.0, row.min.y + 20.0, MARK_LINE)
         {
             p.image(TextureId::User(mark(m) as u64), to, whole, mark_tint(here));
         }

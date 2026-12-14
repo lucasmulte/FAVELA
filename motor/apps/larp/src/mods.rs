@@ -2,14 +2,25 @@
 //!
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
+//!   once it has loaded; if it fails to load, larp loads them as without it.
+//!   (Ported from larpcity/larp 95974ea7, #2741, by VicO, 08/12, GPL-3.0-or-later.)
+//! - Every file the loader sees gets one line under `larp_gpu::host`: loaded, failed (with the
+//!   Windows error), left to its plugin host, or skipped as a file name already seen in an
+//!   earlier folder.
 //!
 //! FAVELA: the inherited MFG Unlocker loader (`LARP_MFG_UNLOCKER`, `LARP_MFG_UNLOCKER_DLL`) is
 //! gone from here. Since 13/12 `LARP_MFG_UNLOCKER` is read only by `larp_gpu`'s `extras` module: the
 //! unofficial MFG-Unlocker the player installed in the launcher ("Extras não oficiais", off by
 //! default, never bundled), its SHA-256 checked, loaded on RTX 20/30/40 only (as skuza-oss/vodka does).
+//! The `winmm.dll` proxy loader went with it, so larpcity/larp c3a4c820 (#2209) and 2cc0c6f9
+//! (#3316), both inside that loader, have nothing to apply to here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// The log target of the loader's lines: the product filter shows it.
+const LOG: &str = "larp_gpu::host";
 
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
@@ -32,9 +43,153 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
-/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\larp\mods`.
+/// Plugin hosts that load every `.asi` in their own folder themselves (lowercase
+/// file names). ViceHook's `loadPlugins` loads each `*.asi` beside `ViceHook.dll`
+/// from a copy in `%TEMP%`, so that Insert can reload them.
+const ASI_HOSTS: &[&str] = &["vicehook.dll"];
+
+/// What happened to one mod file in [`load_folders`].
+#[derive(Debug, PartialEq, Eq)]
+enum ModEvent {
+    /// larp loaded it.
+    Loaded(PathBuf),
+    /// larp's `LoadLibraryW` failed with this Windows error.
+    Failed(PathBuf, u32),
+    /// An `.asi` beside a plugin host ([`ASI_HOSTS`]) that larp loaded: the
+    /// host loads it. Loaded by larp as well, it would run twice (once from the
+    /// mods folder, once from the host's copy), or fail with error 126 when it
+    /// sorts before the host DLL it imports.
+    LeftToHost { asi: PathBuf, host: PathBuf },
+    /// A file whose name (case aside) was already seen in an earlier mods
+    /// folder: not loaded, the earlier one wins.
+    Duplicate { path: PathBuf, first: PathBuf },
+}
+
+fn has_ext(path: &Path, ext: &str) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Loads the mods of `folders` (each one's `.dll` and `.asi` files, the
+/// folders in search order) with `load`, by file name within a folder, a file
+/// name already seen in an earlier folder skipped, and tells `event` what
+/// happened to each. In a folder with a plugin host larp loads (one that is
+/// not a duplicate of a host in an earlier folder), the `.asi` files wait for
+/// the host's result: left to the host once it has loaded, else loaded by
+/// larp after it, as without a host.
+fn load_folders(
+    folders: Vec<Vec<PathBuf>>,
+    mut load: impl FnMut(&Path) -> Result<(), u32>,
+    mut event: impl FnMut(ModEvent),
+) {
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
+    // Lowercase file name -> the path that took it first.
+    let mut seen: HashMap<String, PathBuf> = HashMap::new();
+    let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
+        match load(&path) {
+            Ok(()) => {
+                event(ModEvent::Loaded(path));
+                true
+            }
+            Err(code) => {
+                event(ModEvent::Failed(path, code));
+                false
+            }
+        }
+    };
+    for mut files in folders {
+        files.sort();
+        let host = files
+            .iter()
+            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains_key(&n)))
+            .cloned();
+        let mut waiting: Vec<PathBuf> = Vec::new();
+        let mut host_loaded = false;
+        for path in files {
+            let Some(name) = lower(&path) else { continue };
+            if let Some(first) = seen.get(&name) {
+                event(ModEvent::Duplicate { first: first.clone(), path });
+                continue;
+            }
+            seen.insert(name, path.clone());
+            if host.is_some() && has_ext(&path, "asi") {
+                waiting.push(path);
+            } else if host.as_ref() == Some(&path) {
+                host_loaded = load_one(path, &mut event);
+            } else {
+                load_one(path, &mut event);
+            }
+        }
+        for asi in waiting {
+            match &host {
+                Some(host) if host_loaded => event(ModEvent::LeftToHost { asi, host: host.clone() }),
+                _ => {
+                    load_one(asi, &mut event);
+                }
+            }
+        }
+    }
+}
+
+/// Reports one [`ModEvent`]: a line under [`LOG`] with the reason, and one on stderr.
+fn report(event: ModEvent) {
+    match event {
+        ModEvent::Loaded(dll) => {
+            let name = file_stem(&dll);
+            tracing::info!(target: LOG, mod_name = %name, path = %dll.display(), "mods: loaded");
+            eprintln!("Mod {name} loaded ({}).", dll.display());
+        }
+        ModEvent::Failed(dll, code) => {
+            let name = file_stem(&dll);
+            tracing::warn!(
+                target: LOG,
+                mod_name = %name,
+                path = %dll.display(),
+                error = code,
+                "mods: not loaded: LoadLibraryW failed with Windows error {code}"
+            );
+            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+        }
+        ModEvent::LeftToHost { asi, host } => {
+            let name = file_stem(&asi);
+            let host_file = host.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            tracing::info!(
+                target: LOG,
+                mod_name = %name,
+                path = %asi.display(),
+                host = %host.display(),
+                "mods: skipped: left to its plugin host {host_file}, which loads the .asi files beside it"
+            );
+            eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
+        }
+        ModEvent::Duplicate { path, first } => {
+            let name = file_stem(&path);
+            tracing::info!(
+                target: LOG,
+                mod_name = %name,
+                path = %path.display(),
+                first = %first.display(),
+                "mods: skipped: the same file name was already taken from an earlier mods folder"
+            );
+            eprintln!("Mod {name}: skipped ({}), {} comes first.", path.display(), first.display());
+        }
+    }
+}
+
+/// A mods folder's identity for reading it once: its components, lowercase
+/// (Windows file names ignore case; `C:\x\mods` and `c:\X\mods\` are one folder).
+fn folder_key(dir: &Path) -> Vec<String> {
+    dir.components().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase()).collect()
+}
+
+/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
+/// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        tracing::info!(target: LOG, "mods: LARP_NO_MODS=1, no native mod is loaded");
         return;
     }
     let mut dirs = Vec::new();
@@ -50,47 +205,299 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
-    let mut seen_names: HashSet<String> = HashSet::new();
-    let mut dlls: Vec<PathBuf> = Vec::new();
+    // The same folder reached twice (the engine installed in `%LOCALAPPDATA%\larp\<dir>`, so its
+    // root's `mods` is the user's folder too) is read once, case aside, as Windows names it.
+    let mut read: HashSet<Vec<String>> = HashSet::new();
+    let folders: Vec<Vec<PathBuf>> = dirs
+        .iter()
+        .filter(|dir| read.insert(folder_key(dir)))
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .collect()
+        })
+        .collect();
 
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
-                    })
-            })
-            .collect();
-        found.sort();
-        for path in found {
-            if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
-                if seen_names.insert(file_name) {
-                    dlls.push(path);
+    load_folders(folders, load_library, report);
+}
+
+#[cfg(test)]
+mod load_folders_tests {
+    // larpcity/larp 95974ea7 (#2741, VicO): the first eight tests; the
+    // duplicate events are FAVELA's.
+    use super::*;
+
+    fn folder(dir: &str, files: &[&str]) -> Vec<PathBuf> {
+        files.iter().map(|f| Path::new(dir).join(f)).collect()
+    }
+
+    /// Runs [`load_folders`] with a stand-in loader that fails with error 126
+    /// for the file names in `failing`: the paths it was asked to load, in
+    /// order, and the events.
+    fn run(folders: Vec<Vec<PathBuf>>, failing: &[&str]) -> (Vec<PathBuf>, Vec<ModEvent>) {
+        let mut asked = Vec::new();
+        let mut events = Vec::new();
+        load_folders(
+            folders,
+            |path| {
+                asked.push(path.to_path_buf());
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if failing.iter().any(|f| f.eq_ignore_ascii_case(&name)) { Err(126) } else { Ok(()) }
+            },
+            |event| events.push(event),
+        );
+        (asked, events)
+    }
+
+    fn loaded(path: &str) -> ModEvent {
+        ModEvent::Loaded(PathBuf::from(path))
+    }
+
+    fn left(asi: &str, host: &str) -> ModEvent {
+        ModEvent::LeftToHost { asi: PathBuf::from(asi), host: PathBuf::from(host) }
+    }
+
+    fn duplicate(path: &str, first: &str) -> ModEvent {
+        ModEvent::Duplicate { path: PathBuf::from(path), first: PathBuf::from(first) }
+    }
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn asi_beside_a_loaded_vicehook_are_left_to_it_whatever_their_name_sorts_as() {
+        // Kerosene.asi sorts before ViceHook.dll (it failed with 126); ViceMenu.asi,
+        // which ships with ViceHook, sorts after it (it was loaded twice).
+        let mods = folder(r"C:\Larp\mods", &["ViceMenu.asi", "ViceHook.dll", "Kerosene.asi"]);
+        let (asked, events) = run(vec![mods], &[]);
+        assert_eq!(asked, paths(&[r"C:\Larp\mods\ViceHook.dll"]));
+        assert_eq!(
+            events,
+            [
+                loaded(r"C:\Larp\mods\ViceHook.dll"),
+                left(r"C:\Larp\mods\Kerosene.asi", r"C:\Larp\mods\ViceHook.dll"),
+                left(r"C:\Larp\mods\ViceMenu.asi", r"C:\Larp\mods\ViceHook.dll"),
+            ]
+        );
+    }
+
+    #[test]
+    fn when_vicehook_fails_to_load_larp_loads_the_asi_itself_as_before() {
+        // ViceHook.dll missing a dependency (126): nothing will load its folder's
+        // .asi, so larp tries each, after the host, as it did without a host.
+        let mods = folder(r"C:\Larp\mods", &["ViceMenu.asi", "ViceHook.dll", "Trainer.asi"]);
+        let (asked, events) = run(vec![mods], &["ViceHook.dll"]);
+        assert_eq!(
+            asked,
+            paths(&[r"C:\Larp\mods\ViceHook.dll", r"C:\Larp\mods\Trainer.asi", r"C:\Larp\mods\ViceMenu.asi"])
+        );
+        assert_eq!(
+            events,
+            [
+                ModEvent::Failed(PathBuf::from(r"C:\Larp\mods\ViceHook.dll"), 126),
+                loaded(r"C:\Larp\mods\Trainer.asi"),
+                loaded(r"C:\Larp\mods\ViceMenu.asi"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_dlls_of_a_host_folder_still_load_in_name_order() {
+        let mods = folder(r"C:\Larp\mods", &["zeta.dll", "Kerosene.asi", "ViceHook.dll", "alpha.dll"]);
+        let (asked, _) = run(vec![mods], &[]);
+        // Byte order, as before: upper case sorts before lower case.
+        assert_eq!(
+            asked,
+            paths(&[r"C:\Larp\mods\ViceHook.dll", r"C:\Larp\mods\alpha.dll", r"C:\Larp\mods\zeta.dll"])
+        );
+    }
+
+    #[test]
+    fn the_host_is_found_whatever_its_case() {
+        let mods = folder(r"C:\Larp\mods", &["vicehook.DLL", "Kerosene.ASI"]);
+        let (_, events) = run(vec![mods], &[]);
+        assert_eq!(
+            events,
+            [loaded(r"C:\Larp\mods\vicehook.DLL"), left(r"C:\Larp\mods\Kerosene.ASI", r"C:\Larp\mods\vicehook.DLL")]
+        );
+    }
+
+    #[test]
+    fn without_a_host_every_dll_and_asi_is_loaded_as_before() {
+        let mods = folder(r"C:\Larp\mods", &["worldsmith.dll", "Trainer.asi"]);
+        let (asked, events) = run(vec![mods], &["worldsmith.dll"]);
+        assert_eq!(asked, paths(&[r"C:\Larp\mods\Trainer.asi", r"C:\Larp\mods\worldsmith.dll"]));
+        assert_eq!(
+            events,
+            [loaded(r"C:\Larp\mods\Trainer.asi"), ModEvent::Failed(PathBuf::from(r"C:\Larp\mods\worldsmith.dll"), 126)]
+        );
+    }
+
+    #[test]
+    fn a_host_leaves_only_the_asi_of_its_own_folder() {
+        // ViceHook loads the .asi beside it, not those of the other mods folders.
+        let root = folder(r"C:\Larp\mods", &["ViceHook.dll", "Kerosene.asi", "helper.dll"]);
+        let local = folder(r"C:\Users\me\AppData\Local\larp\mods", &["Other.asi"]);
+        let (_, events) = run(vec![root, local], &[]);
+        assert_eq!(
+            events,
+            [
+                loaded(r"C:\Larp\mods\ViceHook.dll"),
+                loaded(r"C:\Larp\mods\helper.dll"),
+                left(r"C:\Larp\mods\Kerosene.asi", r"C:\Larp\mods\ViceHook.dll"),
+                loaded(r"C:\Users\me\AppData\Local\larp\mods\Other.asi"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_host_larp_skips_does_not_leave_its_folders_asi() {
+        // The second ViceHook.dll is skipped as a duplicate, so it loads nothing:
+        // the .asi beside it is loaded by larp.
+        let root = folder(r"C:\Larp\mods", &["ViceHook.dll"]);
+        let bin = folder(r"C:\Larp\bin\mods", &["ViceHook.dll", "Plugin.asi"]);
+        let (asked, events) = run(vec![root, bin], &[]);
+        assert_eq!(asked, paths(&[r"C:\Larp\mods\ViceHook.dll", r"C:\Larp\bin\mods\Plugin.asi"]));
+        assert_eq!(
+            events,
+            [
+                loaded(r"C:\Larp\mods\ViceHook.dll"),
+                loaded(r"C:\Larp\bin\mods\Plugin.asi"),
+                duplicate(r"C:\Larp\bin\mods\ViceHook.dll", r"C:\Larp\mods\ViceHook.dll"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_name_seen_in_an_earlier_folder_is_skipped() {
+        let root = folder(r"C:\Larp\mods", &["ViceHook.dll", "Kerosene.asi"]);
+        let local = folder(r"C:\Users\me\AppData\Local\larp\mods", &["kerosene.asi", "worldsmith.dll"]);
+        let (asked, events) = run(vec![root, local], &[]);
+        assert_eq!(
+            asked,
+            paths(&[r"C:\Larp\mods\ViceHook.dll", r"C:\Users\me\AppData\Local\larp\mods\worldsmith.dll"])
+        );
+        // The order of the events: the root folder's (host, then its .asi), then the local one's.
+        assert_eq!(
+            events,
+            [
+                loaded(r"C:\Larp\mods\ViceHook.dll"),
+                left(r"C:\Larp\mods\Kerosene.asi", r"C:\Larp\mods\ViceHook.dll"),
+                duplicate(r"C:\Users\me\AppData\Local\larp\mods\kerosene.asi", r"C:\Larp\mods\Kerosene.asi"),
+                loaded(r"C:\Users\me\AppData\Local\larp\mods\worldsmith.dll"),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_file_seen_gets_exactly_one_event() {
+        // The launcher's <engine>\mods with ViceHook, the bin folder with a copy
+        // and a standalone trainer, and the user's folder: nothing goes unreported.
+        let root = folder(r"C:\Larp\mods", &["ViceHook.dll", "ViceMenu.asi", "Kerosene.asi", "worldsmith.dll"]);
+        let bin = folder(r"C:\Larp\bin\mods", &["VICEMENU.asi", "Trainer.asi"]);
+        let local = folder(r"C:\Users\me\AppData\Local\larp\mods", &["worldsmith.dll", "broken.dll"]);
+        let total = root.len() + bin.len() + local.len();
+        let (asked, events) = run(vec![root, bin, local], &["broken.dll"]);
+        assert_eq!(events.len(), total);
+        assert_eq!(
+            asked,
+            paths(&[
+                r"C:\Larp\mods\ViceHook.dll",
+                r"C:\Larp\mods\worldsmith.dll",
+                r"C:\Larp\bin\mods\Trainer.asi",
+                r"C:\Users\me\AppData\Local\larp\mods\broken.dll",
+            ])
+        );
+        let skipped = events
+            .iter()
+            .filter(|e| matches!(e, ModEvent::Duplicate { .. } | ModEvent::LeftToHost { .. }))
+            .count();
+        assert_eq!(skipped, 4);
+    }
+
+    /// The loader before 95974ea7 (favela/0615): every folder's files sorted,
+    /// a file name (case aside) taken by the first folder that has it, all
+    /// loaded in that order.
+    fn old_order(folders: &[Vec<PathBuf>]) -> Vec<PathBuf> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for files in folders {
+            let mut found = files.clone();
+            found.sort();
+            for path in found {
+                if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
+                    if seen.insert(name) {
+                        out.push(path);
+                    }
                 }
             }
         }
+        out
     }
 
-    for dll in dlls {
-        let name = dll
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match load_library(&dll) {
-            Ok(()) => {
-                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-                eprintln!("Mod {name} loaded ({}).", dll.display());
-            }
-            Err(code) => {
-                tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-                eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
-            }
+    #[test]
+    fn without_a_host_the_loads_are_the_old_loaders() {
+        // FAVELA: no ViceHook.dll in a folder (names that only look like it
+        // included), so nothing may change from favela/0615: the same files
+        // asked in the same order, and nothing left to a host.
+        let cases: Vec<Vec<Vec<PathBuf>>> = vec![
+            vec![],
+            vec![folder(r"C:\Larp\mods", &[])],
+            vec![folder(r"C:\Larp\mods", &["b.asi", "A.dll", "a.asi", "Z.ASI", "c.DLL"])],
+            vec![
+                folder(r"C:\Larp\mods", &["Trainer.asi", "worldsmith.dll"]),
+                folder(r"C:\Larp\bin\mods", &["TRAINER.ASI", "extra.asi", "ViceHook.asi"]),
+                folder(r"C:\Users\me\AppData\Local\larp\mods", &["Worldsmith.DLL", "ViceHook64.dll", "late.dll"]),
+            ],
+            vec![
+                folder(r"C:\Larp\bin\mods", &["ViceHooks.dll", "vicehook.dl", "ViceMenu.asi"]),
+                folder(r"C:\Users\me\AppData\Local\larp\mods", &["vicemenu.asi", "Kerosene.asi"]),
+            ],
+        ];
+        for folders in cases {
+            let expected = old_order(&folders);
+            let (asked, events) = run(folders.clone(), &["late.dll"]);
+            assert_eq!(asked, expected, "{folders:?}");
+            assert!(!events.iter().any(|e| matches!(e, ModEvent::LeftToHost { .. })), "{events:?}");
+            let tried = events.iter().filter(|e| matches!(e, ModEvent::Loaded(_) | ModEvent::Failed(..))).count();
+            assert_eq!(tried, expected.len());
         }
+    }
+
+    #[test]
+    fn with_a_loaded_host_larp_loads_no_file_name_twice_and_none_of_its_asi() {
+        // FAVELA: the launcher's ViceHook folder between two others: larp asks
+        // for each file name once at most, and never for an .asi beside the host.
+        let root = folder(r"C:\Larp\mods", &["Trainer.asi", "helper.dll"]);
+        let bin = folder(r"C:\Larp\bin\mods", &["ViceMenu.asi", "ViceHook.dll", "Kerosene.asi", "TRAINER.asi", "x.dll"]);
+        let local = folder(r"C:\Users\me\AppData\Local\larp\mods", &["kerosene.ASI", "Own.asi"]);
+        let (asked, _) = run(vec![root, bin, local], &[]);
+        let mut names: Vec<String> =
+            asked.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_ascii_lowercase()).collect();
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count, "{asked:?}");
+        assert!(!asked.iter().any(|p| p.starts_with(r"C:\Larp\bin\mods") && has_ext(p, "asi")), "{asked:?}");
+        assert_eq!(
+            asked,
+            paths(&[
+                r"C:\Larp\mods\Trainer.asi",
+                r"C:\Larp\mods\helper.dll",
+                r"C:\Larp\bin\mods\ViceHook.dll",
+                r"C:\Larp\bin\mods\x.dll",
+                r"C:\Users\me\AppData\Local\larp\mods\Own.asi",
+            ])
+        );
+    }
+
+    #[test]
+    fn a_folder_is_one_folder_whatever_its_case_or_trailing_separator() {
+        assert_eq!(folder_key(Path::new(r"C:\Users\Me\AppData\Local\larp\mods")), folder_key(Path::new(r"c:\users\me\appdata\local\LARP\mods\")));
+        assert_ne!(folder_key(Path::new(r"C:\Larp\mods")), folder_key(Path::new(r"C:\Larp\bin\mods")));
     }
 }

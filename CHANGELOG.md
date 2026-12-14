@@ -4,9 +4,9 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudo
 
 ## 0.6.15
 
-Lançador 0.6.15 + motor **FAVELA-32** (commit 8f42012, código em [`motor/`](motor/)). Quem está na 0.6.14 atualiza com um clique no próprio lançador.
+Lançador 0.6.15 + motor **FAVELA-32** (commit 724bac8, código em [`motor/`](motor/)). Quem está na 0.6.14 atualiza com um clique no próprio lançador.
 
-Medido no jogo (4K, RT, DLSS Qualidade, geração de quadros 2x, cópia do save): mesmo tempo da 0.6.14 na mesma sessão (~40,4 ms por quadro; 0.6.14 40,5/40,3, 0.6.15 40,4/40,6). Sem quedas nem erros da placa.
+Medido no jogo (4K, RT, DLSS Qualidade, geração de quadros 2x, cópia do save): mesmo tempo da 0.6.14 na mesma sessão (~40,4 ms por quadro; 0.6.14 40,5/40,3, 0.6.15 40,4/40,6). Sem quedas nem erros da placa. O motor final (724bac8) foi testado de novo do mesmo jeito: 40,3/40,6 ms, sem travar nem perder a placa.
 
 > **O que foi testado onde:** tudo o que roda no jogo foi visto **só no PC de referência do projeto, com uma NVIDIA RTX**. Os portes para **AMD** e o **XeSS da Intel** **não foram testados em nenhuma placa AMD ou Intel de verdade** (não temos nenhuma): passaram só nos testes automáticos, e na NVIDIA eles ficam desligados ou não mudam nada. O XeSS também ainda não rodou no jogo na nossa RTX. Se você tem Radeon ou Arc, mande o registro pelo **Reportar problema**.
 
@@ -18,6 +18,11 @@ Medido no jogo (4K, RT, DLSS Qualidade, geração de quadros 2x, cópia do save)
 - **Água:** duas correções no resolve da água (VODKA #1285 de PoolBoyVI e as gravações em resolução cheia, como no vodka v0.7.1) e o registro desse resolve conferido dentro do buffer que o jogo executa (de Nerr/larp-nerr f73e22b, via #533 de aqu1nex, como no vodka v0.7.1). Sob `LARP_WATER_RESOLVE` (ligado).
 - **Telas com mais de 4096 pixels de largura** (por exemplo 5120x1440 nativo): a faixa escura à direita some, porque o tamanho de render fica dentro do que a iluminação do jogo consegue listar (porte do larpcity/larp #6127, de jfm1894). Saídas de até 4096 de lado (4K incluso) não mudam.
 - **Geração de quadros sem entradas velhas** depois de um upscale que falhou ou de uma lista descartada (VODKA #1143, de ilovetoscam).
+- **Texturas com "apelido" atualizadas depois de uma escrita** (porte do larpcity/larp #6697, de vanya890, 98b6413d): uma visão que lê a memória de outra textura em outro formato é copiada de novo quando a textura de origem foi escrita desde a última cópia; antes, ela podia ficar com texels velhos. Correção de imagem, ligada; `LARP_ALIAS_REFRESH=0` volta ao jeito antigo.
+
+### Mods
+- **Catálogo da comunidade (PortWatch)** na aba Mods do lançador: busca, categorias e cartões lidos do catálogo público do [PortWatch](https://portwatch-vi.xyz) (só leitura, com cópia guardada para usar sem internet). Cada mod tem um tipo: **dados** (instala só depois de o arquivo ser conferido como dados), **código** (DLL/ASI: só com a chave "Permitir mods com código", desligada por padrão, e uma confirmação por mod que lista cada arquivo) ou **app externo** (só abre a página no GitHub). O download vem **só do lançamento no GitHub do próprio mod** e é conferido pelo SHA-256 que o GitHub publica; sem ele, ou se não bater, o arquivo é recusado e apagado. O lançador nunca executa um arquivo baixado, e **uma sessão online nunca recebe mods com código**.
+- **Carregador de mods nativos sem carregar duas vezes com o ViceHook** (porte do larpcity/larp #2741, de VicO, 95974ea7): numa pasta de mods com `ViceHook.dll`, os `.asi` ao lado ficam para o ViceHook, em vez de rodarem duas vezes (ou falharem com o erro 126). Se o ViceHook não carregar, o motor carrega os `.asi` como antes. **Cada arquivo de mod ganha uma linha no registro** (carregado, falhou com o erro do Windows, deixado para o ViceHook ou pulado por já existir com o mesmo nome numa pasta anterior).
 
 ### Intel XeSS (novo; não testado em placa Intel)
 - **XeSS Super Resolution** como terceiro upscaler (`upscaler = xess`), nunca o padrão.
@@ -58,7 +63,11 @@ Portes do larp-amd (iceboerg00 e colaboradores) e do vodka-rdna (VGLALALA), cada
 - A abertura automática do save (`LARP_AUTO_START`) **nunca aperta nada sem um save para continuar**: num perfil vazio, nenhuma tela de primeira vez ou de termos é respondida no lugar do jogador.
 - Na preparação pelo lançador, a segunda parte que não pode começar (a cópia de dados do lançador não tem save) **termina na hora**, em vez de esperar 180 s; ela fica para o primeiro jogo.
 
-### Lançador
+### Lançador e instalador
+- **Idioma na primeira abertura:** o instalador e o lançador perguntam o idioma, com **English primeiro (o padrão)** e **Português (Brasil)** em segundo. A escolha do instalador vale para o lançador, e o jogo e o F10 seguem a mesma escolha. Quem já tem um idioma escolhido não é perguntado de novo.
+- **Servidor do Discord:** botões **Discord** e **GitHub** na barra lateral, logo acima de Configurações (convite [discord.gg/cEvWbuRT9K](https://discord.gg/cEvWbuRT9K)). Só abrem com o seu clique; se o navegador não abrir, o link aparece para copiar.
+- **Passe de design 042 do Codex:** marcas novas e próprias (NVIDIA, AMD, Intel, DirectX 12, Discord, GitHub e outras, todas na mesma grade quadrada, desenhadas por nós e não os logotipos das empresas; também nas marcas do F10), janela de idioma nova, **consentimento dos registros com duas escolhas de peso igual** (nada vem marcado e **nada é enviado antes de você escolher**; fechar a janela não é consentir), janelas de confirmação próprias no lugar das do Windows, imagens novas no instalador e o catálogo de mods no mesmo desenho.
+- A janela de consentimento dos registros não aparece mais por cima dos testes automáticos do lançador.
 - **Passe visual do Codex:** espaçamentos, botões principais, animações e foco do teclado revistos. Em janelas estreitas, Reportar, Perguntas comuns, Requisitos e Sobre vão para um menu **Mais** no topo.
 - **Telas novas:** Início com o cartão do save (Continuar, foto, porcentagem, tempo jogado), aba **Desempenho** com o histórico das partidas, **Atualizações** com canais (Estável, Beta e Experimental) e histórico, **Diagnóstico** que só lê e pergunta antes de corrigir, **Aparência** com seis temas e cor própria sempre legível, **Perfil e conquistas**, e uma seção de nuvem na aba Saves (Google Drive opcional; sem conta, tudo fica no PC).
 - **Apoie o FAVELA:** um cartão fechado em Configurações, acima de Aparência, com o QR do LivePix (feito pelo Codex). Só abre com o seu clique; nada é registrado nem enviado.
@@ -76,7 +85,8 @@ Os autores de cada porte estão em [CREDITOS.md](CREDITOS.md).
 
 ### Testes
 - **No jogo, nesta versão, na nossa RTX:** o tempo do quadro está em **Desempenho**, acima; no aquecimento, o motor aplicou a correção das partículas em 13 programas e preparou os shaders sem nenhuma falha.
-- Cada porte e correção do motor veio com testes automáticos das partes que muda; o lançador passou em todos os seus autotestes.
+- O motor final (724bac8, com a correção #6697 e o carregador de mods novo) foi testado de novo no jogo: 40,3/40,6 ms, sem travar nem perder a placa.
+- Cada porte e correção do motor veio com testes automáticos das partes que muda (o carregador de mods com um carregador de mentira no lugar do Windows, a #6697 com os testes do larpcity/larp); o lançador passou em todos os seus autotestes, inclusive os do catálogo de mods, do idioma e dos botões da comunidade.
 - **Não testado:** nada em placa AMD ou Intel; o XeSS em nenhuma placa no jogo.
 
 ## 0.6.14

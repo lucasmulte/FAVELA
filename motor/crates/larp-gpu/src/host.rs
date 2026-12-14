@@ -3493,6 +3493,63 @@ pub(crate) struct Repeat {
     pub(crate) worked: bool,
 }
 
+/// Source identity and write generation last copied into an alias view
+/// (`crate::texture::alias`).
+///
+/// Port of larpcity/larp pull request 6697 (vanya890, merged as 98b6413d389b2205d1f2ef7d0866829e555c4282),
+/// GPL-3.0-or-later; adapted on 2026-12-14 for FAVELA (`LARP_ALIAS_REFRESH=0` turns it off).
+#[derive(Default)]
+struct AliasCopyState {
+    source: usize,
+    write_epoch: u64,
+}
+
+impl AliasCopyState {
+    fn needs_refresh(&self, source: usize, write_epoch: u64) -> bool {
+        self.source != source || self.write_epoch != write_epoch
+    }
+
+    fn refreshed(&mut self, source: usize, write_epoch: u64) {
+        self.source = source;
+        self.write_epoch = write_epoch;
+    }
+}
+
+#[cfg(test)]
+mod alias_copy_state_tests {
+    use super::AliasCopyState;
+
+    #[test]
+    fn refreshes_after_source_write_even_if_a_read_intervenes() {
+        let mut alias = AliasCopyState::default();
+        assert!(alias.needs_refresh(1, 0));
+        alias.refreshed(1, 0);
+        assert!(!alias.needs_refresh(1, 0));
+
+        // The source write advances its generation; an intervening SRV read
+        // does not change that generation or make the alias current again.
+        assert!(alias.needs_refresh(1, 1));
+        assert!(alias.needs_refresh(1, 1));
+        alias.refreshed(1, 1);
+        assert!(!alias.needs_refresh(1, 1));
+        // A later write after the captured generation must trigger another copy.
+        assert!(alias.needs_refresh(1, 2));
+    }
+
+    #[test]
+    fn tracks_alias_source_identity_and_write_generation() {
+        let mut alias = AliasCopyState::default();
+        alias.refreshed(1, 4);
+        assert!(!alias.needs_refresh(1, 4));
+        assert!(alias.needs_refresh(1, 5));
+        assert!(alias.needs_refresh(2, 4));
+
+        // A second alias has independent refresh state for the same source.
+        let other_alias = AliasCopyState::default();
+        assert!(other_alias.needs_refresh(1, 4));
+    }
+}
+
 /// What a list does with a title texture ([`HostList::named`]).
 struct Named {
     /// Held until the list is reset.
@@ -3503,6 +3560,13 @@ struct Named {
     /// together.
     last: u32,
     seen: u32,
+    /// Per-list content generation, advanced by command writes and title
+    /// barriers that take it to a layout the title writes it in
+    /// (larpcity/larp pull request 6697).
+    write_epoch: u64,
+    /// Source and generation last copied into this view, where it is an
+    /// alias view (`crate::texture::alias`).
+    alias_copy: AliasCopyState,
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
@@ -3510,7 +3574,14 @@ struct Named {
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named {
+            _copy: copy.clone(),
+            last: 0,
+            seen: 0,
+            write_epoch: 0,
+            alias_copy: AliasCopyState::default(),
+            write: false,
+        }
     }
 }
 
@@ -13191,6 +13262,9 @@ impl HostList {
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            if write {
+                n.write_epoch = n.write_epoch.wrapping_add(1);
+            }
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -13220,6 +13294,45 @@ impl HostList {
             self.texture_writes.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Whether alias view host copy `alias` needs a refresh from source host
+    /// copy `source` in this list, and the source's write generation: the
+    /// alias was last copied from another source, or before the source's
+    /// last write in the list ([`Named::write_epoch`]), even where a read
+    /// of the source since leaves its last use in the class of a copy's
+    /// read. The generation is captured before the copy is recorded and
+    /// committed ([`HostList::alias_refreshed`]) only after it was.
+    ///
+    /// Port of larpcity/larp pull request 6697 (vanya890, merged as 98b6413d389b2205d1f2ef7d0866829e555c4282),
+    /// GPL-3.0-or-later.
+    pub(crate) fn alias_write_epoch(
+        &self,
+        alias: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> (bool, u64) {
+        let alias_key = std::sync::Arc::as_ptr(alias) as usize;
+        let source_key = std::sync::Arc::as_ptr(source) as usize;
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let source_epoch = named.get(&source_key).map_or(0, |n| n.write_epoch);
+        let alias_named = named.entry(alias_key).or_insert_with(|| Named::of(alias));
+        (alias_named.alias_copy.needs_refresh(source_key, source_epoch), source_epoch)
+    }
+
+    /// The copy of `source` into alias view host copy `alias` is recorded:
+    /// the alias holds the source as of write generation `source_epoch`
+    /// ([`HostList::alias_write_epoch`]).
+    pub(crate) fn alias_refreshed(
+        &self,
+        alias: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+        source_epoch: u64,
+    ) {
+        let alias_key = std::sync::Arc::as_ptr(alias) as usize;
+        let source_key = std::sync::Arc::as_ptr(source) as usize;
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let alias_named = named.entry(alias_key).or_insert_with(|| Named::of(alias));
+        alias_named.alias_copy.refreshed(source_key, source_epoch);
     }
 
     /// How often a texture the list names went from another use to one
@@ -13293,7 +13406,11 @@ impl HostList {
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            if written {
+                n.write_epoch = n.write_epoch.wrapping_add(1);
+            }
+            n.write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
@@ -13421,7 +13538,13 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            let n = named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth));
+            n.write = true;
+            // FAVELA addition to larpcity/larp pull request 6697: the twin's copy into the
+            // texture writes it, so its write generation moves too ([`Named::write_epoch`]): an
+            // alias view copied from it after the shaders wrote the twin, before this copy,
+            // is copied again at its next read (`crate::texture::alias`).
+            n.write_epoch = n.write_epoch.wrapping_add(1);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
