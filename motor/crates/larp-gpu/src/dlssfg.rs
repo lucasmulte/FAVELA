@@ -90,6 +90,13 @@
 //! pictures on a queue of their own (`crate::presentqueue`,
 //! `LARP_FG_PRESENT_QUEUE=1`), the generation's lists still on the graphics
 //! queue ([`Own`]).
+//!
+//! FAVELA (13/12): DLSS frame generation's evaluations on a queue of its own
+//! (`LARP_FG_COMPUTE`, off unless set; [`fg_compute`]): the picture's copy
+//! stays on the graphics queue, the evaluations go to a compute queue of
+//! ours behind it, and the first generated picture is shown behind the
+//! title's next graphics submission, so that the card makes it while the
+//! title's next frame begins ([`after_title_graphics_submit`]).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -98,13 +105,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
@@ -957,8 +965,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // FAVELA: a ring only for Streamline on a compute list; else as before.
     // `LARP_SL_RING_ALL=1` (`crate::slfg::ring_all`): the ring on every
     // list, so the next frame's copy never writes a pair DLSS-G may still
-    // read after the present that tagged it (halo test, 12/12).
-    let copies = if crate::slfg::live() && (list.kind() == crate::allocators::COMPUTE || crate::slfg::ring_all()) {
+    // read after the present that tagged it (halo test, 12/12). And with the
+    // evaluations on frame generation's own queue (`LARP_FG_COMPUTE`: the
+    // next frame's copy may run on the graphics queue while the last
+    // frame's evaluations still read its pair there).
+    let copies = if (crate::slfg::live() && (list.kind() == crate::allocators::COMPUTE || crate::slfg::ring_all()))
+        || fg_compute_live() != FgCompute::Off
+    {
         ring_copies(depth, vectors)
     } else {
         input_copies(depth, vectors)
@@ -967,6 +980,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
+    // FAVELA (13/12, M0 of the DLSS SR study): these copies apart from the
+    // upscaler's zone, which they otherwise fall into (`LARP_CARD_TIMES`).
+    crate::cardzones::own(list, "layer: frame generation's input copies");
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
@@ -1181,9 +1197,15 @@ struct OwnList {
 /// generation's lists always run (behind the title's frame they read), and
 /// the queue the swap chain presents on, where the lists that show our
 /// pictures run: the graphics queue too, unless the swap chain has a queue
-/// of its own (`crate::presentqueue`).
+/// of its own (`crate::presentqueue`). FAVELA (13/12): and frame
+/// generation's own compute queue, where DLSS's evaluations run with
+/// `LARP_FG_COMPUTE` ([`fg_compute`]; never the host's compute queue, whose
+/// waits for the graphics queue it would take on).
 const ON_GRAPHICS: usize = 0;
 const ON_PRESENT: usize = 1;
+const ON_COMPUTE: usize = 2;
+/// How many of those there are.
+const OWN_QUEUES: usize = 3;
 
 /// The queue our lists that show pictures run on now.
 fn show_queue() -> usize {
@@ -1197,76 +1219,121 @@ struct OwnQueue {
     sent: u64,
     lists: Vec<OwnList>,
     /// With `LARP_CARD_TIMES_OWN`: the timestamps of lists sent on the host's
-    /// graphics queue, each with the fence's value behind it, read once the
-    /// fence passes it ([`Own::prune`]).
+    /// graphics queue (and on [`ON_COMPUTE`]), each with the fence's value
+    /// behind it, read once the fence passes it ([`Own::prune`]).
     timed: Vec<(u64, crate::cardzones::Layer)>,
+    /// The queue itself where it is ours ([`ON_COMPUTE`]); none for the
+    /// host's graphics queue and the swap chain's.
+    queue: Option<ID3D12CommandQueue>,
+    /// The type of the lists made for it.
+    kind: D3D12_COMMAND_LIST_TYPE,
 }
 
-/// Lists of ours on each of [`ON_GRAPHICS`] and [`ON_PRESENT`], and what
-/// they name: shared by the thread that presents the title's frames and the
-/// pacer, each queue's lists under a lock of their own (a list is taken out
-/// of its pool while it is recorded, with no lock held).
+/// Whether what lists of ours named, kept until `values` on each queue
+/// ([`Own::retire`]), may go now that the fences have reached `finished`.
+fn passed(values: [u64; OWN_QUEUES], finished: [u64; OWN_QUEUES]) -> bool {
+    values.iter().zip(finished).all(|(&value, reached)| value <= reached)
+}
+
+/// Lists of ours on each of [`ON_GRAPHICS`], [`ON_PRESENT`] and
+/// [`ON_COMPUTE`], and what they name: shared by the thread that presents
+/// the title's frames and the pacer, each queue's lists under a lock of
+/// their own (a list is taken out of its pool while it is recorded, with no
+/// lock held).
 struct Own {
-    queues: [Mutex<OwnQueue>; 2],
-    /// Things lists of ours name, each until both fences pass their values.
-    retiring: Mutex<Vec<([u64; 2], Box<dyn std::any::Any + Send>)>>,
+    queues: [Mutex<OwnQueue>; OWN_QUEUES],
+    /// Things lists of ours name, each until every fence passes its value.
+    retiring: Mutex<Vec<([u64; OWN_QUEUES], Box<dyn std::any::Any + Send>)>>,
 }
 
 impl Own {
     fn new(host: &Host) -> Option<Own> {
-        let queue = || {
+        let queue = |queue: Option<ID3D12CommandQueue>, kind| {
             // SAFETY: plain object creation.
             let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-            Some(Mutex::new(OwnQueue { fence, sent: 0, lists: Vec::new(), timed: Vec::new() }))
+            Some(Mutex::new(OwnQueue { fence, sent: 0, lists: Vec::new(), timed: Vec::new(), queue, kind }))
         };
-        Some(Own { queues: [queue()?, queue()?], retiring: Mutex::new(Vec::new()) })
+        // FAVELA (13/12): frame generation's own compute queue, with
+        // `LARP_FG_COMPUTE` only.
+        let (compute, kind) = match fg_compute_live() {
+            FgCompute::Off => (None, D3D12_COMMAND_LIST_TYPE_COMPUTE),
+            mode => {
+                let kind = if mode == FgCompute::Direct { D3D12_COMMAND_LIST_TYPE_DIRECT } else { D3D12_COMMAND_LIST_TYPE_COMPUTE };
+                let desc = D3D12_COMMAND_QUEUE_DESC {
+                    Type: kind,
+                    Priority: if compute_priority_high() {
+                        D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+                    } else {
+                        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+                    },
+                    ..Default::default()
+                };
+                // SAFETY: plain object creation.
+                match unsafe { host.device.CreateCommandQueue::<ID3D12CommandQueue>(&desc) } {
+                    Ok(made) => (Some(made), kind),
+                    Err(e) => {
+                        fall_back(format_args!("its queue could not be made ({e})"));
+                        (None, kind)
+                    }
+                }
+            }
+        };
+        Some(Own {
+            queues: [
+                queue(None, D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+                queue(None, D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+                queue(compute, kind)?,
+            ],
+            retiring: Mutex::new(Vec::new()),
+        })
     }
 
     /// The values last signalled behind lists of ours, on each queue.
-    fn sent(&self) -> [u64; 2] {
-        [0, 1].map(|on| held(&self.queues[on]).sent)
+    fn sent(&self) -> [u64; OWN_QUEUES] {
+        std::array::from_fn(|on| held(&self.queues[on]).sent)
     }
 
     /// What each fence has reached.
-    fn finished(&self) -> [u64; 2] {
+    fn finished(&self) -> [u64; OWN_QUEUES] {
         // SAFETY: our fences.
-        [0, 1].map(|on| unsafe { held(&self.queues[on]).fence.GetCompletedValue() })
+        std::array::from_fn(|on| unsafe { held(&self.queues[on]).fence.GetCompletedValue() })
     }
 
-    /// Keeps `thing` until the lists of ours sent so far, on both queues,
+    /// Keeps `thing` until the lists of ours sent so far, on every queue,
     /// have finished.
     fn retire(&self, thing: Box<dyn std::any::Any + Send>) {
         let sent = self.sent();
         held(&self.retiring).push((sent, thing));
     }
 
-    /// Lets go of what lists of ours named once both fences have passed
-    /// their values. Only under the lock of [`PRESENTING`]: what is let go
+    /// Lets go of what lists of ours named once every fence has passed
+    /// its value. Only under the lock of [`PRESENTING`]: what is let go
     /// may be a generator's feature (AMD's context is destroyed with no lock
     /// of its own), never dropped while the title's thread generates; the
     /// pacer, showing without that lock, never calls it.
     fn prune(&self) {
         let finished = self.finished();
         // The timestamps of lists of ours that have run (`LARP_CARD_TIMES_OWN`).
-        let landed: Vec<_> = {
-            let mut queue = held(&self.queues[ON_GRAPHICS]);
-            if queue.timed.is_empty() {
-                Vec::new()
-            } else {
-                let (landed, kept): (Vec<_>, Vec<_>) =
-                    std::mem::take(&mut queue.timed).into_iter().partition(|(value, _)| *value <= finished[ON_GRAPHICS]);
-                queue.timed = kept;
-                landed
+        for on in [ON_GRAPHICS, ON_COMPUTE] {
+            let landed: Vec<_> = {
+                let mut queue = held(&self.queues[on]);
+                if queue.timed.is_empty() {
+                    Vec::new()
+                } else {
+                    let (landed, kept): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut queue.timed).into_iter().partition(|(value, _)| *value <= finished[on]);
+                    queue.timed = kept;
+                    landed
+                }
+            };
+            for (_, zone) in landed {
+                crate::cardzones::own_landed(zone);
             }
-        };
-        for (_, zone) in landed {
-            crate::cardzones::own_landed(zone);
         }
         let gone: Vec<_> = {
             let mut retiring = held(&self.retiring);
-            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *retiring)
-                .into_iter()
-                .partition(|(values, _)| values[0] <= finished[0] && values[1] <= finished[1]);
+            let (gone, kept): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut *retiring).into_iter().partition(|(values, _)| passed(*values, finished));
             *retiring = kept;
             gone
         };
@@ -1278,18 +1345,18 @@ impl Own {
     /// none has), out of the pool until [`Own::send`] puts it back.
     fn take(&self, host: &Host, on: usize) -> Option<OwnList> {
         let finished = self.finished();
-        {
+        let kind = {
             let mut queue = held(&self.queues[on]);
             if let Some(i) = queue.lists.iter().position(|l| l.sent <= finished[on]) {
                 return Some(queue.lists.swap_remove(i));
             }
-        }
+            queue.kind
+        };
         // SAFETY: plain object creation.
         let made = unsafe {
             (|| -> windows::core::Result<OwnList> {
-                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok(OwnList { allocator, list, sent: 0, zone: None })
             })()
@@ -1300,7 +1367,7 @@ impl Own {
     /// Records with `record` into `own`, a list taken from the pool; the list
     /// is closed after. With `LARP_CARD_TIMES_OWN` what it records is timed
     /// under `zone`, if one is given (`crate::cardzones::own_open`: lists
-    /// that run on the host's graphics queue).
+    /// that run on the host's graphics queue or on [`ON_COMPUTE`]).
     fn record(
         own: &mut OwnList,
         zone: Option<&'static str>,
@@ -1328,25 +1395,57 @@ impl Own {
     /// signals that queue's fence behind it; the list goes back to the pool.
     /// The value signalled, if it ran.
     fn send(&self, host: &Host, on: usize, mut own: OwnList, behind: Option<(usize, u64)>) -> Option<u64> {
+        let behind = behind.filter(|&(other, value)| other != on && value != 0);
+        // FAVELA (13/12): the graphics queue told to wait for frame
+        // generation's compute queue ([`ON_COMPUTE`]), for the time between
+        // lists (`crate::cardzones::WAIT_FG`).
+        let waits = if on == ON_GRAPHICS && behind.is_some_and(|(other, _)| other == ON_COMPUTE) {
+            crate::cardzones::WAIT_FG
+        } else {
+            0
+        };
         // (The other queue's fence: free-threaded, never made again.)
-        let behind = behind
-            .filter(|&(other, value)| other != on && value != 0)
-            .map(|(other, value)| (held(&self.queues[other]).fence.clone(), value));
+        let behind = behind.map(|(other, value)| (held(&self.queues[other]).fence.clone(), value));
         let mut queue = held(&self.queues[on]);
         let value = queue.sent + 1;
-        // Timed only on the host's graphics queue (`LARP_CARD_TIMES_OWN`):
-        // how it was sent, read before it is.
+        // Timed only on the host's graphics queue and on frame generation's
+        // compute queue (`LARP_CARD_TIMES_OWN`): how it was sent, read
+        // before it is.
         let mut zone = own.zone.take();
-        if on != ON_GRAPHICS
+        if on == ON_PRESENT
             && let Some(unread) = zone.take()
         {
             crate::cardzones::own_unread(unread);
         }
-        let sending = zone.as_ref().map(|_| crate::cardzones::own_sending(host));
+        if on == ON_COMPUTE
+            && let Some(timed) = zone.as_mut()
+        {
+            crate::cardzones::own_on_queue(timed, crate::queues::COMPUTE);
+        }
+        let row = if on == ON_COMPUTE { crate::queues::COMPUTE } else { crate::queues::GRAPHICS };
+        let sending = zone.as_ref().map(|_| crate::cardzones::own_sending_on(host, row, waits));
+        if waits != 0 && zone.is_none() {
+            // Untimed: the title's next submission stands behind it.
+            crate::cardzones::behind(crate::queues::GRAPHICS, waits);
+        }
         let ran = match own.list.cast::<ID3D12CommandList>() {
             Ok(list) => match on {
                 ON_PRESENT => match crate::presentqueue::in_use() {
                     Some(present) => present.run(&list, behind.as_ref().map(|(f, v)| (f, *v)), &queue.fence, value),
+                    None => Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)),
+                },
+                ON_COMPUTE => match queue.queue.as_ref() {
+                    // SAFETY: a closed list of this queue's type, our queue
+                    // and our fences.
+                    Some(ours) => unsafe {
+                        (|| -> windows::core::Result<()> {
+                            if let Some((other, at)) = &behind {
+                                ours.Wait(other, *at)?;
+                            }
+                            ours.ExecuteCommandLists(&[Some(list.clone())]);
+                            ours.Signal(&queue.fence, value)
+                        })()
+                    },
                     None => Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)),
                 },
                 _ => host.run_own(&list, behind.as_ref().map(|(f, v)| (f, *v)), &queue.fence, value, zone.is_some()),
@@ -1383,11 +1482,436 @@ impl Own {
         let sent = self.sent();
         loop {
             let finished = self.finished();
-            if (finished[0] >= sent[0] && finished[1] >= sent[1]) || Instant::now() >= until {
+            if passed(sent, finished) || Instant::now() >= until {
                 break;
             }
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+}
+
+/// FAVELA (13/12): where DLSS frame generation's evaluations run
+/// (`LARP_FG_COMPUTE`, [`fg_compute`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FgCompute {
+    /// On the host's graphics queue, in the list that copies the title's
+    /// picture, as before (`0`, unset).
+    Off,
+    /// On a compute queue of frame generation's own (`1`).
+    Compute,
+    /// On a second direct queue of its own (`direct`): the same order, for
+    /// a driver or an NGX that will not evaluate on a compute list.
+    Direct,
+}
+
+/// [`FgCompute`] of the value of `LARP_FG_COMPUTE`, and a warning where the
+/// value is none of its words.
+fn fg_compute_from(value: Option<&str>) -> (FgCompute, Option<String>) {
+    match value.map(str::trim) {
+        None | Some("" | "0") => (FgCompute::Off, None),
+        Some("1") => (FgCompute::Compute, None),
+        Some(v) if v.eq_ignore_ascii_case("direct") => (FgCompute::Direct, None),
+        Some(v) => (
+            FgCompute::Off,
+            Some(format!(
+                "LARP_FG_COMPUTE={v:?} is not 0, 1 or direct: read as 0 (frame generation's evaluations stay on the graphics queue)"
+            )),
+        ),
+    }
+}
+
+/// The title's graphics submissions after its present behind which the
+/// first generated picture is shown ([`after_title_graphics_submit`]), from
+/// `LARP_FG_COMPUTE_AFTER`: 1 unless a number from 1 to 16 is given.
+fn compute_after_from(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|k| (1..=16).contains(k)).unwrap_or(1)
+}
+
+/// FAVELA (13/12): DLSS frame generation's evaluations on a queue of its own
+/// (`LARP_FG_COMPUTE`; off unless `1` or `direct`). Off, as before: one list
+/// of ours on the graphics queue copies the title's picture and evaluates,
+/// after the title's frame and before its next one, and the first generated
+/// picture is shown behind it at the title's present; the graphics queue
+/// runs the evaluations (2.4 ms a frame at 4K on the 5090 Laptop, the
+/// queue about all busy) and nothing of the title's alongside. On:
+///
+/// - the graphics queue runs only the picture's copy and readies our
+///   pictures (a short list, [`crate::cardzones::OWN_PRELUDE`]) and
+///   signals our fence;
+/// - a compute list of ours (`direct`: a direct list) evaluates on frame
+///   generation's own queue behind that fence ([`ON_COMPUTE`]; NGX's
+///   frame generation takes any queue but a copy queue, `nvsdk_ngx.h`, and
+///   Streamline itself runs it on a compute queue, `sl.dlss_g.json`
+///   `useCompute`), with the feature made on it at the first frame;
+/// - the first generated picture is shown on the graphics queue behind the
+///   title's next `LARP_FG_COMPUTE_AFTER` graphics submissions (1 unless
+///   set), behind a wait for those evaluations; the list that shows it
+///   first puts our pictures back where shows read them, since a compute
+///   list may not name the pixel shaders' read. Whatever comes first shows
+///   it: that submission ([`after_title_graphics_submit`]), the pacer at
+///   the time of the next picture, or the title's next present.
+///
+/// FSR's frame generation stays as it was. Where NGX refuses a compute list,
+/// or our queue will not take it, it goes off for the rest of the run and
+/// the evaluations go back to the graphics queue ([`fall_back`]); frame
+/// generation itself is not given up for it. `LARP_FG_PACER_UNLOCKED` and
+/// `LARP_FG_PRESENT_QUEUE` are not taken with it (said once).
+fn fg_compute() -> FgCompute {
+    static MODE: OnceLock<FgCompute> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let (mode, warning) = fg_compute_from(std::env::var("LARP_FG_COMPUTE").ok().as_deref());
+        if let Some(warning) = warning {
+            tracing::warn!(target: "larp_gpu::host", "{warning}");
+        }
+        if mode != FgCompute::Off {
+            let (value, list) =
+                if mode == FgCompute::Direct { ("direct", "a DIRECT list of a second direct queue") } else { ("1", "a COMPUTE list") };
+            tracing::info!(
+                target: "larp_gpu::host",
+                "frame generation on its own compute queue (LARP_FG_COMPUTE={value}): NGX evaluates on {list} behind the \
+                 title's picture (graphics fence); the first generated picture is shown after the title's graphics \
+                 submission {}{}",
+                compute_after(),
+                if compute_priority_high() { "; the queue at high priority (LARP_FG_COMPUTE_PRIORITY=high)" } else { "" },
+            );
+            for ignored in ["LARP_FG_PACER_UNLOCKED", "LARP_FG_PRESENT_QUEUE"] {
+                if std::env::var(ignored).is_ok_and(|v| v.trim() == "1") {
+                    tracing::warn!(
+                        target: "larp_gpu::host",
+                        "{ignored}=1 is not taken with LARP_FG_COMPUTE (frame generation's own queue)"
+                    );
+                }
+            }
+        }
+        mode
+    })
+}
+
+/// Set once [`fall_back`] turned [`fg_compute`] off for the rest of the run.
+static FG_COMPUTE_FELL: AtomicBool = AtomicBool::new(false);
+
+/// [`fg_compute`], unless it fell back ([`fall_back`]).
+fn fg_compute_live() -> FgCompute {
+    if FG_COMPUTE_FELL.load(Relaxed) { FgCompute::Off } else { fg_compute() }
+}
+
+/// Whether `LARP_FG_COMPUTE` asks for frame generation's own queue
+/// ([`fg_compute`]): the swap chain then presents on the graphics queue
+/// (`crate::presentqueue::wanted`).
+pub(crate) fn fg_compute_asked() -> bool {
+    fg_compute() != FgCompute::Off
+}
+
+/// [`compute_after_from`] of `LARP_FG_COMPUTE_AFTER`, read once.
+fn compute_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    *AFTER.get_or_init(|| compute_after_from(std::env::var("LARP_FG_COMPUTE_AFTER").ok().as_deref()))
+}
+
+/// Whether frame generation's own queue is made at high priority
+/// (`LARP_FG_COMPUTE_PRIORITY=high`; normal unless set).
+fn compute_priority_high() -> bool {
+    static HIGH: OnceLock<bool> = OnceLock::new();
+    *HIGH.get_or_init(|| std::env::var("LARP_FG_COMPUTE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("high")))
+}
+
+/// [`fg_compute`] goes off for the rest of the run, for `why`: frame
+/// generation goes on with the evaluations on the graphics queue, as with
+/// it off (it is not given up, [`give_up`]).
+fn fall_back(why: std::fmt::Arguments) {
+    if !FG_COMPUTE_FELL.swap(true, Relaxed) {
+        tracing::error!(
+            target: "larp_gpu::host",
+            "frame generation on its own compute queue (LARP_FG_COMPUTE) is off for the rest of the run: {why}; its \
+             evaluations go back to the graphics queue"
+        );
+    }
+}
+
+/// How a frame's generation goes, by [`fg_compute`] and the generator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plan {
+    /// One list of ours on the graphics queue copies the picture and
+    /// generates, as before.
+    OneGraphicsList,
+    /// The picture's copy on the graphics queue, DLSS's evaluations on
+    /// frame generation's own queue ([`ON_COMPUTE`]).
+    PreludeAndCompute,
+}
+
+fn plan_for(mode: FgCompute, generator: Generator) -> Plan {
+    match (mode, generator) {
+        (FgCompute::Off, _) | (_, Generator::Fsr) => Plan::OneGraphicsList,
+        (FgCompute::Compute | FgCompute::Direct, Generator::Dlss) => Plan::PreludeAndCompute,
+    }
+}
+
+/// The title's graphics submissions since its last present, while a first
+/// generated picture waits to be shown behind them
+/// ([`after_title_graphics_submit`]).
+struct SincePresent(AtomicU32);
+
+impl SincePresent {
+    /// At the title's present: none yet.
+    fn reset(&self) {
+        self.0.store(0, Relaxed);
+    }
+
+    /// The title submitted to one of its queues (`graphics`: its graphics
+    /// queue): whether that was its `k`-th graphics submission since its
+    /// present or a later one. Other queues' submissions do not count.
+    fn submitted(&self, graphics: bool, k: u32) -> bool {
+        if !graphics {
+            return false;
+        }
+        self.0.fetch_add(1, Relaxed) + 1 >= k
+    }
+}
+
+static SINCE_PRESENT: SincePresent = SincePresent(AtomicU32::new(0));
+
+/// Whether a first generated picture waits to be shown
+/// ([`Presenting::first`]), read without the presenting side's lock.
+static FIRST_PENDING: AtomicBool = AtomicBool::new(false);
+
+// FAVELA (13/12, `LARP_FG_COMPUTE`), since the last report: evaluations
+// recorded on frame generation's own queue, of those NGX refused, frames
+// generated on the graphics queue after [`fall_back`], and by whom the
+// first generated picture was shown ([`FIRST_BY_SUBMISSION`] and on).
+static COMPUTE_EVALUATIONS: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_REFUSED: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_FELL_BACK: AtomicU64 = AtomicU64::new(0);
+static FIRST_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const FIRST_BY_SUBMISSION: usize = 0;
+const FIRST_BY_PACER: usize = 1;
+const FIRST_BY_PRESENT: usize = 2;
+
+/// The title submitted to its graphics queue (`crate::queue`, on the thread
+/// that presents, after the submission went to its queue): behind its
+/// `LARP_FG_COMPUTE_AFTER`-th graphics submission since its present, the
+/// first generated picture of its last frame, made on frame generation's own
+/// queue, is shown ([`fg_compute`]). The picture's list waits on the card for
+/// the evaluations: those run while the title's submissions ahead of it do.
+/// Where the pacer holds the presenting side, the next submission (or the
+/// pacer, or the next present) shows it.
+pub(crate) fn after_title_graphics_submit() {
+    if !FIRST_PENDING.load(Relaxed) || !SINCE_PRESENT.submitted(true, compute_after()) {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let mut presenting = match PRESENTING.try_lock() {
+        Ok(presenting) => presenting,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(p) = presenting.as_mut() {
+        p.show_first(host, Shower::Title, FIRST_BY_SUBMISSION);
+    }
+    drop(presenting);
+    WAITING.notify_one();
+}
+
+/// With [`fg_compute`], behind the card map's report: frame generation's own
+/// queue per frame of the title's, over `frames` (the proof line).
+pub(crate) fn compute_line(frames: f64) {
+    let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames.max(1.0);
+    let (evaluations, refused, fell) = (take(&COMPUTE_EVALUATIONS), take(&COMPUTE_REFUSED), take(&COMPUTE_FELL_BACK));
+    let by = FIRST_BY.each_ref().map(take);
+    if fg_compute() == FgCompute::Off {
+        return;
+    }
+    let [made, stood] = crate::cardzones::fg_compute_ms();
+    let ms = |v: Option<f64>, needs: &str| v.map_or_else(|| format!("not measured ({needs})"), |v| format!("{v:.3} ms"));
+    tracing::info!(
+        target: "larp_gpu::host",
+        "frame generation on the compute queue per frame: evaluations {evaluations:.2} (refused {refused:.2}, fell back \
+         {fell:.2}); first picture shown by the title's submission {:.2}, by the pacer {:.2}, at the next present {:.2}; \
+         compute queue {}; graphics stood at our wait {}{}",
+        by[FIRST_BY_SUBMISSION],
+        by[FIRST_BY_PACER],
+        by[FIRST_BY_PRESENT],
+        ms(made, "LARP_CARD_TIMES=1 and LARP_CARD_TIMES_OWN=1"),
+        ms(stood, "LARP_CARD_TIMES=1"),
+        if FG_COMPUTE_FELL.load(Relaxed) { "; off for the rest of the run (fell back)" } else { "" },
+    );
+}
+
+/// Records the barriers that put our pictures, written or read by the
+/// evaluations on frame generation's own queue, back in their states of
+/// rest (`hudless`: the colour without the interface they read): on the
+/// graphics queue, since a compute list may not name a pixel shader's read.
+///
+/// # Safety
+/// An open list of ours on the graphics queue; our pictures in the states
+/// the prelude left them in ([`record_prelude_states`]).
+unsafe fn record_postlude(list: &ID3D12GraphicsCommandList, pictures: &Pictures, hudless: Option<&ID3D12Resource>) {
+    let mut back: Vec<_> =
+        pictures.generated.iter().map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST)).collect();
+    back.push(transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST));
+    if let Some(hudless) = hudless {
+        back.push(transition(hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+    }
+    // SAFETY: as the caller says.
+    unsafe { list.ResourceBarrier(&back) };
+}
+
+/// Records the barriers that ready our pictures for the evaluations on
+/// frame generation's own queue: the generated ones to be written, the
+/// colour without the interface (`hudless`) to be read; the kept one is
+/// readied by [`record_picture_copy`].
+///
+/// # Safety
+/// An open list of ours on the graphics queue; our pictures at rest.
+unsafe fn record_prelude_states(list: &ID3D12GraphicsCommandList, pictures: &Pictures, hudless: Option<&ID3D12Resource>) {
+    let mut to: Vec<_> =
+        pictures.generated.iter().map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).collect();
+    if let Some(hudless) = hudless {
+        to.push(transition(hudless, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+    }
+    // SAFETY: as the caller says.
+    unsafe { list.ResourceBarrier(&to) };
+}
+
+/// Sends the postlude alone ([`record_postlude`]) on the graphics queue,
+/// behind the evaluations of value `eval` on frame generation's own queue
+/// (none: they never ran): where the list that shows the first generated
+/// picture did not run, or will not. Whether it ran.
+fn send_postlude(own: &Own, host: &Host, pictures: &Pictures, hudless: Option<&ID3D12Resource>, eval: Option<u64>) -> bool {
+    let Some(mut list) = own.take(host, ON_GRAPHICS) else { return false };
+    // SAFETY: an open list of ours on the graphics queue, our pictures as
+    // the prelude left them.
+    let recorded = Own::record(&mut list, None, |list| unsafe { record_postlude(list, pictures, hudless) });
+    let ran = match recorded {
+        Ok(()) => own.send(host, ON_GRAPHICS, list, eval.map(|v| (ON_COMPUTE, v))).is_some(),
+        Err(e) => {
+            tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+            held(&own.queues[ON_GRAPHICS]).lists.push(list);
+            false
+        }
+    };
+    if !ran {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::error!(
+                target: "larp_gpu::host",
+                "frame generation (LARP_FG_COMPUTE): our pictures could not be put back in their states of rest (said once)"
+            );
+        }
+    }
+    ran
+}
+
+/// What still waits to be shown of the title's last frame, at its next
+/// present ([`Presenting::catch_up`]): the pictures shown now, in this order
+/// (the first generated one where it waits, `first_pending`, never let go;
+/// then the title's own), and how many generated ones are let go.
+fn catch_up_order(first_pending: bool, waiting: impl IntoIterator<Item = (Instant, Shown)>) -> (Vec<Shown>, u64) {
+    let mut shows: Vec<Shown> = first_pending.then_some(Shown::Generated(0)).into_iter().collect();
+    let mut dropped = 0;
+    for (_, shown) in waiting {
+        match shown {
+            Shown::Generated(_) => dropped += 1,
+            Shown::Kept => shows.push(Shown::Kept),
+        }
+    }
+    (shows, dropped)
+}
+
+/// Whether the pacer shows the first generated picture now, at `now`
+/// (`first_pending`: one waits; `front`: when the next picture that waits is
+/// due): before that picture, once it is due.
+fn pacer_shows_first_now(first_pending: bool, front: Option<Instant>, now: Instant) -> bool {
+    first_pending && front.is_some_and(|at| at <= now)
+}
+
+#[cfg(test)]
+mod compute_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_reads_0_1_direct_and_anything_else_as_0() {
+        assert_eq!(fg_compute_from(None), (FgCompute::Off, None));
+        assert_eq!(fg_compute_from(Some("0")), (FgCompute::Off, None));
+        assert_eq!(fg_compute_from(Some(" ")), (FgCompute::Off, None));
+        assert_eq!(fg_compute_from(Some("1")), (FgCompute::Compute, None));
+        assert_eq!(fg_compute_from(Some(" 1 ")), (FgCompute::Compute, None));
+        assert_eq!(fg_compute_from(Some("direct")), (FgCompute::Direct, None));
+        assert_eq!(fg_compute_from(Some("DIRECT")), (FgCompute::Direct, None));
+        for junk in ["2", "on", "yes", "compute", "-1"] {
+            let (mode, warning) = fg_compute_from(Some(junk));
+            assert_eq!(mode, FgCompute::Off, "{junk}");
+            assert!(warning.is_some_and(|w| w.contains("read as 0")), "{junk}");
+        }
+    }
+
+    #[test]
+    fn the_submission_count_is_one_unless_one_to_sixteen() {
+        assert_eq!(compute_after_from(None), 1);
+        assert_eq!(compute_after_from(Some("2")), 2);
+        assert_eq!(compute_after_from(Some(" 16 ")), 16);
+        for junk in ["0", "17", "x", "", "-2"] {
+            assert_eq!(compute_after_from(Some(junk)), 1, "{junk}");
+        }
+    }
+
+    /// With the switch at 0 the plan is the one of before: one list on the
+    /// graphics queue; FSR keeps it with the switch on.
+    #[test]
+    fn off_keeps_one_graphics_list_and_fsr_is_never_moved() {
+        assert_eq!(plan_for(FgCompute::Off, Generator::Dlss), Plan::OneGraphicsList);
+        assert_eq!(plan_for(FgCompute::Off, Generator::Fsr), Plan::OneGraphicsList);
+        assert_eq!(plan_for(FgCompute::Compute, Generator::Fsr), Plan::OneGraphicsList);
+        assert_eq!(plan_for(FgCompute::Direct, Generator::Fsr), Plan::OneGraphicsList);
+        assert_eq!(plan_for(FgCompute::Compute, Generator::Dlss), Plan::PreludeAndCompute);
+        assert_eq!(plan_for(FgCompute::Direct, Generator::Dlss), Plan::PreludeAndCompute);
+    }
+
+    #[test]
+    fn only_graphics_submissions_count_and_a_present_starts_anew() {
+        let since = SincePresent(AtomicU32::new(0));
+        // k = 2: compute submissions never count.
+        assert!(!since.submitted(false, 2));
+        assert!(!since.submitted(false, 2));
+        assert!(!since.submitted(true, 2));
+        assert!(since.submitted(true, 2));
+        // Past k it stays due (the picture is shown at the first chance).
+        assert!(since.submitted(true, 2));
+        since.reset();
+        assert!(!since.submitted(true, 2));
+        assert!(!since.submitted(false, 2));
+        assert!(since.submitted(true, 2));
+        // k = 1: the first graphics submission.
+        since.reset();
+        assert!(!since.submitted(false, 1));
+        assert!(since.submitted(true, 1));
+    }
+
+    #[test]
+    fn prune_lets_go_only_past_all_three_fences() {
+        assert!(passed([0, 0, 0], [0, 0, 0]));
+        assert!(passed([3, 0, 5], [3, 0, 5]));
+        assert!(passed([3, 0, 5], [4, 1, 9]));
+        // The compute queue's evaluations not yet run.
+        assert!(!passed([3, 0, 5], [3, 0, 4]));
+        // The graphics queue's show not yet run.
+        assert!(!passed([3, 0, 5], [2, 0, 5]));
+        assert!(!passed([3, 1, 5], [3, 0, 5]));
+    }
+
+    #[test]
+    fn the_first_generated_picture_goes_before_what_waits() {
+        let t = Instant::now();
+        let waiting = [(t, Shown::Generated(1)), (t, Shown::Kept)];
+        // At the title's next present: the first generated picture is shown,
+        // not let go, then the title's own; the others are let go.
+        assert!(catch_up_order(true, waiting) == (vec![Shown::Generated(0), Shown::Kept], 1));
+        assert!(catch_up_order(false, waiting) == (vec![Shown::Kept], 1));
+        assert!(catch_up_order(true, []) == (vec![Shown::Generated(0)], 0));
+        // The pacer shows it before any picture that is due.
+        assert!(pacer_shows_first_now(true, Some(t), t));
+        assert!(!pacer_shows_first_now(true, Some(t + Duration::from_millis(5)), t));
+        assert!(!pacer_shows_first_now(false, Some(t), t));
+        assert!(!pacer_shows_first_now(true, None, t));
     }
 }
 
@@ -1410,7 +1934,9 @@ impl Own {
 fn pacer_unlocked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_PACER_UNLOCKED").is_ok_and(|v| v.trim() == "1");
+        // FAVELA (13/12): not with frame generation's own queue
+        // (`LARP_FG_COMPUTE`, which says so).
+        let on = std::env::var("LARP_FG_PACER_UNLOCKED").is_ok_and(|v| v.trim() == "1") && !fg_compute_asked();
         if on {
             tracing::info!("frame generation: the pacer shows without the presenting side's lock (LARP_FG_PACER_UNLOCKED=1)");
         }
@@ -1445,6 +1971,13 @@ struct ShowJob {
     shown: Shown,
     /// The graphics queue's list of ours that made the pictures: its value.
     made_at: u64,
+    /// FAVELA (13/12, `LARP_FG_COMPUTE`): the first generated picture of a
+    /// frame made on frame generation's own queue: the value of that
+    /// queue's fence behind the evaluations, which the list waits for on
+    /// the card, and the colour without the interface they read. The list
+    /// first puts our pictures back in their states of rest
+    /// ([`record_postlude`]).
+    first: Option<(u64, Option<ID3D12Resource>)>,
 }
 
 /// Shows one of our pictures ([`show_held`]) under [`SHOWING`] and
@@ -1485,6 +2018,12 @@ fn show_held(host: &Host, job: &ShowJob, by: Shower, sending: MutexGuard<'static
     let on = show_queue();
     let mut list = job.own.take(host, on)?;
     let recorded = Own::record(&mut list, (on == ON_GRAPHICS).then_some(crate::cardzones::OWN_SHOWS), |list| {
+        if let Some((_, hudless)) = &job.first {
+            // SAFETY: an open list of ours on the graphics queue (no queue
+            // of the swap chain's with `LARP_FG_COMPUTE`), our pictures as
+            // the prelude left them; it runs behind the evaluations.
+            unsafe { record_postlude(list, pictures, hudless.as_ref()) };
+        }
         let mut state = D3D12_RESOURCE_STATE_PRESENT;
         let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
             if *state != next {
@@ -1522,7 +2061,15 @@ fn show_held(host: &Host, job: &ShowJob, by: Shower, sending: MutexGuard<'static
     let sent = match recorded {
         // On the swap chain's own queue: behind the generation that made the
         // pictures, on the card.
-        Ok(()) => job.own.send(host, on, list, Some((ON_GRAPHICS, job.made_at))),
+        // FAVELA (`LARP_FG_COMPUTE`): the first generated picture, behind
+        // the evaluations on frame generation's own queue.
+        Ok(()) => {
+            let behind = match &job.first {
+                Some((eval, _)) => (ON_COMPUTE, *eval),
+                None => (ON_GRAPHICS, job.made_at),
+            };
+            job.own.send(host, on, list, Some(behind))
+        }
         Err(e) => {
             tracing::warn!(error = %e, "frame generation: a list of ours did not run");
             held(&job.own.queues[on]).lists.push(list);
@@ -1715,6 +2262,27 @@ struct Presenting {
     /// ([`pacer_unlocked`]): the title's present, for the anchor the pacer
     /// sets once it has shown it.
     anchor_due: Option<Instant>,
+    /// FAVELA (13/12, `LARP_FG_COMPUTE`): the first generated picture of the
+    /// title's last frame, made on frame generation's own queue and not yet
+    /// shown ([`Presenting::show_first`]).
+    first: Option<PendingFirst>,
+}
+
+/// FAVELA (13/12, `LARP_FG_COMPUTE`): a frame's first generated picture made
+/// (or being made) on frame generation's own queue, until it is shown.
+struct PendingFirst {
+    /// That queue's fence's value behind the evaluations.
+    eval: u64,
+    /// The pictures they wrote and read.
+    pictures: Arc<Pictures>,
+    /// The colour without the interface they read.
+    hudless: Option<ID3D12Resource>,
+    /// What the evaluations name (the pictures, the input copies, the
+    /// feature, the colour's lease on its texture): kept until the list
+    /// that shows the picture, and puts ours back, has run.
+    keep: Box<dyn std::any::Any + Send>,
+    /// The title's present.
+    since: Instant,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, fences, lists
@@ -1757,6 +2325,7 @@ impl Presenting {
             failures: 0,
             anchor: None,
             anchor_due: None,
+            first: None,
         })
     }
 
@@ -1766,10 +2335,16 @@ impl Presenting {
     /// card, where shows run on a queue of their own). False if there was no
     /// list or it did not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        self.run_zoned(host, crate::cardzones::OWN_GENERATION, record)
+    }
+
+    /// [`Presenting::run`], its list timed under `zone`
+    /// (`LARP_CARD_TIMES_OWN`).
+    fn run_zoned(&mut self, host: &Host, zone: &'static str, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         self.own.prune();
         let Some(mut list) = self.own.take(host, ON_GRAPHICS) else { return false };
         let recording = Timed::of(Span::Record);
-        let recorded = Own::record(&mut list, Some(crate::cardzones::OWN_GENERATION), record);
+        let recorded = Own::record(&mut list, Some(zone), record);
         drop(recording);
         if let Err(e) = recorded {
             tracing::warn!(error = %e, "frame generation: a list of ours did not run");
@@ -1808,7 +2383,53 @@ impl Presenting {
             pictures: self.pictures.clone()?,
             shown,
             made_at: self.made_at,
+            first: None,
         })
+    }
+
+    /// FAVELA (13/12, `LARP_FG_COMPUTE`): shows the first generated picture
+    /// of the title's last frame, made on frame generation's own queue, if
+    /// it waits ([`Presenting::first`]), by `by` (`at`: a `FIRST_BY_`): its
+    /// list waits on the card for the evaluations and puts our pictures
+    /// back first; where it does not run, a list that only puts them back
+    /// does. The steps of the pictures after it start when the card has
+    /// shown it ([`Presenting::anchor`]). Whether one waited.
+    fn show_first(&mut self, host: &Host, by: Shower, at: usize) -> bool {
+        let Some(first) = self.first.take() else { return false };
+        FIRST_PENDING.store(false, Relaxed);
+        self.own.prune();
+        let job = ShowJob {
+            own: self.own.clone(),
+            swap_chain: self.swap_chain.clone(),
+            window: self.window,
+            pictures: first.pictures.clone(),
+            shown: Shown::Generated(0),
+            made_at: self.made_at,
+            first: Some((first.eval, first.hudless.clone())),
+        };
+        let shown = show_job(host, &job, by);
+        drop(job);
+        if shown.is_none() {
+            send_postlude(&self.own, host, &first.pictures, first.hudless.as_ref(), Some(first.eval));
+        }
+        // Until that list (or the one that put ours back) has run.
+        self.own.retire(first.keep);
+        FIRST_BY[at].fetch_add(1, Relaxed);
+        if let Some((on, value)) = shown {
+            self.anchor = pace_from_made().then_some((on, value, first.since));
+        }
+        true
+    }
+
+    /// FAVELA (13/12, `LARP_FG_COMPUTE`): the first generated picture that
+    /// waits, if one does, is let go without being shown (the swap chain's
+    /// buffers are made again): our pictures are put back all the same.
+    fn drop_first(&mut self, host: &Host) {
+        let Some(first) = self.first.take() else { return };
+        FIRST_PENDING.store(false, Relaxed);
+        send_postlude(&self.own, host, &first.pictures, first.hudless.as_ref(), Some(first.eval));
+        self.own.retire(first.keep);
+        DROPPED.fetch_add(1, Relaxed);
     }
 
     /// Shows one of our pictures on this thread (the title's): put into the
@@ -1823,13 +2444,16 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
-        self.anchor = None;
-        self.anchor_due = None;
+        // FAVELA (`LARP_FG_COMPUTE`): a first generated picture that still
+        // waits is shown before anything else, never let go
+        // ([`catch_up_order`]).
         let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        let (shows, dropped) = catch_up_order(self.first.is_some(), waiting);
+        DROPPED.fetch_add(dropped, Relaxed);
+        for shown in shows {
             match shown {
                 Shown::Generated(_) => {
-                    DROPPED.fetch_add(1, Relaxed);
+                    self.show_first(host, Shower::Title, FIRST_BY_PRESENT);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
@@ -1837,6 +2461,8 @@ impl Presenting {
                 }
             }
         }
+        self.anchor = None;
+        self.anchor_due = None;
     }
 
     /// Waits until every list of ours has run, a show under way without
@@ -2280,6 +2906,238 @@ fn ngx_jitter_is_clip_space_unless_pixels_are_asked() {
 /// and the format it is read in.
 pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
 
+/// FAVELA (13/12, `LARP_FG_BARS=1`): the title's cinema bars to copy into
+/// the first `each` generated frames, outside `picture`, in frames of `size`.
+#[derive(Clone, Copy)]
+struct Bars {
+    picture: crate::bars::Rect,
+    size: [u32; 2],
+    each: u32,
+}
+
+/// Records the copy of the title's picture `shown` into our kept one, and of
+/// the planes `over` it into ours, leaving the kept one where the
+/// evaluations read it (`NON_PIXEL_SHADER_RESOURCE`) and the planes' copies
+/// at rest.
+///
+/// # Safety
+/// An open list of ours on the graphics queue; the title's textures, read
+/// where the layouts they have hold a copy's read or bracketed to where one
+/// does (`crate::barriers::bracket`); our pictures at rest.
+unsafe fn record_picture_copy(
+    list: &ID3D12GraphicsCommandList,
+    shown: &crate::resource::HostTexture,
+    over: &[Over],
+    pictures: &Pictures,
+    bars: Option<Bars>,
+) {
+    // SAFETY: as the caller says.
+    unsafe {
+        let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+        for plane in over {
+            let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+            read.extend(there);
+            unread.extend(from);
+        }
+        crate::barriers::record_textures(list, &read);
+        list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.CopyResource(&pictures.kept, &shown.texture);
+        for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyResource(ours, &plane.0.texture);
+            list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+        }
+        // FAVELA (13/12): as the graphics queue's path, DLSS-G writes the
+        // picture alone and the bars of the generated frames are the title's.
+        if let Some(b) = bars {
+            let used = pictures.generated.len().min(b.each as usize);
+            copy_bars(list, &shown.texture, &pictures.generated[..used], b.picture, b.size);
+        }
+        crate::barriers::record_textures(list, &unread);
+        list.ResourceBarrier(&[transition(
+            &pictures.kept,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+}
+
+/// FAVELA (13/12, `LARP_FG_COMPUTE`): what [`generate_on_compute`] is given
+/// of a frame, as [`present`] made it.
+struct OnCompute {
+    wanted: Made,
+    pictures: Arc<Pictures>,
+    inputs: Inputs,
+    view: View,
+    earlier: View,
+    reset: bool,
+    feature: Option<Arc<Feature>>,
+    each: u32,
+    hudless: Option<crate::hudless::HudlessCopy>,
+    now: Instant,
+    /// The title's cinema bars where DLSS-G runs between them, and whether
+    /// the subrects are given at all (as [`Evaluation`]).
+    bars: Option<crate::bars::Crop>,
+    subrects: bool,
+    size: [u32; 2],
+}
+
+/// FAVELA (13/12, `LARP_FG_COMPUTE`, [`fg_compute`]): the frame of `f`,
+/// generated by DLSS with the evaluations on frame generation's own queue:
+/// the title's picture copied on the graphics queue (the prelude), the
+/// evaluations on our compute queue behind it, and the first generated
+/// picture left to be shown behind the title's next graphics submissions
+/// ([`after_title_graphics_submit`]); the others and the title's own wait
+/// for the pacer as before. What [`present`] returns.
+fn generate_on_compute(p: &mut Presenting, host: &Host, shown: &crate::resource::HostTexture, over: &[Over], f: OnCompute) -> bool {
+    let OnCompute { wanted, pictures, inputs, view, earlier, reset, feature, each, hudless, now, bars, subrects, size } = f;
+    let generator = wanted.generator;
+    let failed = &FAILED[generator.index()];
+    let hudless_texture = hudless.as_ref().map(|h| h.texture.clone());
+    // The prelude: the picture's copy, and ours readied for the evaluations.
+    let ran = p.run_zoned(host, crate::cardzones::OWN_PRELUDE, |list| {
+        // SAFETY: an open list of ours on the graphics queue; the title's
+        // textures as [`record_picture_copy`] needs them; ours at rest.
+        unsafe {
+            // (No feature yet: the evaluations' list makes NGX's below, as the
+            // generator here is DLSS's ([`plan_for`]); its first frame gets the
+            // title's bars too, as the graphics queue's path, which makes the
+            // feature before its copy.)
+            let copied_bars = bars
+                .filter(|_| feature.as_ref().is_none_or(|f| matches!(f.of, Of::Ngx(_))))
+                .map(|crop| Bars { picture: crop.back, size, each });
+            record_picture_copy(list, shown, over, &pictures, copied_bars);
+            record_prelude_states(list, &pictures, hudless_texture.as_ref());
+        }
+    });
+    if !ran {
+        // Nothing of ours ran (our pictures are as they were): the caller's
+        // copy shows the frame.
+        p.retire(Box::new((pictures, inputs.copies.clone(), feature, hudless)));
+        give_up(generator, format_args!("a list of ours did not run"));
+        failed.fetch_add(1, Relaxed);
+        p.anew = true;
+        p.earlier = None;
+        return false;
+    }
+    let copied = p.made_at;
+    // The evaluations, on a list of frame generation's own queue; the
+    // feature made on it at the first frame.
+    let mut feature = feature;
+    let mut made = None;
+    let mut failure: Option<String> = None;
+    let sent = match p.own.take(host, ON_COMPUTE) {
+        None => None,
+        Some(mut list) => {
+            let recording = Timed::of(Span::Record);
+            let recorded = Own::record(&mut list, Some(crate::cardzones::OWN_GENERATION), |list| {
+                if feature.is_none() {
+                    made = Some(make_feature(list, wanted).map(Arc::new));
+                    feature = made.clone().flatten();
+                }
+                match feature.as_deref().map(|f| &f.of) {
+                    Some(Of::Ngx(ngx)) => {
+                        let evaluation = Evaluation {
+                            feature: ngx,
+                            pictures: &pictures,
+                            inputs: &inputs,
+                            view: &view,
+                            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+                            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+                            reset,
+                            count: each,
+                            hudless: hudless_texture.as_ref(),
+                            bars: bars.as_ref(),
+                            subrects,
+                        };
+                        let _evaluating = Timed::of(Span::Evaluate);
+                        for index in 1..=each {
+                            COMPUTE_EVALUATIONS.fetch_add(1, Relaxed);
+                            let result = evaluate(list, &evaluation, index);
+                            if !succeeded(result) {
+                                COMPUTE_REFUSED.fetch_add(1, Relaxed);
+                                failure = Some(format!("an evaluation on its list returned {result:#x}"));
+                                break;
+                            }
+                        }
+                    }
+                    Some(Of::Fsr(_)) => failure = Some("FSR's context is not evaluated there".to_owned()),
+                    None => {}
+                }
+            });
+            drop(recording);
+            match recorded {
+                Ok(()) if feature.is_some() && failure.is_none() => {
+                    let _sending = Timed::of(Span::Send);
+                    p.own.send(host, ON_COMPUTE, list, Some((ON_GRAPHICS, copied)))
+                }
+                outcome => {
+                    if let Err(e) = outcome {
+                        failure.get_or_insert_with(|| format!("its list could not be recorded ({e})"));
+                    }
+                    held(&p.own.queues[ON_COMPUTE]).lists.push(list);
+                    None
+                }
+            }
+        }
+    };
+    let Some(eval) = sent else {
+        // Off for the rest of the run, the evaluations back on the graphics
+        // queue from the next frame; this one is shown as it is, from our
+        // copy, with ours put back first (no wait: nothing ran on our queue).
+        if made.as_ref().is_some_and(Option::is_none) {
+            COMPUTE_REFUSED.fetch_add(1, Relaxed);
+        }
+        let why = failure.unwrap_or_else(|| {
+            if feature.is_none() { "NGX made no feature on its list".to_owned() } else { "its list did not run".to_owned() }
+        });
+        fall_back(format_args!("{why}"));
+        send_postlude(&p.own, host, &pictures, hudless_texture.as_ref(), None);
+        p.retire(Box::new((pictures, inputs.copies.clone(), feature, hudless)));
+        // A feature made on a list that never ran is not used, nor the one
+        // before: the graphics queue's list makes its own.
+        if let Some(Some(new)) = made {
+            p.retire(Box::new(new));
+        }
+        if let Some(old) = p.feature.take() {
+            p.retire(Box::new(old));
+        }
+        failed.fetch_add(1, Relaxed);
+        p.anew = true;
+        p.earlier = None;
+        p.show(host, Shown::Kept, Shower::Title);
+        return true;
+    };
+    if let Some(Some(new)) = made
+        && let Some(old) = p.feature.replace(new)
+    {
+        p.retire(Box::new(old));
+    }
+    p.failures = 0;
+    p.anew = false;
+    p.earlier = Some(view);
+    RESETS.fetch_add(u64::from(reset), Relaxed);
+    GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    // The first generated picture waits for the title's next graphics
+    // submissions (or the pacer, or the next present); the others and the
+    // title's own at even steps of its frame time, from when the card has
+    // shown the first ([`Presenting::show_first`]).
+    p.first = Some(PendingFirst {
+        eval,
+        pictures: pictures.clone(),
+        hudless: hudless_texture,
+        keep: Box::new((pictures, inputs.copies.clone(), feature, hudless)),
+        since: now,
+    });
+    FIRST_PENDING.store(true, Relaxed);
+    let step = p.interval / (each + 1);
+    for k in 1..each {
+        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    }
+    p.waiting.push_back((now + step * each, Shown::Kept));
+    true
+}
+
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
 fn give_up(generator: Generator, why: std::fmt::Arguments) {
@@ -2441,6 +3299,9 @@ pub(crate) fn present(
     }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
+    // FAVELA (`LARP_FG_COMPUTE`): the title's graphics submissions are
+    // counted anew from here ([`after_title_graphics_submit`]).
+    SINCE_PRESENT.reset();
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -2541,6 +3402,19 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // FAVELA (13/12): DLSS's evaluations on frame generation's own queue
+    // (`LARP_FG_COMPUTE`, [`fg_compute`]).
+    if plan_for(fg_compute_live(), generator) == Plan::PreludeAndCompute {
+        let frame = OnCompute { wanted, pictures, inputs, view, earlier, reset, feature, each, hudless, now, bars, subrects, size: [size[0], size[1]] };
+        let generated = generate_on_compute(p, host, shown, over, frame);
+        drop(presenting);
+        WAITING.notify_one();
+        return generated;
+    }
+    if generator == Generator::Dlss && fg_compute() != FgCompute::Off {
+        // On the graphics queue after it fell back.
+        COMPUTE_FELL_BACK.fetch_add(1, Relaxed);
+    }
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2734,6 +3608,10 @@ pub(crate) fn present(
 pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    // FAVELA (`LARP_FG_COMPUTE`): not shown, but ours put back.
+    if let Some(host) = crate::host::host() {
+        p.drop_first(host);
+    }
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
@@ -2775,6 +3653,15 @@ fn pacer() {
     let mut presenting = held(&PRESENTING);
     loop {
         spans::woke();
+        // FAVELA (`LARP_FG_COMPUTE`): a first generated picture that still
+        // waits for the title's submissions is shown before the picture due
+        // now ([`pacer_shows_first_now`]); the anchor follows it.
+        if let Some(p) = presenting.as_mut()
+            && pacer_shows_first_now(p.first.is_some(), p.waiting.front().map(|(at, _)| *at), Instant::now())
+        {
+            p.show_first(host, Shower::Pacer, FIRST_BY_PACER);
+            continue;
+        }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Looked at every half
@@ -2810,6 +3697,13 @@ fn pacer() {
                 let now = Instant::now();
                 if at > now {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                } else if presenting.as_ref().is_some_and(|p| p.first.is_some()) {
+                    // FAVELA (`LARP_FG_COMPUTE`): due only since the look at
+                    // the top of the loop (its clock read before this one):
+                    // the first generated picture still goes first, there,
+                    // never a picture its evaluations wrote or read
+                    // (`pacer_shows_first_now`).
+                    continue;
                 } else {
                     let held_since = Instant::now();
                     let mut job = None;

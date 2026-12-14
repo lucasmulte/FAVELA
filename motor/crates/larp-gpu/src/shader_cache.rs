@@ -187,6 +187,9 @@ fn build() -> &'static [u8; 32] {
             fog_tile_bounds = larp_shader::emit::fog_tile_bounds(),
             water_resolve = larp_shader::emit::water_resolve(),
             shadow_pairs = larp_shader::emit::shadow_pairs(),
+            decal_cb = larp_shader::emit::decal_cb(),
+            legacy_z = larp_shader::emit::legacy_z(),
+            xchg_banks = larp_shader::emit::xchg_banks(),
             shader_opt = larp_shader::emit::shader_opt(),
             "shader translator: unfused multiply-adds (LARP_FMA_SPLIT), fog tile bounds (LARP_FOG_TILE_BOUNDS), water resolve (LARP_WATER_RESOLVE), \
              rounded min/max mips, SSR pre-passes wave-wide, f16 to nearest even without the bit path, \
@@ -223,7 +226,6 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_amd()),
             u8::from(larp_shader::emit::host_native_fp16()),
             u8::from(larp_shader::emit::heap_first_lane()),
-            larp_shader::emit::rdna_float() as u8,
             larp_shader::emit::fast_math(),
             u8::from(larp_shader::emit::native_fp16()),
             u8::from(larp_shader::emit::f16_nearest()),
@@ -232,6 +234,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
+        // FAVELA (13/12): the float forms' whole mask (it was one byte of the list above).
+        hash.update(&larp_shader::emit::rdna_float().to_le_bytes());
         // And the programs whose heap indices are marked non-uniform: their default list
         // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
         for program in larp_shader::emit::heap_nonuniform_programs() {

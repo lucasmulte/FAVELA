@@ -17,6 +17,35 @@ O motor FAVELA é **trabalho de outras pessoas com mais coisas por cima**. Sem e
 
 O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md` do motor, dentro dessa pasta, trazem os nomes e os créditos mais detalhados. Foram trechos portados com crédito do VIctory-NVIDIA (GPL-3.0), que também é citado lá. / The commit history in [`motor/`](motor/) and the engine's own `README.md` and `CHANGELOG.md` inside it carry the more detailed names and credits. Some parts were ported with credit from VIctory-NVIDIA (GPL-3.0), also cited there.
 
+## Portes da 0.6.14 (motor FAVELA-31) / Ports in 0.6.14 (engine FAVELA-31)
+
+Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.
+
+**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+
+| Área / Area | PRs ou commits (autor / author) |
+|---|---|
+| Proteções em comandos D3D12 (cópias sobre si mesmas, limpezas vazias, consultas, desenhos indiretos) / D3D12 command guards (self-copies, empty clears, query resolve, ExecuteIndirect bounds) (`LARP_LIST_GUARDS`) | #6533 (ExzoTikStyle, f9b22d54; substitui / supersedes #2010) |
+| Samplers saneados e mips pontuais no anisotrópico / sanitized samplers and point mips on anisotropic samplers (`LARP_ANISO_POINT_MIP`) | #6531 (ExzoTikStyle, 300595df; substitui / supersedes #2001) |
+| Tela de controle desconectado do jogo / the title's controller-disconnected screen (`LARP_PAD_DROP_SCREEN`) | #6582 (tasoby, 09efe789), o trabalho de / LloydNicholson's work (#4737; issue #4735) |
+| Página pequena nova contada com os blocos do mapa / new small page charged with the map's blocks (`LARP_PAGER_PAGE_CHARGE`) | #6584 (mihalij, 252bb4ff; continuação do / follow-up to #6541) |
+| Limite dos pipelines do mundo pela memória, lugares atômicos (opcional) / world-load pipeline cap by headroom, atomic places (opt-in) (`LARP_KEEP_WORLD_LOAD`) | #6458 (aptenstudio, 41ad4993), sem a mudança de padrão / without its default change |
+| Escala única da distância de visão no F10 / unified draw-distance scale in F10 (`draw_scale`) | #6574 (vanya890, 52e4d429) |
+| Preset K do DLSS nas RTX 20/30 / DLSS preset K on RTX 20/30 | #6611 (aptenstudio, Dr.Jumbled; eeac3417) |
+| Desenhos descartados contados por lista / dropped draws counted per list | #6453 (aptenstudio, 0761c8d9) |
+
+**[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** e colaboradores / and contributors:
+
+- **Ray Reconstruction (DLSS)**, experimental e desligado por padrão / experimental and off by default (`ray_reconstruction`, `LARP_DLSS_RR`): 779af6e4 (só a parte do Ray Reconstruction / its Ray Reconstruction part only), 08aa0a43 e o estado da / and the state of v0.7.0 ad61e457. É o porte do / It is the port of **larpcity/larp PR #930** de / by **wh1te-rgb** (commits de / by **Swaizhd**; a ordem dos campos das normais octaédricas de / the octahedral normals' field order by BrandonCasa), com a vida dos guias de / with the guide lifetime of Tequila (94e3ef8) e a função de Super Resolution residente de / and the resident Super Resolution feature of Xmarc (recompdev).
+- Carregamento dos extras não oficiais, arquivos e SHA-256 / loading of the unofficial extras, their files and SHA-256 (`crates/larp-gpu/src/extras.rs`): 779af6e4 e / and main 18918459 (`load_dlss_int8`, `load_mfg_unlocker`, #198).
+
+**Extras não oficiais, baixados à parte (não distribuídos) / Unofficial extras, downloaded separately (not distributed):**
+
+O FAVELA **não distribui** nenhum dos dois. O lançador os deixa escondidos e desligados por padrão; quem quiser baixa das páginas dos próprios projetos, por conta própria, com as licenças e os termos deles. Não são da NVIDIA nem do FAVELA. / FAVELA **distributes neither**. The launcher keeps them hidden and off by default; a player who wants them downloads them from the projects' own pages, at their own risk, under those projects' licenses and terms. They are made neither by NVIDIA nor by FAVELA.
+
+- **DLSS INT8 Accelerator** (0.4.3-bugfix2), de / by **sdli1995**: [sdli1995/dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86). Só RTX 20/30 / RTX 20/30 only.
+- **Universal MFG-Unlocker** (1.7.3), de / by **dashdogy**: [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker). Só RTX 20/30/40 / RTX 20/30/40 only.
+
 ## Portes da 0.6.13 (motor FAVELA-30) / Ports in 0.6.13 (engine FAVELA-30)
 
 Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.

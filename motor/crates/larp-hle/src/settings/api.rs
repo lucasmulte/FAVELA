@@ -175,13 +175,9 @@ fn fixed_by(opt: &super::Opt) -> Option<&'static str> {
     opt.env.as_ref().map(|_| opt.def.env.unwrap_or("the environment"))
 }
 
-/// A change is in the state and not in the file on the disk (a writing
-/// failed): tried again before a restart.
-static UNWRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Writes the file as the state has it, and says so: whether it was.
-fn write(s: &State, what: &str) -> bool {
-    let written = match super::save(&s.path, &s.file.text()) {
+fn write(s: &mut State, what: &str) -> bool {
+    let written = match super::write_file(s) {
         Ok(()) => {
             println!("settings       {what}; written to {}", s.path.display());
             true
@@ -191,7 +187,6 @@ fn write(s: &State, what: &str) -> bool {
             false
         }
     };
-    UNWRITTEN.store(!written, std::sync::atomic::Ordering::Relaxed);
     written
 }
 
@@ -460,8 +455,8 @@ pub const RESTART_CODE: u32 = 75;
 /// own exit code.
 pub fn restart_now() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    if UNWRITTEN.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some(s) = super::state().as_ref()
+    if super::UNWRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(s) = super::state().as_mut()
     {
         write(s, "changes not written before");
     }
@@ -497,7 +492,7 @@ mod tests {
                 o.running = pick;
             }
         }
-        State { path: std::path::PathBuf::from("not written in tests.ini"), file, opts, menu: Default::default(), manager: None, live: false, applied: false }
+        State { path: std::path::PathBuf::from("not written in tests.ini"), file, opts, menu: Default::default(), manager: None, live: false, applied: false, unread: false }
     }
 
     fn at(s: &State, key: &str) -> usize {

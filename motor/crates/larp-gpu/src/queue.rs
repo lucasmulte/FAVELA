@@ -308,6 +308,12 @@ fn submit_cut(this: This, lists: &[This]) {
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
+    // FAVELA (13/12, `LARP_FG_COMPUTE`): behind the title's graphics
+    // submissions after its present, frame generation's first picture, made
+    // on its own queue meanwhile, is shown (nothing unless one waits).
+    if crate::queues::for_kind(queue(this).kind) == crate::queues::GRAPHICS {
+        crate::dlssfg::after_title_graphics_submit();
+    }
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits

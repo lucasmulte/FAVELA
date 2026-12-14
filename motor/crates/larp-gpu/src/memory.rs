@@ -88,7 +88,41 @@ struct Memory {
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    /// (FAVELA 13/12: with the layer's hash, not SipHash: asked for each
+    /// root view and address-like constant of every draw that reads memory.)
+    refused: crate::host::FastSet<u64>,
+    /// With [`page_cache`]: pages of the title's memory asked for this frame
+    /// that no copy held, with the table of title buffers' count of changes
+    /// then (`crate::shadow::table_opened`): while it is the same, no copy
+    /// holds them still.
+    no_copy: crate::host::FastMap<u64, u64>,
+}
+
+/// `LARP_MEMORY_PAGE_CACHE=1` (FAVELA 13/12, off until measured): a page of
+/// the title's memory that no copy held is not asked about again in the
+/// frame while the table of title buffers is unchanged. Before, each ask of
+/// it (every root constant that looks like an address, in every draw that
+/// reads memory by address) put a question to the kernel
+/// (`crate::texture::committed`) and looked the table up again, under the
+/// global lock of the memory's directory.
+fn page_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_MEMORY_PAGE_CACHE");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "memory by address: a page no copy holds is asked about once a frame while the buffers stay (LARP_MEMORY_PAGE_CACHE)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a page found with no copy while the table's count of changes was
+/// `seen` has none still, the count being `now` ([`page_cache`]).
+fn no_copy_stands(seen: Option<u64>, now: u64) -> bool {
+    seen == Some(now)
 }
 
 /// A numbered copy.
@@ -278,6 +312,7 @@ impl Memory {
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),
+            no_copy: Default::default(),
         })
     }
 
@@ -303,6 +338,13 @@ impl Memory {
         if self.refused.contains(&page) {
             return Err("not the title's memory");
         }
+        // (Read before the look: a change of the table after it moves it.)
+        let opened = page_cache().then(crate::shadow::table_opened);
+        if let Some(now) = opened
+            && no_copy_stands(self.no_copy.get(&page).copied(), now)
+        {
+            return Err("no copy holds the page");
+        }
         // A piece's address is no memory of the process's (`crate::pieces`).
         if !crate::pieces::holds(start, PAGE) && !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
@@ -315,6 +357,9 @@ impl Memory {
             .filter(whole)
             .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
         else {
+            if let Some(now) = opened {
+                self.no_copy.insert(page, now);
+            }
             return Err("no copy holds the page");
         };
         // SAFETY: a live buffer.
@@ -690,6 +735,7 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.no_copy.clear();
         m.take_faults();
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
@@ -814,6 +860,15 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FAVELA 13/12 (`LARP_MEMORY_PAGE_CACHE`): a page found with no copy
+    /// stays so only while the table of title buffers has not changed.
+    #[test]
+    fn a_page_with_no_copy_stands_while_the_table_does() {
+        assert!(no_copy_stands(Some(7), 7));
+        assert!(!no_copy_stands(Some(7), 8), "the table changed");
+        assert!(!no_copy_stands(None, 7), "never asked");
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

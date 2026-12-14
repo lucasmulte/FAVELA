@@ -33,7 +33,7 @@ use larp_game::settings::{Page, Setting, Target, When};
 use larp_gpu::menu::{self, Icon, Line, Mark, Screen, Tab};
 use larp_gpu::overlay::Tone;
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Pick, QUEUED, State, file, state};
 use crate::modules::gameinput::chord;
 
 /// The menu's actions, as bits of what is held.
@@ -236,6 +236,7 @@ fn settings_tab_of(key: &str) -> usize {
         "upscaler"
         | "upscaler_mode"
         | "upscaler_sharpening"
+        | "ray_reconstruction"
         | "frame_generation"
         | "frame_generation_target"
         | "frame_generator"
@@ -274,7 +275,8 @@ fn settings_tab_of(key: &str) -> usize {
         | "vehicle_lod_bias"
         | "vehicle_hd_count"
         | larp_game::settings::CROWD_DENSITY_KEY
-        | larp_game::settings::TRAFFIC_DENSITY_KEY => 3,
+        | larp_game::settings::TRAFFIC_DENSITY_KEY
+        | larp_game::settings::DRAW_SCALE_KEY => 3,
         "texture_detail" | "texture_quality" | "decoration_resolution_shift" | "max_tex_upgrades_per_frame"
         | "texture_streaming_quality" | "manual_mip_bias" => 4,
         k if k.starts_with("tex_lod_scale_") || k.ends_with("_max_texture_quality") => 4,
@@ -286,6 +288,7 @@ fn settings_tab_of(key: &str) -> usize {
         | "transfer_queues_enabled" | "vrs_enabled" => 7,
         larp_game::settings::PREP_CPU_LIMIT_KEY => 7,
         "fps_counter" | "resolution" | "display_mode" | "language" => 8,
+        larp_game::settings::HDR_KEY | larp_game::settings::HDR_MAX_NITS_KEY | larp_game::settings::HDR_PAPER_WHITE_KEY => 8,
         _ => 1,
     }
 }
@@ -1030,7 +1033,7 @@ fn set_hold(s: &mut State, ms: u32) {
 /// One of the menu's own keys written to the file at once.
 fn write_own(s: &mut State, key: &str, value: &str) {
     s.file.set_in(key, value, file::MENU_SECTION);
-    let saved = match save(&s.path, &s.file.text()) {
+    let saved = match super::write_file(s) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
@@ -1260,7 +1263,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let followed = if def.target == Target::Console { super::api::follow_console_in(s, was_series_s).0 } else { larp_game::profiles::Follow::Same };
-    let saved = match save(&s.path, &s.file.text()) {
+    let saved = match super::write_file(s) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
@@ -1371,7 +1374,7 @@ fn mark_of(key: &str, word: Option<&str>, word_of: &dyn Fn(&str) -> Option<&'sta
                 _ => by_upscaler(word_of("frame_generator").or_else(|| word_of("upscaler"))),
             }
         }
-        "frame_generation_backend" | "dlss5" | "reflex" | "frame_warp" => Some(Mark::Nvidia),
+        "frame_generation_backend" | "dlss5" | "reflex" | "frame_warp" | "ray_reconstruction" => Some(Mark::Nvidia),
         "anti_lag" | "anti_lag_max_fps" => Some(Mark::Amd),
         "console" => Some(Mark::Xbox),
         "display_mode" | "resolution" | "sync_interval" => Some(Mark::Pc),
@@ -1601,6 +1604,7 @@ mod tests {
             manager: None,
             live: true,
             applied: true,
+            unread: false,
         };
         let find = |s: &super::super::State, want: crate::settings::Applies| {
             s.opts
@@ -1722,7 +1726,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("larp-f10-preset-{}.ini", std::process::id()));
         let opts: Vec<super::super::Opt> =
             SETTINGS.iter().map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect();
-        let mut s = super::super::State { path: path.clone(), file: super::file::File::parse(""), opts, menu: Default::default(), manager: None, live: false, applied: false };
+        let mut s = super::super::State { path: path.clone(), file: super::file::File::parse(""), opts, menu: Default::default(), manager: None, live: false, applied: false, unread: false };
         let tab = super::preset_tab();
         assert_eq!(TABS[tab].0, "menu.tab.image");
         assert_eq!(super::preset_rows(tab), 1);

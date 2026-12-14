@@ -111,6 +111,23 @@ impl File {
         }
     }
 
+    /// FAVELA (13/12): every `key = value` line of this file set into `other`
+    /// under the section it is in here (a line before any header: under
+    /// `[picture]`), as [`File::set_in`] sets one. For the lines changed
+    /// while the file on the disk could not be read, put into the disk's
+    /// text when it can (`super::write_file`).
+    pub(super) fn put_into(&self, other: &mut File) {
+        let mut section = section(Page::Picture).to_owned();
+        for l in &self.lines {
+            let t = l.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                section = t[1..t.len() - 1].trim().to_owned();
+            } else if let Some((key, value)) = entry(l) {
+                other.set_in(key, value, &section);
+            }
+        }
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = self.lines.join("\n");
         text.push('\n');
@@ -173,6 +190,7 @@ fn localize_start_reason(why: &str) -> &str {
         larp_game::settings::FRAME_GENERATION_BACKEND_WHEN => "setting.start_reason.fg_backend",
         "the game's code is changed before it runs, once, at start" => "setting.start_reason.code_patch",
         larp_game::settings::REFLECTION_QUALITY_WHEN => "setting.start_reason.reflections",
+        larp_game::settings::HDR_WHEN => "setting.start_reason.hdr",
         _ => return why,
     };
     larp_core::i18n::text(key)

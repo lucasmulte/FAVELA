@@ -485,10 +485,14 @@ pub(crate) struct State {
     /// Cached `(heap_key, staged_here)` for [`State::stage_lists`] so
     /// `stage::region_in` is checked once per bound heap instead of per stage.
     staged_heap: (usize, bool),
-    /// Per-list batched counters for `DRAWN` and `DISPATCHED` (flushed every 64
-    /// and on `clear`/`tables_done`/`drop`) to avoid cross-core atomic bouncing.
+    /// Per-list batched counters for `DRAWN`, `DISPATCHED` and `DROPPED`
+    /// (flushed every 64 and on `clear`/`tables_done`/`drop`) to avoid
+    /// cross-core atomic bouncing. `DROPPED` joined them from larpcity/larp
+    /// #6453 (count draws per list instead of on one cache line every
+    /// recording thread shares); the readers only show the totals.
     drawn_local: u64,
     dispatched_local: u64,
+    dropped_local: u64,
     /// Diagnostics: the fixed-function calls of the title's this list sent
     /// to the host list (`[0..6]`) and skipped because the host list already
     /// had the same value (`[6..12]`), by [`Fixed`]; flushed into
@@ -941,6 +945,17 @@ impl State {
         }
     }
 
+    /// A draw, mesh dispatch or dispatch recorded but not run on the host
+    /// (larpcity/larp #6453: per list, not one shared atomic per drop).
+    #[inline]
+    fn note_dropped(&mut self) {
+        self.dropped_local += 1;
+        if self.dropped_local >= 64 {
+            DROPPED.fetch_add(self.dropped_local, Ordering::Relaxed);
+            self.dropped_local = 0;
+        }
+    }
+
     #[inline]
     fn flush_counts(&mut self) {
         if self.drawn_local != 0 {
@@ -950,6 +965,10 @@ impl State {
         if self.dispatched_local != 0 {
             DISPATCHED.fetch_add(self.dispatched_local, Ordering::Relaxed);
             self.dispatched_local = 0;
+        }
+        if self.dropped_local != 0 {
+            DROPPED.fetch_add(self.dropped_local, Ordering::Relaxed);
+            self.dropped_local = 0;
         }
         #[cfg(feature = "diagnostics")]
         flush_fixed_calls(&mut self.fixed_calls);
@@ -1748,7 +1767,10 @@ pub(crate) fn take_frame() -> Vec<String> {
 }
 
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
-/// (no host pipeline) since the last call.
+/// (no host pipeline) since the last call. Each list counts its own and adds
+/// them in every 64 and when it is cleared, its submission has run or it is
+/// dropped ([`State::note_dropped`]), so a reader sees a list's drops late,
+/// never lost or twice.
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
@@ -2602,6 +2624,7 @@ impl State {
             staged_heap,
             drawn_local,
             dispatched_local,
+            dropped_local,
             #[cfg(feature = "diagnostics")]
             fixed_calls,
             dynamic,
@@ -2676,6 +2699,10 @@ impl State {
         if *dispatched_local != 0 {
             DISPATCHED.fetch_add(*dispatched_local, Ordering::Relaxed);
             *dispatched_local = 0;
+        }
+        if *dropped_local != 0 {
+            DROPPED.fetch_add(*dropped_local, Ordering::Relaxed);
+            *dropped_local = 0;
         }
         #[cfg(feature = "diagnostics")]
         flush_fixed_calls(fixed_calls);
@@ -3057,6 +3084,11 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        // FAVELA: Ray Reconstruction's sight of the title's G-buffer pass
+        // (`crate::rr::gbuffer`); nothing with it off.
+        if crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some()) {
+            self.rr_targets_bound();
+        }
         if rtv_dedup() {
             self.targets_viewed_once(list, host);
             return;
@@ -3105,6 +3137,111 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+    }
+
+    /// FAVELA: the targets about to be set, shown to Ray Reconstruction's
+    /// watch of the G-buffer pass (`crate::rr::gbuffer::bound`): each slot's
+    /// title texture and view format (none for a null view), the depth
+    /// target, and whether every slot the title set reaches the host (as
+    /// [`State::targets_viewed`] sets them: a view without a record, or a
+    /// null one without a description, is left out and moves the slots
+    /// after it). From skuza-oss/vodka 779af6e4 (GPL-3.0), the port of
+    /// larpcity/larp PR #930 (wh1te-rgb, Swaizhd).
+    fn rr_targets_bound(&self) {
+        let mut slots = [(0usize, 0u32); crate::rr::gbuffer::MOST];
+        let mut complete = self.target_views.len() == self.target_handles.len() && self.target_views.len() <= slots.len();
+        for (slot, record) in slots.iter_mut().zip(&self.target_views) {
+            let desc = record.desc();
+            if crate::resource::host_texture_ref(record.resource).is_some() {
+                *slot = (record.resource as usize, desc.map_or(0, |d| d.Format.0 as u32));
+            } else if desc.filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0).is_none() {
+                complete = false;
+            }
+        }
+        let (depth, depth_format) = self
+            .depth_view
+            .filter(|record| crate::resource::host_texture_ref(record.resource).is_some())
+            .map_or((0, 0), |record| (record.resource as usize, record.depth_desc().map_or(0, |d| d.Format.0 as u32)));
+        let count = self.target_views.len().min(slots.len());
+        crate::rr::gbuffer::bound(&slots[..count], depth, depth_format, complete);
+    }
+
+    /// FAVELA: `count` words of the constants a compute dispatch reads at
+    /// `byte_offset` of the view at `table_offset_dwords` of root table
+    /// `slot`; empty where they cannot be read. From skuza-oss/vodka
+    /// 779af6e4 (GPL-3.0; larpcity/larp PR #930).
+    fn rr_view_words(&self, slot: u8, table_offset_dwords: u32, byte_offset: u64, count: usize) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                if resource[0] != BUFFER || byte_offset + want > size {
+                    return Vec::new();
+                }
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            }
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
+            return Vec::new();
+        }
+        bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    /// FAVELA: the title texture the view at `offset_dwords` of compute root
+    /// table `slot` names, by its address.
+    fn rr_table_resource(&self, slot: u8, offset_dwords: u32) -> Option<usize> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// FAVELA: a compute dispatch of the title's, shown to Ray
+    /// Reconstruction (`crate::rr`; nothing with it off): the camera in the
+    /// constants of the opaque reflections' temporal resolve (`sr_denoising`
+    /// `CS_TemporalResolve2_Opaque_FrameStatistics`, `71883e40`), and the
+    /// hit distance the reflections' spatial filter reads
+    /// (`CS_SpatialFilter_Std`, `63381c32`). The hashes, the table offsets
+    /// and the constants' layout are skuza-oss/vodka's (779af6e4, GPL-3.0;
+    /// larpcity/larp PR #930 by wh1te-rgb, Swaizhd).
+    fn rr_dispatch_seen(&self, p: &HostPipeline) {
+        if !crate::rr::ready() {
+            return;
+        }
+        if p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("71883e40620a567a")) {
+            let words = self.rr_view_words(1, 152, 0, 120);
+            if !words.is_empty() {
+                crate::rr::note_view(&words);
+            }
+        }
+        if p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("63381c3250b287fa"))
+            && let Some(resource) = self.rr_table_resource(1, 56)
+        {
+            crate::rr::note_hit_distance(resource);
+        }
     }
 
     /// [`State::targets_viewed`] with `LARP_OPT_RTV_DEDUP=1`: the same views,
@@ -3779,7 +3916,7 @@ impl State {
                 self.noted_pipelines.1.clear();
             }
             if self.noted_pipelines.1.insert(self.host_pipeline) {
-                list.used_pipeline(&p.name);
+                list.used_host_pipeline(p);
                 // The title may release the pipeline before it submits the list.
                 list.keep(&p.pso);
                 list.keep(&p.root);
@@ -4672,7 +4809,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -4680,7 +4817,7 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped();
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -4694,7 +4831,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4707,8 +4844,11 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped();
             return;
+        }
+        if crate::rr::asked() {
+            self.rr_dispatch_seen(p);
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -5736,7 +5876,7 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         if self.left_for_later() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped();
             crate::query::drawn(list, false, || "not drawn".to_owned());
             return;
         }
@@ -5780,7 +5920,7 @@ impl State {
         };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7244,7 +7384,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7418,7 +7558,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7638,6 +7778,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH && crate::rr::asked() {
+            self.rr_dispatch_seen(&p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -9019,5 +9162,43 @@ mod picks_tests {
         let snap = picks.published_spans();
         picks.update(3, Some(diff_range));
         assert!(!Arc::ptr_eq(&snap, &picks.published_spans()));
+    }
+}
+
+/// larpcity/larp #6453 (adapted): a list's drops stay on its own state and
+/// reach the shared total in batches of 64, at `clear` and at
+/// `tables_done`, not one locked add per drop.
+#[cfg(test)]
+mod dropped_count_tests {
+    use super::State;
+
+    #[test]
+    fn drops_stay_on_the_list_until_64_or_a_flush() {
+        let mut state = State::default();
+        for _ in 0..63 {
+            state.note_dropped();
+        }
+        assert_eq!(state.dropped_local, 63, "no shared add before the 64th drop");
+        state.note_dropped();
+        assert_eq!(state.dropped_local, 0, "the 64th drop adds the batch to the total");
+        for _ in 0..5 {
+            state.note_dropped();
+        }
+        let before = super::dropped_now();
+        state.flush_counts();
+        assert_eq!(state.dropped_local, 0);
+        assert!(super::dropped_now() >= before + 5, "a flush adds what the list held");
+    }
+
+    #[test]
+    fn clear_hands_the_drops_to_the_total() {
+        let mut state = State::default();
+        for _ in 0..7 {
+            state.note_dropped();
+        }
+        let before = super::dropped_now();
+        state.clear();
+        assert_eq!(state.dropped_local, 0);
+        assert!(super::dropped_now() >= before + 7, "clear adds what the list held");
     }
 }

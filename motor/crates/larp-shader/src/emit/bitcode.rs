@@ -7,8 +7,11 @@
 
 use std::collections::HashMap;
 
+mod banks;
 pub mod opt;
 mod pairs;
+
+pub(crate) use banks::{Banked, Xchg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -1555,6 +1558,11 @@ impl Module {
     pub fn store(&mut self, block: usize, ptr: V, value: V) {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
+    }
+    /// [`Self::store`], and the store made.
+    pub(crate) fn store_v(&mut self, block: usize, ptr: V, value: V) -> V {
+        let void = self.void();
+        self.push(block, void, Op::Store(ptr, value))
     }
     pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);

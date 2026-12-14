@@ -106,6 +106,15 @@ pub(crate) fn number(name: &str) -> u32 {
     number
 }
 
+/// The names of pipelines by their numbers ([`number`]), for a report.
+pub(crate) fn names(numbers: &[u32]) -> Vec<String> {
+    let names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    numbers
+        .iter()
+        .map(|n| names.as_ref().and_then(|names| names.get(n)).cloned().unwrap_or_else(|| format!("pipeline {n:#x}")))
+        .collect()
+}
+
 /// A list was opened: the place its marks go to (`u32::MAX`: none).
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList7) -> u32 {
     let Some(made) = made() else { return u32::MAX };
@@ -114,6 +123,41 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList7) -> u32 {
     dword(made, place, 1).store(0, Relaxed);
     write(list, made.gpu + u64::from(place) * DWORDS * 4, BEGUN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
     place
+}
+
+/// `LARP_CARD_MARKS_EVERY=<n>` (FAVELA 13/12; 1, every pipeline, unless set):
+/// a list's pipelines are marked one in `n` (0: none, the list's begin and
+/// end alone). Each mark is a `WriteBufferImmediate` recorded at every
+/// change of pipeline, thousands a frame, for the report of a freeze alone;
+/// with `n` above 1 the pipeline named is within the `n` before the one the
+/// card is in. For an A/B of what the marks cost (`LARP_CARD_MARKS=0` leaves
+/// out the list's marks too).
+fn every() -> u32 {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = every_from(std::env::var("LARP_CARD_MARKS_EVERY").ok().as_deref());
+        if every != 1 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "the card's marks: one pipeline in {every} of each list (0: the list's begin and end alone) (LARP_CARD_MARKS_EVERY)"
+            );
+        }
+        every
+    })
+}
+
+/// [`every`] from the variable's value.
+fn every_from(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1)
+}
+
+/// Whether a list's pipeline change number `turn` (from 0) is marked ([`every`]).
+pub(crate) fn marks_turn(turn: u32) -> bool {
+    turn_marked(turn, every())
+}
+
+fn turn_marked(turn: u32, every: u32) -> bool {
+    every != 0 && turn % every == 0
 }
 
 /// The list goes over to the pipeline of `number` ([`number`]).
@@ -199,6 +243,29 @@ mod tests {
         assert_eq!(state(BEGUN, 0, names).as_deref(), Some("begun, before its first pipeline"));
         assert_eq!(state(n, 0, names).as_deref(), Some("in cs 0123456789abcdef"));
         assert_eq!(state(n, ENDED, names), None);
+    }
+
+    /// FAVELA 13/12: `LARP_CARD_MARKS_EVERY`: unset or bad is every
+    /// pipeline; 0 none; 4 the first of each four.
+    #[test]
+    fn marks_every_n_pipelines() {
+        assert_eq!(every_from(None), 1);
+        assert_eq!(every_from(Some("x")), 1);
+        assert_eq!(every_from(Some(" 4 ")), 4);
+        assert!((0..5).all(|t| turn_marked(t, 1)));
+        assert!((0..5).all(|t| !turn_marked(t, 0)));
+        let marked: Vec<u32> = (0..9).filter(|&t| turn_marked(t, 4)).collect();
+        assert_eq!(marked, [0, 4, 8]);
+    }
+
+    /// FAVELA 13/12: a list notes its pipelines by number and the reports
+    /// read them back by name.
+    #[test]
+    fn pipelines_noted_by_number_are_named_back() {
+        let a = number("ps the list's first");
+        let b = number("[layer: a build]");
+        assert_eq!(names(&[a, b]), ["ps the list's first", "[layer: a build]"]);
+        assert_eq!(names(&[7]), ["pipeline 0x7"], "a number never named");
     }
 
     /// The card writes the marks in a list's order, and a list that waits for

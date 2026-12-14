@@ -2285,7 +2285,14 @@ pub(crate) fn walks_unbuilt(hash: &str) {
     if hash == REFLECTION_RAYS {
         UNMET_AT.store(since_start(), Ordering::Relaxed);
     }
-    {
+    // FAVELA 13/12: the program this thread said last, by its hash's text,
+    // takes no lock (every draw or dispatch of such a program came here).
+    thread_local! {
+        static LAST: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    let this = (hash.as_ptr() as usize, hash.len());
+    if LAST.get() != this {
+        LAST.set(this);
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {

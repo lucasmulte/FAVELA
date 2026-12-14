@@ -244,6 +244,13 @@ pub(super) enum Rule {
     /// rules for console branches (`lower::with_console_branches`: lane loops kept whole in
     /// their regions, values made of scalars read without an exchange).
     ConsoleBranches,
+    /// FAVELA (`LARP_DECAL_CB`, [`decal_cb`]): the form of [`Rule::ConsoleBranches`], tried
+    /// before the forms that leave early-outs or skips out instead of after them. Those forms
+    /// translate the programs of [`DECAL_CB`] too, but with two group barriers at every
+    /// exchange inside the per-tile loop and around each descriptor waterfall; the console's
+    /// own branches keep the exchanges where the whole console wave already is. Where this
+    /// form is refused the program goes on as without the rule.
+    ConsoleBranchesFirst,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: the program as it is, with the per-lane branches around its cross-lane
     /// code taken by the whole console wave (`widen` in the parent module) and the two host
@@ -269,6 +276,14 @@ pub(super) enum Rule {
     /// and the reservation's base through group memory, and loses one host wave's slots on a
     /// host: the entry's comment says what was seen.
     LocalWaves,
+}
+
+impl Rule {
+    /// Whether the rule asks for the console's own branches ([`Rule::ConsoleBranches`], at
+    /// either place among the forms).
+    pub(super) fn console_branches(self) -> bool {
+        matches!(self, Rule::ConsoleBranches | Rule::ConsoleBranchesFirst)
+    }
 }
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
@@ -510,11 +525,15 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    rule_with(h, shadow_pairs())
+    rule_with(h, shadow_pairs(), decal_cb())
 }
 
-/// [`rule_of`], with the six tiled shadow programs of #432 in lane pairs again or not.
-fn rule_with(h: u64, shadow_pairs: bool) -> Option<Rule> {
+/// [`rule_of`], with the six tiled shadow programs of #432 in lane pairs again or not, and the
+/// two scalarized decal programs of [`DECAL_CB`] in the console's branches first or not.
+fn rule_with(h: u64, shadow_pairs: bool, decal_cb: bool) -> Option<Rule> {
+    if decal_cb && DECAL_CB.contains(&h) {
+        return Some(Rule::ConsoleBranchesFirst);
+    }
     if shadow_pairs && SHADOW_PAIRS.contains(&h) {
         return Some(Rule::LanePairs);
     }
@@ -547,8 +566,43 @@ pub fn shadow_pairs() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SHADOW_PAIRS").ok().as_deref().map(str::trim) == Some("1"))
 }
 
+/// FAVELA: the two scalarized projected-decal programs (64 lanes to a group, one console wave)
+/// that `LARP_DECAL_CB` gives [`Rule::ConsoleBranchesFirst`]: the per-tile resolve and the
+/// per-tile list reduction. A choice of form by hash; nothing of the programs is copied here.
+const DECAL_CB: [u64; 2] = [0xe4a9f58e3acfcf7b, 0x1f1fbd86759b3da2];
+
+/// `LARP_DECAL_CB` (FAVELA, on unless `=0` since 14/12): the programs of [`DECAL_CB`] take the
+/// console's branches before the forms without early-outs or skips
+/// ([`Rule::ConsoleBranchesFirst`]). Measured in game 13-14/12 at 4K with ray tracing, DLSS
+/// Quality and frame generation 2x: 41.6 ms a frame without it, 39.0 and 39.1 ms with it, the
+/// picture the same within run-to-run noise. Each of the two has the rule in its cache key
+/// ([`rules_for`], tag 3): switching retranslates those two and no other program, so it is not
+/// among [`crate::SWITCHES`].
+pub fn decal_cb() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| decal_cb_from(std::env::var("LARP_DECAL_CB").ok().as_deref()))
+}
+
+/// [`decal_cb`] for a value of `LARP_DECAL_CB`: on unless it is `0`.
+fn decal_cb_from(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
+
+/// The code of a [`WHOLE`] rule in [`rules_for`] (tag 3): fixed values, so that the keys of the
+/// programs with the older rules stay as they were.
+fn rule_code(rule: Rule) -> u64 {
+    match rule {
+        Rule::WaveWide => 0,
+        Rule::LanePairs => 1,
+        Rule::ConsoleBranches => 2,
+        Rule::WaveWideMade => 3,
+        Rule::LocalWaves => 4,
+        Rule::ConsoleBranchesFirst => 5,
+    }
+}
 
 /// The rules by hash that apply to the program in `container`, as one digest of their values
 /// (not of their source text, so that a comment or the order of a table's entries changes
@@ -675,13 +729,7 @@ fn rules_digest(
     // [`WHOLE`]
     if let Some(rule) = rule_of(h) {
         push_tag!(3);
-        f.u64(match rule {
-            Rule::WaveWide => 0,
-            Rule::LanePairs => 1,
-            Rule::ConsoleBranches => 2,
-            Rule::WaveWideMade => 3,
-            Rule::LocalWaves => 4,
-        });
+        f.u64(rule_code(rule));
         any = true;
     }
     // the lowering lists
@@ -892,12 +940,12 @@ mod tests {
         assert_eq!(rule_of(UNLISTED), None);
         // `LARP_SHADOW_PAIRS`: the six of #432 in lane pairs again, and nothing else changed.
         for h in SHADOW_PAIRS {
-            assert_eq!(rule_with(h, false), None, "{h:016x}");
-            assert_eq!(rule_with(h, true), Some(Rule::LanePairs), "{h:016x}");
+            assert_eq!(rule_with(h, false, false), None, "{h:016x}");
+            assert_eq!(rule_with(h, true, false), Some(Rule::LanePairs), "{h:016x}");
             assert!(STRIPPED_GONE.contains(&h), "{h:016x}");
         }
-        assert_eq!(rule_with(UNLISTED, true), None);
-        assert_eq!(rule_with(0xd7db57731ada919b, false), rule_with(0xd7db57731ada919b, true));
+        assert_eq!(rule_with(UNLISTED, true, false), None);
+        assert_eq!(rule_with(0xd7db57731ada919b, false, false), rule_with(0xd7db57731ada919b, true, false));
         let mut tags = Vec::new();
         for threads in [[64, 1, 1], [8, 8, 1], [128, 1, 1]] {
             let p = cs_program(true, threads);
@@ -925,6 +973,45 @@ mod tests {
             gfx.io = crate::native::StageIo::None;
             let _ = digest(UNLISTED, &gfx, true, &mut tags);
             assert!(!tags.contains(&13), "{stage:?} must not emit tag 13");
+        }
+    }
+
+    #[test]
+    fn decal_cb_changes_only_its_two_programs() {
+        const RESOLVE: u64 = 0xe4a9f58e3acfcf7b;
+        const REDUCE: u64 = 0x1f1fbd86759b3da2;
+        // Off: as before (the resolve's entry in `whole.rs`, the reduction with none).
+        assert_eq!(rule_with(RESOLVE, false, false), Some(Rule::ConsoleBranches));
+        assert_eq!(rule_with(REDUCE, false, false), None);
+        // On: both in the console's branches first, and both still console branches.
+        for h in DECAL_CB {
+            assert_eq!(rule_with(h, false, true), Some(Rule::ConsoleBranchesFirst), "{h:016x}");
+            assert!(rule_with(h, false, true).is_some_and(Rule::console_branches));
+        }
+        assert!(rule_with(RESOLVE, false, false).is_some_and(Rule::console_branches));
+        // Nothing else moves.
+        assert_eq!(rule_with(0xDEAD_BEEF_CAFE_0001, false, true), None);
+        assert_eq!(rule_with(0xc4183d3cbee28e8e, false, true), rule_with(0xc4183d3cbee28e8e, false, false));
+        for h in SHADOW_PAIRS {
+            assert_eq!(rule_with(h, true, true), Some(Rule::LanePairs), "{h:016x}");
+        }
+        // The rule's code in the key differs from the plain console branches'.
+        assert_ne!(rule_code(Rule::ConsoleBranchesFirst), rule_code(Rule::ConsoleBranches));
+    }
+
+    #[test]
+    fn decal_cb_on_by_default() {
+        // On unless `LARP_DECAL_CB=0` (measured 14/12: 41.6 ms without, 39.0/39.1 ms with).
+        assert!(decal_cb_from(None));
+        assert!(decal_cb_from(Some("1")));
+        assert!(decal_cb_from(Some(" 1 ")));
+        assert!(!decal_cb_from(Some("0")));
+        assert!(!decal_cb_from(Some(" 0\n")));
+        if std::env::var_os("LARP_DECAL_CB").is_none() {
+            assert!(decal_cb());
+            for h in DECAL_CB {
+                assert_eq!(rule_of(h), Some(Rule::ConsoleBranchesFirst), "{h:016x}");
+            }
         }
     }
 

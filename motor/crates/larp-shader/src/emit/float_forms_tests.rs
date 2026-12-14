@@ -54,7 +54,8 @@ fn same(a: u32, b: u32) -> bool {
 fn the_nvidia_set_has_no_fract_and_no_fmad_and_fits_the_cache_key() {
     assert_eq!(rdna::NVIDIA, rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN);
     assert_eq!(rdna::NVIDIA & (rdna::FRACT | rdna::FMAD | rdna::TRIG | rdna::LEGACY_FAST), 0);
-    // (`larp-gpu`'s `shader_cache.rs` keys on `rdna_float() as u8`.)
+    // (`larp-gpu`'s `shader_cache.rs` keyed on `rdna_float() as u8`; since 13/12 on the
+    // whole mask, and it still fits a byte.)
     assert!(rdna::MASK <= 0xFF);
     assert_eq!(rdna::NVIDIA & rdna::MASK, rdna::NVIDIA);
     // The AMD default is as before, without the new bit.
@@ -72,6 +73,37 @@ fn the_nvidia_switch_is_off_unless_one() {
     assert!(!parse(Some("on")));
     assert!(parse(Some("1")));
     assert!(parse(Some(" 1 ")));
+}
+
+#[test]
+fn the_legacy_z_switch_is_off_unless_one_two_or_three() {
+    let parse = super::parse_legacy_z;
+    assert_eq!(parse(None), Some(0));
+    assert_eq!(parse(Some("")), Some(0));
+    assert_eq!(parse(Some("0")), Some(0));
+    assert_eq!(parse(Some("1")), Some(1));
+    assert_eq!(parse(Some(" 2 ")), Some(2));
+    assert_eq!(parse(Some("3")), Some(3));
+    assert_eq!(parse(Some("4")), None);
+    assert_eq!(parse(Some("on")), None);
+    assert!(crate::SWITCHES.contains(&"LARP_LEGACY_Z"));
+}
+
+/// With `LARP_LEGACY_Z` off the code is the code of before, for every legacy program of the
+/// card test (no card needed: only what is emitted is compared).
+#[cfg(windows)]
+#[test]
+fn legacy_z_off_writes_the_same_code() {
+    use super::buffer_tests::gpu::build_valu_cs;
+    for p in gpu::legacy_programs() {
+        let before = build_valu_cs(&p.1);
+        let off = super::with_legacy_z(0, || build_valu_cs(&p.1));
+        assert_eq!(before.dxil, off.dxil, "{}", p.0);
+    }
+    // And the strict form is written for two factors converted from integers.
+    let p = gpu::legacy_programs().into_iter().find(|p| p.0.contains("float(i1), float(i2)")).expect("the program");
+    let strict = super::with_legacy_z(1, || build_valu_cs(&p.1));
+    assert_ne!(build_valu_cs(&p.1).dxil, strict.dxil, "LARP_LEGACY_Z=1 must write another code there");
 }
 
 #[test]
@@ -369,6 +401,71 @@ mod gpu {
 
     fn built(mask: u32, body: &[u32]) -> HostShader {
         with_rdna_float(mask, || build_valu_cs(body))
+    }
+
+    /// The legacy programs of [`programs`]: name and body (for the code-only test above).
+    pub(super) fn legacy_programs() -> Vec<(&'static str, Vec<u32>)> {
+        programs().into_iter().filter(|p| p.name.contains("legacy")).map(|p| (p.name, p.body)).collect()
+    }
+
+    /// `LARP_LEGACY_Z` (FAVELA, 13/12): for every legacy program and every case whose inputs
+    /// are all finite, the form gives on the card the dword the exact form gives. The only
+    /// difference allowed is the sign of a zero product of two non-zero factors (an underflow:
+    /// the exact form keeps the product's -0, the form adds +0.0), and only where the driver
+    /// did not fuse the two; those are counted. The strict form (`1`) must change the code of
+    /// at least the program of two converted integers (else the test says nothing), and must
+    /// prove the driver keeps `x + 0.0` (a -0 product of a zero factor comes out +0).
+    #[test]
+    #[ignore = "requires D3D12; no title"]
+    fn legacy_z_forms_give_the_exact_forms_bits_on_finite_factors() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a hardware SM 6.6 device");
+        let finite = |x: u32| f32::from_bits(x).is_finite();
+        let mut wrong: Vec<String> = Vec::new();
+        let (mut underflows, mut written, mut strict_written) = (0usize, 0usize, 0usize);
+        for p in programs().into_iter().filter(|p| p.name.contains("legacy")) {
+            let exact = built(0, &p.body);
+            let want = run(&host, &exact, &p.cases, None).unwrap_or_else(|e| panic!("{}: exact: {e}", p.name));
+            // (Inputs converted from integers are finite and never denormal, whatever their bits.)
+            let converted = p.name.contains("float(i");
+            for z in 1..=3u8 {
+                let form = super::super::with_legacy_z(z, || built(0, &p.body));
+                if form.dxil == exact.dxil {
+                    continue;
+                }
+                written += 1;
+                if z == 1 {
+                    strict_written += 1;
+                }
+                eprintln!("legacy z: LARP_LEGACY_Z={z} writes another code for `{}`", p.name);
+                let got = run(&host, &form, &p.cases, None).unwrap_or_else(|e| panic!("{}: z {z}: {e}", p.name));
+                for ((case, &got), &want) in p.cases.iter().zip(&got).zip(&want) {
+                    if !(converted || case.iter().all(|&x| finite(x))) || same(got, want) {
+                        continue;
+                    }
+                    // (A zero of the other sign from two non-zero factors: the product's
+                    // underflow; counted, not a failure.)
+                    let zero_sign = got ^ want == 0x8000_0000 && want & 0x7FFF_FFFF == 0;
+                    if zero_sign && case[0] & 0x7FFF_FFFF != 0 && case[1] & 0x7FFF_FFFF != 0 {
+                        underflows += 1;
+                        continue;
+                    }
+                    wrong.push(format!("{}: LARP_LEGACY_Z={z}, {case:08x?}: {got:#010x}, the exact form gives {want:#010x}", p.name));
+                }
+                // The console's +0 for a zero factor, on the card (the driver kept `+ 0.0`).
+                if let Some(model) = p.model {
+                    for (case, &got) in p.cases.iter().zip(&got) {
+                        let zero_factor = case[..2].iter().any(|&x| x & 0x7FFF_FFFF == 0);
+                        if (converted || case.iter().all(|&x| finite(x) && !denormal(x))) && zero_factor && !same(got, model(*case)) {
+                            wrong.push(format!("{}: LARP_LEGACY_Z={z}, {case:08x?}: {got:#010x}, the console gives {:#010x}", p.name, model(*case)));
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("legacy z: {written} codes written, {underflows} underflow zeros of the other sign, {} different", wrong.len());
+        assert!(strict_written > 0, "LARP_LEGACY_Z=1 wrote no other code: the test says nothing");
+        assert!(wrong.is_empty(), "{} different:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// Every form of `LARP_NVIDIA_FLOAT`, alone and together, gives on the card the dword

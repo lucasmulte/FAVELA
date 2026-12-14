@@ -2457,6 +2457,11 @@ fn create() -> windows::core::Result<Host> {
         // asked, nothing of it is loaded or run (larpcity/larp b82c6f8a8f).
         // (FAVELA 13/12: or with `LARP_FG_BACKEND_LIVE=1`, for a change of the
         // backend while the game runs: `crate::slfg::preload`.)
+        // FAVELA (13/12): the unofficial extras (DLSS INT8 Accelerator,
+        // MFG-Unlocker) the player asked for in the launcher, before NGX and
+        // Streamline: only on the cards they are for, each file checked
+        // (`crate::extras`, from skuza-oss/vodka). Not asked: nothing.
+        crate::extras::load();
         if crate::slfg::backend_streamline() || crate::slfg::preload() {
             crate::slfg::init();
         }
@@ -3003,8 +3008,10 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// The pipelines the list binds, for reports of slow submissions: by
+    /// their numbers in `crate::marks` (FAVELA 13/12: no name copied a
+    /// pipeline and list, read only by the reports; [`HostList::pipeline_names`]).
+    pipelines: Mutex<Vec<u32>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -3054,6 +3061,9 @@ pub(crate) struct HostList {
     /// FAVELA: where the card marks how far it is in the list
     /// (`crate::marks`), `u32::MAX` for nowhere.
     marks: std::sync::atomic::AtomicU32,
+    /// FAVELA 13/12: the pipelines the list went over to since it was
+    /// opened, for `LARP_CARD_MARKS_EVERY` ([`HostList::mark_pipeline`]).
+    marks_turns: std::sync::atomic::AtomicU32,
     /// The title's occlusion queries recorded into it (`crate::query`).
     queries: crate::query::OnList,
     /// Its timestamps of the card's clock, for the profiler's zones
@@ -4705,7 +4715,11 @@ struct Deferred {
     /// affecting that host copy: deduplicates repeated `Step::GpuWrite` declarations
     /// on the same list (invalidated per-shadow on `defer_refresh`/`defer_exact` and
     /// cleared on `defer_copy`/`defer`).
-    gpu_written: FastSet<(usize, usize, usize)>,
+    gpu_written: GpuWritten,
+    /// With [`copy_keeps_refreshes`]: per host copy, the span of title
+    /// addresses `refreshed` and `gpu_written` hold for it (at least), which
+    /// a title copy is looked up in ([`HostList::defer_copy`]).
+    spans: FastMap<usize, (usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -4781,6 +4795,7 @@ impl Deferred {
             held,
             refreshed,
             gpu_written,
+            spans,
             textures,
             writes,
             backs,
@@ -4809,6 +4824,7 @@ impl Deferred {
         held.reuse();
         refreshed.reuse();
         gpu_written.reuse();
+        spans.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -4852,6 +4868,207 @@ pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 /// The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
     fn reuse(&mut self);
+}
+
+/// The shader-write declarations a list recorded ([`Deferred::gpu_written`]),
+/// each kept until the next refresh of its host copy. FAVELA 13/12: by the
+/// copy's generation, which a refresh moves on (leaving the copy's earlier
+/// declarations behind, never matched again), where each new refresh swept
+/// the whole set with a `retain`: every bucket of a set whose capacity the
+/// list's reuse keeps, under the list's lock, thousands of times a frame.
+/// The same declarations are recorded as before.
+#[derive(Default)]
+struct GpuWritten {
+    /// Host copy, its generation, address, bytes.
+    declared: FastSet<(usize, u32, usize, usize)>,
+    /// Host copies refreshed while declarations were held: their
+    /// generation (none: 0).
+    generations: FastMap<usize, u32>,
+}
+
+impl GpuWritten {
+    /// Host copy `shadow` gets a refresh: its declarations so far are ended.
+    fn refreshed(&mut self, shadow: usize) {
+        if !self.declared.is_empty() {
+            let generation = self.generations.entry(shadow).or_insert(0);
+            *generation = generation.wrapping_add(1);
+        }
+    }
+
+    /// Shaders write `len` bytes at `address` of host copy `shadow`: whether
+    /// that is not declared since the copy's last refresh.
+    fn declare(&mut self, shadow: usize, address: usize, len: usize) -> bool {
+        let generation = self.generations.get(&shadow).copied().unwrap_or(0);
+        self.declared.insert((shadow, generation, address, len))
+    }
+
+    fn clear(&mut self) {
+        self.declared.clear();
+        self.generations.clear();
+    }
+
+    /// Ends the declarations over title addresses `[from, to)`.
+    fn forget_over(&mut self, from: usize, to: usize) {
+        self.declared.retain(|&(_, _, a, len)| !(a < to && from < a.saturating_add(len)));
+    }
+
+    /// Each declaration held: host copy, address, bytes (some may be ended).
+    fn each(&self, mut f: impl FnMut(usize, usize, usize)) {
+        for &(shadow, _, address, len) in &self.declared {
+            f(shadow, address, len);
+        }
+    }
+}
+
+/// `LARP_COPY_KEEPS_REFRESHES=1` (FAVELA 13/12, off by default until measured):
+/// a title copy recorded into a list ([`HostList::defer_copy`]) ends only the
+/// refreshes and shader-write declarations whose title bytes it writes, not
+/// all of the list's. Before, every copy (hundreds a frame, some 480 bytes of
+/// constants each) emptied them and moved the list's refresh count, so every
+/// draw after it asked its vertex, index and table views' refreshes again
+/// (`crate::draw`'s `Seen` and input key), pushing new `Step::Refresh`.
+/// A copy into memory the title shows at another address too
+/// (`crate::titleviews::aliases_of_range`) still ends all of them; views
+/// not on 64 KiB blocks are not indexed there, which is why the repeat
+/// check and an A/B in the game come before it is on by default.
+pub(crate) fn copy_keeps_refreshes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_COPY_KEEPS_REFRESHES");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "a title copy ends only the refreshes over the bytes it writes (LARP_COPY_KEEPS_REFRESHES)"
+            );
+        }
+        on
+    })
+}
+
+/// The bytes of a refresh key's length (`Deferred::refreshed`: an exact
+/// refresh's has bit 63 set).
+fn refreshed_len(len: usize) -> usize {
+    len & !(1 << 63)
+}
+
+/// What a title copy of `[from, to)` does to a list's refreshes
+/// ([`copy_keeps_refreshes`]).
+#[derive(Debug, PartialEq, Eq)]
+enum CopyTouch {
+    /// No span holds any of its bytes: all of them stand.
+    Nothing,
+    /// Some do: those over its bytes are ended.
+    Some,
+}
+
+impl Deferred {
+    /// Notes `[address, address + len)` of host copy `shadow` in [`Deferred::spans`].
+    fn span_add(&mut self, shadow: usize, address: usize, len: usize) {
+        let end = address.saturating_add(len);
+        self.spans
+            .entry(shadow)
+            .and_modify(|(a, b)| {
+                *a = (*a).min(address);
+                *b = (*b).max(end);
+            })
+            .or_insert((address, end));
+    }
+
+    /// A title copy writes `[from, to)`: the refreshes and declarations over
+    /// it are ended, the spans made again from what is left.
+    fn copy_over(&mut self, from: usize, to: usize) -> CopyTouch {
+        if !self.spans.values().any(|&(a, b)| a < to && from < b) {
+            return CopyTouch::Nothing;
+        }
+        self.refreshed.retain(|&(_, a, len)| !(a < to && from < a.saturating_add(refreshed_len(len))));
+        self.gpu_written.forget_over(from, to);
+        let mut spans = std::mem::take(&mut self.spans);
+        spans.clear();
+        self.spans = spans;
+        let refreshed: Vec<(usize, usize, usize)> = self.refreshed.iter().copied().collect();
+        for (shadow, address, len) in refreshed {
+            self.span_add(shadow, address, refreshed_len(len));
+        }
+        let mut declared = Vec::new();
+        self.gpu_written.each(|shadow, address, len| declared.push((shadow, address, len)));
+        for (shadow, address, len) in declared {
+            self.span_add(shadow, address, len);
+        }
+        CopyTouch::Some
+    }
+}
+
+impl Reuse for GpuWritten {
+    fn reuse(&mut self) {
+        self.declared.reuse();
+        self.generations.reuse();
+    }
+}
+
+#[cfg(test)]
+mod gpu_written_tests {
+    use super::GpuWritten;
+
+    /// A declaration is made once until its copy's next refresh; another
+    /// copy's refresh leaves it; a clear ends all.
+    #[test]
+    fn a_declaration_lasts_until_its_copy_is_refreshed() {
+        let mut w = GpuWritten::default();
+        w.refreshed(1);
+        assert!(w.declare(1, 0x100, 16));
+        assert!(!w.declare(1, 0x100, 16), "declared already");
+        assert!(w.declare(1, 0x200, 16));
+        assert!(w.declare(2, 0x100, 16));
+        w.refreshed(2);
+        assert!(!w.declare(1, 0x100, 16), "another copy's refresh");
+        assert!(!w.declare(1, 0x200, 16));
+        assert!(w.declare(2, 0x100, 16), "its own refresh");
+        w.refreshed(1);
+        assert!(w.declare(1, 0x100, 16));
+        assert!(w.declare(1, 0x200, 16));
+        assert!(!w.declare(1, 0x200, 16));
+        w.clear();
+        assert!(w.declare(1, 0x100, 16));
+        assert!(w.declare(2, 0x100, 16));
+    }
+
+    /// `LARP_COPY_KEEPS_REFRESHES`: a title copy ends the refreshes and
+    /// declarations over the bytes it writes (an exact refresh's too), and
+    /// leaves the others and their spans.
+    #[test]
+    fn a_copy_ends_only_the_refreshes_it_writes_over() {
+        use super::{CopyTouch, Deferred};
+        let mut d = Deferred::default();
+        let refresh = |d: &mut Deferred, shadow: usize, address: usize, len: usize, exact: bool| {
+            d.refreshed.insert((shadow, address, if exact { len | 1 << 63 } else { len }));
+            d.span_add(shadow, address, len);
+        };
+        refresh(&mut d, 1, 0x1000, 0x100, false);
+        refresh(&mut d, 1, 0x2000, 0x100, false);
+        refresh(&mut d, 2, 0x5000, 0x40, true);
+        assert!(d.gpu_written.declare(1, 0x1080, 0x10));
+        d.span_add(1, 0x1080, 0x10);
+        // Between the spans' bytes and outside them: nothing.
+        assert_eq!(d.copy_over(0x3000, 0x3100), CopyTouch::Nothing);
+        assert_eq!(d.copy_over(0x4ff0, 0x5000), CopyTouch::Nothing, "up to the start");
+        assert_eq!(d.refreshed.len(), 3);
+        // Inside copy 1's span, over no refresh: what is there stands.
+        assert_eq!(d.copy_over(0x1800, 0x1900), CopyTouch::Some);
+        assert_eq!(d.refreshed.len(), 3);
+        // Over the end of the first refresh, not the declaration.
+        assert_eq!(d.copy_over(0x10f0, 0x1200), CopyTouch::Some);
+        assert!(!d.refreshed.contains(&(1, 0x1000, 0x100)));
+        assert!(d.refreshed.contains(&(1, 0x2000, 0x100)));
+        assert!(!d.gpu_written.declare(1, 0x1080, 0x10), "the declaration stands");
+        assert_eq!(d.spans[&1], (0x1080, 0x2100));
+        // One byte of the exact refresh.
+        assert_eq!(d.copy_over(0x5020, 0x5021), CopyTouch::Some);
+        assert!(d.refreshed.iter().all(|&(s, ..)| s != 2));
+        assert!(!d.spans.contains_key(&2));
+        // Over the declaration.
+        assert_eq!(d.copy_over(0x1088, 0x1089), CopyTouch::Some);
+        assert!(d.gpu_written.declare(1, 0x1080, 0x10), "ended");
+    }
 }
 
 impl<T> Reuse for Vec<T> {
@@ -6267,7 +6484,26 @@ fn plan_card_order(runs: &[&HostList]) {
         src: usize,
         shadow_ptr: usize,
     }
-    let mut items: Vec<Item> = Vec::new();
+    // FAVELA 13/12: the steps' list kept by the submitting thread from one
+    // submission to the next (some 14,000 items of 64 bytes a frame: a vector
+    // grown from nothing, past the heap's large blocks, at every submission),
+    // given back however this returns.
+    thread_local! {
+        static ITEMS: std::cell::RefCell<Vec<Item>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct Kept(Vec<Item>);
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            let mut items = std::mem::take(&mut self.0);
+            items.clear();
+            // (Not past 4 MiB: a submission of more steps keeps none.)
+            if items.capacity() * std::mem::size_of::<Item>() <= 4 << 20 {
+                let _ = ITEMS.try_with(|kept| *kept.borrow_mut() = items);
+            }
+        }
+    }
+    let mut kept = Kept(ITEMS.with(|kept| std::mem::take(&mut *kept.borrow_mut())));
+    let items = &mut kept.0;
     for (i, list) in runs.iter().enumerate() {
         for (step_idx, step) in list.deferred().copies.iter().enumerate() {
             let at = step as *const Step as usize;
@@ -6579,7 +6815,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.pipeline_names().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -7088,6 +7324,102 @@ fn late_threads() {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
     });
+}
+
+/// `LARP_RELAY_WAIT_UNHELD=1` (FAVELA 13/12, off until measured): a
+/// submission that waits for flights writing what it reads
+/// ([`relay_wait_reads`]) looks at its steps outside the line's lock.
+/// Before, every look ([`blocked_by`]: all the steps of all its lists, each
+/// list's lock taken) was made with the line held, once before the wait and
+/// again at each landing, while the relay, which lands the next flight,
+/// needs the line to note it: the look held back what ends the wait.
+fn relay_wait_unheld() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_RELAY_WAIT_UNHELD");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "a submission waiting for flights looks at its reads outside the line's lock (LARP_RELAY_WAIT_UNHELD)"
+            );
+        }
+        on
+    })
+}
+
+/// [`relay_wait`] until no flight writes what `runs` read ([`blocked_by`]).
+/// With [`relay_wait_unheld`], the look is made on a copy of what the line
+/// says the flights write, outside its lock; the wait (with the lock) goes
+/// on while the line says the same, so a landing is never missed.
+fn relay_wait_reads(why: usize, runs: &[&HostList]) {
+    if !relay_wait_unheld() {
+        relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+        return;
+    }
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    let mut by_copy: Vec<(usize, usize, usize)> = Vec::new();
+    let take = |line: &Line, written: &mut Vec<(usize, usize)>, by_copy: &mut Vec<(usize, usize, usize)>| {
+        written.clear();
+        written.extend_from_slice(&line.written);
+        by_copy.clear();
+        by_copy.extend_from_slice(&line.by_copy);
+    };
+    take(&line(), &mut written, &mut by_copy);
+    if blocked_by(&written, &by_copy, runs, false).is_none() {
+        return;
+    }
+    LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+    if line().line.iter().any(|item| matches!(item, Late::Run(f) if f.queue == crate::queues::COMPUTE)) {
+        crate::queues::settled();
+    }
+    let was_working = working(false);
+    let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
+    let waiting = std::time::Instant::now();
+    let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    loop {
+        {
+            let mut line = line();
+            while says_the_same((&line.written, &line.by_copy), (&written, &by_copy)) {
+                line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+            }
+            take(&line, &mut written, &mut by_copy);
+        }
+        if blocked_by(&written, &by_copy, runs, false).is_none() {
+            break;
+        }
+    }
+    drop(noted);
+    drop(zone);
+    stood(waiting);
+    working(was_working);
+    let us = waiting.elapsed().as_micros() as u64;
+    LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+    LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+}
+
+/// Whether the line says of the flights' writes (`now`: its `written` and
+/// `by_copy`) what was looked at (`seen`; [`relay_wait_reads`]): all that
+/// [`blocked_by`] reads of it.
+type LineWrites<'a> = (&'a [(usize, usize)], &'a [(usize, usize, usize)]);
+fn says_the_same(now: LineWrites<'_>, seen: LineWrites<'_>) -> bool {
+    now == seen
+}
+
+#[cfg(test)]
+mod relay_wait_tests {
+    /// `LARP_RELAY_WAIT_UNHELD`: the wait goes on while the line's writes
+    /// are what was looked at, and ends at any change of them.
+    #[test]
+    fn the_wait_ends_when_the_flights_writes_change() {
+        let written = [(0x1000, 0x2000)];
+        let by_copy = [(7, 0x1000, 0x2000)];
+        assert!(super::says_the_same((&written, &by_copy), (&written, &by_copy)));
+        assert!(!super::says_the_same((&[], &[]), (&written, &by_copy)), "landed");
+        assert!(!super::says_the_same((&written, &[(8, 0x1000, 0x2000)]), (&written, &by_copy)), "another owner");
+        assert!(!super::says_the_same((&[(0x1000, 0x1800)], &by_copy), (&written, &by_copy)));
+    }
 }
 
 /// With [`late`]: waits until `done` says so of the line, looked at each
@@ -7898,6 +8230,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 marks: std::sync::atomic::AtomicU32::new(marks),
+                marks_turns: std::sync::atomic::AtomicU32::new(0),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
@@ -11163,7 +11496,7 @@ impl Host {
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                relay_wait_reads(why, runs);
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
@@ -11307,7 +11640,7 @@ impl Host {
                     let settling = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                        relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                        relay_wait_reads(WHY_READ, runs);
                     }
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -11686,7 +12019,7 @@ impl Host {
                             let held = if timing() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let pipelines = run.pipeline_names();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
@@ -11757,7 +12090,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -11766,7 +12099,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -11775,7 +12108,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = run.pipeline_names();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -11957,7 +12290,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = r.pipeline_names();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -12328,6 +12661,7 @@ impl HostList {
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
             self.marks.store(crate::marks::begin(&self.list7), Ordering::Relaxed);
+            self.marks_turns.store(0, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -12899,20 +13233,42 @@ impl HostList {
     /// FAVELA: the list goes over to pipeline `p`: the card says so when it
     /// gets there (`crate::marks`).
     pub(crate) fn mark_pipeline(&self, p: &crate::pipeline::host::HostPipeline) {
-        let mut number = p.mark.load(Ordering::Relaxed);
-        if number == 0 {
-            number = crate::marks::number(&p.name);
-            p.mark.store(number, Ordering::Relaxed);
+        let place = self.marks.load(Ordering::Relaxed);
+        if place == u32::MAX {
+            return;
         }
-        crate::marks::pipeline(&self.list7, self.marks.load(Ordering::Relaxed), number);
+        // FAVELA 13/12: `LARP_CARD_MARKS_EVERY` (1, every pipeline, unless set).
+        let turn = self.marks_turns.fetch_add(1, Ordering::Relaxed);
+        if !crate::marks::marks_turn(turn) {
+            return;
+        }
+        crate::marks::pipeline(&self.list7, place, pipeline_number(p));
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a pipeline the list binds, by its name (the layer's own work).
     pub(crate) fn used_pipeline(&self, name: &str) {
+        self.used_pipeline_number(crate::marks::number(name));
+    }
+
+    /// Notes pipeline `p` the list binds. FAVELA 13/12: by its number, no
+    /// name copied nor compared (it was a `String` in a `BTreeSet` a
+    /// pipeline and list, for the reports alone).
+    pub(crate) fn used_host_pipeline(&self, p: &crate::pipeline::host::HostPipeline) {
+        self.used_pipeline_number(pipeline_number(p));
+    }
+
+    fn used_pipeline_number(&self, number: u32) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+        if !pipelines.contains(&number) {
+            pipelines.push(number);
         }
+    }
+
+    /// The names of the pipelines the list binds ([`HostList::used_pipeline`]),
+    /// for the reports.
+    pub(crate) fn pipeline_names(&self) -> std::collections::BTreeSet<String> {
+        let numbers = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::marks::names(&numbers).into_iter().collect()
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -12931,8 +13287,22 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
+        if copy_keeps_refreshes() {
+            let (at, end) = (dst as usize, (dst as usize).saturating_add(len));
+            let mut aliased = false;
+            if !deferred.spans.is_empty() {
+                crate::titleviews::aliases_of_range(at, len, usize::MAX, |_| aliased = true);
+            }
+            if !aliased {
+                if deferred.copy_over(at, end) == CopyTouch::Some {
+                    self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
+        deferred.spans.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -13108,8 +13478,9 @@ impl HostList {
         let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let key = (shadow_ptr, address, len);
         if deferred.refreshed.insert(key) {
-            if !deferred.gpu_written.is_empty() {
-                deferred.gpu_written.retain(|&(s, _, _)| s != shadow_ptr);
+            deferred.gpu_written.refreshed(shadow_ptr);
+            if copy_keeps_refreshes() {
+                deferred.span_add(shadow_ptr, address, len);
             }
             deferred
                 .copies
@@ -13133,8 +13504,9 @@ impl HostList {
         let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let key = (shadow_ptr, address, len | 1 << 63);
         if deferred.refreshed.insert(key) {
-            if !deferred.gpu_written.is_empty() {
-                deferred.gpu_written.retain(|&(s, _, _)| s != shadow_ptr);
+            deferred.gpu_written.refreshed(shadow_ptr);
+            if copy_keeps_refreshes() {
+                deferred.span_add(shadow_ptr, address, len);
             }
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
@@ -13149,8 +13521,11 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.gpu_written.insert(key) {
+        let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        if deferred.gpu_written.declare(shadow_ptr, address, len) {
+            if copy_keeps_refreshes() {
+                deferred.span_add(shadow_ptr, address, len);
+            }
             deferred
                 .copies
                 .push(Step::GpuWrite(shadow.clone(), address, len));
@@ -13665,6 +14040,7 @@ impl HostList {
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
+        deferred.spans.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -14383,7 +14759,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipeline_names();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
@@ -14978,6 +15354,7 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    compute_frames: u64,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -14998,6 +15375,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            compute_frames: 0,
             presented: None,
             intervals: Vec::new(),
             caption: None,
@@ -15049,6 +15427,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.compute_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -15348,6 +15727,9 @@ impl Meter {
             );
             crate::list::record_priority_line();
             crate::cardzones::report();
+            // FAVELA (13/12): frame generation's own queue
+            // (`LARP_FG_COMPUTE`), with the card map's figures just read.
+            crate::dlssfg::compute_line(std::mem::take(&mut self.compute_frames) as f64);
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -17346,4 +17728,15 @@ pub(crate) fn close_requested() -> bool {
         }
         None => false,
     }
+}
+
+/// The number pipeline `p` is marked and noted by (`crate::marks::number`),
+/// worked out once a pipeline.
+fn pipeline_number(p: &crate::pipeline::host::HostPipeline) -> u32 {
+    let mut number = p.mark.load(Ordering::Relaxed);
+    if number == 0 {
+        number = crate::marks::number(&p.name);
+        p.mark.store(number, Ordering::Relaxed);
+    }
+    number
 }

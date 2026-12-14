@@ -53,6 +53,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// FAVELA: DLSS Ray Reconstruction in DLSS Super Resolution's place
+    /// (`larp_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// FAVELA's ambient light (`larp_gpu::ambient`): its strength, 0 off.
@@ -100,6 +103,14 @@ pub enum Target {
     /// of the title's road and parked vehicles' density getters, as
     /// [`Target::CrowdDensity`].
     TrafficDensity,
+    /// FAVELA: one scale of the distances of detail (from larpcity/larp PR
+    /// #6574): the title's own object detail distance (`lod_scale`) and grass
+    /// detail distance (`grass_lod`) times it, and below 1 its small object
+    /// cull size (`small_cull_threshold`) larger by as much
+    /// (`larp_hle::settings` `scaled_draw_value`). A raw value of one of the
+    /// three in the file wins over it for that one. 1 (100%, the default) is
+    /// the title's own, and then nothing of it is written.
+    DrawScale,
     /// FAVELA: a gameplay mechanic of the F10 tab Mecânicas
     /// (`larp_hle::mechanics`): what it sets and how, by [`Mechanic`].
     /// Off (the game's own) by default; while so nothing of it acts.
@@ -117,6 +128,13 @@ pub enum Target {
     /// The console the title sees (`larp_gpu::console`): 0 Series X, 1
     /// Series S. `larp run` reads it before the title starts.
     Console,
+    /// FAVELA (13/12): HDR10 presentation (`larp_gpu::hdr`), one of its three
+    /// values by [`HdrPart`]. Taken once, when the swap chain is made: a
+    /// change waits for the next start; `LARP_HDR*`, read by `larp_gpu::hdr`
+    /// itself, win over the file there (the rows name no variable, as the
+    /// display mode's: the launcher sends the file's values, and F10 still
+    /// changes them).
+    Hdr(HdrPart),
     /// How the title's rays are traced (`larp_gpu::ask_host_ray_tracing`): 0 off, 1 on the
     /// host's ray-tracing cores (written `on`, as the switch before), 2 emulated. `larp run`
     /// reads it before the title starts.
@@ -136,7 +154,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("off"),
+            Target::Sharpening | Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Ambient => Some("1.3"),
             Target::DisplayMode => Some("the launcher's, else fullscreen"),
@@ -152,6 +170,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some(DENSITY_DEFAULT),
+            Target::DrawScale => Some(DRAW_SCALE_DEFAULT),
             Target::Mechanic(Mechanic::Fov(_)) => Some("game"),
             Target::Mechanic(Mechanic::VehicleAutoCenter) => Some("on"),
             Target::Mechanic(Mechanic::NoLetterbox) => Some("off"),
@@ -160,6 +179,9 @@ impl Target {
             Target::PrepCpuLimit => Some("100%"),
             Target::Console => Some("series-x"),
             Target::HostRt => Some("off"),
+            Target::Hdr(HdrPart::Output) => Some("off"),
+            Target::Hdr(HdrPart::MaxNits) => Some("auto"),
+            Target::Hdr(HdrPart::PaperWhite) => Some("150"),
         }
     }
 
@@ -167,7 +189,8 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            // (the composite scale writes three fields of the block)
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
@@ -175,6 +198,7 @@ impl Target {
             | Target::AntiLagMaxFps
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::Exposure
             | Target::Ambient
             | Target::DisplayMode
@@ -192,9 +216,23 @@ impl Target {
             | Target::PrepCpuLimit
             | Target::Console
             | Target::HostRt
+            | Target::Hdr(_)
             | Target::Language => false,
         }
     }
+}
+
+/// FAVELA (13/12): the three values of HDR10 presentation ([`Target::Hdr`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrPart {
+    /// On or off (`hdr`, `LARP_HDR`): HDR10 where Windows has HDR on, else SDR.
+    Output,
+    /// The peak luminance told to the game, in nits (`hdr_max_nits`,
+    /// `LARP_HDR_MAX_NITS`): 0 auto, the display's own (its EDID).
+    MaxNits,
+    /// The brightness of the interface (SDR white), in nits
+    /// (`hdr_paper_white`, `LARP_HDR_PAPER_WHITE`): 80 to 500, 150 by default.
+    PaperWhite,
 }
 
 /// FAVELA: the gameplay mechanics of the F10 tab Mecânicas (`larp_hle::mechanics`), each one of
@@ -332,6 +370,25 @@ pub const DENSITY: &[Choice] = &[
 ];
 /// The title's own density: [`DENSITY`]'s 100%.
 pub const DENSITY_DEFAULT: &str = "100%";
+/// FAVELA: the steps of [`Target::DrawScale`] (larpcity/larp PR #6574's).
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.20),
+    c("30%", 0.30),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.00),
+    c("110%", 1.10),
+    c("120%", 1.20),
+    c("130%", 1.30),
+    c("140%", 1.40),
+    c("150%", 1.50),
+];
+/// The title's own distances: [`DRAW_SCALE`]'s 100%.
+pub const DRAW_SCALE_DEFAULT: &str = "100%";
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -370,6 +427,11 @@ pub const FIRST_PERSON_KEY: &str = "first_person";
 /// win over the file).
 pub const CROWD_DENSITY_KEY: &str = "crowd_density";
 pub const TRAFFIC_DENSITY_KEY: &str = "traffic_density";
+/// FAVELA: the key of the one scale of the distances of detail
+/// (`draw_scale = 50%`, [`Target::DrawScale`]; no variable). The launcher's
+/// "Mundo e desempenho" writes `lod_scale` and `grass_lod` themselves, which
+/// win over it.
+pub const DRAW_SCALE_KEY: &str = "draw_scale";
 /// FAVELA: the keys of the four fields of view (`fov_* = default|80..120`, the game's own by
 /// default; `LARP_FOV_*` wins over the file), of the vehicle camera's auto-center
 /// (`vehicle_auto_center = default|on|auto|off`) and of the cinema bars (`no_letterbox = off|on`).
@@ -421,6 +483,39 @@ pub const ANTI_LAG_MAX_FPS_KEY: &str = "anti_lag_max_fps";
 pub const DISPLAY_MODE_KEY: &str = "display_mode";
 pub const LEGACY_BORDERLESS_KEY: &str = "borderless";
 
+/// FAVELA (13/12): the keys of HDR10 presentation (`hdr = off|on`, `hdr_max_nits = auto|400..4000`,
+/// `hdr_paper_white = 80..500`; the launcher's Jogar tab writes them too), and why they wait for the
+/// next start.
+pub const HDR_KEY: &str = "hdr";
+pub const HDR_MAX_NITS_KEY: &str = "hdr_max_nits";
+pub const HDR_PAPER_WHITE_KEY: &str = "hdr_paper_white";
+pub const HDR_WHEN: &str = "the swap chain is made HDR10 or SDR once, at start";
+
+/// The peak luminances offered (auto: the display's own).
+const HDR_MAX_NITS: &[Choice] = &[
+    c("auto", 0.0),
+    c("400", 400.0),
+    c("600", 600.0),
+    c("800", 800.0),
+    c("1000", 1000.0),
+    c("1500", 1500.0),
+    c("2000", 2000.0),
+    c("4000", 4000.0),
+];
+
+/// The interface brightnesses offered (150 the default).
+const HDR_PAPER_WHITE: &[Choice] = &[
+    c("80", 80.0),
+    c("100", 100.0),
+    c("120", 120.0),
+    c("150", 150.0),
+    c("200", 200.0),
+    c("250", 250.0),
+    c("300", 300.0),
+    c("400", 400.0),
+    c("500", 500.0),
+];
+
 /// FAVELA: the key of dynamic frame generation's target.
 pub const FRAME_GENERATION_TARGET_KEY: &str = "frame_generation_target";
 
@@ -465,8 +560,9 @@ pub const HELD_WITH_RAYS_TOO: &[&str] = &["rt_local_shadows"];
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering) and the title's
+/// HDR fields (HDR is the layer's own option, [`HDR_KEY`], which the title
+/// learns of through `XDisplayTryEnableHdrMode`).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -612,6 +708,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TRAFFIC_DENSITY"),
     },
     Setting {
+        key: DRAW_SCALE_KEY,
+        page: Page::Picture,
+        label: "Draw distance scale",
+        about: "Scales the game's object and grass detail distances together. Below 100%, small objects are also culled sooner; above 100%, object and grass detail stay visible farther away. An object detail, grass detail or small object cull value set on its own wins over it for that one. At 100% (the default) the game's own values are unchanged.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
@@ -710,6 +816,19 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_SHARPENING"),
     },
+    // FAVELA: DLSS Ray Reconstruction (`larp_gpu::rr`), ported from
+    // skuza-oss/vodka 779af6e4 (GPL-3.0), the port of larpcity/larp PR #930
+    // (wh1te-rgb, Swaizhd). Off unless asked.
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Reconstruction (experimental)",
+        about: "DLSS Ray Reconstruction in place of DLSS Super Resolution: NVIDIA's denoiser and upscaler in one, fed with the game's G-buffer. Needs DLSS as the upscaler, an RTX card and nvngx_dlssd.dll in the DLSS folder. Costs GPU time and video memory; any frame it cannot take, Super Resolution upscales.",
+        target: Target::RayReconstruction,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DLSS_RR"),
+    },
     Setting {
         key: "exposure",
         page: Page::Picture,
@@ -762,6 +881,43 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("fullscreen", 0.0), c("borderless", 1.0), c("windowed", 2.0)],
         when: When::Now,
         // (none: the launcher's `LARP_DISPLAY_MODE` is the start's, and the menu still changes it)
+        env: None,
+    },
+    // FAVELA (13/12): HDR10, as `LARP_HDR*` (`larp_gpu::hdr`); the launcher's Jogar tab too.
+    Setting {
+        key: HDR_KEY,
+        page: Page::Picture,
+        label: "HDR",
+        about: "HDR10 picture: brighter highlights and deeper colour on an HDR monitor. Needs Windows HDR on (Settings > System > Display > Use HDR); with it off the game stays SDR. Takes effect at the next start.",
+        target: Target::Hdr(HdrPart::Output),
+        choices: SWITCH,
+        when: When::Start(HDR_WHEN),
+        // (none: `larp_gpu::hdr` reads `LARP_HDR` itself, which wins at the start; the launcher sends
+        // the file's value, and the menu still changes the file)
+        env: None,
+    },
+    Setting {
+        key: HDR_MAX_NITS_KEY,
+        page: Page::Picture,
+        label: "HDR peak brightness (nits)",
+        about: "The brightest the game's highlights go with HDR on, in nits. Auto: the monitor's own peak, as it reports it. Lower it if bright skies clip; raise it only up to what the monitor really reaches. Takes effect at the next start.",
+        target: Target::Hdr(HdrPart::MaxNits),
+        choices: HDR_MAX_NITS,
+        when: When::Start(HDR_WHEN),
+        // (none: `larp_gpu::hdr` reads `LARP_HDR_MAX_NITS` itself, which wins at the start; the launcher sends
+        // the file's value, and the menu still changes the file)
+        env: None,
+    },
+    Setting {
+        key: HDR_PAPER_WHITE_KEY,
+        page: Page::Picture,
+        label: "HDR interface brightness (nits)",
+        about: "How bright the HUD, menus and subtitles are with HDR on, in nits (150 by default). Raise it in a bright room, lower it in a dark one. Takes effect at the next start.",
+        target: Target::Hdr(HdrPart::PaperWhite),
+        choices: HDR_PAPER_WHITE,
+        when: When::Start(HDR_WHEN),
+        // (none: `larp_gpu::hdr` reads `LARP_HDR_PAPER_WHITE` itself, which wins at the start; the launcher sends
+        // the file's value, and the menu still changes the file)
         env: None,
     },
     Setting {
@@ -1144,6 +1300,33 @@ mod mechanics_tests {
 }
 
 #[cfg(test)]
+mod hdr_tests {
+    use super::{HDR_KEY, HDR_MAX_NITS_KEY, HDR_PAPER_WHITE_KEY, HDR_WHEN, HdrPart, SETTINGS, Target, When};
+
+    #[test]
+    fn the_three_hdr_rows_wait_for_the_next_start_and_no_variable_locks_them() {
+        let row = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the row");
+        for (key, part) in [(HDR_KEY, HdrPart::Output), (HDR_MAX_NITS_KEY, HdrPart::MaxNits), (HDR_PAPER_WHITE_KEY, HdrPart::PaperWhite)] {
+            let s = row(key);
+            assert_eq!(s.target, Target::Hdr(part), "{key}");
+            assert_eq!(s.when, When::Start(HDR_WHEN), "{key}");
+            // (no variable locks the menu's row: `larp_gpu::hdr` reads them itself, at the start)
+            assert_eq!(s.env, None, "{key}");
+            assert!(!s.target.in_block(), "{key}");
+            // Its default is one of its own choices.
+            let default = s.target.layer_default().expect("a default of the layer's");
+            assert!(s.choices.iter().any(|c| c.text == default), "{key}: {default}");
+        }
+        let texts = |key: &str| row(key).choices.iter().map(|c| c.text).collect::<Vec<_>>();
+        assert_eq!(texts(HDR_KEY), ["off", "on"]);
+        assert_eq!(texts(HDR_MAX_NITS_KEY), ["auto", "400", "600", "800", "1000", "1500", "2000", "4000"]);
+        let white = row(HDR_PAPER_WHITE_KEY);
+        assert!(white.choices.iter().all(|c| (80.0..=500.0).contains(&c.value)));
+        assert!(white.choices.iter().any(|c| c.text == "150" && c.value == 150.0));
+    }
+}
+
+#[cfg(test)]
 mod when_tests {
     use super::{HELD_WITH_RAYS_TOO, REFLECTION_QUALITY_WHEN, RT_LOCAL_SHADOWS_WHEN, SETTINGS, When};
 
@@ -1173,5 +1356,26 @@ mod when_tests {
             assert_eq!(s.when, RT_LOCAL_SHADOWS_WHEN);
         }
         assert!(matches!(RT_LOCAL_SHADOWS_WHEN, When::Start(_)));
+    }
+}
+
+/// FAVELA: DLSS Ray Reconstruction's option (`larp_gpu::rr`).
+#[cfg(test)]
+mod ray_reconstruction_tests {
+    use super::{Page, SETTINGS, Target, When};
+
+    #[test]
+    fn ray_reconstruction_is_a_switch_off_by_default_taken_while_the_game_runs() {
+        let s = SETTINGS.iter().find(|s| s.key == "ray_reconstruction").expect("the option is there");
+        assert_eq!(s.target, Target::RayReconstruction);
+        assert_eq!(s.env, Some("LARP_DLSS_RR"));
+        assert_eq!(s.when, When::Now);
+        assert_eq!(s.page, Page::Picture);
+        let choices: Vec<(&str, f64)> = s.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("off", 0.0), ("on", 1.0)]);
+        assert_eq!(Target::RayReconstruction.layer_default(), Some("off"));
+        assert!(!Target::RayReconstruction.in_block(), "one of the layer's own options, no field of the title's");
+        // One option only sets it.
+        assert_eq!(SETTINGS.iter().filter(|s| s.target == Target::RayReconstruction).count(), 1);
     }
 }

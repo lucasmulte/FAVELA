@@ -32,14 +32,19 @@ As abas Mods (ações, não opções) e Controle (o atalho do controle e os "Ata
 | `no_letterbox` | Mecânicas | No cinema bars | reinício |
 | `crowd_density` | Geometria | Crowd density | ao vivo |
 | `traffic_density` | Geometria | Traffic density | ao vivo |
+| `draw_scale` | Geometria | Draw distance scale | ao vivo |
 | `resolution` | Tela e FPS | Resolution | reinício |
 | `frame_rate` | Desempenho | Frame-rate cap | ao vivo |
 | `upscaler` | NVIDIA e DLSS | Upscaler | recarrega (refaz a imagem) |
 | `upscaler_mode` | NVIDIA e DLSS | Upscaler mode | recarrega (refaz a imagem) |
 | `upscaler_sharpening` | NVIDIA e DLSS | Upscaler sharpening | ao vivo |
+| `ray_reconstruction` | NVIDIA e DLSS | Ray Reconstruction (experimental) | ao vivo |
 | `exposure` | Imagem | Exposure (EV) | ao vivo |
 | `ambient_light` | Luz e sombras | FAVELA ambient light | ao vivo |
 | `display_mode` | Tela e FPS | Display mode | ao vivo |
+| `hdr` | Tela e FPS | HDR | reinício |
+| `hdr_max_nits` | Tela e FPS | HDR peak brightness (nits) | reinício |
+| `hdr_paper_white` | Tela e FPS | HDR interface brightness (nits) | reinício |
 | `frame_generation` | NVIDIA e DLSS | Frame generation | ao vivo |
 | `frame_generation_target` | NVIDIA e DLSS | Dynamic target | ao vivo |
 | `frame_generator` | NVIDIA e DLSS | Frame generator | ao vivo |

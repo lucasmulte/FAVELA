@@ -2303,6 +2303,40 @@ pub(crate) fn host_texture_ref<'a>(this: This) -> Option<&'a HostTexture> {
     hosted_ref(this, true).map(|(host, _)| host.as_ref())
 }
 
+/// FAVELA (Ray Reconstruction's guides, `crate::rr`): a title texture kept
+/// referenced until dropped. From skuza-oss/vodka 779af6e4 (GPL-3.0), the
+/// port of larpcity/larp PR #930 (wh1te-rgb, Swaizhd).
+pub(crate) struct Held(This);
+
+// SAFETY: the address of a title resource, whose count is atomic.
+unsafe impl Send for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// The title texture at `address`, referenced, if it is still alive (in
+/// [`TEXTURES`] with a reference left): an address noted at an earlier
+/// binding may be of a texture the title has released since.
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    if address == 0 {
+        return None;
+    }
+    let all = textures();
+    let this = address as This;
+    // SAFETY: a texture in the table is not freed while the table is locked
+    // (it leaves the table, under this lock, before it is freed).
+    (all.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
+}
+
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
@@ -2324,10 +2358,18 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// in one ask ([`hosted`]): what a use passes down to the steps that need
 /// either. Asking is a use.
 pub(crate) fn host_side(this: This) -> Option<Made> {
+    host_side_ref(this).cloned()
+}
+
+/// [`host_side`] lent, not cloned. FAVELA 13/12: a clone is two reference
+/// counts bumped and dropped, on the same render targets from every
+/// recording thread; most uses only look (or clone what they keep). Held no
+/// longer than the use that asks: the title holds the texture until then.
+pub(crate) fn host_side_ref<'a>(this: This) -> Option<&'a Made> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true)
+    hosted_ref(this, true)
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve

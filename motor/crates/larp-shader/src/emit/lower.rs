@@ -485,6 +485,15 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// FAVELA (`LARP_XCHG_BANKS`, [`super::xchg_banks`]): with `exchange`, how many dwords the
+    /// second bank of exchange dwords lies past the first, the pair of this thread's console
+    /// wave in it (made with `pair`), and the exchanges made, which take their banks once the
+    /// program is lowered ([`super::bitcode::banks`]).
+    banks: Option<u32>,
+    pair2: Option<V>,
+    xchgs: Vec<super::bitcode::Xchg>,
+    /// With `banks`: the halves' values already exchanged, by DXIL block and value given.
+    exchanged: HashMap<(usize, V), (V, V)>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -2706,6 +2715,23 @@ mod user_zero_tests {
     }
 }
 
+thread_local! {
+    /// See [`take_banked`].
+    static BANKED: std::cell::Cell<Option<Option<super::bitcode::Banked>>> = const { std::cell::Cell::new(None) };
+}
+
+/// FAVELA (`LARP_XCHG_BANKS`): what the banks did to the program lowered last on this thread.
+fn note_banked(done: Option<super::bitcode::Banked>) {
+    BANKED.set(Some(done));
+}
+
+/// What the banks did to the last program lowered with them on this thread since the last
+/// call: `None` if none was, `Some(None)` where its exchanges were left as they were.
+#[cfg(test)]
+pub(crate) fn take_banked() -> Option<Option<super::bitcode::Banked>> {
+    BANKED.take()
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -3225,6 +3251,8 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // with `exchange` and `LARP_XCHG_BANKS`: the second bank's distance from the first
+        let mut banks: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
@@ -3417,6 +3445,20 @@ impl<'a> Lower<'a> {
             if group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty() {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
+            }
+            // FAVELA (`LARP_XCHG_BANKS`): a second bank of exchange dwords past all the rest,
+            // where group memory has room for it (32 KiB) and lane pairs do not walk the code
+            if let Some((_, false, _)) = &exchange
+                && super::xchg_banks()
+                && !own_barriers
+                && !LOCAL_WAVES.get()
+                && !LANE_PAIRS.get()
+            {
+                let more = 2 * group.div_ceil(64);
+                if (s.lds_dwords + more) * 4 <= 32 * 1024 {
+                    banks = Some(s.lds_dwords - exchange.as_ref().map_or(0, |e| e.0));
+                    s.lds_dwords += more;
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -3616,6 +3658,10 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            banks,
+            pair2: None,
+            xchgs: Vec::new(),
+            exchanged: HashMap::new(),
             halves,
             wave_base: None,
             flat: None,
@@ -4391,6 +4437,14 @@ impl<'a> Lower<'a> {
             && self.free_phis.is_empty())
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
+        }
+        // FAVELA (`LARP_XCHG_BANKS`): the exchanges' banks, over the whole program
+        if self.banks.is_some()
+            && let (Some(pair), Some(pair2)) = (self.pair, self.pair2)
+        {
+            let xchgs = std::mem::take(&mut self.xchgs);
+            let done = self.s.m.bank_exchanges(&xchgs, pair, pair2);
+            note_banked(done);
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
@@ -6277,6 +6331,24 @@ impl<'a> Lower<'a> {
         {
             return m;
         }
+        // FAVELA (`LARP_LEGACY_Z`, [`super::legacy_z`]): two factors taken to be finite give
+        // the product plus +0.0, which turns a zero product of either sign into +0 and leaves
+        // every other one as it is. With no fast-math flag (an `nsz` would let the addition
+        // go), and as `fmul` + `fadd` rather than `dx.op.fmad` (op 46), whose call the risk
+        // heuristic does not clear for the products after it.
+        let z = super::legacy_z();
+        if z != 0 {
+            let finite = |x: V| match z {
+                1 => self.s.m.is_provably_finite_f32(x, 6),
+                2 => !self.s.m.may_be_nonfinite_tex(x, 12),
+                3 => !self.s.m.may_be_nonfinite(x, 12),
+                _ => false,
+            };
+            if finite(a) && finite(b) {
+                let plus_zero = self.s.m.f32(0);
+                return self.s.m.bin(c, Bin::Add, m, plus_zero);
+            }
+        }
         let zero = self.s.m.f32(0);
         if Self::legacy_zero_sign(super::rdna_float()) {
             // The hardware's zero kept: +0 exactly where a factor is 0. A factor that
@@ -6491,11 +6563,11 @@ impl<'a> Lower<'a> {
     }
 
     /// A group barrier with an LDS fence in `block`.
-    fn group_sync(&mut self, block: usize) {
+    fn group_sync(&mut self, block: usize) -> V {
         self.meets.push(self.ir_block(block));
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
-        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode])
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -6529,6 +6601,13 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
+        // FAVELA (`LARP_XCHG_BANKS`): a value both halves already exchanged in this block is
+        // what they got then (both ran that exchange, and the value is the same one)
+        if self.banks.is_some()
+            && let Some(&got) = self.exchanged.get(&(at, mine))
+        {
+            return got;
+        }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
@@ -6537,16 +6616,27 @@ impl<'a> Lower<'a> {
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
-        self.group_sync(at);
+        let store = self.s.m.store_v(at, ptr, mine);
+        let first = self.group_sync(at);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
         let p0 = self.s.m.element(at, lds, pair);
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        // the slots are written again only after every thread read them (with two banks this
+        // barrier may go, [`super::bitcode::banks`])
+        let after = self.group_sync(at);
+        if self.banks.is_some() {
+            self.xchgs.push(super::bitcode::Xchg {
+                stores: vec![store],
+                first,
+                loads: vec![lo, hi],
+                after,
+                patch: vec![index, k1, p0],
+            });
+            self.exchanged.insert((at, mine), (lo, hi));
+        }
         (lo, hi)
     }
 
@@ -6565,6 +6655,11 @@ impl<'a> Lower<'a> {
         let base = self.s.m.i32(slot);
         let v = self.s.m.bin(e, Bin::Add, base, twice);
         self.pair = Some(v);
+        if let Some(d) = self.banks {
+            // (the same pair in the second bank)
+            let d = self.s.m.i32(d);
+            self.pair2 = Some(self.s.m.bin(e, Bin::Add, v, d));
+        }
         v
     }
 
@@ -12260,14 +12355,24 @@ impl<'a> Lower<'a> {
                     let k = self.exchange_pair(slot);
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
-                    let ptr = self.s.m.element(self.cur, lds, k);
-                    self.s.m.store(self.cur, ptr, a);
+                    let sptr = self.s.m.element(self.cur, lds, k);
+                    let store = self.s.m.store_v(self.cur, sptr, a);
                     self.end_guarded(at, &[]);
                     let c2 = self.cur;
-                    self.group_sync(c2);
+                    let first = self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    self.group_sync(c2);
+                    let after = self.group_sync(c2);
+                    if self.banks.is_some() {
+                        // (the same dwords as the exchanges': banked with them)
+                        self.xchgs.push(super::bitcode::Xchg {
+                            stores: vec![store],
+                            first,
+                            loads: vec![r],
+                            after,
+                            patch: vec![sptr, ptr],
+                        });
+                    }
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);

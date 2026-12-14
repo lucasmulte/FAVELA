@@ -625,6 +625,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         // the saves, so that nothing long lies between its last look and
         // the end.
         larp_gpu::pipeline::save_pipeline_cache();
+        // FAVELA (13/12): a change made in the F10 menu whose writing failed
+        // (the file held a moment by another program) is written now.
+        crate::settings::write_unwritten();
         saves_settle();
         // FAVELA: a restore point of the saves, if any is new (`xgamesave`, `saveinfo`).
         super::xgamesave::finish();

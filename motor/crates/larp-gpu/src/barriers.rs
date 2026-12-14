@@ -343,6 +343,34 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
+/// FAVELA (Ray Reconstruction's guides, `crate::rr`): the two barriers that
+/// take every subresource of a texture of the layer's own, kept in the
+/// shader-resource layout, to unordered access for a compute pass's writes
+/// and back. From skuza-oss/vodka 779af6e4 (GPL-3.0), the port of
+/// larpcity/larp PR #930 (wh1te-rgb, Swaizhd).
+pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    [
+        Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+    ]
+}
+
 /// Diagnostics (the pass recorder's and the capture's copies inside a
 /// title list): the two barriers around a copy out of the first
 /// subresource of title texture `texture` where a command of the title's
@@ -799,7 +827,7 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let Some((copy, twin)) = crate::resource::host_side_ref(resource) else {
             self.refused += 1;
             return;
         };
@@ -810,7 +838,7 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
             Some(at) => at,
             None => {
                 self.copies.push(copy.clone());
@@ -832,9 +860,9 @@ impl Read {
                 && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
                 && r.flags & FLAG_DISCARD == 0
             {
-                self.twins.push((true, at, twin, r.sub));
+                self.twins.push((true, at, twin.clone(), r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                self.twins.push((false, at, twin.clone(), r.sub));
             }
         }
         self.textures.push(Texture {

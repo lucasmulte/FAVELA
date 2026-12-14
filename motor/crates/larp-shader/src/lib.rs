@@ -75,6 +75,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/banks.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
@@ -178,6 +179,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_HEAP_NONUNIFORM",
     "LARP_HOST_WAVE",
     "LARP_JOIN_EDGES",
+    "LARP_LEGACY_Z",
     "LARP_LICM_CBUF",
     "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",
@@ -191,4 +193,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SMART_BARRIER",
     "LARP_USER_ZERO",
     "LARP_WAVE32_RELAX",
+    "LARP_XCHG_BANKS",
 ];

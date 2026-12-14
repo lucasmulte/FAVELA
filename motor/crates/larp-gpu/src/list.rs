@@ -572,6 +572,30 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// `LARP_LIST_GUARDS` (default on; ported from larpcity/larp #6533): the
+/// D3D12 list guards. `CopyResource` onto itself and `CopyTextureRegion`
+/// onto the same subresource with an overlapping, empty or missing box are
+/// skipped; `ClearDepthStencilView` with neither depth nor stencil is
+/// skipped; `ResolveQueryData` needs an 8-byte aligned offset and an
+/// overflow-checked range; `ExecuteIndirect` returns at a zero max count,
+/// and its arguments (stride times max count, stride at least the record
+/// and 4-byte aligned) and count word must lie inside their own buffers,
+/// else it is dropped. `0` restores the old unchecked paths, for A/B.
+pub(crate) fn list_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_LIST_GUARDS").is_none()
+            || larp_core::switch::on("LARP_LIST_GUARDS");
+        if !on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_LIST_GUARDS=0: D3D12 list guards off (self-copies, zero-flag depth clears, query resolve and indirect bounds unchecked)"
+            );
+        }
+        on
+    })
+}
+
 /// FAVELA (13/12, M7 of `integ/BOLHAS-PLACA-PLANO-1213.md`): whether a
 /// bottom-of-pipe value write that a wait has named ([`end_at_write`]) is
 /// left in its host list, uncut, where every wait seen for its words was on
@@ -1314,7 +1338,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
     let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
+        let (copy, _) = crate::resource::host_side_ref(r)?;
         Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
     match b.kind {
@@ -1324,7 +1348,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if crate::resource::host_side_ref(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
@@ -1450,8 +1474,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
-        list.uses(resource, &copy, state);
+    if let Some((copy, _)) = crate::resource::host_side_ref(resource) {
+        list.uses(resource, copy, state);
     }
 }
 
@@ -1600,6 +1624,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1607,7 +1632,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if (list_guards() && to.as_raw() == from.as_raw()) || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1644,6 +1669,43 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+/// Subresource index encoded in `CopyLocation` when `kind == 0`
+/// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`).
+fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
+    (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Whether copying from `src_subresource` (`source_box`) to `dst_subresource`
+/// at `(x, y, z)` on the same texture must be skipped: full-subresource copies
+/// (`None`), degenerate/empty boxes (`min >= max`), or overlapping regions on
+/// the same subresource.
+fn same_subresource_copy_conflicts(
+    dst_subresource: u32,
+    src_subresource: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    if dst_subresource != src_subresource {
+        return false;
+    }
+    let Some([left, top, front, right, bottom, back]) = source_box else {
+        return true;
+    };
+    if left >= right || top >= bottom || front >= back {
+        return true;
+    }
+    let overlaps_1d = |src_min: u32, src_max: u32, dst_min: u32| -> bool {
+        let extent = u64::from(src_max - src_min);
+        let dst_max = u64::from(dst_min) + extent;
+        u64::from(src_min) < dst_max && u64::from(dst_min) < u64::from(src_max)
+    };
+    overlaps_1d(left, right, x)
+        && overlaps_1d(top, bottom, y)
+        && overlaps_1d(front, back, z)
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -1742,6 +1804,18 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if list_guards()
+            && to.as_raw() == texture.as_raw()
+            && let (Some(dst_sub), Some(src_sub)) =
+                (copy_location_subresource(&dst), copy_location_subresource(&src))
+        {
+            // SAFETY: `source_box`, when non-null, points to a readable title
+            // `D3D12_BOX` (`[u32; 6]`), as required by `CopyTextureRegion`.
+            let src_box = unsafe { source_box.as_ref() }.copied();
+            if same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, src_box) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1776,7 +1850,16 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(
+            std::mem::offset_of!(CopyLocation, footprint)
+                == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous)
+        );
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+        assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
+    };
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -2112,6 +2195,13 @@ extern "system" fn clear_rtv(
     }
 }
 
+/// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.
+/// Zero means neither plane is cleared and the call is a D3D12-invalid no-op.
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -2125,6 +2215,10 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    // Guards off: zero flags go through as before (`LARP_LIST_GUARDS=0`).
+    let Some(clear_flags) = dsv_clear_flags(flags).or_else(|| (!list_guards()).then_some(0)) else {
+        return;
+    };
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -2161,7 +2255,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 
@@ -2259,6 +2353,29 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     }
 }
 
+/// Checked alignment and bounds test for `ResolveQueryData`:
+/// `AlignedDestinationBufferOffset` must be 8-byte aligned and
+/// `offset + count * elem_bytes <= size`.
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    if !offset.is_multiple_of(8) {
+        return false;
+    }
+    count
+        .checked_mul(elem_bytes)
+        .and_then(|total| offset.checked_add(total))
+        .is_some_and(|end| end <= size)
+}
+
+/// [`resolve_range_fits`] with the guards on; the old unchecked test with
+/// `LARP_LIST_GUARDS=0`.
+fn resolve_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    if list_guards() {
+        resolve_range_fits(offset, count, elem_bytes, size)
+    } else {
+        offset.wrapping_add(count.wrapping_mul(elem_bytes)) <= size
+    }
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Occlusion
 /// counts (0) of an occlusion heap are the answers the host counted
@@ -2286,7 +2403,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2306,7 +2423,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2693,6 +2810,34 @@ fn count_draw() {
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
+/// The byte range read by the supported single-argument host signatures.
+/// Padded records are allowed, but each record must contain its argument and
+/// stay 4-byte aligned.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16,             // draw
+        1 => 20,             // indexed draw
+        2 | 10 | 105 => 12,  // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// Validates an indirect arguments or count buffer offset and byte extent
+/// against the buffer's own size without integer overflow.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2712,12 +2857,29 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    let guards = list_guards();
+    if guards && max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let (address, counter) = if guards {
+        (
+            indirect_record_bytes(args, stride, max).and_then(|bytes| {
+                crate::resource::buffer_bytes(arguments)
+                    .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+            }),
+            crate::resource::buffer_bytes(count)
+                .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4)),
+        )
+    } else {
+        (
+            crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset),
+            crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset),
+        )
+    };
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -3164,3 +3326,109 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{
+        dsv_clear_flags, indirect_buffer_address, indirect_record_bytes, resolve_range_fits,
+        same_subresource_copy_conflicts,
+    };
+
+    #[test]
+    fn same_subresource_copy_conflicts_enforces_subresource_and_box_overlap() {
+        // Different subresources on the same resource never conflict.
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, None));
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+
+        // Same subresource: full-subresource copy (None) or degenerate boxes must be skipped.
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 0, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([8, 0, 0, 4, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 16, 0, 16, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 2, 16, 16, 1])));
+
+        // Same subresource: non-overlapping atlas/tile blits along X, Y, Z, and reverse order.
+        assert!(!same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([64, 0, 0, 128, 64, 1])));
+
+        // Same subresource: overlapping boxes on all three axes.
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 32, 32, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([32, 32, 0, 96, 96, 1])));
+
+        // High coordinates near u32::MAX must not wrap during dst_max computation.
+        assert!(!same_subresource_copy_conflicts(
+            0,
+            0,
+            u32::MAX - 2,
+            0,
+            0,
+            Some([0, 0, 0, 8, 1, 1]),
+        ));
+        assert!(same_subresource_copy_conflicts(
+            0,
+            0,
+            u32::MAX - 4,
+            0,
+            0,
+            Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1]),
+        ));
+    }
+
+    #[test]
+    fn dsv_clear_flags_rejects_zero_and_keeps_depth_stencil_bits() {
+        assert_eq!(dsv_clear_flags(0), None);
+        assert_eq!(dsv_clear_flags(0x8000_0000), None);
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFC), None);
+        assert_eq!(dsv_clear_flags(1), Some(1));
+        assert_eq!(dsv_clear_flags(2), Some(2));
+        assert_eq!(dsv_clear_flags(3), Some(3));
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFF), Some(3));
+    }
+
+    #[test]
+    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(resolve_range_fits(0, 1, 88, 88));
+        assert!(resolve_range_fits(8, 0, 8, 8));
+        assert!(!resolve_range_fits(4, 1, 8, 32));
+        assert!(!resolve_range_fits(1, 1, 8, 32));
+        assert!(!resolve_range_fits(7, 1, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
+    }
+
+    #[test]
+    fn indirect_record_bytes_validates_stride_alignment_and_max() {
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 4), Some(64));
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 24, 2), Some(48));
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 20, 2), Some(40));
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 12, 3), Some(36));
+        assert_eq!(indirect_record_bytes(&[[10, 0, 0, 0]], 12, 2), Some(24));
+        assert_eq!(indirect_record_bytes(&[[105, 0, 0, 0]], 16, 1), Some(16));
+        // Zero max, too-small stride, unaligned stride, empty/multi-arg, or unsupported kind.
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 0), None);
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 8, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 18, 1), None);
+        assert_eq!(indirect_record_bytes(&[], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0], [1, 0, 0, 0]], 32, 1), None);
+        assert_eq!(indirect_record_bytes(&[[99, 0, 0, 0]], 16, 1), None);
+    }
+
+    #[test]
+    fn indirect_buffer_address_checks_alignment_width_and_overflow() {
+        assert_eq!(indirect_buffer_address(0x1000, 64, 16, 32), Some(0x1010));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 32, 32), Some(0x1020));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 0, 0), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 2, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
+        assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, u64::MAX, 4), None);
+    }
+}

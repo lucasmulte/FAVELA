@@ -28,6 +28,7 @@ pub mod autostart;
 pub mod chord;
 pub mod hold;
 mod device;
+mod drop_pause;
 pub mod haptics;
 pub mod mnk;
 pub mod mouse;
@@ -725,6 +726,9 @@ struct State {
     /// caps ([`device`]).
     keys_seen: device::KeyWatch,
     typed_seen: device::PadWatch,
+    /// The keyboard's stand-in held back while the pad in use is gone
+    /// (`drop_pause`, larpcity/larp #6582).
+    drop_pause: drop_pause::DropPause,
 }
 
 pub struct Hub {
@@ -780,6 +784,7 @@ impl Hub {
                 running: Vec::new(),
                 keys_seen: device::KeyWatch::default(),
                 typed_seen: device::PadWatch::default(),
+                drop_pause: drop_pause::DropPause::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -856,7 +861,10 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads, keys) = held_at_menu(window_input(menu_input(pads, perf_key(keys))));
-        let events = self.state().poll(&self.devices, pads, keys);
+        // Whether F10 or the pipeline hold owns input, asked before our lock:
+        // the menu's state has a lock of its own (`drop_pause`).
+        let blocked = crate::settings::is_open() || larp_gpu::pipeline::holding_input();
+        let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
     }
@@ -902,6 +910,7 @@ impl State {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        blocked: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -948,7 +957,15 @@ impl State {
         // while the keys press the pad and the window is in front; let go,
         // what was kept is dropped.
         let tapping = keys_press_the_pad && focused;
-        let fallback = (!any_pad).then(PadState::default);
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen (`drop_pause`, larpcity/larp #6582).
+        let held_back = drop_pause::enabled()
+            && self.drop_pause.poll(drop_pause::Seen {
+                any_pad,
+                last: last_used(),
+                blocked,
+            });
+        let fallback = (!any_pad && !held_back).then(PadState::default);
         // FAVELA: the right stick turned the camera (the vehicle camera's auto-center, `auto`:
         // `crate::mechanics::autocenter`).
         let turned = |p: &PadState| p.right_x.abs() > 0.2 || p.right_y.abs() > 0.2;

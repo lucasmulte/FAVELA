@@ -112,6 +112,8 @@
     "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
     "setting.dlss5.about": "NVIDIA's neural rendering: a model that adds light and material detail to the finished frame. Works beside DLSS and frame generation.",
     "setting.dlss5.label": "DLSS 5",
+    "setting.draw_scale.about": "Nesne ve çim ayrıntılarının mesafesini birlikte ölçeklendirir. %100'ün altında küçük nesneler daha agresif biçimde elenir; %100'ün üzerinde nesne ve çim ayrıntıları daha uzak mesafelerden görünür. Tek tek ayarlanan değerler önceliklidir. %100'de oyunun özgün değerleri değişmez.",
+    "setting.draw_scale.label": "Çizim mesafesi ölçeği",
     "setting.exposure.about": "Son görüntü için canlı parlaklık EV sapması (-2,0 ile +2,0 EV). Yeniden başlatmadan çalışır.",
     "setting.exposure.label": "Pozlama (EV)",
     "setting.fps_counter.about": "The small counter in the corner (the rate and the frame time): on or off. F9 shows the whole panel (memory and graph) for this session only; it never opens by itself at start.",

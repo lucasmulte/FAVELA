@@ -285,6 +285,11 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
+        // FAVELA 13/12: a pipeline looked at once is not again (it took a
+        // global lock every interface draw into the presented texture).
+        if pipeline.hud_seen.swap(true, Ordering::Relaxed) {
+            return;
+        }
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let key = std::ptr::from_ref(pipeline) as usize;
         let mut seen = lock(&SEEN);

@@ -795,8 +795,9 @@ impl State {
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
-    /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    /// leaving room for the map's `blocks`, charged when the map succeeds
+    /// ([`new_page_fits`]).
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -809,7 +810,7 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
-        if t.used() == t.budget() {
+        if !new_page_fits(t.used(), t.budget(), blocks, page_charge()) {
             add(REFUSED_BUDGET, 1);
             return None;
         }
@@ -967,7 +968,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(&t, slots_for(s), gpu, blocks)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -1014,6 +1015,40 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
 /// one, so that its address is its own.
 fn slots_for(size: u64) -> u32 {
     size.checked_add(4095).map_or(16, |rounded| (rounded >> 12).clamp(1, 16) as u32)
+}
+
+// Port of larpcity/larp #6584 (252bb4ff, mihalij; follow-up to #6541),
+// GPL-3.0, without the upstream budget loan, which this tree does not have.
+// The map's estimate can put its CPU and GPU slots in one page; the actual
+// pages cannot share. Its blocks are charged to the title's count only
+// after every chunk is handed out, so the title's own gate (a new page only
+// while the count is not at the budget) let a map pass the budget by its
+// blocks and a page, and once past it that gate no longer held at all.
+
+/// Whether a new small page fits: the title's count plus the map's still
+/// uncounted `blocks` plus the page stays within the budget, without
+/// wrapping. With `charge` off (`LARP_PAGER_PAGE_CHARGE=0`), the title's
+/// own gate: anything but a count at the budget.
+fn new_page_fits(used: u64, budget: u64, blocks: u64, charge: bool) -> bool {
+    if !charge {
+        return used != budget;
+    }
+    blocks.checked_add(PAGE as u64).and_then(|c| used.checked_add(c)).is_some_and(|next| next <= budget)
+}
+
+/// `LARP_PAGER_PAGE_CHARGE`: on unless `0`/`off`/`false`/`no` ([`new_page_fits`]).
+fn page_charge() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = crate::cardmem::switch_on(std::env::var("LARP_PAGER_PAGE_CHARGE").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "streamed memory: a new small page is refused only at the budget, the map's blocks not counted \
+                 (LARP_PAGER_PAGE_CHARGE=0)"
+            );
+        }
+        on
+    });
+    *ON
 }
 
 /// In place of `xmem_pager_free_resource_map(cmds, map)`: the map's chunks
@@ -1245,6 +1280,42 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // After larpcity/larp #6584's `unlowered_small_page_budget_counts_uncommitted_blocks`
+    // (mihalij), on the pure gate: this tree has no test arena.
+    #[test]
+    fn new_small_page_counts_the_maps_uncounted_blocks() {
+        let page = PAGE as u64;
+        // 128 KiB budget, nothing used, a map of one 64 KiB block and CPU
+        // and GPU small chunks: the estimate (128 KiB) passes, but the
+        // first new small page fits beside the block and the second does not.
+        assert!(new_page_fits(0, 2 * page, page, true));
+        assert!(!new_page_fits(page, 2 * page, page, true), "block + two pages pass a 128 KiB budget");
+        // The title's own gate admits that second page (and a map past the
+        // budget it no longer stops at all).
+        assert!(new_page_fits(page, 2 * page, page, false));
+        assert!(new_page_fits(3 * page, 2 * page, 0, false));
+        assert!(!new_page_fits(3 * page, 2 * page, 0, true));
+        // Positive control: a 192 KiB budget holds the block and both pages.
+        assert!(new_page_fits(page, 3 * page, page, true));
+        // At the budget nothing fits, either way.
+        assert!(!new_page_fits(2 * page, 2 * page, 0, true));
+        assert!(!new_page_fits(2 * page, 2 * page, 0, false));
+        // The charge cannot wrap into a pass.
+        assert!(!new_page_fits(u64::MAX - page, u64::MAX, page, true));
+        assert!(!new_page_fits(0, u64::MAX, u64::MAX, true));
+        assert!(!new_page_fits(u64::MAX, u64::MAX, 0, true));
+    }
+
+    #[test]
+    fn page_charge_switch_reads_off_words() {
+        use crate::cardmem::switch_on;
+        assert!(switch_on(None));
+        assert!(switch_on(Some("1")));
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!switch_on(Some(off)), "{off}");
+        }
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

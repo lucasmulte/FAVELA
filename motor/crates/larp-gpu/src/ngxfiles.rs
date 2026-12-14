@@ -15,10 +15,15 @@
 //!   the temporary folder: [`assemble`]) and NGX is given that one.
 //! - `LARP_DLSS_PRESET`: Super Resolution's preset: `recommended` (or empty,
 //!   `default`, `0`) for NVIDIA's own per mode, else a letter (`J`, `K`,
-//!   `L`, `M`) or its number; unset: M, as before.
-//! - `LARP_DLSS_RR_PRESET`: Ray Reconstruction's preset, read and said only:
-//!   the engine runs no Ray Reconstruction (the title's denoiser stays; the
-//!   upscaler dispatch it answers carries none of the guides RR needs).
+//!   `L`, `M`) or its number; unset: K on RTX 20/30 (larpcity/larp #6611:
+//!   15% faster than M on an RTX 3080, whose tensor cores have no FP8 math),
+//!   M on RTX 40/50 and any other card, and M also on RTX 20/30 when the
+//!   DLSS INT8 Accelerator is asked (`LARP_DLSS_INT8`: its modes are M's and
+//!   L's). A value the player set always wins.
+//! - `LARP_DLSS_RR_PRESET`: Ray Reconstruction's preset (`crate::rr`, run
+//!   only with `LARP_DLSS_RR=1` or `ray_reconstruction = on`): `recommended`
+//!   (or unset, empty, `default`, `0`) for NVIDIA's own per mode, else a
+//!   letter (`D`, `E`, `F`) or its number.
 //!
 //! Frame generation has no preset in NGX.
 
@@ -68,8 +73,25 @@ impl Component {
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_Default` (and RR's): the model's own
 /// pick for each mode.
 pub(crate) const RECOMMENDED: u32 = 0;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`, the engine's preset when none is asked.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`, the engine's preset when none is
+/// asked, from Ada on (FP8 tensor math starts there) and on any other card.
 pub(crate) const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`, the first transformer model: the
+/// preset when none is asked on RTX 20/30 (larpcity/larp #6611), whose tensor
+/// cores have no FP8 math, so K runs faster there than M.
+pub(crate) const PRESET_K: u32 = 11;
+
+/// Super Resolution's preset when `LARP_DLSS_PRESET` is unset, for a card of
+/// generation `g`: K on RTX 20/30 unless the DLSS INT8 Accelerator is asked
+/// (`int8`; its modes are M's and L's), else M. Ported from larpcity/larp
+/// #6611, kept to RTX 20/30: RTX 40/50 keep M, FAVELA's quality default.
+pub(crate) fn sr_unset_preset(g: crate::extras::Generation, int8: bool) -> u32 {
+    use crate::extras::Generation;
+    match g {
+        Generation::Rtx20 | Generation::Rtx30 if !int8 => PRESET_K,
+        _ => PRESET_M,
+    }
+}
 
 /// Super Resolution's presets NVIDIA's header (`nvsdk_ngx_defs.h`, SDK
 /// 310.x) does not mark "removed" or "reverts to default": E and F
@@ -121,8 +143,10 @@ pub(crate) fn parse_preset(variable: &str, text: Option<&str>, unset: u32, live:
     }
 }
 
-pub(crate) fn sr_preset_from(text: Option<&str>) -> Preset {
-    parse_preset("LARP_DLSS_PRESET", text, PRESET_M, &SR_LIVE)
+/// `LARP_DLSS_PRESET`'s preset; `unset` when it is unset or no preset
+/// ([`sr_unset_preset`]).
+pub(crate) fn sr_preset_from(text: Option<&str>, unset: u32) -> Preset {
+    parse_preset("LARP_DLSS_PRESET", text, unset, &SR_LIVE)
 }
 
 pub(crate) fn rr_preset_from(text: Option<&str>) -> Preset {
@@ -265,6 +289,8 @@ pub(crate) struct Picked {
     /// The folder given to NGX's init.
     pub(crate) folder: Option<PathBuf>,
     pub(crate) sr_preset: u32,
+    /// Ray Reconstruction's preset (`crate::rr`).
+    pub(crate) rr_preset: u32,
     /// The line [`picked`] says once.
     pub(crate) line: String,
 }
@@ -275,7 +301,18 @@ pub(crate) fn picked() -> &'static Picked {
     static PICKED: OnceLock<Picked> = OnceLock::new();
     PICKED.get_or_init(|| {
         let get = |name: &str| std::env::var(name).ok();
-        let sr = sr_preset_from(get("LARP_DLSS_PRESET").as_deref());
+        let sr_text = get("LARP_DLSS_PRESET");
+        let (generation, int8) = (crate::extras::card_generation(), crate::extras::int8_asked());
+        let unset = sr_unset_preset(generation, int8);
+        let sr = sr_preset_from(sr_text.as_deref(), unset);
+        let sr_source = match (&sr_text, unset) {
+            (Some(_), _) if sr.warning.is_none() || sr.value != unset => "LARP_DLSS_PRESET",
+            (_, PRESET_K) => "default for RTX 20/30 (larpcity/larp #6611)",
+            _ if int8 && matches!(generation, crate::extras::Generation::Rtx20 | crate::extras::Generation::Rtx30) => {
+                "default (M kept: LARP_DLSS_INT8 asked)"
+            }
+            _ => "default",
+        };
         let rr = rr_preset_from(get("LARP_DLSS_RR_PRESET").as_deref());
         for warning in [&sr.warning, &rr.warning].into_iter().flatten() {
             tracing::warn!("DLSS: {warning}");
@@ -306,7 +343,7 @@ pub(crate) fn picked() -> &'static Picked {
             .map(|(c, from)| {
                 let file = folder.as_ref().map(|f| f.join(c.file()));
                 let version = file.as_deref().filter(|f| f.is_file()).and_then(file_version);
-                let unused = if *c == Component::Rr { ", not used: the engine runs no Ray Reconstruction" } else { "" };
+                let unused = if *c == Component::Rr { ", used with Ray Reconstruction on: LARP_DLSS_RR" } else { "" };
                 match (version, from) {
                     (Some(v), Some(from)) => format!("{} {} {v} (from {}{unused})", c.short(), c.file(), from.display()),
                     (None, Some(from)) if from.join(c.file()).is_file() => {
@@ -324,14 +361,14 @@ pub(crate) fn picked() -> &'static Picked {
             v => preset_name(v),
         };
         let line = format!(
-            "DLSS models: {}; SR preset {sr_preset} (LARP_DLSS_PRESET); RR preset {} (LARP_DLSS_RR_PRESET, not used); \
+            "DLSS models: {}; SR preset {sr_preset} ({sr_source}); RR preset {} (LARP_DLSS_RR_PRESET); \
              NGX folder {}",
             models.join("; "),
             preset_name(rr.value),
             folder.as_ref().map_or("none".to_owned(), |f| f.display().to_string()),
         );
         tracing::info!("{line}");
-        Picked { folder, sr_preset: sr.value, line }
+        Picked { folder, sr_preset: sr.value, rr_preset: rr.value, line }
     })
 }
 
@@ -348,6 +385,15 @@ pub(crate) fn say_loaded(file: &'static str, said: &AtomicBool) {
     let module = unsafe { GetModuleHandleW(w.as_ptr()) };
     if module.is_null() {
         tracing::info!("DLSS: no module named {file} is loaded after the feature was made (NGX took a model of another name)");
+        // FAVELA (13/12, M0 of the DLSS SR study): which ones it took, by
+        // the modules loaded whose names start as NVIDIA's models' do.
+        for path in loaded_like("nvngx_dlss") {
+            tracing::info!(
+                version = file_version(&path).as_deref().unwrap_or("unread"),
+                "DLSS: after {file} was asked for, a model loaded is {}",
+                path.display()
+            );
+        }
         return;
     }
     let mut buffer = vec![0u16; 1024];
@@ -361,32 +407,96 @@ pub(crate) fn say_loaded(file: &'static str, said: &AtomicBool) {
     );
 }
 
+/// The paths of the modules this process has loaded whose file names start
+/// with `prefix` (no matter the case).
+fn loaded_like(prefix: &str) -> Vec<PathBuf> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 1024];
+    let mut needed = 0u32;
+    // SAFETY: our own process's pseudo handle, a buffer of its byte length.
+    let listed = unsafe {
+        K32EnumProcessModules(
+            GetCurrentProcess(),
+            modules.as_mut_ptr(),
+            (modules.len() * std::mem::size_of::<HMODULE>()) as u32,
+            &mut needed,
+        )
+    };
+    if listed == 0 {
+        return Vec::new();
+    }
+    modules.truncate((needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len()));
+    let prefix = prefix.to_ascii_lowercase();
+    let mut buffer = vec![0u16; 1024];
+    modules
+        .into_iter()
+        .filter_map(|module| {
+            // SAFETY: a module of ours (one unloaded since gives 0) and a
+            // buffer of its length.
+            let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+            let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len.min(buffer.len())]));
+            let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+            name.starts_with(&prefix).then_some(path)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn sr_preset_unset_stays_m_and_recommended_is_nvidias() {
-        assert_eq!(sr_preset_from(None), Preset { value: PRESET_M, warning: None });
+        assert_eq!(sr_preset_from(None, PRESET_M), Preset { value: PRESET_M, warning: None });
         for text in ["", "  ", "recommended", "Recomendado", "DEFAULT", "auto", "0"] {
-            assert_eq!(sr_preset_from(Some(text)), Preset { value: RECOMMENDED, warning: None }, "{text:?}");
+            assert_eq!(sr_preset_from(Some(text), PRESET_M), Preset { value: RECOMMENDED, warning: None }, "{text:?}");
         }
     }
 
     #[test]
+    fn sr_unset_preset_is_k_on_rtx_20_30_only() {
+        use crate::extras::Generation;
+        // larpcity/larp #6611, kept to RTX 20/30: K is 11, M is 13.
+        assert_eq!(sr_unset_preset(Generation::Rtx20, false), 11);
+        assert_eq!(sr_unset_preset(Generation::Rtx30, false), 11);
+        assert_eq!(sr_unset_preset(Generation::Rtx40, false), 13);
+        assert_eq!(sr_unset_preset(Generation::Rtx50OrNewer, false), 13);
+        assert_eq!(sr_unset_preset(Generation::Other, false), 13);
+        // The INT8 Accelerator's modes are M's and L's: M stays.
+        assert_eq!(sr_unset_preset(Generation::Rtx30, true), 13);
+        assert_eq!(sr_unset_preset(Generation::Rtx20, true), 13);
+    }
+
+    #[test]
+    fn a_preset_the_player_sets_wins_over_the_card_default() {
+        let k = PRESET_K;
+        assert_eq!(sr_preset_from(None, k).value, 11);
+        assert_eq!(sr_preset_from(Some("M"), k).value, 13);
+        assert_eq!(sr_preset_from(Some("recommended"), k).value, RECOMMENDED);
+        assert_eq!(sr_preset_from(Some("K"), PRESET_M).value, 11);
+        // Not a preset: the card's default, with a warning.
+        let bad = sr_preset_from(Some("ultra"), k);
+        assert_eq!(bad.value, 11);
+        assert!(bad.warning.is_some());
+    }
+
+    #[test]
     fn sr_preset_letters_and_numbers() {
-        assert_eq!(sr_preset_from(Some("k")).value, 11);
-        assert_eq!(sr_preset_from(Some(" M ")).value, 13);
-        assert_eq!(sr_preset_from(Some("J")).value, 10);
-        assert_eq!(sr_preset_from(Some("L")).value, 12);
-        assert_eq!(sr_preset_from(Some("11")).value, 11);
-        assert!(sr_preset_from(Some("K")).warning.is_none());
+        assert_eq!(sr_preset_from(Some("k"), PRESET_M).value, 11);
+        assert_eq!(sr_preset_from(Some(" M "), PRESET_M).value, 13);
+        assert_eq!(sr_preset_from(Some("J"), PRESET_M).value, 10);
+        assert_eq!(sr_preset_from(Some("L"), PRESET_M).value, 12);
+        assert_eq!(sr_preset_from(Some("11"), PRESET_M).value, 11);
+        assert!(sr_preset_from(Some("K"), PRESET_M).warning.is_none());
         // Reverting ones are passed, with a warning.
-        let n = sr_preset_from(Some("N"));
+        let n = sr_preset_from(Some("N"), PRESET_M);
         assert_eq!(n.value, 14);
         assert!(n.warning.is_some());
         // Not a preset: M, with a warning.
-        let bad = sr_preset_from(Some("ultra"));
+        let bad = sr_preset_from(Some("ultra"), PRESET_M);
         assert_eq!(bad.value, PRESET_M);
         assert!(bad.warning.is_some());
     }

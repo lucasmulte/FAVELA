@@ -112,6 +112,8 @@
     "setting.directional_shadow_quality.label": "太陽陰影品質",
     "setting.dlss5.about": "NVIDIA's neural rendering: a model that adds light and material detail to the finished frame. Works beside DLSS and frame generation.",
     "setting.dlss5.label": "DLSS 5",
+    "setting.draw_scale.about": "統一調整物件與草地細節的顯示距離。低於 100% 時會更積極地剔除小型物件；高於 100% 時，物件與草地細節會在更遠處保持可見。個別明確設定的參數優先級較高。設為 100% 時維持遊戲原始數值不變。",
+    "setting.draw_scale.label": "繪製距離縮放",
     "setting.exposure.about": "成品畫面的即時亮度 EV 偏移（-2.0 到 +2.0 EV），無需重啟立即生效。",
     "setting.exposure.label": "曝光 (EV)",
     "setting.fps_counter.about": "The small counter in the corner (the rate and the frame time): on or off. F9 shows the whole panel (memory and graph) for this session only; it never opens by itself at start.",

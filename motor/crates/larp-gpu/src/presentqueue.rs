@@ -60,7 +60,10 @@ static IN_USE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_PRESENT_QUEUE").is_ok_and(|v| v.trim() == "1");
+        // FAVELA (13/12): not with frame generation's own queue
+        // (`LARP_FG_COMPUTE`, which says so): its first picture's show waits
+        // for that queue on the graphics queue.
+        let on = std::env::var("LARP_FG_PRESENT_QUEUE").is_ok_and(|v| v.trim() == "1") && !crate::dlssfg::fg_compute_asked();
         if on {
             tracing::info!("present queue: the swap chain is made on a direct queue of its own (LARP_FG_PRESENT_QUEUE=1)");
         }

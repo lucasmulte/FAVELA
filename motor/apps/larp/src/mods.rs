@@ -4,7 +4,9 @@
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
 //!
 //! FAVELA: the inherited MFG Unlocker loader (`LARP_MFG_UNLOCKER`, `LARP_MFG_UNLOCKER_DLL`) is
-//! gone: house rule keeps MFG Unlocker out.
+//! gone from here. Since 13/12 `LARP_MFG_UNLOCKER` is read only by `larp_gpu`'s `extras` module: the
+//! unofficial MFG-Unlocker the player installed in the launcher ("Extras não oficiais", off by
+//! default, never bundled), its SHA-256 checked, loaded on RTX 20/30/40 only (as skuza-oss/vodka does).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

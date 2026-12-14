@@ -27,6 +27,9 @@ fn settings_fields_fit_in_the_title_block() {
                 check_field(width_at, 4);
                 check_field(height_at, 4);
             }
+            // FAVELA (larpcity/larp #6574): the composite scale has no field
+            // of its own; it writes the fields of three options of the table.
+            Target::DrawScale => {}
             target => assert!(
                 !target.in_block(),
                 "unhandled block target for {}",

@@ -266,19 +266,118 @@ fn the_verifier_finds_a_use_before_its_definition() {
 #[test]
 fn the_default_mask_is_every_pass_there_was_before_licm_and_barriers() {
     assert_eq!(DEFAULT, 127);
-    assert_eq!(ALL, 511);
-    assert_eq!(ALL, DEFAULT | LICM | BARRIERS);
+    assert_eq!(ALL, 1023);
+    assert_eq!(ALL, DEFAULT | LICM | BARRIERS | SIBLINGS);
     assert_eq!(MODULE & DEFAULT, DEAD | FOLD | REUSE | FACTS | LOADS | FIXED);
-    assert_eq!(DEFAULT & (LICM | BARRIERS), 0);
+    assert_eq!(DEFAULT & (LICM | BARRIERS | SIBLINGS), 0);
     use crate::emit::parse_shader_opt;
     assert_eq!(parse_shader_opt(None), DEFAULT);
     assert_eq!(parse_shader_opt(Some("nonsense")), DEFAULT);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some(" 383 ")), DEFAULT | BARRIERS);
     assert_eq!(parse_shader_opt(Some("511")), DEFAULT | LICM | BARRIERS);
-    assert_eq!(parse_shader_opt(Some("0x1ff")), ALL);
+    assert_eq!(parse_shader_opt(Some("0x1ff")), DEFAULT | LICM | BARRIERS);
+    assert_eq!(parse_shader_opt(Some("639")), DEFAULT | SIBLINGS);
+    assert_eq!(parse_shader_opt(Some("0x3ff")), ALL);
     assert_eq!(parse_shader_opt(Some("4095")), ALL);
     assert_eq!(crate::emit::with_shader_opt(255, crate::emit::shader_opt), DEFAULT | LICM);
+}
+
+// ---- SIBLINGS ----
+
+/// `then` and `else` each read the host's slot table at `base * 4 + 16`, each computing the
+/// place itself; `else` also discards. Returns the module's pieces: (kit, then, else, join).
+fn sibling_table_reads(discard: bool) -> (Kit, usize, usize, usize) {
+    let mut k = kit();
+    let (i32t, i1t, i8t, void) = (k.m.int(32), k.m.int(1), k.m.int(8), k.m.void());
+    let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+    let props_ty = k.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let binding = func(&mut k.m, "dx.op.createHandleFromBinding", i32t, vec![i32t, bind_ty, i32t, i1t], Some(Attr::ReadNone));
+    let annotate = func(&mut k.m, "dx.op.annotateHandle", i32t, vec![i32t, i32t, props_ty], Some(Attr::ReadNone));
+    let load = func(&mut k.m, "dx.op.rawBufferLoad.i32", i32t, vec![i32t; 6], Some(Attr::ReadOnly));
+    let kill = func(&mut k.m, "dx.op.discard", void, vec![i32t, i1t], Some(Attr::NoUnwind));
+    let (k0, k1, k2, k4, k16) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(4), k.m.i32(16));
+    let (k82, k139, k216, k217) = (k.m.i32(82), k.m.i32(139), k.m.i32(216), k.m.i32(217));
+    let (slot, space, srv) = (k.m.i32(u32::from(SLOT_TABLES)), k.m.i32(ROOT_CBV_SPACE), k.m.i8(0));
+    let no = k.m.bool(false);
+    let bind = k.m.aggregate(bind_ty, &[slot, slot, space, srv]);
+    let props = k.m.aggregate(props_ty, &[k0, k0]);
+    let made = k.m.call(k.b, binding, vec![k217, bind, k0, no]);
+    let table = k.m.call(k.b, annotate, vec![k216, made, props]);
+    let base = k.m.call(k.b, k.reads, vec![k0, k0]);
+    let flag = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+    let c = k.m.cmp(k.b, pred::NE, flag, k0);
+    k.m.terminate(k.b, Term::CondBr(c, then, other));
+    for (b, at) in [(then, k1), (other, k2)] {
+        let scaled = k.m.bin(b, Bin::Shl, base, k2);
+        let place = k.m.bin(b, Bin::Add, scaled, k16);
+        let word = k.m.call(b, load, vec![k139, table, place, k0, k1, k4]);
+        k.m.call(b, k.writes, vec![at, word]);
+        if discard && b == other {
+            let gone = k.m.cmp(b, pred::EQ, word, k0);
+            k.m.call(b, kill, vec![k82, gone]);
+        }
+        k.m.terminate(b, Term::Br(join));
+    }
+    k.m.terminate(join, Term::Ret);
+    (k, then, other, join)
+}
+
+/// The blocks that read the host's tables, one entry per read.
+fn table_read_blocks(m: &Module) -> Vec<usize> {
+    let mut at = Vec::new();
+    for (b, blk) in m.blocks.iter().enumerate() {
+        for &i in &blk.body {
+            if m.host_table_read(i) {
+                at.push(b);
+            }
+        }
+    }
+    at
+}
+
+#[test]
+fn siblings_make_one_table_read_of_places_the_branches_each_compute() {
+    for discard in [false, true] {
+        // Without the bit: one read in each branch (two places of their own; with a discard
+        // the pass does not run at all).
+        let (mut k, then, other, _) = sibling_table_reads(discard);
+        optimised(&mut k.m, DEFAULT);
+        assert_eq!(table_read_blocks(&k.m), vec![then, other], "discard {discard}: as before without the bit");
+        // With it: the arithmetic of the place, then the read, up in the entry block; one read.
+        let (mut k, _, _, _) = sibling_table_reads(discard);
+        let entry = k.b;
+        optimised(&mut k.m, DEFAULT | SIBLINGS);
+        assert_eq!(table_read_blocks(&k.m), vec![entry], "discard {discard}: one read, above both branches");
+    }
+}
+
+#[test]
+fn siblings_leave_division_lane_and_unrelated_arithmetic_in_place() {
+    // Only the arithmetic of a table read's place counts: a sum the branches both make but no
+    // table read is placed by stays where it is, and so does a division.
+    let mut k = kit();
+    let (k0, k1, k3) = (k.m.i32(0), k.m.i32(1), k.m.i32(3));
+    let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+    let flag = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+    let c = k.m.cmp(k.b, pred::NE, flag, k0);
+    k.m.terminate(k.b, Term::CondBr(c, then, other));
+    let mut sums = Vec::new();
+    for b in [then, other] {
+        let s = k.m.bin(b, Bin::Add, x, k3);
+        let q = k.m.bin(b, Bin::UDiv, s, x);
+        k.m.call(b, k.writes, vec![s, q]);
+        k.m.terminate(b, Term::Br(join));
+        sums.push((b, s, q));
+    }
+    k.m.terminate(join, Term::Ret);
+    assert!(k.m.table_place_arithmetic().iter().all(|&p| !p));
+    optimised(&mut k.m, DEFAULT | SIBLINGS);
+    for (b, s, q) in sums {
+        assert!(holds(&k.m, b, s) && holds(&k.m, b, q), "nothing of block {b} moves");
+    }
 }
 
 // ---- LICM ----
@@ -1634,7 +1733,7 @@ fn fuzz_inputs(seed: u64) -> Vec<Vec<u32>> {
 
 /// The pass masks the fuzzer runs: each pass alone, the pairs that share
 /// work, the default, and every pass.
-const FUZZ_MASKS: [u32; 18] = [
+const FUZZ_MASKS: [u32; 21] = [
     DEAD,
     FOLD,
     REUSE,
@@ -1653,6 +1752,9 @@ const FUZZ_MASKS: [u32; 18] = [
     DEFAULT | LICM,
     DEFAULT | BARRIERS,
     DEFAULT | LICM | BARRIERS,
+    DEFAULT | SIBLINGS,
+    REUSE | FIXED | SIBLINGS,
+    ALL,
 ];
 
 /// Every mask of `masks` on `seeds` random programs: the same effects as the program as

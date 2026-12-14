@@ -285,7 +285,7 @@ fn layer_origin(name: &str) -> u8 {
     match name {
         "layer: preludes" => ORIGIN_PRELUDE,
         "layer: title's waits for earlier work, recorded again" => ORIGIN_SYNC,
-        OWN_GENERATION | OWN_SHOWS => ORIGIN_OWN,
+        OWN_GENERATION | OWN_SHOWS | OWN_PRELUDE => ORIGIN_OWN,
         _ => ORIGIN_LAYER,
     }
 }
@@ -561,11 +561,17 @@ fn layer_open(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str)
 pub(crate) const OWN_GENERATION: &str = "layer: frame generation (DLSS-G)";
 /// The zone of frame generation's lists that show a picture.
 pub(crate) const OWN_SHOWS: &str = "layer: frame generation's shows";
+/// FAVELA (13/12, `LARP_FG_COMPUTE`): the zone of frame generation's list on
+/// the graphics queue that copies the title's picture and readies ours
+/// before the evaluations run on frame generation's own compute queue
+/// (`crate::dlssfg`); the evaluations stay under [`OWN_GENERATION`], on the
+/// compute queue's row.
+pub(crate) const OWN_PRELUDE: &str = "layer: frame generation's picture copy (before its compute queue)";
 
 /// With [`own_times`]: at the start of `list`, a list of frame generation's
 /// (`crate::dlssfg`, no flight's), open: its first timestamp, under `name`
 /// ([`OWN_GENERATION`], [`OWN_SHOWS`]). [`own_close`] takes its last before
-/// the list closes; [`own_sending`] and [`own_sent`] note how it went to
+/// the list closes; [`own_sending_on`] and [`own_sent`] note how it went to
 /// the graphics queue, and [`own_landed`] reads it once its fence passed
 /// it ([`own_unread`] if it did not run).
 pub(crate) fn own_open(list: &ID3D12GraphicsCommandList, name: &'static str) -> Option<Layer> {
@@ -588,19 +594,28 @@ pub(crate) fn own_close(list: &ID3D12GraphicsCommandList, layer: &Layer) {
 /// Right before a list of ours goes to the graphics queue: how it was sent,
 /// a submission of its own, read as [`Sending::now`] reads it but leaving
 /// the waits put on the queue to the title's next submission (taking only
-/// [`UNTIMED`]).
-pub(crate) fn own_sending(host: &crate::host::Host) -> Sending {
-    let queue = crate::queues::GRAPHICS;
+/// [`UNTIMED`]). FAVELA (`LARP_FG_COMPUTE`): for a list whose timestamps go
+/// to host queue `queue`'s row (frame generation's own compute queue lands
+/// on the compute queue's row; the card's timestamp clock is one for all
+/// its queues), with the waits `waits` (`WAIT_` bits) put on the queue
+/// right ahead of it by the sender itself ([`WAIT_FG`]).
+pub(crate) fn own_sending_on(host: &crate::host::Host, queue: usize, waits: u8) -> Sending {
     Sending {
         submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
         clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
-        behind: untimed_taken(queue),
+        behind: untimed_taken(queue) | waits,
         frame: crate::frame::current(),
     }
 }
 
+/// `layer` ([`own_open`]) is of a list that runs on a queue whose
+/// timestamps go to host queue `queue`'s row, not the graphics queue's.
+pub(crate) fn own_on_queue(layer: &mut Layer, queue: usize) {
+    layer.queue = queue;
+}
+
 /// `layer` ([`own_open`]) went to the graphics queue as `sent`
-/// ([`own_sending`]).
+/// ([`own_sending_on`]).
 pub(crate) fn own_sent(layer: &mut Layer, sent: Sending) {
     layer.sent = sent;
 }
@@ -647,6 +662,10 @@ pub(crate) const WAIT_COPY: u8 = 1;
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// FAVELA (13/12, `LARP_FG_COMPUTE`): frame generation's own compute queue,
+/// waited for by the graphics queue ahead of the list that shows the first
+/// generated picture of a frame (`crate::dlssfg`).
+pub(crate) const WAIT_FG: u8 = 16;
 /// Not a wait: lists of ours without timestamps or a `Present` went to the
 /// queue since its last submission ([`untimed_sent`], with
 /// [`own_times`] only). Kept apart from [`WAITS`], which [`sending`]
@@ -677,7 +696,7 @@ pub(crate) fn own_times() -> bool {
 
 /// Per host queue: lists of ours without timestamps or a `Present` went to
 /// it since its last submission's first lists ([`untimed_sent`]); taken by
-/// the next [`Sending::now`] or [`own_sending`] with a swap, so that no
+/// the next [`Sending::now`] or [`own_sending_on`] with a swap, so that no
 /// other thread's clearing of [`WAITS`] loses it.
 static UNTIMED_SENT: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
@@ -715,7 +734,11 @@ fn behind_name(behind: u8) -> &'static str {
         WAIT_COPY => "behind a wait for the copy queue",
         WAIT_OTHER => "behind a wait for the other queue",
         WAIT_FETCH => "behind a wait for the relay's fetch",
+        WAIT_FG => "behind a wait for frame generation's compute queue",
         UNTIMED => "no wait put on the queue, behind lists of ours without timestamps or a present",
+        b if b == WAIT_FG | UNTIMED => {
+            "behind a wait for frame generation's compute queue and lists of ours without timestamps or a present"
+        }
         b if b & UNTIMED != 0 => "behind waits of several kinds and lists of ours without timestamps or a present",
         _ => "behind waits of several kinds",
     }
@@ -1152,14 +1175,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 16],
+    sent_behind: [Sum; 32],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 16],
+    sent_late: [Sum; 32],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 16],
+    sent_lead: [Sum; 32],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -1212,7 +1235,7 @@ fn between_of(spans: &mut Spans, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 15);
+                let behind = usize::from(s.sent.behind & 31);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
@@ -1251,6 +1274,11 @@ pub(crate) fn report() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    // (A queue with nothing landed since the last report: none of it ran.)
+    FG_COMPUTE_MS[1].store(0f64.to_bits(), Ordering::Relaxed);
+    if own_times() {
+        FG_COMPUTE_MS[0].store(0f64.to_bits(), Ordering::Relaxed);
+    }
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -1301,6 +1329,23 @@ pub(crate) fn report() {
         tracing::info!(
             "full GPU breakdown, queue {queue}, {frames:.0} frames, ms/frame: draw {draw:.3}, dispatch {dispatch:.3}, FG {fg:.3}, upscale {upscale:.3}, other layer {layer:.3}, start {start:.3}, other {other:.3}"
         );
+        // FAVELA (`LARP_FG_COMPUTE`): frame generation's evaluations on its
+        // own compute queue (timed with `LARP_CARD_TIMES_OWN`), and the time
+        // the graphics queue stood at its wait for them, for its line.
+        if queue == crate::queues::COMPUTE && own_times() {
+            let made = sums.get(OWN_GENERATION).copied().unwrap_or_default();
+            FG_COMPUTE_MS[0].store((ms(made.ticks) / frames).to_bits(), Ordering::Relaxed);
+        }
+        if queue == crate::queues::GRAPHICS {
+            let stood: u64 = gaps
+                .sent_behind
+                .iter()
+                .enumerate()
+                .filter(|(b, _)| *b as u8 & WAIT_FG != 0)
+                .map(|(_, s)| s.ticks)
+                .sum();
+            FG_COMPUTE_MS[1].store((ms(stood) / frames).to_bits(), Ordering::Relaxed);
+        }
         if queue == crate::queues::GRAPHICS && own_times() {
             let of = |name: &str| sums.get(name).copied().unwrap_or_default();
             let (made, shows) = (of(OWN_GENERATION), of(OWN_SHOWS));
@@ -1408,6 +1453,18 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// FAVELA (`LARP_FG_COMPUTE`): at the last [`report`], ms a frame of frame
+/// generation's evaluations on its own compute queue (with
+/// `LARP_CARD_TIMES_OWN`) and of the graphics queue standing at its wait
+/// for them ([`WAIT_FG`]); NaN until measured.
+static FG_COMPUTE_MS: [AtomicU64; 2] = [const { AtomicU64::new(0x7FF8_0000_0000_0000) }; 2];
+
+/// [`FG_COMPUTE_MS`]: none of either not measured (no `LARP_CARD_TIMES`, or
+/// for the evaluations no `LARP_CARD_TIMES_OWN`).
+pub(crate) fn fg_compute_ms() -> [Option<f64>; 2] {
+    FG_COMPUTE_MS.each_ref().map(|v| Some(f64::from_bits(v.load(Ordering::Relaxed))).filter(|v| v.is_finite()))
 }
 
 /// The opt-in passes of the shader translator (`LARP_SHADER_OPT` 128 LICM,

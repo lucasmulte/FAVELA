@@ -76,6 +76,21 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// FAVELA (Ray Reconstruction's guides, `crate::rr`): one more reference,
+/// only where at least one is left. From skuza-oss/vodka 779af6e4 (GPL-3.0),
+/// the port of larpcity/larp PR #930 (wh1te-rgb, Swaizhd).
+///
+/// # Safety
+/// The object must stay allocated through the call, even with no reference
+/// left (the table it is found in is locked across its release).
+pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
+    // SAFETY: the caller's word.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n > 0).then(|| n + 1))
+        .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

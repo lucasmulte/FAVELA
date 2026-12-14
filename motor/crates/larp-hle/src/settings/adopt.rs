@@ -350,7 +350,13 @@ fn worker() {
 fn look() {
     let mut guard = super::state();
     let Some(s) = guard.as_mut() else { return };
-    let disk = match std::fs::read_to_string(&s.path) {
+    // FAVELA (13/12): a file not read at the start gets the changes made since
+    // put into it first (or stays as it is while it still cannot be read).
+    if s.unread && super::write_file(s).is_err() {
+        return;
+    }
+    // (Not UTF-8 is read as Windows-1252, as the start reads it.)
+    let disk = match super::read_text(&s.path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         // (Held open by another program, or not text: looked at again.)
@@ -430,6 +436,8 @@ fn look() {
         }
     }
     s.file = file::File::parse(&text);
+    // (The disk's text, read now: what was not read at the start is.)
+    s.unread = false;
     if let Some(a) = adopt().as_mut() {
         a.seen = Some(text);
     }

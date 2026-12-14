@@ -557,6 +557,10 @@ pub(crate) struct HostPipeline {
     /// FAVELA: the number the card marks it by (`crate::marks`), 0 until its
     /// first use.
     pub(crate) mark: std::sync::atomic::AtomicU32,
+    /// FAVELA 13/12: frame generation looked at it drawing into a presented
+    /// texture once (`crate::hudless::before_target_draw`): never again,
+    /// without the lock of the pipelines it names.
+    pub(crate) hud_seen: std::sync::atomic::AtomicBool,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -873,7 +877,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"), mark: Default::default(),
+                name: format!("{shaders:?}"), mark: Default::default(), hud_seen: Default::default(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -937,7 +941,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"), mark: Default::default(),
+                name: format!("{shaders:?}"), mark: Default::default(), hud_seen: Default::default(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1068,7 +1072,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"), mark: Default::default(),
+            name: format!("{shaders:?}"), mark: Default::default(), hud_seen: Default::default(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

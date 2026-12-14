@@ -1767,7 +1767,17 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
-        state.most = native_most;
+        // FAVELA (13/12): with the unofficial MFG-Unlocker loaded the card's
+        // report is not held to (skuza-oss/vodka #198); a count DLSS-G refuses
+        // is still stepped down below.
+        state.most = crate::extras::most_with_unlocker(native_most).min(5);
+        if state.most != native_most {
+            tracing::info!(
+                reported = native_most,
+                most = state.most,
+                "Streamline: DLSS Frame Generation: the MFG-Unlocker is loaded; the card's reported most is not held to"
+            );
+        }
         state.dynamic = code == 0 && s.is_dynamic_mfg_supported == abi::TRUE;
         tracing::info!(
             most = state.most,

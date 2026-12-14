@@ -1420,6 +1420,45 @@ mod wave64 {
         }
     }
 
+    /// FAVELA (`LARP_XCHG_BANKS`): every wave64 variant translates with its exchanges in two
+    /// banks; the variants whose two host waves exchange leave second barriers out, the others
+    /// are not touched, and with the switch off the bytes are those of before. The DXIL
+    /// validates where `dxil.dll` is.
+    #[test]
+    fn wave64_exchanges_in_two_banks_on_a_32_lane_host() {
+        let _on = OnHost32::new();
+        let mut validator =
+            crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()).ok();
+        let mut banked = 0;
+        for v in VARIANTS {
+            let _ = crate::emit::lower::take_banked();
+            let off = crate::emit::with_xchg_banks(false, || translated(v, true));
+            assert_eq!(crate::emit::lower::take_banked(), None, "{v:?}: banked with the switch off");
+            let plain = translated(v, true);
+            assert_eq!(off.shader.dxil, plain.shader.dxil, "{v:?}: the switch off changed the bytes");
+            let on = crate::emit::with_xchg_banks(true, || translated(v, true));
+            let done = crate::emit::lower::take_banked();
+            println!("{v:?}: form {} | banks {done:?} | {} -> {} bytes", on.form, off.shader.dxil.len(), on.shader.dxil.len());
+            assert_eq!(on.form, off.form, "{v:?}");
+            match done {
+                Some(Some(b)) => {
+                    assert!(b.left_out <= b.exchanges && b.second <= b.exchanges, "{v:?}: {b:?}");
+                    if b.left_out > 0 {
+                        banked += 1;
+                        assert_ne!(on.shader.dxil, off.shader.dxil, "{v:?}");
+                    }
+                }
+                Some(None) => panic!("{v:?}: the exchanges were not as recorded"),
+                None => assert_eq!(on.shader.dxil, off.shader.dxil, "{v:?}: no exchange, other bytes"),
+            }
+            if let Some(validator) = validator.as_mut() {
+                let mut dxil = on.shader.dxil.clone();
+                validator.validate(&mut dxil).unwrap_or_else(|e| panic!("{v:?} banked: DXIL: {e}"));
+            }
+        }
+        assert!(banked > 0, "no variant left a barrier out");
+    }
+
     /// One triangle level: a square of side 4 in z = 0 as two triangles, wound alike.
     pub(super) const TRIANGLES: [[[f32; 3]; 3]; 2] =
         [[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]], [[4.0, 0.0, 0.0], [4.0, 4.0, 0.0], [0.0, 4.0, 0.0]]];

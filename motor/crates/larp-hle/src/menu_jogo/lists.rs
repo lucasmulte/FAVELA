@@ -20,8 +20,9 @@
 //! borderless or framed),
 //! `reflex`, `antilag`, `upscaler` (off, DLSS, FSR), `fgb` (the frame
 //! generation backend), `sharp` (the upscaler's sharpening). At most
-//! [`MAX`]. HDR has no option in the settings (only `LARP_HDR` at the start,
-//! from the launcher): `hdr` is left out, and the log says why.
+//! [`MAX`]. HDR (FAVELA 13/12) is an option of the settings (`hdr`,
+//! `hdr_max_nits`, `hdr_paper_white`, as the F10 and the launcher have it),
+//! so each is a chooser by its own key, at the next start as in F10.
 //!
 //! **One host, and copies of its row.** The first chooser takes the row of
 //! a number of the title's settings that this build shows on no page and
@@ -1269,9 +1270,6 @@ pub(super) unsafe fn install(base: usize) {
     if !left.is_empty() {
         tracing::warn!("menu lists: LARP_MENU_JOGO_LISTS names {left:?}, which are left out (known: all, todas, {}, or an option's own key; {MAX} at most, each once)", ALL.join(", "));
     }
-    if left.iter().any(|n| n.eq_ignore_ascii_case("hdr")) {
-        tracing::warn!("menu lists: HDR has no option in the settings yet (only LARP_HDR at the start, which the launcher sets): no chooser for it");
-    }
     if choosers.is_empty() {
         return;
     }
@@ -1434,9 +1432,10 @@ mod tests {
         assert_eq!(choosers_of(Some("0")), (vec![], vec![]));
         assert_eq!(choosers_of(Some("1")).0, vec![Chooser::Option("upscaler_mode")]);
         assert_eq!(choosers_of(Some(" FG , profile ")).0, vec![Chooser::Option("frame_generation"), Chooser::Profile]);
+        // (FAVELA 13/12: HDR is an option of the settings now, a chooser by its own key)
         let (taken, left) = choosers_of(Some("rt,rt,what,fps,dlss,hdr"));
-        assert_eq!(taken, vec![Chooser::Option(HOST_RT_KEY), Chooser::Option("frame_rate"), Chooser::Option("upscaler_mode")]);
-        assert_eq!(left, vec!["rt", "what", "hdr"]);
+        assert_eq!(taken, vec![Chooser::Option(HOST_RT_KEY), Chooser::Option("frame_rate"), Chooser::Option("upscaler_mode"), Chooser::Option("hdr")]);
+        assert_eq!(left, vec!["rt", "what"]);
         let (every, left) = choosers_of(Some("dlss,all"));
         assert_eq!(every.len(), ALL.len());
         assert!(left.is_empty(), "named again by all: no fault");

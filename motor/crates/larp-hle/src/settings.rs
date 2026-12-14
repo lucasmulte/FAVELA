@@ -28,7 +28,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, Mechanic, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, HdrPart, Kind, Mechanic, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use api::{Applies, Changed, RESTART_CODE, Refused, Row, apply_profile, chosen, profile, restart_now, restart_pending, row_of, rows, set, set_text};
 pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PIN, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, graphics_keys, input, is_open};
@@ -207,6 +207,11 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// FAVELA (13/12): the file was there at the start and could not be read
+    /// (held by another program, not reachable): `file` has only the lines
+    /// changed since, and is never written in the disk's place
+    /// ([`write_file`]).
+    unread: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -432,8 +437,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .map(|n| f64::from(larp_gpu::prep::cpu_limit_of(n))),
         // FAVELA: off (also `default`, 0) or on (1).
         Target::FrameWarp => larp_gpu::framewarp::word(&text).map(f64::from),
+        // FAVELA (13/12): (no variable: `larp_gpu::hdr` reads `LARP_HDR*` itself, at the start)
+        Target::Hdr(_) => None,
         // Off or on, by the text or as 0 and 1.
-        Target::AntiLag | Target::FirstPerson => match text.trim() {
+        Target::AntiLag | Target::FirstPerson | Target::RayReconstruction => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -441,6 +448,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // FAVELA: one of the option's percentages (`50%`), or the same
         // number without its sign (`50`).
         Target::CrowdDensity | Target::TrafficDensity => density_value(s, &text),
+        // (no variable sets the draw scale; its percentages as the densities')
+        Target::DrawScale => density_value(s, &text),
         // FAVELA: the gameplay mechanics (`crate::mechanics`).
         Target::Mechanic(m) => mechanic_env_value(s, m, &text),
         // Off, or one of the option's rates (0 is off).
@@ -574,6 +583,9 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        // FAVELA: on only where asked (`larp_gpu::rr`); no line and no
+        // `LARP_DLSS_RR` leaves it to vodka's `LARP_RR`, else off.
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v == 1.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Ambient => larp_gpu::ambient::ask(value),
         Target::DisplayMode => larp_gpu::ask_display_mode(value.and_then(larp_gpu::DisplayMode::of_value), from),
@@ -592,9 +604,14 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
         }
         Target::FpsCounter => larp_gpu::overlay::perf::set(value.map(|v| v as u32)),
         Target::PrepCpuLimit => larp_gpu::prep::set_cpu_limit(value.map_or(100, |v| v as u32)),
+        // FAVELA (13/12): taken once, when the swap chain is made (later: at the next start);
+        // a variable that is set wins there (`larp_gpu::hdr`).
+        Target::Hdr(HdrPart::Output) => larp_gpu::hdr::ask_output(value.map(|v| v == 1.0)),
+        Target::Hdr(HdrPart::MaxNits) => larp_gpu::hdr::ask_max_nits(value.map(|v| v as u32)),
+        Target::Hdr(HdrPart::PaperWhite) => larp_gpu::hdr::ask_paper_white(value.map(|v| v as u32)),
         // The console and the host's ray tracing are read once, before the title starts
         // ([`console`], [`host_rt`]).
-        Target::Console | Target::HostRt | Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Console | Target::HostRt | Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -770,6 +787,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerationTarget => larp_gpu::dlssfg::target_status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::Ambient => larp_gpu::ambient::status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
@@ -787,8 +805,10 @@ fn ours_status(target: Target) -> String {
         | Target::PrepCpuLimit
         | Target::Console
         | Target::HostRt
+        | Target::Hdr(_)
         | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+        | Target::OutputSize { .. }
+        | Target::DrawScale => String::new(),
     }
 }
 
@@ -1095,12 +1115,148 @@ mod display_mode_tests {
     }
 }
 
-/// Writes the file's text, through a new file put in its place.
+/// FAVELA (13/12): the settings file's text, read as UTF-8 (with or without
+/// a byte order mark) or, when it is not (an editor that saved it as ANSI,
+/// with a `ç` in a comment), as Windows-1252, every line kept: before, such a
+/// file was "not read", the defaults were used and the first change in the
+/// F10 menu wrote a file of that one line in its place. A file another
+/// program holds is tried again a few times.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let mut tries = 0;
+    let bytes = loop {
+        match std::fs::read(path) {
+            Err(e) if tries < READ_TRIES && held(&e) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            r => break r?,
+        }
+    };
+    Ok(decode(bytes))
+}
+
+/// Tries of [`read_text`] while another program holds the file.
+const READ_TRIES: u32 = 4;
+
+/// The error is another program holding the file (access denied, a sharing
+/// or a lock violation): gone in a moment, as a rule.
+fn held(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// `bytes` as text: UTF-8, else Windows-1252 (every byte a character).
+fn decode(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => {
+            // Windows-1252's 0x80..=0x9F (the five it leaves undefined as their
+            // C1 controls, as Windows itself maps them); the rest is Latin-1.
+            const HIGH: [char; 32] = [
+                '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+                '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}', '\u{017D}', '\u{8F}',
+                '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+                '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{017E}', '\u{0178}',
+            ];
+            e.into_bytes()
+                .into_iter()
+                .map(|b| match b {
+                    0x80..=0x9F => HIGH[usize::from(b - 0x80)],
+                    _ => char::from(b),
+                })
+                .collect()
+        }
+    }
+}
+
+/// FAVELA (13/12): writes the file as the state has it. When it was not read
+/// at the start ([`State::unread`]), the disk's text is read now and the
+/// lines changed since are put into it ([`file::File::put_into`]); while it
+/// still cannot be read nothing is written (an error), so that a file of a
+/// few lines never takes the place of the player's.
+fn write_file(s: &mut State) -> std::io::Result<()> {
+    if s.unread {
+        match read_text(&s.path) {
+            Ok(disk) => {
+                let mut file = file::File::parse(&disk);
+                s.file.put_into(&mut file);
+                s.file = file;
+                s.unread = false;
+                tracing::info!(target: "larp_gpu::host", "settings: {} read now; the changes made since go into it", s.path.display());
+            }
+            // (Gone: nothing of the player's is lost by writing ours.)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => s.unread = false,
+            Err(e) => {
+                UNWRITTEN.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("not read at the start and still not ({e}): left as it is"),
+                ));
+            }
+        }
+    }
+    let written = save(&s.path, &s.file.text());
+    // FAVELA (13/12): every writer of the state's file notes a failure (before,
+    // only the API's did, and the F10 menu's said it on stdout alone): tried
+    // again at the title's end ([`write_unwritten`]) and before a restart.
+    UNWRITTEN.store(written.is_err(), Ordering::Relaxed);
+    if let Err(e) = &written {
+        tracing::warn!("settings: {} not written ({e}): tried again when the game ends", s.path.display());
+    }
+    written
+}
+
+/// A change is in the state and not in the file on the disk (a writing
+/// failed): tried again before a restart and at the title's end.
+static UNWRITTEN: AtomicBool = AtomicBool::new(false);
+
+/// FAVELA (13/12): a change whose writing failed is written again, if any:
+/// called at the title's end (`modules::lifecycle::end_title`). Waits a
+/// moment at most for the settings' state; never with it held.
+pub fn write_unwritten() {
+    if !UNWRITTEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut tries = 0;
+    let mut guard = loop {
+        match STATE.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                tracing::warn!("settings: a change not written before is not written now (the settings are busy)");
+                return;
+            }
+        }
+    };
+    let Some(s) = guard.as_mut() else { return };
+    if write_file(s).is_ok() {
+        println!("settings       changes not written before; written to {}", s.path.display());
+    }
+}
+
+/// Writes the file's text, through a new file put in its place. FAVELA
+/// (13/12): tried again a few times while another program holds the file or
+/// the new one (the launcher reading it, an antivirus scanning it), where a
+/// change was kept in memory alone and lost at the game's end.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    let mut tries = 0;
+    loop {
+        match std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, path)) {
+            Err(e) if tries < SAVE_TRIES && held(&e) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            r => return r,
+        }
+    }
 }
+
+/// Tries of [`save`] while another program holds the file.
+const SAVE_TRIES: u32 = 4;
 
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
@@ -1138,14 +1294,15 @@ fn save_prep_cpu_limit(pct: u8) {
     s.opts[o].running = Some(i);
     let (key, page) = (s.opts[o].def.key, s.opts[o].def.page);
     s.file.set(key, &text, page);
-    match save(&s.path, &s.file.text()) {
+    match write_file(s) {
         Ok(()) => tracing::info!(target: "larp_gpu::host", "settings: {key} = {text} written to {} (the splash screen's button)", s.path.display()),
         Err(e) => tracing::warn!("settings: {key} = {text} not written to {} ({e})", s.path.display()),
     }
 }
 
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
+    let mut unread = false;
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -1163,9 +1320,10 @@ pub fn load(path: PathBuf) {
         }
         Err(e) => {
             tracing::warn!(
-                "settings: {} not read ({e}), the defaults are used",
+                "settings: {} not read ({e}), the defaults are used; it is not written over until it can be read",
                 path.display()
             );
+            unread = true;
             String::new()
         }
     };
@@ -1301,6 +1459,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        unread,
     });
     // FAVELA (13/12): a limit on the processor chosen on the splash screen is written here.
     larp_gpu::prep::on_cpu_limit_chosen(save_prep_cpu_limit);
@@ -1431,6 +1590,65 @@ pub fn lod_scale_at(at: usize) {
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+// FAVELA (13/12): porte de larpcity/larp #6574 (vanya890, 52e4d429,
+// GPL-3.0-or-later), "unified draw-distance scaling", adaptado ao nosso
+// `applying` (o `adopt`) e a nossa `lod_scale` (la `object_detail_distance`).
+
+/// Whether [`Target::DrawScale`] scales the option of `key`: the object
+/// detail distance ([`LOD_KEY`]), the grass detail distance and the small
+/// object cull size.
+fn is_draw_scale_controlled(key: &str) -> bool {
+    key == LOD_KEY || key == "grass_lod" || key == "small_cull_threshold"
+}
+
+/// The draw scale this run puts in, `None` at its default and at 100%,
+/// which leave the title's own values as they are (nothing written for it).
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::written).filter(|&s| s != 1.0)
+}
+
+/// The value of the option of `key` at the draw scale `scale` over `base`,
+/// the title's own: the two distances times the scale (held to 0.15 and
+/// 0.10 at least, and 4 at most); below 1 the cull size larger by as much
+/// (up to 4), and from the title's 0 (nothing culled) `(1 - scale) * 2.5`;
+/// above 1 the cull size as it is. At 1, a base that is not a number or
+/// not above 0, the base.
+fn scaled_draw_value(key: &str, base: f64, scale: f64) -> f64 {
+    if !base.is_finite() || !scale.is_finite() || scale <= 0.0 || scale == 1.0 {
+        return base;
+    }
+    match key {
+        LOD_KEY if base > 0.0 => (base * scale).clamp(0.15, 4.0),
+        "grass_lod" if base > 0.0 => (base * scale).clamp(0.10, 4.0),
+        "small_cull_threshold" if scale < 1.0 => {
+            if base > 0.0 {
+                (base / scale).min(4.0)
+            } else {
+                ((1.0 - scale) * 2.5).clamp(0.0, 4.0)
+            }
+        }
+        _ => base,
+    }
+}
+
+/// What the draw scale `scale` puts in the field of `o` over `base` (the
+/// title's own): `None` for an option it does not scale, one with a value
+/// of its own in this run (the file's or a variable's, which wins), and
+/// with no scale or no base.
+fn draw_scaled(o: &Opt, scale: Option<f64>, base: Option<f64>) -> Option<f64> {
+    if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+        return None;
+    }
+    Some(scaled_draw_value(o.def.key, base?, scale?))
+}
+
+/// The world LOD scale the hold keeps ([`lod_want`]): the [`LOD_KEY`]
+/// option's own value, else the draw scale over the title's own, else none.
+fn lod_want_value(opts: &[Opt]) -> Option<f64> {
+    let lod = opts.iter().find(|o| o.def.key == LOD_KEY)?;
+    lod.written().or_else(|| draw_scaled(lod, draw_scale_value(opts), lod.title))
 }
 
 /// The most the hold puts on a card with `mb` MB of its own memory, `None`
@@ -1720,6 +1938,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLagMaxFps
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::Exposure
             | Target::Ambient
             | Target::DisplayMode
@@ -1737,7 +1956,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::PrepCpuLimit
             | Target::Console
             | Target::HostRt
-            | Target::Language => None,
+            | Target::Hdr(_)
+            | Target::Language
+            | Target::DrawScale => None,
         }
     }
 }
@@ -1800,6 +2021,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLagMaxFps
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::Exposure
             | Target::Ambient
             | Target::DisplayMode
@@ -1817,7 +2039,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::PrepCpuLimit
             | Target::Console
             | Target::HostRt
-            | Target::Language => {}
+            | Target::Hdr(_)
+            | Target::Language
+            | Target::DrawScale => {}
         }
     }
 }
@@ -1837,6 +2061,7 @@ pub unsafe fn applying(block: *mut u8) {
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let rays = larp_gpu::host_ray_tracing();
+    let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     // The title's own value of every option at its first apply, read before
     // anything of ours goes in (`title_values_line`).
@@ -1861,6 +2086,18 @@ pub unsafe fn applying(block: *mut u8) {
         }
         let held = held_ray_option(o.def, rays);
         let want = held.or_else(|| effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa));
+        // (The draw scale over the title's own value, the one known, else
+        // the block's: never over a value it put itself. At the first apply
+        // a value known from a hand-over before it is kept only if the
+        // block shows what that hand-over gave from it; else the block's
+        // is the title's own, e.g. its stored settings.)
+        let base = match (o.title, draw_scale) {
+            (Some(t), _) if !first => t,
+            (Some(t), Some(scale)) if (scaled_draw_value(o.def.key, t, scale) - was).abs() < 1e-4 => t,
+            _ => was,
+        };
+        let scaled = if want.is_none() { draw_scaled(o, draw_scale, Some(base)) } else { None };
+        let want = want.or(scaled);
         let fixed = o.env.is_some() || held.is_some() || matches!(o.when(live), When::Start(_));
         let ours_apply = adopt::is_ours(&ours_given, index, was);
         let mut verdict = adopt::decide(adopting && !first, ours_apply, fixed, was, last.get(index).copied().flatten(), want);
@@ -1881,7 +2118,7 @@ pub unsafe fn applying(block: *mut u8) {
             );
             verdict = adopt::unadopted(want);
         }
-        looked.push((index, was, pick));
+        looked.push((index, was, pick, scaled.map(|_| base)));
         verdicts.push((verdict, want));
     }
     if adopt::narrowed(&mut verdicts) {
@@ -1891,7 +2128,7 @@ pub unsafe fn applying(block: *mut u8) {
         );
     }
     let (mut held_now, mut adopted) = (Vec::new(), Vec::new());
-    for ((index, was, pick), (verdict, _)) in looked.into_iter().zip(verdicts) {
+    for ((index, was, pick, scaled), (verdict, _)) in looked.into_iter().zip(verdicts) {
         let o = &mut s.opts[index];
         // (Read again but for what is adopted: what an option before this
         // one put may lie in this one's field too, and each has always read
@@ -1921,8 +2158,10 @@ pub unsafe fn applying(block: *mut u8) {
             }
             adopt::Verdict::Impose(v) => {
                 held_now.push((index, v));
+                // (A value of the draw scale keeps the title's own it was
+                // made from.)
                 if first {
-                    o.title = Some(was);
+                    o.title = Some(scaled.unwrap_or(was));
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
@@ -1943,12 +2182,13 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     // The LOD scale's hold follows what this apply leaves the option at
-    // (adopted from the title's menu included).
-    if let Some(o) = s.opts.iter().find(|o| o.def.key == LOD_KEY) {
-        lod_want(o.written());
-    }
+    // (adopted from the title's menu included), or the draw scale.
+    lod_want(lod_want_value(&s.opts));
     adopt::end(&held_now, adopted);
     if first {
+        if let Some(scale) = draw_scale {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
+        }
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
@@ -2056,28 +2296,52 @@ unsafe fn hand_over(manager: usize) {
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let rays = larp_gpu::host_ray_tracing();
+    // (Before the title's first apply the draw scale's options have no
+    // value of the title's yet: the current block's, before ours goes in.)
+    if !s.applied {
+        for o in s.opts.iter_mut().filter(|o| is_draw_scale_controlled(o.def.key) && o.title.is_none()) {
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            o.title = unsafe { get(block, o.def.target) };
+        }
+    }
+    let mut now = Vec::new();
     for (index, o) in s.opts.iter_mut().enumerate() {
-        let Some(pick) = o.queued.take() else {
+        if let Some(pick) = o.queued.take() {
+            o.running = pick;
+            now.push(index);
+        }
+    }
+    // A change of the draw scale gives again each option it scales that has
+    // no value of its own.
+    let draw_scale = draw_scale_value(&s.opts);
+    let rescale = now.iter().any(|&i| s.opts[i].def.target == Target::DrawScale);
+    // The hold follows the change now: the set may take it as no change
+    // (the title's block already held that value), and then no apply
+    // ([`applying`]) follows to update it, e.g. `1` to `default` with the
+    // title's own `1`.
+    lod_want(lod_want_value(&s.opts));
+    for (index, o) in s.opts.iter().enumerate() {
+        let changed = now.contains(&index);
+        if o.def.target == Target::DrawScale {
+            if changed {
+                given.push(format!("{}={}", o.def.key, o.running.map_or("default", |i| o.def.choices[i].text)));
+            }
             continue;
-        };
-        o.running = pick;
-        // The hold follows the change now: the set may take it as no change
-        // (the title's block already held that value), and then no apply
-        // ([`applying`]) follows to update it, e.g. `1` to `default` with the
-        // title's own `1`.
-        if o.def.key == LOD_KEY {
-            lod_want(o.written());
+        }
+        if !changed && !(rescale && is_draw_scale_controlled(o.def.key) && o.written().is_none()) {
+            continue;
         }
         if o.def.target.in_block()
             && let Some(v) = held_ray_option(o.def, rays)
                 .or_else(|| {
                     effective_block_value(
                         o.def.key,
-                        pick.map(|i| o.def.choices[i].value),
+                        o.running.map(|i| o.def.choices[i].value),
                         external_upscaler,
                         keep_taa,
                     )
                 })
+                .or_else(|| draw_scaled(o, draw_scale, o.title))
                 .or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
@@ -2324,11 +2588,11 @@ mod lod_hold_tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting};
+    use larp_game::settings::{BLOCK_SIZE, DRAW_SCALE_KEY, SETTINGS, Setting, Target, When};
 
     use super::{
-        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, file, lod_cap_for, lod_capped,
-        lod_hold, lod_say, menu, state, test_globals,
+        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, draw_scale_value, file, lod_cap_for,
+        lod_capped, lod_hold, lod_say, lod_want_value, menu, scaled_draw_value, state, test_globals, write_file,
     };
 
     /// The hold writes only when the title's value differs from what was
@@ -2403,6 +2667,7 @@ mod lod_hold_tests {
             manager,
             live: manager.is_some(),
             applied: false,
+            unread: false,
         });
     }
 
@@ -2481,6 +2746,78 @@ mod lod_hold_tests {
         assert!(text.lines().any(|l| l.replace(' ', "") == "prep_cpu_limit=50%"), "{text}");
         crate::settings::state().take();
         larp_gpu::prep::set_cpu_limit(100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FAVELA 13/12: a file saved as ANSI (a `ç` in a comment) is read, every
+    /// line kept, and a change writes it with only that line changed.
+    #[test]
+    fn a_file_saved_as_ansi_is_read_and_kept() {
+        let text = crate::settings::decode(b"; resolu\xe7\xe3o \x93PC\x94\n[picture]\ngamma = 1.2\n".to_vec());
+        assert_eq!(text, "; resolu\u{e7}\u{e3}o \u{201C}PC\u{201D}\n[picture]\ngamma = 1.2\n");
+        assert_eq!(crate::settings::decode("ç\n".as_bytes().to_vec()), "ç\n", "UTF-8 stays as it is");
+        let file = crate::settings::file::File::parse(&text);
+        assert!(file.entries().any(|e| e.key == "gamma" && e.value == "1.2"));
+    }
+
+    /// FAVELA 13/12: with the file not read at the start, a change is put into
+    /// the disk's text when it can be read, every other line kept; while it
+    /// cannot, nothing is written in its place.
+    #[test]
+    fn a_file_not_read_at_the_start_is_never_written_over() {
+        use larp_game::settings::Page;
+        let dir = std::env::temp_dir().join(format!("favela-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        let disk = "; mine\n[picture]\nconsole = series-s\ngamma = 1.0\n\n[menu]\nmenu_chord = lb+rb\n";
+        std::fs::write(&path, disk).unwrap();
+        let opts = Vec::new();
+        let mut s = State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts,
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+            unread: true,
+        };
+        s.file.set("gamma", "1.4", Page::Picture);
+        s.file.set_in("menu_chord", "lb+rb+a", file::MENU_SECTION);
+        write_file(&mut s).unwrap();
+        assert!(!s.unread);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "; mine\n[picture]\nconsole = series-s\ngamma = 1.4\n\n[menu]\nmenu_chord = lb+rb+a\n");
+        // A path that cannot be read (a folder): an error, and it stays unread.
+        let folder = dir.join("a folder.ini");
+        std::fs::create_dir_all(&folder).unwrap();
+        s.path = folder.clone();
+        s.unread = true;
+        assert!(write_file(&mut s).is_err());
+        assert!(s.unread);
+        assert!(folder.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FAVELA 13/12: a file another program holds a moment (opened without
+    /// sharing its deletion, as .NET's File.ReadAllText opens it) is written
+    /// when it lets go, not given up at once.
+    #[test]
+    fn a_file_held_a_moment_is_written_when_let_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("favela-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, "gamma = 1.0\n").unwrap();
+        // FILE_SHARE_READ alone.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let letting = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(held);
+        });
+        crate::settings::save(&path, "gamma = 1.4\n").unwrap();
+        letting.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "gamma = 1.4\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2580,5 +2917,235 @@ mod lod_hold_tests {
         scale.store(0.25f32.to_bits(), Ordering::Relaxed);
         frame();
         assert_eq!(held(), 0.25);
+    }
+
+    // FAVELA (13/12): the draw scale (porte de larpcity/larp #6574, vanya890,
+    // 52e4d429), its tests adapted to our `applying` and `hand_over`.
+
+    fn opt_of(key: &str, pick: Pick, title: Option<f64>) -> Opt {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("the option exists");
+        Opt { def, wanted: pick, running: pick, queued: None, title, env: None }
+    }
+
+    fn choice_of(key: &str, text: &str) -> usize {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("the option exists");
+        def.choices.iter().position(|c| c.text == text).expect("a choice of it")
+    }
+
+    fn draw(text: Option<&str>) -> Opt {
+        opt_of(DRAW_SCALE_KEY, text.map(|t| choice_of(DRAW_SCALE_KEY, t)), None)
+    }
+
+    #[test]
+    fn draw_scale_is_neutral_by_default_and_live() {
+        let def = SETTINGS.iter().find(|s| s.key == DRAW_SCALE_KEY).expect("the row");
+        assert_eq!(def.target, Target::DrawScale);
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert!(def.target.in_block());
+        assert_eq!(def.env, None);
+        assert_eq!(def.when, When::Now);
+        assert!(def.choices.iter().any(|c| c.text == "100%" && c.value == 1.0));
+        assert_eq!(super::parse(def, "50%"), Some(Some(choice_of(DRAW_SCALE_KEY, "50%"))));
+        assert_eq!(super::parse(def, "0.5"), Some(Some(choice_of(DRAW_SCALE_KEY, "50%"))));
+        assert_eq!(super::parse(def, "default"), Some(None));
+        // Default and 100% put nothing in.
+        assert_eq!(draw_scale_value(&[draw(None)]), None);
+        assert_eq!(draw_scale_value(&[draw(Some("100%"))]), None);
+        assert_eq!(draw_scale_value(&[draw(Some("50%"))]), Some(0.5));
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.05, 1.0), 0.05);
+    }
+
+    #[test]
+    fn draw_scale_relationship_preserves_baseline_and_scales_each_target() {
+        assert_eq!(scaled_draw_value(LOD_KEY, 2.0, 0.5), 1.0);
+        assert_eq!(scaled_draw_value("grass_lod", 2.0, 0.5), 1.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 2.0, 0.5), 4.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 0.0, 0.5), 1.25);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 2.0, 1.5), 2.0);
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.01, 0.5), 0.15);
+        assert_eq!(scaled_draw_value("grass_lod", 0.01, 0.5), 0.10);
+        assert_eq!(scaled_draw_value(LOD_KEY, 3.0, 1.5), 4.0);
+        assert_eq!(scaled_draw_value("tex_lod_scale_global", 2.0, 0.5), 2.0, "not one of the three");
+        assert!(scaled_draw_value(LOD_KEY, f64::NAN, 0.5).is_nan());
+    }
+
+    #[test]
+    fn draw_scale_updates_the_world_lod_hold_but_raw_lod_wins() {
+        let title_lod = || opt_of(LOD_KEY, None, Some(2.0));
+        assert_eq!(lod_want_value(&[title_lod(), draw(Some("50%"))]), Some(1.0));
+        assert_eq!(lod_want_value(&[title_lod(), draw(Some("100%"))]), None, "100% leaves the hold idle");
+        let raw = opt_of(LOD_KEY, Some(lod_choice("0.75")), Some(2.0));
+        assert_eq!(lod_want_value(&[raw, draw(Some("50%"))]), Some(0.75));
+        assert_eq!(lod_want_value(&[lod_opt(None), draw(None)]), None);
+        assert_eq!(lod_want_value(&[lod_opt(None), draw(Some("50%"))]), None, "no title's value yet");
+    }
+
+    /// The title's applies with the draw scale at 50%: the two distances
+    /// halved and the cull size from the title's 0 to 1.25; the launcher's
+    /// own grass value (4) wins; a second apply of the block as we left it
+    /// scales the title's values again, not ours.
+    #[test]
+    fn applying_scales_the_title_values_and_raw_values_win() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let grass_4 = choice_of("grass_lod", "4");
+        install(
+            vec![
+                opt_of(LOD_KEY, None, None),
+                opt_of("grass_lod", Some(grass_4), None),
+                opt_of("small_cull_threshold", None, None),
+                draw(Some("50%")),
+            ],
+            None,
+        );
+        let target = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().target;
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+        unsafe {
+            super::put(block, target(LOD_KEY), 2.0);
+            super::put(block, target("grass_lod"), 2.0);
+            super::put(block, target("small_cull_threshold"), 0.0);
+            for _ in 0..2 {
+                applying(block);
+                assert_eq!(super::get(block, target(LOD_KEY)), Some(1.0));
+                assert_eq!(super::get(block, target("grass_lod")), Some(4.0));
+                assert_eq!(super::get(block, target("small_cull_threshold")), Some(1.25));
+            }
+        }
+        {
+            let guard = state();
+            let opts = &guard.as_ref().unwrap().opts;
+            assert_eq!(opts[0].title, Some(2.0));
+            assert_eq!(opts[2].title, Some(0.0));
+        }
+        assert_eq!(LOD_WANT.load(Ordering::Relaxed), 1.0f32.to_bits());
+    }
+
+    /// The title's first apply after a hand-over before it (the title's
+    /// values 2 taken from the manager's block then, the draw scale at
+    /// 50%): a block that shows what the hand-over gave (1) keeps the 2;
+    /// one with other values (the title's stored 1.5) is the title's own,
+    /// scaled from it, and kept as its own.
+    #[test]
+    fn first_apply_after_an_early_hand_over_takes_the_title_stored_values() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let target = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().target;
+        for (in_block, title_after, put_in) in [(1.0, 2.0, 1.0), (1.5, 1.5, 0.75)] {
+            install(vec![opt_of(LOD_KEY, None, Some(2.0)), opt_of("grass_lod", None, Some(2.0)), draw(Some("50%"))], None);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe {
+                super::put(block, target(LOD_KEY), in_block);
+                super::put(block, target("grass_lod"), in_block);
+                applying(block);
+                assert_eq!(super::get(block, target(LOD_KEY)), Some(put_in), "block {in_block}");
+                assert_eq!(super::get(block, target("grass_lod")), Some(put_in), "block {in_block}");
+            }
+            let guard = state();
+            let opts = &guard.as_ref().unwrap().opts;
+            assert_eq!(opts[0].title, Some(title_after), "block {in_block}");
+            assert_eq!(opts[1].title, Some(title_after), "block {in_block}");
+        }
+    }
+
+    /// The title's set that keeps what it is given as the manager's current
+    /// block (+16), as an accepted change would.
+    extern "system" fn fake_set_keeps(manager: usize, block: usize) -> u8 {
+        // SAFETY: the test's manager, its current block at +16.
+        unsafe { std::ptr::copy_nonoverlapping(block as *const u8, (manager + 16) as *mut u8, BLOCK_SIZE) };
+        1
+    }
+
+    /// A live change of the draw scale before the title's first apply takes
+    /// the title's values from the manager's current block, scales them,
+    /// and back at default gives the title's own again.
+    #[test]
+    fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set_keeps as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        let target = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().target;
+        let current = (at + 16) as *mut u8;
+        // SAFETY: the manager's current block, BLOCK_SIZE bytes.
+        unsafe {
+            super::put(current, target(LOD_KEY), 2.0);
+            super::put(current, target("grass_lod"), 2.0);
+            super::put(current, target("small_cull_threshold"), 0.0);
+        }
+        install(
+            vec![
+                opt_of(LOD_KEY, None, None),
+                opt_of("grass_lod", None, None),
+                opt_of("small_cull_threshold", None, None),
+                draw(None),
+            ],
+            Some(m),
+        );
+        let queue = |text: Option<&str>| {
+            state().as_mut().unwrap().opts[3].queued = Some(text.map(|t| choice_of(DRAW_SCALE_KEY, t)));
+            QUEUED.store(true, Ordering::Release);
+        };
+        // SAFETY: our manager, laid out as `m` says, not busy.
+        let read = |key: &str| unsafe { super::get(current, target(key)) };
+
+        queue(Some("50%"));
+        // SAFETY: as above.
+        unsafe { super::hand_over(at) };
+        assert_eq!(read(LOD_KEY), Some(1.0));
+        assert_eq!(read("grass_lod"), Some(1.0));
+        assert_eq!(read("small_cull_threshold"), Some(1.25));
+        assert_eq!(LOD_WANT.load(Ordering::Relaxed), 1.0f32.to_bits());
+        {
+            let guard = state();
+            let s = guard.as_ref().unwrap();
+            assert_eq!(s.opts.iter().map(|o| o.title).collect::<Vec<_>>()[..3], [Some(2.0), Some(2.0), Some(0.0)]);
+            assert!(!s.applied);
+        }
+
+        // 50% to default: the title's own values back, the hold idle.
+        queue(None);
+        // SAFETY: as above.
+        unsafe { super::hand_over(at) };
+        assert_eq!(read(LOD_KEY), Some(2.0));
+        assert_eq!(read("grass_lod"), Some(2.0));
+        assert_eq!(read("small_cull_threshold"), Some(0.0));
+        assert_eq!(LOD_WANT.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::{SETTINGS, parse};
+
+    #[test]
+    fn the_settings_file_takes_the_hdr_words_and_numbers() {
+        let row = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the row");
+        let text = |key: &str, value: &str| parse(row(key), value).map(|p| p.map(|i| row(key).choices[i].text));
+        assert_eq!(text("hdr", "on"), Some(Some("on")));
+        assert_eq!(text("hdr", "1"), Some(Some("on")));
+        assert_eq!(text("hdr", "default"), Some(None));
+        assert_eq!(text("hdr_max_nits", "auto"), Some(Some("auto")));
+        assert_eq!(text("hdr_max_nits", "1000"), Some(Some("1000")));
+        assert_eq!(text("hdr_max_nits", "999"), None, "a luminance not offered is reported and ignored");
+        assert_eq!(text("hdr_paper_white", "150"), Some(Some("150")));
+        assert_eq!(text("hdr_paper_white", "80"), Some(Some("80")));
     }
 }

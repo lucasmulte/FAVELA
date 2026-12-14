@@ -112,6 +112,8 @@
     "setting.directional_shadow_quality.label": "Sonnenschatten",
     "setting.dlss5.about": "NVIDIA's neural rendering: a model that adds light and material detail to the finished frame. Works beside DLSS and frame generation.",
     "setting.dlss5.label": "DLSS 5",
+    "setting.draw_scale.about": "Skaliert die Detailentfernung von Objekten und Gras gemeinsam. Unter 100 % werden kleine Objekte aggressiver ausgeblendet; über 100 % bleiben Objekt- und Grasdetails aus größerer Entfernung sichtbar. Explizite Einzelwerte haben Vorrang. Bei 100 % bleiben die ursprünglichen Spielwerte unverändert.",
+    "setting.draw_scale.label": "Sichtweitenskalierung",
     "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
     "setting.exposure.label": "Belichtung (EV)",
     "setting.fps_counter.about": "The small counter in the corner (the rate and the frame time): on or off. F9 shows the whole panel (memory and graph) for this session only; it never opens by itself at start.",

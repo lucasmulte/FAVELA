@@ -112,6 +112,8 @@
     "setting.directional_shadow_quality.label": "Cienie słońca",
     "setting.dlss5.about": "NVIDIA's neural rendering: a model that adds light and material detail to the finished frame. Works beside DLSS and frame generation.",
     "setting.dlss5.label": "DLSS 5",
+    "setting.draw_scale.about": "Wspólnie skaluje zasięg szczegółów obiektów i trawy. Poniżej 100% małe obiekty są odrzucane agresywniej; powyżej 100% szczegóły obiektów i trawy pozostają widoczne z większej odległości. Jawne ustawienia poszczególnych parametrów mają pierwszeństwo. Przy 100% oryginalne wartości gry pozostają bez zmian.",
+    "setting.draw_scale.label": "Skala zasięgu rysowania",
     "setting.exposure.about": "Korekta jasności w EV na żywo (-2,0 do +2,0 EV). Działa od razu bez restartu.",
     "setting.exposure.label": "Ekspozycja (EV)",
     "setting.fps_counter.about": "The small counter in the corner (the rate and the frame time): on or off. F9 shows the whole panel (memory and graph) for this session only; it never opens by itself at start.",

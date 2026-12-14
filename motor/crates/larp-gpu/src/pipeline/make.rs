@@ -1976,21 +1976,60 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// world's load ([`Pending::world`]).
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// The most creations the world's load marks to keep: the world's first
-/// second made 139 at their draws in one run, so this covers the entry burst
-/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
-const WORLD_LOAD_MAX: u64 = 256;
+// The cap's tiers and the place taken at once: port of larpcity/larp #6458
+// (41ad4993, aptenstudio), GPL-3.0, without its change of the default.
+// FAVELA: the switch stays opt-in (`1`), and past the floor only with the
+// driver's shader memory at 1 GiB or more: every pipeline kept holds its
+// program there beside the drawn ones (`LARP_KEEP_DRAWN`, 2,500 at the
+// default 512 MiB), and a full one removes the device, which the commit
+// headroom does not see. Upstream measured nothing to gain with a full draw
+// history, which this tree keeps by default.
+
+/// The fewest creations the world's load marks to keep, and the most when
+/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
+/// unknown, or the driver's shader memory is under 1 GiB or unknown: the
+/// world's first second made 139 at their draws in one run, so this covers
+/// the entry burst while bounding what an 8-12 GB card or a 16-32 GB PC
+/// holds extra.
+const WORLD_LOAD_FLOOR: usize = 256;
+
+/// The larger caps, the highest first: from this much Windows commit
+/// headroom (bytes), at most this many creations.
+const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+
+/// The least driver shader memory (MiB, `larp nv-profile`) for a cap past
+/// [`WORLD_LOAD_FLOOR`].
+const WORLD_LOAD_TIER_HEAP_MB: u32 = 1024;
+
+/// The most creations the world's load marks to keep, for the Windows commit
+/// headroom when the menu's hold ended and the driver's shader memory: the
+/// cap of the first of [`WORLD_LOAD_TIERS`] the headroom reaches, with 1 GiB
+/// of shader memory or more; else (or either unread) [`WORLD_LOAD_FLOOR`].
+fn world_load_cap(headroom_bytes: Option<u64>, shader_heap_mb: Option<u32>) -> usize {
+    if shader_heap_mb.is_none_or(|mb| mb < WORLD_LOAD_TIER_HEAP_MB) {
+        return WORLD_LOAD_FLOOR;
+    }
+    headroom_bytes
+        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+}
+
+/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
+/// floor until then, so a creation that sees the window open before it sees
+/// this store is bounded by the floor.
+static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
 
 /// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
+/// past [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low (the
 /// same 4 GiB floor that pauses drawn-pipeline retention).
 fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
     // Not while paused: no mark is made then, so `marked` stays where it is
     // and every creation would sample the commit again; the progress
@@ -1998,15 +2037,31 @@ fn world_load_admits(p: &Pending) -> bool {
     if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         refresh_drawn_commit_guard();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+    take_world_load_place(&WORLD_LOAD_MARKED, cap)
 }
 
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+/// Counts one more creation in `marked` if that leaves it within `cap`,
+/// and says whether it did. Threads that ask at once for the last place
+/// get it once: the count never passes the cap, so the end-of-load line's
+/// `world_load_marked` is the number marked.
+fn take_world_load_place(marked: &AtomicU64, cap: usize) -> bool {
+    marked
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| under_world_load_cap(n, cap).then_some(n + 1))
+        .is_ok()
+}
+
+/// [`world_load_admits`] for `marked` creations so far, the cap and the
+/// commit guard.
+fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
+    kept_under_commit_guard(under_world_load_cap(marked, cap), commit_low)
+}
+
+/// Whether `marked` creations so far leave room for one more under `cap`.
+fn under_world_load_cap(marked: u64, cap: usize) -> bool {
+    usize::try_from(marked).is_ok_and(|marked| marked < cap)
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
@@ -2032,10 +2087,14 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
+/// The menu's hold ended: sets the world load's cap for the commit headroom
+/// and the shader memory now ([`world_load_cap`]) and opens the world-load
+/// window ([`in_world_load`]). Neither unless `LARP_KEEP_WORLD_LOAD=1`.
 fn note_hold_ended() {
     if keep_world_load() {
+        let heap_mb = super::created::shader_heap_mb().flatten();
+        let cap = world_load_cap(SystemCommit::sample().map(|c| c.headroom()), heap_mb);
+        WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
 }
@@ -2342,6 +2401,7 @@ pub fn wait_until_all_made() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
+            world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
             "pipelines (LARP_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
@@ -4359,10 +4419,69 @@ mod tests {
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        assert!(world_load_may_mark(0, false));
-        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
-        assert!(!world_load_may_mark(0, true));
+        for cap in [256, 512, 1024] {
+            let last = u64::try_from(cap).unwrap() - 1;
+            assert!(world_load_may_mark(0, cap, false), "cap {cap}");
+            assert!(world_load_may_mark(last, cap, false), "cap {cap}: the last one");
+            assert!(!world_load_may_mark(last + 1, cap, false), "cap {cap}: past it");
+            assert!(!world_load_may_mark(0, cap, true), "cap {cap}: commit low");
+        }
+        // A larger cap admits what a smaller one refuses.
+        assert!(!world_load_may_mark(256, 256, false));
+        assert!(world_load_may_mark(256, 512, false));
+    }
+
+    // After larpcity/larp #6458 (aptenstudio).
+    #[test]
+    fn world_load_places_taken_at_once_never_pass_the_cap() {
+        // Eight threads ask for a place at the same moment, with fewer
+        // places than threads: as many get one as there are places, and
+        // the count ends at the cap, whichever thread is first.
+        const THREADS: usize = 8;
+        for cap in [1usize, 3, 7] {
+            for _ in 0..200 {
+                let marked = AtomicU64::new(0);
+                let start = std::sync::Barrier::new(THREADS);
+                let got: usize = std::thread::scope(|s| {
+                    let asking: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            s.spawn(|| {
+                                start.wait();
+                                usize::from(take_world_load_place(&marked, cap))
+                            })
+                        })
+                        .collect();
+                    asking.into_iter().map(|t| t.join().expect("a thread that asks for a place")).sum()
+                });
+                assert_eq!(got, cap, "cap {cap}: places given");
+                assert_eq!(marked.load(Ordering::Relaxed), cap as u64, "cap {cap}: the count");
+            }
+        }
+        // One thread: a place while one is left, none after, and the count stays.
+        let marked = AtomicU64::new(0);
+        assert!(take_world_load_place(&marked, 2));
+        assert!(take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert_eq!(marked.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn world_load_cap_scales_with_commit_headroom_and_shader_memory() {
+        const GIB: u64 = 1 << 30;
+        let heap = Some(1024);
+        assert_eq!(world_load_cap(None, heap), 256, "unread: the floor");
+        assert_eq!(world_load_cap(Some(0), heap), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB - 1), heap), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB), heap), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB - 1), heap), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB), heap), 1024);
+        assert_eq!(world_load_cap(Some(u64::MAX), Some(2048)), 1024);
+        // FAVELA: at the driver's default shader memory, or unknown, the floor
+        // whatever the headroom.
+        assert_eq!(world_load_cap(Some(u64::MAX), None), 256);
+        assert_eq!(world_load_cap(Some(u64::MAX), Some(512)), 256);
+        assert_eq!(world_load_cap(Some(u64::MAX), Some(1023)), 256);
     }
 
     #[test]

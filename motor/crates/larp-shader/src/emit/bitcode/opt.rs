@@ -125,12 +125,24 @@ pub const LICM: u32 = 128;
 /// mode bits and nothing between them touches memory or lanes
 /// ([`Module::drop_covered_barriers`]). Not in [`DEFAULT`].
 pub const BARRIERS: u32 = 256;
+/// FAVELA (13/12, "IRMAOS"): with [`REUSE`] and [`FIXED`], the reads of the host's own
+/// descriptor tables that sibling branches repeat go up to the blocks above them in programs
+/// with a discard too, and so does the integer arithmetic of their places that the siblings
+/// repeat (each round moves the leaves the siblings share; `merge` makes them one; the next
+/// round finds the sums made of them the same): at most [`SIBLINGS_MOST`] instructions a
+/// round ([`Module::hoist_common_host_tables`]). Exact: nothing moved writes, traps or reads
+/// memory a store may change. Not in [`DEFAULT`].
+pub const SIBLINGS: u32 = 512;
+/// The most instructions [`SIBLINGS`] moves in one round (registers held longer).
+const SIBLINGS_MOST: usize = 32;
+/// How deep below a table read [`SIBLINGS`] follows the arithmetic of its place.
+const SIBLINGS_DEPTH: u32 = 6;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM | BARRIERS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM | BARRIERS | SIBLINGS;
 /// The passes that run when `LARP_SHADER_OPT` is unset: every one but
 /// [`LICM`] and [`BARRIERS`] (127, what every pass was before them).
 pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
-/// Every pass (511).
+/// Every pass (1023).
 pub const ALL: u32 = MODULE | FIRST;
 
 /// `LARP_LICM_CBUF`: which reads [`LICM`] may move out of a loop from a block
@@ -492,7 +504,7 @@ impl Module {
                 }
                 if passes & (REUSE | FIXED) == (REUSE | FIXED) {
                     changed |= self.hoist_loops(passes);
-                    changed |= self.hoist_common_host_tables();
+                    changed |= self.hoist_common_host_tables(passes & SIBLINGS != 0);
                 }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
@@ -3638,6 +3650,17 @@ impl Module {
     /// `loadInput`, `legacyF16ToF32`) and guarded math (`1/FMax(eps, x)`, `Rsqrt(FMax(eps, x))`,
     /// `Sqrt(FMax(0, x))`) return `false`.
     pub(crate) fn may_be_nonfinite(&self, v: V, depth: u32) -> bool {
+        self.nonfinite_risk(v, depth, false)
+    }
+
+    /// [`Self::may_be_nonfinite`], with every texture read (`sample*`, `textureLoad`) counted
+    /// as possibly `±Inf` or `NaN` (FAVELA, `LARP_LEGACY_Z=2`).
+    pub(crate) fn may_be_nonfinite_tex(&self, v: V, depth: u32) -> bool {
+        self.nonfinite_risk(v, depth, true)
+    }
+
+    /// [`Self::may_be_nonfinite`] (`tex`: false) and [`Self::may_be_nonfinite_tex`] (true).
+    fn nonfinite_risk(&self, v: V, depth: u32, tex: bool) -> bool {
         if let Some(k) = self.float_k(v) {
             return !k.is_finite();
         }
@@ -3653,7 +3676,7 @@ impl Module {
             Op::Cast(Cast::Bitcast, x) => match *x {
                 V::Inst(j) => match self.insts[j as usize].op {
                     Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => {
-                        self.may_be_nonfinite(y, depth)
+                        self.nonfinite_risk(y, depth, tex)
                     }
                     Op::Select(_, a, b) => {
                         let ok = |u: V| {
@@ -3663,19 +3686,19 @@ impl Module {
                         };
                         !(ok(a) && ok(b))
                     }
-                    Op::Extract(src, _) => self.may_be_nonfinite(src, depth),
+                    Op::Extract(src, _) => self.nonfinite_risk(src, depth, tex),
                     _ => true,
                 },
                 _ => true,
             },
             Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
-                self.may_be_nonfinite(*a, depth) || self.may_be_nonfinite(*b, depth)
+                self.nonfinite_risk(*a, depth, tex) || self.nonfinite_risk(*b, depth, tex)
             }
             Op::Bin(Bin::SDiv | Bin::UDiv, a, b) => {
                 if self.float_k(*b).is_some_and(|k| k.is_finite() && k != 0.0)
                     || self.is_strictly_positive(*b, depth)
                 {
-                    self.may_be_nonfinite(*a, depth)
+                    self.nonfinite_risk(*a, depth, tex)
                 } else {
                     true
                 }
@@ -3696,12 +3719,15 @@ impl Module {
                 {
                     return false;
                 }
-                self.may_be_nonfinite(*a, depth) || self.may_be_nonfinite(*b, depth)
+                self.nonfinite_risk(*a, depth, tex) || self.nonfinite_risk(*b, depth, tex)
             }
-            Op::Extract(src, _) => self.may_be_nonfinite(*src, depth),
+            Op::Extract(src, _) => self.nonfinite_risk(*src, depth, tex),
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if tex && (name.starts_with("textureLoad") || name.starts_with("sample")) {
+                    return true;
+                }
                 if name.starts_with("rawBufferLoad")
                     || name.starts_with("bufferLoad")
                     || name.starts_with("textureLoad")
@@ -3717,15 +3743,15 @@ impl Module {
                 };
                 match (code, &args[1..]) {
                     (7, [_]) => false, // Saturate
-                    (6 | 12 | 13 | 22 | 26..=29, [x]) => self.may_be_nonfinite(*x, depth),
-                    (23, [x]) => !self.is_strictly_positive(*x, depth) || self.may_be_nonfinite(*x, depth),
-                    (24, [x]) => !self.is_nonneg_taintfree(*x, depth) || self.may_be_nonfinite(*x, depth),
+                    (6 | 12 | 13 | 22 | 26..=29, [x]) => self.nonfinite_risk(*x, depth, tex),
+                    (23, [x]) => !self.is_strictly_positive(*x, depth) || self.nonfinite_risk(*x, depth, tex),
+                    (24, [x]) => !self.is_nonneg_taintfree(*x, depth) || self.nonfinite_risk(*x, depth, tex),
                     (25, [x]) => !self.is_strictly_positive(*x, depth),
-                    (35 | 36, [a, b]) => self.may_be_nonfinite(*a, depth) || self.may_be_nonfinite(*b, depth),
+                    (35 | 36, [a, b]) => self.nonfinite_risk(*a, depth, tex) || self.nonfinite_risk(*b, depth, tex),
                     (46, [a, b, c]) => {
-                        self.may_be_nonfinite(*a, depth)
-                            || self.may_be_nonfinite(*b, depth)
-                            || self.may_be_nonfinite(*c, depth)
+                        self.nonfinite_risk(*a, depth, tex)
+                            || self.nonfinite_risk(*b, depth, tex)
+                            || self.nonfinite_risk(*c, depth, tex)
                     }
                     // Exp(21) may overflow to Inf unless bounded above.
                     _ => true,
@@ -3932,16 +3958,21 @@ impl Module {
     /// `SLOT_SHIFTS`, `SLOT_STRIDES`) across sibling branches to their lowest common dominator
     /// so the subsequent `merge()` pass CSEs all redundant loads (and their downstream
     /// `extractvalue` / `bitcast` chains) into a single scalar-cached load.
-    fn hoist_common_host_tables(&mut self) -> bool {
+    ///
+    /// `siblings` ([`SIBLINGS`]): in programs with a discard too, and the integer arithmetic
+    /// the reads' places are made of ([`Module::table_place_arithmetic`]) as well, at most
+    /// [`SIBLINGS_MOST`] instructions.
+    fn hoist_common_host_tables(&mut self, siblings: bool) -> bool {
         if self.blocks.len() <= 1 {
             return false;
         }
         let has_discard = self.blocks.iter().flat_map(|b| &b.body).any(|&id| {
             matches!(&self.insts[id as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.discard")
         });
-        if has_discard {
+        if has_discard && !siblings {
             return false;
         }
+        let place = if siblings { self.table_place_arithmetic() } else { Vec::new() };
         let tree = self.dominator_tree();
         let n = self.blocks.len();
         let mut dom_depth = vec![0usize; n];
@@ -3969,7 +4000,7 @@ impl Module {
             }
             for &i in &self.blocks[b].body {
                 def_block[i as usize] = b;
-                if self.host_table_read(i)
+                if (self.host_table_read(i) || place.get(i as usize).copied().unwrap_or(false))
                     && let Some(key) = self.key(i)
                 {
                     groups.entry(key).or_default().push((b, i));
@@ -4007,11 +4038,61 @@ impl Module {
         if moved.is_empty() {
             return false;
         }
+        if siblings {
+            // (In the order of the instructions, so that a round's choice is the same in every
+            // run whatever the map's order.)
+            moved.sort_unstable_by_key(|&(_, _, i)| i);
+            moved.truncate(SIBLINGS_MOST);
+        }
         for (src_b, dst_b, inst_id) in moved {
             self.blocks[src_b].body.retain(|&id| id != inst_id);
             self.blocks[dst_b].body.push(inst_id);
         }
         true
+    }
+
+    /// [`SIBLINGS`]: per instruction, whether it is integer arithmetic that the place of a read
+    /// of the host's tables ([`Self::host_table_read`]) is made of, at most [`SIBLINGS_DEPTH`]
+    /// below the read: integer sums, differences, products, shifts and bit operations, integer
+    /// casts, and the integer calls without effect (`binary.i32`, `tertiary.i32`: `UMin` and
+    /// the like). Nothing that reads memory, depends on the lanes or may trap (no division).
+    fn table_place_arithmetic(&self) -> Vec<bool> {
+        let mut place = vec![false; self.insts.len()];
+        let arithmetic = |i: u32| -> bool {
+            let inst = &self.insts[i as usize];
+            if self.int_bits(inst.ty).is_none() {
+                return false;
+            }
+            match &inst.op {
+                Op::Bin(op, ..) => matches!(
+                    op,
+                    Bin::Add | Bin::Sub | Bin::Mul | Bin::Shl | Bin::LShr | Bin::AShr | Bin::And | Bin::Or | Bin::Xor
+                ),
+                Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt, _) => true,
+                Op::Call(f, _) => {
+                    let func = &self.funcs[*f as usize];
+                    matches!(func.attr, Some(Attr::ReadNone))
+                        && matches!(func.name.as_str(), "dx.op.binary.i32" | "dx.op.tertiary.i32")
+                }
+                _ => false,
+            }
+        };
+        let mut stack: Vec<(V, u32)> = Vec::new();
+        for (i, _) in self.insts.iter().enumerate() {
+            if !self.host_table_read(i as u32) {
+                continue;
+            }
+            for_each_operand(&self.insts[i].op, |v| stack.push((v, SIBLINGS_DEPTH)));
+        }
+        while let Some((v, depth)) = stack.pop() {
+            let V::Inst(j) = v else { continue };
+            if depth == 0 || place[j as usize] || !arithmetic(j) {
+                continue;
+            }
+            place[j as usize] = true;
+            for_each_operand(&self.insts[j as usize].op, |u| stack.push((u, depth - 1)));
+        }
+        place
     }
 
     /// Number of provably zero low bits in a 32-bit integer value (for `Or(base, k) == Add(base, k)`).

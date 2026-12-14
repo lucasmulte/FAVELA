@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.13" src="https://img.shields.io/badge/vers%C3%A3o-0.6.13-107c10">
+  <img alt="Versão 0.6.14" src="https://img.shields.io/badge/vers%C3%A3o-0.6.14-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="docs/PERGUNTAS-COMUNS.md">Perguntas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
@@ -89,7 +89,7 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
 
-**Versão 0.6.13:** lançador 0.6.13 e motor FAVELA-30: correção da sombra do sol em degraus e piscando (no teste no jogo, nenhuma vista vazia por minuto; ainda precisa de mais gente conferindo na tela), voz das ligações no alto-falante do DualSense em qualquer canal de voz, pedidos de virar e gerar nos Mods extremos que não travam mais em "carregando" (a troca em si ainda não funciona no jogo), opções iguais no lançador e no F10 em todos os modos, opções que não ficam mais cinza depois de jogar, convite pela internet ligado de fábrica, arte do seu próprio jogo no painel "Preparando os shaders" e portes de estabilidade do larpcity/larp e do vodka. Esta versão **não promete ms a menos**: no teste no jogo, em 4K com ray tracing, DLSS Qualidade e geração de quadros 2x, ficou em cerca de 40 ms por quadro. Veja tudo nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.13) e no [CHANGELOG](CHANGELOG.md).
+**Versão 0.6.14:** lançador 0.6.14 e motor FAVELA-31. **Desempenho medido:** no jogo, em 4K com ray tracing, DLSS Qualidade e geração de quadros 2x, numa cópia do save, a 0.6.13 ficou em cerca de 41,4 ms por quadro e a 0.6.14 em cerca de 38,6 ms (**cerca de 2,8 ms a menos**), principalmente pela correção de dois shaders de decalque (agora padrão; imagem conferida igual). Também traz: Ray Reconstruction do DLSS **experimental e desligado por padrão** (porte do vodka e do larpcity/larp PR #930; no teste rodou sem queda e custou cerca de 3 ms, e o ganho de imagem pode ser pequeno), HDR na aba Jogar e no F10 (ligar e desligar, brilho máximo em nits, brilho da interface), aba Saves em três colunas com fotos, seção Mundo e desempenho, painel Componentes do motor com instalação oficial verificada, extras não oficiais escondidos e desligados por padrão (baixados só das páginas dos próprios projetos, por conta do jogador), o registro da partida enviado de verdade ao fim de cada partida, um `settings.ini` que não é mais sobrescrito quando não pôde ser lido, otimizações de CPU e portes de estabilidade do larpcity/larp. Virar animal nos Mods extremos **ainda não funciona** (gerar animal funciona). Depois de atualizar, os shaders são preparados de novo uma vez. Veja tudo nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.14) e no [CHANGELOG](CHANGELOG.md).
 
 ### Como instalar a sua tabela BCPack
 
@@ -106,7 +106,7 @@ Se preferir fazer à mão: crie a pasta `%LOCALAPPDATA%\FAVELA\bcpack\` e copie 
 
 ### Primeira abertura
 
-Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita. **Na 0.6.12 o tradutor de shaders mudou, então quem atualiza passa por essa preparação mais uma vez.**
+Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita. **Na 0.6.14 o tradutor de shaders mudou, então quem atualiza passa por essa preparação mais uma vez.**
 
 Para não esperar na telinha, use **Preparar o jogo agora** na aba Jogar: o lançador prepara os shaders antes, sem abrir o jogo, e você entra pronto. Na telinha, o botão **Uso da CPU** (50% a 100%) deixa o PC mais leve enquanto ela trabalha.
 

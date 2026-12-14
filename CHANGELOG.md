@@ -2,6 +2,58 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.14
+
+Lançador 0.6.14 + motor **FAVELA-31** (commit e9e8a21, código em [`motor/`](motor/)). Quem está na 0.6.13 atualiza com um clique no próprio lançador.
+
+> **Desempenho medido:** no jogo, em 4K com ray tracing, DLSS Qualidade e geração de quadros 2x, numa cópia do save, a 0.6.13 ficou em **cerca de 41,4 ms por quadro** e a 0.6.14 em **cerca de 38,6 ms** (**cerca de 2,8 ms a menos**). O ganho vem principalmente da correção de dois shaders de decalque (abaixo). As outras otimizações de CPU desta versão não foram medidas uma a uma no jogo.
+
+### Primeira abertura depois de atualizar
+- O tradutor de shaders mudou, então **a preparação dos shaders roda de novo uma vez**, como na primeira vez. **Preparar o jogo agora**, na aba Jogar, faz isso antes de abrir o jogo.
+
+### Desempenho
+- **Dois shaders de decalque corrigidos** (`LARP_DECAL_CB`, agora ligado por padrão): os dois programas que projetam decalques seguem os desvios do próprio console em vez de uma forma que colocava duas barreiras a cada troca do laço. É daqui que vem a maior parte dos ms a menos medidos acima, e a imagem foi conferida igual. `LARP_DECAL_CB=0` volta ao jeito antigo.
+- **Otimizações de CPU por desenho** no motor: menos travas, cópias e alocações em cada desenho (nomes de pipelines guardados por número, texturas emprestadas em vez de copiadas, a lista de passos de cada envio reaproveitada, o contador de desenhos descartados por lista; este último é porte do larpcity/larp #6453, de aptenstudio). Algumas outras ficaram atrás de chaves desligadas até serem medidas.
+
+### Imagem
+- **Ray Reconstruction (DLSS), experimental e desligado por padrão:** a opção fica no F10 > NVIDIA e DLSS (ou `LARP_DLSS_RR=1`). Porte do vodka (779af6e4, 08aa0a43 e ad61e457), que por sua vez é o porte do larpcity/larp PR #930 de wh1te-rgb (commits de Swaizhd). No teste no jogo, ele rodou no lugar do DLSS Super Resolution **sem queda** e custou **cerca de 3 ms**. Os limpadores de ruído do próprio jogo continuam ligados, então **o ganho de imagem pode ser pequeno**. Nossas proteções a mais: só liga com memória de vídeo sobrando, desiste sozinho se a placa ficar sem memória ou se o NGX recusar, e volta ao DLSS normal em qualquer falha.
+- **Preset K do DLSS nas RTX 20 e 30** quando nenhum preset é escolhido (porte do larpcity/larp #6611, de aptenstudio e Dr.Jumbled): segundo o PR de origem, numa RTX 3080 o K rodou cerca de 15% mais rápido que o M (medição do autor, não nossa). As RTX 40 e 50 continuam no M. O lançador sempre manda o preset escolhido, então isso vale só para partidas sem ele.
+- **Samplers saneados:** valores do console fora das faixas do Direct3D 12 são corrigidos antes de criar o sampler, e o filtro anisotrópico com mips pontuais é usado onde a placa suporta (porte do larpcity/larp #6531, de ExzoTikStyle). `LARP_ANISO_POINT_MIP=0` mantém os mips lineares.
+
+### HDR
+- **HDR na aba Jogar e no F10 > Tela e FPS:** ligar e desligar, brilho máximo em nits (automático ou de 400 a 4000) e brilho da interface (80 a 500, 150 de fábrica). Vale ao abrir o jogo. O Windows também precisa estar com o HDR ligado (Configurações > Sistema > Tela > Usar HDR).
+
+### Lançador
+- **Aba Saves em três colunas** (Single, Multiplayer e Co-op), com fotos.
+- **Seção Mundo e desempenho:** distância de renderização, multidão e trânsito.
+- **Painel Componentes do motor:** DLSS, Ray Reconstruction, FSR, SDL3 e Streamline, com instalação oficial e verificada.
+- **Extras não oficiais**, escondidos e desligados por padrão: o **DLSS INT8 Accelerator** de sdli1995 (só RTX 20 e 30) e o **Universal MFG-Unlocker** de dashdogy (só RTX 20, 30 e 40). Eles são baixados só das páginas dos próprios projetos, não vêm com o FAVELA, não são da NVIDIA nem do FAVELA, e o uso é **por conta do jogador**. O motor confere cada arquivo pelo SHA-256 antes de carregar; se algo não bater, fica o DLSS oficial.
+- **O registro da partida agora é enviado de verdade** ao fim de cada partida; antes esse envio estava quebrado.
+- O arquivo de configuração do lançador (`launcher.json`) ficou protegido.
+- Várias correções de saves, favoritos e backups.
+- A janela **não trava mais** durante tarefas pesadas.
+
+### F10 e opções
+- **Uma escala só para a distância de visão** no F10 > Geometria (20% a 150%), que mexe junto na distância de objetos, da grama e no corte de objetos pequenos (porte do larpcity/larp #6574, de vanya890). Um valor próprio de qualquer um dos três continua valendo para ele.
+- **O `settings.ini` mais robusto:** um arquivo que não pôde ser lido (salvo em ANSI, preso por outro programa, OneDrive fora do ar) **não é mais sobrescrito** por um arquivo de uma linha só; e uma mudança do F10 que não pôde ser gravada é tentada de novo e gravada ao fechar o jogo.
+
+### Motor e estabilidade
+- **Proteções em comandos do Direct3D 12:** cópias de um recurso para ele mesmo, limpezas de profundidade sem nada para limpar, leituras de consultas e desenhos indiretos fora dos limites são barrados (porte do larpcity/larp #6533, de ExzoTikStyle). `LARP_LIST_GUARDS=0` volta ao jeito antigo.
+- **Tela de controle desconectado do próprio jogo** quando o controle em uso cai (porte do larpcity/larp #6582, de tasoby, com o trabalho de LloydNicholson). `LARP_PAD_DROP_SCREEN=0` desliga.
+- **Paginador:** uma página pequena nova só é aceita se couber no orçamento junto com os blocos do mapa que ainda não foram contados (porte do larpcity/larp #6584, de mihalij). `LARP_PAGER_PAGE_CHARGE=0` volta ao jeito antigo.
+- **Pipelines do mundo:** o limite de pipelines guardados no carregamento passa a depender da memória livre e é contado sem passar do limite (porte do larpcity/larp #6458, de aptenstudio). Guardá-los continua **opcional** (`LARP_KEEP_WORLD_LOAD=1`), desligado por padrão.
+
+Os autores de cada porte estão em [CREDITOS.md](CREDITOS.md).
+
+### Pendentes conhecidos
+- **Virar animal nos Mods extremos ainda não funciona:** nesta versão do jogo, a fila que o jogo usa para trocar o modelo do personagem não tem quem a atenda. **Gerar animal funciona.**
+- **Halo da geração de quadros:** o contorno fino em volta do personagem com a geração de quadros da NVIDIA continua.
+- **Ray Reconstruction:** experimental; o ganho de imagem pode ser pequeno enquanto os limpadores de ruído do jogo continuam.
+
+### Testes
+- **No jogo, nesta versão:** o tempo do quadro (0.6.13 cerca de 41,4 ms, 0.6.14 cerca de 38,6 ms, numa cópia do save, em 4K com ray tracing, DLSS Qualidade e geração de quadros 2x), a imagem dos shaders de decalque (igual) e o Ray Reconstruction (rodou sem queda, cerca de 3 ms a mais).
+- Cada porte e correção do motor veio com testes automáticos das partes que muda.
+
 ## 0.6.13
 
 Lançador 0.6.13 + motor **FAVELA-30** (commit 8b8a694, código em [`motor/`](motor/)). Quem está na 0.6.12 atualiza com um clique no próprio lançador.

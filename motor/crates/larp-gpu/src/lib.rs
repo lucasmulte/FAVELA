@@ -57,6 +57,10 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// FAVELA (13/12): the unofficial extras the launcher installs on request (DLSS INT8 Accelerator, MFG-Unlocker),
+/// loaded before the host device on the cards they are for; from skuza-oss/vodka.
+mod extras;
+pub mod rr;
 /// FAVELA (13/12): the title's cinema bars and the window's told to DLSS frame generation (`LARP_FG_BARS`).
 mod bars;
 /// FAVELA (10/12): the swap chain on a queue of its own (`LARP_FG_PRESENT_QUEUE=1`).

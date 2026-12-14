@@ -266,7 +266,10 @@ pub fn join_edges() -> bool {
 ///   leave a block run on some rounds), 256 a barrier left out where an
 ///   earlier one of its block holds its mode with nothing between them
 ///   (both off unless asked: `255` is the default and 128, `383` the default
-///   and 256, `511` every pass).
+///   and 256, `511` every pass of before). FAVELA: 512 the host's table reads
+///   and the arithmetic of their places that sibling branches repeat, moved up
+///   to the block above them, discards or not (`bitcode::opt::SIBLINGS`, off
+///   unless asked: `639` the default and 512, `1023` every pass).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -387,6 +390,103 @@ fn parse_nvidia_float(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
+/// `LARP_LEGACY_Z` (FAVELA, 13/12/2026; off unless set): the console's legacy product
+/// (`v_mul_legacy_f32`, `v_mad_legacy_f32`: 0 times anything is +0) written as the plain
+/// product plus +0.0 (`fmul` then `fadd` with no fast-math flag, which the driver fuses into one
+/// FFMA) where both factors are taken to be finite, instead of two comparisons, an `or` and a
+/// `select` around the product. Of two finite factors, a zero one gives a zero product of
+/// either sign, and adding +0.0 makes it +0, as the console gives; any other product is left as
+/// it is by the addition. Which factors count as finite:
+/// - `1`: those [`bitcode::Module::is_provably_finite_f32`] bounds (the same proof as the
+///   finite non-negative case before it). Exact, but for one sign: a product of two non-zero
+///   factors that underflows to -0 becomes +0 where the driver does not fuse the two.
+/// - `2`: those [`bitcode::Module::may_be_nonfinite_tex`] clears: as `3`, with every texture
+///   read (`sample*`, `textureLoad`) counted as possibly infinite or no number. Approximate.
+/// - `3`: those [`bitcode::Module::may_be_nonfinite`] clears (the risk heuristic of
+///   `LEGACY_FAST`: every buffer, constant and interpolant read counts as finite, and a sum or
+///   product of finite values too, overflow aside). Approximate: an infinity or a NaN read
+///   from memory, times 0, gives a NaN where the console gives 0.
+/// - unset, `0` or anything else: off (the translator's proof line in `larp-gpu` says which).
+///
+/// It changes every translation that has a legacy product: part of [`crate::SWITCHES`].
+/// The forms' bits against the exact forms' on the card: `float_forms_tests`.
+pub fn legacy_z() -> u8 {
+    #[cfg(test)]
+    if let Some(z) = LEGACY_Z_FOR_TEST.get() {
+        return z;
+    }
+    static Z: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *Z.get_or_init(|| parse_legacy_z(std::env::var("LARP_LEGACY_Z").ok().as_deref()).unwrap_or(0))
+}
+
+/// `LARP_LEGACY_Z`'s value: `0` unset or empty, `1` to `3` as given; `None` for anything
+/// else (taken as off). Pure, for testing.
+fn parse_legacy_z(value: Option<&str>) -> Option<u8> {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        Some("3") => Some(3),
+        Some(_) => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// See [`with_legacy_z`].
+    static LEGACY_Z_FOR_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`legacy_z`] giving `z` on this thread, whatever the environment (the tests
+/// of the forms' bits).
+#[cfg(test)]
+pub(crate) fn with_legacy_z<R>(z: u8, f: impl FnOnce() -> R) -> R {
+    let before = LEGACY_Z_FOR_TEST.replace(Some(z));
+    let r = f();
+    LEGACY_Z_FOR_TEST.set(before);
+    r
+}
+
+/// `LARP_XCHG_BANKS` (FAVELA, 13/12/2026; off unless `1`): a console wave64 program run as two
+/// host waves of 32 that exchange values through group memory (`lower::Lower::exchange_halves`
+/// and the lane read through it) writes its exchanges into two banks of dwords instead of one,
+/// so that most exchanges need one group barrier instead of two: the barrier after the reads
+/// goes where every way from those reads to the next write of the same bank passes another
+/// group barrier, which the next exchange of the other bank always brings
+/// ([`bitcode::banks`]). Which exchange takes which bank, and which keeps its second barrier,
+/// is decided over the whole program once it is lowered. Exact: no read of a bank can meet a
+/// later write of it without a barrier between them.
+///
+/// It changes every translation with such an exchange: part of [`crate::SWITCHES`].
+pub fn xchg_banks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = XCHG_BANKS_FOR_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_xchg_banks(std::env::var("LARP_XCHG_BANKS").ok().as_deref()))
+}
+
+/// `LARP_XCHG_BANKS`'s value: on for `1` alone. Pure, for testing.
+fn parse_xchg_banks(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// See [`with_xchg_banks`].
+    static XCHG_BANKS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`xchg_banks`] giving `on` on this thread, whatever the environment.
+#[cfg(test)]
+pub(crate) fn with_xchg_banks<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = XCHG_BANKS_FOR_TEST.replace(Some(on));
+    let r = f();
+    XCHG_BANKS_FOR_TEST.set(before);
+    r
+}
+
 /// [`rdna_float`] of a host: `amd`, `wave32` (its waves are of 32 lanes), `LARP_RDNA_FLOAT`
 /// read (`given`) and [`nvidia_float`]. Pure, for testing.
 fn rdna_float_of(amd: bool, wave32: bool, given: Option<u32>, nvidia: bool) -> u32 {
@@ -482,6 +582,12 @@ pub fn fma_split_mode() -> &'static str {
 /// Whether `LARP_FOG_TILE_BOUNDS` is on (larpcity/larp #2998 via vodka #1225).
 pub fn fog_tile_bounds() -> bool {
     by_hash::fog_tile_bounds()
+}
+
+/// Whether `LARP_DECAL_CB` is on (FAVELA): the two scalarized projected-decal programs in the
+/// console's branches before the forms without early-outs or skips (`by_hash`).
+pub fn decal_cb() -> bool {
+    by_hash::decal_cb()
 }
 
 /// Whether `LARP_WATER_RESOLVE` is on (skuza-oss/vodka #533, Nerr/larp-nerr f73e22b): the water
@@ -1152,6 +1258,18 @@ fn emit_forms(
                 return again.map(|(shader, _)| shader);
             }
         }
+        // FAVELA (`LARP_DECAL_CB`, [`by_hash::decal_cb`]): the programs it names in the
+        // console's branches (as [`by_hash::Rule::ConsoleBranches`] below) before the forms that
+        // leave early-outs or skips out; refused, they go on as without the switch.
+        if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranchesFirst) {
+            let again = lower::with_console_branches(|| widen(c, native, p, true));
+            if done(&again) {
+//~ ray tracing
+                FORM.set(("console branches first (by hash)", Fit::Exact));
+//~ end
+                return again.map(|(shader, _)| shader);
+            }
+        }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
         for f in &forms {
             if let Some((p, st, io, res)) = f {
@@ -1187,7 +1305,7 @@ fn emit_forms(
                 // program as it is: no skip is left out, so a wave with no lane left for a
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
-                if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
+                if by_hash::rule(c).is_some_and(by_hash::Rule::console_branches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true));
                     if done(&again) {
 //~ ray tracing
