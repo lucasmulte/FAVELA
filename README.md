@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.15" src="https://img.shields.io/badge/vers%C3%A3o-0.6.15-107c10">
+  <img alt="Versão 0.6.16" src="https://img.shields.io/badge/vers%C3%A3o-0.6.16-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="docs/PERGUNTAS-COMUNS.md">Perguntas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
@@ -92,6 +92,8 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 6. Escolha a **predefinição** (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Médio, Xbox Series X Alto, PS5 Pro ou PC), ou deixe o botão **Configurar para o meu PC** escolher, e clique em **JOGAR**.
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
+
+**Versão 0.6.16:** lançador 0.6.16 com o mesmo motor da 0.6.15 (FAVELA-32): página Desempenho funcionando (também durante o jogo), mods com um clique, Reconstrução de raios ativável, geração de quadros da Intel pelo lançador, lista de servidores em cartões e o botão JOGAR sempre na barra de baixo. Veja as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.16).
 
 **Versão 0.6.15:** lançador 0.6.15 e motor FAVELA-32. Traz a correção de partículas do vodka v0.7.1 (fumaça e partículas piscando na NVIDIA; na tela ainda precisa de mais gente conferindo), portes de estabilidade do larpcity/larp e do vodka, o **Intel XeSS** (Super Resolution, e geração de quadros com XeLL em 2x fora da Intel; as DLLs vêm do lançamento oficial da Intel, nunca no instalador), portes de estabilidade para **AMD** do larp-amd e do vodka-rdna, o lançador com o passe visual do Codex e telas novas (Desempenho com o "1% low" estimado e dito como estimado, Atualizações, Diagnóstico, Aparência, Perfil), o cartão **Apoie o FAVELA** (LivePix), a aba DLSS reorganizada com **Instalar recomendados** e os extras não oficiais instaláveis em qualquer NVIDIA, com confirmação fora do suporte. Também traz o idioma na primeira abertura (English primeiro, Português em segundo) no instalador e no lançador, o nosso **servidor do Discord** com botões Discord e GitHub no lançador ([discord.gg/cEvWbuRT9K](https://discord.gg/cEvWbuRT9K)), o **catálogo de mods da comunidade (PortWatch)** na aba Mods (mods de código só com chave e confirmação, downloads conferidos do GitHub de cada mod, nunca numa sessão online), o passe de design 042 do Codex (marcas próprias; no lançador, consentimento dos registros com duas escolhas iguais e nada enviado antes de escolher; no instalador também, duas escolhas e nenhuma marcada), a correção de texturas com apelido do larpcity/larp #6697 e o carregador de mods nativos sem carregar duas vezes com o ViceHook (#2741). **O XeSS e os portes de AMD não foram testados em placa Intel ou AMD de verdade**; tudo o que roda no jogo foi visto só na RTX do PC de referência. Depois de atualizar, os shaders são preparados de novo uma vez. Veja tudo nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.15) e no [CHANGELOG](CHANGELOG.md).
 

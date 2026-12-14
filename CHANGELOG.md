@@ -2,6 +2,18 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.16
+
+Lançador 0.6.16 com o **mesmo motor da 0.6.15** (FAVELA-32, commit 724bac8, já testado no jogo). O motor novo vem numa próxima versão, depois de testado no jogo.
+
+- Página **Desempenho** funcionando: lê as suas partidas do FAVELA nos registros do motor e atualiza durante o jogo.
+- **Mods com um clique:** "Instalar e ativar", interruptor Ativado/Desativado e uma única confirmação para mods com código.
+- **Reconstrução de raios:** usa a DLL oficial já baixada, com os botões "Instalar" e "Ligar o ray tracing" no cartão.
+- **Intel:** XeSS em "Quem gera os quadros" liga a geração da Intel de verdade, com o ícone da Intel.
+- **Online:** lista de servidores em cartões, com grupos, busca, ordem e filtro de região.
+- **Início:** etiquetas de estado no topo e o botão JOGAR/CONTINUAR sempre na barra de baixo.
+- Sem o aviso falso "a última atualização não foi aplicada".
+
 ## 0.6.15
 
 Lançador 0.6.15 + motor **FAVELA-32** (commit 724bac8, código em [`motor/`](motor/)). Quem está na 0.6.14 atualiza com um clique no próprio lançador.
