@@ -2,7 +2,8 @@
 
 > FAVELA is a free Xbox Series X compatibility layer and launcher for Windows 11 PCs; the engine is open source (GPL-3.0-or-later) and the launcher is distributed as a binary. It is made for one specific Xbox Series X game (the title the larp family of projects targets), not a general emulator for other Xbox games. It runs the user's own legally obtained game copy. No game files, keys, tables or game art are included. Unofficial; no affiliation with, endorsement or approval by any console maker, studio or publisher.
 
-Home page: https://lucasmulte.github.io/FAVELA/
+Home page (English): https://lucasmulte.github.io/FAVELA/
+Home page (Português): https://lucasmulte.github.io/FAVELA/pt.html
 Repository: https://github.com/lucasmulte/FAVELA
 Download: https://github.com/lucasmulte/FAVELA/releases/latest
 License: GPL-3.0-or-later (engine); launcher distributed in binary form with its terms in the install folder
@@ -76,6 +77,8 @@ A: Use "Report a problem" in the launcher, which shows exactly what is sent, or 
 
 ## Links
 
+- Site (English): https://lucasmulte.github.io/FAVELA/
+- Site (Português): https://lucasmulte.github.io/FAVELA/pt.html
 - README (English): https://github.com/lucasmulte/FAVELA/blob/main/README.en.md
 - README (Português): https://github.com/lucasmulte/FAVELA/blob/main/README.md
 - FAQ: https://github.com/lucasmulte/FAVELA/blob/main/docs/FAQ.md
