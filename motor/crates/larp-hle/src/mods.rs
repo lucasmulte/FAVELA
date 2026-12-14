@@ -612,6 +612,19 @@ pub fn window_key_warning(vk: u8) -> Option<&'static str> {
 /// The mods only the menu sets (the small window's own): no order, nothing of the title's.
 pub const MENU_ONLY: &[&str] = &["window_key", "window_side", "window_pad", "window_hold"];
 
+/// FAVELA 0.6.15: the mods the menus show as unavailable, and do not let the
+/// player press: becoming someone else posts SET_PLAYER_MODEL to the title's
+/// model queue, and nothing in this build of the title takes it from there
+/// (tested in the game, 14/12: a person or an animal spawned, the player did
+/// not change). The code stays, and the test run ([`crate::mods_prova`])
+/// still presses them; the F10 menu and the small window do not.
+pub const NOT_YET: &[&str] = &["become", "become_original"];
+
+/// Whether mod `i` is one of [`NOT_YET`].
+pub fn not_yet(i: usize) -> bool {
+    MODS.get(i).is_some_and(|m| NOT_YET.contains(&m.key))
+}
+
 /// What the last mod carried out did, for the small window's last line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Told {
@@ -667,9 +680,9 @@ pub fn choice_count(i: usize, picked: &[usize]) -> usize {
         Some(Choices::Texts(t) | Choices::Plain(t)) => t.len(),
         Some(Choices::Numbers(from, to)) => (to - from + 1).max(0) as usize,
         Some(Choices::VehicleClasses) => crate::mods_vehicles::CLASSES.len(),
-        Some(Choices::VehicleModels(by)) => crate::mods_vehicles::of_class(vehicle_class(by, picked)).count(),
+        Some(Choices::VehicleModels(by)) => crate::mods_lista::vehicles_of(vehicle_class(by, picked)).count(),
         Some(Choices::PedClasses) => crate::mods_peds::CLASSES.len(),
-        Some(Choices::PedModels(by)) => crate::mods_peds::of_class(ped_class(by, picked)).count(),
+        Some(Choices::PedModels(by)) => crate::mods_lista::peds_of(ped_class(by, picked)).count(),
         _ => 0,
     }
 }
@@ -706,11 +719,11 @@ pub fn choice_text(i: usize, c: usize, picked: &[usize]) -> String {
             crate::mods_vehicles::CLASSES.get(c).map(|k| text(k.key()).to_owned()).unwrap_or_default()
         }
         Choices::VehicleModels(by) => {
-            crate::mods_vehicles::of_class(vehicle_class(by, picked)).nth(c).map(|v| v.name.to_owned()).unwrap_or_default()
+            crate::mods_lista::vehicles_of(vehicle_class(by, picked)).nth(c).map(|v| v.name.to_owned()).unwrap_or_default()
         }
         Choices::PedClasses => crate::mods_peds::CLASSES.get(c).map(|k| text(k.key()).to_owned()).unwrap_or_default(),
         Choices::PedModels(by) => {
-            crate::mods_peds::of_class(ped_class(by, picked)).nth(c).map(|p| p.name.to_owned()).unwrap_or_default()
+            crate::mods_lista::peds_of(ped_class(by, picked)).nth(c).map(|p| p.name.to_owned()).unwrap_or_default()
         }
         Choices::None => String::new(),
     }
@@ -721,10 +734,18 @@ pub fn choice_text(i: usize, c: usize, picked: &[usize]) -> String {
 pub fn choice_value(i: usize, c: usize, picked: &[usize]) -> u64 {
     match MODS.get(i).map(|m| m.choices) {
         Some(Choices::Numbers(from, _)) => (from + c as i32) as u64,
-        Some(Choices::VehicleModels(by)) => crate::mods_vehicles::of_class(vehicle_class(by, picked)).nth(c).map_or(0, |v| v.key),
-        Some(Choices::PedModels(by)) => crate::mods_peds::of_class(ped_class(by, picked)).nth(c).map_or(0, |p| p.key),
+        Some(Choices::VehicleModels(by)) => crate::mods_lista::vehicles_of(vehicle_class(by, picked)).nth(c).map_or(0, |v| v.key),
+        Some(Choices::PedModels(by)) => crate::mods_lista::peds_of(ped_class(by, picked)).nth(c).map_or(0, |p| p.key),
         _ => c as u64,
     }
+}
+
+/// The value chosen on mod `i`, on one there is: an index kept past the
+/// list's end (a settings file of another list, a class changed elsewhere)
+/// is its last. What the line shows and what A does both take this.
+pub fn choice_at(i: usize, picked: &[usize]) -> usize {
+    let at = picked.get(i).copied().unwrap_or(0);
+    at.min(choice_count(i, picked).saturating_sub(1))
 }
 
 /// After a class was chosen on mod `i`: the models it lists start from the first.
@@ -1108,7 +1129,7 @@ pub fn shown() -> Vec<Shown> {
             kind: d.kind,
             on: m.on[i],
             state: state_of(m, i, on, wired),
-            value: if d.kind == Kind::Pick { choice_text(i, m.picked[i], &m.picked) } else { String::new() },
+            value: if d.kind == Kind::Pick { choice_text(i, choice_at(i, &m.picked), &m.picked) } else { String::new() },
         })
         .collect()
 }
@@ -1145,7 +1166,9 @@ fn press_in(m: &mut Mods, i: usize, on: bool, wired: bool) -> Result<Pressed, St
             if choice_count(i, &m.picked) == 0 {
                 return Err(State::OtherBuild);
             }
-            Order::Pick(i, choice_value(i, m.picked[i], &m.picked))
+            // (The value the menu shows on the line, whatever the index kept:
+            // [`choice_at`] for both.)
+            Order::Pick(i, choice_value(i, choice_at(i, &m.picked), &m.picked))
         }
     };
     m.orders.push(order);
@@ -1192,6 +1215,14 @@ pub fn picked(i: usize) -> usize {
     let mut guard = mods();
     let m = looked(&mut guard);
     m.picked.get(i).copied().unwrap_or(0)
+}
+
+/// What a press of mod `i` would ask for now (a model's key, a number): the
+/// test run says it next to the line the menu shows.
+pub fn chosen_value(i: usize) -> u64 {
+    let mut guard = mods();
+    let m = looked(&mut guard);
+    choice_value(i, choice_at(i, &m.picked), &m.picked)
 }
 
 /// Value `c` chosen on mod `i` (the test run's way to choose).
@@ -1341,11 +1372,11 @@ mod tests {
         }
         for c in crate::mods_vehicles::CLASSES {
             assert!(larp_core::i18n::lookup(c.key()).is_some(), "{} has no text", c.key());
-            assert!(crate::mods_vehicles::of_class(c).count() > 0, "{} is empty", c.key());
+            assert!(crate::mods_lista::vehicles_of(c).count() > 0, "{} is empty", c.key());
         }
         for c in crate::mods_peds::CLASSES {
             assert!(larp_core::i18n::lookup(c.key()).is_some(), "{} has no text", c.key());
-            assert!(crate::mods_peds::of_class(c).count() > 0, "{} is empty", c.key());
+            assert!(crate::mods_lista::peds_of(c).count() > 0, "{} is empty", c.key());
         }
         // A model's list names a mod that chooses its class.
         for m in MODS {
@@ -1378,6 +1409,21 @@ mod tests {
         }
     }
 
+    /// 0.6.15: becoming someone is shown as unavailable (nothing in this
+    /// build takes SET_PLAYER_MODEL from the title's queue); spawning a
+    /// person or an animal, tested in the game, stays.
+    #[test]
+    fn only_becoming_someone_is_unavailable() {
+        for key in NOT_YET {
+            assert!(index_of(key).is_some(), "{key} is no mod");
+        }
+        assert!(not_yet(index_of("become").unwrap()) && not_yet(index_of("become_original").unwrap()));
+        for key in ["spawn_ped", "ped_class", "heal"] {
+            assert!(!not_yet(index_of(key).unwrap()), "{key}");
+        }
+        assert!(!not_yet(MODS.len()));
+    }
+
     #[test]
     fn a_person_is_chosen_by_class_and_given_by_its_key() {
         let mut m = Mods::new(Some(vec![true; MODS.len()]));
@@ -1389,7 +1435,7 @@ mod tests {
             assert_eq!(press_in(&mut m, class, true, true), Ok(Pressed::Chosen));
         }
         assert_eq!(m.picked[turn_into], 0, "another class starts from its first");
-        let gull = crate::mods_peds::of_class(crate::mods_peds::Class::Bird).position(|p| p.name == "crb_gull_herringamerican_m_00").unwrap();
+        let gull = crate::mods_lista::peds_of(crate::mods_peds::Class::Bird).position(|p| p.name == "crb_gull_herringamerican_m_00").unwrap();
         m.picked[turn_into] = gull;
         assert_eq!(choice_text(turn_into, gull, &m.picked), "crb_gull_herringamerican_m_00");
         assert_eq!(press_in(&mut m, turn_into, true, true), Ok(Pressed::Order(Order::Pick(turn_into, 0xF531_FC25_3EC0_DCAA))));
@@ -1400,6 +1446,66 @@ mod tests {
         m.picked[swap] = 3;
         step_in(&mut m, swap_class, true);
         assert_eq!((m.picked[spawn], m.picked[swap], m.picked[spawn_class]), (2, 0, 0));
+    }
+
+    /// The user's 0.6.12 report: A (X on a DualSense, Enter) on a list of
+    /// models has to do the model the line shows, at the first press, with
+    /// no move before it, and one press is one order.
+    #[test]
+    fn a_press_does_the_model_the_line_shows_at_once_and_once() {
+        let mut m = Mods::new(Some(vec![true; MODS.len()]));
+        let class = index_of("ped_class").unwrap();
+        for key in ["become", "spawn_ped"] {
+            let i = index_of(key).unwrap();
+            for c in 0..crate::mods_peds::CLASSES.len() {
+                m.picked[class] = c;
+                let n = choice_count(i, &m.picked);
+                assert!(n > 0, "{key}: class {c} lists nothing");
+                // The first line, never moved to, then every line on the way down.
+                for at in [0, 1, n / 2, n - 1].into_iter().filter(|&at| at < n) {
+                    m.picked[i] = at;
+                    let p = crate::mods_lista::peds_of(crate::mods_peds::CLASSES[c]).nth(at).unwrap();
+                    let line = shown_value(&m, i);
+                    assert_eq!(line, p.name, "{key}: class {c}, line {at}");
+                    m.orders.clear();
+                    assert_eq!(press_in(&mut m, i, true, true), Ok(Pressed::Order(Order::Pick(i, p.key))), "{key}: {line}");
+                    assert_eq!(m.orders, vec![Order::Pick(i, p.key)], "one press, one order");
+                }
+            }
+        }
+        // Right then left come back to the same line and the same model.
+        let i = index_of("become").unwrap();
+        m.picked[class] = 0;
+        m.picked[i] = 0;
+        step_in(&mut m, i, true);
+        step_in(&mut m, i, false);
+        let first = crate::mods_lista::peds_of(crate::mods_peds::CLASSES[0]).next().unwrap();
+        m.orders.clear();
+        assert_eq!(press_in(&mut m, i, true, true), Ok(Pressed::Order(Order::Pick(i, first.key))));
+    }
+
+    /// An index kept past the end of its list (a settings file, another
+    /// class) shows and does the list's last value: never a line that says
+    /// one model and an order for none.
+    #[test]
+    fn an_index_past_the_list_shows_and_does_its_last() {
+        let mut m = Mods::new(Some(vec![true; MODS.len()]));
+        for key in ["become", "spawn_ped", "spawn_model", "hour_pick"] {
+            let i = index_of(key).unwrap();
+            let n = choice_count(i, &m.picked);
+            m.picked[i] = n + 40;
+            assert_eq!(choice_at(i, &m.picked), n - 1);
+            assert_eq!(shown_value(&m, i), choice_text(i, n - 1, &m.picked), "{key}");
+            let value = choice_value(i, n - 1, &m.picked);
+            assert_ne!(value, 0, "{key}");
+            m.orders.clear();
+            assert_eq!(press_in(&mut m, i, true, true), Ok(Pressed::Order(Order::Pick(i, value))), "{key}");
+        }
+    }
+
+    /// What [`shown`] puts on the line of mod `i` (its value).
+    fn shown_value(m: &Mods, i: usize) -> String {
+        choice_text(i, choice_at(i, &m.picked), &m.picked)
     }
 
     #[test]
@@ -1427,7 +1533,7 @@ mod tests {
         assert_eq!(press_in(&mut m, class, true, true), Ok(Pressed::Chosen));
         assert_eq!(m.picked[class], 1);
         assert_eq!(m.picked[model], 0, "another class starts from its first vehicle");
-        let first = crate::mods_vehicles::of_class(crate::mods_vehicles::CLASSES[1]).next().unwrap();
+        let first = crate::mods_lista::vehicles_of(crate::mods_vehicles::CLASSES[1]).next().unwrap();
         assert_eq!(choice_text(model, 0, &m.picked), first.name);
         assert_eq!(choice_value(model, 0, &m.picked), first.key);
         assert_eq!(press_in(&mut m, model, true, true), Ok(Pressed::Order(Order::Pick(model, first.key))));

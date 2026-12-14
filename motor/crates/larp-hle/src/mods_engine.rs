@@ -389,14 +389,21 @@ pub fn start(base: usize, queue: bool, tls_block: fn() -> usize) -> bool {
     true
 }
 
-/// Whether there is something to do now: an order, switches due again, or
-/// a deed that is not done yet and is due its next try.
+/// Whether there is something to do now: an order, switches due again, a
+/// deed that is not done yet and is due its next try, or a job of the
+/// script executor no script ran in time (dropped and said).
 fn wanted() -> bool {
-    if mods::orders_wait() || sized() || becoming() {
+    if mods::orders_wait() || sized() || becoming() || crate::mods_script::overdue() || lists_pending() {
         return true;
     }
     let (on, next) = (mods::any_on(), PENDING_AT.load(Ordering::Relaxed));
     (on || next != 0) && due(now_ms(), on, AGAIN_AT.load(Ordering::Relaxed), next)
+}
+
+/// The menu's lists are still looked at ([`crate::mods_lista`]), with the
+/// command that answers there (else nothing is to be done for them).
+fn lists_pending() -> bool {
+    crate::mods_lista::pending() && crate::natives::handler("IS_MODEL_VALID").is_some() && player_present()
 }
 
 /// [`wanted`] without an order, at `now`: switches are on and due again at
@@ -593,6 +600,13 @@ fn carry_out() {
             }
         }
         pending_steps(base, ped, now);
+        // (The menu's lists lose the models this copy has not, a few hundred a tick.)
+        if ped.is_some() && crate::mods_lista::pending() {
+            crate::mods_lista::look(crate::mods_lista::AT_ONCE, |key| {
+                // SAFETY: as above; the command takes a model's key.
+                unsafe { invoke(base, "IS_MODEL_VALID", &[key]) }.ok().map(|r| r[0] as u8 != 0)
+            });
+        }
         become_step(base, ped, now);
         // (A job no script thread ran in time is dropped and said.)
         crate::mods_script::look_after();
@@ -2832,6 +2846,13 @@ unsafe fn observe(base: usize, ped: Option<usize>, with_natives: bool) {
                     if let Some(s) = one("GET_ENTITY_SPEED", &[me[0], me[1]]) {
                         let _ = write!(line, " speed={:.1}", f32::from_bits(s[0] as u32));
                     }
+                    // (What becoming someone changed, read back from the title.)
+                    if let Some(m) = one("GET_ENTITY_MODEL", &[me[0], me[1]]) {
+                        let _ = write!(line, " model={:#018x}", m[0]);
+                    }
+                    if let Some((count, head)) = model_changes(base) {
+                        let _ = write!(line, " model_changes={count}/{head}");
+                    }
                     if let Some(i) = one("IS_PED_IN_ANY_VEHICLE", &[me[0], me[1], 0, 0, 0]) {
                         let _ = write!(line, " in_vehicle={}", i[0] as u8);
                     }
@@ -2989,6 +3010,13 @@ unsafe fn become_step(base: usize, ped: Option<usize>, now: u64) {
     };
     *BECOMING.lock().unwrap_or_else(|e| e.into_inner()) = keep.then_some(b);
     BECOME_WAITS.store(keep, Ordering::Relaxed);
+}
+
+/// The title's queue of player model changes that `SET_PLAYER_MODEL` adds
+/// to (16 entries at title+0x6D31698; build 1.0.2.1, read in the dump):
+/// how many wait, and the last one written.
+fn model_changes(base: usize) -> Option<(u32, u32)> {
+    Some((peek::<4>(base + 0x06D3_1820)? as u32, peek::<4>(base + 0x06D3_1818)? as u32))
 }
 
 /// Whether the player is someone else now (its model is not its own).
@@ -3160,13 +3188,26 @@ unsafe fn become_job(t: &crate::mods_script::Tick, model: u64, first: u64, asked
                 return Ok(false);
             }
             let player_index = invoke(base, "GET_PLAYER_INDEX", &[])?[0];
+            let before = model_changes(base);
             invoke(base, "SET_PLAYER_MODEL", &[player_index, model, 0])?;
+            println!(
+                "mods           become: SET_PLAYER_MODEL({player_index:#x}, {model:#018x}, 0) on script thread {:#x}; the title's model changes waiting (count/head) {before:?} -> {:?}",
+                t.thread,
+                model_changes(base)
+            );
             invoke(base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[model])?;
+            // (Read back: the player's character as the title has it now.)
+            let now_ref = invoke(base, "PLAYER_PED_ID", &[])?;
+            let reads = invoke(base, "GET_ENTITY_MODEL", &[now_ref[0], now_ref[1]])?[0];
+            if reads != model {
+                println!("mods           become: the title still reads the player's model as {reads:#018x} after it was set to {model:#018x}");
+                return Err("the title did not change the player's model");
+            }
             let own = model == ORIGINAL_MODEL.load(Ordering::Relaxed);
             TRANSFORMED.store(!own, Ordering::Relaxed);
             mods::report("become", true, if own { "back to yourself" } else { "the player is someone else now (do not save)" });
             println!(
-                "mods           become: the player is {model:#018x} now, after {} ms{}",
+                "mods           become: the player is {model:#018x} now (read back from the title), after {} ms{}",
                 t.now.saturating_sub(when),
                 if own { " (its own again)" } else { "; do not save until it is itself again (Mods extremos: back to yourself)" }
             );

@@ -85,6 +85,29 @@ pub enum Step {
     AllOff,
     /// How the player's size is made from now on (`tamanho:eixos` / `osso` / `ambos`).
     SizeWay(String),
+    /// The F10 menu open on a mod's line (`menu-em:<mod>`), as the player
+    /// would have moved there.
+    MenuOn(usize),
+    /// The F10 menu's buttons pressed and let go (`menu:<what>`: `f10`,
+    /// `cima`, `baixo`, `esq`, `dir`, `confirma`, `volta`; `dir*3`
+    /// three times), through the menu's own input, as the pads and keys
+    /// give it.
+    Menu(u32, u32),
+}
+
+/// The menu's action of `menu:<what>`.
+fn menu_action(what: &str) -> Option<u32> {
+    use crate::settings as menu;
+    Some(match what {
+        "f10" => menu::TOGGLE,
+        "cima" => menu::UP,
+        "baixo" => menu::DOWN,
+        "esq" => menu::LEFT,
+        "dir" => menu::RIGHT,
+        "confirma" => menu::CONFIRM,
+        "volta" => menu::BACK,
+        _ => return None,
+    })
 }
 
 /// The steps of `text`, each with its text; a step that names no mod, or
@@ -105,6 +128,11 @@ pub fn parse(text: &str) -> (Vec<(String, Step)>, Vec<String>) {
             "foto" => Some(Step::Photo),
             "tudo-off" => Some(Step::AllOff),
             _ if raw.starts_with("espera:") => raw[7..].parse().ok().map(Step::Wait),
+            _ if raw.starts_with("menu-em:") => mods::index_of(&raw[8..]).map(Step::MenuOn),
+            _ if raw.starts_with("menu:") => {
+                let (what, times) = raw[5..].split_once('*').unwrap_or((&raw[5..], "1"));
+                menu_action(what).zip(times.parse().ok().filter(|&n| (1..=50).contains(&n))).map(|(a, n)| Step::Menu(a, n))
+            }
             _ if raw.starts_with("tamanho:") => {
                 matches!(&raw[8..], "eixos" | "osso" | "ambos").then(|| Step::SizeWay(raw[8..].to_owned()))
             }
@@ -140,13 +168,13 @@ fn place_of(i: usize, name: &str) -> Option<(usize, usize, usize)> {
         Choices::VehicleModels(by) => {
             let v = crate::mods_vehicles::VEHICLES.iter().find(|v| v.name == name)?;
             let class = crate::mods_vehicles::CLASSES.iter().position(|c| *c == v.class)?;
-            let at = crate::mods_vehicles::of_class(v.class).position(|w| w.name == name)?;
+            let at = crate::mods_lista::vehicles_of(v.class).position(|w| w.name == name)?;
             Some((mods::index_of(by)?, class, at))
         }
         Choices::PedModels(by) => {
             let p = crate::mods_peds::PEDS.iter().find(|p| p.name == name)?;
             let class = crate::mods_peds::CLASSES.iter().position(|c| *c == p.class)?;
-            let at = crate::mods_peds::of_class(p.class).position(|q| q.name == name)?;
+            let at = crate::mods_lista::peds_of(p.class).position(|q| q.name == name)?;
             Some((mods::index_of(by)?, class, at))
         }
         _ => None,
@@ -226,6 +254,30 @@ fn run(steps: Vec<(String, Step)>) {
                 crate::mods_engine::set_size_way(&way);
                 continue;
             }
+            Step::MenuOn(i) => {
+                let on = crate::settings::point_at_mod(i);
+                println!("mods           prova: menu on {}: {on}; the line chosen: {}", mods::MODS[i].key, said_line());
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            Step::Menu(action, times) => {
+                for _ in 0..times {
+                    // (Pressed, then let go: what a pad gives over two polls.)
+                    crate::settings::input(action, true, 0);
+                    std::thread::sleep(Duration::from_millis(40));
+                    crate::settings::input(0, false, 0);
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                println!("mods           prova: menu {text}: the line chosen now: {}", said_line());
+                if action != crate::settings::CONFIRM {
+                    continue;
+                }
+                std::thread::sleep(gap());
+                mods::give(Order::Observe(natives));
+                photo(folder.as_ref(), n + 1, &text);
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
             Step::AllOff => Ok(Pressed::Chosen).inspect(|_| {
                 let off = mods::all_off();
                 println!("mods           prova: all off ({off} switch(es))");
@@ -259,6 +311,18 @@ fn run(steps: Vec<(String, Step)>) {
     println!("mods           prova: done");
 }
 
+/// The F10 menu's chosen line as the log says it: its label, its value as
+/// drawn, and what a press of it asks for.
+fn said_line() -> String {
+    match crate::settings::chosen_line() {
+        None => "none (the menu is closed)".to_owned(),
+        Some((label, value, Some(i))) if mods::MODS[i].kind == mods::Kind::Pick => {
+            format!("{label} {value} (a press asks for {:#x})", mods::chosen_value(i))
+        }
+        Some((label, value, _)) => format!("{label} {value}"),
+    }
+}
+
 fn photo(folder: Option<&PathBuf>, n: usize, text: &str) {
     if let Some(folder) = folder {
         larp_gpu::photo::request(folder.join(format!("{n:03}-{}.jpg", file_part(text))), None);
@@ -268,6 +332,18 @@ fn photo(folder: Option<&PathBuf>, n: usize, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_s_steps_are_read() {
+        use crate::settings as menu;
+        let (steps, bad) = parse("menu-em:become,menu:dir*3,menu:confirma,menu:f10,menu:nada,menu:dir*0");
+        assert_eq!(bad, ["menu:nada", "menu:dir*0"]);
+        let become_at = mods::index_of("become").unwrap();
+        assert_eq!(
+            steps.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+            [Step::MenuOn(become_at), Step::Menu(menu::RIGHT, 3), Step::Menu(menu::CONFIRM, 1), Step::Menu(menu::TOGGLE, 1)]
+        );
+    }
 
     #[test]
     fn the_default_run_names_only_mods_there_are() {
@@ -298,7 +374,7 @@ mod tests {
         let (by, class, at) = place_of(turn_into, "crb_gull_herringamerican_m_00").unwrap();
         assert_eq!(by, mods::index_of("ped_class").unwrap());
         assert_eq!(crate::mods_peds::CLASSES[class], crate::mods_peds::Class::Bird);
-        assert_eq!(crate::mods_peds::of_class(crate::mods_peds::Class::Bird).nth(at).unwrap().name, "crb_gull_herringamerican_m_00");
+        assert_eq!(crate::mods_lista::peds_of(crate::mods_peds::Class::Bird).nth(at).unwrap().name, "crb_gull_herringamerican_m_00");
         let (steps, bad) = parse(" heal , invincible=on,invincible=off, hour_pick:7, obs+, espera:3, foto, jetpack, heal=maybe, +natives ");
         let steps: Vec<Step> = steps.into_iter().map(|(_, s)| s).collect();
         assert_eq!(

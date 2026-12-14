@@ -364,14 +364,27 @@ pub fn input(keys: &[(u8, u32)], buttons: u32) -> bool {
     true
 }
 
-/// The chosen mod pressed, as the menu's A presses it.
-fn press(w: &mut Window) {
+/// The line the window shows as chosen and its mod (what A and Enter press):
+/// the same list and the same row [`compact`] draws.
+fn chosen(w: &Window) -> Option<(usize, usize)> {
     let favorites = w.favorites.clone().unwrap_or_else(mods::default_favorites);
     let (items, _, _) = list(&favorites, &w.search, &label_of);
     let at = on_mod(&items, w.at);
-    let Some(&Item::Mod(i)) = items.get(at) else { return };
+    match items.get(at) {
+        Some(&Item::Mod(i)) => Some((at, i)),
+        _ => None,
+    }
+}
+
+/// The chosen mod pressed, as the menu's A presses it.
+fn press(w: &mut Window) {
+    let Some((at, i)) = chosen(w) else { return };
     w.at = at;
     let number = mods::last_told().map_or(0, |t| t.number);
+    if mods::not_yet(i) {
+        w.refused = Some((format!("✗ {}: {}", label_of(i), larp_core::i18n::text("mods.status.not_yet")), number));
+        return;
+    }
     match mods::press(i) {
         Err(state) => w.refused = Some((format!("✗ {}: {}", label_of(i), larp_core::i18n::text(state_text(state))), number)),
         Ok(_) => w.refused = None,
@@ -412,12 +425,14 @@ fn compact(w: &Window) -> larp_gpu::menu::Compact {
             Item::Mod(i) => {
                 let m = &shown[i];
                 let value = match (m.kind, m.on) {
+                    _ if mods::not_yet(i) => text("mods.value.not_yet").to_owned(),
                     (Kind::Pick, _) => format!("‹ {} ›", m.value),
                     (Kind::Once, _) => text("mods.value.once").to_owned(),
                     (Kind::Switch, true) => text("menu.choice.on").to_owned(),
                     (Kind::Switch, false) => text("menu.choice.off").to_owned(),
                 };
                 let tone = match m.state {
+                    _ if mods::not_yet(i) => Tone::Fixed,
                     mods::State::Ready => Tone::Now,
                     mods::State::Waiting | mods::State::NoTitle => Tone::Later,
                     mods::State::Off | mods::State::OtherBuild => Tone::Fixed,
@@ -575,6 +590,52 @@ mod tests {
         // Neither a key nor buttons: closed.
         configure(0, 0, 0, 1);
         assert!(!is_open());
+        *window() = None;
+    }
+
+    /// The user's 0.6.12 report: A or Enter presses the line the window
+    /// shows as chosen, as soon as it opens, after a search and after moves.
+    #[test]
+    fn a_or_enter_presses_the_line_shown_as_chosen() {
+        *window() = None;
+        configure(4, 1, 1, 1);
+        assert!(input(&[(0x73, 0)], 0), "F4 opens it");
+        let drawn = |w: &Window| {
+            let favorites = w.favorites.clone().unwrap_or_else(mods::default_favorites);
+            let (items, _, _) = list(&favorites, &w.search, &label_of);
+            match items.get(compact(w).at) {
+                Some(&Item::Mod(i)) => Some(i),
+                _ => None,
+            }
+        };
+        {
+            let guard = window();
+            let w = guard.as_ref().unwrap();
+            assert!(chosen(w).is_some(), "at once: a line is chosen, no move first");
+            assert_eq!(chosen(w).map(|c| c.1), drawn(w));
+        }
+        for c in "become".chars() {
+            assert!(input(&[(c.to_ascii_uppercase() as u8, c as u32)], 0));
+            assert!(input(&[], 0));
+        }
+        for moves in 0..3 {
+            let guard = window();
+            let w = guard.as_ref().unwrap();
+            let (_, i) = chosen(w).expect("a mod matches");
+            assert_eq!(Some(i), drawn(w), "after {moves} move(s) down");
+            assert!(MODS[i].key.contains("become") || fold(&label_of(i)).contains("become"), "{}", MODS[i].key);
+            drop(guard);
+            assert!(input(&[(VK_DOWN, 0)], 0));
+            assert!(input(&[], 0));
+        }
+        // A search shortened keeps a line of the list chosen, the one drawn.
+        assert!(input(&[(VK_BACK, 8)], 0));
+        {
+            let guard = window();
+            let w = guard.as_ref().unwrap();
+            assert_eq!(chosen(w).map(|c| c.1), drawn(w));
+        }
+        configure(0, 0, 0, 1);
         *window() = None;
     }
 

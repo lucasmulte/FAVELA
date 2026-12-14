@@ -52,6 +52,8 @@ const TLS_SCRIPT_THREAD: usize = 0x1478;
 /// for a thread left at 2, "returned").
 const THREAD_STATE: usize = 0x10;
 const RUNNING: u8 = 1;
+/// A script thread's count of `script_call`s under way on it (+1 on entry).
+const THREAD_NESTING: usize = 0x60;
 
 /// A program: its name's hash, the layout's version (111), its code.
 const PROGRAM_NAME: usize = 0x10;
@@ -105,11 +107,16 @@ static LAST_RUN: AtomicU64 = AtomicU64::new(0);
 static RUNS: AtomicU64 = AtomicU64::new(0);
 static PROGRAMS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// While jobs wait: the calls of `script_call` seen at the outermost level,
-/// their returns, and the returns left alone because their script thread
-/// was still running a script (said when a job is dropped unrun).
+/// their returns, and the returns left alone because they named no script
+/// thread (said when a job is dropped unrun).
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static RETURNS: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
+/// What the title's data says at an outermost return was logged.
+static SAID_MARKS: AtomicBool = AtomicBool::new(false);
+/// When the first job that never ran is due to be dropped (0: none); the
+/// mods' tick is woken for it ([`overdue`]).
+static DROP_AT: AtomicU64 = AtomicU64::new(0);
 
 /// The most jobs that wait at once.
 const MOST_JOBS: usize = 32;
@@ -192,6 +199,11 @@ impl Queue {
         failed
     }
 
+    /// When the first job that never ran is due to be dropped.
+    pub fn drop_at(&self) -> Option<u64> {
+        self.entries.iter().filter(|e| !e.ran).map(|e| e.posted + UNRUN_MS).min()
+    }
+
     /// The jobs of `other` after these.
     fn append(&mut self, other: &mut Queue) {
         self.entries.append(&mut other.entries);
@@ -204,12 +216,22 @@ impl Default for Queue {
     }
 }
 
-/// Whether the jobs may run on script thread `thread` right after one of
-/// its calls returned: not while the title's thread-local data still names
-/// it as the script running (an outer call of it is under way: a call made
-/// on it now would write over its stack).
-pub fn may_run_on(thread: usize, running_now: Option<u64>) -> bool {
-    thread > 0x10000 && running_now != Some(thread as u64)
+/// Whether the jobs may run on script thread `thread` right after the
+/// outermost `script_call` made on this thread returned: whenever it is one.
+///
+/// (df2ba58 also asked that the title's thread-local data not name the
+/// thread as the script running, and ran nothing: the V1 run of 2026-12-13
+/// saw 80 635 outermost returns in 20 s and every one named its own thread.
+/// The title runs a thread's script with its interpreter, not through
+/// `script_call`; the calls are made by commands of the script running,
+/// on that same thread, to resume its continuations. `script_call` is made
+/// for that: it pushes its cells over the thread's stack top (+0x90),
+/// counts the nesting (+0x60) and puts the frame (+0x50), the stack top and
+/// the thread-local data back. A call of ours right after one of the
+/// title's returned is one more of the same kind, made where the title
+/// made its own; ScriptHook VI's tick runs there too and asks nothing more.)
+pub fn may_run_on(thread: usize) -> bool {
+    thread > 0x10000
 }
 
 thread_local! {
@@ -306,7 +328,7 @@ pub fn post(name: &'static str, job: Job) -> Result<(), &'static str> {
         BUSY.store(0, Ordering::Relaxed);
     }
     jobs.post(name, job, now_ms())?;
-    WAITING.store(jobs.len(), Ordering::Release);
+    settle(&jobs);
     Ok(())
 }
 
@@ -320,6 +342,19 @@ pub fn waits(name: &str) -> bool {
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).waits(name)
 }
 
+/// What the hook and the mods' tick look at, after the queue changed.
+fn settle(jobs: &Queue) {
+    DROP_AT.store(jobs.drop_at().unwrap_or(0), Ordering::Relaxed);
+    WAITING.store(jobs.len(), Ordering::Release);
+}
+
+/// Whether a job that never ran is due to be dropped (the mods' tick is
+/// woken for it: a job that waits alone wakes nothing else).
+pub fn overdue() -> bool {
+    let at = DROP_AT.load(Ordering::Relaxed);
+    at != 0 && now_ms() >= at
+}
+
 /// Drops the jobs no script thread ran in [`UNRUN_MS`], each said in the
 /// log and to its mod. Called by the mods' own tick and by [`waits`].
 pub fn look_after() {
@@ -329,12 +364,12 @@ pub fn look_after() {
     let gone = {
         let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
         let gone = jobs.expire(now_ms());
-        WAITING.store(jobs.len(), Ordering::Release);
+        settle(&jobs);
         gone
     };
     for (name, waited) in gone {
         println!(
-            "mods           script executor: job {name} dropped, no script thread ran it in {} ms (script_call seen {} time(s) at the outermost while it waited, {} return(s), {} left alone: their script thread was running)",
+            "mods           script executor: job {name} dropped, no script thread ran it in {} ms (script_call seen {} time(s) at the outermost while it waited, {} return(s), {} left alone: they named no script thread)",
             waited,
             SEEN.load(Ordering::Relaxed),
             RETURNS.load(Ordering::Relaxed),
@@ -426,13 +461,31 @@ unsafe extern "C" fn returned(_rax: u64, slot: *mut u64) {
     DEPTH.with(|d| d.set(left));
     if left == 0 && WAITING.load(Ordering::Relaxed) != 0 {
         RETURNS.fetch_add(1, Ordering::Relaxed);
-        let running_now = tls().and_then(|b| peek::<8>(b + TLS_SCRIPT_THREAD));
-        if may_run_on(thread, running_now) {
+        if !SAID_MARKS.swap(true, Ordering::Relaxed) {
+            say_marks(thread);
+        }
+        if may_run_on(thread) {
             run_jobs(thread);
         } else {
             BUSY.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Said once, at the first outermost return while a job waits: what the
+/// title's data says there (the thread, the script running in the
+/// thread-local data, the thread's state and nesting count).
+fn say_marks(thread: usize) {
+    let running = tls().and_then(|b| peek::<8>(b + TLS_SCRIPT_THREAD));
+    let readable = thread > 0x10000;
+    let state = readable.then(|| peek::<1>(thread + THREAD_STATE)).flatten();
+    let nesting = readable.then(|| peek::<4>(thread + THREAD_NESTING)).flatten();
+    println!(
+        "mods           script executor: at an outermost return: script thread {thread:#x}, the running one in the thread's data {}, its state {}, its nesting {} (jobs run here)",
+        running.map_or("unreadable".into(), |r| format!("{r:#x}")),
+        state.map_or("unreadable".into(), |s| s.to_string()),
+        nesting.map_or("unreadable".into(), |n| n.to_string())
+    );
 }
 
 /// The jobs, run on this thread (one thread at a time, at most every
@@ -461,7 +514,7 @@ fn run_jobs(thread: usize) {
     let mut all = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     jobs.append(&mut all);
     *all = jobs;
-    WAITING.store(all.len(), Ordering::Release);
+    settle(&all);
     drop(all);
     INSIDE.with(|i| i.set(false));
     RUNNING_JOBS.store(false, Ordering::Release);
@@ -736,12 +789,28 @@ mod tests {
     }
 
     #[test]
-    fn jobs_run_on_a_thread_only_when_no_call_of_it_is_under_way() {
-        assert!(may_run_on(0x2_0000, None));
-        assert!(may_run_on(0x2_0000, Some(0)));
-        assert!(may_run_on(0x2_0000, Some(0x3_0000)), "another script runs: the case of most calls");
-        assert!(!may_run_on(0x2_0000, Some(0x2_0000)), "an outer call of this thread is under way");
-        assert!(!may_run_on(0, None));
+    fn jobs_run_on_any_script_thread_its_outermost_call_named() {
+        // (The V1 run: every outermost return was made inside a script of
+        // its own thread; df2ba58 left them all alone and ran nothing.)
+        assert!(may_run_on(0x2_0000));
+        assert!(!may_run_on(0));
+        assert!(!may_run_on(0x1_0000));
+    }
+
+    #[test]
+    fn the_tick_is_woken_when_the_first_job_that_never_ran_is_due() {
+        let mut q = Queue::new();
+        assert_eq!(q.drop_at(), None);
+        q.post("become", Box::new(|_| false), 1_000).unwrap();
+        q.post("spawn_ped", Box::new(|_| false), 3_000).unwrap();
+        assert_eq!(q.drop_at(), Some(1_000 + UNRUN_MS));
+        let tick = Tick { base: 0, thread: 0x2_0000, now: 4_000 };
+        assert!(q.run(&tick).is_empty());
+        assert_eq!(q.drop_at(), None, "jobs that ran keep their own times");
+        q.post("become", Box::new(|_| false), 5_000).unwrap();
+        assert_eq!(q.drop_at(), Some(5_000 + UNRUN_MS));
+        assert_eq!(q.expire(5_000 + UNRUN_MS), vec![("become", UNRUN_MS)]);
+        assert_eq!(q.drop_at(), None);
     }
 
     #[test]

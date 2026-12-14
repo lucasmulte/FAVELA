@@ -39,6 +39,7 @@ pub mod modules;
 pub mod mods;
 pub mod mods_engine;
 pub mod mods_janela;
+pub mod mods_lista;
 pub mod mods_peds;
 pub mod mods_prova;
 pub mod mods_script;

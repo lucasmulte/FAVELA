@@ -31,7 +31,7 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, HdrPart, Kind, Mechanic, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use api::{Applies, Changed, RESTART_CODE, Refused, Row, apply_profile, chosen, profile, restart_now, restart_pending, row_of, rows, set, set_text};
-pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PIN, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, graphics_keys, input, is_open};
+pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PIN, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, chosen_line, graphics_keys, input, is_open, point_at_mod};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).

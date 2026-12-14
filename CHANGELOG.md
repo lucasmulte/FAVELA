@@ -4,9 +4,9 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudo
 
 ## 0.6.15
 
-Lançador 0.6.15 + motor **FAVELA-32** (commit 9b3bb2b, código em [`motor/`](motor/)). Quem está na 0.6.14 atualiza com um clique no próprio lançador.
+Lançador 0.6.15 + motor **FAVELA-32** (commit 8f42012, código em [`motor/`](motor/)). Quem está na 0.6.14 atualiza com um clique no próprio lançador.
 
-<!-- MEDICAO --> Desempenho: teste no jogo em andamento (4K com ray tracing, DLSS Qualidade e geração de quadros 2x, numa cópia do save, na RTX do PC de referência). Os números entram aqui quando ele terminar.
+Medido no jogo (4K, RT, DLSS Qualidade, geração de quadros 2x, cópia do save): mesmo tempo da 0.6.14 na mesma sessão (~40,4 ms por quadro; 0.6.14 40,5/40,3, 0.6.15 40,4/40,6). Sem quedas nem erros da placa.
 
 > **O que foi testado onde:** tudo o que roda no jogo foi visto **só no PC de referência do projeto, com uma NVIDIA RTX**. Os portes para **AMD** e o **XeSS da Intel** **não foram testados em nenhuma placa AMD ou Intel de verdade** (não temos nenhuma): passaram só nos testes automáticos, e na NVIDIA eles ficam desligados ou não mudam nada. O XeSS também ainda não rodou no jogo na nossa RTX. Se você tem Radeon ou Arc, mande o registro pelo **Reportar problema**.
 
@@ -70,7 +70,7 @@ Portes do larp-amd (iceboerg00 e colaboradores) e do vodka-rdna (VGLALALA), cada
 Os autores de cada porte estão em [CREDITOS.md](CREDITOS.md).
 
 ### Pendentes conhecidos
-- **Virar animal nos Mods extremos ainda não funciona** (gerar animal funciona).
+- **Mods extremos:** gerar pessoa/animal funciona (testado no jogo); virar personagem ainda não funciona e aparece indisponível.
 - **Halo da geração de quadros** da NVIDIA continua.
 - **AMD e Intel:** os portes desta versão não foram testados em placas AMD e Intel de verdade.
 

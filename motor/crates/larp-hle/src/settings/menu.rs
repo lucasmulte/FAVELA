@@ -484,6 +484,7 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
         return false;
     };
     let pressed = held & !s.menu.held;
+    let was = s.menu.held;
     s.menu.held = held;
     if s.menu.capture.is_some() {
         capture_input(s, pressed, raw);
@@ -519,22 +520,9 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
         }
         return false;
     }
+    let (tab, pick) = (s.menu.tab, on_pick_row(s));
     let now = Instant::now();
-    let mut act = pressed;
-    match s.menu.repeat {
-        _ if pressed & DIRECTIONS != 0 => {
-            let d = pressed & DIRECTIONS;
-            s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
-        }
-        Some((d, _)) if held & d == 0 => s.menu.repeat = None,
-        Some((d, at)) if now >= at => {
-            if repeats(s.menu.tab, d, on_pick_row(s)) {
-                act |= d;
-            }
-            s.menu.repeat = Some((d, now + REPEAT_EVERY));
-        }
-        _ => {}
-    }
+    let act = acts(held, was, &mut s.menu.repeat, now, |d| repeats(tab, d, pick));
     if act != 0 {
         if act_on(s, act) == Next::Restart {
             close(s);
@@ -655,6 +643,30 @@ fn preset_line(s: &State, edit: Option<usize>) -> Line {
 /// act on a new press only (as on the Online and Rede tabs, whose lines do
 /// things); up and down repeat everywhere, and left and
 /// right on a mod's row that chooses a value (`pick`: they only choose).
+/// What one poll of the menu does, from what is `held` now and what `was`:
+/// what was pressed anew (A, B and the rest once a press, however long held),
+/// and a direction held, again after [`REPEAT_AFTER`] then every
+/// [`REPEAT_EVERY`] where `again` lets it.
+fn acts(held: u32, was: u32, repeat: &mut Option<(u32, Instant)>, now: Instant, again: impl Fn(u32) -> bool) -> u32 {
+    let pressed = held & !was;
+    let mut act = pressed;
+    match *repeat {
+        _ if pressed & DIRECTIONS != 0 => {
+            let d = pressed & DIRECTIONS;
+            *repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
+        }
+        Some((d, _)) if held & d == 0 => *repeat = None,
+        Some((d, at)) if now >= at => {
+            if again(d) {
+                act |= d;
+            }
+            *repeat = Some((d, now + REPEAT_EVERY));
+        }
+        _ => {}
+    }
+    act
+}
+
 fn repeats(tab: usize, d: u32, pick: bool) -> bool {
     (!is_mods_tab(tab) && tab != CONTROL_TAB && tab != ONLINE_TAB && tab != REDE_TAB) || d & (UP | DOWN) != 0 || (is_mods_tab(tab) && pick)
 }
@@ -873,6 +885,9 @@ fn act_on_mods(s: &mut State, act: u32) {
         s.menu.favorites = Some(favorites);
         let label = text(&format!("mods.{}.label", crate::mods::MODS[i].key)).to_owned();
         s.menu.note = Some(format(if pinned { "mods.note.pinned" } else { "mods.note.unpinned" }, &[&label]));
+    } else if crate::mods::not_yet(i) && act & (CONFIRM | LEFT | RIGHT) != 0 {
+        // Not in this build yet: nothing chosen, nothing asked for; the line says why.
+        s.menu.note = Some(text("mods.status.not_yet").to_owned());
     } else if window_setting(crate::mods::MODS[i].key).is_some() && act & (CONFIRM | LEFT | RIGHT) != 0 {
         // The small window's own settings: chosen, written and told at once.
         step_window_setting(s, crate::mods::MODS[i].key, act & LEFT == 0, false);
@@ -1214,6 +1229,53 @@ fn control_lines(s: &State) -> Vec<Line> {
     lines
 }
 
+/// FAVELA (13/12, the test run's `menu-em:`): the menu open on mod `i`'s
+/// line, in its tab (its group opened if folded), as the player would leave
+/// it after moving there. False without a menu or a line for it.
+pub fn point_at_mod(i: usize) -> bool {
+    use crate::mods::Row;
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    let Some(def) = crate::mods::MODS.get(i) else { return false };
+    let extreme = def.group.extreme();
+    let tab = if extreme { EXTREME_TAB } else { MODS_TAB };
+    let mut rows = s.menu.mod_rows(extreme);
+    if !rows.contains(&Row::Mod(i)) {
+        let key = def.group.key();
+        if let Some(k) = s.menu.toggled.iter().position(|t| *t == key) {
+            s.menu.toggled.remove(k);
+        } else {
+            s.menu.toggled.push(key);
+        }
+        rows = s.menu.mod_rows(extreme);
+    }
+    let Some(at) = rows.iter().position(|r| *r == Row::Mod(i)) else { return false };
+    s.menu.open = true;
+    s.menu.swallow = None;
+    s.menu.tab = tab;
+    s.menu.cursor[tab] = at;
+    show(s);
+    true
+}
+
+/// FAVELA (13/12, the test run): the line the open menu shows as chosen,
+/// its label and value as drawn, and its mod; none with the menu closed or
+/// off the mods.
+pub fn chosen_line() -> Option<(String, String, Option<usize>)> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    if !s.menu.open || !is_mods_tab(s.menu.tab) {
+        return None;
+    }
+    let (lines, at) = mod_lines(s);
+    let rows = s.menu.mod_rows(s.menu.tab == EXTREME_TAB);
+    let i = match rows.get(at) {
+        Some(&crate::mods::Row::Mod(i)) => Some(i),
+        _ => None,
+    };
+    lines.get(at).map(|l| (l.label.clone(), l.value.clone(), i))
+}
+
 /// The mods as lines of the screen, in the tab's rows (the favourites on
 /// top, then the groups, [`crate::mods::rows`]), and the chosen line.
 fn mod_lines(s: &State) -> (Vec<Line>, usize) {
@@ -1235,6 +1297,18 @@ fn mod_lines(s: &State) -> (Vec<Line>, usize) {
                 seal: String::new(),
                 tone: Tone::Heading,
                 header: true,
+                mark: None,
+            }),
+            // (A mod that does not work in this build yet: shown, greyed, with why, never pressed.)
+            Row::Mod(i) if crate::mods::not_yet(i) => shown.get(i).map(|m| Line {
+                label: text(&format!("mods.{}.label", m.key)).to_owned(),
+                value: text("mods.value.not_yet").to_owned(),
+                choosing: false,
+                about: text(&format!("mods.{}.about", m.key)).to_owned(),
+                status: text("mods.status.not_yet").to_owned(),
+                seal: text(if favorites.contains(&i) { "mods.seal.pinned" } else { "mods.seal.unpinned" }).to_owned(),
+                tone: Tone::Fixed,
+                header: false,
                 mark: None,
             }),
             Row::Mod(i) => shown.get(i).map(|m| Line {
@@ -1815,6 +1889,46 @@ mod tests {
         assert_eq!(super::preset_mark(None), None);
     }
 
+    /// The user's 0.6.12 report: one press of A (X on a DualSense, Enter)
+    /// is one confirm, however long it is held; left and right held go
+    /// through a list's values.
+    #[test]
+    fn a_press_is_one_confirm_and_a_direction_held_goes_on() {
+        use super::CONFIRM;
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let mut repeat = None;
+        let mut was = 0;
+        let mut confirms = 0;
+        // A held for two seconds, polled every 10 ms.
+        for n in 0..200 {
+            let act = super::acts(CONFIRM, was, &mut repeat, ms(n * 10), |_| true);
+            was = CONFIRM;
+            confirms += usize::from(act & CONFIRM != 0);
+        }
+        assert_eq!(confirms, 1, "the first poll, and only it");
+        assert_eq!(super::acts(0, was, &mut repeat, ms(2000), |_| true), 0);
+        assert_eq!(super::acts(CONFIRM, 0, &mut repeat, ms(2010), |_| true), CONFIRM, "pressed again: again");
+        // Right held on a list: once, then again after the wait, then often.
+        let (mut repeat, mut was, mut rights) = (None, 0, Vec::new());
+        for n in 0..100 {
+            let act = super::acts(RIGHT, was, &mut repeat, ms(n * 10), |d| d == RIGHT);
+            was = RIGHT;
+            if act & RIGHT != 0 {
+                rights.push(n * 10);
+            }
+        }
+        assert_eq!(rights[0], 0);
+        assert!(rights[1] >= 350 && rights.len() > 4, "{rights:?}");
+        // A direction the tab does not repeat is once a press.
+        let (mut repeat, mut was, mut n_right) = (None, 0, 0);
+        for n in 0..100 {
+            n_right += usize::from(super::acts(RIGHT, was, &mut repeat, ms(n * 10), |_| false) & RIGHT != 0);
+            was = RIGHT;
+        }
+        assert_eq!(n_right, 1);
+    }
+
     #[test]
     fn the_graphics_keys_are_the_settings_tabs_in_the_menus_order() {
         let keys = super::graphics_keys();
@@ -1891,6 +2005,8 @@ mod tests {
             "mods.group.about",
             "mods.note.done",
             "mods.note.become",
+            "mods.status.not_yet",
+            "mods.value.not_yet",
             "menu.tab.extreme",
         ] {
             assert!(larp_core::i18n::lookup(key).is_some(), "{key} has no text");
