@@ -1182,6 +1182,32 @@ fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
+    // In the heap fed in the card's memory: the bytes go up to it too, as
+    // [`our_write`]'s do (a file or storage read, [`kernel_wrote`], and a
+    // title copy carried out in memory, [`writing`], end here). Port of
+    // larpcity/larp#6653 (aptenstudio), GPL-3.0; `LARP_WATCH_TOLD_FEED=0` leaves them out
+    // as before ([`told_feeds`]).
+    if told_feeds() {
+        crate::heapfeed::layer_wrote(at, len);
+    }
+}
+
+/// Whether [`write_told`] tells the fed graphics heap (`crate::heapfeed`)
+/// of the bytes written: on unless `LARP_WATCH_TOLD_FEED` says off. Before,
+/// a file or storage read, or a title copy carried out in memory, into the
+/// fed heap opened its guarded pages and told no one there, and the card
+/// buffer kept the old bytes. Read once.
+fn told_feeds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_WATCH_TOLD_FEED").is_none() || larp_core::switch::on("LARP_WATCH_TOLD_FEED");
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            "fed graphics heap: file, storage and in-memory title writes go up to it (LARP_WATCH_TOLD_FEED)"
+        );
+        on
+    })
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +

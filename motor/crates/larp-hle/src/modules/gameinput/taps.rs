@@ -53,11 +53,14 @@ impl Taps {
         let (mut press, mut lift) = (0u16, 0u16);
         for (i, (unread, expires)) in self.unread.iter_mut().zip(&mut self.expires).enumerate() {
             let bit = 1u16 << i;
+            // (expired first: a new press after a stall of the poll must not bring back the
+            // presses that waited past KEEP; skuza-oss/vodka v0.7.1 0585b408)
+            if *unread != 0 && now >= *expires {
+                *unread = 0;
+            }
             if rising & bit != 0 {
                 *unread = (*unread + 1).min(MOST);
                 *expires = now.saturating_add(KEEP);
-            } else if *unread != 0 && now >= *expires {
-                *unread = 0;
             }
             if *unread != 0 {
                 // The title last saw it down: the next press needs an up first.
@@ -163,6 +166,18 @@ mod tests {
         t.poll(rest, true, 960_000);
         assert_eq!(t.poll(rest, true, 1_890_000), jump);
         assert_eq!(read(&mut t, rest, 1_910), rest);
+    }
+
+    /// skuza-oss/vodka v0.7.1 (0585b408): the presses that waited past KEEP are gone before a
+    /// new press is counted, whatever stalled the poll.
+    #[test]
+    fn a_new_press_after_a_poll_stall_does_not_revive_expired_taps() {
+        let mut taps = Taps::default();
+        taps.poll(pad(A), true, 0);
+        taps.poll(pad(0), true, 8_000);
+        assert_eq!(read(&mut taps, pad(A), 1200), pad(A));
+        assert_eq!(read(&mut taps, pad(0), 1216), pad(0));
+        assert_eq!(read(&mut taps, pad(0), 1232), pad(0));
     }
 
     #[test]

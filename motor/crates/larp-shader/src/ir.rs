@@ -1220,10 +1220,7 @@ thread_local! {
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::with_translation_setting(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -2720,3 +2717,18 @@ fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> 
 
 #[cfg(test)]
 mod tests;
+
+// Adapted from hodenbaer's VODKA #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::{gone_on, with_gone};
+    use std::panic::{catch_unwind, panic_any};
+
+    #[test]
+    fn a_panicking_translation_does_not_leave_gone_on() {
+        assert!(!gone_on());
+        let failed = catch_unwind(|| with_gone(true, || panic_any(gone_on()))).unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&true));
+        assert!(!gone_on());
+    }
+}

@@ -35,7 +35,14 @@
 //!   is not loaded; `LARP_DLSS_INT8_FG=1`/`0` overrides that (vodka's rule).
 //!
 //! An RTX 50 (or newer) has NVIDIA's own multi frame generation: both stay
-//! off there. Every file is checked against its SHA-256 before anything is
+//! off there, and on any other card outside an extra's stated support,
+//! unless `LARP_EXTRAS_ANY_GPU=1`: the launcher sets it only after the
+//! player confirmed, in its own dialog, that they want to try an extra on a
+//! card its author does not support (FAVELA 14/12, the user's request: an
+//! RTX 5090 Laptop). Then an NVIDIA card of any generation gets what was
+//! asked, said under `larp_gpu::host` ("extras: <name> on a card outside
+//! its support, by the player's choice"); a card that is not NVIDIA never
+//! does. Every file is checked against its SHA-256 before anything is
 //! loaded; a missing or changed file, or a load that fails, leaves the
 //! official DLSS (and the frame generation the run picks without them, DLSS
 //! or FSR) as they are, said on an `extras` line of the log.
@@ -194,6 +201,9 @@ struct Asked {
     unlocker: Option<PathBuf>,
     /// `LARP_DLSS_INT8_FG`: `Some(true/false)` overrides who generates.
     int8_fg: Option<bool>,
+    /// `LARP_EXTRAS_ANY_GPU=1`: the player confirmed, in the launcher, an
+    /// extra on an NVIDIA card outside its stated support.
+    any_gpu: bool,
 }
 
 impl Asked {
@@ -212,7 +222,14 @@ impl Asked {
             Ok("0") => Some(false),
             _ => None,
         };
-        Asked { int8, int8_dir: var("LARP_DLSS_INT8_DIR").map(PathBuf::from), unlocker: var("LARP_MFG_UNLOCKER").map(PathBuf::from), int8_fg }
+        let any_gpu = matches!(std::env::var("LARP_EXTRAS_ANY_GPU").as_deref().map(str::trim), Ok("1"));
+        Asked {
+            int8,
+            int8_dir: var("LARP_DLSS_INT8_DIR").map(PathBuf::from),
+            unlocker: var("LARP_MFG_UNLOCKER").map(PathBuf::from),
+            int8_fg,
+            any_gpu,
+        }
     }
 
     fn any(&self) -> bool {
@@ -227,7 +244,7 @@ struct Plan {
     /// or why not (`None`: not asked).
     int8: Option<Result<Int8, String>>,
     /// The unlocker, or why not (`None`: not asked).
-    unlocker: Option<Result<PathBuf, String>>,
+    unlocker: Option<Result<Unlocker, String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,38 +253,65 @@ struct Int8 {
     sr_mode: &'static str,
     rr_mode: &'static str,
     fg: bool,
+    /// On a card outside its stated support, by the player's choice
+    /// (`LARP_EXTRAS_ANY_GPU=1`).
+    outside: bool,
 }
 
-const ON_RTX50: &str = "this card has NVIDIA's own multi frame generation; the official DLSS is used";
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unlocker {
+    path: PathBuf,
+    /// As [`Int8::outside`].
+    outside: bool,
+}
 
-fn plan(asked: &Asked, g: Generation) -> Plan {
+const ON_RTX50: &str = "this card has NVIDIA's own multi frame generation; the official DLSS is used (the launcher can \
+                        turn it on anyway after the player confirms: LARP_EXTRAS_ANY_GPU=1)";
+
+/// Whether an extra runs on generation `g` (of an NVIDIA card or not):
+/// `Ok(false)` on the cards it is `made_for`, `Ok(true)` on another NVIDIA
+/// card the player chose it for (`any_gpu`), else why not.
+fn card_allows(made_for: bool, g: Generation, nvidia: bool, any_gpu: bool, only: &str) -> Result<bool, String> {
+    if made_for {
+        return Ok(false);
+    }
+    if any_gpu && nvidia {
+        return Ok(true);
+    }
+    if !nvidia {
+        return Err(format!("{only}, and this card is not NVIDIA's (LARP_EXTRAS_ANY_GPU does not change that)"));
+    }
+    if g == Generation::Rtx50OrNewer {
+        return Err(ON_RTX50.to_owned());
+    }
+    Err(format!("{only}, this card is {} (LARP_EXTRAS_ANY_GPU=1 after the player confirms)", g.name()))
+}
+
+fn plan(asked: &Asked, g: Generation, nvidia: bool) -> Plan {
     let int8 = asked.int8.as_ref().map(|wanted| {
         let (sr_mode, rr_mode) = wanted.clone().map_err(|text| format!("LARP_DLSS_INT8={text:?} is not a mode"))?;
-        if g == Generation::Rtx50OrNewer {
-            return Err(ON_RTX50.to_owned());
-        }
-        if !int8_for(g) {
-            return Err(format!("only for RTX 20 and 30, this card is {}", g.name()));
-        }
+        let outside = card_allows(int8_for(g), g, nvidia, asked.any_gpu, "only for RTX 20 and 30")?;
         let dir = asked.int8_dir.clone().ok_or_else(|| "LARP_DLSS_INT8_DIR names no folder".to_owned())?;
         // vodka: with the unlocker asked too, the package generates the frames (the two crash together).
         let fg = asked.int8_fg.unwrap_or(asked.unlocker.is_some());
-        Ok(Int8 { dir, sr_mode, rr_mode, fg })
+        Ok(Int8 { dir, sr_mode, rr_mode, fg, outside })
     });
     let int8_generates = matches!(&int8, Some(Ok(Int8 { fg: true, .. })));
     let unlocker = asked.unlocker.as_ref().map(|path| {
-        if g == Generation::Rtx50OrNewer {
-            return Err(ON_RTX50.to_owned());
-        }
-        if !unlocker_for(g) {
-            return Err(format!("only for RTX 20, 30 and 40, this card is {}", g.name()));
-        }
+        let outside = card_allows(unlocker_for(g), g, nvidia, asked.any_gpu, "only for RTX 20, 30 and 40")?;
         if int8_generates {
             return Err("the DLSS INT8 Accelerator generates the frames (the two crash together; LARP_DLSS_INT8_FG)".to_owned());
         }
-        Ok(path.clone())
+        Ok(Unlocker { path: path.clone(), outside })
     });
     Plan { int8, unlocker }
+}
+
+/// The proof line of an extra tried on a card outside its stated support
+/// (`larp_gpu::host`, which the product's log filter shows).
+fn say_outside(name: &str, card_text: &str) {
+    println!("extras         {name} on a card outside its support, by the player's choice; {card_text}");
+    tracing::info!(target: "larp_gpu::host", "extras: {name} on a card outside its support, by the player's choice; {card_text}");
 }
 
 /// Loads what was asked, once, before the host device is made (and before
@@ -285,7 +329,14 @@ pub(crate) fn load() {
             || "the card is not named by the system".to_owned(),
             |(vendor, device, name)| format!("{name} (vendor {vendor:#06x}, device {device:#06x}), {}", g.name()),
         );
-        let plan = plan(&asked, g);
+        let nvidia = card.as_ref().is_some_and(|(vendor, _, _)| *vendor == 0x10de);
+        let plan = plan(&asked, g, nvidia);
+        if let Some(Ok(Int8 { outside: true, .. })) = &plan.int8 {
+            say_outside("DLSS INT8 Accelerator", &card_text);
+        }
+        if let Some(Ok(Unlocker { outside: true, .. })) = &plan.unlocker {
+            say_outside("MFG-Unlocker", &card_text);
+        }
         match plan.int8 {
             None => {}
             Some(Err(why)) => say(&format!("DLSS INT8 Accelerator not used: {why}; {card_text}")),
@@ -305,7 +356,7 @@ pub(crate) fn load() {
         match plan.unlocker {
             None => {}
             Some(Err(why)) => say(&format!("MFG-Unlocker not used: {why}; {card_text}")),
-            Some(Ok(path)) => match load_unlocker(&path) {
+            Some(Ok(unlocker)) => match load_unlocker(&unlocker.path) {
                 Ok(()) => {
                     UNLOCKER_LOADED.store(true, Relaxed);
                     say(&format!(
@@ -325,7 +376,7 @@ pub(crate) fn load() {
 /// The proof line: in the log's summary (stdout) and through tracing.
 fn say(line: &str) {
     println!("extras         {line}");
-    tracing::info!("extras: {line}");
+    tracing::info!(target: "larp_gpu::host", "extras: {line}");
 }
 
 fn load_int8(int8: &Int8) -> Result<(), String> {
@@ -541,7 +592,12 @@ mod tests {
             int8_dir: Some(PathBuf::from(r"C:\x\extras\dlss-int8")),
             unlocker: unlocker.then(|| PathBuf::from(r"C:\x\extras\mfg-unlocker\MFGUnlocker.dll")),
             int8_fg: fg,
+            any_gpu: false,
         }
+    }
+
+    fn unlocker_ok() -> Unlocker {
+        Unlocker { path: PathBuf::from(r"C:\x\extras\mfg-unlocker\MFGUnlocker.dll"), outside: false }
     }
 
     #[test]
@@ -591,38 +647,102 @@ mod tests {
 
     #[test]
     fn on_an_rtx_50_both_stay_off() {
-        let p = plan(&asked(Some("auto-precision"), true, None), Generation::Rtx50OrNewer);
+        let p = plan(&asked(Some("auto-precision"), true, None), Generation::Rtx50OrNewer, true);
         assert_eq!(p.int8, Some(Err(ON_RTX50.to_owned())));
         assert_eq!(p.unlocker, Some(Err(ON_RTX50.to_owned())));
     }
 
     #[test]
-    fn on_an_rtx_40_only_the_unlocker() {
-        let p = plan(&asked(Some("auto-precision"), true, None), Generation::Rtx40);
+    fn the_players_choice_lets_each_run_on_any_nvidia_card_outside_its_support() {
+        let mut a = asked(Some("auto-precision"), false, None);
+        a.any_gpu = true;
+        // An RTX 5090 Laptop (the user's card): the INT8 package alone.
+        let p = plan(&a, Generation::Rtx50OrNewer, true);
+        assert!(matches!(p.int8, Some(Ok(Int8 { outside: true, fg: false, sr_mode: "Auto-INT8", .. }))), "{p:?}");
+        // The unlocker alone on an RTX 50 and on a GTX (NVIDIA, no tensor cores).
+        let mut a = asked(None, true, None);
+        a.any_gpu = true;
+        for g in [Generation::Rtx50OrNewer, Generation::Other] {
+            let p = plan(&a, g, true);
+            assert_eq!(p.unlocker, Some(Ok(Unlocker { outside: true, ..unlocker_ok() })), "{g:?}");
+        }
+        // Both on an RTX 50: vodka's rule still holds, the package generates and the unlocker waits.
+        let mut a = asked(Some("auto-performance"), true, None);
+        a.any_gpu = true;
+        let p = plan(&a, Generation::Rtx50OrNewer, true);
+        assert!(matches!(p.int8, Some(Ok(Int8 { outside: true, fg: true, .. }))), "{p:?}");
+        assert!(matches!(p.unlocker, Some(Err(ref why)) if why.contains("crash together")), "{p:?}");
+        // On their own cards nothing is outside, the choice or not.
+        let p = plan(&a, Generation::Rtx30, true);
+        assert!(matches!(p.int8, Some(Ok(Int8 { outside: false, .. }))), "{p:?}");
+        let mut a = asked(None, true, None);
+        a.any_gpu = true;
+        assert_eq!(plan(&a, Generation::Rtx40, true).unlocker, Some(Ok(unlocker_ok())));
+    }
+
+    #[test]
+    fn a_card_that_is_not_nvidia_never_gets_them_even_by_choice() {
+        let mut a = asked(Some("auto-precision"), true, Some(false));
+        a.any_gpu = true;
+        let p = plan(&a, Generation::Other, false);
+        assert!(matches!(p.int8, Some(Err(ref why)) if why.contains("not NVIDIA's")), "{p:?}");
+        assert!(matches!(p.unlocker, Some(Err(ref why)) if why.contains("not NVIDIA's")), "{p:?}");
+    }
+
+    #[test]
+    fn without_the_choice_the_default_is_unchanged() {
+        let a = asked(Some("auto-precision"), true, Some(false));
+        assert!(!a.any_gpu);
+        let p = plan(&a, Generation::Other, true);
         assert!(matches!(p.int8, Some(Err(ref why)) if why.contains("only for RTX 20 and 30")), "{p:?}");
-        assert_eq!(p.unlocker, Some(Ok(PathBuf::from(r"C:\x\extras\mfg-unlocker\MFGUnlocker.dll"))));
+        assert!(matches!(p.unlocker, Some(Err(ref why)) if why.contains("only for RTX 20, 30 and 40")), "{p:?}");
+        let p = plan(&a, Generation::Rtx40, true);
+        assert!(matches!(p.int8, Some(Err(_))) && p.unlocker == Some(Ok(unlocker_ok())), "{p:?}");
+    }
+
+    #[test]
+    fn the_choice_is_read_only_as_exactly_one() {
+        for (value, any) in [(Some("1"), true), (Some(" 1 "), true), (Some("0"), false), (Some("yes"), false), (None, false)] {
+            // SAFETY: tests run with --test-threads=1 in this project, and nothing else reads this variable.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var("LARP_EXTRAS_ANY_GPU", v),
+                    None => std::env::remove_var("LARP_EXTRAS_ANY_GPU"),
+                }
+            }
+            assert_eq!(Asked::from_env().any_gpu, any, "{value:?}");
+        }
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("LARP_EXTRAS_ANY_GPU") };
+    }
+
+    #[test]
+    fn on_an_rtx_40_only_the_unlocker() {
+        let p = plan(&asked(Some("auto-precision"), true, None), Generation::Rtx40, true);
+        assert!(matches!(p.int8, Some(Err(ref why)) if why.contains("only for RTX 20 and 30")), "{p:?}");
+        assert_eq!(p.unlocker, Some(Ok(unlocker_ok())));
     }
 
     #[test]
     fn on_an_rtx_30_with_both_the_int8_package_generates_and_the_unlocker_waits() {
-        let p = plan(&asked(Some("auto-performance"), true, None), Generation::Rtx30);
+        let p = plan(&asked(Some("auto-performance"), true, None), Generation::Rtx30, true);
         assert!(matches!(p.int8, Some(Ok(Int8 { fg: true, sr_mode: "Auto-PERF", rr_mode: "Performance", .. }))), "{p:?}");
         assert!(matches!(p.unlocker, Some(Err(ref why)) if why.contains("crash together")), "{p:?}");
-        let p = plan(&asked(Some("auto-performance"), true, Some(false)), Generation::Rtx20);
+        let p = plan(&asked(Some("auto-performance"), true, Some(false)), Generation::Rtx20, true);
         assert!(matches!(p.int8, Some(Ok(Int8 { fg: false, .. }))) && matches!(p.unlocker, Some(Ok(_))), "LARP_DLSS_INT8_FG=0: {p:?}");
     }
 
     #[test]
     fn alone_each_runs_on_its_cards_and_nothing_elsewhere() {
-        let p = plan(&asked(Some("auto-precision"), false, None), Generation::Rtx20);
+        let p = plan(&asked(Some("auto-precision"), false, None), Generation::Rtx20, true);
         assert!(matches!(p.int8, Some(Ok(Int8 { fg: false, .. }))) && p.unlocker.is_none(), "{p:?}");
-        let p = plan(&asked(None, true, None), Generation::Rtx30);
+        let p = plan(&asked(None, true, None), Generation::Rtx30, true);
         assert!(p.int8.is_none() && matches!(p.unlocker, Some(Ok(_))), "{p:?}");
-        let p = plan(&asked(Some("auto-precision"), true, None), Generation::Other);
+        let p = plan(&asked(Some("auto-precision"), true, None), Generation::Other, false);
         assert!(matches!(p.int8, Some(Err(_))) && matches!(p.unlocker, Some(Err(_))), "{p:?}");
-        let p = plan(&asked(Some("off"), false, None), Generation::Rtx30);
+        let p = plan(&asked(Some("off"), false, None), Generation::Rtx30, true);
         assert!(p.int8.is_none() && p.unlocker.is_none());
-        let p = plan(&asked(Some("turbo"), false, None), Generation::Rtx30);
+        let p = plan(&asked(Some("turbo"), false, None), Generation::Rtx30, true);
         assert!(matches!(p.int8, Some(Err(ref why)) if why.contains("not a mode")), "{p:?}");
     }
 

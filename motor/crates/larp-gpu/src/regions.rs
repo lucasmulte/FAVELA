@@ -511,10 +511,11 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 }
 
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
-/// creation that failed). False if none was taken there.
-pub(crate) fn untake(start: usize) -> bool {
+/// creation that failed). Returns the exclusive end of the released range;
+/// None if none was taken there.
+pub(crate) fn untake(start: usize) -> Option<usize> {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
-    let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
+    let Some(&(end, Owner::Taken)) = owned.get(&start) else { return None };
     owned.remove(&start);
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
     let left = TAKEN_NOW[0].fetch_sub(1, Relaxed) - 1;
@@ -523,7 +524,7 @@ pub(crate) fn untake(start: usize) -> bool {
     if left == 0 {
         ANY_TAKEN.store(false, Release);
     }
-    true
+    Some(end)
 }
 
 /// Taken buffers now and their bytes.
@@ -1429,7 +1430,7 @@ mod tests {
         assert!(ANY_TAKEN.load(Acquire));
         assert!(in_taken(base, 0x1000));
         assert!(touches_taken(base + 0x800, 0x1000));
-        assert!(untake(base));
+        assert_eq!(untake(base), Some(base + 0x1000));
         assert!(!in_taken(base, 0x1000));
         assert!(!touches_taken(base, 0x1000));
         if TAKEN_NOW[0].load(Relaxed) == 0 {

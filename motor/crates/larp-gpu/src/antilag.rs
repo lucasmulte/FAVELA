@@ -303,6 +303,10 @@ pub enum Latency {
     None = 0,
     Reflex = 1,
     AntiLag2 = 2,
+    /// FAVELA (14/12): Intel's Xe Low Latency, only with XeSS-FG's swap
+    /// chain (`crate::xefg`), which needs it; off Intel cards XeLL alone is
+    /// not offered by Intel's library.
+    XeLL = 3,
 }
 
 /// PCI vendor ids.
@@ -321,6 +325,13 @@ pub fn choose(vendor: Option<u32>, reflex: bool, anti_lag: bool) -> Latency {
         (true, true) if vendor == Some(AMD) => Latency::AntiLag2,
         (true, true) => Latency::Reflex,
     }
+}
+
+/// FAVELA (14/12): the low latency mode that runs with XeSS-FG's swap chain
+/// presenting or not (`xefg`): with it XeLL alone, Reflex and Anti-Lag 2
+/// off whatever is asked; without it [`choose`]'s.
+pub fn latency_with_xefg(xefg: bool, chosen: Latency) -> Latency {
+    if xefg { Latency::XeLL } else { chosen }
 }
 
 /// The host card's vendor, asked once.
@@ -374,9 +385,10 @@ pub(crate) fn reflex_gives_way() -> bool {
     WANTED.load(Relaxed) && crate::reflex::asked() && !failed() && arbitrate() == Latency::AntiLag2
 }
 
-/// Whether Anti-Lag 2 is asked for and not given way to Reflex.
+/// Whether Anti-Lag 2 is asked for and not given way to Reflex (FAVELA: nor
+/// to XeLL, while XeSS-FG's swap chain presents).
 fn runs() -> bool {
-    WANTED.load(Relaxed) && arbitrate() == Latency::AntiLag2
+    WANTED.load(Relaxed) && latency_with_xefg(crate::xefg::live(), arbitrate()) == Latency::AntiLag2
 }
 
 /// What is asked for: on or off (off at the start), and the frame rate
@@ -408,6 +420,9 @@ pub fn status() -> String {
     // (not there is said first: Reflex asked for too does not hide it)
     if let Some(Err(why)) = SDK.get() {
         return larp_core::i18n::format("status.not_there", &[why]);
+    }
+    if crate::xefg::live() {
+        return larp_core::i18n::text("status.latency_gives_way_xell").to_owned();
     }
     if !runs() {
         return larp_core::i18n::text("status.anti_lag_gives_way").to_owned();
@@ -665,5 +680,24 @@ mod tests {
         let failed = true;
         assert_eq!(choose(Some(AMD), true, true && !failed), Reflex);
         assert_eq!(choose(Some(AMD), false, true && !failed), None);
+    }
+
+    /// FAVELA (14/12): while XeSS-FG's swap chain presents, XeLL alone runs,
+    /// whatever Reflex and Anti-Lag 2 ask, on any card (Intel's 0x8086
+    /// included); without it the choice is as before.
+    #[test]
+    fn xell_alone_while_xess_fg_presents() {
+        use super::Latency::{AntiLag2, None, Reflex, XeLL};
+        const INTEL: u32 = 0x8086;
+        for vendor in [Some(NVIDIA), Some(AMD), Some(INTEL), Option::None] {
+            for (reflex, anti_lag) in [(false, false), (true, false), (false, true), (true, true)] {
+                let chosen = choose(vendor, reflex, anti_lag);
+                assert_eq!(latency_with_xefg(true, chosen), XeLL, "{vendor:?} {reflex} {anti_lag}");
+                assert_eq!(latency_with_xefg(false, chosen), chosen);
+            }
+        }
+        assert_eq!(latency_with_xefg(false, choose(Some(AMD), true, true)), AntiLag2);
+        assert_eq!(latency_with_xefg(false, choose(Some(INTEL), true, false)), Reflex);
+        assert_eq!(latency_with_xefg(false, choose(Some(INTEL), false, false)), None);
     }
 }

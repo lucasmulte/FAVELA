@@ -317,6 +317,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV heap handle is globally coherent (`Lower`: a compute program that hands data
+    /// between its threads through views across group barriers, `LARP_COHERENT_VIEWS`).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -422,6 +425,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -440,11 +444,14 @@ impl Shader {
     /// their console wave's number behind a group barrier of `mode` in the entry block.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
-        // (group memory of the program's own: only with a dword reserved past it for the count)
+        // (group memory of the program's own: in a group of several console waves only with a
+        // dword reserved past it for the count; in a group of one console wave, which is one
+        // host wave once paired, as it is (VODKA v0.7.1, LarpCity #6131))
         let own = self.pair_slot.is_some() && self.lds_dwords > 0;
+        let none = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && (own && g > 64 || self.lds_dwords == 0 && self.lds.is_none()) => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (own && g > 64 || g == 64 || none) => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave"),
         };
         let counter = if group > 64 {
             let slot = match self.pair_slot {
@@ -817,6 +824,9 @@ impl Shader {
         } else {
             props.0
         };
+        // a UAV (bit 12) of a program of coherent views: globally coherent (bit 14;
+        // larp-amd #1119, `LARP_COHERENT_VIEWS`)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         self.annotate(block, h, props0, props.1)
     }
 

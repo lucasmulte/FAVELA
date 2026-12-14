@@ -349,6 +349,27 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    let target = host.rtv(0, Some(back), None);
+    record_to(host, list, target, size, format, plane, viewed, blend, aspect_viewport(size))
+}
+
+/// As [`record`], into a render target view the caller made of the back buffer and with the
+/// caller's viewport: for AMD's swap chain's present callback (`crate::fsrfg`,
+/// `LARP_FSR_FG_PROXY`), which runs on another thread's list and must not share the host's
+/// views, and draws with the viewport of the frame it was prepared for. Port of
+/// iceboerg00/larp-amd 72e34e07 and a4d98c24 (GPL-3.0-or-later).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_to(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    viewport: Option<D3D12_VIEWPORT>,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -362,7 +383,6 @@ pub(crate) fn record(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -384,7 +404,7 @@ pub(crate) fn record(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
+        let vp = viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -392,7 +412,7 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if !blend && aspect_viewport(size).is_some() {
+        if !blend && viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);

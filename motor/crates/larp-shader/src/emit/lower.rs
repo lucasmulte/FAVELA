@@ -61,6 +61,15 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    /// A split console wave synchronizes its two halves in a loop with per-lane exits.
+    /// This belongs to this attempt only. A later form can eliminate the loop.
+    /// (VODKA v0.7.1 0585b408, from LarpCity #6131.)
+    pub loop_barriers: bool,
+    /// A split console wave executes multiple returning LDS counter atomics
+    /// (`ds_add_rtn_u32`, `ds_sub_rtn_u32`), where the two 32-lane host waves
+    /// can interleave in different orders across counters instead of preserving
+    /// single-wave lane order. (VODKA v0.7.1 0585b408.)
+    pub split_lds_atomics: bool,
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
@@ -990,6 +999,23 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
         regions.push((d, seen));
     }
     Some(regions)
+}
+
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit. (VODKA v0.7.1 0585b408, from LarpCity #6131.)
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
 }
 
 /// Per IR block: it ends in a per-lane branch that is reached again from itself by way of
@@ -2308,6 +2334,66 @@ pub fn host_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`): the Intel rules
+/// of the AMD/Intel ports (`LARP_NO_LIVE_QUADS`'s default), no other card affected.
+pub fn set_host_intel(on: bool) {
+    HOST_IS_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is Intel (`set_host_intel`).
+pub fn host_intel() -> bool {
+    HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What `LARP_COHERENT_VIEWS` asks: `1`/`on` on, `0`/`off` off, unset (or a word not understood)
+/// by the host.
+fn parse_coherent_views(value: Option<&str>) -> Option<bool> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => Some(true),
+        Some("0" | "off" | "false") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether compute programs that hand data between their threads through views across group
+/// barriers get every UAV globally coherent (`LARP_COHERENT_VIEWS`; port of iceboerg00/larp-amd
+/// `df507746`, `470523ce` and `3c1bfa59`, larp-amd #1119, there "ported from
+/// blueoutpost/CNF-Larp-linux-amd", GPL-3.0-or-later; adapted on 2026-12-14 for FAVELA). Unset,
+/// on for an AMD host only: an RDNA WGP runs a group on two CUs with separate vector caches, and a
+/// read after the barrier could see stale bytes the other CU rewrote (deformed NPC mouths in
+/// `0aa7934094794dbf`). NVIDIA's SM has no such split and would pay for coherent UAVs for nothing,
+/// so it (and Intel) stays off until an A/B says the cost is nil. The variable is read once; the
+/// host at each call (it is told when the device is made).
+pub fn coherent_views() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| parse_coherent_views(std::env::var("LARP_COHERENT_VIEWS").ok().as_deref()))
+        .unwrap_or_else(host_amd)
+}
+
+#[cfg(test)]
+mod coherent_views_tests {
+    use super::parse_coherent_views;
+
+    /// Unset is by the host (on for AMD only, `coherent_views`); set, it forces on any host.
+    #[test]
+    fn coherent_views_by_vendor_unless_set() {
+        let on = |value: Option<&str>, amd: bool| parse_coherent_views(value).unwrap_or(amd);
+        for unset in [None, Some(""), Some("auto"), Some("junk")] {
+            assert!(on(unset, true), "{unset:?}: AMD on by default");
+            assert!(!on(unset, false), "{unset:?}: NVIDIA and Intel off by default");
+        }
+        for yes in ["1", "on", " ON ", "true"] {
+            assert!(on(Some(yes), false) && on(Some(yes), true), "{yes:?}");
+        }
+        for no in ["0", "off", "false"] {
+            assert!(!on(Some(no), false) && !on(Some(no), true), "{no:?}");
+        }
+    }
+}
+
 /// Tells the translator whether the host GPU reports `Native16BitShaderOpsSupported`
 /// (`D3D12_OPTIONS4`), enabling SM 6.2 native `half` FP16 shader codegen.
 pub fn set_host_native_fp16(supported: bool) {
@@ -2758,10 +2844,7 @@ thread_local! {
 /// no wave operation and no exchange between the two host waves for those. Exact; asked for
 /// per program (`super::by_hash`), so that every other program's translation stays as it is.
 pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
-    let was = MADE.replace(true);
-    let r = f();
-    MADE.set(was);
-    r
+    crate::with_translation_setting(&MADE, true, f)
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -2775,10 +2858,7 @@ pub(super) fn made_on() -> bool {
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSOLE_BRANCHES.replace(true);
-    let r = f();
-    CONSOLE_BRANCHES.set(was);
-    r
+    crate::with_translation_setting(&CONSOLE_BRANCHES, true, f)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -2789,10 +2869,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    crate::with_translation_setting(&LOCAL_ANY, true, || with_local_waves(f))
 }
 
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
@@ -2801,10 +2878,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.replace(on);
-    let r = f();
-    IDLE_LDS_READS.set(was);
-    r
+    crate::with_translation_setting(&IDLE_LDS_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -2824,10 +2898,7 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    crate::with_translation_setting(&LOCAL_WAVES, true, f)
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -2844,10 +2915,7 @@ thread_local! {
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
-    let was = MEASURED.replace(true);
-    let r = f();
-    MEASURED.set(was);
-    r
+    crate::with_translation_setting(&MEASURED, true, f)
 }
 
 thread_local! {
@@ -2864,10 +2932,7 @@ thread_local! {
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    let was = QUAD_MASK.replace(true);
-    let r = f();
-    QUAD_MASK.set(was);
-    r
+    crate::with_translation_setting(&QUAD_MASK, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -2876,10 +2941,7 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
-    let was = LANE_PAIRS.replace(true);
-    let r = f();
-    LANE_PAIRS.set(was);
-    r
+    crate::with_translation_setting(&LANE_PAIRS, true, f)
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -2949,10 +3011,7 @@ pub(super) fn host_runs_wave64() -> bool {
 /// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
 /// them), which such a host takes either way.
 pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
-    let was = FORCED_WAVE32.replace(true);
-    let r = f();
-    FORCED_WAVE32.set(was);
-    r
+    crate::with_translation_setting(&FORCED_WAVE32, true, f)
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -3239,6 +3298,18 @@ impl<'a> Lower<'a> {
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(is_uav_write);
+        // A compute program whose threads hand each other data through memory across its group
+        // barriers (writes and reads of views, `s_barrier`): its UAVs globally coherent, where
+        // `LARP_COHERENT_VIEWS` says ([`coherent_views`]; larp-amd #1119). The console runs a group
+        // on one CU (one vector cache); an AMD RDNA host runs it on a WGP (two CUs, two caches).
+        if matches!(x.native.stage, HwStage::Cs)
+            && writes_uavs
+            && insts().any(|i| i.name() == "s_barrier")
+            && insts().any(|i| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. }) && i.name().contains("load"))
+            && coherent_views()
+        {
+            s.coherent_views = true;
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3280,8 +3351,10 @@ impl<'a> Lower<'a> {
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                // (a branch the wave takes together asks the wave; lane pairs maps
+                // every thread id through `FLAT_THREAD_ID` / `WAVE_LANE_INDEX`, VODKA v0.7.1)
+                || !x.st.wide.is_empty()
+                || LANE_PAIRS.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -4449,6 +4522,31 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // VODKA v0.7.1 (0585b408), LarpCity #6131 (lysergia25). When lanes leave a loop
+        // independently, the two halves can wait for each other forever, including at an
+        // exchange in the loop test itself.
+        let loop_barriers = self.halves.is_some()
+            && !self.meets.is_empty()
+            && super::one_console_wave(self.x.native)
+            && own_loop_blocks(self.x.st)
+                .is_some_and(|blocks| self.meets.iter().any(|&b| blocks.get(b) == Some(&true)));
+        // Two 32-lane host waves running one 64-lane console wave race independently
+        // on each returning LDS counter atomic, so successive atomics can interleave
+        // in different orders (e.g. CS_Visibility 369cbe906ea72764 assigns emitter
+        // sort-key prefixes and sorted-buffer base offsets via two ds_add_rtn_u32 ops:
+        // particle cards with another emitter's texture, flashing smoke).
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && super::one_console_wave(self.x.native)
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .count()
+                >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4467,6 +4565,8 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            loop_barriers,
+            split_lds_atomics,
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             #[cfg(test)]
@@ -17280,5 +17380,57 @@ mod interp_f16_tests {
         }
         assert_ne!(high, both, "clamp with op_sel[3] changes nothing");
         assert_ne!(clamped, both, "op_sel[3] with clamp changes nothing");
+    }
+}
+
+// Adapted from hodenbaer's VODKA #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::*;
+    use std::panic::{catch_unwind, panic_any};
+
+    fn modes() -> [bool; 9] {
+        [
+            made_on(),
+            CONSOLE_BRANCHES.get(),
+            LOCAL_WAVES.get(),
+            LOCAL_ANY.get(),
+            MEASURED.get(),
+            QUAD_MASK.get(),
+            in_lane_pairs(),
+            FORCED_WAVE32.get(),
+            IDLE_LDS_READS.get(),
+        ]
+    }
+
+    fn with_modes<R>(idle: bool, f: impl FnOnce() -> R) -> R {
+        with_made(|| {
+            with_console_branches(|| {
+                with_local_waves_any(|| {
+                    with_measured_descriptors(|| {
+                        with_quad_mask(|| {
+                            with_lane_pairs(|| with_forced_wave32(|| with_idle_lds_reads(idle, f)))
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn lowering_restores_enclosing_modes_and_then_worker_defaults() {
+        assert_eq!(modes(), [false; 9]);
+        with_modes(true, || {
+            let failed = catch_unwind(|| with_modes(false, || panic_any(modes()))).unwrap_err();
+            let mut inner = [true; 9];
+            inner[8] = false;
+            assert_eq!(failed.downcast_ref(), Some(&inner));
+            assert_eq!(modes(), [true; 9]);
+        });
+        assert_eq!(modes(), [false; 9]);
+
+        let failed = catch_unwind(|| with_modes(true, || panic_any(modes()))).unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&[true; 9]));
+        assert_eq!(modes(), [false; 9]);
     }
 }

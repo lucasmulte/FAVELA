@@ -5,8 +5,13 @@
 //! the cache's keys are the same by construction), but with a data folder of its own that has
 //! no saves and no storage of the player's (`LARP_DATA_DIR`, refused without one: code 7). The
 //! title is held at its menu while the list of earlier runs is made, as ever; on a first
-//! opening the start is pressed for it (`LARP_AUTO_START`) and the batch its render phases
-//! create is made too. Then, before the world loads, the engine leaves with code 0
+//! opening the start is pressed for it (`LARP_AUTO_START`, which lets this mode's cloaked window
+//! through) and the batch its render phases create is made too, but only when the data copy has
+//! a save to continue from (the developer's `LARP_PREP_SAVES=copia`): on the launcher's copy
+//! without saves `LARP_AUTO_START` never presses (the screen could be a first-run or legal one),
+//! and a second part ends with [`PART2_NEVER_BEGAN`] as soon as the first part's blobs are
+//! written ([`no_save_to_continue`]: not waited for), left to the first game. Then, before the
+//! world loads, the engine leaves with code 0
 //! ([`exit_for`]: the opening reaches [`Stage::Handoff`]). Nothing is shown: no splash screen,
 //! the title's window cloaked and never activated, no sound, no input (`larp-hle`).
 //!
@@ -16,7 +21,10 @@
 //! made kept. The codes ([`DONE`], [`CANCELLED`], ...) are the process's exit codes.
 //!
 //! The lines of proof are under `larp_gpu::host`, which the product's log filter shows:
-//! `prep-only: on ...`, `prep-only: part 2 never began ...`, `prep-only: done code=...`.
+//! `prep-only: on ...`, `prep-only: part 2 never began ...`, `prep-only: part 2 cannot begin
+//! (no save in this data copy ...`, `prep-only: done code=...`; and from
+//! `LARP_AUTO_START`: `prep-only: the title's window is cloaked and not in front; the start
+//! screen's press does not wait for it`, `prep-only: no save in this data copy: ...`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -120,13 +128,27 @@ pub(crate) fn exit_for(prep_only: bool, before: Stage, after: Stage, e: crate::p
 
 /// The exit the watch calls for, `stage` having lasted `stage_for`: code 4 when the second part
 /// has not begun `p2_wait` after the first ended (the start not pressed, or the phases not
-/// reached); code 3 when the list was not counted in [`BOOT_WAIT`].
-pub(crate) fn overdue(stage: Stage, stage_for: Duration, p2_wait: Duration) -> Option<i32> {
+/// reached), or at once when it cannot begin (`cannot_begin`: the data copy holds no save to
+/// continue from, so `LARP_AUTO_START` never presses, and the first part's blobs are written);
+/// code 3 when the list was not counted in [`BOOT_WAIT`].
+pub(crate) fn overdue(stage: Stage, stage_for: Duration, p2_wait: Duration, cannot_begin: bool) -> Option<i32> {
     match stage {
-        Stage::Between if stage_for >= p2_wait => Some(PART2_NEVER_BEGAN),
+        Stage::Between if cannot_begin || stage_for >= p2_wait => Some(PART2_NEVER_BEGAN),
         Stage::Boot if stage_for >= BOOT_WAIT => Some(ERROR),
         _ => None,
     }
+}
+
+/// The data copy holds no save to continue from, as `LARP_AUTO_START` (`larp-hle`) last saw the
+/// title's saves listed: the start screen is never pressed, so a second part cannot begin.
+static NO_SAVE: AtomicBool = AtomicBool::new(false);
+
+/// From `LARP_AUTO_START` (`larp-hle`), at each change of the title's saves as listed: `none`,
+/// no save to continue from in this data copy (the launcher's, without saves). The second part
+/// is then not waited for `LARP_PREP_P2_WAIT_S` ([`overdue`]): code 4 once the first part's
+/// blobs are written, the second part left to the first game.
+pub fn no_save_to_continue(none: bool) {
+    NO_SAVE.store(none, Ordering::Release);
 }
 
 /// What the status file says the preparation does.
@@ -427,7 +449,18 @@ pub fn start() {
             if stage != seen.0 {
                 seen = (stage, Instant::now());
             }
-            match overdue(stage, seen.1.elapsed(), run.p2_wait) {
+            // No save to continue from: no press will come; once the first part's blobs are on
+            // the disk (an exit other than 0 waits for them only some seconds), nothing is left.
+            let cannot_begin = NO_SAVE.load(Ordering::Acquire) && crate::pipeline::blob_writes_queued() == 0;
+            match overdue(stage, seen.1.elapsed(), run.p2_wait, cannot_begin) {
+                Some(PART2_NEVER_BEGAN) if cannot_begin => {
+                    tracing::info!(
+                        target: "larp_gpu::host",
+                        "prep-only: part 2 cannot begin (no save in this data copy: the start is never pressed); left to the first game waited_s={}",
+                        seen.1.elapsed().as_secs()
+                    );
+                    fail(PART2_NEVER_BEGAN, "part 2 cannot begin: no save in this data copy");
+                }
                 Some(PART2_NEVER_BEGAN) => {
                     tracing::warn!(
                         target: "larp_gpu::host",
@@ -727,12 +760,18 @@ mod tests {
     #[test]
     fn a_part_that_never_comes_ends_the_run() {
         let wait = Duration::from_secs(180);
-        assert_eq!(overdue(Stage::Between, Duration::from_secs(179), wait), None);
-        assert_eq!(overdue(Stage::Between, Duration::from_secs(180), wait), Some(PART2_NEVER_BEGAN));
-        assert_eq!(overdue(Stage::Part1, Duration::from_secs(5000), wait), None, "a slow first part is waited for");
-        assert_eq!(overdue(Stage::Part2 { counting: false }, Duration::from_secs(5000), wait), None);
-        assert_eq!(overdue(Stage::Boot, Duration::from_secs(599), wait), None);
-        assert_eq!(overdue(Stage::Boot, Duration::from_secs(600), wait), Some(ERROR));
+        assert_eq!(overdue(Stage::Between, Duration::from_secs(179), wait, false), None);
+        assert_eq!(overdue(Stage::Between, Duration::from_secs(180), wait, false), Some(PART2_NEVER_BEGAN));
+        assert_eq!(overdue(Stage::Part1, Duration::from_secs(5000), wait, false), None, "a slow first part is waited for");
+        assert_eq!(overdue(Stage::Part2 { counting: false }, Duration::from_secs(5000), wait, false), None);
+        assert_eq!(overdue(Stage::Boot, Duration::from_secs(599), wait, false), None);
+        assert_eq!(overdue(Stage::Boot, Duration::from_secs(600), wait, false), Some(ERROR));
+        // No save in the data copy (no press will come): the second part is not waited for, but
+        // only between the parts; the first part and a second one begun are never cut.
+        assert_eq!(overdue(Stage::Between, Duration::ZERO, wait, true), Some(PART2_NEVER_BEGAN));
+        assert_eq!(overdue(Stage::Part1, Duration::from_secs(1), wait, true), None);
+        assert_eq!(overdue(Stage::Part2 { counting: true }, Duration::from_secs(1), wait, true), None);
+        assert_eq!(overdue(Stage::Boot, Duration::from_secs(1), wait, true), None);
     }
 
     #[test]

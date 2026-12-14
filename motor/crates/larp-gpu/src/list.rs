@@ -138,6 +138,14 @@ struct List {
     syncs: std::sync::atomic::AtomicU32,
 }
 
+// ilovetoscam, skuza-oss/vodka #1143 (v0.7.1 0585b408): a list dropped before its submission
+// never reaches `crate::dlssfg::submitted`; its frame generation inputs go with it.
+impl Drop for List {
+    fn drop(&mut self) {
+        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -1155,6 +1163,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // (a recording thrown away: its frame generation inputs too, VODKA #1143)
+    crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
     recording_priority();
     let _zone = larp_tracy::zone!("list: reset");

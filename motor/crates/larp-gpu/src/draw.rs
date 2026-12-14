@@ -1919,6 +1919,302 @@ struct Span<T = crate::shadow::Shadow> {
     max_to: u64,
 }
 
+// Port of larpcity/larp #5071 (larping-clanker, merge 3d4ebb94, GPL-3.0):
+// "skip untouched pre-reset heap-pass slots overlapping GPU-taken buffers"
+// (#3064). `LARP_HEAP_TAKEN_DEFER=0` turns the skip off (`perf_flags`).
+
+/// Returns true when a heap-pass slot was NOT written since the last pass,
+/// its previously watched range `[watch.0, watch.1)` now overlaps a GPU-owned
+/// (`taken`) buffer (e.g. a newly sized UAV buffer after a renderer reset,
+/// #3064), and no registered buffer covers that range. Skipping `host.mirror`
+/// and `buffer_copy_watched` for such untouched pre-reset slots avoids
+/// creating/refreshing stale 4 MiB loose windows over GPU-owned memory; if the
+/// title writes the slot again (`was_written == true`), it mirrors normally.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::{Picked, Picks, should_skip_stale_taken_slot};
+    use std::sync::Arc;
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+    }
+
+    #[test]
+    fn preserves_actively_written_slot_without_checking_taken() {
+        let mut checked_taken = false;
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            true,
+            (0x1000, 0x2000),
+            || {
+                checked_taken = true;
+                true
+            },
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_taken);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn preserves_slot_when_registered_buffer_covers_range() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+    }
+
+    #[test]
+    fn preserves_slot_when_range_does_not_touch_taken_without_locking_buffers() {
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            false,
+            (0x1000, 0x2000),
+            || false,
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn skipped_slot_keeps_its_watch_without_retaining_a_copy_and_rechecks_on_rewrite_or_registration() {
+        let mut picks = Picks::<u32>::default();
+        let watch = (0x3000, 0x4000);
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        assert_eq!(picks.published_spans().len(), 1);
+        for _ in 0..2 {
+            assert!(picks.defer_taken(7, false, |from, to| (from, to) == watch, |_, _| false, || unreachable!()));
+            assert!(picks.published_spans().is_empty());
+            assert_eq!(picks.views, 0);
+            assert_eq!(picks.slots[&7].watch, watch);
+        }
+        assert!(!picks.defer_taken(7, true, |_, _| unreachable!(), |_, _| unreachable!(), || unreachable!()));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| true, || unreachable!()));
+    }
+
+    #[test]
+    fn table_backed_placed_slot_defers_only_while_the_record_still_names_a_live_placed_buffer() {
+        let watch = (0x3000, 0x4000);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: None, watch, entry: Some(4) }));
+        assert!(picks.by_entry.contains(&(4, 7)));
+        assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
+        picks.update(7, None);
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch.is_empty());
+    }
+
+    // The address map, heap cache and incremental change log are process-wide.
+    fn isolated(name: &str) -> bool {
+        const CHILD: &str = "LARP_TEST_HEAP_WATCH_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("draw::stale_taken_slot_tests::{name}"), "--include-ignored", "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .expect("the test binary started again");
+        let report = String::from_utf8_lossy(&out.stdout);
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success() && report.contains("test result: ok. 1 passed;"),
+            "{report}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn reused_watch_refreshes_the_new_mapping_on_later_frames() {
+        if !isolated("reused_watch_refreshes_the_new_mapping_on_later_frames") {
+            return;
+        }
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no compatible D3D12 device");
+            return;
+        }
+        const PAGE: usize = 1 << 16;
+        let mut source = vec![0x31u8; 2 * PAGE];
+        let start = source.as_mut_ptr() as usize;
+        let watch = (start as u64, (start + source.len()) as u64);
+        let mut picks = Picks::<crate::shadow::Shadow>::default();
+        let lookup = || crate::shadow::find(watch.0, watch.1 - watch.0).expect("registered mirror");
+        let publish = |copy| Some(Picked { copy: Some((copy, watch.0, watch.1)), watch, entry: None });
+        let check = |copy: &crate::shadow::Shadow, expected: &[u8]| {
+            assert_eq!(copy.span(), (watch.0, expected.len() as u64));
+            assert!(!copy.carded());
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the isolated test owns this CPU-visible buffer. No GPU
+            // work is queued, and the checked span covers the complete read.
+            unsafe {
+                copy.buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), expected.len());
+                let mismatch = actual.iter().zip(expected).position(|(a, b)| a != b);
+                copy.buffer.Unmap(0, None);
+                assert_eq!(mismatch, None, "first differing byte");
+            }
+        };
+        crate::shadow::register(1, watch.0, source.len() as u64);
+        let old = lookup();
+        assert_eq!(old.update(start, source.len()), source.len());
+        check(&old, &source);
+        picks.update(7, publish(old.clone()));
+        crate::shadow::unregister(1, watch.0);
+        assert!(crate::regions::take(start, source.len()));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        let registered = |from, to| crate::shadow::keep_mirror(from, to - from);
+        assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap());
+        assert_eq!(slots, [7]);
+        crate::shadow::register(2, watch.0, source.len() as u64);
+        assert!(!picks.defer_taken(slots[0], false, taken, registered, || unreachable!()));
+        picks.update(slots[0], publish(lookup()));
+        source.fill(0x52);
+        for (frame, page, byte) in [(1, 0, 0x64), (2, 1, 0x89), (3, 0, 0xab)] {
+            source[page * PAGE..(page + 1) * PAGE].fill(byte);
+            let spans = picks.published_spans();
+            assert_eq!(spans.len(), 1);
+            let (copy, from, to) = &spans[0];
+            assert!(!Arc::ptr_eq(copy, &old));
+            assert_eq!((*from, *to), watch);
+            assert!(!copy.unwatched() || copy.whole_due(frame));
+            assert_eq!(copy.update(*from as usize, (to - from) as usize), source.len());
+            check(copy, &source);
+        }
+        check(&old, &vec![0x31; source.len()]);
+        crate::shadow::unregister(2, watch.0);
+    }
+
+    #[test]
+    fn a_watch_crossing_the_pieces_base_must_not_defer() {
+        if !isolated("a_watch_crossing_the_pieces_base_must_not_defer") {
+            return;
+        }
+        let base = 0x7000_0000u64;
+        let size = crate::pieces::LARGE;
+        assert!(!crate::shadow::keep_mirror(base - 1, 2));
+        crate::pieces::open(base as usize, size as usize);
+        assert!(!crate::shadow::keep_mirror(base - 1, 1));
+        assert!(crate::shadow::keep_mirror(base - 1, 2));
+        assert!(!crate::pieces::meets_reservation(base + 1, base + 1));
+        assert!(!crate::pieces::meets_reservation(base + 2, base + 1));
+        assert!(crate::regions::take(base as usize - 16, 16));
+        let mut picks = Picks::<u32>::default();
+        for (slot, end) in [(7, base), (8, base + 1)] {
+            let watch = (base - 16, end);
+            picks.update(slot, Some(Picked { copy: Some((Arc::new(slot), watch.0, watch.1)), watch, entry: None }));
+            let deferred = picks.defer_taken(
+                slot,
+                false,
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::keep_mirror(from, to - from),
+                || unreachable!(),
+            );
+            assert_eq!(deferred, slot == 7, "watch ending at {end:#x}");
+        }
+        assert_eq!(*picks.published_spans()[0].0, 8);
+        assert!(crate::shadow::keep_mirror(base + size - 1, 2));
+        assert!(!crate::shadow::keep_mirror(base + size, 1));
+        assert!(!crate::shadow::keep_mirror(u64::MAX, 2));
+        assert!(crate::shadow::find(base - 1, 2).is_none());
+        assert_eq!(crate::regions::untake(base as usize - 16), Some(base as usize));
+    }
+
+    #[test]
+    fn a_reused_heap_and_buffer_do_not_inherit_the_released_watch() {
+        if !isolated("a_reused_heap_and_buffer_do_not_inherit_the_released_watch") {
+            return;
+        }
+        let heap = 0x5071;
+        let start = 0x5771_0000_3000usize;
+        let watch = (start as u64, start as u64 + 64);
+        let taken = |from: u64, to: u64| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        let registered = |from, to| crate::shadow::keep_mirror(from, to - from);
+        assert!(crate::regions::take(start, 64));
+        {
+            let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.get_or_insert_with(Default::default).entry(heap).or_default();
+            picks.update(7, Some(Picked { copy: None, watch, entry: None }));
+            assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        }
+        super::forget_heap_at(heap);
+        crate::wcheap::released(start, 0);
+        assert!(crate::regions::take(start, 32));
+        {
+            let mut guard = super::HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.as_mut().expect("the cache was created").entry(heap).or_default();
+            assert!(!picks.defer_taken(7, false, taken, registered, || unreachable!()));
+            picks.update(7, Some(Picked { copy: None, watch, entry: None }));
+            assert!(!picks.defer_taken(7, true, taken, registered, || unreachable!()));
+            assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        }
+        crate::wcheap::released(start, 0);
+        super::forget_heap_at(heap);
+    }
+
+    #[test]
+    fn released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass() {
+        if !isolated("released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass") {
+            return;
+        }
+        // The shadow table row can already be gone when the title releases the ownership range.
+        let start = 0x5771_0000_2000usize;
+        let watch = (start as u64 - 16, start as u64 + 32);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        picks.update(8, Some(Picked { copy: None, watch: (watch.1, watch.1 + 32), entry: None }));
+        assert!(crate::regions::take(start, 16));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        assert!(picks.defer_taken(
+            7,
+            false,
+            taken,
+            |from, to| crate::shadow::keep_mirror(from, to - from),
+            || unreachable!(),
+        ));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let changes = crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap();
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, changes);
+        assert_eq!(slots, [7]);
+        for slot in slots {
+            if !picks.defer_taken(slot, false, taken, |_, _| unreachable!(), || unreachable!()) {
+                picks.update(slot, Some(Picked { copy: Some((Arc::new(2), watch.0, watch.1)), watch, entry: None }));
+            }
+        }
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!((*spans[0].0, spans[0].1, spans[0].2), (2, watch.0, watch.1));
+    }
+}
+
 /// The pass of [`State::heap_buffers`] at `frame`, admitted once: `0` means
 /// no pass has run yet and `frame + 1` stamps `frame`, so arrivals out of
 /// order (`11, 10, 11`) cannot move the gate back and admit a frame again.
@@ -1984,6 +2280,11 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+    forget_heap_at(std::ptr::from_ref(host) as usize);
+}
+
+/// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
+fn forget_heap_at(host_ptr: usize) {
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries, and every recording
     // thread passes through this mutex.
@@ -1991,11 +2292,50 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
-        .and_then(|kept| kept.remove(&(std::ptr::from_ref(host) as usize)));
+        .and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
 }
 
 impl<T> Picks<T> {
+    /// An untouched placed view over GPU-owned memory keeps its watch for the next
+    /// change or release, but no copy for the heap pass to refresh.
+    fn defer_taken(
+        &mut self,
+        slot: u32,
+        written: bool,
+        touches_taken: impl FnOnce(u64, u64) -> bool,
+        has_registered: impl FnOnce(u64, u64) -> bool,
+        live_table_placed: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(pick) = self.slots.get(&slot) else { return false };
+        let (from, to) = pick.watch;
+        if !should_skip_stale_taken_slot(written, pick.watch, || touches_taken(from, to), || has_registered(from, to)) {
+            return false;
+        }
+        // Large placed addresses can require a table entry. An ended entry or a
+        // resource-backed view must still go through the ordinary mirror path.
+        if pick.entry.is_some() && !live_table_placed() {
+            return false;
+        }
+        if pick.copy.is_some() {
+            self.update(slot, Some(Picked { copy: None, watch: pick.watch, entry: pick.entry }));
+        }
+        true
+    }
+
+    /// Adds to `slots` the slots whose watched range meets one of `changes`.
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let changes = joined(changes);
+        for (watch, at) in &self.by_watch {
+            if meets(&changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -4453,6 +4793,12 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        // The slots the title wrote since the last pass: those mirror as
+        // always (larpcity/larp #5071).
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
+        written_slots.dedup();
+        let defer_taken = crate::perf_flags::heap_taken_defer();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -4461,14 +4807,7 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                }
+                picks.name_changed(&mut slots, changes);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
@@ -4521,6 +4860,13 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
+            // A buffer view slot the title freed keeps what it reads until
+            // the title's pool has it back (`HostHeap::buffer_slot_freeing`),
+            // for lists in flight that pick it: so does its entry here, and
+            // the slot is looked at when the hold ends, which names it.
+            if host.buffer_slot_held(index) {
+                continue;
+            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4528,12 +4874,37 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            // An untouched slot whose old watch now meets a buffer the GPU
+            // took, with no registered buffer over it, keeps its watch but
+            // is not mirrored: re-resolving it would refresh a loose CPU
+            // window over GPU-owned bytes (larpcity/larp #5071, #3064).
+            let was_written = written_slots.binary_search(&index).is_ok();
+            if defer_taken
+                && picks.defer_taken(
+                    index,
+                    was_written,
+                    |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                    |from, to| crate::shadow::keep_mirror(from, to - from),
+                    || {
+                        matches!(
+                            handle.and_then(crate::descriptor::view),
+                            Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                        )
+                    },
+                )
+            {
+                continue;
+            }
             // The pass's own remake of this slot does not name it for the
             // next pass (larpcity/larp#2839, `HeapPassLook`).
             let view = handle.and_then(|handle| {
                 let _look = crate::descriptor::host::HeapPassLook::enter(host, index);
                 host.mirror(index, handle, true)
             });
+            // (Freed and held since the look above: the making left it.)
+            if view.is_none() && host.buffer_slot_held(index) {
+                continue;
+            }
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -7572,27 +7943,47 @@ impl State {
     /// reflection (table 1 + 104) is as wide as what it writes (table 1 + 128), else 0; 0 with
     /// `LARP_WATER_RESOLVE=0`. From skuza-oss/vodka PR #533, port of Nerr/larp-nerr f73e22b
     /// (GPL-3.0-or-later).
-    fn sr_water_resolve_back(&self, p: &HostPipeline) -> u64 {
+    ///
+    /// VODKA v0.7.1 (0585b408, `draw/water.rs`): the record 64 bytes back is taken only where it
+    /// lies in the same title buffer as the one the title executes (`span`, the copy of the
+    /// innermost title buffer holding it; a copy may hold adjacent title buffers, never the
+    /// preceding one), at a 4-byte boundary; and with the grid of the output (four 8x8 groups
+    /// per 16x16 tile) past the host's 65,535 groups in X (native 4K: 129,600), `split` says
+    /// the dispatch must go in parts (`crate::indirect::bound_split`) instead of as made.
+    fn sr_water_resolve_back(&self, p: &HostPipeline, arguments: u64, span: (u64, u64)) -> WaterBack {
         const RESOLVE: &str = "9a33a94e28209a2f";
-        let Some(stage) = p.stages.first() else { return 0 };
+        const NONE: WaterBack = WaterBack { back: 0, split: false };
+        let Some(stage) = p.stages.first() else { return NONE };
         if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) || !larp_shader::emit::water_resolve() {
-            return 0;
+            return NONE;
+        }
+        // (both records in the buffer the title executes, at a dword)
+        if !water_record_in_buffer(arguments, span) {
+            static OUTSIDE: std::sync::Once = std::sync::Once::new();
+            OUTSIDE.call_once(|| {
+                tracing::info!(
+                    target: "larp_gpu::host",
+                    "water reflections: the full-resolution record would lie outside the executed buffer; \
+                     dispatched from the title's record (VODKA v0.7.1 check)"
+                );
+            });
+            return NONE;
         }
         let t = stage.translated();
-        let width = |offset: u32| -> Option<u64> {
+        let extent = |offset: u32| -> Option<(u64, u64)> {
             let u = t.used.iter().find(|u| u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset)?;
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
                 return None;
             };
             match crate::descriptor::view(table + u64::from(offset) * 4)? {
-                View::Shader(r, _) | View::Unordered(r, ..) => {
-                    crate::resource::host_copy(r as This).map(|t| u64::from(t.shape()[0]))
-                }
+                View::Shader(r, _) | View::Unordered(r, ..) => crate::resource::host_copy(r as This)
+                    .map(|t| (u64::from(t.shape()[0]), u64::from(t.shape()[1]))),
                 _ => None,
             }
         };
-        match (width(104), width(128)) {
-            (Some(traced), Some(written)) if traced == written => {
+        match (extent(104), extent(128)) {
+            (Some(traced), Some(written)) if traced.0 == written.0 && written.0 > 0 && written.1 > 0 => {
+                let split = water_needs_split(written);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
@@ -7601,9 +7992,21 @@ impl State {
                          full-resolution record (64 bytes back, LARP_WATER_RESOLVE)"
                     );
                 });
-                64
+                if split {
+                    static SPLIT: std::sync::Once = std::sync::Once::new();
+                    SPLIT.call_once(|| {
+                        tracing::info!(
+                            target: "larp_gpu::host",
+                            width = written.0,
+                            height = written.1,
+                            "water reflections: the full-resolution grid passes 65,535 groups in X; dispatched in \
+                             parts where the program takes its first group (VODKA v0.7.1)"
+                        );
+                    });
+                }
+                WaterBack { back: 64, split }
             }
-            _ => 0,
+            _ => NONE,
         }
     }
 
@@ -7701,11 +8104,12 @@ impl State {
             why("no host signature");
             return false;
         };
-        let arguments = if kind == DISPATCH && max == 1 && count.is_none() {
-            arguments.wrapping_sub(self.sr_water_resolve_back(&p))
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.sr_water_resolve_back(&p, arguments, args.span())
         } else {
-            arguments
+            WaterBack { back: 0, split: false }
         };
+        let arguments = arguments.wrapping_sub(water.back);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -7718,7 +8122,9 @@ impl State {
         };
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            // (the full-resolution water record past the group limit: in parts, VODKA v0.7.1)
+            .filter(|_| !water.split);
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -7920,6 +8326,73 @@ fn split_report(frames: f64) {
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
+}
+
+/// What [`State::sr_water_resolve_back`] found: the bytes back to the full-resolution record
+/// (0: the title's), and whether its grid needs the dispatch in parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaterBack {
+    back: u64,
+    split: bool,
+}
+
+/// Whether the record 64 bytes before `arguments` lies in the title buffer of `span` (start,
+/// length) the title executes, at a dword (VODKA v0.7.1 `draw/water.rs` `full_record`).
+fn water_record_in_buffer(arguments: u64, (start, _): (u64, u64)) -> bool {
+    arguments.checked_sub(64).is_some_and(|at| at >= start && at % 4 == 0)
+}
+
+/// The +0 record counts four 8x8 groups per active 16x16 tile of the output (`width`,
+/// `height`). The grid is known, not the GPU's active count: only past the host's X limit is
+/// the redirected record routed through the parts (adapted from VODKA v0.7.1 `draw/water.rs`).
+fn water_needs_split((width, height): (u64, u64)) -> bool {
+    let tiles = width.div_ceil(16).saturating_mul(height.div_ceil(16));
+    tiles > u64::from(crate::indirect::PART / 4)
+}
+
+#[cfg(test)]
+mod water_tests {
+    use super::{water_needs_split, water_record_in_buffer};
+
+    /// Adapted from VODKA v0.7.1 `draw/water.rs`
+    /// `full_resolve_preserves_tile_quarters_across_the_group_limit`.
+    #[test]
+    fn full_resolve_preserves_tile_quarters_across_the_group_limit() {
+        let part = crate::indirect::PART;
+        assert!(!water_needs_split((127 * 16, 129 * 16))); // 16,383 tiles
+        assert!(water_needs_split((2048, 2048))); // 16,384 tiles
+        assert!(!water_needs_split((1920, 1080)));
+        assert!(!water_needs_split((2560, 1440))); // DLSS Quality at 4K
+        assert!(water_needs_split((3840, 2160)));
+        for tiles in [16_383u32, 16_384, 240 * 135, 240 * 136] {
+            let groups = tiles * 4;
+            assert!(groups <= crate::indirect::SPLIT * part);
+            let mut seen = vec![0u8; tiles as usize];
+            for base in (0..groups).step_by(part as usize) {
+                for local in 0..part.min(groups - base) {
+                    // The translated group base is added before the shift and mask. Part two
+                    // can begin on the fourth quarter.
+                    let group = local + base;
+                    let mask = &mut seen[(group >> 2) as usize];
+                    let quarter = 1 << (group & 3);
+                    assert_eq!(*mask & quarter, 0);
+                    *mask |= quarter;
+                }
+            }
+            assert!(seen.iter().all(|&mask| mask == 0xf));
+        }
+    }
+
+    #[test]
+    fn the_full_record_must_lie_in_the_executed_buffer() {
+        assert!(water_record_in_buffer(4096 + 64, (4096, 96)));
+        assert!(water_record_in_buffer(4096 + 84, (4096, 128)));
+        for offset in [0, 60] {
+            assert!(!water_record_in_buffer(4096 + offset, (4096, 96)), "{offset}");
+        }
+        assert!(!water_record_in_buffer(4096 + 66, (4096, 96)), "not at a dword");
+        assert!(!water_record_in_buffer(32, (0, 96)));
+    }
 }
 
 /// Where a compute pipeline's program takes the number of its first thread

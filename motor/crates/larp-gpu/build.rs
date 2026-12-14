@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
     println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
     println!("cargo:rerun-if-changed=d3d12ma/test_shim.cpp");
+    println!("cargo:rerun-if-changed=d3d12ma/seh_guard.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -35,4 +36,8 @@ fn main() {
         build.file("d3d12ma/test_shim.cpp");
     }
     build.warnings(false).compile("larp_d3d12ma");
+    // The SEH guard around the host's pipeline creations (`LARP_COMPILER_GUARD`,
+    // `src/pipeline/blobs.rs`): plain C, so MSVC's `__try`/`__except` works without C++
+    // exceptions in the way. Port of iceboerg00/larp-amd fdfe2bd8 (GPL-3.0-or-later).
+    cc::Build::new().file("d3d12ma/seh_guard.c").warnings(false).compile("larp_seh_guard");
 }

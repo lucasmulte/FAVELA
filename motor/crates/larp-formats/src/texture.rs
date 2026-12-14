@@ -1600,6 +1600,85 @@ mod tests {
         }
     }
 
+    // The GFX10 addresses of skuza-oss/vodka v0.7.1's thick 3D tests (0585b408; oVolkra's #991,
+    // larpcity/larp #3845 and #4123 with Altroo's compiled addrlib case), as a cross-check of
+    // this layout, which carries larpcity/larp #4123 itself.
+    fn check_second_slab_rgba8(layout: &Layout, address: usize) {
+        assert_eq!(layout.offset(0, 0, 0, 16).unwrap(), address as u64);
+        let row = layout.desc.width as usize * 4;
+        let depth = row * layout.desc.height as usize;
+        let at = 16 * depth;
+        let mut linear = vec![0; depth * layout.desc.depth as usize];
+        let mut tiled = vec![0; layout.size as usize];
+        tiled[address..address + 4].copy_from_slice(&[1, 2, 3, 4]);
+        layout.detile(&tiled, 0, 0, &mut linear, row, depth).unwrap();
+        assert_eq!(&linear[at..at + 4], &[1, 2, 3, 4]);
+
+        tiled.fill(0);
+        linear.fill(0);
+        linear[at..at + 4].copy_from_slice(&[5, 6, 7, 8]);
+        layout.tile(&mut tiled, 0, 0, &linear, row, depth).unwrap();
+        assert_eq!(&tiled[address..address + 4], &[5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn thick_3d_full_chain_matches_gfx10_slab_addresses() {
+        // larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
+        // tail block, one block of mip 1 and four blocks of mip 0.
+        let layout = &thick_rgba8(64, 64, 32, 0);
+        assert_eq!(layout.block, [32, 32, 16]);
+        assert_eq!(layout.first_tail_mip, 2);
+        assert_eq!(layout.slices, 2);
+        assert_eq!(layout.slice_size, 0x60000);
+        assert_eq!(layout.size, 0xc0000);
+        assert_eq!(layout.bytes_from(1), 0xc0000);
+        assert_eq!(layout.offset(2, 0, 0, 0).unwrap(), 0x8000);
+        assert_eq!(layout.offset(1, 0, 0, 0).unwrap(), 0x10000);
+        assert_eq!(layout.offset(0, 0, 0, 0).unwrap(), 0x20000);
+        check_second_slab_rgba8(layout, 0x80000);
+    }
+
+    #[test]
+    fn thick_3d_deep_tail_places_its_first_mip_as_gfx10() {
+        let d = desc(Dimension::Tex3d, [16, 16, 64], 7, 4, 1, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        // GFX10 SW_64K_S3 places the first tail mip at x=16 (address bit 15).
+        check_second_slab_rgba8(&layout, 0x18000);
+        assert_eq!(layout.offset(0, 0, 0, 48).unwrap(), 0x38000);
+        verify_layout(d, 0);
+
+        let no_chain = Layout::new(&Desc { mips: 1, ..d }).unwrap();
+        assert_eq!(no_chain.size, 4 * 64 * 1024);
+        assert_eq!(no_chain.offset(0, 0, 0, 48).unwrap(), 3 * 64 * 1024);
+    }
+
+    #[test]
+    fn thick_3d_partial_slabs_reserve_whole_chains() {
+        for (depth, slabs) in [(8, 1), (17, 2)] {
+            let d = desc(Dimension::Tex3d, [64, 64, depth], 7, 4, 1, Swizzle::SW_64KB_S);
+            let layout = Layout::new(&d).unwrap();
+            assert_eq!(layout.slices, slabs);
+            assert_eq!(layout.size, u64::from(slabs) * 0x60000);
+            assert_eq!(layout.offset(0, 0, 0, depth), Err(Error::Invalid));
+            let last = if depth == 8 { 0x20490 } else { 0x80000 };
+            assert_eq!(layout.offset(0, 0, 0, depth - 1).unwrap(), last);
+
+            let single = Layout::new(&Desc { mips: 1, ..d }).unwrap();
+            assert_eq!(single.slice_size, 0x40000);
+            assert_eq!(single.size, u64::from(slabs) * 0x40000);
+            assert_eq!(single.mips[0].depth_pitch, slabs * 16);
+        }
+    }
+
+    #[test]
+    fn thick_3d_bc_blocks_match_gfx10_at_the_far_corner() {
+        // Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
+        // are in 16-byte blocks, including the partial blocks at both edges.
+        let d = desc(Dimension::Tex3d, [61, 53, 31], 6, 16, 4, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        assert_eq!(layout.offset(0, 15, 13, 30).unwrap(), 0x3fee0);
+    }
+
     #[test]
     fn thick_3d_mip_chain_shrinks_and_round_trips() {
         // 64KB SW_64KB_S (9), RGBA8 (4 BPE), 128x128x64 full mip chain.

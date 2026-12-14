@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Bring your own game" src="https://img.shields.io/badge/bring%20your%20own-game-f0a060">
   <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue">
-  <img alt="Version 0.6.14" src="https://img.shields.io/badge/version-0.6.14-107c10">
+  <img alt="Version 0.6.15" src="https://img.shields.io/badge/version-0.6.15-107c10">
 </p>
 
 <p align="center"><a href="README.md">Português</a> · <b>English</b> · <a href="#install">Install</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="docs/FAQ.md">Common questions</a> · <a href="#privacy">Privacy</a> · <a href="CREDITOS.md">Credits</a></p>
@@ -53,9 +53,11 @@
 
 **Updates:** when a new version comes out, the launcher tells you and updates with **one click**.
 
-On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **In 0.6.14 the shader translator changed, so after updating this preparation runs once more.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
+On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **In 0.6.15 the shader translator changed, so after updating this preparation runs once more.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
 
-**Version 0.6.14:** launcher 0.6.14 and engine FAVELA-31. **Measured performance:** in game, at 4K with ray tracing, DLSS Quality and 2x frame generation, on a copy of the save, 0.6.13 ran at about 41.4 ms a frame and 0.6.14 at about 38.6 ms (**about 2.8 ms less**), mainly from a fix to two decal shaders (now the default; the picture checked the same). It also brings: DLSS Ray Reconstruction, **experimental and off by default** (ported from vodka and larpcity/larp PR #930; in the test it ran without a drop and cost about 3 ms, and the picture gain may be small), HDR on the Play tab and in F10 (on/off, peak brightness in nits, interface brightness), a Saves tab in three columns with pictures, a World and performance section, an Engine components panel with verified official installs, unofficial extras hidden and off by default (downloaded only from the projects' own pages, at the player's own risk), the session log really sent at the end of each session, a `settings.ini` that is no longer overwritten when it could not be read, CPU optimizations and stability ports from larpcity/larp. Becoming an animal in Extreme mods **still does not work** (spawning an animal does). After updating, the shaders are prepared once more. See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.14) and the [CHANGELOG](CHANGELOG.md).
+**Version 0.6.15:** launcher 0.6.15 and engine FAVELA-32. It brings vodka v0.7.1's particle fix (flickering smoke and particles on NVIDIA; on screen it still needs more people checking), stability ports from larpcity/larp and vodka, **Intel XeSS** (Super Resolution, and frame generation with XeLL at 2x outside Intel; the DLLs come from Intel's official release, never in the installer), **AMD** stability ports from larp-amd and vodka-rdna, the launcher with Codex's visual pass and new screens (Performance with the "1% low" estimated and labelled as such, Updates, Diagnostics, Appearance, Profile), the **Support FAVELA** card (LivePix), a reorganized DLSS tab with **Install recommended**, and the unofficial extras installable on any NVIDIA card, with confirmation outside their support. **XeSS and the AMD ports were not tested on a real Intel or AMD card**; everything that runs in game was seen only on the reference PC's RTX. After updating, the shaders are prepared once more. See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.15) and the [CHANGELOG](CHANGELOG.md).
+
+<!-- MEDICAO --> Performance of 0.6.15: in-game test in progress (4K with ray tracing, DLSS Quality and 2x frame generation, on a copy of the save).
 
 ### How to install your BCPack table
 

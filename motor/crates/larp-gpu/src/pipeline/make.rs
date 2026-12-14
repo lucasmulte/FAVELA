@@ -176,6 +176,7 @@ impl Pending {
             done.notify_all();
             return;
         }
+        super::blobs::pipeline_key(&self.key);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -3492,22 +3493,45 @@ fn world_cap_now() -> Option<usize> {
 /// memory gate holds every count instead, asked or not
 /// ([`crate::prep::memgate_next`], [`ALLOWED`]): it parks workers only when
 /// memory runs short.
+///
+/// `LARP_PIPELINE_WORKERS` is a name for the same count, read first (larp-amd fdfe2bd8). On an
+/// AMD card a count not asked is at most [`AMD_WORKER_CAP`] ([`vendor_capped`]).
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
+    let env_val = std::env::var("LARP_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let (workers, while_held) = counts_for(asked_workers(env_val.as_deref(), logical), logical, ram_gib);
+    let asked = asked_workers(env_val.as_deref(), logical);
+    let vendor = crate::amdgen::Vendor::of_host_now();
+    let (workers, while_held) = vendor_capped(counts_for(asked, logical, ram_gib), asked.is_some(), vendor);
     tracing::info!(
+        target: "larp_gpu::host",
         workers,
         while_held,
         logical,
         ram_gib = ?ram_gib,
         memory_gate = crate::prep::memgate_on(),
-        "host pipeline workers: started"
+        vendor = vendor.name(),
+        amd_cap = (vendor == crate::amdgen::Vendor::Amd && asked.is_none()).then_some(AMD_WORKER_CAP),
+        "host pipeline workers: started (LARP_PIPELINE_WORKERS / LARP_PRELOAD_THREADS; at most 8 by default on AMD)"
     );
     (workers, while_held)
+}
+
+/// The most pipeline workers an AMD card gets by default: AMD's driver compiler (amdxc64) crashed
+/// more often with many pipelines compiled at once. Port of iceboerg00/larp-amd 76d0bb80 (from
+/// gamingwithhomie/larp v1.1.12-amd, larp #208), GPL-3.0-or-later.
+const AMD_WORKER_CAP: usize = 8;
+
+/// The worker counts `counts` for a card of `vendor`: on AMD, where the count was not asked
+/// (`asked`), both at most [`AMD_WORKER_CAP`]; anything asked, and every other card, as they are.
+fn vendor_capped(counts: (usize, usize), asked: bool, vendor: crate::amdgen::Vendor) -> (usize, usize) {
+    if asked || vendor != crate::amdgen::Vendor::Amd {
+        return counts;
+    }
+    (counts.0.min(AMD_WORKER_CAP), counts.1.min(AMD_WORKER_CAP))
 }
 
 /// The count `LARP_PRELOAD_THREADS` asks (`value`) on `logical` processors.
@@ -4273,9 +4297,91 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
+/// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device (page fault,
+/// 0x887A0006): every GPU crash record with breadcrumbs from an RX 9000 card that stopped at one
+/// of two programs stopped at this one or at [`AMD_MESH_ASKED`] (larp-amd #65 on an RX 9060 XT,
+/// the gun shop; wizardslop #10). Left out by default on an RX 9000 card ([`amd_leave_out`]).
+///
+/// `LARP_AMD_LEAVE_OUT`: port of iceboerg00/larp-amd a8ec6b5a (cherry-pick of 6d86e7c7),
+/// GPL-3.0-or-later; adapted on 2026-12-14 for FAVELA (the card's generation from
+/// `crate::amdgen`, the proof line under `larp_gpu::host`).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+
+/// The other mesh program such records stopped at (larp-amd #68 on an RX 9070 XT). Fewer reports:
+/// left out only when `LARP_AMD_LEAVE_OUT` names it.
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+/// The programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card: unset or `default`,
+/// [`AMD_MESH_RX9000`] on an RX 9000 card and none on others; `off` (or `0`, `none`), none; else a
+/// list of `default`, `on` (or `1`: that program on any AMD card, an RX 7000 too) and 16-digit
+/// hashes, as `default,4cc64e0e379e2541`. A list without `default` replaces it.
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let add = match token.as_str() {
+            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" => continue,
+            "on" | "1" => AMD_MESH_RX9000.to_owned(),
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            _ => continue,
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    list
+}
+
+/// [`amd_leave_out_list`] for a card of `vendor` with PCI device id `device`: none on a card that
+/// is not AMD's, whatever is asked.
+fn amd_leave_out_for(value: Option<&str>, vendor: crate::amdgen::Vendor, device: u32) -> Vec<String> {
+    if vendor != crate::amdgen::Vendor::Amd {
+        return Vec::new();
+    }
+    amd_leave_out_list(value, crate::amdgen::rx9000(device))
+}
+
+/// [`amd_leave_out_for`] for this host, said once in the log (`larp_gpu::host`).
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let made = if cfg!(test) { crate::host::host_if_made() } else { crate::host::host() };
+        let (vendor, device) = made
+            .and_then(|h| h.adapter_ids())
+            .map_or((crate::amdgen::Vendor::Other, 0), |(v, d)| (crate::amdgen::Vendor::of(v), d));
+        let list = amd_leave_out_for(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), vendor, device);
+        tracing::info!(
+            target: "larp_gpu::host",
+            vendor = vendor.name(),
+            device = %format_args!("{device:#06x}"),
+            left_out = ?list,
+            "pipelines: AMD programs left out (LARP_AMD_LEAVE_OUT: default 06a8af4c912176a2 on RX 9000 only; none on other cards)"
+        );
+        list
+    })
+}
+
+/// Why [`amd_leave_out`] leaves `hash` out, for the log.
+fn amd_leave_out_why(hash: &str) -> &'static str {
+    match hash {
+        AMD_MESH_RX9000 => {
+            "AMD RX 9000: the driver loses the device at this mesh program's dispatch (LARP_AMD_LEAVE_OUT=off draws it)"
+        }
+        AMD_MESH_ASKED => "AMD: named in LARP_AMD_LEAVE_OUT (mesh program of a second crash record)",
+        _ => "AMD: named in LARP_AMD_LEAVE_OUT",
+    }
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
+    }
+    if let Some(s) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
+        return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
@@ -5781,6 +5887,50 @@ mod tests {
         assert!(!in_world(false, true, true));
         assert!(!in_world(true, false, true));
         assert_eq!(queue.live_by_kind(), [0; crate::prep::KINDS]);
+    }
+
+    /// larp-amd 76d0bb80: at most 8 workers by default on AMD; asked counts and other vendors
+    /// as they are.
+    #[test]
+    fn amd_worker_cap_by_vendor_unless_asked() {
+        use crate::amdgen::Vendor;
+        assert_eq!(vendor_capped((18, 24), false, Vendor::Amd), (8, 8));
+        assert_eq!(vendor_capped((6, 12), false, Vendor::Amd), (6, 8));
+        assert_eq!(vendor_capped((18, 24), true, Vendor::Amd), (18, 24));
+        for other in [Vendor::Nvidia, Vendor::Intel, Vendor::Other] {
+            assert_eq!(vendor_capped((18, 24), false, other), (18, 24), "{other:?}");
+        }
+    }
+
+    /// larp-amd a8ec6b5a's cases, and FAVELA's vendor gate: never on another vendor's card.
+    #[test]
+    fn amd_leave_out_defaults_and_switch() {
+        let rx9000 = |v: Option<&str>| amd_leave_out_list(v, true);
+        let other = |v: Option<&str>| amd_leave_out_list(v, false);
+        assert_eq!(rx9000(None), vec![AMD_MESH_RX9000]);
+        assert_eq!(rx9000(Some("")), vec![AMD_MESH_RX9000]);
+        assert_eq!(rx9000(Some("default")), vec![AMD_MESH_RX9000]);
+        assert!(other(None).is_empty());
+        assert!(other(Some("default")).is_empty());
+        assert!(rx9000(Some("off")).is_empty());
+        assert!(rx9000(Some(" 0 ")).is_empty());
+        assert!(rx9000(Some("None")).is_empty());
+        assert_eq!(other(Some("on")), vec![AMD_MESH_RX9000]);
+        assert_eq!(other(Some("1")), vec![AMD_MESH_RX9000]);
+        assert_eq!(rx9000(Some("default,4cc64e0e379e2541")), vec![AMD_MESH_RX9000, AMD_MESH_ASKED]);
+        assert_eq!(other(Some("default,4CC64E0E379E2541")), vec![AMD_MESH_ASKED]);
+        assert_eq!(rx9000(Some("4cc64e0e379e2541")), vec![AMD_MESH_ASKED]);
+        assert_eq!(other(Some("on,4cc64e0e379e2541")), vec![AMD_MESH_RX9000, AMD_MESH_ASKED]);
+        assert_eq!(rx9000(Some("default,on,06a8af4c912176a2,xyz,1234")), vec![AMD_MESH_RX9000]);
+        // By card: an RX 9070 XT leaves it out, an RX 7800 XT draws it, an NVIDIA or Intel card
+        // (whatever its device id, whatever is asked) leaves nothing out.
+        use crate::amdgen::Vendor;
+        assert_eq!(amd_leave_out_for(None, Vendor::Amd, 0x7550), vec![AMD_MESH_RX9000]);
+        assert!(amd_leave_out_for(None, Vendor::Amd, 0x747e).is_empty());
+        for vendor in [Vendor::Nvidia, Vendor::Intel, Vendor::Other] {
+            assert!(amd_leave_out_for(None, vendor, 0x7550).is_empty(), "{vendor:?}");
+            assert!(amd_leave_out_for(Some("on,4cc64e0e379e2541"), vendor, 0x7550).is_empty(), "{vendor:?}");
+        }
     }
 
     #[test]

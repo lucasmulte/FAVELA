@@ -186,6 +186,11 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 /// The tags in `range` of `bytes`, up to and including the first end tag.
 /// `None` when a tag runs past the range or no end tag appears in it.
 fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
+    // An inverted or out-of-bounds range is refused as a whole, even where an End tag would
+    // stop the walk early (pLexiiCoGrapher, skuza-oss/vodka #1397, in v0.7.1 0585b408).
+    if range.start > range.end || range.end > bytes.len() {
+        return None;
+    }
     let mut found = Vec::new();
     let mut at = range.start;
     let mut ended = false;
@@ -838,6 +843,16 @@ mod tests {
                 take(4 * width);
             }
         }
+    }
+
+    #[test]
+    fn tag_ranges_must_fit_the_input() {
+        // (adapted from VODKA #1397: here a range needs its End tag, so an empty one is refused)
+        let bytes = tag(END, &[]);
+        let end = bytes.len();
+        assert_eq!(tags(&bytes, 0..end).map(|t| t.len()), Some(1));
+        assert_eq!(tags(&bytes, end..0), None);
+        assert_eq!(tags(&bytes, 0..end + 1), None);
     }
 
     #[test]

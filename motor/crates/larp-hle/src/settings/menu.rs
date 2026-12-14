@@ -61,6 +61,20 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Bound the wait for neutral input after closing: a drifting stick or another held input
+/// gives the title its input back after this (VODKA #1078 by chooranBaba, #1118 by oVolkra,
+/// released in skuza-oss/vodka v0.7.1 0585b408, GPL-3.0). Only the closing press itself
+/// (F10, Escape/B), held on, keeps the title without input past it.
+const SWALLOW_MAX: Duration = Duration::from_secs(2);
+
+/// After the menu closes: what keeps the title's input from it ([`SWALLOW_MAX`]).
+#[derive(Debug)]
+struct CloseHold {
+    /// The closing buttons held continuously since the close: these alone can outlast the
+    /// deadline.
+    sources: u32,
+    deadline: Instant,
+}
 /// FAVELA (13/12): how long after the last press of left or right, both let
 /// go, a value chosen for an option that remakes the picture is set.
 const RESET_SETTLE: Duration = Duration::from_millis(400);
@@ -312,8 +326,9 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed, and the title gets nothing until the closing press is let go, and the rest
+    /// for at most [`SWALLOW_MAX`].
+    swallow: Option<CloseHold>,
     /// A line for the next screen (a refused change).
     note: Option<String>,
     /// A chord of the player's own is being recorded (the Controle tab).
@@ -476,10 +491,10 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
     }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
-            close(s);
+            close_with(s, TOGGLE);
         } else {
             s.menu.open = true;
-            s.menu.swallow = false;
+            s.menu.swallow = None;
             if s.menu.tab >= tab_count() {
                 s.menu.tab = MODS_TAB;
             }
@@ -489,10 +504,19 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        if let Some(hold) = &mut s.menu.swallow {
+            hold.sources &= held;
+            if hold.sources != 0 || (anything && Instant::now() < hold.deadline) {
+                return true;
+            }
+            if anything {
+                tracing::warn!(
+                    actions = held,
+                    "settings menu: input still held after closing, given back to the title"
+                );
+            }
+            s.menu.swallow = None;
         }
-        s.menu.swallow = false;
         return false;
     }
     let now = Instant::now();
@@ -651,6 +675,12 @@ fn on_pick_row(s: &State) -> bool {
 }
 
 fn close(s: &mut State) {
+    close_with(s, BACK);
+}
+
+/// [`close`], by the press of `sources` (F10, or Escape/B): the title gets nothing while those
+/// stay held, and nothing else held for at most [`SWALLOW_MAX`] (VODKA #1118).
+fn close_with(s: &mut State, sources: u32) {
     stop_capture(s);
     // (A value still being chosen is set: closing is not cancelling; Escape
     // or B on a value being chosen took it back before this.)
@@ -660,7 +690,7 @@ fn close(s: &mut State) {
     s.menu.restart = false;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(CloseHold { sources: s.menu.held & sources, deadline: Instant::now() + SWALLOW_MAX });
     menu::hide();
 }
 
@@ -1360,8 +1390,11 @@ fn mark_of(key: &str, word: Option<&str>, word_of: &dyn Fn(&str) -> Option<&'sta
     let by_upscaler = |w: Option<&str>| match w {
         Some("dlss") => Some(Mark::Nvidia),
         Some("fsr") => Some(Mark::Amd),
+        // FAVELA (14/12): Intel XeSS.
+        Some("xess") => Some(Mark::Intel),
         _ => None,
     };
+    let xefg = word_of("frame_generation_backend") == Some("xess");
     match key {
         "upscaler" => by_upscaler(word),
         "upscaler_mode" | "upscaler_sharpening" => by_upscaler(word_of("upscaler")),
@@ -1370,10 +1403,13 @@ fn mark_of(key: &str, word: Option<&str>, word_of: &dyn Fn(&str) -> Option<&'sta
             let fg = if key == "frame_generation" { word } else { word_of("frame_generation") };
             match fg {
                 Some("off") => None,
+                // FAVELA (14/12): XeSS-FG generates whatever the generator is.
+                _ if xefg => Some(Mark::Intel),
                 Some(w) if w.contains("nvidia") => Some(Mark::Nvidia),
                 _ => by_upscaler(word_of("frame_generator").or_else(|| word_of("upscaler"))),
             }
         }
+        "frame_generation_backend" if word == Some("xess") => Some(Mark::Intel),
         "frame_generation_backend" | "dlss5" | "reflex" | "frame_warp" | "ray_reconstruction" => Some(Mark::Nvidia),
         "anti_lag" | "anti_lag_max_fps" => Some(Mark::Amd),
         "console" => Some(Mark::Xbox),
@@ -1382,12 +1418,12 @@ fn mark_of(key: &str, word: Option<&str>, word_of: &dyn Fn(&str) -> Option<&'sta
     }
 }
 
-/// FAVELA (13/12): the marks of whose the options of tab `at` are: NVIDIA
-/// and AMD on NVIDIA e DLSS; the DualSense and the Xbox pad on Controle; the
+/// FAVELA (13/12): the marks of whose the options of tab `at` are: NVIDIA,
+/// AMD and (14/12) Intel on NVIDIA e DLSS; the DualSense and the Xbox pad on Controle; the
 /// Xbox on Desempenho (the console); the PC on Tela e FPS.
 fn tab_marks(at: usize) -> &'static [Mark] {
     match TABS.get(at).map(|t| t.0) {
-        Some("menu.tab.nvidia") => &[Mark::Nvidia, Mark::Amd],
+        Some("menu.tab.nvidia") => &[Mark::Nvidia, Mark::Amd, Mark::Intel],
         Some("menu.tab.controle") => &[Mark::PlayStation, Mark::Xbox],
         Some("menu.tab.speed") => &[Mark::Xbox],
         Some("menu.tab.screen") => &[Mark::Pc],
@@ -1687,6 +1723,18 @@ mod tests {
                 _ => None,
             }
         };
+        // FAVELA (14/12): Intel XeSS and XeSS-FG.
+        assert_eq!(super::mark_of("upscaler", Some("xess"), &words(None, None, None)), Some(Mark::Intel));
+        assert_eq!(super::mark_of("upscaler_mode", Some("quality"), &words(Some("xess"), None, None)), Some(Mark::Intel));
+        assert_eq!(super::mark_of("frame_generation_backend", Some("xess"), &words(None, None, None)), Some(Mark::Intel));
+        assert_eq!(super::mark_of("frame_generation_backend", Some("streamline"), &words(None, None, None)), Some(Mark::Nvidia));
+        let xefg = |key: &str| match key {
+            "upscaler" => Some("dlss"),
+            "frame_generation_backend" => Some("xess"),
+            _ => None,
+        };
+        assert_eq!(super::mark_of("frame_generation", Some("2x"), &xefg), Some(Mark::Intel), "XeSS-FG generates");
+        assert_eq!(super::mark_of("frame_generation", Some("off"), &xefg), None);
         let dlss = words(Some("dlss"), None, Some("2x"));
         assert_eq!(super::mark_of("upscaler", Some("dlss"), &dlss), Some(Mark::Nvidia));
         assert_eq!(super::mark_of("upscaler", Some("fsr"), &dlss), Some(Mark::Amd));
@@ -1715,7 +1763,7 @@ mod tests {
         assert_eq!(super::mark_of("lod_scale", Some("1.0"), &dlss), None, "the title's own: none");
         // The tabs.
         let at = |name: &str| TABS.iter().position(|t| t.0 == name).expect("the tab");
-        assert_eq!(super::tab_marks(at("menu.tab.nvidia")), &[Mark::Nvidia, Mark::Amd]);
+        assert_eq!(super::tab_marks(at("menu.tab.nvidia")), &[Mark::Nvidia, Mark::Amd, Mark::Intel]);
         assert_eq!(super::tab_marks(at("menu.tab.screen")), &[Mark::Pc]);
         assert!(super::tab_marks(at("menu.tab.light")).is_empty());
     }

@@ -155,6 +155,24 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    // `LARP_KEEP_SRV_LAYOUT=1` (`crate::barriers::keep_srv_layout`; vodka-rdna 098203d,
+    // larpcity/larp pull request 5502): the source bracketed to a copy's read around the copy,
+    // from the layout this list set it in; checked before `first_use` and `uses` are noted, so
+    // a skipped copy is never taken as up to date by later draws of the list. Without the
+    // switch: no barrier, as before.
+    let source_copy = crate::resource::host_side_ref(source).map(|(copy, _)| copy);
+    // (With the switch: a view already copied in this list and not written since returns here,
+    // before the list's entries are scanned, as below without the switch.)
+    if crate::barriers::keep_srv_layout() && !list.needs_alias_copy(placed as usize, source_copy) {
+        return true;
+    }
+    let (to_copy, back_from_copy, source_is_dsr) = match source_copy {
+        Some(copy) => match crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE) {
+            Some(triple) => triple,
+            None => return false,
+        },
+        None => (Vec::new(), Vec::new(), false),
+    };
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
@@ -162,7 +180,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side_ref(source).is_some_and(|(copy, _)| list.uses(source, copy, COPY_SOURCE));
+    let keep_srv = crate::barriers::keep_srv_layout();
+    let written = source_copy.is_some_and(|copy| {
+        const DEPTH_READ: u32 = 0x20;
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        let state = if keep_srv && copy.rest().is_none() {
+            if source_is_dsr { DEPTH_READ } else { SHADER_READ }
+        } else {
+            COPY_SOURCE
+        };
+        list.uses(source, copy, state)
+    });
     if !first && !written {
         return true;
     }
@@ -227,12 +255,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
+        crate::barriers::record_textures(&list.list, &back_from_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {

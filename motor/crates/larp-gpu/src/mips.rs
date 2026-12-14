@@ -704,10 +704,70 @@ pub fn set_levels(handle: u64, first: u32) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        let before = r.target;
-        add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        add(if first < r.target { GROWN } else { SHRUNK }, 1);
+        let new = level_delta(r, first);
+        open_change(&mut m.store, r, first, new);
     });
+}
+
+/// `LARP_MIPS_KEEP_WHOLE` (FAVELA, partial port of skuza-oss/vodka v0.7.1 0585b408 "preserve
+/// previous complete 2D/3D textures when partial/in-place updates fail"; off unless `1`): a
+/// change that would show a volume (or replace a whole texture) with pieces missing, or relies
+/// on levels the shown texture lacks, is dropped and the complete texture shown before stays.
+/// Without upstream's allocation confirmation; for an in-game A/B first.
+fn keep_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_MIPS_KEEP_WHOLE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "textures: LARP_MIPS_KEEP_WHOLE=1, a partial change keeps the complete texture shown before (VODKA v0.7.1)"
+            );
+        }
+        on
+    })
+}
+
+/// A partial change dropped by [`keep_whole`]: counted, and said the first time.
+fn kept_whole_note() {
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    if KEPT.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "textures: a partial change was dropped, the complete texture shown before stays (LARP_MIPS_KEEP_WHOLE)"
+        );
+    }
+}
+
+/// The levels a change to `first` brings (VODKA v0.7.1 `level_delta`). A volume growth
+/// normally copies the levels from the previous target. A refused change leaves the shown
+/// texture coarser (or absent), and any earlier queued change could still be the last one to
+/// succeed. If that leaves a gap, the whole requested suffix comes from the growth's own read
+/// ([`keep_whole`] only). Drops bring no bytes.
+fn level_delta(r: &Record, first: u32) -> (u32, u32) {
+    let before = r.target;
+    if keep_whole()
+        && first < before
+        && r.key[0] == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > before)
+            || r.changes.iter().any(|c| c.first > before))
+    {
+        return (first, levels_of(r).max(first));
+    }
+    (first, before.max(first))
+}
+
+/// The (level, slice) pieces of the levels `new` brings that no read brought whole.
+fn missing_pieces(shape: &Shape, new: (u32, u32), done: &BTreeSet<(u32, u32)>) -> usize {
+    let layout = shape.layout();
+    let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let slices = if volume { 1 } else { layout.slices };
+    (new.0..new.1.min(layout.desc.mips))
+        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+        .filter(|p| !done.contains(p))
+        .count()
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1575,7 +1635,22 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
-    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+    while let Some(c) = r.changes.front().filter(|c| c.issued && c.open == 0) {
+        // (VODKA v0.7.1, with `LARP_MIPS_KEEP_WHOLE`: a failed growth can leave the actual
+        // source coarser than the target, and a delta relying on missing levels cannot replace
+        // it; a widened read may bring none of the requested new levels)
+        if keep_whole() && !c.found {
+            let drop_only = c.new.0 == c.new.1;
+            let shown = r.shown.as_ref().map(|(base, ..)| *base);
+            let gap = c.shape.as_ref().is_some_and(|shape| c.new.1 < shape.layout().desc.mips)
+                && shown.is_none_or(|base| base > c.new.1);
+            let no_new = !drop_only && !c.done.iter().any(|&(level, _)| (c.new.0..c.new.1).contains(&level));
+            if gap || no_new {
+                kept_whole_note();
+                r.changes.pop_front();
+                continue;
+            }
+        }
         let Some(c) = r.changes.pop_front() else { break };
         complete(store, handle, r, c);
     }
@@ -1590,6 +1665,13 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// no copy (module comment, "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    // (a texture that could not be made: nothing to show; VODKA v0.7.1)
+    if keep_whole() && hosted.unmade() {
+        if c.found && let Some(name) = c.name {
+            store.release(name, &hosted);
+        }
+        return;
+    }
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
@@ -1606,11 +1688,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let slices = if three_d { 1 } else { layout.slices };
+    let missing = missing_pieces(&shape, c.new, &c.done);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -1667,6 +1747,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    // (VODKA v0.7.1, with `LARP_MIPS_KEEP_WHOLE`: the view exposes every array slice; a failed
+    // read of one slice must not displace the complete source, nor a partial volume replace
+    // what is shown. The first 2D texture still shows with only some pieces present.)
+    if keep_whole() && (three_d || r.shown_whole) && (!whole || c.first >= layout.desc.mips) {
+        kept_whole_note();
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));

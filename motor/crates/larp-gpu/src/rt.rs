@@ -1862,8 +1862,17 @@ fn build_bound() -> bool {
     })
 }
 
+/// The bytes a build writes at its destination: an update, the standing structure's size
+/// (`standing`; a full build's when none is mapped there); a full build, `full`. From the merged
+/// revision of larpcity/larp#6369 (gamingwithhomie), GPL-3.0.
+#[inline]
+fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
+    if updating { standing.unwrap_or(full) } else { full }
+}
+
 /// The bytes a build may write: the span taken in a reserved block and the range the title
 /// gave the structure (`None`: not known or not bounded), the smaller of the two.
+#[inline]
 fn build_room(spanned: Option<u64>, title_range: Option<u64>) -> u64 {
     match (spanned, title_range) {
         (Some(spanned), Some(range)) => spanned.min(range),
@@ -1880,7 +1889,10 @@ fn build_room(spanned: Option<u64>, title_range: Option<u64>) -> u64 {
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+/// With the block and the span, the range itself: a build is checked against it again where it
+/// is recorded ([`build_room`]), with no lock of the title's taken there (larpcity/larp#6369,
+/// merged revision).
+fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -1904,9 +1916,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+        Some((block, range, None)) => Some((block, None, range)),
+        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some((block, Some(Arc::new(span)), range)),
             None => refuse(None),
         },
     }
@@ -2368,6 +2380,9 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    /// A build's: the range the title gave its destination, read at the call with the span
+    /// ([`placed`]). 0 for a rehydrate's (it has no block).
+    range: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2419,10 +2434,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let Some((block, span, range)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
+            job.range = range;
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -2584,7 +2600,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
@@ -2744,6 +2760,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        range: 0,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3823,13 +3840,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The range the title gave the structure at its address (its arena entry, or its
-            // block), taken before the map is locked (the arena's entries take a lock of the
-            // title's). Only read when the bound is on ([`build_bound`]).
-            let title_range = if build_bound() {
-                job.block.as_ref().map(|_| range_at(job.dest).map_or(0, |r| r.1))
-            } else {
-                None
-            };
+            // block), read at the call with the span ([`placed`], `Job::range`): no lock of the
+            // title's is taken here (the arena's entries take one). Only used when the bound is on
+            // ([`build_bound`]).
+            let title_range = if build_bound() { job.block.as_ref().map(|_| job.range) } else { None };
             // The structure mapped there now (its level, whether it takes updates, its size,
             // buffer and address, its range of a slab): the map is not locked over the host's
             // calls below.
@@ -3884,8 +3898,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // let such a full build write into the structures after it, which the next top-level
             // build read as garbage: Xid 13 or Xid 109 on NVIDIA. larpcity/larp#6369.)
             {
-                let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
+                let writes = build_writes(updating, m.get(&job.dest).map(|s| s.size), info.ResultDataMaxSizeInBytes);
                 let room = build_room(job.span.as_ref().map(|s| s.1), title_range);
                 if writes > room {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
@@ -5966,7 +5979,7 @@ mod rt_pool_tests {
 
 #[cfg(test)]
 mod build_room_tests {
-    use super::build_room;
+    use super::{build_room, build_writes};
 
     #[test]
     fn a_build_is_bounded_by_the_smaller_of_span_and_title_range() {
@@ -5977,6 +5990,38 @@ mod build_room_tests {
         assert_eq!(build_room(Some(4096), Some(42_112)), 4096);
         // a range that changed to 0 since the call refuses every build
         assert_eq!(build_room(None, Some(0)), 0);
+    }
+
+    /// The size check `record_jobs` makes before a build is recorded, from the tests of the
+    /// merged larpcity/larp#6369 (gamingwithhomie), GPL-3.0: `build_writes` the bytes it writes,
+    /// `build_room` the bytes it may write. With no span (whole buffers, no reserved block) the
+    /// title's range alone must still bound it.
+    #[test]
+    fn a_build_never_writes_past_the_range_the_title_gave_it() {
+        const KIB4: u64 = 4096;
+        const KIB8: u64 = 8192;
+        // An update in place writes the standing structure's size: fits exactly.
+        assert!(build_writes(true, Some(KIB4), KIB8) <= build_room(None, Some(KIB4)));
+        // The update became a full build (the structure no longer takes it): 8 KiB into 4 KiB.
+        assert!(build_writes(false, Some(KIB4), KIB8) > build_room(None, Some(KIB4)));
+        // A smaller span wins over the title's range.
+        assert!(build_writes(true, Some(KIB4), KIB8) > build_room(Some(2048), Some(KIB4)));
+        // No block and no span (a rehydrate's): not limited by this check.
+        assert!(build_writes(false, Some(KIB4), KIB8) <= build_room(None, None));
+
+        // The reported case: a 64,896-byte rebuild of a structure the title compacted into
+        // 42,112 bytes. Refused with no span, and with a 65,536-byte span that would let it in.
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert!(build_writes(false, Some(COMPACTED), REBUILD) > build_room(None, Some(COMPACTED)));
+        assert!(build_writes(false, Some(COMPACTED), REBUILD) > build_room(Some(65_536), Some(COMPACTED)));
+        // Control: the update that is still an update writes the compacted size, an exact fit.
+        assert!(build_writes(true, Some(COMPACTED), REBUILD) <= build_room(None, Some(COMPACTED)));
+        assert!(build_writes(true, Some(COMPACTED), REBUILD) <= build_room(Some(65_536), Some(COMPACTED)));
+        // An update with nothing standing there is a full build's size.
+        assert_eq!(build_writes(true, None, REBUILD), REBUILD);
+        // A range the title's arena no longer has (0) admits no build.
+        assert!(build_writes(false, None, REBUILD) > build_room(None, Some(0)));
     }
 }
 

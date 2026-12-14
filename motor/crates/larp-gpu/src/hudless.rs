@@ -60,7 +60,10 @@ pub(crate) fn wanted() -> bool {
     // FAVELA: or Streamline's frame generation with `LARP_SL_TAG_NOW=1` and
     // `LARP_SL_HUDLESS=1` (`crate::slfg::wants_hudless`).
     !OFF.load(Ordering::Relaxed)
-        && (crate::dlssfg::generated_each() != 0 || crate::framewarp::wants_inputs() || crate::slfg::wants_hudless())
+        && (crate::dlssfg::generated_each() != 0
+            || crate::framewarp::wants_inputs()
+            || crate::slfg::wants_hudless()
+            || crate::xefg::wants_hudless())
 }
 
 /// FAVELA: `LARP_UI_PLANE_4K=1` (`apps/larp` hooks' `ui_plane_4k`): 0 not

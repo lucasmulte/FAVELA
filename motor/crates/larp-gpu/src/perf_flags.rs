@@ -67,6 +67,16 @@ pub(crate) fn opt_heap_pass_claim() -> bool {
     env_bool(&ON, "LARP_OPT_HEAP_PASS_CLAIM", "heap pass frame claimed before its lock")
 }
 
+/// Whether the descriptor heap pass leaves alone an untouched slot whose old
+/// watch now meets a buffer the GPU took (`draw::Picks::defer_taken`).
+/// Port of larpcity/larp#5071 (larping-clanker), GPL-3.0. A correctness fix:
+/// on by default; `0` mirrors such slots as before.
+#[inline]
+pub(crate) fn heap_taken_defer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HEAP_TAKEN_DEFER", "heap pass leaves stale slots over GPU-taken buffers")
+}
+
 /// Whether the descriptor heap pass leaves out of the next pass the slots it
 /// remade itself while it looked at them (`HostHeap::note_buffer`).
 /// Port of larpcity/larp#2839 (TreXito), GPL-3.0.

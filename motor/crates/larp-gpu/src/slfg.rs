@@ -168,6 +168,16 @@ pub(crate) fn preload() -> bool {
         if !live_switch() || backend_streamline() {
             return false;
         }
+        // FAVELA (14/12): XeSS-FG asked for: its swap chain is the run's
+        // (`crate::xefg`), so Streamline stays out (no change to it later).
+        if crate::xefg::backend_asked() {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_FG_BACKEND_LIVE=1: Streamline is not loaded: XeSS-FG is the backend asked for (its swap chain is \
+                 the run's)"
+            );
+            return false;
+        }
         let nvidia = first_card().is_some_and(|desc| desc.VendorId == NVIDIA);
         let files = nvidia && find_runtime().inspect_err(|missing| tracing::info!(target: "larp_gpu::host", "LARP_FG_BACKEND_LIVE=1: Streamline is not loaded: {missing}; the backend changes at the next start")).is_ok();
         if files {
@@ -269,6 +279,7 @@ pub fn backend_streamline() -> bool {
         // settings' ngx is their default, not told apart: it gives way).
         let defaulted = !on
             && env.is_none()
+            && !crate::xefg::backend_asked()
             && default_switch()
             && first_card().is_some_and(|desc| desc.VendorId == NVIDIA)
             && find_runtime().inspect_err(|missing| tracing::info!("LARP_SL_DEFAULT=1: Streamline stays out: {missing}")).is_ok();
@@ -302,10 +313,11 @@ pub fn backend_word(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     let value = value?.to_str()?.trim().to_ascii_lowercase();
     match value.as_str() {
         "streamline" | "sl" | "1" => Some(true),
-        "ngx" | "0" => Some(false),
+        // (FAVELA 14/12: XeSS-FG's words, `crate::xefg::backend_word`: not Streamline)
+        "ngx" | "0" | "xess" | "xefg" | "2" => Some(false),
         "" => None,
         other => {
-            tracing::warn!("LARP_FG_BACKEND={other} is not ngx, streamline, sl, 0 or 1; not used");
+            tracing::warn!("LARP_FG_BACKEND={other} is not ngx, streamline, sl, xess, 0, 1 or 2; not used");
             None
         }
     }
@@ -2181,8 +2193,12 @@ mod tests {
         assert_eq!(word("1"), Some(true));
         assert_eq!(word(" 0 "), Some(false));
         assert_eq!(backend_word(None), None, "unset");
-        for v in ["", "streamlin", "2", "dlss"] {
+        for v in ["", "streamlin", "dlss"] {
             assert_eq!(word(v), None, "{v:?}");
+        }
+        // FAVELA (14/12): XeSS-FG's words name another backend: not Streamline.
+        for v in ["xess", "XeSS", "xefg", "2"] {
+            assert_eq!(word(v), Some(false), "{v:?}");
         }
     }
 

@@ -649,8 +649,22 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             }
         }
     }
+    // FAVELA (14/12): Intel XeSS, only looked for here: its library is loaded
+    // when XeSS is first asked for (`larp_gpu::xess::ready`), so a run that
+    // never picks it never touches it. Missing, the upscaler asked before it
+    // answers where it is asked for.
+    match larp_hle::xess::available() {
+        Ok(path) => {
+            println!("dlss           XeSS: {path} (loaded when asked for)");
+            ready = true;
+        }
+        Err(why) => {
+            println!("dlss           XeSS not there: {why}");
+            dlss::missing(dlss::XESS, &why);
+        }
+    }
     if !ready {
-        not_used("neither DLSS nor FSR is there");
+        not_used("neither DLSS, FSR nor XeSS is there");
         // The title's own upscaler still takes native (its TAA at the
         // output's size), at the start only: no frame reset is hooked.
         if crate::hooks::own_scale(image.base(), &mode) {

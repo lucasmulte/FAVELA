@@ -394,6 +394,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            // (FAVELA 14/12: XeSS's number)
+            "3" if s.target == Target::Upscaler => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -544,11 +546,16 @@ fn mechanic_env_value(s: &Setting, m: Mechanic, text: &str) -> Option<f64> {
 }
 
 /// FAVELA: the frame generation backend's value of a word (`LARP_FG_BACKEND`):
-/// 0 ours (`ngx`, `0`), 1 Streamline (`streamline`, `sl`, `1`). Read by
-/// `larp_gpu::slfg::backend_word`, the reader of the variable there, so the
+/// 0 ours (`ngx`, `0`), 1 Streamline (`streamline`, `sl`, `1`), 2 XeSS-FG
+/// (`xess`, `xefg`, `2`; 14/12). Read by `larp_gpu::slfg::backend_word` and
+/// `larp_gpu::xefg::backend_word`, the readers of the variable there, so the
 /// two never differ.
 fn backend_value(text: &str) -> Option<f64> {
-    larp_gpu::slfg::backend_word(Some(std::ffi::OsStr::new(text))).map(|streamline| if streamline { 1.0 } else { 0.0 })
+    let word = Some(std::ffi::OsStr::new(text));
+    if larp_gpu::xefg::backend_word(word) == Some(true) {
+        return Some(2.0);
+    }
+    larp_gpu::slfg::backend_word(word).map(|streamline| if streamline { 1.0 } else { 0.0 })
 }
 
 /// Gives the layer the value of one of its own options that takes effect
@@ -591,7 +598,11 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
         Target::DisplayMode => larp_gpu::ask_display_mode(value.and_then(larp_gpu::DisplayMode::of_value), from),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         // Taken when the host device is made (later: at the next start).
-        Target::FrameGenerationBackend => larp_gpu::slfg::ask_backend(value == Some(1.0)),
+        Target::FrameGenerationBackend => {
+            larp_gpu::slfg::ask_backend(value == Some(1.0));
+            // FAVELA (14/12): XeSS-FG, taken when the swap chain is first made.
+            larp_gpu::xefg::ask_backend(value == Some(2.0));
+        }
         Target::NeuralRendering => {}
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::Language => {
@@ -701,6 +712,7 @@ fn native_key(upscaler: u32) -> &'static str {
     match upscaler {
         larp_gpu::dlss::DLSS => "menu.choice.native_dlaa",
         larp_gpu::dlss::FSR => "menu.choice.native_fsr",
+        larp_gpu::dlss::XESS => "menu.choice.native_xess",
         _ => "menu.choice.native_own",
     }
 }
@@ -743,6 +755,8 @@ fn display_choice(target: Target, text: &str) -> String {
         // (names, the same in every language)
         "ngx" => return "NGX".to_owned(),
         "streamline" => return "Streamline".to_owned(),
+        // (FAVELA 14/12: Intel's name for it)
+        "xess" => return "XeSS".to_owned(),
         "monitor" => Some("menu.choice.monitor"),
         "fullscreen" => Some("menu.choice.fullscreen"),
         "borderless" => Some("menu.choice.borderless"),
@@ -792,7 +806,7 @@ fn ours_status(target: Target) -> String {
         Target::Ambient => larp_gpu::ambient::status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
-        Target::FrameGenerationBackend => larp_gpu::slfg::backend_status(),
+        Target::FrameGenerationBackend => larp_gpu::xefg::backend_status().unwrap_or_else(larp_gpu::slfg::backend_status),
         Target::NeuralRendering => larp_core::i18n::text(if larp_gpu::dlss::neural_rendering() {
             "status.dlss5_found"
         } else {

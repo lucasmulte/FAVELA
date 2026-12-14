@@ -122,6 +122,13 @@ pub(crate) struct HostHeap {
     /// (for [`HostHeap::buffer_slots`], [`HostHeap::buffer_slot_freed`], and
     /// [`HostHeap::note_buffer`]).
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// View heaps: 1 bit per title slot, set while a buffer view slot the
+    /// title freed is held back from its pool (`crate::slotfree`): lists in
+    /// flight may still pick it by an index from before the free, so no
+    /// making lets go of its host slot or its stride until the hold ends
+    /// ([`HostHeap::buffer_slot_freeing`], [`HostHeap::buffer_slot_returning`]).
+    /// Port of larpcity/larp#6652 (aptenstudio), GPL-3.0.
+    buffer_held: Box<[std::sync::atomic::AtomicU64]>,
     /// Lock-free 1-bit-per-slot dirty set of buffer slots written or freed
     /// since [`HostHeap::buffer_changes`] last drained them.
     changed_bits: Box<[std::sync::atomic::AtomicU64]>,
@@ -688,6 +695,9 @@ impl HostHeap {
             strides,
             shifts,
             is_buffer: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            buffer_held: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed_bits: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
@@ -1599,7 +1609,8 @@ impl HostHeap {
     /// (`super::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
-    /// there. Counted.
+    /// there; a slot held back from the pool ([`HostHeap::buffer_slot_freeing`])
+    /// is given when its hold ends instead. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         thread_local! {
@@ -1620,6 +1631,70 @@ impl HostHeap {
         }
         if self.is_buffer_slot(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
+            if !self.buffer_slot_held(index) {
+                self.mark_changed(index);
+            }
+        }
+    }
+
+    /// Whether title slot `index` is a buffer view slot the title freed that
+    /// is held back from its pool ([`HostHeap::buffer_slot_freeing`]).
+    #[inline]
+    pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        // `make_from` and `buffer_slot_freeing` both hold `made_locks` for
+        // `index`'s stripe, so a making after `buffer_slot_freeing` (and
+        // after `crate::slotfree::defer` clears the tag) sees the bit under
+        // that mutex. Acquire pairs with `set_buffer_held`'s Release for the
+        // heap pass's unlocked look (`crate::draw`, which looks again after
+        // `mirror` took the stripe lock).
+        self.buffer_held
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    /// Sets or clears the hold of title slot `index`; whether it was set.
+    fn set_buffer_held(&self, index: u32, held: bool) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let bit = 1u64 << (index & 63);
+        let Some(w) = self.buffer_held.get((index as usize) >> 6) else {
+            return false;
+        };
+        let was = if held { w.fetch_or(bit, AcqRel) } else { w.fetch_and(!bit, AcqRel) };
+        was & bit != 0
+    }
+
+    /// The title is about to free title slot `index`, and the free is held
+    /// back from its pool until no list in flight can pick the slot
+    /// (`crate::slotfree`; told by `super::view_slot_freeing`): a slot that
+    /// holds a buffer view keeps its host slot, its stride and its place
+    /// among the buffer slots until [`HostHeap::buffer_slot_returning`], as
+    /// a slot that showed a texture keeps it (`crate::texevents::freed_held`).
+    /// Port of larpcity/larp#6652 (aptenstudio), GPL-3.0.
+    pub(crate) fn buffer_slot_freeing(&self, index: u32) {
+        if index >= self.count {
+            return;
+        }
+        // Under the slot's stripe lock: a making under way has noted
+        // `is_buffer` before it is read here (`note_buffer` changes it only
+        // under this lock), and every later making sees the hold through
+        // the same mutex.
+        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_buffer_slot(index) {
+            self.set_buffer_held(index, true);
+        }
+    }
+
+    /// `crate::slotfree` is about to give title slot `index` back to the
+    /// title's pool: a hold of [`HostHeap::buffer_slot_freeing`] ends, and a
+    /// buffer view slot is given by the next [`HostHeap::buffer_changes`],
+    /// whose look at it finds no view there and makes it null.
+    pub(crate) fn buffer_slot_returning(&self, index: u32) {
+        let was_held = self.set_buffer_held(index, false);
+        if was_held || self.is_buffer_slot(index) {
             self.mark_changed(index);
         }
     }
@@ -2077,6 +2152,15 @@ impl HostHeap {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // A buffer view slot the title freed keeps what it shows, and its
+        // stride, until the title's pool has it back, for the lists that may
+        // pick it by an index from before the free
+        // ([`HostHeap::buffer_slot_freeing`]; made null after the hold ends).
+        // (A record that still names the view, read between the hold and
+        // the clearing of its tag, is made as it is.)
+        if view.is_none() && self.buffer_slot_held(index) {
+            return None;
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -5276,6 +5360,94 @@ mod tests {
         assert_eq!(null_fill_block_size(128), 128);
         assert_eq!(null_fill_block_size(2048), 2048);
         assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+
+    /// A buffer view slot the title frees while `crate::slotfree` holds it
+    /// back from the pool keeps its host slot, its stride and its place
+    /// among the buffer slots, whatever makes it, until the hold ends; then
+    /// the next look at it finds it changed and makes it null. A slot freed
+    /// with no hold is a change at once, and a buffer slot nobody freed is
+    /// left alone. Adapted from the test of larpcity/larp#6652 (aptenstudio), GPL-3.0.
+    #[test]
+    fn a_held_freed_buffer_slot_keeps_its_view_until_it_returns() {
+        use larp_shader::emit::VIEW_STRIDE_BITS;
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        let stride = |index: u32| {
+            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
+            // SAFETY: inside the table's mapping, which the heap owns.
+            unsafe { (*data as *const u32).add(index as usize).read_volatile() & VIEW_STRIDE_BITS }
+        };
+        let listed = |index: u32| heap.buffer_slots().contains(&index);
+        let made = |index: u32| heap.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        // A typed unordered buffer view of R32_FLOAT (format 41, buffer
+        // dimension): 4 bytes an element, by the format.
+        let view = View::Unordered(0, 0, Some([41, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+        // Slot 5 is freed and held, 9 freed with no hold, 7 never freed.
+        let (held, unheld, kept) = (5u32, 9u32, 7u32);
+        let mut records = [[0u32; 8]; 3];
+        let handles: Vec<u64> = records.iter_mut().map(|r| r.as_mut_ptr() as u64).collect();
+        for (&index, &handle) in [held, unheld, kept].iter().zip(&handles) {
+            assert!(super::super::write_record(handle, view.clone()));
+            assert!(heap.make_from(index, handle, By::Draw, false).is_some());
+            assert_ne!(made(index), 0, "slot {index} host descriptor made");
+            assert_eq!(stride(index), 4, "slot {index} made");
+            assert!(listed(index), "slot {index} made");
+        }
+        let (held_made, kept_made) = (made(held), made(kept));
+        let _ = heap.buffer_changes();
+
+        // The title's free, as the detour of its pool's free tells it: told
+        // the slot goes, the record's tag cleared, told it went.
+        let free = |index: u32, handle: u64, hold: bool| {
+            if hold {
+                heap.buffer_slot_freeing(index);
+            }
+            // SAFETY: the record's first word, the tag, of a live array.
+            unsafe { (handle as *mut u32).write_volatile(0) };
+            heap.buffer_slot_freed(index);
+        };
+        free(held, handles[0], true);
+        free(unheld, handles[1], false);
+        let changes = heap.buffer_changes();
+        assert!(!changes.contains(&held), "a held slot is no change while held: {changes:?}");
+        assert!(changes.contains(&unheld), "a slot freed with no hold is a change: {changes:?}");
+        assert!(!changes.contains(&kept), "{changes:?}");
+        assert!(heap.buffer_slot_held(held));
+        assert!(!heap.buffer_slot_held(unheld) && !heap.buffer_slot_held(kept));
+
+        // Held: no making lets go of the host descriptor, stride or buffer membership.
+        for (by, again) in [(By::Draw, false), (By::Drain, false), (By::Drain, true), (By::Write, true)] {
+            assert!(heap.make_from(held, handles[0], by, again).is_none());
+            assert_eq!(made(held), held_made, "held host descriptor nulled by {by:?}");
+            assert_eq!(stride(held), 4, "held slot made by {by:?}");
+            assert!(listed(held), "held slot made by {by:?}");
+        }
+        // The control: the same making of the slot freed with no hold makes it null.
+        assert!(heap.make_from(unheld, handles[1], By::Draw, false).is_none());
+        assert_eq!(made(unheld), 0, "unheld host descriptor must be nulled");
+        assert_eq!(stride(unheld), 0);
+        assert!(!listed(unheld));
+        assert_eq!(made(kept), kept_made);
+        assert_eq!(stride(kept), 4);
+        assert!(listed(kept));
+
+        // The hold ends: a change, and the next making makes the slot null.
+        heap.buffer_slot_returning(held);
+        assert!(!heap.buffer_slot_held(held));
+        let changes = heap.buffer_changes();
+        assert!(changes.contains(&held), "a slot whose hold ended is a change: {changes:?}");
+        assert!(!changes.contains(&kept), "{changes:?}");
+        assert!(heap.make_from(held, handles[0], By::Drain, false).is_none());
+        assert_eq!(made(held), 0, "returned host descriptor must be nulled");
+        assert_eq!(stride(held), 0);
+        assert!(!listed(held));
+        assert_eq!(made(kept), kept_made);
+        assert_eq!(stride(kept), 4);
+        assert!(listed(kept));
     }
 }
 

@@ -48,7 +48,8 @@ pub enum Target {
     /// is on (`larp_gpu::antilag::set_max_fps`): 0 no limit.
     AntiLagMaxFps,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
-    /// title's own, 1 DLSS, 2 FSR.
+    /// title's own, 1 DLSS, 2 FSR; FAVELA (14/12): 3 Intel XeSS
+    /// (`larp_gpu::xess`).
     Upscaler,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
@@ -82,7 +83,9 @@ pub enum Target {
     /// FAVELA: how DLSS frame generation reaches the driver
     /// (`larp_gpu::slfg::ask_backend`): 0 the layer's own NGX path, 1 NVIDIA
     /// Streamline (which alone gives NVIDIA's own dynamic, 101 of
-    /// [`Target::FrameGeneration`]). Taken once, before the device is made.
+    /// [`Target::FrameGeneration`]); FAVELA (14/12): 2 Intel XeSS Frame
+    /// Generation with XeLL, Intel's swap chain (`larp_gpu::xefg`). Taken once,
+    /// before the device (Streamline) or the swap chain (XeSS-FG) is made.
     FrameGenerationBackend,
     /// FAVELA: DLSS 5, NVIDIA's neural rendering (`larp_gpu::dlss::neural_rendering`):
     /// 0 off, the only value until NVIDIA publishes its plugin.
@@ -519,8 +522,8 @@ const HDR_PAPER_WHITE: &[Choice] = &[
 /// FAVELA: the key of dynamic frame generation's target.
 pub const FRAME_GENERATION_TARGET_KEY: &str = "frame_generation_target";
 
-/// FAVELA: the key of the frame generation backend (`ngx` or `streamline`),
-/// and why it waits for the next start.
+/// FAVELA: the key of the frame generation backend (`ngx`, `streamline` or,
+/// from 14/12, `xess`), and why it waits for the next start.
 pub const FRAME_GENERATION_BACKEND_KEY: &str = "frame_generation_backend";
 pub const FRAME_GENERATION_BACKEND_WHEN: &str = "Streamline is loaded before the device is made, once, at start";
 
@@ -769,9 +772,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own (off), which renders at two thirds of the output size, or at all of it with the mode Native (the game's TAA, no AI).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or Intel XeSS Super Resolution (XMX on Intel Arc, DP4a on other cards: dearer than DLSS on an RTX), in place of the title's own (off), which renders at two thirds of the output size, or at all of it with the mode Native (the game's TAA, no AI). XeSS needs Intel's libxess.dll from the launcher; without it, the upscaler chosen before answers.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -992,9 +995,9 @@ pub const SETTINGS: &[Setting] = &[
         key: FRAME_GENERATION_BACKEND_KEY,
         page: Page::Picture,
         label: "Frame generation backend",
-        about: "How DLSS frame generation runs: the layer's own (ngx), or through NVIDIA Streamline, which alone gives NVIDIA's own Dynamic Multi Frame Generation (frame generation: dynamic_nvidia). Streamline paces the frames itself; FSR frame generation does not run with it.",
+        about: "How DLSS frame generation runs: the layer's own (ngx), or through NVIDIA Streamline, which alone gives NVIDIA's own Dynamic Multi Frame Generation (frame generation: dynamic_nvidia). Streamline paces the frames itself; FSR frame generation does not run with it. Or Intel XeSS Frame Generation (xess): Intel's swap chain generates and paces the frames itself, 2x on NVIDIA and AMD cards and up to 4x on Intel Arc, with Intel's Xe Low Latency in place of Reflex and Anti-Lag 2 (both stay off while it runs); needs Intel's libxess_fg.dll and libxell.dll from the launcher, else the frame generation chosen before runs.",
         target: Target::FrameGenerationBackend,
-        choices: &[c("ngx", 0.0), c("streamline", 1.0)],
+        choices: &[c("ngx", 0.0), c("streamline", 1.0), c("xess", 2.0)],
         when: When::Start(FRAME_GENERATION_BACKEND_WHEN),
         env: Some("LARP_FG_BACKEND"),
     },

@@ -20,6 +20,12 @@
 //!   hold the input, the game's window is in front, and the player has
 //!   pressed nothing for [`PLAYER_QUIET`]; a player who presses anything once
 //!   the opening is over is left to it for the rest of the run;
+//! - the title's saves hold one to continue from: the save provider's listing of the
+//!   containers (`saves_listed`, from `saveinfo`) has a slot of saves (`SARC*`). With none (an
+//!   empty profile: a first opening, or the launcher's preparation on its copy without saves)
+//!   nothing is ever pressed: the screen up could be a first-run or legal one, and a press would
+//!   answer it for the player. Before the listing, nothing either (it comes at the save
+//!   provider's opening, seconds before the start screen);
 //! - at most [`MOST`] presses, [`RETRY`] apart, and none once an opening
 //!   scene has played after a press of ours (the press was taken; a pause
 //!   between two scenes of the opening is no start screen): a second press is
@@ -34,6 +40,11 @@
 //! opening's quiet is counted only while it is up: a minimized title is held
 //! back and not taken for one whose opening is over.
 //!
+//! In the launcher's preparation of the shaders (`larp_gpu::prep_only`) the title's window is
+//! cloaked and never activated, by design: there it counts as in front always ([`in_front`]),
+//! so the press its part 2 waits for is not held back by the window. A normal game keeps the
+//! rule above.
+//!
 //! Without the scene hook (another build of the title) nothing is pressed:
 //! the start screen cannot be told from the opening then.
 //!
@@ -42,7 +53,7 @@
 //! the world shows; this one waits for the opening and stops at the start.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long each press is held.
@@ -82,6 +93,8 @@ pub(super) struct Seen {
     pub(super) answered: bool,
     /// Since the last press began; `None`: none yet.
     pub(super) press_ago: Option<Duration>,
+    /// The title's saves hold one to continue from (a slot of saves); `None`: not listed yet.
+    pub(super) saves: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,11 +122,25 @@ pub(super) fn decide(s: Seen) -> Act {
     if s.answered || s.presses >= MOST {
         return Act::Done;
     }
+    // No save to continue from (an empty profile): never, so that no first-run or legal screen
+    // is answered for the player. Not listed yet: wait for the listing.
+    match s.saves {
+        Some(false) => return Act::Done,
+        None => return Act::Wait,
+        Some(true) => {}
+    }
     let settled = s.ready_ago.is_some_and(|ago| ago >= SETTLE);
     let opening_plays = s.scene_ago.is_some_and(|ago| ago < QUIET);
     let player_away = s.player_ago.is_none_or(|ago| ago >= PLAYER_QUIET);
     let rested = s.press_ago.is_none_or(|ago| ago >= RETRY);
     if settled && !opening_plays && player_away && rested && !s.held { Act::Press } else { Act::Wait }
+}
+
+/// Whether the game's window counts as in front for the press: `front` (a window of the game up,
+/// not minimized), or always in the launcher's preparation of the shaders (`prep_only`), whose
+/// window is cloaked and never activated by design. Pure, for testing.
+pub(super) fn in_front(front: bool, prep_only: bool) -> bool {
+    front || prep_only
 }
 
 /// Whether `LARP_AUTO_START=1`, read once.
@@ -139,6 +166,13 @@ fn asked() -> bool {
 
 /// The scene playback update is hooked (`apps/larp`).
 static SCENES_HOOKED: AtomicBool = AtomicBool::new(false);
+/// The title's saves, as last listed: [`SAVES_UNKNOWN`], [`SAVES_NONE`] or [`SAVES_SOME`].
+static SAVES: AtomicU8 = AtomicU8::new(SAVES_UNKNOWN);
+const SAVES_UNKNOWN: u8 = 0;
+const SAVES_NONE: u8 = 1;
+const SAVES_SOME: u8 = 2;
+/// The preparation's cloaked window was let through once (said once).
+static TOLD_CLOAKED: AtomicBool = AtomicBool::new(false);
 /// Polls with the game's picture up and nothing pressed yet (some 8 ms
 /// apart): for the one "why" line.
 static STARTED_POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -203,6 +237,48 @@ pub fn scene_update(opening: bool) {
     }
 }
 
+/// The title's saves were listed (when its save provider opens, and at each listing of its
+/// containers: `saveinfo`): `to_continue` of the `containers` are slots of saves (`SARC*`), what
+/// the start screen goes on from. None: an empty profile, and nothing is pressed this run (a
+/// press could answer a first-run or legal screen for the player). Said when it changes.
+pub fn saves_listed(to_continue: usize, containers: usize) {
+    let now = if to_continue > 0 { SAVES_SOME } else { SAVES_NONE };
+    let before = SAVES.swap(now, Ordering::Relaxed);
+    // The launcher's preparation does not wait for a second part no press can begin.
+    if larp_gpu::prep_only::on() && before != now {
+        larp_gpu::prep_only::no_save_to_continue(now == SAVES_NONE);
+    }
+    // (Read here, not through `asked`, which says its line once and may come first from here.)
+    let on = std::env::var_os("LARP_AUTO_START").is_some_and(|v| v == "1");
+    if before == now || !on || STARTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if now == SAVES_SOME {
+        tracing::info!(saves = to_continue, containers, "LARP_AUTO_START: the title's saves hold one to continue from; the start screen may be answered");
+        return;
+    }
+    tracing::info!(
+        containers,
+        "LARP_AUTO_START: no save to continue from (an empty profile): nothing is pressed this run, so no first-run or legal screen is answered for the player"
+    );
+    if larp_gpu::prep_only::on() {
+        tracing::info!(
+            target: "larp_gpu::host",
+            containers,
+            "prep-only: no save in this data copy: the start screen is not pressed, and a second part (its render phases) is not waited for: left to the first game"
+        );
+    }
+}
+
+/// [`SAVES`] as the decision sees it.
+fn saves_seen() -> Option<bool> {
+    match SAVES.load(Ordering::Relaxed) {
+        SAVES_SOME => Some(true),
+        SAVES_NONE => Some(false),
+        _ => None,
+    }
+}
+
 /// The title began to build its render phases (the start was taken), or
 /// ticks its game: nothing is pressed from now on.
 pub fn start_taken() {
@@ -227,6 +303,16 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
     if DONE.load(Ordering::Relaxed) || !asked() || !SCENES_HOOKED.load(Ordering::Relaxed) {
         return 0;
     }
+    // The launcher's preparation of the shaders: its window is cloaked and never activated, and
+    // counts as in front (a normal game keeps the rule).
+    let prep_only = larp_gpu::prep_only::on();
+    if prep_only && !front && !TOLD_CLOAKED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "prep-only: the title's window is cloaked and not in front; the start screen's press does not wait for it"
+        );
+    }
+    let front = in_front(front, prep_only);
     let held = !front || crate::settings::is_open() || larp_gpu::pipeline::holding_input() || larp_gpu::splash::covering();
     let now = Instant::now();
     let mut s = state();
@@ -267,6 +353,7 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
         presses: s.presses,
         answered: s.answered,
         press_ago: s.press_at.map(|at| now - at),
+        saves: saves_seen(),
     };
     // Waiting with the picture long up: why, said once (to tell from the log
     // why the start screen was not answered).
@@ -283,6 +370,7 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
                 scene_ago_ms = seen.scene_ago.map(|d| d.as_millis() as u64),
                 ready_ago_ms = seen.ready_ago.map(|d| d.as_millis() as u64),
                 player_ago_ms = seen.player_ago.map(|d| d.as_millis() as u64),
+                saves = ?seen.saves,
                 "LARP_AUTO_START: waiting at the start; why"
             );
         }
@@ -312,7 +400,7 @@ mod tests {
     /// This title's start screen: its picture up for a while, no opening
     /// scene yet (the opening comes after the press).
     fn at_start_screen() -> Seen {
-        Seen { ready_ago: S(6_000), ..Seen::default() }
+        Seen { ready_ago: S(6_000), saves: Some(true), ..Seen::default() }
     }
 
     #[test]
@@ -362,6 +450,32 @@ mod tests {
         assert_eq!(decide(Seen { presses: 1, press_ago: S(50_000), scene_ago: S(5_000), answered: true, ..at_start_screen() }), Act::Done);
         // No more than MOST.
         assert_eq!(decide(Seen { presses: MOST, press_ago: S(40_000), ..at_start_screen() }), Act::Done);
+    }
+
+    #[test]
+    fn never_without_a_save_to_continue_from() {
+        // An empty profile (the listing has no slot of saves): never, not even once the picture
+        // has settled, so that no first-run or legal screen is answered for the player.
+        assert_eq!(decide(Seen { saves: Some(false), ..at_start_screen() }), Act::Done);
+        assert_eq!(decide(Seen { saves: Some(false), ready_ago: S(600_000), ..at_start_screen() }), Act::Done);
+        // Not listed yet: wait for the listing, however long the picture has been up.
+        assert_eq!(decide(Seen { saves: None, ..at_start_screen() }), Act::Wait);
+        assert_eq!(decide(Seen { saves: None, ready_ago: S(600_000), ..at_start_screen() }), Act::Wait);
+        // Nor a second press after a first one with no scene: a profile without saves never
+        // gets the second press that could answer a second screen.
+        assert_eq!(decide(Seen { saves: Some(false), presses: 1, press_ago: S(45_000), ..at_start_screen() }), Act::Done);
+        // A save to continue from: as before.
+        assert_eq!(decide(Seen { saves: Some(true), ..at_start_screen() }), Act::Press);
+    }
+
+    #[test]
+    fn the_preparation_presses_with_its_window_cloaked_and_a_game_keeps_the_focus_rule() {
+        // The launcher's preparation: its cloaked window counts as in front.
+        assert!(in_front(false, true));
+        assert!(in_front(true, true));
+        // A normal game: in front only when a window of the game is up.
+        assert!(!in_front(false, false));
+        assert!(in_front(true, false));
     }
 
     #[test]

@@ -484,6 +484,9 @@ pub fn status() -> String {
         }
         crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
+        // FAVELA (14/12): XeSS's picture is sharpened as DLSS's is (the
+        // XeSS dispatch records the same pass, `crate::dlss`).
+        crate::dlss::XESS => larp_core::i18n::text("status.sharpen_nis_xess").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
 }

@@ -46,7 +46,12 @@
 //!   title's shaders read is one the layer's copies read too (frame
 //!   generation's copies of the upscaler's inputs, a cast view's copy),
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
-//!   does not know the layout a texture has at its start.
+//!   does not know the layout a texture has at its start. Under the opt-in
+//!   `LARP_KEEP_SRV_LAYOUT=1` ([`keep_srv_layout`]) SHADER_RESOURCE is kept
+//!   (an AMD card keeps DCC/HTILE compression there), and the layer's
+//!   in-list copies bracket the read where the list itself set the layout
+//!   of every subresource ([`bracket_in_list`]), and skip it where it did
+//!   not; another unbracketed reader of the layer's is not covered.
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
 //!   the common layout with any access: the layer reads the frame from it
 //!   there (`crate::host` `present`).
@@ -115,7 +120,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -218,11 +223,41 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// Whether the title's SHADER_RESOURCE layout is kept on the host (`LARP_KEEP_SRV_LAYOUT=1`, off
+/// unless set) instead of being widened to GENERIC_READ with COPY_SOURCE ([`side`]): RDNA keeps a
+/// texture's DCC/HTILE compression in SHADER_RESOURCE, and decompresses it for GENERIC_READ. The
+/// layer's in-list copies then bracket their reads ([`bracket_in_list`]). Vendor-neutral, opt-in:
+/// an NVIDIA A/B candidate for the -15 ms goal, never measured here.
+///
+/// Port of VGLALALA/vodka-rdna 098203d (pull request 78, by Sting Zhang; itself larpcity/larp
+/// pull request 5502 by vezlin1, open), GPL-3.0-or-later; adapted on 2026-12-14 for FAVELA
+/// (the proof line under `larp_gpu::host`).
+pub(crate) fn keep_srv_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEEP_SRV_LAYOUT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "barriers: the title's SHADER_RESOURCE layout kept on the host, in-list copies bracketed (LARP_KEEP_SRV_LAYOUT=1, opt-in, A/B)"
+            );
+        }
+        on
+    })
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_with(layout, access, sync, depth_unordered, keep_srv_layout())
+}
+
+/// [`side`], `keep_srv` saying whether SHADER_RESOURCE is kept ([`keep_srv_layout`]).
+fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, keep_srv: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -235,7 +270,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !keep_srv => {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
@@ -392,6 +427,66 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+/// The texture barriers that bracket a layer copy reading title texture `texture` inside the
+/// title's list `list` (`crate::dlssfg::dispatched`, `crate::texture::alias`) where
+/// `LARP_KEEP_SRV_LAYOUT=1` keeps SHADER_RESOURCE ([`keep_srv_layout`]; vodka-rdna 098203d,
+/// larpcity/larp pull request 5502, GPL-3.0-or-later): `Some((there, back, depth_read))`, none of
+/// them without the switch or for a texture of the layer's own; `depth_read` if a subresource is
+/// in DEPTH_STENCIL_READ. `None` where the switch is on and this list did not set the layout of
+/// every subresource: the caller skips the copy rather than guess a `LayoutBefore`.
+pub(crate) fn bracket_in_list(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    access: u32,
+) -> Option<(Vec<Texture>, Vec<Texture>, bool)> {
+    if !keep_srv_layout() || texture.rest().is_some() {
+        return Some((Vec::new(), Vec::new(), false));
+    }
+    let layouts = list.layouts_for_read_copy(texture)?;
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    let mut depth_read = false;
+    for (sub, layout) in layouts {
+        if layout == LAYOUT_DEPTH_STENCIL_READ {
+            depth_read = true;
+        }
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around(&texture.texture, sub, layout, access);
+        there.push(to);
+        back.push(from);
+    }
+    Some((there, back, depth_read))
+}
+
+/// [`read_first`], also bracketing subresource 0 from its layout in `list` where
+/// `LARP_KEEP_SRV_LAYOUT=1` keeps it in a read layout a copy does not read: `Some(Some(pair))`
+/// to bracket, `Some(None)` for none, `None` where the switch is on and the list did not set
+/// subresource 0's layout (the caller refuses the copy). vodka-rdna 098203d.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read_first_in_list(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    last: u32,
+    depth: bool,
+) -> Option<Option<[Texture; 2]>> {
+    if let Some(pair) = read_first(&texture.texture, last, depth) {
+        return Some(Some(pair));
+    }
+    if !keep_srv_layout() || texture.rest().is_some() {
+        return Some(None);
+    }
+    let layouts = list.layouts_for_read_copy(texture)?;
+    let layout = layouts
+        .into_iter()
+        .find_map(|(sub, layout)| (sub == WHOLE || sub == [0, 0, 0, 0, 0, 0]).then_some(layout))?;
+    if holds(layout, ACCESS_COPY_SOURCE) {
+        return Some(None);
+    }
+    Some(Some(around(&texture.texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE)))
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -1472,8 +1567,9 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // (GENERIC_READ on the host, [`side`].)
-        6 => SHADER | 0x800,
+        // (GENERIC_READ on the host, [`side`]; kept with LARP_KEEP_SRV_LAYOUT=1, where a
+        // layer copy brackets its read, [`bracket_in_list`].)
+        6 => if keep_srv_layout() { SHADER } else { SHADER | 0x800 },
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,
@@ -1901,6 +1997,36 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// vodka-rdna 098203d (larpcity/larp pull request 5502): SHADER_RESOURCE widened by default,
+    /// kept with `LARP_KEEP_SRV_LAYOUT=1`; the other read layouts as they were.
+    #[test]
+    fn shader_resource_layout_kept_only_when_asked() {
+        const SYNC_PIXEL_SHADING: u32 = 0x10;
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
+        );
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, true),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING),
+        );
+        assert_eq!(
+            side_with(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+        );
+        assert_eq!(
+            side_with(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+        );
+        // Unset, `side` is the default form (this test binary does not set the switch).
+        if !keep_srv_layout() {
+            assert_eq!(
+                side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false),
+                side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, false),
+            );
+        }
+    }
 
     /// Port of larpcity/larp#2389 (vanya890), GPL-3.0.
     #[test]

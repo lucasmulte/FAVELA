@@ -27,6 +27,33 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+/// The submission lock's value in [`Host::submit_held`]: taken there
+/// (`Own`, as always), or lent by a caller that holds it across the groups
+/// of one split submission (`Lent`, [`sendprep`], larpcity/larp #3326).
+enum Held<'a> {
+    Own(std::sync::MutexGuard<'a, [u64; 2]>),
+    Lent(&'a mut [u64; 2]),
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = [u64; 2];
+    fn deref(&self) -> &[u64; 2] {
+        match self {
+            Held::Own(g) => g,
+            Held::Lent(r) => r,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut [u64; 2] {
+        match self {
+            Held::Own(g) => g,
+            Held::Lent(r) => r,
+        }
+    }
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -121,6 +148,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether `copy_send_refs` batches overlapping runs into one list with a
+    /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier, resolved per adapter/Host
+    /// (`false` on native AMD Windows by default; Wine and other vendors retain batching).
+    copy_enhanced_barrier: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -361,6 +392,147 @@ fn inline_copy_limit() -> u64 {
 /// and of them those for which the copy queue had not reached them (a wait
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+// larpcity/larp #6532 by ExzoTikStyle (4009a7ec, GPL-3.0): the copy queue's waits by the classes of
+// the copies not yet run (`LARP_CARD_TIMES` only). FAVELA port without the loom tests.
+/// With `LARP_CARD_TIMES`: what the copies sent to the copy queue since its
+/// fence was last signalled carry ([`copy_wait_classes`] bits).
+static COPY_PENDING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// With `LARP_CARD_TIMES`: the copy queue's fence signals not yet seen
+/// reached, oldest first (`(fence_value, class_bits)`). When uncompleted
+/// signals exceed [`COPY_SIGNALLED_MOST`], evicted entries fold their highest
+/// fence value into `dropped_up_to` and their class union into
+/// `dropped_classes` until the fence reaches `dropped_up_to`.
+struct CopySignalled {
+    entries: std::collections::VecDeque<(u64, u8)>,
+    dropped_up_to: u64,
+    dropped_classes: u8,
+}
+
+impl CopySignalled {
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new(), dropped_up_to: 0, dropped_classes: 0 }
+    }
+
+    fn evict_to(&mut self, keep: usize) {
+        while self.entries.len() > keep {
+            if let Some((v, bits)) = self.entries.pop_front() {
+                self.dropped_up_to = self.dropped_up_to.max(v);
+                self.dropped_classes |= bits;
+            }
+        }
+    }
+}
+
+/// Guarded copy-signal history for [`Host::behind_copies`], under the
+/// submission lock as the signals are ([`Host::signal_copies`]).
+static COPY_SIGNALLED: Mutex<CopySignalled> = Mutex::new(CopySignalled::new());
+
+/// The bit of copies' class `class` in what a wait for the copy queue was
+/// for (`crate::cardzones::behind_copies`).
+const fn copy_wait_classes(class: usize) -> u8 {
+    1 << class
+}
+
+/// Among the copies a wait was for: the copy queue was told to wait for
+/// tile mappings on the graphics queue ahead of them
+/// ([`Host::copies_behind_tiles`]).
+pub(crate) const COPY_BEHIND_TILES: u8 = 1 << COPY_CLASSES;
+
+/// Bit set when [`COPY_SIGNALLED`] evicted uncompleted signals above the
+/// fence's completed value before this wait, so reported classes come from the
+/// dropped summary combined with kept entries up to the waited value.
+pub(crate) const COPY_WAIT_TRUNCATED: u8 = 1 << (COPY_CLASSES + 1);
+
+/// Number of distinct bit combinations [`copy_wait_classes`],
+/// [`COPY_BEHIND_TILES`], and [`COPY_WAIT_TRUNCATED`] span.
+pub(crate) const COPY_WAIT_SETS: usize = 1 << (COPY_CLASSES + 2);
+
+const _: () = assert!(COPY_CLASSES + 2 <= u8::BITS as usize);
+
+/// Names what a wait for the copy queue was for, for the report:
+/// [`copy_wait_classes`], [`COPY_BEHIND_TILES`], and
+/// [`COPY_WAIT_TRUNCATED`] bits.
+pub(crate) fn copy_wait_classes_name(bits: u8) -> String {
+    const NAMES: [&str; COPY_CLASSES] = ["the fed graphics heap", "buffer objects", "taken buffers", "pieces"];
+    let names: Vec<&str> = (0..COPY_CLASSES).filter(|&c| bits & copy_wait_classes(c) != 0).map(|c| NAMES[c]).collect();
+    let truncated = bits & COPY_WAIT_TRUNCATED != 0;
+    let mut name = if names.is_empty() {
+        if truncated {
+            "of unknown classes (signal history truncated)".to_owned()
+        } else {
+            "of no class seen not yet run".to_owned()
+        }
+    } else {
+        let mut s = format!("of {}", names.join(" and "));
+        if truncated {
+            s.push_str(" (signal history truncated; classes incomplete)");
+        }
+        s
+    };
+    if bits & COPY_BEHIND_TILES != 0 {
+        name.push_str(" (the copy queue behind tile mappings on the graphics queue)");
+    }
+    name
+}
+
+/// The most signals [`COPY_SIGNALLED`] keeps individually before folding
+/// the oldest entries into `dropped_up_to` and `dropped_classes`.
+const COPY_SIGNALLED_MOST: usize = 1024;
+
+/// Of the copy queue's fence signals `signalled`, those up to `reached`
+/// are dropped; returned, what those above it and up to `value` carried,
+/// including any evicted uncompleted signals until `reached` catches up past
+/// `dropped_up_to`.
+fn classes_not_run(signalled: &mut CopySignalled, reached: u64, value: u64) -> u8 {
+    while signalled.entries.front().is_some_and(|&(v, _)| v <= reached) {
+        signalled.entries.pop_front();
+    }
+    if reached >= signalled.dropped_up_to {
+        signalled.dropped_up_to = 0;
+        signalled.dropped_classes = 0;
+    }
+    signalled.evict_to(COPY_SIGNALLED_MOST);
+    if value <= reached {
+        return 0;
+    }
+    let mut bits = if signalled.dropped_up_to > reached {
+        signalled.dropped_classes | COPY_WAIT_TRUNCATED
+    } else {
+        0
+    };
+    for &(_, entry_bits) in signalled.entries.iter().take_while(|&&(v, _)| v <= value) {
+        bits |= entry_bits;
+    }
+    bits
+}
+
+/// The copy queue's fence was signalled `value` for copies that carried
+/// `bits`: kept in `signalled`, folding the oldest entries past
+/// [`COPY_SIGNALLED_MOST`] into the dropped summary so memory stays bounded
+/// without silently dropping uncompleted signal history.
+fn copy_signalled(signalled: &mut CopySignalled, value: u64, bits: u8) {
+    signalled.evict_to(COPY_SIGNALLED_MOST - 1);
+    signalled.entries.push_back((value, bits));
+}
+
+fn copy_pending_bits(local: &[u64; 2 * COPY_CLASSES]) -> u8 {
+    (0..COPY_CLASSES).filter(|&c| local[2 * c] != 0).fold(0, |b, c| b | copy_wait_classes(c))
+}
+
+/// With `LARP_CARD_TIMES`: copies of the classes `local` counts
+/// ([`COPY_COUNTS`] layout) were sent to the copy queue.
+fn copy_pending(local: &[u64; 2 * COPY_CLASSES]) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let bits = copy_pending_bits(local);
+    if bits != 0 {
+        COPY_PENDING.fetch_or(bits, Ordering::Relaxed);
+    }
+}
+
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
@@ -721,6 +893,127 @@ mod copy_handoff_tests {
         assert_eq!((signalled.load(Ordering::Acquire), tiles_sent.load(Ordering::Relaxed)), (5, 5));
     }
 }
+
+#[cfg(test)]
+mod copy_wait_classes_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_is_for_the_classes_of_the_signals_above_the_reached_value_and_up_to_its_own() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let pieces = copy_wait_classes(CopyClass::Pieces as usize);
+        let objects = copy_wait_classes(CopyClass::Object as usize);
+        let mut s = CopySignalled::new();
+        for (v, bits) in [(1, objects), (2, heap), (3, pieces | COPY_BEHIND_TILES), (4, objects)] {
+            copy_signalled(&mut s, v, bits);
+        }
+        // Reached 1: signals 2 and 3 not run for a wait at 3; 4 is above the wait.
+        assert_eq!(classes_not_run(&mut s, 1, 3), heap | pieces | COPY_BEHIND_TILES);
+        assert_eq!(s.entries.front().map(|&(v, _)| v), Some(2));
+        // Everything reached: nothing not run, and the reached signals are dropped.
+        assert_eq!(classes_not_run(&mut s, 4, 4), 0);
+        assert!(s.entries.is_empty());
+    }
+
+    #[test]
+    fn the_signals_kept_are_bounded() {
+        let mut s = CopySignalled::new();
+        s.entries = (1..=COPY_SIGNALLED_MOST as u64 + 10).map(|v| (v, 1)).collect();
+        assert_eq!(classes_not_run(&mut s, 0, 0), 0);
+        assert_eq!(s.entries.len(), COPY_SIGNALLED_MOST);
+        assert_eq!(s.dropped_up_to, 10);
+    }
+
+    #[test]
+    fn signals_never_waited_for_stay_bounded() {
+        let mut s = CopySignalled::new();
+        for v in 1..=3 * COPY_SIGNALLED_MOST as u64 {
+            copy_signalled(&mut s, v, 1);
+        }
+        assert_eq!(s.entries.len(), COPY_SIGNALLED_MOST);
+        // The newest are the ones kept.
+        assert_eq!(s.entries.back().map(|&(v, _)| v), Some(3 * COPY_SIGNALLED_MOST as u64));
+        assert_eq!(s.entries.front().map(|&(v, _)| v), Some(2 * COPY_SIGNALLED_MOST as u64 + 1));
+        assert_eq!(s.dropped_up_to, 2 * COPY_SIGNALLED_MOST as u64);
+    }
+
+    #[test]
+    fn uncompleted_signals_past_cap_preserve_dropped_classes_and_mark_truncation() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let pieces = copy_wait_classes(CopyClass::Pieces as usize);
+        let objects = copy_wait_classes(CopyClass::Object as usize);
+        let mut s = CopySignalled::new();
+
+        let overflow = 12u64;
+        let evicted = overflow + 1;
+        let wait_at = COPY_SIGNALLED_MOST as u64 + overflow;
+        for v in 1..=evicted {
+            copy_signalled(&mut s, v, heap);
+        }
+        for v in (evicted + 1)..=wait_at {
+            copy_signalled(&mut s, v, pieces);
+        }
+        copy_signalled(&mut s, wait_at + 1, objects);
+        assert_eq!(s.dropped_up_to, evicted);
+
+        // Wait beyond the oldest dropped value preserves evicted classes and marks truncation,
+        // while ignoring signals above the waited value.
+        let bits = classes_not_run(&mut s, 0, wait_at);
+        assert_eq!(bits, heap | pieces | COPY_WAIT_TRUNCATED);
+        assert_eq!(bits & objects, 0);
+        let name = copy_wait_classes_name(bits);
+        assert!(name.contains("fed graphics heap") && name.contains("pieces") && name.contains("truncated"), "{name}");
+
+        // A wait whose fence falls inside the dropped horizon never returns empty.
+        assert_eq!(classes_not_run(&mut s, 0, 5), heap | COPY_WAIT_TRUNCATED);
+
+        // Once the fence completes past the dropped horizon, truncation clears cleanly.
+        let exact = classes_not_run(&mut s, evicted, wait_at);
+        assert_eq!(exact, pieces);
+
+        // Overflow with zero class bits still marks truncation rather than claiming no classes.
+        let mut empty = CopySignalled::new();
+        for v in 1..=COPY_SIGNALLED_MOST as u64 + 50 {
+            copy_signalled(&mut empty, v, 0);
+        }
+        let empty_bits = classes_not_run(&mut empty, 0, COPY_SIGNALLED_MOST as u64 + 50);
+        assert_eq!(empty_bits, COPY_WAIT_TRUNCATED);
+        let empty_name = copy_wait_classes_name(empty_bits);
+        assert!(empty_name.contains("unknown classes") && empty_name.contains("truncated"), "{empty_name}");
+    }
+
+    #[test]
+    fn copy_pending_bits_match_nonzero_copy_counts_only() {
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        assert_eq!(copy_pending_bits(&local), 0);
+        local[2 * CopyClass::Taken as usize + 1] = 4096;
+        assert_eq!(copy_pending_bits(&local), 0);
+        local[2 * CopyClass::Heap as usize] = 3;
+        local[2 * CopyClass::Pieces as usize] = 1;
+        assert_eq!(
+            copy_pending_bits(&local),
+            copy_wait_classes(CopyClass::Heap as usize) | copy_wait_classes(CopyClass::Pieces as usize)
+        );
+    }
+
+    #[test]
+    fn names_say_the_classes_and_the_tile_wait() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let bits = heap | copy_wait_classes(CopyClass::Pieces as usize);
+        assert_eq!(copy_wait_classes_name(bits), "of the fed graphics heap and pieces");
+        assert!(copy_wait_classes_name(bits | COPY_BEHIND_TILES).ends_with("tile mappings on the graphics queue)"));
+        assert_eq!(copy_wait_classes_name(0), "of no class seen not yet run");
+        assert_eq!(
+            copy_wait_classes_name(COPY_WAIT_TRUNCATED),
+            "of unknown classes (signal history truncated)"
+        );
+        assert_eq!(
+            copy_wait_classes_name(heap | COPY_WAIT_TRUNCATED),
+            "of the fed graphics heap (signal history truncated; classes incomplete)"
+        );
+    }
+}
+
 
 #[cfg(test)]
 mod copy_runs_tests {
@@ -2299,6 +2592,12 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// The host GPU ([`host`]): made on first use.
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+/// The host GPU if a caller already made it: never makes it (a wait for the
+/// card asks whether the device was removed, larpcity/larp #3372).
+fn host_if_initialized() -> Option<&'static Host> {
+    HOST.get()?.as_ref()
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -2319,6 +2618,12 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// does; it asks again later.
 pub fn adapter_memory_mb() -> Option<u64> {
     HOST.get()?.as_ref().map(|h| h.adapter_memory() >> 20).filter(|&mb| mb != 0)
+}
+
+/// The host GPU if it is made already ([`host`]); never makes it (the vendor
+/// rules of `crate::amdgen::Vendor::of_host`, asked from tests too).
+pub(crate) fn host_if_made() -> Option<&'static Host> {
+    HOST.get()?.as_ref()
 }
 
 /// Native driver blob compatibility for the adapter selected by D3D12.
@@ -2528,27 +2833,64 @@ fn create() -> windows::core::Result<Host> {
         crate::pipeline::samplers::begin(&device, nvidia);
         // AMD (VendorId 0x1002): enable AMD-specific workarounds and RDNA native
         // shader codegen; NVIDIA unaffected.
-        let is_amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let vendor = ids.map_or(crate::amdgen::Vendor::Other, |(v, _)| crate::amdgen::Vendor::of(v));
+        let is_amd = vendor == crate::amdgen::Vendor::Amd;
         larp_shader::emit::set_host_amd(is_amd);
+        // Intel (VendorId 0x8086): the Intel rules of the translation (`LARP_NO_LIVE_QUADS`'s
+        // default, larp-amd); every other card unaffected.
+        larp_shader::emit::set_host_intel(vendor == crate::amdgen::Vendor::Intel);
+        // Under Wine an AMD card's default `LARP_NO_LIVE_QUADS` list is off (larp-amd 434ceb09).
+        larp_shader::emit::set_no_live_quads_wine(on_wine());
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         let native_fp16_hw = device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
             .is_ok()
             && o4.Native16BitShaderOpsSupported.as_bool();
         larp_shader::emit::set_host_native_fp16(native_fp16_hw);
-        // AMD RDNA 2 under Windows, by what its driver lacks: byte offset views
-        // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`).
-        let rdna2 = is_amd && {
+        // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
+        // device id (`crate::amdgen`, port of larp-amd 9e3068f7, larp-amd #80), where the table
+        // knows it (or `LARP_AMD_GEN` names one); else by what the driver lacks: byte offset
+        // views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`). An
+        // RX 9070 XT with an old driver lacks them too, and the driver rule alone took it for an
+        // RX 6000 card (heap_first_lane on, device removed at the first cutscene).
+        let asked_gen = crate::amdgen::parse_asked(std::env::var("LARP_AMD_GEN").ok().as_deref());
+        let generation = ids.and_then(|(_, device)| crate::amdgen::generation_for(vendor, device, asked_gen));
+        let byte_offset_views = {
             let mut options = [0i32; 4];
             device
                 .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
-                .is_err()
-                || options[1] == 0
+                .is_ok()
+                && options[1] != 0
         };
+        let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         larp_shader::emit::set_host_rdna2(rdna2);
+        tracing::info!(
+            target: "larp_gpu::host",
+            vendor = vendor.name(),
+            card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
+            amd_generation = generation.map_or(
+                if is_amd { "not in the table: by the driver" } else { "not an AMD card" },
+                crate::amdgen::AmdGen::name
+            ),
+            asked = ?asked_gen,
+            byte_offset_views,
+            rdna2,
+            "host device: vendor rules by PCI vendor id, AMD generation by PCI device id (LARP_AMD_GEN; larp-amd #80)"
+        );
+        if is_amd && crate::amdgen::driver_too_old(generation, byte_offset_views) {
+            let driver = adapter
+                .as_ref()
+                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+                .map(crate::amdgen::driver_version)
+                .unwrap_or_else(|| "unknown".to_owned());
+            tracing::warn!(
+                target: "larp_gpu::host",
+                driver = %driver,
+                generation = generation.map_or("", crate::amdgen::AmdGen::name),
+                "host device: the AMD driver offers no byte offset views on this card (older than the drivers the AMD ports test with): update it (AMD Software: Adrenalin Edition). The RX 6000 workarounds stay off on this card"
+            );
+        }
         larp_shader::emit::sites::trace_on_host(crate::rt::queries(&device));
         if is_amd {
             tracing::info!(
@@ -2569,6 +2911,29 @@ fn create() -> windows::core::Result<Host> {
                 "host device: AMD GPU detected (RDNA native shader codegen active; LARP_HEAP_FIRST_LANE enabled for pixel programs)"
             );
         }
+        // The translation rules of the AMD/Intel ports as they come out on this card (larp-amd;
+        // NVIDIA: none of them unless a switch asks).
+        tracing::info!(
+            target: "larp_gpu::host",
+            vendor = vendor.name(),
+            no_live_quads = larp_shader::emit::no_live_quads_key().as_deref().unwrap_or("none"),
+            coherent_views = larp_shader::emit::coherent_views(),
+            "shader translation: killed pixels leave at the kill for these pixel programs (LARP_NO_LIVE_QUADS: AMD list, Intel all, NVIDIA none); compute UAVs globally coherent across group barriers (LARP_COHERENT_VIEWS: AMD on, others off)"
+        );
+        // larpcity #2593 (cf59e510, mynzjerko): COPY-queue GLOBAL enhanced
+        // barriers hang native AMD Windows (0x887A0006); off there by default.
+        let copy_enhanced_barrier = copy_enhanced_barrier_enabled(
+            is_amd,
+            on_wine(),
+            larp_core::switch::asked("LARP_COPY_ENHANCED_BARRIER"),
+        );
+        tracing::info!(
+            target: "larp_gpu::host",
+            enabled = copy_enhanced_barrier,
+            amd = is_amd,
+            wine = on_wine(),
+            "copy queue: single-list enhanced barrier batching"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -2592,6 +2957,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            copy_enhanced_barrier,
         })
     }
 }
@@ -8889,7 +9255,9 @@ impl Host {
             }
         };
         let mut first_list: Option<Small> = None;
-        if opt && runs.len() > 1 {
+        if copy_submission_path(opt, runs.len(), self.copy_enhanced_barrier)
+            == CopySubmissionPath::SingleListGlobalBarrier
+        {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -8926,6 +9294,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                copy_pending(&local);
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8957,6 +9326,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            copy_pending(&local);
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8980,6 +9350,10 @@ impl Host {
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+            if crate::cardzones::times() {
+                let bits = COPY_PENDING.swap(0, Ordering::Relaxed);
+                copy_signalled(&mut COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()), value, bits);
+            }
         }
     }
 
@@ -9019,7 +9393,13 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let reached = unsafe { self.copy_fence.GetCompletedValue() };
+        let not_run = if crate::cardzones::times() {
+            classes_not_run(&mut COPY_SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()), reached, value)
+        } else {
+            0
+        };
+        if reached >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -9028,7 +9408,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        crate::cardzones::behind_copies(queue, not_run);
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -10239,7 +10619,9 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                // In 1 s slices with device-removal checks, as upstream
+                // (larpcity/larp #3372): never `INFINITE`.
+                wait_card(event, "a mip level read back");
                 Ok(())
             })()
         };
@@ -10395,7 +10777,9 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                // In 1 s slices with device-removal checks, as upstream
+                // (larpcity/larp #3372): never `INFINITE`.
+                wait_card(event, "the relay's fetch");
                 drop(waiting);
                 Ok(after)
             })()
@@ -11126,6 +11510,9 @@ impl Host {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
+        if crate::cardzones::times() {
+            COPY_PENDING.fetch_or(COPY_BEHIND_TILES, Ordering::Relaxed);
+        }
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -11266,6 +11653,21 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        self.execute_late_held(None, lists, order, queue, after);
+    }
+
+    /// [`Host::execute_late`]; with `lent`, the submission lock's value held
+    /// by the caller across several submissions ([`sendprep`]: the groups of
+    /// one split submission go one after another with nothing in between,
+    /// larpcity/larp #3326), else taken here as before.
+    pub(crate) fn execute_late_held(
+        &self,
+        lent: Option<&mut [u64; 2]>,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -11275,7 +11677,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit_held(lent, &runs, true, false, queue, after)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -11457,7 +11859,22 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
-    ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+    ) -> Option<(Held<'a>, Sent)> {
+        self.submit_held(None, runs, late, own, queue, after)
+    }
+
+    /// [`Host::submit`]; with `lent`, the submission lock's value the caller
+    /// already holds ([`Held::Lent`], [`sendprep`]) instead of taking it
+    /// where it was always taken.
+    fn submit_held<'a>(
+        &'a self,
+        lent: Option<&'a mut [u64; 2]>,
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+        queue: usize,
+        after: [u64; 2],
+    ) -> Option<(Held<'a>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -11473,7 +11890,10 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = match lent {
+            Some(held) => Held::Lent(held),
+            None => Held::Own(self.submitted.lock().unwrap_or_else(|e| e.into_inner())),
+        };
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -12031,10 +12451,28 @@ impl Host {
                             wait_long(self.event, "a host submission");
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                         }
+                        // Release builds wait 5 s, then in the 1 s slices of
+                        // [`wait_long`] (larpcity/larp #3372): a removed device
+                        // ends the run instead of hanging on `INFINITE`.
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            match WaitSlice::from_win32(WaitForSingleObject(self.event, 5000)) {
+                                WaitSlice::Signaled => {}
+                                WaitSlice::TimedOut => {
+                                    tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
+                                    wait_long(self.event, "a host submission");
+                                    tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                                }
+                                WaitSlice::Failed(code) => {
+                                    if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
+                                        fail(format_args!("host GPU device removed while a host submission waited for the card"));
+                                    }
+                                    fail(format_args!(
+                                        "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
+                                    ));
+                                }
+                            }
                         }
                         stood(started);
                         working(true);
@@ -12791,6 +13229,43 @@ impl HostList {
     /// (`crate::draw`'s `Seen`).
     pub(crate) fn texture_writes(&self) -> u64 {
         self.texture_writes.load(Ordering::Relaxed)
+    }
+
+    /// The host layout of each subresource of `copy` as this list's own entries set it, for a
+    /// layer copy that reads it inside the list while `LARP_KEEP_SRV_LAYOUT=1` keeps
+    /// SHADER_RESOURCE (`crate::barriers::bracket_in_list`). `None` if a subresource was not set
+    /// in this list: its layout when the list runs depends on what ran before, unknown here.
+    /// Port of vodka-rdna 098203d (larpcity/larp pull request 5502), GPL-3.0-or-later.
+    pub(crate) fn layouts_for_read_copy(&self, copy: &crate::resource::HostTexture) -> Option<Vec<([u32; 6], u32)>> {
+        let in_list: Vec<([u32; 6], u32)> = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated))
+                .collect()
+        };
+        resolve_layouts_for_read_copy(copy.shape(), &in_list)
+    }
+
+    /// For `crate::texture::alias` under `LARP_KEEP_SRV_LAYOUT=1`: whether the alias copy of view
+    /// `placed` from title texture `source` would run now, asked without noting anything (no
+    /// [`HostList::first_use`], no [`HostList::uses`]), so that a view already copied in this
+    /// list and not written since returns before [`HostList::layouts_for_read_copy`] locks and
+    /// scans the list's entries at every draw that reads it. `true` where it cannot tell. Port of
+    /// vodka-rdna 098203d ("avoid per-draw alias lock"), GPL-3.0-or-later; FAVELA keeps no
+    /// recent-use slots, so only the list's names are asked.
+    pub(crate) fn needs_alias_copy(&self, placed: usize, source: Option<&std::sync::Arc<crate::resource::HostTexture>>) -> bool {
+        if cfg!(feature = "diagnostics") || !self.deferred().textures.contains(&placed) {
+            return true;
+        }
+        // (A view without a title texture behind it is copied at its first use alone.)
+        let Some(copy) = source else { return false };
+        if copy.rest().is_some() {
+            return true;
+        }
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.get(&(std::sync::Arc::as_ptr(copy) as usize)).is_none_or(|n| n.last != TEXTURE_READ)
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
@@ -14800,52 +15275,225 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
-    loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
+// Bounded waits for the card: port of larpcity/larp #3372 (larping-clanker,
+// merge 11d75f2a, GPL-3.0), "bound wait_card with 1s device-removal checks and
+// 60s timeout in release builds". Release builds used to wait on `INFINITE`, so
+// a removed or hung GPU froze the run for good with no line in the log.
+
+/// What one timed `WaitForSingleObject` gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitSlice {
+    Signaled,
+    TimedOut,
+    Failed(u32),
+}
+
+impl WaitSlice {
+    fn from_win32(status: windows::Win32::Foundation::WAIT_EVENT) -> Self {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        if status == WAIT_OBJECT_0 {
+            Self::Signaled
+        } else if status == WAIT_TIMEOUT {
+            Self::TimedOut
+        } else {
+            Self::Failed(status.0)
         }
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+#[derive(Debug, PartialEq, Eq)]
+enum CardWaitOutcome {
+    Signaled,
+    DeviceRemoved,
+    /// The slice budget elapsed while the device is still present. `wait_card`
+    /// keeps waiting and says so periodically instead of killing a healthy run.
+    LongWait,
+    /// `WaitForSingleObject` returned a non-success, non-timeout status
+    /// (e.g. `WAIT_FAILED`) that must never be mistaken for `Signaled`.
+    WaitFailed(u32),
+}
+
+/// Polls `wait_slice` in bounded 1-second slices (up to `max_slices`), checking
+/// `is_device_removed` after each timed-out slice so a removed or hung GPU
+/// never deadlocks a release build in `WaitForSingleObject(..., INFINITE)`.
+/// A wait that signals within its slice never asks the device.
+fn wait_card_bounded(
+    max_slices: u32,
+    mut wait_slice: impl FnMut(u32) -> WaitSlice,
+    mut is_device_removed: impl FnMut() -> bool,
+) -> CardWaitOutcome {
+    for slice in 0..max_slices {
+        match wait_slice(slice) {
+            WaitSlice::Signaled => return CardWaitOutcome::Signaled,
+            WaitSlice::Failed(code) => {
+                if is_device_removed() {
+                    return CardWaitOutcome::DeviceRemoved;
+                }
+                return CardWaitOutcome::WaitFailed(code);
+            }
+            WaitSlice::TimedOut => {
+                if is_device_removed() {
+                    return CardWaitOutcome::DeviceRemoved;
+                }
+            }
+        }
+    }
+    CardWaitOutcome::LongWait
+}
+
+/// The rest of a wait for the card that already took long, in 1 s slices; a
+/// removed host device ends the run here, and a device still present is said
+/// every 60 s. With vkd3d-proton's fault report or breadcrumbs on
+/// (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's fences stay where
+/// they were (its `command.c`, `d3d12_device_removed_unblocks_fences`), so a
+/// wait on `INFINITE` would never end.
+fn wait_long(event: HANDLE, what: &str) {
+    loop {
+        match wait_card_bounded(
+            60,
+            // SAFETY: an event of ours.
+            |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }),
+            // SAFETY: a plain query.
+            || host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err()),
+        ) {
+            CardWaitOutcome::Signaled => return,
+            CardWaitOutcome::DeviceRemoved => {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+            CardWaitOutcome::WaitFailed(code) => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                fail(format_args!(
+                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
+                ));
+            }
+            CardWaitOutcome::LongWait => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                tracing::warn!(what, "card wait: still not ended after another 60 s");
+            }
+        }
+    }
+}
+
+/// Waits for `event`, which the card sets at a fence value. Polls in 1-second
+/// slices so both release and diagnostics builds detect GPU device removal
+/// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
+/// is logged once when reached, then repeated every 60 s while the device is
+/// still present (and again when it eventually completes); only a removed
+/// device or wait failure ends the run. A title that stops making frames then
+/// shows whether the card is what it waits for (a shader that does not end, a
+/// fence nothing signals) or not.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
-    #[cfg(feature = "diagnostics")]
-    {
-        let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    loop {
+        let outcome = wait_card_bounded(
+            60,
+            |slice| {
+                // SAFETY: an event of ours.
+                let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+                if res == WaitSlice::TimedOut && slice == 9 && !warned {
+                    warned = true;
+                    tracing::warn!(what, "card wait: not ended after 10 s");
+                    #[cfg(feature = "diagnostics")]
+                    unfinished_flights();
+                }
+                res
+            },
+            || {
+                // SAFETY: a plain query.
+                host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
+            },
+        );
+        match outcome {
+            CardWaitOutcome::Signaled => {
+                if warned {
+                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                }
+                return;
+            }
+            CardWaitOutcome::DeviceRemoved => {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+            CardWaitOutcome::WaitFailed(code) => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                fail(format_args!(
+                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
+                ));
+            }
+            CardWaitOutcome::LongWait => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                tracing::warn!(what, secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
+            }
         }
-        tracing::warn!(what, "card wait: not ended after 10 s");
-        unfinished_flights();
-        wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+}
+
+#[cfg(test)]
+mod card_wait_tests {
+    use super::{CardWaitOutcome, WaitSlice, wait_card_bounded};
+
+    #[test]
+    fn signals_without_checking_device_removal() {
+        let mut removed_checks = 0;
+        let out = wait_card_bounded(
+            60,
+            |_| WaitSlice::Signaled,
+            || {
+                removed_checks += 1;
+                false
+            },
+        );
+        assert_eq!(out, CardWaitOutcome::Signaled);
+        assert_eq!(removed_checks, 0);
+    }
+
+    #[test]
+    fn stops_promptly_when_device_is_removed() {
+        let slices = std::cell::Cell::new(0u32);
+        let out = wait_card_bounded(
+            60,
+            |_| {
+                slices.set(slices.get() + 1);
+                WaitSlice::TimedOut
+            },
+            || slices.get() >= 3,
+        );
+        assert_eq!(out, CardWaitOutcome::DeviceRemoved);
+        assert_eq!(slices.get(), 3);
+    }
+
+    #[test]
+    fn reports_long_wait_on_live_device_without_killing_the_run() {
+        let mut slices = 0;
+        let out = wait_card_bounded(
+            5,
+            |_| {
+                slices += 1;
+                WaitSlice::TimedOut
+            },
+            || false,
+        );
+        assert_eq!(out, CardWaitOutcome::LongWait);
+        assert_eq!(slices, 5);
+    }
+
+    #[test]
+    fn wait_failed_is_never_reported_as_signaled() {
+        use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        assert_eq!(WaitSlice::from_win32(WAIT_OBJECT_0), WaitSlice::Signaled);
+        assert_eq!(WaitSlice::from_win32(WAIT_TIMEOUT), WaitSlice::TimedOut);
+        assert_eq!(WaitSlice::from_win32(WAIT_FAILED), WaitSlice::Failed(WAIT_FAILED.0));
+
+        let out = wait_card_bounded(60, |_| WaitSlice::from_win32(WAIT_FAILED), || false);
+        assert_eq!(out, CardWaitOutcome::WaitFailed(WAIT_FAILED.0));
+
+        let out_removed = wait_card_bounded(60, |_| WaitSlice::from_win32(WAIT_FAILED), || true);
+        assert_eq!(out_removed, CardWaitOutcome::DeviceRemoved);
     }
 }
 
@@ -15195,6 +15843,12 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 /// and `then` runs before the lock is let go. Where no present ends in time
 /// (or this thread is the one presenting), nothing is done.
 pub(crate) fn streamline_exit(off: impl FnOnce() -> bool, then: impl FnOnce()) {
+    proxy_exit("Streamline", off, then);
+}
+
+/// FAVELA (14/12): [`streamline_exit`] for any swap chain proxy (`who`, for
+/// the log): Streamline's, or XeSS-FG's (`crate::xefg::shutdown`).
+pub(crate) fn proxy_exit(who: &str, off: impl FnOnce() -> bool, then: impl FnOnce()) {
     let Some(host) = host() else {
         then();
         return;
@@ -15214,7 +15868,7 @@ pub(crate) fn streamline_exit(off: impl FnOnce() -> bool, then: impl FnOnce()) {
         }
     }
     let Some(mut presenter) = presenter else {
-        tracing::warn!("Streamline: a present is still under way at the title's exit; Streamline is left as it is");
+        tracing::warn!("{who}: a present is still under way at the title's exit; {who} is left as it is");
         return;
     };
     if let Some(p) = presenter.as_ref() {
@@ -15548,6 +16202,7 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu);
         crate::hostmem::second();
+        crate::placedrt::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         crate::list::join_line(frames);
@@ -15862,6 +16517,8 @@ impl Host {
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
             crate::presentqueue::idle_if_in_use();
+            // FAVELA (14/12): XeSS-FG off before the swap chain goes.
+            crate::xefg::resizing();
             // FAVELA: DLSS-G off before the swap chain goes (taken at a
             // present; the window is gone, so its result does not matter).
             if crate::slfg::resizing()
@@ -15882,7 +16539,11 @@ impl Host {
         // present of ours under way, DLSS-G off and presented once, our own
         // frame generation's hold on it let go), and made again below through
         // Streamline's factory proxy or without it (`crate::slfg::swap_due`).
+        // FAVELA (14/12): never while XeSS-FG's swap chain presents: it is the
+        // start's for the whole run (`crate::xefg::backend_xess`), and making
+        // it again here would make Intel's proxy again at every present.
         if let Some(p) = presenter.as_ref()
+            && !crate::xefg::live()
             && crate::slfg::swap_due(p.proxied)
         {
             tracing::info!(
@@ -15923,6 +16584,9 @@ impl Host {
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
             crate::presentqueue::idle_if_in_use();
+            // FAVELA (14/12): XeSS-FG off before the buffers are made again
+            // (on at the next tagged frame, its history dropped).
+            crate::xefg::resizing();
             // FAVELA: DLSS-G's off takes hold at a present (Streamline's
             // guide, 6.0 and 12.0): one before the buffers are made again,
             // so that Streamline's pacer no longer presents.
@@ -15965,12 +16629,16 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        // FAVELA (14/12): XeSS-FG's swap chain (`crate::xefg`) generates and
+        // paces itself too: larp's own stays out, as with Streamline.
+        let xefg = crate::xefg::live();
         // FAVELA: what holds Frame Warp, said when it changes (`crate::framewarp`).
         crate::framewarp::each_present();
         // FAVELA (13/12, `LARP_FG_BARS=1`): the title's cinema bars in this
         // frame, for either frame generation (`crate::bars::current`).
         crate::bars::presented(&shown.texture, [own.0, own.1]);
         if !streamline
+            && !xefg
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -16036,7 +16704,7 @@ impl Host {
             // The frame's inputs are taken at every present all the same.
             let offered = crate::framewarp::take_frame();
             let warped = match offered {
-                Some(frame) if whole && over.is_empty() && !streamline && !read_now => {
+                Some(frame) if whole && over.is_empty() && !streamline && !xefg && !read_now => {
                     crate::framewarp::record(copy, frame, texture, [width, height], format)
                 }
                 _ => None,
@@ -16095,6 +16763,19 @@ impl Host {
             } else {
                 None
             };
+            // FAVELA (14/12): XeSS-FG's inputs tagged on this list, its last
+            // commands (`crate::xefg::tag`): the colour without the interface
+            // where it is captured and the picture is the back buffer's whole.
+            let xefg_tagged = if xefg {
+                let hudless = if crate::xefg::wants_hudless() {
+                    crate::hudless::presented(&shown.texture).filter(|_| whole && over.is_empty())
+                } else {
+                    None
+                };
+                crate::xefg::tag(list, hudless, [width, height])
+            } else {
+                None
+            };
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -16112,6 +16793,10 @@ impl Host {
             crate::passrec::rows_sent(rows, flown);
             if let Some(tagged) = sl_tagged {
                 // Until the list Streamline copied them on has run.
+                retire_submitted(tagged);
+            }
+            if let Some(tagged) = xefg_tagged {
+                // Until the list Intel's library copied them on has run.
                 retire_submitted(tagged);
             }
             if let Some(panel) = overlay {
@@ -16132,12 +16817,18 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                if xefg {
+                    crate::xefg::before_present();
+                }
                 // On the swap chain's own queue: behind the copy, then a
                 // signal for what writes its buffers next.
                 if let Some(q) = own_queue {
                     q.behind_graphics(&self.queues[crate::queues::GRAPHICS]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                // (FAVELA 14/12: XeSS-FG's swap chain may present at interval 1,
+                // `LARP_XEFG_VSYNC=1`, `crate::xefg::present_args`.)
+                let (interval, flags) = if xefg { crate::xefg::present_args(present_flags()) } else { (0, present_flags()) };
+                presented(p.swap_chain.Present(interval, flags));
                 if let Some(q) = own_queue {
                     q.presented();
                 } else {
@@ -16147,6 +16838,9 @@ impl Host {
                 }
                 if streamline {
                     crate::slfg::after_present();
+                }
+                if xefg {
+                    crate::xefg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -16199,6 +16893,17 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            // FAVELA (14/12): with XeSS-FG the backend (`crate::xefg`): Intel's
+            // proxy, made from our description on the graphics queue; where it
+            // cannot be made, ours below (the frame generation asked before).
+            if crate::xefg::backend_xess()
+                && let Some(swap_chain) =
+                    crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+            {
+                crate::presentqueue::set_in_use(false);
+                crate::slfg::swap_chain_native();
+                return self.presenter_made(swap_chain, hwnd, width, height, format, desc.BufferCount, false);
+            }
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
@@ -16218,6 +16923,21 @@ impl Host {
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
+                // AMD's frame generation swap chain in place of ours where asked
+                // (`LARP_FSR_FG_PROXY=1`, `crate::fsrfg::wrap`; larp-amd 72e34e07,
+                // 2d8dbefa): on the graphics queue, and FSR frame generation then
+                // shows and paces its frames itself. Where AMD's runtime took ours
+                // and failed, ours is made again.
+                None if crate::fsrfg::proxy_asked() => {
+                    crate::slfg::swap_chain_native();
+                    let graphics = &self.queues[crate::queues::GRAPHICS];
+                    let ours = factory.CreateSwapChainForHwnd(graphics, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+                    match crate::fsrfg::wrap(ours, graphics) {
+                        Ok(amd) => amd,
+                        Err(Some(ours)) => ours,
+                        Err(None) => factory.CreateSwapChainForHwnd(graphics, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    }
+                }
                 // FAVELA: on a queue of its own where asked
                 // (`crate::presentqueue`), else on the graphics queue.
                 None => {
@@ -16229,6 +16949,25 @@ impl Host {
                     made
                 }
             };
+            self.presenter_made(swap_chain, hwnd, width, height, format, desc.BufferCount, made_proxied)
+        }
+    }
+
+    /// The rest of a swap chain's making, whoever made it (ours, Streamline's
+    /// proxy, FAVELA: XeSS-FG's): HDR, Alt+Enter, the window and the copy list.
+    #[allow(clippy::too_many_arguments)]
+    fn presenter_made(
+        &self,
+        swap_chain: IDXGISwapChain3,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        buffers: u32,
+        made_proxied: bool,
+    ) -> windows::core::Result<Presenter> {
+        // SAFETY: calls on the swap chain just made, for our window.
+        unsafe {
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -16261,7 +17000,7 @@ impl Host {
                 width,
                 height,
                 format,
-                buffers: desc.BufferCount,
+                buffers,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -16508,6 +17247,14 @@ impl Host {
     /// where it can be asked.
     pub(crate) fn vendor(&self) -> Option<u32> {
         self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| d.VendorId)
+    }
+
+    /// The host adapter's PCI vendor and device id, if the adapter can say (larp-amd a8ec6b5a).
+    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| (d.VendorId, d.DeviceId))
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
@@ -17299,6 +18046,8 @@ mod lazy_touch_and_submit_tests {
 #[cfg(test)]
 pub(crate) mod wait_test_support;
 
+pub(crate) mod sendprep;
+
 #[cfg(test)]
 mod close_tests {
     use super::*;
@@ -17547,6 +18296,73 @@ fn retire_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySubmissionPath {
+    SingleListGlobalBarrier,
+    SeparateExecutePerRun,
+}
+
+/// Temporary diagnostic escape hatch (LARP_COPY_ENHANCED_BARRIER) controlling
+/// whether single-list D3D12_BARRIER_TYPE_GLOBAL batching on the COPY queue
+/// is allowed for an adapter. Defaults to false only on native AMD Windows
+/// (0x1002), where SDMA GLOBAL barriers trigger 0x887A0006; Wine and other
+/// vendors retain the existing batching path.
+///
+/// Removal criterion: remove this temporary diagnostic override once AMD
+/// Windows drivers no longer hang (0x887A0006) on COPY-queue
+/// D3D12_BARRIER_TYPE_GLOBAL or once copy-queue barrier handling is unified.
+// Portado de larpcity/larp cf59e510 (#2593, GPL-3.0-or-later), autor original: mynzjerko.
+fn copy_enhanced_barrier_enabled(is_amd: bool, wine: bool, override_value: Option<bool>) -> bool {
+    override_value.unwrap_or(!(is_amd && !wine))
+}
+
+fn copy_submission_path(opt: bool, run_count: usize, allow_enhanced_barrier: bool) -> CopySubmissionPath {
+    if opt && allow_enhanced_barrier && run_count > 1 {
+        CopySubmissionPath::SingleListGlobalBarrier
+    } else {
+        CopySubmissionPath::SeparateExecutePerRun
+    }
+}
+
+#[cfg(test)]
+mod copy_enhanced_barrier_tests {
+    use super::{CopySubmissionPath, copy_enhanced_barrier_enabled, copy_submission_path};
+
+    #[test]
+    fn defaults_disable_only_native_amd() {
+        let non_amd = copy_enhanced_barrier_enabled(false, false, None);
+        let amd = copy_enhanced_barrier_enabled(true, false, None);
+        let amd_wine = copy_enhanced_barrier_enabled(true, true, None);
+        assert!(non_amd);
+        assert!(!amd);
+        assert!(amd_wine, "AMD under Wine must retain the batching default");
+        assert_eq!(copy_submission_path(true, 3, amd), CopySubmissionPath::SeparateExecutePerRun);
+        assert_eq!(copy_submission_path(true, 3, amd_wine), CopySubmissionPath::SingleListGlobalBarrier);
+        assert_eq!(copy_submission_path(true, 3, non_amd), CopySubmissionPath::SingleListGlobalBarrier);
+        assert_eq!(copy_submission_path(true, 2, amd), CopySubmissionPath::SeparateExecutePerRun);
+        assert_eq!(copy_submission_path(true, 2, non_amd), CopySubmissionPath::SingleListGlobalBarrier);
+    }
+
+    #[test]
+    fn single_run_or_disabled_batching_always_uses_separate_submissions() {
+        for allow in [false, true] {
+            assert_eq!(copy_submission_path(true, 0, allow), CopySubmissionPath::SeparateExecutePerRun);
+            assert_eq!(copy_submission_path(true, 1, allow), CopySubmissionPath::SeparateExecutePerRun);
+            assert_eq!(copy_submission_path(false, 4, allow), CopySubmissionPath::SeparateExecutePerRun);
+        }
+    }
+
+    #[test]
+    fn explicit_override_controls_each_host_independently() {
+        let amd_enabled = copy_enhanced_barrier_enabled(true, false, Some(true));
+        let amd_wine_disabled = copy_enhanced_barrier_enabled(true, true, Some(false));
+        let non_amd_disabled = copy_enhanced_barrier_enabled(false, false, Some(false));
+        assert_eq!(copy_submission_path(true, 2, amd_enabled), CopySubmissionPath::SingleListGlobalBarrier);
+        assert_eq!(copy_submission_path(true, 2, amd_wine_disabled), CopySubmissionPath::SeparateExecutePerRun);
+        assert_eq!(copy_submission_path(true, 2, non_amd_disabled), CopySubmissionPath::SeparateExecutePerRun);
+    }
+}
+
 #[cfg(test)]
 mod mips_send_wave_tests {
     use super::*;
@@ -17739,4 +18555,94 @@ fn pipeline_number(p: &crate::pipeline::host::HostPipeline) -> u32 {
         p.mark.store(number, Ordering::Relaxed);
     }
     number
+}
+
+/// [`HostList::layouts_for_read_copy`] from the entries `in_list` of a texture of `shape` (mips,
+/// slices, planes): only what this list set; `None` where a subresource's layout was not set in
+/// it, so a caller never records an enhanced barrier with a guessed `LayoutBefore`. Port of
+/// vodka-rdna 098203d (larpcity/larp pull request 5502), GPL-3.0-or-later.
+fn resolve_layouts_for_read_copy(shape: [u32; 3], in_list: &[([u32; 6], u32)]) -> Option<Vec<([u32; 6], u32)>> {
+    if in_list.is_empty() {
+        return None;
+    }
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)? as usize;
+    if total == 0 {
+        return None;
+    }
+    let mut all: Option<u32> = None;
+    let mut each: Vec<Option<u32>> = Vec::new();
+    for &(sub, layout) in in_list {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            all = Some(layout);
+            each.clear();
+            continue;
+        }
+        if each.is_empty() {
+            if all == Some(layout) {
+                continue;
+            }
+            each = vec![all; total];
+            all = None;
+        }
+        if sub[1] == 0 {
+            if let Some(slot) = each.get_mut(sub[0] as usize) {
+                *slot = Some(layout);
+            }
+        } else {
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = each.get_mut(idx) {
+                            *slot = Some(layout);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !each.is_empty() {
+        each.into_iter()
+            .enumerate()
+            .map(|(i, l)| l.map(|layout| ([i as u32, 0, 0, 0, 0, 0], layout)))
+            .collect()
+    } else {
+        all.map(|layout| vec![(crate::barriers::WHOLE, layout)])
+    }
+}
+
+#[cfg(test)]
+mod read_copy_layout_tests {
+    use super::*;
+    use crate::barriers::{LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE, WHOLE};
+
+    /// vodka-rdna 098203d's cases.
+    #[test]
+    fn layouts_for_read_copy_requires_known_in_list_transitions() {
+        const LAYOUT_GENERIC_READ: u32 = 1;
+        assert_eq!(resolve_layouts_for_read_copy([1, 1, 1], &[]), None);
+        assert_eq!(resolve_layouts_for_read_copy([2, 1, 1], &[([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)]), None);
+        assert_eq!(
+            resolve_layouts_for_read_copy([2, 1, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+            Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+        );
+        let range = [1, 1, 0, 2, 0, 1];
+        assert_eq!(
+            resolve_layouts_for_read_copy([2, 2, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE), (range, LAYOUT_GENERIC_READ)]),
+            Some(vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+                ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([3, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+            ]),
+        );
+        assert_eq!(
+            resolve_layouts_for_read_copy(
+                [2, 1, 1],
+                &[([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE), ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ)],
+            ),
+            Some(vec![([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE), ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ)]),
+        );
+    }
 }

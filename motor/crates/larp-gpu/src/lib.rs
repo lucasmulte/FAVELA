@@ -20,6 +20,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod amdgen;
 pub mod achievements;
 pub mod photo;
 pub mod preview;
@@ -37,6 +38,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -70,6 +72,11 @@ mod ngxfiles;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+/// FAVELA (14/12): Intel XeSS Super Resolution, the third answer of `dlss`.
+pub mod xess;
+/// FAVELA (14/12): Intel XeSS Frame Generation and Xe Low Latency, a swap
+/// chain proxy backend (`frame_generation_backend = xess`).
+pub mod xefg;
 pub mod capture;
 pub mod console;
 pub mod copyback;

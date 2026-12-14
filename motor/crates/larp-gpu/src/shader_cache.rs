@@ -25,6 +25,32 @@ use larp_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Translations made but not stored (the cache folder full, locked or read-only): handed back
+/// from memory for this run ([`cached_with`]). Adapted from Whiskey v0.1.1 by frizzynero
+/// (nerofrizzy/Whiskey, GPL-3.0-or-later), as released in skuza-oss/vodka v0.7.1 (0585b408).
+static STORE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static WARN_WRITE: std::sync::Once = std::sync::Once::new();
+
+/// Translations made this run that could not be stored in the shader cache.
+#[allow(dead_code)]
+pub(crate) fn store_failures() -> u64 {
+    STORE_FAILURES.load(Ordering::Relaxed)
+}
+
+/// `shader`, made but not stored by the cache (`error`): counted and said once a run.
+fn store_failed(error: &dyn std::fmt::Display, shader: HostShader) -> HostShader {
+    STORE_FAILURES.fetch_add(1, Ordering::Relaxed);
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    WARN_WRITE.call_once(|| {
+        tracing::warn!(
+            target: "larp_gpu::host",
+            %error,
+            "shader cache: a translation could not be stored (disk full, folder locked or read-only); \
+             kept in memory for this run, the game goes on (translated again next run)"
+        );
+    });
+    shader
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -252,6 +278,18 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        // And the AMD/Intel ports' switches as they come out on this host, their vendor defaults
+        // included (the host device is made by now, as for the fences above): nothing where they
+        // take nothing, so the key holds a value only on a host or run they change something for
+        // (`LARP_NO_LIVE_QUADS`, `LARP_COHERENT_VIEWS`; larp-amd, FAVELA 14/12).
+        if let Some(value) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+        if larp_shader::emit::coherent_views() {
+            hash.update(b"LARP_COHERENT_VIEWS=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
@@ -301,6 +339,9 @@ struct Translate<F> {
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    /// The translation just made and encoded, for [`cached_with`] to hand back if the cache
+    /// cannot store it (Whiskey v0.1.1, frizzynero).
+    kept: std::sync::Mutex<Option<HostShader>>,
 //~ ray tracing
     /// A translation made but not written ([`Translate::made`]), for [`cached`] to hand back.
     held: std::sync::Mutex<Option<HostShader>>,
@@ -345,7 +386,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 //        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
 //~ end
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        let bytes = encode(&shader);
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(bytes)
     }
 }
 
@@ -418,6 +461,7 @@ fn cached_with(
         id,
         translate,
         ran: AtomicBool::new(false),
+        kept: std::sync::Mutex::new(None),
 //~ ray tracing
         held: std::sync::Mutex::new(None),
         made,
@@ -427,6 +471,7 @@ fn cached_with(
     for _ in 0..2 {
 //~ ray tracing
         let looked = cache.get_or_convert(&converter, &input);
+        let kept = converter.kept.lock().unwrap_or_else(|e| e.into_inner()).take();
         let held = converter.held.lock().unwrap_or_else(|e| e.into_inner()).take();
         let path = match looked {
             Ok(path) => match held {
@@ -453,7 +498,11 @@ fn cached_with(
                     tracing::info!("shader cache: {NOT_KEPT}");
                     return Ok(shader);
                 }
-                None => return Err(format!("{e:#}")),
+                // (translated, and the cache could not store it: from memory, Whiskey v0.1.1)
+                None => match kept {
+                    Some(shader) => return Ok(store_failed(&format_args!("{e:#}"), shader)),
+                    None => return Err(format!("{e:#}")),
+                },
             },
         };
         let bytes = {
@@ -498,6 +547,12 @@ fn cached_with(
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
             return Ok(shader);
+        }
+        // (just translated, and its entry does not read back: the translation in memory)
+        if let Some(shader) = kept {
+            tracing::debug!(path = %path.display(), "shader cache: entry just written does not read back, kept in memory");
+            let _ = std::fs::remove_file(&path);
+            return Ok(store_failed(&"the entry just written does not read back", shader));
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
@@ -937,11 +992,36 @@ mod kept_tests {
             id: "shader.dxil",
             translate: |_: &[u8]| -> Result<HostShader, String> { Ok(stub(0)) },
             ran: AtomicBool::new(false),
+            kept: std::sync::Mutex::new(None),
             held: std::sync::Mutex::new(None),
             made: kept,
             room: ROOM,
         };
         cache.path_for(&larp_pipeline::CacheKey::new(&converter, &input))
+    }
+
+    /// Adapted from Whiskey v0.1.1 (frizzynero, GPL-3.0-or-later) via VODKA v0.7.1: a cache
+    /// that cannot store the translation (its entry's folder taken by a file, as a full or
+    /// read-only disk refuses the write) hands back the translation just made, once, and the
+    /// next look translates again (nothing was stored).
+    #[test]
+    fn a_translation_the_cache_cannot_store_is_handed_back_from_memory() {
+        let (cache, dir) = cache("store-fails");
+        let path = entry(&cache, &[9; 32], b"unstorable");
+        let parent = path.parent().expect("an entry has a folder");
+        let _ = std::fs::remove_dir_all(parent);
+        std::fs::create_dir_all(parent.parent().expect("the shard's folder")).expect("make the cache's folders");
+        std::fs::write(parent, b"in the way").expect("block the entry's folder");
+        let translated = AtomicUsize::new(0);
+        let before = store_failures();
+        let got = look(&cache, &[9; 32], b"unstorable", 3, kept, &translated);
+        assert_eq!(got, stub(3), "the translation, from memory");
+        assert_eq!(translated.load(Ordering::Relaxed), 1, "translated once");
+        assert_eq!(store_failures(), before + 1, "counted as not stored");
+        let again = look(&cache, &[9; 32], b"unstorable", 3, kept, &translated);
+        assert_eq!(again, stub(3));
+        assert_eq!(translated.load(Ordering::Relaxed), 2, "nothing stored: translated again");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// What the two signals of a translation just made say of keeping it.

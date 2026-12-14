@@ -17,6 +17,58 @@ O motor FAVELA é **trabalho de outras pessoas com mais coisas por cima**. Sem e
 
 O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md` do motor, dentro dessa pasta, trazem os nomes e os créditos mais detalhados. Foram trechos portados com crédito do VIctory-NVIDIA (GPL-3.0), que também é citado lá. / The commit history in [`motor/`](motor/) and the engine's own `README.md` and `CHANGELOG.md` inside it carry the more detailed names and credits. Some parts were ported with credit from VIctory-NVIDIA (GPL-3.0), also cited there.
 
+## Portes da 0.6.15 (motor FAVELA-32) / Ports in 0.6.15 (engine FAVELA-32)
+
+Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.
+
+**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+
+| Área / Area | PRs ou commits (autor / author) |
+|---|---|
+| Limite das construções de ray tracing, revisão que entrou / ray-tracing build bound, merged revision (`LARP_RT_BUILD_BOUND`) | #6369 (correção de / fix by DixonEurAnoos, PR e continuação de / PR and follow-up by gamingwithhomie) |
+| Vista de buffer liberada mantida enquanto segurada / freed buffer view slot kept while held back (`LARP_SLOTFREE_BUFFER_HOLD`) | #6652 (aptenstudio) |
+| Escritas de arquivo, DirectStorage e memória chegam ao heap alimentado / file, storage and in-memory writes reach the fed heap (`LARP_WATCH_TOLD_FEED`) | #6653 (aptenstudio) |
+| Tamanho de render dentro dos 256 blocos da iluminação / render size held to the lighting's 256 tiles | #6127 (jfm1894, b6326a02; issue #6093) |
+| Esperas pela placa com limite e checagem de remoção / bounded card waits with device-removal checks | #3372 (larping-clanker, merge 11d75f2a) |
+| Vistas antigas do heap sobre buffers da placa adiadas / untouched pre-reset heap slots over GPU-taken buffers deferred (`LARP_HEAP_TAKEN_DEFER`) | #5071 (larping-clanker, merge 3d4ebb94) |
+| Heaps próprios para render targets, opcional e desligado / placed heaps for committed render targets, opt-in, off (`LARP_COMMITTED_RT_PLACED_TEST`) | #4573 (Rohan03x, merge ffd9efe9) |
+| Envios grandes partidos em grupos fechados, opcional e desligado / large late submissions split into closed groups, opt-in, off (`LARP_SEND_PREP`) | #3326 (larping-clanker, merge e1a64d2c) |
+| Barreira global da fila de cópia desligada na AMD / COPY-queue GLOBAL barrier off on AMD (`LARP_COPY_ENHANCED_BARRIER`) | #2593 (mynzjerko, merge cf59e510); leitor de três estados / three-state reader c092ebec (lysergia25) |
+| Carregador reaproveita o buffer do PE / loader reuses the owned PE buffer | #3078 (vanya890, merge 29b8c18b) |
+| Esperas da fila de cópia por tipo de cópia / copy-queue waits by copy class (`LARP_CARD_TIMES`) | #6532 (ExzoTikStyle, 4009a7ec; substitui / supersedes #2003) |
+| Capturas em tamanho cheio / full-size captures (`LARP_CAPTURE_FULL`) | #6507 (ExzoTikStyle, 3e8f1ecf; substitui / supersedes #2448) |
+
+**[skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.7.1** (commit de lançamento / release commit 0585b408) e colaboradores / and contributors:
+
+- **Correção das partículas: programas de onda partida em pares de lanes** / particle fix: split-wave hazards run as lane pairs (`LARP_SPLIT_PAIRS`): LarpCity #6131 de / by **lysergia25** (substitui / supersedes #4326 de / by **brunofgmag**) e / and #6509 de / by **Yahiake**, revisão de / review by **christopear**.
+- Modos do tradutor restaurados também numa falha / translation modes restored on unwind: VODKA #1505 de / by **hodenbaer** (bbc49597).
+- Shader traduzido devolvido da memória quando o cache não grava / translation handed back when the cache cannot store it: **Whiskey v0.1.1** de / by **frizzynero** ([nerofrizzy/Whiskey](https://github.com/nerofrizzy/Whiskey), GPL-3.0), como citado nas notas do vodka v0.7.1 / as credited in vodka v0.7.1's notes.
+- Resolve da água: pixel do histórico e gravações em resolução cheia / water resolve: history pixel and full-resolution stores: VODKA #1285 de / by **PoolBoyVI** e o vodka v0.7.1; registro no buffer executado e divisão além do limite de grupos / record in the executed buffer and split past the group limit: Nerr/larp-nerr f73e22b, via #533 de / by **aqu1nex**.
+- Fechar o F10 com analógico com drift / closing F10 with a drifting stick: VODKA #1078 de / by **chooranBaba** e / and #1118 de / by **oVolkra**.
+- Geração de quadros sem entradas velhas / no stale frame-generation inputs: VODKA #1143 de / by **ilovetoscam** (sem as partes de Frame Warp / without its Frame Warp parts).
+- Toques expirados antes de uma pressão nova / taps expired before a new press; textura completa mantida, opcional / complete texture kept, opt-in (`LARP_MIPS_KEEP_WHOLE`): vodka v0.7.1.
+- Faixa de tags recusada / tag range refused: VODKA #1397 de / by **pLexiiCoGrapher**. Testes de texturas 3D grossas GFX10 / GFX10 thick 3D tests: #991 de / by **oVolkra**, larpcity/larp #3845 e / and #4123, caso do addrlib de / addrlib case by **Altroo**.
+- **Intel XeSS SR e XeSS-FG + XeLL** (`crates/larp-gpu/src/xess.rs`, `xefg.rs`): portados do vodka 0585b4086b; o `xefg.rs` do vodka credita / vodka's `xefg.rs` credits **MrEikka/jaxe** (`crates/jaxe-gpu/src/xefg.rs`, GPL-3.0).
+- Ideia do botão **Instalar recomendados** do lançador / idea of the launcher's **Install recommended** button: o lançador do vodka / vodka's launcher (código nosso / our own code).
+
+**[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** (GPL-3.0-or-later) e colaboradores / and contributors:
+
+| Área / Area | Commits (autor ou origem / author or source) |
+|---|---|
+| Geração da placa AMD pelo id do dispositivo / AMD generation by PCI device id (`LARP_AMD_GEN`) | 9e3068f7 (larp-amd #80) |
+| Shaders sem quads vivos / no live quads (`LARP_NO_LIVE_QUADS`) | 5d8a17b0, 1b44bb3d, a36fdaf6, 434ceb09 (**Dyll-Dot**, #353, #430); padrão da Intel / Intel default: issues 619, 346, 433 |
+| Visões coerentes / globally coherent views (`LARP_COHERENT_VIEWS`) | df507746, 470523ce, 3c1bfa59 (#1119, de / from blueoutpost/CNF-Larp-linux-amd) |
+| Proteção do compilador da AMD / AMD compiler guard (`LARP_COMPILER_GUARD`) | fdfe2bd8 (PR 584, **Gabriel**), escopo de / scope from 470523ce |
+| Tarefas de pipeline e limite 8 na AMD / pipeline workers and AMD cap 8 (`LARP_PIPELINE_WORKERS`) | fdfe2bd8, 76d0bb80 (gamingwithhomie/larp v1.1.12-amd, larp #208) |
+| Mesh deixado de fora nas RX 9000 / mesh left out on RX 9000 (`LARP_AMD_LEAVE_OUT`) | a8ec6b5a (cherry-pick de / of 6d86e7c7) |
+| Geração de quadros do FSR pela swap chain da AMD, opcional / FSR frame generation through AMD's swap chain, opt-in (`LARP_FSR_FG_PROXY`) | a4d98c24 (PR 622, **fernandosutter**), 72e34e07 (de / from larp-linux e312bb6, e61c944, 5e91246), 2d8dbefa, 7c64f489, 7fdb03ca |
+
+**VGLALALA/vodka-rdna** (GPL-3.0-or-later): manter o layout de leitura das texturas, opcional / keep the title's SHADER_RESOURCE layout, opt-in (`LARP_KEEP_SRV_LAYOUT`): 098203d (pull request 78, **Sting Zhang**; larpcity/larp pull request 5502, **vezlin1**).
+
+**Intel XeSS:** as estruturas foram conferidas com os cabeçalhos MIT da Intel ([intel/xess](https://github.com/intel/xess) de0fb9c1, `inc/xess`), sem copiar o texto deles. As DLLs do XeSS (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`, do XeSS SDK 3.0.2) **não são distribuídas** pelo FAVELA: o lançador as baixa do lançamento oficial da Intel, sem modificar, sob a licença da Intel (Intel Simplified Software License), com `LICENSE.txt` e `third-party-programs.txt` ao lado. A geração de quadros fica em 2x fora das placas Intel, como a licença pede. Intel, XeSS e o logotipo da Intel são marcas da Intel Corporation; o FAVELA não é patrocinado nem endossado pela Intel. A marca branca da Intel no F10 é o desenho de `icons/intel.svg` do Simple Icons 11.15.0 (CC0). / The structures were checked against Intel's MIT headers without copying their text. The XeSS DLLs (XeSS SDK 3.0.2) are **not distributed** by FAVELA: the launcher downloads them from Intel's official release, unmodified, under Intel's licence (Intel Simplified Software License), with `LICENSE.txt` and `third-party-programs.txt` beside them. Frame generation stays at 2x outside Intel cards, as the licence asks. Intel, XeSS and the Intel logo are trademarks of Intel Corporation; FAVELA is neither sponsored nor endorsed by Intel. The white Intel mark in F10 is Simple Icons 11.15.0's `icons/intel.svg` (CC0).
+
+**Apoie o FAVELA / Support FAVELA:** o QR do LivePix no lançador foi feito e conferido pelo Codex (OpenAI). / The LivePix QR in the launcher was made and checked by Codex (OpenAI).
+
 ## Portes da 0.6.14 (motor FAVELA-31) / Ports in 0.6.14 (engine FAVELA-31)
 
 Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.

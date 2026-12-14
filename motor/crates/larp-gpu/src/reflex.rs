@@ -167,6 +167,11 @@ fn wanted() -> u8 {
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_any() {
         wanted = Mode::On as u8;
     }
+    // FAVELA (14/12): off while XeSS-FG's swap chain presents: XeLL takes
+    // its place (`crate::antilag::latency_with_xefg`).
+    if crate::xefg::live() {
+        return Mode::Off as u8;
+    }
     if wanted != Mode::Off as u8 && crate::antilag::reflex_gives_way() { Mode::Off as u8 } else { wanted }
 }
 
@@ -174,6 +179,9 @@ fn wanted() -> u8 {
 pub fn status() -> String {
     if asked() && crate::antilag::reflex_gives_way() {
         return larp_core::i18n::text("status.reflex_gives_way").to_owned();
+    }
+    if asked() && crate::xefg::live() {
+        return larp_core::i18n::text("status.latency_gives_way_xell").to_owned();
     }
     let wanted = wanted();
     if GIVEN.load(Relaxed) != wanted {

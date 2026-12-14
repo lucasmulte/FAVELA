@@ -238,6 +238,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     // FAVELA: Streamline shut down first, where it came in (nothing otherwise).
+    larp_gpu::xefg::shutdown();
     larp_gpu::slfg::shutdown();
     host::exit(code)
 }

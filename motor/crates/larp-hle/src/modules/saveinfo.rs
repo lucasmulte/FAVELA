@@ -111,6 +111,12 @@ pub(super) fn is_save_slot(name: &str) -> bool {
     name.starts_with("SARC")
 }
 
+/// How many of the containers are slots of saves (by hand or automatic), what the title's start
+/// screen goes on from; the others (`Player`, `SettingsProfileSettings`) are no save to continue.
+pub(super) fn to_continue(listed: &[Listed]) -> usize {
+    listed.iter().filter(|l| is_save_slot(&l.name)).count()
+}
+
 impl Listed {
     fn header(&self) -> Option<Header> {
         parse_header(&self.head)
@@ -503,6 +509,8 @@ pub(super) fn opened(saves: &Path, listed: &[Listed]) {
         list = %listed.iter().map(line).collect::<Vec<_>>().join("; "),
         "game save: the folder of the saves in use"
     );
+    // `LARP_AUTO_START` answers the start screen only with a save to continue from.
+    super::gameinput::autostart::saves_listed(to_continue(listed), listed.len());
     if package {
         tracing::warn!(saves = %saves.display(), "game save: this folder is inside an app's package (AppData redirected): it is not the real one the launcher shows");
     }
@@ -608,6 +616,7 @@ pub(super) fn enumerated(listed: &[Listed]) {
         list = %listed.iter().map(line).collect::<Vec<_>>().join("; "),
         "game save: the title listed its containers"
     );
+    super::gameinput::autostart::saves_listed(to_continue(listed), listed.len());
 }
 
 /// The clock: a point if a save is new since the last and five minutes have gone.
@@ -649,6 +658,24 @@ mod tests {
 
     fn listed(name: &str, number: u64, head: Vec<u8>, dir: PathBuf, modified: i64) -> Listed {
         Listed { user: "0009000000000001".into(), config: "cfg".into(), folder: format!("{name}~0123456789abcdef"), name: name.into(), display: String::new(), number, dir, bytes: 100, modified, blobs: 2, head }
+    }
+
+    #[test]
+    fn only_slots_of_saves_are_a_save_to_continue_from() {
+        let dir = PathBuf::from("x");
+        // The launcher's preparation: an empty profile.
+        assert_eq!(to_continue(&[]), 0);
+        // The profile and the options are no save to continue from.
+        let profile = [listed("Player", 104, Vec::new(), dir.clone(), 0), listed("SettingsProfileSettings", 17, Vec::new(), dir.clone(), 0)];
+        assert_eq!(to_continue(&profile), 0);
+        // 14/12's queue copy: two slots (one by hand, one automatic) beside them.
+        let full = [
+            listed("Player", 104, Vec::new(), dir.clone(), 0),
+            listed("SARC0000", 12, Vec::new(), dir.clone(), 0),
+            listed("SARC0015", 662, Vec::new(), dir.clone(), 0),
+            listed("SettingsProfileSettings", 17, Vec::new(), dir, 0),
+        ];
+        assert_eq!(to_continue(&full), 2);
     }
 
     #[test]

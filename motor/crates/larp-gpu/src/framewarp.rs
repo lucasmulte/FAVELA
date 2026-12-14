@@ -139,7 +139,7 @@ fn gate_now() -> Result<(), Held> {
         asked(),
         crate::dlss::ngx().is_some(),
         crate::dlssfg::asked_any() || crate::dlssfg::generated_each() != 0,
-        crate::slfg::live(),
+        crate::slfg::live() || crate::xefg::live(),
         crate::reflex::active(),
     )
 }

@@ -82,18 +82,22 @@ pub enum Mark {
     PlayStation,
     /// What only a PC has: the window, the output's size, the sync.
     Pc,
+    /// FAVELA (14/12): Intel XeSS Super Resolution, XeSS Frame Generation
+    /// and Xe Low Latency.
+    Intel,
 }
 
 /// The marks' pictures, in [`Mark`]'s order: white on clear, 64 pixels high.
-/// NVIDIA, AMD, Xbox and PlayStation are the paths of Simple Icons 11.15.0
-/// (CC0, the same the launcher draws), the PC's ours; made into pictures by
-/// `src/menu/marcas/LEIA.md`.
-pub(crate) const MARKS: [&[u8]; 5] = [
+/// NVIDIA, AMD, Xbox, PlayStation and (14/12) Intel are the paths of Simple
+/// Icons 11.15.0 (CC0, the same the launcher draws), the PC's ours; made into
+/// pictures by `src/menu/marcas/LEIA.md`.
+pub(crate) const MARKS: [&[u8]; 6] = [
     include_bytes!("menu/marcas/marca-nvidia.png"),
     include_bytes!("menu/marcas/marca-amd.png"),
     include_bytes!("menu/marcas/marca-xbox.png"),
     include_bytes!("menu/marcas/marca-ps.png"),
     include_bytes!("menu/marcas/marca-pc.png"),
+    include_bytes!("menu/marcas/marca-intel.png"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]

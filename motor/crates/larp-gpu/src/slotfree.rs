@@ -39,8 +39,12 @@
 //! The same wait keeps the host slot: a slot freed while it showed a texture
 //! of `crate::texevents`' registry keeps showing it while the slot waits here
 //! (`crate::texevents::freed_held`), for the lists above, which may run up to
-//! the push. Just before the push [`send`] ends that hold, and the host slot
-//! is made from its record, null (`crate::texevents::slot_returning`): after
+//! the push, and a slot freed while it held a buffer view keeps that view and
+//! its stride (`crate::descriptor::view_slot_freeing`, [`holds_buffers`]).
+//! Just before the push [`send`] ends those holds: any slot still keeping a
+//! host resource is made from its record, null, and a buffer view slot is
+//! queued for the next pass (`crate::texevents::slot_returning`,
+//! `crate::descriptor::view_slot_returning`). After
 //! the push the pool may give the slot to a view on any thread at once, and
 //! that view's making must find the hold over. So no record is ever written
 //! in a slot whose hold stands, and one clock, this module's, ends both.
@@ -147,8 +151,10 @@ const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
-/// by index, `crate::draw`, looks at a freed one again and makes it null).
+/// texture's), of buffer views (must be 0 too: the host heap keeps a freed
+/// buffer view's slot and stride until the push, `HostHeap::buffer_slot_freeing`;
+/// with `LARP_SLOTFREE_BUFFER_HOLD=0` the draws' pass over the buffer views
+/// picked by index, `crate::draw`, looks at a freed one again and makes it null).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
@@ -170,6 +176,35 @@ pub(crate) fn waits(slot: u64) -> bool {
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
+}
+
+/// Whether frees are held back from the title's pool: the detour is
+/// placed. Until then no free is held, and no host slot is kept for one.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether a buffer view slot the title freed keeps its host slot and its
+/// stride while the slot is held back here ([`active`]), as a registry
+/// texture's slot does (`crate::descriptor::view_slot_freeing`,
+/// `HostHeap::buffer_slot_freeing`). Before, the next pass over the buffer
+/// views picked by index made it null while lists of the frame of the free
+/// and the frames before could still pick it (upstream measured a median of
+/// 67 a frame, 2,287 at peak). On unless `LARP_SLOTFREE_BUFFER_HOLD` says
+/// off (read once). Port of larpcity/larp#6652 (aptenstudio), GPL-3.0.
+pub(crate) fn holds_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    active()
+        && *ON.get_or_init(|| {
+            let on = std::env::var_os("LARP_SLOTFREE_BUFFER_HOLD").is_none()
+                || larp_core::switch::on("LARP_SLOTFREE_BUFFER_HOLD");
+            tracing::info!(
+                target: "larp_gpu::host",
+                on,
+                "freed view slots: a buffer view slot keeps its view and stride while held back (LARP_SLOTFREE_BUFFER_HOLD)"
+            );
+            on
+        })
 }
 
 /// The title freed the view slot at `slot` (its record's address), and the
@@ -337,7 +372,7 @@ pub(crate) fn line(frames: f64) {
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
                  on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
-                 {:.2}; now {waiting} wait, the most since the start {}",
+                 {:.2} (expected 0 unless LARP_SLOTFREE_BUFFER_HOLD=0); now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },

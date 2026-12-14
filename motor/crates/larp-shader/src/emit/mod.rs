@@ -105,6 +105,9 @@ mod buffer_tests;
 /// The DefragHeap programs in lane pairs, run on the host GPU.
 #[cfg(test)]
 mod defrag_tests;
+/// The particle visibility program with the split-wave hazard check (VODKA v0.7.1 port).
+#[cfg(test)]
+mod visibility_tests;
 /// The float forms of `LARP_NVIDIA_FLOAT` against the exact forms, on the card.
 #[cfg(test)]
 mod float_forms_tests;
@@ -134,9 +137,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, heap_first_lane, heap_nonuniform_programs, host_amd, host_native_fp16,
-    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_native_fp16, set_host_rdna2,
-    user_zero, wave32_relax,
+    bvh_fences_enabled, coherent_views, heap_first_lane, heap_nonuniform_programs, host_amd, host_intel,
+    host_native_fp16, host_uses_wave32, set_host_amd, set_host_intel, set_host_max_wave, set_host_native_fp16,
+    set_host_rdna2, user_zero, wave32_relax,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -906,13 +909,163 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 //~ end
 }
 
+/// The host vendors `LARP_NO_LIVE_QUADS`'s default tells apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuadsHost {
+    Amd,
+    Intel,
+    /// NVIDIA, or any other card: nothing by default.
+    Other,
+}
+
+/// The host runs under Wine (`set_no_live_quads_wine`).
+static QUADS_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator the host runs under Wine (Proton, vkd3d-proton): there an AMD card's
+/// default list of `LARP_NO_LIVE_QUADS` is off, since it works around Windows' driver compiler,
+/// which is not there, and its form showed coloured spots on lights under RADV (larp-amd
+/// `434ceb09`, issue 632; larpcity/larp issue 1087). A value set still holds.
+pub fn set_no_live_quads_wine(on: bool) {
+    QUADS_WINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl QuadsHost {
+    fn now() -> QuadsHost {
+        if lower::host_amd() {
+            // Under Wine an AMD card takes nothing by default (`set_no_live_quads_wine`).
+            if QUADS_WINE.load(std::sync::atomic::Ordering::Relaxed) { QuadsHost::Other } else { QuadsHost::Amd }
+        } else if lower::host_intel() {
+            QuadsHost::Intel
+        } else {
+            QuadsHost::Other
+        }
+    }
+}
+
+/// The pixel programs an AMD host translates with their killed lanes leaving at the kill when
+/// `LARP_NO_LIVE_QUADS` is not set, in order: those device-removed reports name (two from larp's
+/// issue 353, one from larp-amd's issue 119 on an RX 6600; 35dff73759428365 on RX 9000 in larp-amd
+/// issues 476 and 479, b37565055f2f7d3b on RX 7000 in larp-amd issues 493 and 526). Every such
+/// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a first
+/// start (larp-amd, measured 6 December 2026: hours for all, under 5 minutes for this list).
+const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// What `LARP_NO_LIVE_QUADS` says of the pixel programs whose killed lanes go on with their quad
+/// ([`structure::live_quad_sources`]): which of them are translated with those lanes leaving at
+/// the kill instead ([`structure::without_live_quads`]), without the first form being tried.
+///
+/// Port of iceboerg00/larp-amd `5d8a17b0`, `1b44bb3d`, `a36fdaf6` (#353, #430: Dyll-Dot found
+/// the form and wrote the switch) and of its Intel default (larp-amd `host.rs`, issues 619, 346,
+/// 433), GPL-3.0-or-later; adapted on 2026-12-14 for FAVELA (the vendor is the translator's,
+/// [`QuadsHost`], instead of a default written into the environment).
+///
+/// On AMD cards under Windows (RX 6800 XT, RX 6950 XT, RX 6600 and RX 9070 XT in larp-amd's
+/// reports) a pixel program in the first form removed the device seconds into the world
+/// (0x887A0006, a page fault at an address inside no allocation): its kill reads the live bit of
+/// the four lanes of the quad (`isHelperLane`, four `QuadReadLaneAt`), and the lanes of a quad
+/// without a live lane leave there. On Intel Arc the first form crashes `igc-default64.dll` while
+/// pipelines are made (0x887A0020), and `all` is the default there. NVIDIA: nothing changes
+/// unless the switch is set.
+///
+/// The other form is the one a program falls back to when the first does not translate: a killed
+/// lane is no quad partner past the kill, so derivatives at the edge of an alpha-tested surface
+/// can differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoLiveQuads {
+    /// Not set, or not readable: [`DEFAULT_NO_LIVE_QUADS`] on an AMD host, every such program on
+    /// an Intel host, none on another.
+    ByHost,
+    /// `0`, `off`, `none`.
+    None,
+    /// `1`, `on`, `all`.
+    All,
+    /// A list of program hashes (16 hex digits each, by commas), in order.
+    Named(Vec<u64>),
+}
+
+fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
+    let v = value.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    match v.as_str() {
+        "" | "list" | "default" => NoLiveQuads::ByHost,
+        "0" | "off" | "none" => NoLiveQuads::None,
+        "1" | "on" | "all" => NoLiveQuads::All,
+        list => {
+            let hash = |h: &str| (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten();
+            let named: Option<Vec<u64>> = list.split(',').map(str::trim).filter(|h| !h.is_empty()).map(hash).collect();
+            match named {
+                Some(mut named) if !named.is_empty() => {
+                    named.sort_unstable();
+                    named.dedup();
+                    NoLiveQuads::Named(named)
+                }
+                // One name that is no hash: as not set, so a host keeps its default.
+                _ => NoLiveQuads::ByHost,
+            }
+        }
+    }
+}
+
+impl NoLiveQuads {
+    /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
+    fn takes(&self, host: QuadsHost, hash: u64) -> bool {
+        match self {
+            NoLiveQuads::ByHost => match host {
+                QuadsHost::Amd => DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+                QuadsHost::Intel => true,
+                QuadsHost::Other => false,
+            },
+            NoLiveQuads::None => false,
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    /// What the translation cache keys: nothing when no program is taken, so the keys of the
+    /// hosts and runs it changes nothing for hold no value of it.
+    fn key(&self, host: QuadsHost) -> Option<String> {
+        let list = |l: &[u64]| l.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+        match self {
+            NoLiveQuads::ByHost => match host {
+                QuadsHost::Amd => Some(list(&DEFAULT_NO_LIVE_QUADS)),
+                QuadsHost::Intel => Some("all".to_owned()),
+                QuadsHost::Other => None,
+            },
+            NoLiveQuads::None => None,
+            NoLiveQuads::All => Some("all".to_owned()),
+            NoLiveQuads::Named(named) => Some(list(named)),
+        }
+    }
+}
+
+fn no_live_quads() -> &'static NoLiveQuads {
+    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+/// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
+/// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read at
+/// each call (`set_host_amd`, `set_host_intel`, when the host device is made), not kept.
+pub fn no_live_quads_key() -> Option<String> {
+    no_live_quads().key(QuadsHost::now())
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
+/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is one
+/// `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if no_live_quads().takes(QuadsHost::now(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -974,7 +1127,7 @@ pub fn last_form() -> (&'static str, Fit, Option<u32>) {
 }
 
 /// [`Fit::At64`] for an emission left at 64 lanes on a host of 32-lane waves.
-fn note_left_at_64(r: &Result<(HostShader, Option<u32>), ShaderError>, form: &'static str) {
+fn note_left_at_64(r: &Result<(Form, Option<u32>), ShaderError>, form: &'static str) {
     if matches!(r, Ok((_, Some(64)))) && host_uses_wave32() {
         WAVE.set(Some(64));
         FORM.set((form, Fit::At64));
@@ -1105,9 +1258,175 @@ fn emit_forms(
 //~ end
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
-    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let hash = by_hash::hash(c);
+    let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    SPLIT_PAIRS.set(None);
+    let chosen = choose_form(c, native, p, st, io, res)?;
+    // VODKA v0.7.1 (0585b408), from LarpCity #6131 (lysergia25, after brunofgmag's #4326) and
+    // #6509 (Yahiake): only the winning attempt matters (an earlier attempt with a divergent
+    // barrier may have been discarded). A console wave split into two 32-lane host waves
+    // whose group barriers sit in a loop each lane leaves on its own can hang the group, and
+    // one with several returning LDS counter atomics can see the two halves interleave in
+    // different orders per counter (the particle emitters of CS_Visibility 369cbe906ea72764:
+    // blinking, wrong-textured cards). Both are run as lane pairs instead, where they pair.
+    if !split_pairs_on() || !(chosen.loop_barriers || chosen.split_lds_atomics) {
+        return Ok(chosen.shader);
+    }
+    let paired = lane_pairs(c, native, p);
+    let hazard = if chosen.loop_barriers {
+        "a group barrier in a loop each lane leaves on its own"
+    } else {
+        "multiple returning LDS counter atomics"
+    };
+    if paired.as_ref().is_ok_and(|(_, wave)| *wave != Some(64)) {
+//~ ray tracing
+        FORM.set(("lane pairs (split-wave hazard)", Fit::Exact));
+//~ end
+        SPLIT_PAIRS.set(Some((hazard, "run as lane pairs")));
+    } else if lower::host_runs_wave32() && !split_pairs_strict() {
+        // (FAVELA: the split form stays, as before this port, unless `LARP_SPLIT_PAIRS_STRICT`)
+        let why = match &paired {
+            Ok(_) => "the paired form asks for 64-lane waves".to_owned(),
+            Err(ShaderError::Unsupported { what, .. }) => (*what).to_owned(),
+            Err(e) => e.to_string(),
+        };
+        SPLIT_PAIRS.set(Some((hazard, kept_text(format!("lane pairs refused ({why}), split form kept")))));
+        return Ok(chosen.shader);
+    }
+    paired_or_refused_for(Ok(chosen.shader), Some(paired), hash, lower::host_runs_wave32(), hazard)
+}
+
+thread_local! {
+    /// What the last [`emit_forms`] on this thread did about a split-wave hazard: the hazard
+    /// and the outcome ([`split_pairs_taken`]).
+    static SPLIT_PAIRS: std::cell::Cell<Option<(&'static str, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The split-wave hazard (VODKA v0.7.1 lane pairs) the last translation on this thread met,
+/// and what was done about it; taken once. For the log line of the program's hash.
+pub fn split_pairs_taken() -> Option<(&'static str, &'static str)> {
+    SPLIT_PAIRS.take()
+}
+
+/// `LARP_SPLIT_PAIRS` (FAVELA, port of VODKA v0.7.1; on unless `0`): a console wave64 compute
+/// program of one console wave split into two 32-lane host waves whose winning form holds a
+/// group barrier in a loop each lane leaves on its own, or several returning LDS counter
+/// atomics, is run as lane pairs ([`lane_pairs`]) where it pairs. `0` keeps the split form
+/// for every program, as before. Read once; in [`crate::SWITCHES`].
+fn split_pairs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SPLIT_PAIRS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `LARP_SPLIT_PAIRS_STRICT` (FAVELA, port of VODKA v0.7.1; off unless `1`): on a host of
+/// 32-lane waves, such a program that does not pair is refused (as upstream) instead of
+/// keeping its split form: its pipeline fails and its dispatches are dropped. Off, the split
+/// form stays and the refusal is only logged. Read once; in [`crate::SWITCHES`].
+fn split_pairs_strict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SPLIT_PAIRS_STRICT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Keep the pairing decisions attached to their form through widening and retries.
+/// They need not be serialized or carried across translations on a worker.
+/// (VODKA v0.7.1 0585b408.)
+struct Form {
+    shader: HostShader,
+    loop_barriers: bool,
+    split_lds_atomics: bool,
+}
+
+impl Form {
+    fn resolved(shader: HostShader) -> Self {
+        Self { shader, loop_barriers: false, split_lds_atomics: false }
+    }
+}
+
+/// Whether `native` is a compute program of one console wave64 per thread group.
+fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64 && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+/// Adapted from LarpCity #6131 and #6509 (VODKA v0.7.1). Never use a known unsafe split form on
+/// a 32-lane host. Preserve the existing fallback on a 64-lane host trying its 32-lane retry.
+#[cfg(test)]
+fn paired_or_refused(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    paired_or_refused_for(chosen, paired, hash, host_wave32, "a group barrier in a loop each lane leaves on its own")
+}
+
+fn paired_or_refused_for(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+    hazard: &str,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        None => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return chosen,
+        Some(Err(e @ ShaderError::Unsupported { what: lower::ONLY_DATA, .. })) => return Err(e),
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    SPLIT_PAIRS.set(Some((kept_text(hazard.to_owned()), "lane pairs refused, program refused (LARP_SPLIT_PAIRS_STRICT=1)")));
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: {hazard}, in a group of one \
+             console wave run as two 32-lane host waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
+/// and kept for the life of the process (one per program [`paired_or_refused_for`] refuses).
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
+}
+
+/// A descriptor used only as data is the one refusal that `emit` retries with
+/// measured descriptors. Preserve its original location across unsuccessful forms.
+/// (LarpCity #6509, Yahiake.)
+fn lane_pair_data_refusal(paired: &Result<(HostShader, Option<u32>), ShaderError>) -> Option<(usize, &'static str)> {
+    match paired {
+        Err(ShaderError::Unsupported { offset, what }) if *what == lower::ONLY_DATA => Some((*offset, *what)),
+        _ => None,
+    }
+}
+
+fn settled<T>(r: Result<T, ShaderError>, paired_err: Option<(usize, &'static str)>) -> Result<T, ShaderError> {
+    match (r, paired_err) {
+        (Err(ShaderError::Unsupported { .. }), Some((offset, what))) => Err(ShaderError::Unsupported { offset, what }),
+        (r, _) => r,
+    }
+}
+
+/// [`emit_forms`]: the forms tried, the winning one with its pairing decisions.
+fn choose_form(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<Form, ShaderError> {
     // larpcity/larp #4114 (GPL-3.0-or-later): a conditional scalar assignment is one per
     // console wave, not per thread: the whole-wave branch where a live numeric scalar joins
     // an EXECZ bypass edge ([`lower::escaping_execz_branches`]), unless a group barrier could
@@ -1198,18 +1517,20 @@ fn emit_forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    let mut paired_err = None;
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let done = |r: &Result<(Form, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
-            if done(&paired) {
+            if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
 //~ ray tracing
                 FORM.set(("lane pairs (by hash)", Fit::Exact));
 //~ end
-                return paired.map(|(shader, _)| shader);
+                return paired.map(|(shader, _)| Form::resolved(shader));
             }
+            paired_err = lane_pair_data_refusal(&paired);
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
@@ -1435,22 +1756,24 @@ fn emit_forms(
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
+        return settled(original, paired_err);
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
-        return original;
+        return settled(original, paired_err);
     }
-    let p = ir::thread_edges(p, &edges)?;
-    let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let threaded = (|| -> Result<(Form, Option<u32>), ShaderError> {
+        let p = ir::thread_edges(p, &edges)?;
+        let st = structure::structure(&p)?;
+        let io = io::raise(&p, native)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        emit_program(c, native, &p, &st, &io, &res)
+    })();
 //~ ray tracing
-    let threaded = emit_program(c, native, &p, &st, &io, &res);
     note_left_at_64(&threaded, "left at 64 lanes, edges threaded");
-    threaded.map(|(shader, _)| shader)
+    settled(threaded.map(|(shader, _)| shader), paired_err)
 //~ was
-//    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+//    settled(threaded.map(|(shader, _)| shader), paired_err)
 //~ end
 }
 
@@ -1531,7 +1854,7 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -1744,7 +2067,8 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads). A single console wave may also use group memory, since both lanes
+/// of each pair access it in console instruction order within one host wave (VODKA v0.7.1).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
 //~ ray tracing
     // A host ray query's loop runs per lane: widened here, a lane whose query has ended would
@@ -1762,7 +2086,7 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     lower::take_needs();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();
-    r
+    r.map(|(form, wave)| (form.shader, wave))
 }
 
 /// The translated program, and the wave size it requires of the host.
@@ -1773,7 +2097,7 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1887,7 +2211,7 @@ fn emit_program(
 //~ ray tracing
     WAVE.set(wave_size);
 //~ end
-    Ok((shader, wave_size))
+    Ok((Form { shader, loop_barriers: l.loop_barriers, split_lds_atomics: l.split_lds_atomics }, wave_size))
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,
@@ -2031,4 +2355,229 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+// Adapted from VODKA v0.7.1 (0585b408) tests, LarpCity #6131 / #6509 (GPL-3.0).
+#[cfg(test)]
+mod paired_retry_tests {
+    use super::*;
+
+    /// A minimal translated program: what these decisions weigh is which result the program
+    /// carries, not what it holds.
+    fn host_shader() -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    /// What the lane-pair capture keeps: a refusal naming a descriptor read only as data
+    /// ([`lower::ONLY_DATA`]) -- the one refusal [`emit`] retries with
+    /// [`lower::with_measured_descriptors`] -- at the place it was refused at. Every other
+    /// refusal names nothing that retry acts on, and a success refuses nothing, so neither
+    /// is kept.
+    #[test]
+    fn lane_pair_capture_keeps_only_data_at_its_place() {
+        let data_refused = Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        });
+        assert_eq!(
+            lane_pair_data_refusal(&data_refused),
+            Some((0x2F, lower::ONLY_DATA)),
+            "the data refusal is kept, at the place it was refused at",
+        );
+        // Another refusal names nothing the retry acts on.
+        let other_refused = Err(ShaderError::Unsupported {
+            offset: 0x18,
+            what: lower::MASK_ELSEWHERE,
+        });
+        assert_eq!(
+            lane_pair_data_refusal(&other_refused),
+            None,
+            "a refusal naming anything else is not kept",
+        );
+        // A success refuses nothing.
+        let done = Ok((host_shader(), Some(32)));
+        assert_eq!(lane_pair_data_refusal(&done), None, "a success refuses nothing");
+    }
+
+    /// The final form's own refusal, for the [`settled`] tests.
+    fn own_refusal() -> Result<HostShader, ShaderError> {
+        Err(ShaderError::Unsupported {
+            offset: 0x18,
+            what: lower::MASK_ELSEWHERE,
+        })
+    }
+
+    /// The final result with the lane-pair refusal preferred: the [`lower::ONLY_DATA`]
+    /// refusal stands in for the final form's own refusal -- [`emit`] retries it
+    /// alone, and `MEASURED` is set only there -- at the place the lane-pair form was
+    /// refused at. Everything else stands as it is.
+    #[test]
+    fn settled_prefers_the_lane_pair_data_refusal() {
+        let paired = Some((0x2F, lower::ONLY_DATA));
+        // The retry acts on the lane-pair refusal, so it is the one that stands.
+        assert_eq!(
+            settled(own_refusal(), paired),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "the lane-pair data refusal stands, at its own place",
+        );
+        // With no lane-pair refusal, the final form's own refusal stands as it is.
+        assert_eq!(
+            settled(own_refusal(), None),
+            own_refusal(),
+            "with nothing to prefer, the final form's refusal stands",
+        );
+        // A success is never stood in for.
+        assert_eq!(settled(Ok(host_shader()), paired), Ok(host_shader()), "a success stands");
+        // The retry acts on an `Unsupported` refusal alone: any other result stands as it is.
+        assert_eq!(
+            settled::<HostShader>(
+                Err(ShaderError::Isa {
+                    offset: 0x4,
+                    reason: "bad isa",
+                }),
+                paired,
+            ),
+            Err(ShaderError::Isa {
+                offset: 0x4,
+                reason: "bad isa",
+            }),
+            "a refusal that is not `Unsupported` stands",
+        );
+    }
+    #[test]
+    fn emit_forms_preserves_only_data_refusal_for_measured_retry() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        assert_eq!(
+            paired_or_refused(Ok(host_shader()), paired, 0x1234, true),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "emit_forms must preserve the paired form data-only refusal for the measured retry",
+        );
+    }
+
+    #[test]
+    fn emit_forms_keeps_wave64_fallback_when_lane_pair_data_is_refused() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
+        assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
+}
+
+#[cfg(test)]
+mod no_live_quads_tests {
+    //! Port of larp-amd `5d8a17b0`/`1b44bb3d`/`a36fdaf6`'s tests (GPL-3.0-or-later), with the
+    //! vendor gating of FAVELA (14/12): AMD the list, Intel `all`, NVIDIA nothing.
+    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, QuadsHost, parse_no_live_quads};
+
+    const A: u64 = 0xc10e_7d95_d826_6d2a;
+    const B: u64 = 0x43fc_2af1_f709_20f1;
+    const OTHER: u64 = 0x0123_4567_89ab_cdef;
+
+    #[test]
+    fn unset_takes_the_list_on_amd_every_program_on_intel_and_none_on_nvidia() {
+        assert!(DEFAULT_NO_LIVE_QUADS.windows(2).all(|w| w[0] < w[1]), "the default list is searched: keep it in order");
+        for unset in [None, Some(""), Some("  "), Some("list"), Some("default")] {
+            let asked = parse_no_live_quads(unset);
+            assert_eq!(asked, NoLiveQuads::ByHost);
+            for program in DEFAULT_NO_LIVE_QUADS {
+                assert!(asked.takes(QuadsHost::Amd, program));
+                assert!(asked.takes(QuadsHost::Intel, program));
+                assert!(!asked.takes(QuadsHost::Other, program));
+            }
+            assert!(!asked.takes(QuadsHost::Amd, OTHER));
+            assert!(asked.takes(QuadsHost::Intel, OTHER));
+            assert!(!asked.takes(QuadsHost::Other, OTHER));
+        }
+    }
+
+    #[test]
+    fn off_takes_none_and_all_takes_every_program_whatever_the_host() {
+        for off in ["0", "off", "none", " OFF "] {
+            let asked = parse_no_live_quads(Some(off));
+            assert_eq!(asked, NoLiveQuads::None, "{off:?}");
+            for host in [QuadsHost::Amd, QuadsHost::Intel, QuadsHost::Other] {
+                assert!(!asked.takes(host, A));
+            }
+        }
+        for all in ["1", "on", "all", "All"] {
+            let asked = parse_no_live_quads(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            for host in [QuadsHost::Amd, QuadsHost::Intel, QuadsHost::Other] {
+                assert!(asked.takes(host, A) && asked.takes(host, OTHER));
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_takes_the_programs_it_names_only_on_any_host() {
+        let asked = parse_no_live_quads(Some(" C10E7D95D8266D2A , 43fc2af1f70920f1,c10e7d95d8266d2a,"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
+        for host in [QuadsHost::Amd, QuadsHost::Intel, QuadsHost::Other] {
+            assert!(asked.takes(host, A) && asked.takes(host, B));
+            assert!(!asked.takes(host, A + 1));
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_list_of_hashes_is_as_unset() {
+        for bad in ["yes", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ","] {
+            assert_eq!(parse_no_live_quads(Some(bad)), NoLiveQuads::ByHost, "{bad:?}");
+        }
+    }
+
+    /// The cache's key holds the switch only where it takes a program: an NVIDIA host with it
+    /// unset keys nothing (its translations are those of before the port), and a host it changes
+    /// something for is never served the other form's.
+    #[test]
+    fn the_cache_key_differs_exactly_where_the_translations_do() {
+        let key = |value: Option<&str>, host: QuadsHost| parse_no_live_quads(value).key(host);
+        assert_eq!(key(None, QuadsHost::Other), None);
+        assert_eq!(key(Some("0"), QuadsHost::Other), None);
+        assert_eq!(key(Some("0"), QuadsHost::Amd), None);
+        assert_eq!(key(Some("0"), QuadsHost::Intel), None);
+        assert_eq!(
+            key(None, QuadsHost::Amd).as_deref(),
+            Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a")
+        );
+        assert_eq!(
+            key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,35dff73759428365"), QuadsHost::Other),
+            key(None, QuadsHost::Amd)
+        );
+        assert_eq!(key(None, QuadsHost::Intel).as_deref(), Some("all"));
+        assert_eq!(key(Some("ALL"), QuadsHost::Other), key(None, QuadsHost::Intel));
+        assert_ne!(key(Some("1"), QuadsHost::Amd), key(None, QuadsHost::Amd));
+        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
+            for host in [QuadsHost::Amd, QuadsHost::Intel, QuadsHost::Other] {
+                let asked = parse_no_live_quads(value);
+                let takes_some = asked.takes(host, A) || asked.takes(host, B) || asked.takes(host, OTHER);
+                assert_eq!(asked.key(host).is_some(), takes_some, "{value:?} {host:?}");
+            }
+        }
+    }
 }

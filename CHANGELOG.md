@@ -2,6 +2,83 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.15
+
+Lançador 0.6.15 + motor **FAVELA-32** (commit 9b3bb2b, código em [`motor/`](motor/)). Quem está na 0.6.14 atualiza com um clique no próprio lançador.
+
+<!-- MEDICAO --> Desempenho: teste no jogo em andamento (4K com ray tracing, DLSS Qualidade e geração de quadros 2x, numa cópia do save, na RTX do PC de referência). Os números entram aqui quando ele terminar.
+
+> **O que foi testado onde:** tudo o que roda no jogo foi visto **só no PC de referência do projeto, com uma NVIDIA RTX**. Os portes para **AMD** e o **XeSS da Intel** **não foram testados em nenhuma placa AMD ou Intel de verdade** (não temos nenhuma): passaram só nos testes automáticos, e na NVIDIA eles ficam desligados ou não mudam nada. O XeSS também ainda não rodou no jogo na nossa RTX. Se você tem Radeon ou Arc, mande o registro pelo **Reportar problema**.
+
+### Primeira abertura depois de atualizar
+- O tradutor de shaders mudou de novo, então **a preparação dos shaders roda mais uma vez**, como na primeira vez. **Preparar o jogo agora**, na aba Jogar, faz isso antes de abrir o jogo.
+
+### Imagem
+- **Fumaça e partículas piscando na NVIDIA** (porte da correção de partículas do vodka v0.7.1, 0585b408, que vem do LarpCity #6131 de lysergia25, depois do #4326 de brunofgmag, e do #6509 de Yahiake): numa placa de 32 lanes, alguns programas do console rodavam partidos em duas metades que se atrapalhavam (cartões de partícula com a textura ou a posição de outro emissor, fumaça piscando; num laço com barreira, risco de travar a placa). Esses programas agora rodam em pares de lanes. No teste no jogo na nossa RTX, o motor aplicou a correção em 13 programas; **se a fumaça piscando sumiu de vez na tela ainda precisa de mais gente conferindo**. `LARP_SPLIT_PAIRS=0` volta ao jeito antigo.
+- **Água:** duas correções no resolve da água (VODKA #1285 de PoolBoyVI e as gravações em resolução cheia, como no vodka v0.7.1) e o registro desse resolve conferido dentro do buffer que o jogo executa (de Nerr/larp-nerr f73e22b, via #533 de aqu1nex, como no vodka v0.7.1). Sob `LARP_WATER_RESOLVE` (ligado).
+- **Telas com mais de 4096 pixels de largura** (por exemplo 5120x1440 nativo): a faixa escura à direita some, porque o tamanho de render fica dentro do que a iluminação do jogo consegue listar (porte do larpcity/larp #6127, de jfm1894). Saídas de até 4096 de lado (4K incluso) não mudam.
+- **Geração de quadros sem entradas velhas** depois de um upscale que falhou ou de uma lista descartada (VODKA #1143, de ilovetoscam).
+
+### Intel XeSS (novo; não testado em placa Intel)
+- **XeSS Super Resolution** como terceiro upscaler (`upscaler = xess`), nunca o padrão.
+- **XeSS Frame Generation com XeLL** como terceiro jeito de gerar quadros (`frame_generation_backend = xess`): **2x fora da Intel** (3x e 4x só numa placa Intel, como a licença da Intel exige; nada é destravado). Enquanto ele gera, Reflex, Anti-Lag 2 e o nosso ritmador ficam desligados.
+- Porte do vodka (0585b408, `xess.rs` e `xefg.rs`; o `xefg.rs` do vodka credita MrEikka/jaxe). As DLLs da Intel **não vêm no instalador**: o lançador baixa do lançamento oficial (intel/xess v3.0.2), confere tamanho, SHA-256 e a assinatura da Intel, e não modifica nada.
+- **Teste:** só testes automáticos (os do lançador com um GitHub falso). **Ainda não rodou no jogo em nenhuma placa**, nem na nossa RTX. Se faltar a DLL ou a placa recusar, o motor volta ao upscaler e à geração de quadros de antes.
+
+### AMD (portes de estabilidade; não testados em placa AMD)
+Portes do larp-amd (iceboerg00 e colaboradores) e do vodka-rdna (VGLALALA), cada regra presa ao fabricante da placa: a NVIDIA continua como estava, a não ser que uma chave seja ligada.
+- **Geração da placa AMD pelo id do dispositivo** (`LARP_AMD_GEN`): uma RX 9070 XT com driver novo não é mais tomada por uma RX 6000.
+- **Shaders sem quads vivos** (`LARP_NO_LIVE_QUADS`): na AMD, os cinco shaders dos relatos de "device removed"; na Intel, todos; na NVIDIA, nenhum.
+- **Visões coerentes** (`LARP_COHERENT_VIEWS`) nos shaders de computação que passam dados entre barreiras: ligado na AMD.
+- **Proteção do compilador da AMD** (`LARP_COMPILER_GUARD`): uma falha dentro do `amdxc64.dll` ao criar um pipeline é pega em vez de derrubar o jogo. Só na AMD.
+- **No máximo 8 tarefas de pipeline na AMD** quando ninguém escolhe (`LARP_PIPELINE_WORKERS`), e um mesh deixado de fora nas RX 9000 (`LARP_AMD_LEAVE_OUT`).
+- **Barreira da fila de cópia** desligada na AMD nativa, onde travava a cópia (larpcity/larp #2593, de mynzjerko). `LARP_COPY_ENHANCED_BARRIER` escolhe à mão.
+- **Opcionais, desligados por padrão:** geração de quadros do FSR pela swap chain da própria AMD, com a correção do piscar (`LARP_FSR_FG_PROXY`), e manter o layout de leitura das texturas do jogo (`LARP_KEEP_SRV_LAYOUT`, do vodka-rdna 098203d).
+- **Teste:** só testes automáticos; nada disto rodou numa placa AMD. As correções do FSR3 para o rastro dos carros, a sombra e as bordas, do larp-amd, ficaram para outra rodada.
+
+### Motor e estabilidade (larpcity/larp)
+- **Esperas pela placa com limite** (#3372, de larping-clanker): uma placa removida ou travada não congela mais o jogo para sempre sem nada no registro; a cada segundo o motor confere se a placa caiu.
+- **Vistas de buffer liberadas continuam válidas enquanto estão seguradas** (#6652, de aptenstudio; `LARP_SLOTFREE_BUFFER_HOLD`, ligado).
+- **Escritas de arquivo e do DirectStorage chegam à cópia da placa** (#6653, de aptenstudio; `LARP_WATCH_TOLD_FEED`, ligado).
+- **Vistas antigas depois de um reset do renderizador** não copiam mais por cima de bytes que já são da placa (#5071, de larping-clanker; `LARP_HEAP_TAKEN_DEFER`, ligado).
+- **Limite das construções de ray tracing** na revisão que entrou no larpcity/larp (#6369, correção de DixonEurAnoos, PR de gamingwithhomie): o tamanho que o jogo deu é lido uma vez, na chamada.
+- **Carregador:** menos memória ao mapear as DLLs do jogo (#3078, de vanya890). Só na abertura.
+- **Opcionais, desligados até um A/B no jogo:** heaps próprios para os render targets (#4573, de Rohan03x; `LARP_COMMITTED_RT_PLACED_TEST=1`) e envios grandes partidos em grupos (#3326, de larping-clanker; `LARP_SEND_PREP=1`).
+- Para diagnóstico: esperas da fila de cópia por tipo de cópia (#6532, de ExzoTikStyle, com `LARP_CARD_TIMES`) e capturas em tamanho cheio (#6507, de ExzoTikStyle, `LARP_CAPTURE_FULL=1`).
+
+### Motor e estabilidade (vodka v0.7.1 e outros)
+- O tradutor **restaura os seus modos quando uma tradução falha** (VODKA #1505, de hodenbaer): antes, um shader que falhava podia deixar o próximo traduzido errado.
+- **Se o disco não deixa guardar um shader traduzido**, ele é usado da memória em vez de o pipeline falhar (Whiskey v0.1.1, de frizzynero, como citado no vodka v0.7.1).
+- **Fechar o F10 com um analógico com drift** devolve o controle ao jogo em no máximo 2 s (VODKA #1078, de chooranBaba, e #1118, de oVolkra).
+- Toques antigos não contam numa pressão nova depois de uma pausa na leitura do controle (vodka v0.7.1).
+- Uma faixa de tags invertida ou fora dos limites é recusada (VODKA #1397, de pLexiiCoGrapher); testes de endereços de texturas 3D grossas (#991 de oVolkra, larpcity/larp #3845 e #4123, caso de Altroo).
+- Opcional: manter a textura completa quando uma troca parcial falha (`LARP_MIPS_KEEP_WHOLE=1`, desligado).
+
+### Preparação dos shaders e abertura automática
+- A abertura automática do save (`LARP_AUTO_START`) **nunca aperta nada sem um save para continuar**: num perfil vazio, nenhuma tela de primeira vez ou de termos é respondida no lugar do jogador.
+- Na preparação pelo lançador, a segunda parte que não pode começar (a cópia de dados do lançador não tem save) **termina na hora**, em vez de esperar 180 s; ela fica para o primeiro jogo.
+
+### Lançador
+- **Passe visual do Codex:** espaçamentos, botões principais, animações e foco do teclado revistos. Em janelas estreitas, Reportar, Perguntas comuns, Requisitos e Sobre vão para um menu **Mais** no topo.
+- **Telas novas:** Início com o cartão do save (Continuar, foto, porcentagem, tempo jogado), aba **Desempenho** com o histórico das partidas, **Atualizações** com canais (Estável, Beta e Experimental) e histórico, **Diagnóstico** que só lê e pergunta antes de corrigir, **Aparência** com seis temas e cor própria sempre legível, **Perfil e conquistas**, e uma seção de nuvem na aba Saves (Google Drive opcional; sem conta, tudo fica no PC).
+- **Apoie o FAVELA:** um cartão fechado em Configurações, acima de Aparência, com o QR do LivePix (feito pelo Codex). Só abre com o seu clique; nada é registrado nem enviado.
+- **Aba DLSS:** as seções da NVIDIA (Imagem, Geração de quadros, Ray Reconstruction) dobráveis, o **FSR da AMD acima dos componentes**, a marca do fabricante em cada linha e o botão **Instalar recomendados** (ideia do lançador do vodka): instala, um por vez e pela instalação oficial de cada linha, só o que falta para a sua placa; nunca Agility, Streamline nem extras não oficiais.
+- **Intel XeSS** na aba Jogar e nos Componentes do motor, baixado só do lançamento oficial da Intel.
+- **Extras não oficiais em qualquer NVIDIA:** o DLSS INT8 Accelerator e o Universal MFG-Unlocker podem ser instalados em qualquer placa NVIDIA. Fora do suporte dos autores (por exemplo numa RTX 50), a linha avisa e **pede confirmação**; só depois do sim o motor aceita (`LARP_EXTRAS_ANY_GPU=1`). Continuam escondidos, desligados por padrão e por conta do jogador; numa placa que não é NVIDIA ficam desligados. Desinstalar nunca é bloqueado.
+- **Desempenho: o "1% low" agora é honesto.** O motor registra só cinco pontos por janela de cerca de 5 s, e o lançador mostrava a mediana dos P99 das janelas, que escondia quadros lentos. Agora ele **estima** o P99 com os quadros de todas as janelas e diz isso ("P99 estimado por janelas"). Partidas medidas do jeito antigo não são comparadas com as novas. O modo da geração de quadros lido do registro do motor aparece em palavras.
+
+Os autores de cada porte estão em [CREDITOS.md](CREDITOS.md).
+
+### Pendentes conhecidos
+- **Virar animal nos Mods extremos ainda não funciona** (gerar animal funciona).
+- **Halo da geração de quadros** da NVIDIA continua.
+- **AMD e Intel:** os portes desta versão não foram testados em placas AMD e Intel de verdade.
+
+### Testes
+- **No jogo, nesta versão, na nossa RTX:** o tempo do quadro está em **Desempenho**, acima; no aquecimento, o motor aplicou a correção das partículas em 13 programas e preparou os shaders sem nenhuma falha.
+- Cada porte e correção do motor veio com testes automáticos das partes que muda; o lançador passou em todos os seus autotestes.
+- **Não testado:** nada em placa AMD ou Intel; o XeSS em nenhuma placa no jogo.
+
 ## 0.6.14
 
 Lançador 0.6.14 + motor **FAVELA-31** (commit e9e8a21, código em [`motor/`](motor/)). Quem está na 0.6.13 atualiza com um clique no próprio lançador.

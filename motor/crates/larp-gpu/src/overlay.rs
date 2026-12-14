@@ -655,7 +655,7 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
     Some((number, raster(&panel, look), look))
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{PreparedPanels, prepare, record};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
@@ -696,6 +696,80 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+
+    /// One panel's copy: its upload buffer, laid out as a texture, and where it goes.
+    #[derive(Clone)]
+    struct PanelCopy {
+        buffer: ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        offset: [u32; 2],
+    }
+
+    impl PanelCopy {
+        /// Records the copy into `back`, in the copy-destination state.
+        fn record(&self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(back) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&self.buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: self.footprint },
+            };
+            let [x, y] = self.offset;
+            // SAFETY: an open list; the back buffer is a copy destination and holds the
+            // footprint at (x, y); the caller keeps the buffer until the list has run.
+            unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+        }
+    }
+
+    /// The panels shown for one output, as copies, with their upload buffers kept alive: what
+    /// AMD's swap chain's present callback copies over every picture it shows, real and
+    /// generated (`crate::fsrfg`, `LARP_FSR_FG_PROXY`). Port of iceboerg00/larp-amd a4d98c24
+    /// (pull request 622, GPL-3.0-or-later). Only the opaque panels: the see-through menu and
+    /// the bare corner are draws of the host's list (`crate::menu::draw`), so under AMD's swap
+    /// chain they show as their opaque panels.
+    #[derive(Clone)]
+    pub(crate) struct PreparedPanels(Vec<PanelCopy>);
+
+    impl PartialEq for PreparedPanels {
+        fn eq(&self, other: &Self) -> bool {
+            // Each upload has one footprint, never written again.
+            self.0.len() == other.0.len()
+                && self.0.iter().zip(&other.0).all(|(a, b)| a.buffer == b.buffer && a.offset == b.offset)
+        }
+    }
+
+    impl PreparedPanels {
+        /// Records the copies into `back`, in the copy-destination state. The caller keeps this
+        /// until the list has run.
+        pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) {
+            for panel in &self.0 {
+                panel.record(list, back);
+            }
+        }
+    }
+
+    /// The opaque panels shown, for an output of `width` x `height` of `format`, drawing a panel
+    /// first if it changed ([`PreparedPanels`]); `None` if none shows.
+    pub(crate) fn prepare(
+        host: &crate::host::Host,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<PreparedPanels> {
+        let texel = texel(format)?;
+        let panels: Vec<_> = PLACES
+            .iter()
+            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter_map(|&place| prepare_one(host, format, texel, width, height, place))
+            .collect();
+        (!panels.is_empty()).then_some(PreparedPanels(panels))
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -743,7 +817,10 @@ mod copy {
                 buffers.extend(kept);
                 continue;
             }
-            buffers.extend(record_one(host, list, back, format, texel, width, height, place));
+            if let Some(panel) = prepare_one(host, format, texel, width, height, place) {
+                panel.record(list, back);
+                buffers.push(panel.buffer);
+            }
         }
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -775,18 +852,15 @@ mod copy {
         crate::menu::draw::record_picture(host, list, back, format, (width, height), *number, *picture, rgba, (*inset, *inset))
     }
 
-    /// [`record`] for the panel at `place`.
-    #[allow(clippy::too_many_arguments)]
-    fn record_one(
+    /// The panel at `place` as a copy ([`record`], [`prepare`]), drawn first if it changed.
+    fn prepare_one(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
         format: DXGI_FORMAT,
         texel: Texel,
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<PanelCopy> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
@@ -831,28 +905,12 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+        let offset = match place {
+            Place::Middle => [(width - f.Width) / 2, (height - f.Height) / 2],
+            Place::Corner => [inset, inset],
+            Place::Top => [(width - f.Width) / 2, inset],
         };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-        };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(back) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
-        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(PanelCopy { buffer: buffer.clone(), footprint: *footprint, offset })
     }
 }
 

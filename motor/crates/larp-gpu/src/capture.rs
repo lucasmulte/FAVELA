@@ -1,7 +1,8 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `LARP_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. The target dumps, the operations, cells and bytes are in builds
+//! size (`LARP_CAPTURE_FULL=1`: at full size; larpcity/larp #6507). The target dumps, the operations,
+//! cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
 //! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
@@ -261,20 +262,230 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
-/// its own (on the submitting thread that was 18% of its time with every
-/// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+// larpcity/larp #6507 by ExzoTikStyle (3e8f1ecf, GPL-3.0): full-size captures (`LARP_CAPTURE_FULL`)
+// with checked sizing and budget caps.
+/// Maximum raw PNG scanline bytes (`(w * 3 + 1) * h`) allowed for a single
+/// full-size capture before falling back to half size (~23.7 MiB at 4K).
+const MAX_FULL_RAW_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum concurrent background PNG compression/write threads spawned by [`save_as`].
+const MAX_IN_FLIGHT_CAPTURES: usize = 8;
+/// Maximum combined raw scanline bytes held across in-flight capture writer threads.
+const MAX_IN_FLIGHT_RAW_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct BudgetState {
+    jobs: usize,
+    raw_bytes: usize,
+}
+
+/// Bounds concurrent background PNG writers and their queued raw-scanline bytes
+/// so burst captures cannot pile up unbounded threads and memory.
+struct WriterBudget {
+    max_jobs: usize,
+    max_bytes: usize,
+    state: std::sync::Mutex<BudgetState>,
+}
+
+impl WriterBudget {
+    const fn new(max_jobs: usize, max_bytes: usize) -> Self {
+        Self {
+            max_jobs,
+            max_bytes,
+            state: std::sync::Mutex::new(BudgetState {
+                jobs: 0,
+                raw_bytes: 0,
+            }),
+        }
+    }
+
+    fn try_reserve(&self, raw_bytes: usize) -> Option<WriterPermit<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next_bytes = state.raw_bytes.checked_add(raw_bytes)?;
+        if state.jobs >= self.max_jobs || next_bytes > self.max_bytes {
+            return None;
+        }
+        state.jobs += 1;
+        state.raw_bytes = next_bytes;
+        Some(WriterPermit {
+            budget: self,
+            raw_bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.jobs, state.raw_bytes)
+    }
+}
+
+struct WriterPermit<'a> {
+    budget: &'a WriterBudget,
+    raw_bytes: usize,
+}
+
+impl Drop for WriterPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.jobs = state.jobs.saturating_sub(1);
+        state.raw_bytes = state.raw_bytes.saturating_sub(self.raw_bytes);
+    }
+}
+
+static WRITER_BUDGET: WriterBudget =
+    WriterBudget::new(MAX_IN_FLIGHT_CAPTURES, MAX_IN_FLIGHT_RAW_BYTES);
+
+/// Whether `LARP_CAPTURE_FULL` is on: pictures at full size. Half size
+/// keeps every other pixel of every other row, so a fault on one row in
+/// two or one pixel wide (a sawtooth, a checkerboard) does not show.
+fn full_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_FULL"))
+}
+
+/// The size a `width` x `height` picture is saved at and the step between
+/// the pixels and rows kept: every one at full size, every other at half.
+/// Returns `None` when either dimension is zero so callers never clamp `0` to
+/// `1` or underflow `width - 1` / `height - 1`.
+fn saved_size(width: u32, height: u32, full: bool) -> Option<(u32, u32, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(match full {
+        true => (width, height, 1),
+        false => ((width / 2).max(1), (height / 2).max(1), 2),
+    })
+}
+
+/// Checked raw PNG scanline byte count `(width * 3 + 1) * height`, bounded to
+/// `isize::MAX` so `Vec::with_capacity` cannot overflow.
+fn raw_byte_len(width: u32, height: u32) -> Option<usize> {
+    let row_bytes = usize::try_from(width)
+        .ok()?
+        .checked_mul(3)?
+        .checked_add(1)?;
+    let total = row_bytes.checked_mul(usize::try_from(height).ok()?)?;
+    isize::try_from(total).ok()?;
+    Some(total)
+}
+
+/// Returns `true` on the first call for `said` and `false` thereafter, so a
+/// repeating capture warning logs once per process.
+fn take_warn_once(said: &std::sync::atomic::AtomicBool) -> bool {
+    !said.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+macro_rules! warn_once {
+    ($($arg:tt)*) => {{
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if take_warn_once(&SAID) {
+            tracing::warn!($($arg)*);
+        }
+    }};
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapturePlan {
+    width: u32,
+    height: u32,
+    step: usize,
+    raw_bytes: usize,
+    full: bool,
+}
+
+fn resolve_capture_plan(
+    width: u32,
+    height: u32,
+    requested_full: bool,
+    max_full_raw_bytes: usize,
+    max_budget_bytes: usize,
+) -> Option<CapturePlan> {
+    let (w, h, step) = saved_size(width, height, requested_full)?;
+    let (w, h, step, raw_bytes, effective_full) = match raw_byte_len(w, h) {
+        Some(bytes) if !requested_full || bytes <= max_full_raw_bytes => {
+            (w, h, step, bytes, requested_full)
+        }
+        over => {
+            warn_once!(
+                width,
+                height,
+                raw_bytes = over,
+                max_full_raw_bytes,
+                "capture: full-size picture exceeds byte cap; falling back to half size (said once)"
+            );
+            let (hw, hh, hstep) = saved_size(width, height, false)?;
+            let hbytes = raw_byte_len(hw, hh)?;
+            (hw, hh, hstep, hbytes, false)
+        }
+    };
+    if raw_bytes > max_budget_bytes {
+        warn_once!(
+            width,
+            height,
+            saved_width = w,
+            saved_height = h,
+            raw_bytes,
+            max_budget_bytes,
+            "capture: picture exceeds in-flight byte budget; skipping capture (said once)"
+        );
+        return None;
+    }
+    Some(CapturePlan {
+        width: w,
+        height: h,
+        step,
+        raw_bytes,
+        full: effective_full,
+    })
+}
+
+fn rows_cover_capture(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    saved_w: u32,
+    saved_h: u32,
+    step: usize,
+    rows_len: usize,
+) -> bool {
+    if width == 0 || height == 0 || saved_w == 0 || saved_h == 0 {
+        return false;
+    }
+    let max_y = step.saturating_mul(saved_h as usize - 1).min(height as usize - 1);
+    let max_x = step.saturating_mul(saved_w as usize - 1).min(width as usize - 1);
+    let Some(needed) = max_y
+        .checked_mul(pitch)
+        .and_then(|row_off| max_x.checked_mul(4)?.checked_add(3)?.checked_add(row_off))
+    else {
+        return false;
+    };
+    rows_len >= needed
+}
+
+/// The PNG scanlines of a read-back picture `width`x`height` whose rows
+/// start every `pitch` bytes in `rows` (4 bytes a pixel, BGRA or RGBA): a
+/// filter byte 0 per row, then the RGB of every `step`th pixel of every
+/// `step`th row ([`saved_size`]). Returns `None` on zero dimensions, size
+/// overflow, or a truncated `rows` buffer.
+fn png_rows(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+    full: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h, step) = saved_size(width, height, full)?;
+    let raw_len = raw_byte_len(w, h)?;
+    if !rows_cover_capture(width, height, pitch, w, h, step, rows.len()) {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(raw_len);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[step.saturating_mul(y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[step.saturating_mul(x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -282,8 +493,114 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
+    Some((w, h, raw))
+}
+
+struct CaptureFrame<'a> {
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &'a [u8],
+}
+
+struct CapturePolicy<'a> {
+    full: bool,
+    max_full_raw_bytes: usize,
+    budget: &'a WriterBudget,
+}
+
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size (full with
+/// [`full_size`]). Enforces the in-flight thread and memory caps before
+/// constructing scanline rows; compression and disk I/O run on a thread of
+/// their own (on the submitting thread that was 18% of its time with every
+/// 8th frame saved: a run's profile).
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    let Some(folder) = folder() else { return };
+    save_as_with(
+        folder,
+        name,
+        CaptureFrame {
+            width,
+            height,
+            pitch,
+            bgra,
+            rows,
+        },
+        CapturePolicy {
+            full: full_size(),
+            max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+            budget: &WRITER_BUDGET,
+        },
+        png_rows,
+        |write| {
+            std::thread::Builder::new()
+                .name("capture".into())
+                .spawn(write)
+                .map(|_| ())
+        },
+    );
+}
+
+fn save_as_with<'a>(
+    folder: &std::path::Path,
+    name: &str,
+    frame: CaptureFrame<'_>,
+    policy: CapturePolicy<'a>,
+    build_rows: impl FnOnce(u32, u32, usize, bool, &[u8], bool) -> Option<(u32, u32, Vec<u8>)>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'a>) -> std::io::Result<()>,
+) -> bool {
+    let Some(plan) = resolve_capture_plan(
+        frame.width,
+        frame.height,
+        policy.full,
+        policy.max_full_raw_bytes,
+        policy.budget.max_bytes,
+    ) else {
+        return false;
+    };
+    if !rows_cover_capture(
+        frame.width,
+        frame.height,
+        frame.pitch,
+        plan.width,
+        plan.height,
+        plan.step,
+        frame.rows.len(),
+    ) {
+        warn_once!(
+            name,
+            width = frame.width,
+            height = frame.height,
+            pitch = frame.pitch,
+            rows_len = frame.rows.len(),
+            "capture: picture rows truncated; skipping capture (said once)"
+        );
+        return false;
+    }
+    let Some(permit) = policy.budget.try_reserve(plan.raw_bytes) else {
+        warn_once!(
+            name,
+            width = plan.width,
+            height = plan.height,
+            raw_bytes = plan.raw_bytes,
+            "capture: writer saturated; skipping capture (said once)"
+        );
+        return false;
+    };
+    let Some((w, h, raw)) = build_rows(
+        frame.width,
+        frame.height,
+        frame.pitch,
+        frame.bgra,
+        frame.rows,
+        plan.full,
+    ) else {
+        return false;
+    };
     let path = folder.join(format!("{name}.png"));
-    let write = move || {
+    let write = Box::new(move || {
+        let _permit = permit;
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut header = Vec::new();
         header.extend(w.to_be_bytes());
@@ -299,10 +616,12 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
-    };
-    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
+    });
+    if let Err(e) = spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+        return false;
     }
+    true
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -1605,4 +1924,87 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+// Of larpcity/larp #6507's checks (the switch and log tests there run child processes and a
+// log subscriber: left out).
+#[cfg(test)]
+mod png_tests {
+    use super::{
+        CaptureFrame, CapturePolicy, MAX_FULL_RAW_BYTES, MAX_IN_FLIGHT_RAW_BYTES, WriterBudget, png_rows, raw_byte_len,
+        resolve_capture_plan, save_as_with, saved_size,
+    };
+
+    /// A picture `width`x`height` read back with `pitch`-byte rows: pixel (x, y) is
+    /// B = 10y + x, G = 100 + 10y + x, R = 200 + 10y + x, A = 255.
+    fn picture(width: usize, height: usize, pitch: usize) -> Vec<u8> {
+        let mut rows = vec![0xee; pitch * height];
+        for y in 0..height {
+            for x in 0..width {
+                let v = (10 * y + x) as u8;
+                rows[y * pitch + 4 * x..][..4].copy_from_slice(&[v, 100 + v, 200 + v, 255]);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn full_size_keeps_every_pixel_and_half_every_other() {
+        let rows = picture(4, 2, 20);
+        let (w, h, raw) = png_rows(4, 2, 20, true, &rows, true).unwrap();
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(raw.len(), (4 * 3 + 1) * 2);
+        assert_eq!(&raw[..7], &[0, 200, 100, 0, 201, 101, 1]);
+        assert_eq!(&raw[13..17], &[0, 210, 110, 10]);
+        let (w, h, raw) = png_rows(4, 2, 20, true, &rows, false).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(raw, [0, 200, 100, 0, 202, 102, 2]);
+    }
+
+    #[test]
+    fn zero_dimensions_and_truncated_rows_are_refused() {
+        assert_eq!(saved_size(0, 4, true), None);
+        assert_eq!(saved_size(4, 0, false), None);
+        let rows = picture(4, 2, 16);
+        assert!(png_rows(4, 2, 16, false, &rows[..16 + 11], true).is_none());
+        assert!(png_rows(4, 2, 16, false, &rows, true).is_some());
+    }
+
+    #[test]
+    fn a_4k_picture_fits_full_size_and_an_8k_one_falls_back_to_half() {
+        assert_eq!(raw_byte_len(3840, 2160), Some((3840 * 3 + 1) * 2160));
+        let plan = resolve_capture_plan(3840, 2160, true, MAX_FULL_RAW_BYTES, MAX_IN_FLIGHT_RAW_BYTES).unwrap();
+        assert!(plan.full && (plan.width, plan.height, plan.step) == (3840, 2160, 1));
+        let plan = resolve_capture_plan(7680, 4320, true, MAX_FULL_RAW_BYTES, MAX_IN_FLIGHT_RAW_BYTES).unwrap();
+        assert!(!plan.full && (plan.width, plan.height, plan.step) == (3840, 2160, 2));
+        let plan = resolve_capture_plan(1920, 1080, false, MAX_FULL_RAW_BYTES, MAX_IN_FLIGHT_RAW_BYTES).unwrap();
+        assert!(!plan.full && (plan.width, plan.height) == (960, 540));
+    }
+
+    #[test]
+    fn a_saturated_writer_skips_the_capture_and_a_permit_gives_its_bytes_back() {
+        let budget = WriterBudget::new(1, 1 << 20);
+        let held = budget.try_reserve(100).expect("the first writer");
+        assert_eq!(budget.snapshot(), (1, 100));
+        let rows = picture(4, 2, 16);
+        let frame = || CaptureFrame { width: 4, height: 2, pitch: 16, bgra: true, rows: &rows };
+        let policy = || CapturePolicy { full: true, max_full_raw_bytes: MAX_FULL_RAW_BYTES, budget: &budget };
+        let dir = std::env::temp_dir();
+        let mut spawned = false;
+        assert!(!save_as_with(&dir, "never", frame(), policy(), png_rows, |_| {
+            spawned = true;
+            Ok(())
+        }));
+        assert!(!spawned, "nothing built nor spawned while saturated");
+        drop(held);
+        assert_eq!(budget.snapshot(), (0, 0));
+        let mut job = None;
+        assert!(save_as_with(&dir, "kept", frame(), policy(), png_rows, |write| {
+            job = Some(write);
+            Ok(())
+        }));
+        assert_eq!(budget.snapshot().0, 1, "the permit goes with the writer");
+        drop(job);
+        assert_eq!(budget.snapshot(), (0, 0));
+    }
 }

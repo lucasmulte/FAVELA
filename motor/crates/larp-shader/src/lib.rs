@@ -24,6 +24,29 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+// Adapted from hodenbaer's VODKA #1505 (bbc4959765855a2c1938f800e5d4c37eae6aa3af), as
+// released in skuza-oss/vodka v0.7.1 (0585b408) (GPL-3.0).
+/// Pipeline workers catch translation panics and reuse the thread
+/// (`larp-gpu`'s `make_caught_with`). Restore each temporary mode on unwind too,
+/// before another shader on the same worker can inherit it.
+pub(crate) fn with_translation_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<'a, T: Copy>(&'a std::cell::Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    key.with(|cell| {
+        let _restore = Restore(cell, cell.replace(value));
+        f()
+    })
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
@@ -130,6 +153,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/opt_tests.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/defrag_tests.rs"),
+        include_str!("emit/visibility_tests.rs"),
         include_str!("emit/float_forms_tests.rs"),
         include_str!("emit/opt_validate.rs"),
         include_str!("resource/movrel_tests.rs"),
@@ -172,6 +196,7 @@ pub fn without_marked(source: &str) -> std::borrow::Cow<'_, str> {
 //~ end
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
+    "LARP_COHERENT_VIEWS",
     "LARP_F16_NEAREST",
     "LARP_FAST_MATH",
     "LARP_FMA_SPLIT",
@@ -187,10 +212,13 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MOVREL_WATERFALL",
     "LARP_NATIVE_FP16",
+    "LARP_NO_LIVE_QUADS",
     "LARP_RDNA_FLOAT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_SMART_BARRIER",
+    "LARP_SPLIT_PAIRS",
+    "LARP_SPLIT_PAIRS_STRICT",
     "LARP_USER_ZERO",
     "LARP_WAVE32_RELAX",
     "LARP_XCHG_BANKS",

@@ -24,7 +24,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "ps1", "cmd", "sh", "py",
-    "cpp", "h", "def", "ini", "ftl",
+    "c", "cpp", "h", "def", "ini", "ftl",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

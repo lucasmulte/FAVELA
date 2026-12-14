@@ -154,6 +154,9 @@ impl Shader {
         timed(
             &self.translated,
             || {
+                // (what an earlier translation on this thread left, a panicking one among them: the
+                // split-wave line below is this program's alone, VODKA v0.7.1 port)
+                let _ = larp_shader::emit::split_pairs_taken();
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&self.container, false);
                 drop(zone);
@@ -242,6 +245,16 @@ impl Shader {
                         error = %e,
                         "shader: does not translate, its pipelines' draws are dropped"
                     ),
+                }
+                // VODKA v0.7.1 (0585b408): a console wave split in two host waves with a hazard
+                // (a barrier in a loop lanes leave on their own, several returning LDS counter
+                // atomics): run as lane pairs, kept split, or refused (`LARP_SPLIT_PAIRS*`).
+                if let Some((hazard, outcome)) = larp_shader::emit::split_pairs_taken() {
+                    tracing::info!(
+                        target: "larp_gpu::host",
+                        hash = %self.hash,
+                        "shader: split console wave, {hazard}: {outcome}"
+                    );
                 }
                 if let Some(e) = larp_shader::emit::live_quads_fell_back() {
                     tracing::debug!(
