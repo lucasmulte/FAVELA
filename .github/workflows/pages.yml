@@ -1,0 +1,46 @@
+# Publishes the landing page in docs/site to GitHub Pages.
+# Needs Pages enabled with "Source: GitHub Actions" (see the repo settings).
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/site/**"
+      - "docs/img/**"
+      - "docs/social-preview.png"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble site
+        run: |
+          mkdir -p _site/img
+          cp -r docs/site/. _site/
+          cp docs/social-preview.png _site/
+          for f in how-it-works passo1-baixar passo1-baixar-en passo2-instalar passo2-instalar-en passo3-jogo passo3-jogo-en passo4-jogar passo4-jogar-en; do
+            cp "docs/img/$f.png" _site/img/
+          done
+          touch _site/.nojekyll
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

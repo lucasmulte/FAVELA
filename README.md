@@ -15,6 +15,10 @@
 
 <h3 align="center">O FAVELA roda a SUA cópia de um jogo de Xbox Series X num PC com Windows 11 — com ray tracing, DLSS e geração de quadros.</h3>
 
+<p align="center"><i>Free <b>Xbox Series X compatibility layer + launcher for Windows PCs</b>: open-source engine (GPL-3.0; Rust, D3D12, DXR ray tracing). Bring your own game; no game files; unofficial. <a href="README.en.md">English README</a> · <a href="#technical-overview">Technical overview</a> · <a href="https://lucasmulte.github.io/FAVELA/">Site</a></i></p>
+
+<p align="center">Emulação de Xbox Series X no PC, em português: camada de compatibilidade (motor livre, GPL-3.0) que roda a sua cópia de um jogo específico de Xbox Series X no Windows. Não é um emulador geral para outros jogos.</p>
+
 <p align="center">
   <a href="https://github.com/lucasmulte/FAVELA/releases/latest"><img alt="Baixar o FAVELA" src="https://img.shields.io/badge/%E2%AC%87%20Baixar-FAVELA%20para%20Windows-107c10?style=for-the-badge"></a>
 </p>
@@ -161,6 +165,21 @@ O jogo pesa mais no **processador** do que na placa; cada versão nova do motor 
 | ✅ | AMD: FSR 4 / 3.1, Anti-Lag 2 | Funcionando |
 | ✅ | DualSense, controle de Xbox, teclado e mouse | Funcionando |
 | 🟡 | Velocidade | 25–30 fps do jogo; melhorias de processador em andamento |
+
+## Technical overview (English)
+
+<a id="technical-overview"></a>
+
+FAVELA is an **Xbox Series compatibility layer for Windows** (sometimes searched for as an "Xbox Series X emulator for PC"), plus a launcher. Made for one specific Xbox Series X game (the title the larp family of projects targets); it is not a general emulator for other Xbox games. It does not emulate the console CPU: it loads the game's executable on Windows and replaces the console's system and graphics libraries at run time. Main parts of the engine source in [`motor/`](motor/) (Rust workspace, GPL-3.0-or-later, built on the community *larp* family of projects; see [CREDITOS.md](CREDITOS.md); the launcher itself is distributed as a binary):
+
+- **PE loader** (`larp-pe`, `larp-loader`): maps the game executable, applies relocations, resolves imports to our own implementations and sets up TLS.
+- **HLE of console libraries** (`larp-hle`): the GDK runtime (`XGameRuntime`), console memory (`xmem`), asset streaming (the console DirectStorage API), the audio path with an XMA2 decoder (in `larp-formats`) and hooks around the game's own Bink video player.
+- **Graphics** (`larp-gpu`): implements `d3d12_xs` on top of desktop **D3D12** (command lists, descriptors, root signatures, pipeline state objects, a pipeline cache), RDNA2 texture tiling/swizzle, BCPack texture decoding (with your own table), and **DXR 1.1 ray tracing** with acceleration structures built on the GPU.
+- **Shader translation** (`larp-shader`): console shader containers carry GFX10 (RDNA2) code, which is translated to **DXIL** for the PC driver; some of the engine's own helper shaders are HLSL.
+- **Upscaling and frame generation:** NVIDIA DLSS / DLSS frame generation / Reflex through Streamline, AMD FSR 3.1 / FSR 4 and Anti-Lag 2, Intel XeSS (new, not yet tested on an Intel card).
+- **Tests:** the engine has about 2,000 unit tests (`#[test]` functions) run with `cargo test`.
+
+Status in one line: it runs on the project's NVIDIA RTX reference PC with ray tracing; speed (CPU side) is the main open work; AMD- and Intel-specific changes still need testers with real cards. See [CHANGELOG.md](CHANGELOG.md) for what was tested where.
 
 ## Problemas comuns
 

@@ -1,0 +1,85 @@
+# FAVELA (full text for LLMs and search tools)
+
+> FAVELA is a free Xbox Series X compatibility layer and launcher for Windows 11 PCs; the engine is open source (GPL-3.0-or-later) and the launcher is distributed as a binary. It is made for one specific Xbox Series X game (the title the larp family of projects targets), not a general emulator for other Xbox games. It runs the user's own legally obtained game copy. No game files, keys, tables or game art are included. Unofficial; no affiliation with, endorsement or approval by any console maker, studio or publisher.
+
+Home page: https://lucasmulte.github.io/FAVELA/
+Repository: https://github.com/lucasmulte/FAVELA
+Download: https://github.com/lucasmulte/FAVELA/releases/latest
+License: GPL-3.0-or-later (engine); launcher distributed in binary form with its terms in the install folder
+Languages: Portuguese (pt-BR) and English
+Current version: 0.6.15
+
+## What it is
+
+FAVELA has two parts:
+
+1. The FAVELA engine (`favela-motor.exe`), written in Rust. While the game runs, it translates what the game asks of the console into Windows and DirectX 12: a PE loader for the game executable, HLE of console system and GDK runtime APIs, console memory management, shader translation to DXIL, command lists, descriptors, texture tiling/swizzle, BCPack texture decoding, DirectStorage-style asset streaming, XMA2 audio decoding, hooks around the game's own Bink video player, and ray tracing acceleration structures mapped to DirectX Raytracing (DXR) so the driver can use the GPU's RT hardware. It is built from community free-software projects of the "larp" family (credits in CREDITOS.md). The engine source matching each installer is in the `motor/` folder of the repository.
+2. The FAVELA launcher (`FAVELA.exe`), C#/WPF. It finds the game, checks the PC, prepares shaders, handles saves (with photos, restore points and undo), photo-mode pictures, file mods and achievements, starts the game with the right options and updates itself with one click.
+
+## Requirements
+
+- Windows 11, 64-bit
+- DirectX 12 graphics card. NVIDIA RTX recommended (DLSS, DLAA, frame generation 2x to 6x on supported cards, Reflex). AMD Radeon supported (FSR 4 on RX 9000, FSR 3.1 on others, FSR frame generation, Anti-Lag 2)
+- A recent, strong CPU; the game is heavier on the CPU than on the GPU
+- 64 GB RAM recommended
+- About 10 GB of disk for prepared graphics data
+- .NET 10 Desktop Runtime
+- The user's own copy of the game, obtained legally
+- The user's own BCPack table; FAVELA does not include it and never downloads it. Without it some ground and map textures render black
+- Controller: DualSense (USB or Bluetooth), Xbox controller, or keyboard and mouse
+
+## Install
+
+1. Download `FAVELA-Setup-<version>.exe` from the latest release. Optionally check the SHA-256 against `SHA256SUMS.txt`. Windows may warn because the installer is not code-signed.
+2. Install; no administrator rights are needed.
+3. Start FAVELA and pick the game folder (it searches on first start).
+4. Point the launcher to your own BCPack table with "Choose my BCPack file…".
+5. For DLSS, download NVIDIA's official libraries in the launcher's DLSS tab (signature-checked). AMD FSR ships with the installer.
+6. Choose a preset (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Medium, Xbox Series X High, PS5 Pro or PC) or "Set up for my PC", then press PLAY.
+
+The first start prepares shaders once; on the project's reference PC this takes about 10 minutes. Later starts take seconds.
+
+## Status and what was tested
+
+- Working on the project's reference PC (NVIDIA RTX): launcher, installer and one-click update; saves, photos, achievements, mods; ray tracing; DLSS, frame generation, Reflex, HDR; DualSense, Xbox controller, keyboard and mouse.
+- In progress: speed. The project reports about 30 fps of game frames without ray tracing and about 25 fps with it at 4K with DLSS on an RTX 5090 Laptop, and 60 fps or more on screen with frame generation. Other PCs will differ.
+- Not yet tested on real hardware: recent AMD-specific ports and Intel XeSS (no AMD or Intel test card available). Reports from Radeon and Arc users are welcome.
+
+## FAQ
+
+Q: Does FAVELA include the game?
+A: No. You need your own legally obtained copy. FAVELA does no decryption and bypasses no protection.
+
+Q: Is it official?
+A: No. It is an unofficial community project.
+
+Q: Is it free?
+A: Yes. Free download; the engine is free software under GPL-3.0-or-later.
+
+Q: Does it work on AMD?
+A: Yes, on AMD Radeon cards with DirectX 12, with FSR and Anti-Lag 2. DLSS, NVIDIA frame generation and Reflex are NVIDIA only.
+
+Q: Some textures are black.
+A: Your own BCPack table is missing.
+
+Q: The first start shows a black screen.
+A: Normal; shaders are being prepared once.
+
+Q: The game crashed with "card removed" (0x887A0005).
+A: Use Settings > Prepare the PC in the launcher and close overlay programs. See the FAQ.
+
+Q: Does it send data?
+A: Only optional features: an "online now" counter with a random id, community FPS (off by default) and cleaned game logs with consent. It never sends saves. Details in the README privacy section.
+
+Q: How do I report a problem?
+A: Use "Report a problem" in the launcher, which shows exactly what is sent, or open an issue on GitHub.
+
+## Links
+
+- README (English): https://github.com/lucasmulte/FAVELA/blob/main/README.en.md
+- README (Português): https://github.com/lucasmulte/FAVELA/blob/main/README.md
+- FAQ: https://github.com/lucasmulte/FAVELA/blob/main/docs/FAQ.md
+- Perguntas comuns: https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md
+- Changelog: https://github.com/lucasmulte/FAVELA/blob/main/CHANGELOG.md
+- Credits: https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md
+- Engine source: https://github.com/lucasmulte/FAVELA/tree/main/motor

@@ -1,0 +1,35 @@
+# FAVELA
+
+> FAVELA is a free Xbox Series X compatibility layer and launcher for Windows 11 PCs; the engine is open source (GPL-3.0-or-later) and the launcher is distributed as a binary. It is made for one specific Xbox Series X game (the title the larp family of projects targets), not a general emulator for other Xbox games. It runs the user's own legally obtained game copy; it ships no game files, does no decryption and bypasses no protection. Unofficial community project with no affiliation with any console maker, studio or publisher. Available in Portuguese (pt-BR) and English.
+
+Key facts:
+
+- Engine (`favela-motor.exe`): Rust, translates console graphics and system calls to Windows and DirectX 12 at run time (shader translation to DXIL, ray tracing through DXR on the GPU's RT hardware). Built from community free-software projects of the "larp" family; credits in CREDITOS.md.
+- Launcher (`FAVELA.exe`): C#/WPF; finds the game, checks the PC, prepares shaders, manages saves, photos, mods and achievements, one-click self-update.
+- Graphics: NVIDIA RTX recommended (DLSS, DLSS frame generation, Reflex); AMD Radeon supported (FSR 4 on RX 9000, FSR 3.1, Anti-Lag 2). Recent AMD-specific changes and Intel XeSS were not yet tested on real AMD or Intel cards.
+- Requirements: Windows 11 64-bit, DirectX 12 GPU, .NET 10 Desktop Runtime, 64 GB RAM recommended, about 10 GB disk, the user's own game copy and their own BCPack table (never included or downloaded by FAVELA).
+- Current version: 0.6.15 (see the changelog for what was tested on which hardware).
+- Performance reported by the project on its own test PC (RTX 5090 Laptop, 4K, DLSS): about 30 fps of game frames without ray tracing, about 25 fps with ray tracing, 60 fps or more on screen with frame generation. Not a benchmark of other PCs.
+
+## Download
+
+- [Latest release](https://github.com/lucasmulte/FAVELA/releases/latest): Windows installer `FAVELA-Setup-<version>.exe` plus `SHA256SUMS.txt`
+
+## Docs
+
+- [README (English)](https://github.com/lucasmulte/FAVELA/blob/main/README.en.md): install, requirements, features, privacy, legal notice
+- [README (Português)](https://github.com/lucasmulte/FAVELA/blob/main/README.md): página principal em português
+- [FAQ (English)](https://github.com/lucasmulte/FAVELA/blob/main/docs/FAQ.md): first start, BCPack table, AMD, crashes, reporting problems
+- [Perguntas comuns (Português)](https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md)
+- [Changelog](https://github.com/lucasmulte/FAVELA/blob/main/CHANGELOG.md): what changed and what was tested where
+- [Credits](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md): upstream projects and authors
+
+## Source
+
+- [Repository](https://github.com/lucasmulte/FAVELA): engine under GPL-3.0-or-later; the launcher ships as a binary
+- [Engine source](https://github.com/lucasmulte/FAVELA/tree/main/motor): Rust workspace matching the installer build
+
+## Optional
+
+- [Full text for LLMs](https://lucasmulte.github.io/FAVELA/llms-full.txt): longer description, install steps and FAQ in one file
+- [Issues](https://github.com/lucasmulte/FAVELA/issues): bug reports

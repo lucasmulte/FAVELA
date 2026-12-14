@@ -1,0 +1,6 @@
+# Only effective if this site is served at a domain root (e.g. a custom domain).
+# On https://lucasmulte.github.io/FAVELA/ crawlers read robots.txt from the user-site root instead.
+User-agent: *
+Allow: /
+
+Sitemap: https://lucasmulte.github.io/FAVELA/sitemap.xml
