@@ -217,6 +217,7 @@ fn build() -> &'static [u8; 32] {
             legacy_z = larp_shader::emit::legacy_z(),
             xchg_banks = larp_shader::emit::xchg_banks(),
             shader_opt = larp_shader::emit::shader_opt(),
+            promote_table_cbv = larp_shader::emit::promote_table_cbv(),
             "shader translator: unfused multiply-adds (LARP_FMA_SPLIT), fog tile bounds (LARP_FOG_TILE_BOUNDS), water resolve (LARP_WATER_RESOLVE), \
              rounded min/max mips, SSR pre-passes wave-wide, f16 to nearest even without the bit path, \
              mesh groups folded to one wave of 32"
@@ -309,6 +310,25 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// [`host_shader`], or with `quad_masked` [`host_shader_quad_masked`],
+/// with no table constant view promoted to a root CBV
+/// (`larp_shader::emit::with_promotion_limit`, as with
+/// `LARP_PROMOTE_TABLE_CBV=0`): for a program whose replacement reads its
+/// table views, and for a pipeline whose stages together would not fit
+/// the root signature with their promotions (`crate::pipeline`). An
+/// entry of its own, beside the program's translation.
+pub(crate) fn host_shader_unpromoted(container: &[u8], quad_masked: bool) -> Result<HostShader, String> {
+    use larp_shader::emit::with_promotion_limit;
+    if quad_masked {
+        let translate =
+            |c: &[u8]| with_promotion_limit(0, || larp_shader::emit::translate_quad_masked(c)).map_err(|e| e.to_string());
+        translation(container, "shader-quad-mask-unpromoted.dxil", translate)
+    } else {
+        let translate = |c: &[u8]| with_promotion_limit(0, || larp_shader::emit::translate(c)).map_err(|e| e.to_string());
+        translation(container, "shader-unpromoted.dxil", translate)
+    }
 }
 
 fn translation(
@@ -672,6 +692,16 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    // Promoted table constant views (`LARP_PROMOTE_TABLE_CBV`): the
+    // plan the host binds by, beside the DXIL that declares the
+    // registers. At the end, so an older entry (without it) fails to
+    // decode whole and is translated again.
+    word(&mut out, s.promoted_cbvs.len() as u32);
+    for &(reg, slot, dword) in &s.promoted_cbvs {
+        for value in [u32::from(reg), u32::from(slot), dword] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -757,6 +787,15 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut promoted_cbvs = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        promoted_cbvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+        ));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -772,6 +811,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted_cbvs,
     })
 }
 
@@ -851,6 +891,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
         }
     };
 
@@ -922,6 +963,7 @@ mod kept_tests {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
         }
     }
 

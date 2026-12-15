@@ -13,6 +13,14 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// The first register of a promoted table constant view
+/// ([`super::HostShader::promoted_cbvs`]): `b<PROMOTED_CBV_BASE + k>` in
+/// [`ROOT_CBV_SPACE`]. Root parameters of the title keep their own slot
+/// numbers below it, and the host's own slots sit at 248 and up, so a
+/// promoted register names neither. After skuza-oss/vodka v0.7.2
+/// (60e4ffd2, Whiskey promoted bindings, GPL-3.0).
+pub const PROMOTED_CBV_BASE: u8 = 128;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of

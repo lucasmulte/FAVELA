@@ -17,6 +17,23 @@ O motor FAVELA é **trabalho de outras pessoas com mais coisas por cima**. Sem e
 
 O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md` do motor, dentro dessa pasta, trazem os nomes e os créditos mais detalhados. Foram trechos portados com crédito do VIctory-NVIDIA (GPL-3.0), que também é citado lá. / The commit history in [`motor/`](motor/) and the engine's own `README.md` and `CHANGELOG.md` inside it carry the more detailed names and credits. Some parts were ported with credit from VIctory-NVIDIA (GPL-3.0), also cited there.
 
+## Portes da 0.6.17 (motor FAVELA-33) / Ports in 0.6.17 (engine FAVELA-33)
+
+O motor FAVELA-33 traz as ligações promovidas do vodka e dois portes do larpcity/larp. / The FAVELA-33 engine brings vodka's promoted bindings and two larpcity/larp ports.
+
+### vodka (skuza-oss)
+
+| Área / Area | PRs |
+|---|---|
+| Ligações promovidas: visões constantes estáticas das tabelas viram visões de raiz (root CBVs) no tamanho exato de cada visão, guardadas por lista de comandos; guarda exata da assinatura de raiz; os dois programas de computação do bloco do sol fora das promovidas; correção das leituras constantes sobre bytes escritos na mesma lista / Promoted bindings: static constant views from descriptor tables become root CBVs at each view's exact size, cached per command list; exact root-signature guard; the sun block's two compute programs excluded; fix for constant reads over bytes written by the same list | vodka v0.7.2 (commit 60e4ffd2) — "promoted bindings" (Whiskey) |
+
+### larpcity/larp
+
+| Área / Area | PRs |
+|---|---|
+| Cadeia de eliminação (culling) protegida das chaves de pular pipelines; um pipeline base da cadeia nunca é descartado pelo orçamento de espera na primeira utilização / The culling chain protected from the pipeline-skip switches; a base pipeline of the chain is never dropped by the wait budget on first use | larpcity/larp#6576 (vanya890) |
+| Janelas soltas de sombra recusam faixas já tomadas antes de alocar, atrás de `LARP_TAKEN_WINDOWS` (desligado por padrão) / Loose shadow windows refuse already-taken ranges before allocating, behind `LARP_TAKEN_WINDOWS` (off by default) | larpcity/larp#6706 (vanya890; supersedes #392 by Lakanya) |
+
 ## Portes da 0.6.15 (motor FAVELA-32) / Ports in 0.6.15 (engine FAVELA-32)
 
 Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.

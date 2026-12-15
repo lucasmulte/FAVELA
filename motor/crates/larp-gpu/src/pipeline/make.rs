@@ -408,7 +408,7 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| format!("{} {} {}", s.stage, s.hash, super::entry_name(&s.container).unwrap_or("?")))
             .collect();
         named.join(", ")
     }
@@ -424,19 +424,6 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
     }
     key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
     key.finalize().to_hex()[..32].to_owned()
-}
-
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -982,15 +969,26 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // said: never meant to be, `shader_cache::QUERIES_ON_TITLE`)
     let _title = crate::shader_cache::TitleSide::new();
     if p.made.get().is_none() {
-        let how = budgeted_wait(
-            p.lasting(),
-            p.base.is_some(),
-            // `LARP_PIPELINE_WAIT_REPEAT=1`: the budget holds for every ask
-            // until the workers have made it ([`pipeline_wait_repeats`]).
-            p.dropped_once.load(Ordering::Relaxed) && !pipeline_wait_repeats(),
-            pipeline_wait_budget(),
-            quad_variants_wait(),
-        );
+        // A base pipeline of the title's dependent culling chain
+        // (`crate::cullfirst`, `LARP_CULL_FIRST`) is never dropped on the
+        // opt-in budget: the indirect draws read the counters it writes,
+        // and a dropped producer leaves another frame's there (flicker).
+        // It takes the default path, and waits past the frame's budget as a
+        // lasting one does (larpcity/larp#6576).
+        let cull_first = first_use_waits_in_full(p);
+        let how = if cull_first {
+            BudgetedWait::DefaultPath
+        } else {
+            budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                // `LARP_PIPELINE_WAIT_REPEAT=1`: the budget holds for every ask
+                // until the workers have made it ([`pipeline_wait_repeats`]).
+                p.dropped_once.load(Ordering::Relaxed) && !pipeline_wait_repeats(),
+                pipeline_wait_budget(),
+                quad_variants_wait(),
+            )
+        };
         // A walker's queries are never translated on the title's thread
         // (they can take a minute): a worker makes them, ahead of the queue
         // and raised, and the title waits for it below, where it is never
@@ -1034,7 +1032,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     wait_for(p, frame);
                 } else {
                     wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    if p.made.get().is_none()
+                        && (p.lasting() || cull_first)
+                        && p.asked.load(Ordering::Relaxed) == frame
+                    {
                         wait_lasting(p, frame);
                     }
                 }
@@ -1043,6 +1044,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         TITLE_WAIT_US.fetch_add(waiting_since.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
     pick(Some(p.made.get()?), || walks_taken(walks_first(), || p.walker()), || p.walks(frame)).used()
+}
+
+/// Whether `p`'s first use is never dropped on the frame's wait budget: a
+/// base pipeline (not a quad mask variant, which falls back to its base) of
+/// the title's dependent culling chain (`crate::cullfirst`). Derived from
+/// the `Pending` itself so the test covers the decision [`ready`] makes.
+/// Port of larpcity/larp#6576 (vanya890), GPL-3.0.
+fn first_use_waits_in_full(p: &Pending) -> bool {
+    p.base.is_none() && super::requires_cull_wait(&p.shaders)
 }
 
 /// Whether a pipeline made as none ([`pick`]) may take its walks: only with
@@ -1189,9 +1199,11 @@ fn twin_of(s: &Arc<Shader>, walks: bool) -> Arc<Shader> {
             let twin = Arc::new(Shader {
                 stage: s.stage,
                 hash: s.hash.clone(),
+                cull: s.cull,
                 container: s.container.clone(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                unpromoted: Default::default(),
                 ambient: OnceLock::new(),
             });
             (s.clone(), twin)
@@ -4376,10 +4388,9 @@ fn amd_leave_out_why(hash: &str) -> &'static str {
     }
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in LARP_LEAVE_OUT");
-    }
+/// The driver-crash workarounds that leave a pipeline out: never overridden
+/// by the culling guard.
+fn crash_left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if let Some(s) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
         return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
     }
@@ -4387,6 +4398,49 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
+}
+
+/// [`left_out`] with its inputs given. A crash workaround (`crash`) stays
+/// authoritative; the culling guard (`crate::cullfirst`) overrides only the
+/// diagnostic `LARP_LEAVE_OUT`, so a producer of the culling chain cannot
+/// stay absent from it (larpcity/larp#6576).
+fn left_out_from(shaders: &[Arc<Shader>], leave_out: &[String], crash: Option<&'static str>) -> Option<&'static str> {
+    if crash.is_some() {
+        return crash;
+    }
+    if super::requires_cull_wait(shaders) {
+        return None;
+    }
+    if !leave_out.is_empty() && shaders.iter().any(|s| leave_out.contains(&s.hash)) {
+        return Some("named in LARP_LEAVE_OUT");
+    }
+    None
+}
+
+/// The `LARP_LEAVE_OUT` hash the culling guard overrides for `shaders`, if any.
+fn ignored_culling_leave_out_hash<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
+    if hashes.is_empty() || !super::requires_cull_wait(shaders) {
+        return None;
+    }
+    shaders.iter().find(|s| hashes.contains(&s.hash)).map(|s| s.hash.as_str())
+}
+
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    static WARNED_CULL_LEAVE_OUT: OnceLock<()> = OnceLock::new();
+    let hashes = leave_out();
+    let crash = crash_left_out(shaders);
+    if crash.is_none()
+        && let Some(hash) = ignored_culling_leave_out_hash(shaders, hashes)
+    {
+        WARNED_CULL_LEAVE_OUT.get_or_init(|| {
+            tracing::warn!(
+                hash,
+                "pipelines: LARP_LEAVE_OUT entry is ignored for a dependent culling pipeline while LARP_CULL_FIRST \
+                 is enabled; set LARP_CULL_FIRST=0 to allow diagnostic skipping (said once)"
+            );
+        });
+    }
+    left_out_from(shaders, hashes, crash)
 }
 
 /// `LARP_PRELOAD=1` (off unless set): the run only makes the pipelines the
@@ -4420,6 +4474,46 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// larpcity/larp#6576: only a base culling pipeline skips the budget;
+    /// its quad mask variant (the real `Pending::quad_of`) and an ordinary
+    /// pipeline keep it.
+    #[test]
+    fn culling_chain_bypasses_first_use_wait_budget_only_for_base_pipeline() {
+        let base = Arc::new(Pending::new(vec![shader_with_cull("compute", "cull", true)], None));
+        assert!(first_use_waits_in_full(&base));
+        let quad = Pending::quad_of(&base);
+        assert!(!first_use_waits_in_full(&quad));
+        let ordinary = Pending::new(vec![shader_with_cull("compute", "ordinary", false)], None);
+        assert!(!first_use_waits_in_full(&ordinary));
+    }
+
+    #[test]
+    fn culling_guard_identifies_only_leave_out_hashes_it_ignores() {
+        let culling = [shader_with_cull("compute", "0123456789abcdef", true)];
+        let matching = vec!["0123456789abcdef".to_owned()];
+        assert_eq!(ignored_culling_leave_out_hash(&culling, &matching), Some("0123456789abcdef"));
+
+        let unrelated = [shader_with_cull("compute", "0123456789abcdef", false)];
+        assert_eq!(ignored_culling_leave_out_hash(&unrelated, &matching), None);
+
+        let other_hash = vec!["fedcba9876543210".to_owned()];
+        assert_eq!(ignored_culling_leave_out_hash(&culling, &other_hash), None);
+    }
+
+    #[test]
+    fn culling_chain_overrides_leave_out_but_not_crash_workarounds() {
+        const GLASS: &str = "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)";
+        let cull = [shader_with_cull("compute", "0123456789abcdef", true)];
+        let hashes = vec!["0123456789abcdef".to_owned()];
+        assert_eq!(left_out_from(&cull, &hashes, None), None);
+        assert_eq!(left_out_from(&cull, &[], Some(GLASS)), Some(GLASS));
+
+        let ordinary = [shader_with_cull("compute", "0123456789abcdef", false)];
+        assert_eq!(left_out_from(&ordinary, &hashes, None), Some("named in LARP_LEAVE_OUT"));
+        assert_eq!(left_out_from(&ordinary, &[], Some(GLASS)), Some(GLASS));
+        assert_eq!(left_out_from(&ordinary, &[], None), None);
+    }
 
     /// FAVELA 13/12: the user's limit on the processor bounds the workers that take work, as
     /// the memory gate does: at 50% of 16 logical processors 8 of 12 started take work, the
@@ -4878,9 +4972,11 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: vec![0; bytes],
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: Default::default(),
             ambient: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
@@ -4906,12 +5002,18 @@ mod tests {
     }
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        shader_with_cull(stage, name, false)
+    }
+
+    fn shader_with_cull(stage: &'static str, name: &str, cull: bool) -> Arc<Shader> {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: Default::default(),
             ambient: OnceLock::new(),
         })
     }

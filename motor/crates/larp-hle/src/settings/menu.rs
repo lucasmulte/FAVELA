@@ -258,6 +258,7 @@ fn settings_tab_of(key: &str) -> usize {
         | "dlss5"
         | "reflex"
         | "frame_warp"
+        | "xell"
         | "anti_lag"
         | "anti_lag_max_fps" => 0,
         "ambient_light"
@@ -1367,6 +1368,8 @@ fn change(s: &mut State, o: usize, to: Pick) {
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let followed = if def.target == Target::Console { super::api::follow_console_in(s, was_series_s).0 } else { larp_game::profiles::Follow::Same };
+    // FAVELA (14/12): XeSS Frame Generation's other line (generator or backend), in the same writing.
+    let xess = super::api::follow_xess_in(s, o);
     let saved = match super::write_file(s) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
@@ -1401,13 +1404,22 @@ fn change(s: &mut State, o: usize, to: Pick) {
         s.menu.note = Some(if said.is_empty() { ask } else { format!("{said} {ask}") });
     } else if !said.is_empty() {
         s.menu.note = Some(said);
+    } else if let Some((key, _, _)) = xess {
+        // (The generator XeSS, or back from it: Intel's swap chain is made once, at the start.)
+        s.menu.note = Some(larp_core::i18n::text(if key == larp_game::settings::FRAME_GENERATION_BACKEND_KEY {
+            "menu.note.xess_fg_backend"
+        } else {
+            "menu.note.xess_fg_generator"
+        })
+        .to_owned());
     }
     println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}{}",
+        "settings       menu: {} {} -> {}, {when}; {saved}{}{}",
         def.key,
         was,
         opt.text(to),
-        super::api::follow_said(followed)
+        super::api::follow_said(followed),
+        super::api::xess_said(xess)
     );
     if def.target == Target::Upscaler
         && s.live
@@ -1484,6 +1496,8 @@ fn mark_of(key: &str, word: Option<&str>, word_of: &dyn Fn(&str) -> Option<&'sta
             }
         }
         "frame_generation_backend" if word == Some("xess") => Some(Mark::Intel),
+        // FAVELA (14/12): Intel's Xe Low Latency.
+        "xell" => Some(Mark::Intel),
         "frame_generation_backend" | "dlss5" | "reflex" | "frame_warp" | "ray_reconstruction" => Some(Mark::Nvidia),
         "anti_lag" | "anti_lag_max_fps" => Some(Mark::Amd),
         "console" => Some(Mark::Xbox),
@@ -1786,6 +1800,10 @@ mod tests {
         }
     }
 
+    fn dlss_only() -> impl Fn(&str) -> Option<&'static str> {
+        |key: &str| if key == "upscaler" { Some("dlss") } else { None }
+    }
+
     #[test]
     fn each_line_has_the_mark_of_whose_it_is() {
         use larp_gpu::menu::Mark;
@@ -1809,6 +1827,13 @@ mod tests {
         };
         assert_eq!(super::mark_of("frame_generation", Some("2x"), &xefg), Some(Mark::Intel), "XeSS-FG generates");
         assert_eq!(super::mark_of("frame_generation", Some("off"), &xefg), None);
+        // FAVELA (14/12): the generator XeSS, its frames, and XeLL: Intel's.
+        let xess = words(Some("dlss"), Some("xess"), Some("2x"));
+        assert_eq!(super::mark_of("frame_generator", Some("xess"), &xess), Some(Mark::Intel));
+        assert_eq!(super::mark_of("frame_generation", Some("2x"), &xess), Some(Mark::Intel), "XeSS generates");
+        assert_eq!(super::mark_of("frame_generation_target", None, &xess), Some(Mark::Intel));
+        assert_eq!(super::mark_of("xell", Some("off"), &dlss_only()), Some(Mark::Intel));
+        assert_eq!(super::mark_of("xell", None, &xess), Some(Mark::Intel));
         let dlss = words(Some("dlss"), None, Some("2x"));
         assert_eq!(super::mark_of("upscaler", Some("dlss"), &dlss), Some(Mark::Nvidia));
         assert_eq!(super::mark_of("upscaler", Some("fsr"), &dlss), Some(Mark::Amd));

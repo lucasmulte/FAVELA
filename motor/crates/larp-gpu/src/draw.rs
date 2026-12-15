@@ -651,6 +651,23 @@ struct Memo {
     /// The count of changes and the frame the answers were given at.
     seq: u64,
     frame: u64,
+    /// Promoted table constant views bound as root CBVs in this recording
+    /// ([`promoted_view`]): by (address, size), the host address bound,
+    /// the copy it came from (its use is noted again at every bind), and
+    /// for a fill of the list's scratch memory the count of shader writes
+    /// the list had noted when it was checked last
+    /// ([`HostList::gpu_writes_noted`]).
+    promoted: crate::host::FastMap<(u64, u32), (u64, std::sync::Arc<crate::shadow::Shadow>, Option<u64>)>,
+    /// What the promoted answers rest on: the host list and its refreshes
+    /// ([`HostList::refresh_key`]), the count of changes and the frame.
+    /// While it stands, a refresh the list asked for is still asked, and
+    /// no title copy or deferred work came between the binds.
+    promoted_stamp: ((u64, u64), u64, u64),
+    /// The table constant views filled from title memory at submission
+    /// ([`table_constants`]) since a build of a table's list began, by
+    /// title address and size ([`Built::filled`], [`State::stand`]). Not
+    /// emptied by [`Memo::clear`], which a build's lookups may call.
+    filled_tables: Vec<(u64, u32)>,
 }
 
 impl Memo {
@@ -659,6 +676,7 @@ impl Memo {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
         }
+        self.promoted.clear();
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -1137,6 +1155,12 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+    /// The constant views of its entries filled from title memory at
+    /// submission (title address, size), and the count of the host list's
+    /// shader writes ([`HostList::gpu_writes_noted`]) they were last
+    /// checked against ([`Built::filled_written`]).
+    filled: Vec<(u64, u32)>,
+    filled_noted: u64,
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -1209,6 +1233,7 @@ impl Built {
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
+        reuse_built_vec(&mut self.filled);
     }
 }
 
@@ -1652,9 +1677,7 @@ fn table_constants(
         // No heap view: on 256 bytes with the view's room, bound in the card
         // buffer where it is, as a root view is; else filled from title
         // memory below.
-        if shadow.room(address) >= u64::from(size).next_multiple_of(256)
-            && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
-        {
+        if let Some(offset) = in_place(shadow.room(address), shadow.offset_in(address), size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
             return Some(Constants::At(shadow.buffer.clone(), offset));
         }
@@ -1732,11 +1755,47 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
+    // Bytes a shader recorded before in this list writes: a fill at
+    // submission would read them from before the write. From the copy: on
+    // 256 bytes of its buffer with the view's room, read where they are, as
+    // a fed view or one of what flights write is (no copy, no barrier, no
+    // end of an open render pass; the title's barriers order the read
+    // behind the write); else copied on the card where the list stands.
+    // Ported from skuza-oss/vodka v0.7.3 (8ae22b02f1, `defers_gpu_write`).
+    // With no room on the card, filled as before.
+    if list.defers_gpu_write(address as usize, size as usize)
+        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+    {
+        shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+        if let Some(offset) = in_place(shadow.room(address), shadow.offset_in(address), size) {
+            crate::host::GPU_WRITTEN_CONSTANTS[3].fetch_add(1, Ordering::Relaxed);
+            return Some(Constants::At(shadow.buffer.clone(), offset));
+        }
+        if let Some((buffer, at)) = list.card_constants_at(&shadow, address, u64::from(size)) {
+            crate::host::GPU_WRITTEN_CONSTANTS[0].fetch_add(1, Ordering::Relaxed);
+            return Some(Constants::At(buffer, at));
+        }
+        crate::host::GPU_WRITTEN_CONSTANTS[2].fetch_add(1, Ordering::Relaxed);
+    }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+    // (A write recorded after this bind and before a later one that finds
+    // the table's list standing: `Built::filled_written`.)
+    memo.filled_tables.push((address, size));
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
     Some(Constants::At(buffer.to_owned(), offset))
+}
+
+/// The byte of its host buffer at which a constant view of `size` bytes
+/// is read where it is: its offset there (`offset`, as
+/// `Shadow::offset_in`) where that lies on the 256 bytes a constant view
+/// needs and the buffer has `room` for the view rounded up to them.
+fn in_place(room: u64, offset: Option<u64>, size: u32) -> Option<u64> {
+    if room < u64::from(size).next_multiple_of(256) {
+        return None;
+    }
+    offset.filter(|at| at.is_multiple_of(256))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -1940,6 +1999,57 @@ fn should_skip_stale_taken_slot(
         return false;
     }
     touches_taken() && !has_registered()
+}
+
+#[cfg(test)]
+mod gpu_written_constants_tests {
+    use super::{Built, in_place};
+
+    /// A constant view is read where it is on 256 bytes of its host buffer
+    /// with room for its size rounded up to them, else not
+    /// (`table_constants`).
+    #[test]
+    fn constants_in_place_need_256_bytes_and_room() {
+        assert_eq!(in_place(256, Some(512), 256), Some(512));
+        assert_eq!(in_place(256, Some(0), 16), Some(0));
+        assert_eq!(in_place(255, Some(512), 16), None, "no room");
+        assert_eq!(in_place(512, Some(512), 257), Some(512));
+        assert_eq!(in_place(511, Some(512), 257), None, "no room for the rounded size");
+        assert_eq!(in_place(1 << 16, Some(0x210), 16), None, "off 256 bytes");
+        assert_eq!(in_place(1 << 16, None, 16), None, "not in the buffer");
+    }
+
+    /// A built list with a constant view filled at submission stands until
+    /// a shader write noted after its build covers that view's bytes; a
+    /// write elsewhere is checked once and then stands; a list with no
+    /// filled view never asks (`Built::filled_written`).
+    #[test]
+    fn a_write_over_a_filled_view_ends_a_standing_list() {
+        let writes = std::cell::RefCell::new(Vec::<(u64, u64)>::new());
+        let asked = std::cell::Cell::new(0);
+        let written = |address: u64, size: u32| {
+            asked.set(asked.get() + 1);
+            writes.borrow().iter().any(|&(a, b)| a < address + u64::from(size) && address < b)
+        };
+        let mut built = Built::default();
+        built.filled_noted = 3;
+        assert!(!built.filled_written(4, written), "no filled view");
+        assert_eq!(asked.get(), 0);
+        built.filled = vec![(0x1000, 256), (0x2000, 64)];
+        assert!(!built.filled_written(3, written), "no write since the build");
+        assert_eq!(asked.get(), 0);
+        writes.borrow_mut().push((0x1800, 0x1900));
+        assert!(!built.filled_written(4, written), "a write elsewhere");
+        assert_eq!(built.filled_noted, 4);
+        let before = asked.get();
+        assert!(!built.filled_written(4, written), "checked at that count");
+        assert_eq!(asked.get(), before);
+        writes.borrow_mut().push((0x2030, 0x2034));
+        assert!(built.filled_written(5, written), "a write over the second view");
+        assert!(built.filled_written(5, written), "until the list is built again");
+        built.filled.clear();
+        assert!(!built.filled_written(5, written));
+    }
 }
 
 #[cfg(test)]
@@ -2605,8 +2715,164 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
+    // Bytes a shader recorded before in this list writes, of those the
+    // reader may read (the engine's size, else the 64 KiB taken): a fill at
+    // submission would read them from before the write. From the copy, on
+    // the card where the list stands, as a promoted view's
+    // ([`promoted_view`]); with no room on the card, filled as before.
+    let read = if size != 0 { size.min(len) } else { len };
+    if list.defers_gpu_write(address as usize, read as usize) {
+        shadow.refresh(list, address, len, ask);
+        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+            crate::host::GPU_WRITTEN_CONSTANTS[5].fetch_add(1, Ordering::Relaxed);
+            return Some(gpu);
+        }
+        crate::host::GPU_WRITTEN_CONSTANTS[2].fetch_add(1, Ordering::Relaxed);
+    }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+    Some(gpu)
+}
+
+/// The bytes a promoted view of `size` is brought up to date over: its own
+/// size, rounded up to the 256 bytes a root constant buffer view is
+/// aligned on, and no more than the 64 KiB a constant buffer holds.
+fn promoted_len(size: u32) -> u64 {
+    u64::from(size).next_multiple_of(256).min(1 << 16)
+}
+
+/// The bytes a promoted view of `size` is bound over when its program reads
+/// up to `reach` at offsets fixed in its code
+/// (`larp_shader::emit::HostShader::constant_reads`): the farther of the
+/// two. The title reads past a view's size in some programs
+/// (`constcheck::read_past`); through the table's raw view those reads saw
+/// zeros or the bytes after the view, never another draw's constants or
+/// bytes not brought up to date.
+fn promoted_reach(size: u32, reach: u32) -> u32 {
+    size.max(reach)
+}
+
+/// A promoted table constant view (`LARP_PROMOTE_TABLE_CBV`, `size` bytes
+/// at `address`) bound as a root CBV of its own: [`root_view`], but over
+/// the view's own size ([`promoted_len`]), not the 64 KiB a root view
+/// without a size is taken as. Thousands of promoted binds a frame each
+/// refreshing 64 KiB copied some 210 MB a frame in the A/B of 14/12/2026
+/// (39 ms with the switch off, 76 ms on), which is the copy, not the
+/// shader.
+///
+/// The answer is kept by (address, size) for the recording, as vodka's
+/// `cbv_gpu_cache` keeps it, while what it rests on stands
+/// ([`Memo::promoted_stamp`]): the same view bound by hundreds of draws
+/// refreshes and copies once. A copy made on the card
+/// ([`HostList::card_constants`]) is not kept: a shader may write the
+/// bytes between two draws of the list, and the second bind must copy
+/// them again. A kept answer still notes its use, as a repeated ask of
+/// the vertex buffers does ([`crate::shadow::Shadow::used_by`]; a copy
+/// the layer holds is held again, which notes a write lock opened since).
+///
+/// Title memory a flight's shaders may write, outside the GPU's own memory:
+/// copied on the card behind the flight, as a table's constants are
+/// ([`table_constants`]), and not kept; filled on the CPU, the submission
+/// would wait for the flight to land ([`HostList::card_constants`]).
+///
+/// `size` is the view's size and the bytes it covers
+/// ([`promoted_reach`]).
+fn promoted_view(list: &HostList, memo: &mut Memo, address: u64, size: u32) -> Option<u64> {
+    // A view at a null address: a buffer of zeros, as in [`root_view`].
+    if crate::shadow::in_null_page(address) {
+        return crate::shadow::zeros();
+    }
+    let stamp = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+    if memo.promoted_stamp != stamp {
+        memo.promoted.clear();
+        memo.promoted_stamp = stamp;
+    }
+    let ask = Ask::sized(Who::RootCbv, u64::from(size));
+    if let Some((gpu, shadow, filled)) = memo.promoted.get_mut(&(address, size)) {
+        // A fill kept from before a shader of the list wrote its bytes:
+        // filled at submission, it holds them from before that write, which
+        // this bind comes after (skuza-oss/vodka v0.7.3, 8ae22b02f1: CPU
+        // snapshots expire when the GPU writes). Let go; made again below.
+        let stale = match *filled {
+            Some(noted) if noted != list.gpu_writes_noted() => {
+                let len = promoted_len(size).min(shadow.left(address));
+                let now = list.gpu_writes_noted();
+                if list.defers_gpu_write(address as usize, len as usize) {
+                    true
+                } else {
+                    *filled = Some(now);
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !stale {
+            let (gpu, shadow) = (*gpu, shadow.clone());
+            if shadow.only_held() {
+                shadow.owned_use(list, address, promoted_len(size), ask);
+            } else {
+                shadow.used_by(list, address, promoted_len(size), ask);
+            }
+            return Some(gpu);
+        }
+        memo.promoted.remove(&(address, size));
+        crate::host::GPU_WRITTEN_CONSTANTS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    let shadow = memo.find(address, 1, Asker::RootCbv)?;
+    let len = promoted_len(size).min(shadow.left(address));
+    let gpu = shadow.gpu(address);
+    if gpu % 256 == 0 {
+        shadow.refresh(list, address, len, ask);
+        memo.promoted.insert((address, size), (gpu, shadow, None));
+        return Some(gpu);
+    }
+    // Memory a flight's shaders may write through this copy alone: from the
+    // copy, on the card behind the flight, as [`table_constants`] does --
+    // and not kept (above).
+    let (from, to) = (address as usize, (address + len) as usize);
+    if crate::host::late()
+        && crate::host::flights_write(from, to)
+        && !shadow.writes_stay()
+        && crate::host::flights_write_only(&shadow, from, to)
+    {
+        shadow.refresh(list, address, len, ask);
+        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+            return Some(gpu);
+        }
+    }
+    // Memory the GPU owns: from its host copy, on the card where the list
+    // stands, as in [`root_view`] -- and not kept (above).
+    if shadow.owned() {
+        shadow.refresh(list, address, len, ask);
+        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+            return Some(gpu);
+        }
+        crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
+    }
+    // Bytes a shader recorded before in this list writes: a fill at
+    // submission would read them from before the write. From the copy, on
+    // the card where the list stands, and not kept (above). Ported from
+    // skuza-oss/vodka v0.7.3 (8ae22b02f1, `defers_gpu_write`). With no
+    // room on the card, filled as before (vodka fails the bind).
+    let noted = list.gpu_writes_noted();
+    if list.defers_gpu_write(from, len as usize) {
+        shadow.refresh(list, address, len, ask);
+        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+            crate::host::GPU_WRITTEN_CONSTANTS[0].fetch_add(1, Ordering::Relaxed);
+            return Some(gpu);
+        }
+        crate::host::GPU_WRITTEN_CONSTANTS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    let (gpu, to) = list.scratch(len)?;
+    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+    // (not kept where a title copy moves the refreshes' count only when it
+    // touches a refreshed span, `LARP_COPY_KEEPS_REFRESHES`: a fill marks
+    // none, so a copy over its bytes would leave the kept answer standing)
+    if !crate::host::copy_keeps_refreshes() {
+        memo.promoted.insert((address, size), (gpu, shadow, Some(noted)));
+    }
     Some(gpu)
 }
 
@@ -4470,6 +4736,35 @@ impl State {
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
+            }
+            // Promoted table constant views (`LARP_PROMOTE_TABLE_CBV`):
+            // the view's bytes bound as a root CBV of their own, as a
+            // root view's are above. A table the title did not set, or
+            // a view that is not a constant view, reads zeros.
+            for &(table, dword, param, reach) in &stage.promoted_cbvs {
+                let view = match self.roots_ref(compute).get(usize::from(table)) {
+                    Some(&Root::Table(base)) => {
+                        crate::descriptor::view(base + u64::from(dword) * 4)
+                    }
+                    _ => None,
+                };
+                let gpu = match view {
+                    Some(View::Constant(address, size)) if address != 0 && size != 0 => {
+                        let block = self
+                            .upload_view(list, address)
+                            .map(|(_, _, gpu, _)| gpu)
+                            .filter(|gpu| gpu % 256 == 0);
+                        block.or_else(|| promoted_view(list, &mut self.memo, address, promoted_reach(size, reach)))
+                    }
+                    _ => None,
+                };
+                let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+                    continue;
+                };
+                // SAFETY: an open list; the address is in live memory,
+                // or in the buffer of zeros, which lives as long as the
+                // process.
+                unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
@@ -6780,11 +7075,26 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        // A shader recorded since wrote bytes of one of its constant views
+        // filled at submission: built again, that view found anew.
+        let stands = stands && {
+            let written = built.filled_written(list.gpu_writes_noted(), |address, size| {
+                list.defers_gpu_write(address as usize, size as usize)
+            });
+            if written {
+                crate::host::GPU_WRITTEN_CONSTANTS[4].fetch_add(1, Ordering::Relaxed);
+            }
+            !written
+        };
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
+            // The constant views this build fills (none is carried below:
+            // only those the card reads in place are): `Built::filled`.
+            self.memo.filled_tables.clear();
+            let noted = list.gpu_writes_noted();
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -6916,6 +7226,9 @@ impl State {
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
             }
+            built.filled.clear();
+            built.filled.append(&mut self.memo.filled_tables);
+            built.filled_noted = noted;
             built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
@@ -6941,6 +7254,9 @@ impl State {
             // (a staged view's slot moved) is written with the rest anew, as
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
+            // (A constant view's place is kept below, its fill with it in
+            // `Built::filled`; one found anew is added.)
+            self.memo.filled_tables.clear();
             let mut changed = false;
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
@@ -6963,6 +7279,7 @@ impl State {
                 *word = entry.word;
                 *e = walked(*e, &entry);
             }
+            built.filled.append(&mut self.memo.filled_tables);
             built.owe();
             if changed {
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
@@ -8560,6 +8877,27 @@ impl Built {
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
     }
+
+    /// Whether a shader the host list recorded since the list was built
+    /// (or last checked) writes bytes of one of its constant views filled
+    /// at submission ([`Built::filled`]; `written` says it of a view, as
+    /// [`HostList::defers_gpu_write`]), `noted` the list's count of writes
+    /// now: that view holds the bytes from before the write, which a bind
+    /// now comes after, so the list does not stand ([`State::stand`]: its
+    /// constant views are found again, [`table_constants`]). Else the
+    /// answer stands until the count moves again. Shaders' writes kept
+    /// such a list standing before (draw A fills the view, a dispatch
+    /// writes its bytes, draw B read them from before the write).
+    fn filled_written(&mut self, noted: u64, written: impl Fn(u64, u32) -> bool) -> bool {
+        if self.filled.is_empty() || noted == self.filled_noted {
+            return false;
+        }
+        if self.filled.iter().any(|&(address, size)| written(address, size)) {
+            return true;
+        }
+        self.filled_noted = noted;
+        false
+    }
 }
 
 /// How long the work of `readable`'s answer stands; with none, it is owed
@@ -9661,6 +9999,27 @@ mod dropped_count_tests {
         state.flush_counts();
         assert_eq!(state.dropped_local, 0);
         assert!(super::dropped_now() >= before + 5, "a flush adds what the list held");
+    }
+
+    #[test]
+    fn a_promoted_view_refreshes_its_own_size() {
+        // The view's size rounded up to 256, never the 64 KiB of a root
+        // view without a size, and never more than a constant buffer.
+        assert_eq!(super::promoted_len(16), 256);
+        assert_eq!(super::promoted_len(256), 256);
+        assert_eq!(super::promoted_len(300), 512);
+        assert_eq!(super::promoted_len(65_536), 65_536);
+        assert_eq!(super::promoted_len(1_000_000), 65_536);
+    }
+
+    #[test]
+    fn a_promoted_view_covers_what_its_program_reads_past_it() {
+        // Reads at fixed offsets past the view's size are brought up to date
+        // too; reads within it change nothing.
+        assert_eq!(super::promoted_reach(64, 0), 64);
+        assert_eq!(super::promoted_reach(64, 48), 64);
+        assert_eq!(super::promoted_reach(64, 320), 320);
+        assert_eq!(super::promoted_len(super::promoted_reach(64, 320)), 512);
     }
 
     #[test]

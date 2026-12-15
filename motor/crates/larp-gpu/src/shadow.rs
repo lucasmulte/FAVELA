@@ -826,6 +826,66 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// `LARP_TAKEN_WINDOWS=1` (off unless set; read once): loose windows of
+/// title memory keep clear of buffers the GPU took (`crate::wcheap`): a new
+/// window is clamped to the gap around its ask, none is made for an ask
+/// that itself reaches a taken buffer, and a window's copies leave taken
+/// ranges out ([`Shadow::copy`], [`loose`]). Port of larpcity/larp#6706
+/// (vanya890, from #392 by Lakanya), GPL-3.0. Off: windows as before
+/// (mirrored over a taken buffer, counted and said).
+pub(crate) fn taken_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_TAKEN_WINDOWS").unwrap_or(false);
+        if on {
+            tracing::info!(
+                "perf: loose windows keep clear of GPU-taken buffers: clamped, refused over them, their copies \
+                 leave them out (LARP_TAKEN_WINDOWS)"
+            );
+        }
+        on
+    })
+}
+
+/// The pieces a window's copy may read when taken ranges must be left out:
+/// none (the whole range) for a copy that is not a window, or a window of
+/// memory the GPU owns, or where no range is taken.
+#[inline]
+fn copy_parts(
+    from: usize,
+    to: usize,
+    window: bool,
+    owned: bool,
+    taken: impl FnOnce() -> Vec<(usize, usize)>,
+) -> Option<Vec<(usize, usize)>> {
+    if !window || owned {
+        return None;
+    }
+    let taken = taken();
+    (!taken.is_empty()).then(|| outside(from, to, taken))
+}
+
+/// Copies only the unowned `parts`, each while its ownership guard is
+/// held; a part taken meanwhile is passed over. Returns the bytes copied.
+#[inline]
+fn copy_guarded_parts<G: Drop>(
+    parts: impl IntoIterator<Item = (usize, usize)>,
+    mut guard: impl FnMut(usize, usize) -> Option<G>,
+    mut copy: impl FnMut(usize, usize) -> usize,
+    mut changed: impl FnMut(usize, usize),
+) -> usize {
+    let mut copied = 0;
+    for (lo, hi) in parts {
+        let Some(ownership) = guard(lo, hi - lo) else {
+            continue;
+        };
+        copied += copy(lo, hi);
+        drop(ownership);
+        changed(lo, hi);
+    }
+    copied
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -3345,9 +3405,49 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    ///
+    /// With `LARP_TAKEN_WINDOWS=1` ([`taken_windows`]) a window outside
+    /// buffers (not one of memory the GPU owns) copies only what no taken
+    /// buffer holds, each part under a guard that holds a take off until
+    /// its copy is done: title memory's bytes under a taken buffer are not
+    /// the GPU's, and the window keeps what it had there. Port of
+    /// larpcity/larp#6706 (vanya890, from #392 by Lakanya), GPL-3.0.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if self.window && !self.owned && taken_windows() {
+            if from >= to {
+                return 0;
+            }
+            // The common case, no taken byte in it: one guard, no allocation.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
+            }
+            // Split around a snapshot's taken ranges and guard each gap
+            // again: a racing take either wins before a gap's guard or waits
+            // for its copy.
+            let taken = crate::regions::taken_in(from, to);
+            if let Some(parts) = copy_parts(from, to, self.window, self.owned, || taken) {
+                return copy_guarded_parts(
+                    parts,
+                    crate::regions::guard_not_taken,
+                    |lo, hi| self.copy_range_unowned(lo, hi),
+                    |lo, hi| self.card_changed(lo - start, hi - start),
+                );
+            }
+            // Released between the failed guard and the snapshot: the whole
+            // range again, under a fresh guard.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
+            }
+            return 0;
+        }
         #[cfg(feature = "diagnostics")]
         if from < to {
             crate::regions::read(from, to);
@@ -3356,6 +3456,20 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// Copies a range already cut to this copy's title memory while the
+    /// caller holds the ownership guard (`crate::regions::guard_not_taken`);
+    /// the caller notes the change once the guard is let go.
+    #[inline]
+    fn copy_range_unowned(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
+        // SAFETY: callers pass ranges cut to this copy's mapping.
+        let at = unsafe { self.data.add(from - start) };
+        crate::host::copy_mapped_unowned(at, from as *const u8, to - from);
         to - from
     }
 
@@ -5218,10 +5332,31 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// What `allocate` makes, unless the ask is over a taken buffer: then
+/// nothing is allocated at all (no mapped bytes counted, no buffer made and
+/// dropped at every ask). larpcity/larp#6706.
+fn window_if_unowned<T>(over_taken: bool, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+    if over_taken { None } else { allocate() }
+}
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (mut start, mut len) = window_of(address, end, WINDOW);
+    // `LARP_TAKEN_WINDOWS=1` ([`taken_windows`]): a window that meets a
+    // taken buffer is clamped to the gap around the ask; an ask that itself
+    // meets one gets no new window (below). Port of larpcity/larp#6706
+    // (vanya890, from #392 by Lakanya), GPL-3.0.
+    let over_taken = if taken_windows() {
+        let (clamped, over_taken) =
+            crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize);
+        if let Some((cs, cl)) = clamped {
+            (start, len) = (cs as u64, cl as u64);
+        }
+        over_taken
+    } else {
+        false
+    };
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -5265,23 +5400,42 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
-    if crate::regions::touches_taken(start as usize, len as usize) {
+    // its bytes there title memory's (counted, and said). With
+    // `LARP_TAKEN_WINDOWS=1`, an ask that reaches a taken buffer gets no
+    // new window, which could only show title memory's bytes there and not
+    // what the GPU holds (one made before is reused above): refused before
+    // anything is allocated (counted, and said); a window clamped by the
+    // 4 KiB fallback may still reach one, and its copies leave it out
+    // ([`Shadow::copy`]).
+    if over_taken {
         crate::regions::window_over_taken(
             address as usize,
             (end - address) as usize,
             start as usize,
             len as usize,
             std::panic::Location::caller(),
+            true,
+        );
+    } else if !taken_windows() && crate::regions::touches_taken(start as usize, len as usize) {
+        crate::regions::window_over_taken(
+            address as usize,
+            (end - address) as usize,
+            start as usize,
+            len as usize,
+            std::panic::Location::caller(),
+            false,
         );
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
-    let mapped = window_mapped_for(len);
-    let is_mapped = mapped.is_some();
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
-    };
+    let (is_mapped, buffer, data) = window_if_unowned(over_taken, || {
+        let mapped = window_mapped_for(len);
+        let is_mapped = mapped.is_some();
+        let (buffer, data) = match mapped {
+            Some(made) => made,
+            None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        };
+        Some((is_mapped, buffer, data))
+    })?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5339,6 +5493,89 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// larpcity/larp#6706: an ask over a taken buffer allocates nothing.
+    #[test]
+    fn over_taken_window_is_rejected_before_allocation() {
+        let allocated = std::cell::Cell::new(false);
+        assert_eq!(
+            window_if_unowned(true, || {
+                allocated.set(true);
+                Some(())
+            }),
+            None
+        );
+        assert!(!allocated.get());
+        assert_eq!(
+            window_if_unowned(false, || {
+                allocated.set(true);
+                Some(())
+            }),
+            Some(())
+        );
+        assert!(allocated.get());
+    }
+
+    #[test]
+    fn taken_ranges_are_skipped_only_for_non_owned_windows() {
+        let called = std::cell::Cell::new(false);
+        let parts = copy_parts(0x1000, 0x5000, true, false, || {
+            called.set(true);
+            vec![(0x3000, 0x4000), (0x2000, 0x2800)]
+        });
+        assert!(called.get());
+        assert_eq!(parts, Some(vec![(0x1000, 0x2000), (0x2800, 0x3000), (0x4000, 0x5000)]));
+        for (window, owned) in [(false, false), (true, true)] {
+            let called = std::cell::Cell::new(false);
+            assert_eq!(
+                copy_parts(0x1000, 0x5000, window, owned, || {
+                    called.set(true);
+                    vec![(0x2000, 0x3000)]
+                }),
+                None
+            );
+            assert!(!called.get());
+        }
+        // Nothing taken: the whole range, as before.
+        assert_eq!(copy_parts(0x1000, 0x5000, true, false, Vec::new), None);
+    }
+
+    #[test]
+    fn padded_fallback_window_copies_only_unowned_parts() {
+        // An address no other test takes.
+        const START: usize = 0x7200_0000_0000;
+        const TAKEN_LEN: usize = 0x48;
+        let taken_start = START + 0x548;
+        assert!(crate::regions::take(taken_start, TAKEN_LEN));
+        struct Untake(usize);
+        impl Drop for Untake {
+            fn drop(&mut self) {
+                let _ = crate::regions::untake(self.0);
+            }
+        }
+        let _untake = Untake(taken_start);
+
+        let (window, over_taken) = crate::regions::clamp_outside_taken(START + 0x800, START + 0x900, START, 0x4000);
+        assert!(!over_taken);
+        let (start, len) = window.expect("ask is inside an unowned gap");
+        assert_eq!((start, len), (START, 0x10000));
+
+        let parts = copy_parts(start, start + len, true, false, || crate::regions::taken_in(start, start + len))
+            .expect("window has a taken range to exclude");
+        let mut copied_ranges = Vec::new();
+        let copied = copy_guarded_parts(
+            parts,
+            crate::regions::guard_not_taken,
+            |lo, hi| {
+                copied_ranges.push((lo, hi));
+                hi - lo
+            },
+            |_, _| {},
+        );
+        assert_eq!(copied_ranges, vec![(START, taken_start), (taken_start + TAKEN_LEN, START + 0x10000)]);
+        assert_eq!(copied, 0x10000 - TAKEN_LEN);
+        assert!(crate::regions::guard_not_taken(taken_start, TAKEN_LEN).is_none());
+    }
 
     /// A placed copy with no first upload is never the answer: the zeroed
     /// copy stands for it, or nothing does, and it is let go in both cases

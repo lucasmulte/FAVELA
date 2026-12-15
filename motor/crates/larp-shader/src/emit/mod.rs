@@ -139,11 +139,11 @@ pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views, heap_first_lane, heap_nonuniform_programs, host_amd, host_intel,
     host_native_fp16, host_uses_wave32, set_host_amd, set_host_intel, set_host_max_wave, set_host_native_fp16,
-    set_host_rdna2, user_zero, wave32_relax,
+    promote_table_cbv, set_host_rdna2, user_zero, wave32_relax, with_promotion_limit,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_CBV_BASE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -724,6 +724,17 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The table constant views promoted to root CBVs of their own
+    /// (`LARP_PROMOTE_TABLE_CBV`, off by default): register
+    /// `b<PROMOTED_CBV_BASE + k>` in [`ROOT_CBV_SPACE`], root parameter
+    /// of the table, dword of the view in its table. The shader reads
+    /// them with `cbufferLoadLegacy` (the constant cache) instead of
+    /// through the table's list ([`SLOT_TABLES`]); the host binds the
+    /// view's bytes at that register for every draw. Each register is
+    /// also in [`Self::root_cbvs`]. After skuza-oss/vodka v0.7.2
+    /// (60e4ffd2, Whiskey promoted bindings, GPL-3.0); only the static
+    /// constant views are promoted here.
+    pub promoted_cbvs: Vec<(u8, u8, u32)>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -734,13 +745,56 @@ impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
-        let n = self
-            .user_data
-            .iter()
-            .map(|u| u.index + 1)
-            .max()
-            .unwrap_or(0);
-        n.next_multiple_of(4)
+        user_dwords(&self.user_data)
+    }
+
+    /// The dwords of the host's root signature this stage takes
+    /// (`larp-gpu`'s `HostPipeline::new`): its user data as root
+    /// constants, 2 for each root descriptor and 1 for each one-view
+    /// table. A root signature holds 64.
+    pub fn root_dwords(&self) -> u32 {
+        root_dwords(self.user_data_dwords(), &self.root_cbvs, &self.root_srvs, &self.root_uavs)
+    }
+}
+
+/// [`HostShader::user_data_dwords`] of `user_data`.
+fn user_dwords(user_data: &[UserData]) -> u32 {
+    user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4)
+}
+
+/// [`HostShader::root_dwords`]: `user` dwords of user data and these root
+/// views. As the host makes them: one-view tables for our lists
+/// ([`SLOT_TABLES`]) and the title's root UAVs, root descriptors for
+/// everything else (the title's root CBVs and SRVs, the promoted table
+/// constant views, our directory of memory, strides, shifts, fault notes,
+/// ray tracing's structures, counts and positions).
+fn root_dwords(user: u32, cbvs: &[u8], srvs: &[u8], uavs: &[u8]) -> u32 {
+    let descriptor_uav = |s: u8| {
+        s == SLOT_FAULTS
+            || s == sites::SLOT_RT_COUNTS
+            || s == sites::SLOT_POOL
+            || s.checked_sub(sites::SLOT_INSTANCES).is_some_and(|k| k < sites::RTAS_VIEWS)
+    };
+    let srvs: u32 = srvs.iter().map(|&s| if s == SLOT_TABLES { 1 } else { 2 }).sum();
+    let uavs: u32 = uavs.iter().map(|&s| if descriptor_uav(s) { 2 } else { 1 }).sum();
+    user + 2 * cbvs.len() as u32 + srvs + uavs
+}
+
+#[cfg(test)]
+mod root_dwords_tests {
+    use super::*;
+
+    #[test]
+    fn tables_cost_one_and_root_descriptors_two() {
+        assert_eq!(root_dwords(0, &[], &[], &[]), 0);
+        // Our lists: a one-view table; our memory directory: a descriptor.
+        assert_eq!(root_dwords(8, &[], &[SLOT_TABLES, SLOT_MEMORY], &[]), 8 + 1 + 2);
+        // The title's root UAV: a table; fault notes, counts, positions: descriptors.
+        assert_eq!(root_dwords(0, &[], &[], &[3]), 1);
+        assert_eq!(root_dwords(0, &[], &[], &[SLOT_FAULTS, sites::SLOT_RT_COUNTS, sites::SLOT_POOL]), 6);
+        assert_eq!(root_dwords(0, &[], &[], &[sites::SLOT_INSTANCES + sites::RTAS_VIEWS - 1]), 2);
+        // Root CBVs, the promoted ones among them.
+        assert_eq!(root_dwords(4, &[0, PROMOTED_CBV_BASE, PROMOTED_CBV_BASE + 1], &[], &[]), 4 + 6);
     }
 }
 
@@ -870,6 +924,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -2179,7 +2234,23 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let lowered = || lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts));
+    let mut l = lowered()?;
+    // Promoted table constant views (`LARP_PROMOTE_TABLE_CBV`) where the
+    // stage's real root signature cost passes its room (the planner only
+    // estimates it): lowered again with fewer, the least read left out,
+    // down to none (the translation as with the switch off), so no
+    // pipeline fails for them.
+    if let Some((_, cap)) = lower::promotion_room(native.stage) {
+        let cost = |l: &lower::Lowered| root_dwords(user_dwords(&l.user_data), &l.root_cbvs, &l.root_srvs, &l.root_uavs);
+        let mut most = l.promoted_cbvs.len();
+        while most > 0 && cost(&l) > cap {
+            let over = (cost(&l) - cap).div_ceil(2) as usize;
+            most = most.saturating_sub(over.max(1));
+            l = lower::with_promotion_limit(most, lowered)?;
+            most = most.min(l.promoted_cbvs.len());
+        }
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -2207,6 +2278,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        promoted_cbvs: l.promoted_cbvs,
     };
 //~ ray tracing
     WAVE.set(wave_size);
@@ -2380,6 +2452,7 @@ mod paired_retry_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
         }
     }
 

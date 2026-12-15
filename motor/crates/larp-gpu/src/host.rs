@@ -3422,6 +3422,15 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// The span `Deferred::gpu_writes` covers in this recording: its first
+    /// range's start and its last range's end (both 0: none, as at the
+    /// list's clear). [`HostList::defers_gpu_write`] answers without the
+    /// lock for a range outside it ([`gpu_writes_may_touch`]).
+    gpu_writes_from: std::sync::atomic::AtomicUsize,
+    gpu_writes_to: std::sync::atomic::AtomicUsize,
+    /// Moved at every range noted in `Deferred::gpu_writes`, never reset
+    /// ([`HostList::gpu_writes_noted`]).
+    gpu_writes_noted: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// FAVELA: where the card marks how far it is in the list
@@ -5153,6 +5162,14 @@ struct Deferred {
     /// on the same list (invalidated per-shadow on `defer_refresh`/`defer_exact` and
     /// cleared on `defer_copy`/`defer`).
     gpu_written: GpuWritten,
+    /// The title addresses of every `Step::GpuWrite` of this recording, in
+    /// order and joined ([`Deferred::note_gpu_write`]). Unlike
+    /// `gpu_written`, no refresh or title copy ends them: the shaders'
+    /// writes stand in the list until it runs. A fill of these bytes at
+    /// submission reads them from before those writes
+    /// ([`HostList::defers_gpu_write`]). From skuza-oss/vodka v0.7.3
+    /// (8ae22b02f1, `Deferred::gpu_writes`).
+    gpu_writes: Vec<(usize, usize)>,
     /// With [`copy_keeps_refreshes`]: per host copy, the span of title
     /// addresses `refreshed` and `gpu_written` hold for it (at least), which
     /// a title copy is looked up in ([`HostList::defer_copy`]).
@@ -5215,6 +5232,34 @@ impl Deferred {
         self.upload_bytes += size;
         self.uploads.push(buffer);
     }
+
+    /// Shaders of the list write `[address, address + len)`: joined into
+    /// [`Deferred::gpu_writes`], kept in order with gaps between ranges
+    /// that do not touch. Ported from skuza-oss/vodka v0.7.3 (8ae22b02f1).
+    fn note_gpu_write(&mut self, address: usize, len: usize) {
+        let end = address.saturating_add(len);
+        if address >= end {
+            return;
+        }
+        let ranges = &mut self.gpu_writes;
+        let first = ranges.partition_point(|&(_, b)| b < address);
+        let after = first + ranges[first..].partition_point(|&(a, _)| a <= end);
+        if first == after {
+            ranges.insert(first, (address, end));
+        } else {
+            ranges[first] = (address.min(ranges[first].0), end.max(ranges[after - 1].1));
+            ranges.drain(first + 1..after);
+        }
+    }
+
+    /// The span [`Deferred::gpu_writes`] covers: its first range's start
+    /// and its last range's end, `(0, 0)` with none.
+    fn gpu_writes_span(&self) -> (usize, usize) {
+        match (self.gpu_writes.first(), self.gpu_writes.last()) {
+            (Some(&(from, _)), Some(&(_, to))) => (from, to),
+            _ => (0, 0),
+        }
+    }
 }
 
 impl Deferred {
@@ -5232,6 +5277,7 @@ impl Deferred {
             held,
             refreshed,
             gpu_written,
+            gpu_writes,
             spans,
             textures,
             writes,
@@ -5261,6 +5307,7 @@ impl Deferred {
         held.reuse();
         refreshed.reuse();
         gpu_written.reuse();
+        gpu_writes.reuse();
         spans.reuse();
         textures.reuse();
         writes.reuse();
@@ -5380,6 +5427,36 @@ pub(crate) fn copy_keeps_refreshes() -> bool {
         }
         on
     })
+}
+
+/// Whether constant views over bytes a shader recorded before them in the
+/// same list writes are read from the card ([`HostList::defers_gpu_write`]):
+/// a table's view, a promoted or plain root view, and a standing table list
+/// whose filled constant views such a write covers, built again
+/// (`crate::draw`). On unless `LARP_GPU_WRITE_CONSTANTS=0`, for the A/B:
+/// off, such views are filled from title memory at submission and kept,
+/// as before 59d69cb.
+pub(crate) fn gpu_write_constants() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_GPU_WRITE_CONSTANTS").unwrap_or(true);
+        if !on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "constant views over bytes a shader of the same list wrote are filled from title memory at \
+                 submission (LARP_GPU_WRITE_CONSTANTS=0)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `[from, to)` may touch a range of a sorted list that `span`
+/// bounds (its first range's start and its last range's end; `(0, 0)`:
+/// none): false only where it cannot ([`HostList::defers_gpu_write`]'s
+/// answer without the lock).
+fn gpu_writes_may_touch(span: (usize, usize), from: usize, to: usize) -> bool {
+    from < to && from < span.1 && span.0 < to
 }
 
 /// The bytes of a refresh key's length (`Deferred::refreshed`: an exact
@@ -5505,6 +5582,68 @@ mod gpu_written_tests {
         // Over the declaration.
         assert_eq!(d.copy_over(0x1088, 0x1089), CopyTouch::Some);
         assert!(d.gpu_written.declare(1, 0x1080, 0x10), "ended");
+    }
+
+    /// The shader writes a list holds (`Deferred::gpu_writes`): joined in
+    /// order where they overlap or touch, gaps kept, empty ranges and an
+    /// end past the address space taken as they come, all gone at the
+    /// list's clear; and no title copy ends them. As skuza-oss/vodka
+    /// v0.7.3's `deferred_gpu_write_ranges_preserve_gaps_and_reset`
+    /// (8ae22b02f1).
+    #[test]
+    fn gpu_write_ranges_keep_gaps_and_go_at_clear() {
+        use super::{touches, Deferred};
+        let mut d = Deferred::default();
+        for (address, len) in [(40, 8), (12, 4), (8, 4), (10, 2), (24, 0), (32, 12)] {
+            d.note_gpu_write(address, len);
+        }
+        assert_eq!(d.gpu_writes, [(8, 16), (32, 48)]);
+        assert!(!touches(&d.gpu_writes, 16, 32), "the gap");
+        assert!(!touches(&d.gpu_writes, 12, 12), "no bytes");
+        assert!(touches(&d.gpu_writes, 15, 32));
+        assert!(touches(&d.gpu_writes, 16, 33));
+        // A title copy over them ends the declarations, not the writes.
+        let _ = d.copy_over(0, 64);
+        assert_eq!(d.gpu_writes, [(8, 16), (32, 48)]);
+        d.note_gpu_write(14, 20);
+        d.note_gpu_write(usize::MAX - 8, 16);
+        assert_eq!(d.gpu_writes, [(8, 48), (usize::MAX - 8, usize::MAX)]);
+        d.clear();
+        assert!(d.gpu_writes.is_empty());
+    }
+
+    /// The span a list's shader writes cover (`Deferred::gpu_writes_span`)
+    /// and the answer without the lock it gives (`gpu_writes_may_touch`):
+    /// never "no" for a range the writes touch, "no" past either end and
+    /// with none, the gaps left to the ranges themselves.
+    #[test]
+    fn gpu_write_span_never_hides_a_touch() {
+        use super::{gpu_writes_may_touch, touches, Deferred};
+        let mut d = Deferred::default();
+        assert_eq!(d.gpu_writes_span(), (0, 0));
+        assert!(!gpu_writes_may_touch(d.gpu_writes_span(), 0, usize::MAX), "none");
+        for (address, len) in [(0x1000, 0x40), (0x3000, 0x100), (0x2000, 0x10)] {
+            d.note_gpu_write(address, len);
+        }
+        let span = d.gpu_writes_span();
+        assert_eq!(span, (0x1000, 0x3100));
+        let mut touched = 0;
+        for from in (0xf00..0x3200).step_by(0x8) {
+            for len in [0, 1, 0x10, 0x100, 0x1000] {
+                if touches(&d.gpu_writes, from, from + len) {
+                    touched += 1;
+                    assert!(gpu_writes_may_touch(span, from, from + len), "{from:#x}+{len:#x}");
+                }
+            }
+        }
+        assert!(touched > 100);
+        assert!(!gpu_writes_may_touch(span, 0xf00, 0x1000), "ends at the start");
+        assert!(!gpu_writes_may_touch(span, 0x3100, 0x3200), "starts at the end");
+        assert!(!gpu_writes_may_touch(span, 0x1010, 0x1010), "no bytes");
+        assert!(gpu_writes_may_touch(span, 0x1100, 0x1200), "a gap: the ranges answer");
+        assert!(!touches(&d.gpu_writes, 0x1100, 0x1200));
+        d.clear();
+        assert_eq!(d.gpu_writes_span(), (0, 0));
     }
 }
 
@@ -6716,6 +6855,20 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 /// memory.
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+/// Since the last frame-rate line: constant views (a table's, promoted to
+/// a root view, or a root view, `crate::draw`) over bytes a shader recorded
+/// before them in the same list writes ([`HostList::defers_gpu_write`]),
+/// which a fill at submission would read from before the write: tables'
+/// and promoted views copied on the card instead; kept promoted answers
+/// (fills) let go for such a write since; filled anyway for want of room
+/// in the list's constants buffer, as before (vodka fails the bind there);
+/// tables' views on 256 bytes of their host buffer with its room, read
+/// there (no copy); standing table lists built again for such a write over
+/// a constant view of theirs filled before it; root views copied on the
+/// card instead.
+pub(crate) static GPU_WRITTEN_CONSTANTS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Whether a title buffer copy (`Step::Copy`) whose source bytes a
 /// flight's shaders write is done on the card in queue order instead of
@@ -8141,6 +8294,14 @@ fn late_line(frames: f64) {
              legacy barrier calls and ends an open render pass)",
             c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
         );
+        let g: Vec<f64> = GPU_WRITTEN_CONSTANTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::debug!(
+            "  constant views over bytes a shader of the same list wrote before them, a frame: {:.1} copied on the \
+             card instead of filled, {:.1} kept promoted fills let go, {:.1} filled anyway (no room on the card), \
+             {:.1} tables' views read where they are (on 256 bytes), {:.1} standing table lists built again (a \
+             write over a filled view), {:.1} root views copied on the card",
+            g[0], g[1], g[2], g[3], g[4], g[5],
+        );
         let w: Vec<f64> = WIDE_REFRESH.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         let lw: Vec<f64> = crate::watch::LOCK_WAITS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         tracing::debug!(
@@ -8665,6 +8826,9 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                gpu_writes_from: std::sync::atomic::AtomicUsize::new(0),
+                gpu_writes_to: std::sync::atomic::AtomicUsize::new(0),
+                gpu_writes_noted: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 marks: std::sync::atomic::AtomicU32::new(marks),
                 marks_turns: std::sync::atomic::AtomicU32::new(0),
@@ -13190,6 +13354,8 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.clear();
+            self.gpu_writes_from.store(0, Ordering::Relaxed);
+            self.gpu_writes_to.store(0, Ordering::Relaxed);
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
@@ -14127,7 +14293,39 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::GpuWrite(shadow.clone(), address, len));
+            deferred.note_gpu_write(address, len);
+            let (from, to) = deferred.gpu_writes_span();
+            self.gpu_writes_from.store(from, Ordering::Relaxed);
+            self.gpu_writes_to.store(to, Ordering::Relaxed);
+            self.gpu_writes_noted.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Whether shaders recorded in this list before now write some of
+    /// `[address, address + len)` ([`Deferred::gpu_writes`]). A fill of
+    /// those bytes (`Step::Fill`, at submission) would read them from
+    /// before the writes the bind comes after: such a view's bytes are
+    /// copied on the card where the list stands instead
+    /// ([`HostList::card_constants`]). A write recorded after the bind
+    /// does not matter to it: the fill holds the bytes from before, as the
+    /// bind should. From skuza-oss/vodka v0.7.3 (8ae22b02f1,
+    /// `defers_gpu_write`). Without the lock for a range outside the span
+    /// the writes cover (none in most lists); never with
+    /// `LARP_GPU_WRITE_CONSTANTS=0` ([`gpu_write_constants`]).
+    pub(crate) fn defers_gpu_write(&self, address: usize, len: usize) -> bool {
+        let end = address.saturating_add(len);
+        let span = (self.gpu_writes_from.load(Ordering::Relaxed), self.gpu_writes_to.load(Ordering::Relaxed));
+        if !gpu_writes_may_touch(span, address, end) || !gpu_write_constants() {
+            return false;
+        }
+        touches(&self.deferred().gpu_writes, address, end)
+    }
+
+    /// How many shader-write ranges the list has noted since it was made
+    /// (never reset; [`HostList::defer_gpu_write`]). An answer resting on
+    /// [`HostList::defers_gpu_write`] stands while this has not moved.
+    pub(crate) fn gpu_writes_noted(&self) -> u64 {
+        self.gpu_writes_noted.load(Ordering::Relaxed)
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -15178,6 +15376,21 @@ impl Batch {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_inner(dst, src, len, title_dst, false);
+}
+
+/// [`copy_mapped`] from title memory into a host copy while the caller
+/// holds a guard proving the source range is not GPU-owned
+/// (`crate::regions::guard_not_taken`): the taken check, which would ask
+/// the same lock again, is passed over. The guard must outlive this call.
+/// Port of larpcity/larp#6706 (vanya890, from #392 by Lakanya), GPL-3.0.
+#[track_caller]
+pub(crate) fn copy_mapped_unowned(dst: *mut u8, src: *const u8, len: usize) {
+    copy_mapped_inner(dst, src, len, false, true);
+}
+
+#[track_caller]
+fn copy_mapped_inner(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, source_is_unowned: bool) {
     let _zone = larp_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
@@ -15192,7 +15405,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
     // are not the GPU's; counted by reader.
-    if crate::regions::touches_taken(src as usize, len) {
+    if !source_is_unowned && crate::regions::touches_taken(src as usize, len) {
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
     if len == 0 {

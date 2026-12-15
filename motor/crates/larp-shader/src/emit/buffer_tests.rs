@@ -205,6 +205,17 @@ pub(super) mod gpu {
     }
 
     fn build_cs_full(body: &[u32], heap: bool, extra_uav: Option<u32>, check: impl FnOnce(&lower::Lowered)) -> HostShader {
+        build_cs_used(body, heap, extra_uav.map(|table_offset_dwords| (ResourceType::Uav, table_offset_dwords)), check)
+    }
+
+    /// [`build_cs_full`] with one more table entry of `kind` at that table
+    /// dword (the first one's otherwise).
+    fn build_cs_used(
+        body: &[u32],
+        heap: bool,
+        extra: Option<(ResourceType, u32)>,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
@@ -251,8 +262,8 @@ pub(super) mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+        if let Some((kind, table_offset_dwords)) = extra {
+            native.used.push(UsedResource { kind, table_offset_dwords, ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -300,6 +311,7 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            promoted_cbvs: l.promoted_cbvs,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -343,6 +355,43 @@ pub(super) mod gpu {
                 );
             });
         }
+    }
+
+    /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_off` (soffset = null).
+    const fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25 | (byte_off & 0x1F_FFFF)]
+    }
+
+    /// SMEM `s_buffer_load_dword s<dst>, s[base:base+3], byte_off` (soffset = null).
+    const fn s_buffer_load_dword(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25 | (byte_off & 0x1F_FFFF)]
+    }
+
+    /// `LARP_PROMOTE_TABLE_CBV` (Muse's planner, `lower::plan_promoted_cbvs`):
+    /// a constant view read only as constants from a fixed table place is
+    /// promoted to `b128` and read through it (the DXIL validated where
+    /// `dxil.dll` is); with no promotion allowed it is read through the
+    /// table's list, as before.
+    #[test]
+    fn a_static_table_constant_view_is_promoted_to_its_own_root_cbv() {
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        // The constant view at table dword 8; its dword 4 (byte 16) into v0.
+        let mut body = s_load_dwordx4_off(12, 4, 8 * 4).to_vec();
+        body.extend(s_buffer_load_dword(16, 12, 16));
+        body.push(vop1(0x001, 0, sgpr(16)));
+        let base = super::super::PROMOTED_CBV_BASE;
+        let promoted = build_cs_used(&body, false, Some((ResourceType::Cbv, 8)), |l| {
+            assert_eq!(l.promoted_cbvs, [(base, 1, 8)], "promoted: (register, table, dword)");
+        });
+        assert!(promoted.root_cbvs.contains(&base));
+        assert!(promoted.constant_reads.iter().any(|r| (r.0, r.1, r.2) == (1, 8, 20)), "{:?}", promoted.constant_reads);
+        let plain = super::super::with_promotion_limit(0, || {
+            build_cs_used(&body, false, Some((ResourceType::Cbv, 8)), |l| assert!(l.promoted_cbvs.is_empty()))
+        });
+        assert!(!plain.root_cbvs.contains(&base));
+        assert!(plain.root_dwords() < promoted.root_dwords() + 2, "a promotion costs two dwords at most");
     }
 
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {

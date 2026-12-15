@@ -90,6 +90,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::promoted_cbvs`].
+    pub promoted_cbvs: Vec<(u8, u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -411,6 +413,11 @@ struct Lower<'a> {
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
+    /// The promoted table constant views (`LARP_PROMOTE_TABLE_CBV`):
+    /// table place (root parameter, dword) to its register
+    /// `b<PROMOTED_CBV_BASE + k>`, planned before the code is lowered
+    /// ([`Self::plan_promoted_cbvs`]). Empty with the switch off.
+    promoted_cbvs: std::collections::BTreeMap<(u8, u32), u8>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -2627,6 +2634,83 @@ fn user_zero_for(on: bool, stage: HwStage) -> bool {
     on && stage != HwStage::Cs
 }
 
+/// `LARP_PROMOTE_TABLE_CBV`: a table constant view the program reads
+/// only from a fixed place, as constants, is promoted to a root CBV of
+/// its own (`b<PROMOTED_CBV_BASE + k>`, [`super::HostShader::promoted_cbvs`])
+/// and read through the constant cache instead of the table's list.
+/// On by default since 15/12 (Muse's A/B of 14/12 in one session, 4K,
+/// ray tracing, DLSS Quality, FG 2x: 39.3 ms off, 37.3 and 37.3 ms on);
+/// `0` (or `off`, `false`, `no`) turns it off. One of
+/// [`crate::SWITCHES`], so the shader cache keys on it. After
+/// skuza-oss/vodka v0.7.2 (60e4ffd2, Whiskey promoted bindings,
+/// GPL-3.0), where it is on by default as `LARP_PROMOTE_CBVS`.
+pub fn promote_table_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| promote_table_cbv_from(std::env::var("LARP_PROMOTE_TABLE_CBV").ok().as_deref()))
+}
+
+/// [`promote_table_cbv`] for a value of `LARP_PROMOTE_TABLE_CBV`: on
+/// unless it is one of the switch words for off.
+fn promote_table_cbv_from(v: Option<&str>) -> bool {
+    !matches!(v.map(str::trim), Some("0" | "off" | "false" | "no"))
+}
+
+thread_local! {
+    /// See [`with_promotion_limit`].
+    static PROMOTE_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Runs `f` with at most `most` table constant views promoted per
+/// program ([`Lower::plan_promoted_cbvs`]; 0: none, the translation as
+/// with `LARP_PROMOTE_TABLE_CBV=0`). Within another limit, the smaller
+/// one stands. For a stage whose root signature would not hold its
+/// promotions ([`super::emit_program`]) and for a pipeline whose stages
+/// together would not (`larp-gpu`'s host pipeline).
+pub fn with_promotion_limit<R>(most: usize, f: impl FnOnce() -> R) -> R {
+    let most = most.min(PROMOTE_MOST.with(std::cell::Cell::get));
+    crate::with_translation_setting(&PROMOTE_MOST, most, f)
+}
+
+/// The root signature dwords a stage of this kind may take with its
+/// promoted table constant views ([`Lower::plan_promoted_cbvs`]), and how
+/// many it may promote at most: a compute stage has the 64 dwords to
+/// itself (4 kept back), a vertex or mesh stage and a pixel stage share
+/// them, 28 and 36. `None`: a stage that promotes none.
+pub(super) fn promotion_room(stage: HwStage) -> Option<(usize, u32)> {
+    match stage {
+        HwStage::Cs => Some((14, 60)),
+        HwStage::Ps => Some((8, 36)),
+        HwStage::Vs | HwStage::Ms => Some((3, 28)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod promote_table_cbv_tests {
+    #[test]
+    fn on_unless_turned_off() {
+        for v in [None, Some("1"), Some("on"), Some(" yes "), Some("")] {
+            assert!(super::promote_table_cbv_from(v), "{v:?}");
+        }
+        for v in [Some("0"), Some(" 0 "), Some("off"), Some("false"), Some("no")] {
+            assert!(!super::promote_table_cbv_from(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_limit_within_a_limit_keeps_the_smaller() {
+        let most = || super::PROMOTE_MOST.with(std::cell::Cell::get);
+        assert_eq!(most(), usize::MAX);
+        super::with_promotion_limit(3, || {
+            assert_eq!(most(), 3);
+            super::with_promotion_limit(5, || assert_eq!(most(), 3));
+            super::with_promotion_limit(0, || assert_eq!(most(), 0));
+            assert_eq!(most(), 3);
+        });
+        assert_eq!(most(), usize::MAX);
+    }
+}
+
 #[cfg(test)]
 mod user_zero_tests {
     use super::super::container::SigElement;
@@ -3678,6 +3762,7 @@ impl<'a> Lower<'a> {
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
+            promoted_cbvs: Default::default(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -4375,6 +4460,7 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
+        self.promoted_cbvs = self.plan_promoted_cbvs();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -4549,7 +4635,7 @@ impl<'a> Lower<'a> {
                 >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
@@ -4573,7 +4659,7 @@ impl<'a> Lower<'a> {
             user_rows,
             wave_size,
             cmp_samplers,
-            root_cbvs,
+            root_cbvs: root_cbvs.clone(),
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
@@ -4581,6 +4667,12 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            promoted_cbvs: self
+                .promoted_cbvs
+                .iter()
+                .filter(|&(_, &reg)| root_cbvs.contains(&reg))
+                .map(|(&(slot, dword), &reg)| (reg, slot, dword))
+                .collect(),
             dxil,
             user_data,
             samplers: self.samplers,
@@ -9730,6 +9822,45 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A promoted table constant view (`LARP_PROMOTE_TABLE_CBV`):
+        // its own root CBV, read through the constant cache as a root
+        // view is below.
+        if let Some(reg) = self.promoted_cbv_reg(src) {
+            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            let h = self.s.root_cbv_handle(reg);
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = base + 4 * k;
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let ri = self.s.m.i32(byte >> 4);
+                                let r = self.s.op(
+                                    c,
+                                    "cbufferLoadLegacy.i32",
+                                    Attr::ReadOnly,
+                                    self.s.t.cbuf_ret,
+                                    59,
+                                    &[h, ri],
+                                );
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        self.s.m.extract(c, row, (byte >> 2) & 3)
+                    }
+                    None => {
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, addr, off);
+                        self.cbuffer_dword(h, a)
+                    }
+                };
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
@@ -10816,6 +10947,125 @@ impl<'a> Lower<'a> {
         } else {
             leaves.iter().any(tabled)
         }
+    }
+
+    /// The table constant views to promote to root CBVs
+    /// ([`super::HostShader::promoted_cbvs`], `LARP_PROMOTE_TABLE_CBV`):
+    /// table place to register, planned before the code is lowered.
+    /// A place qualifies only when every use of it in the program is a
+    /// constant read from that fixed place (`s_buffer_load_dword*` or an
+    /// untyped `buffer_load_dword*` of a used-resource entry of kind
+    /// Cbv, outside a waterfall loop); any other use, a descriptor
+    /// chosen by control flow, or the program picking from that table
+    /// at run time bans the place, as in [`Self::places_read_as_halves`].
+    /// The most-read places win, up to the stage's count and the root
+    /// signature room left by an estimate of its fixed dwords (user
+    /// data, the title's root descriptors, the host's own slots): a
+    /// promoted CBV costs two. The estimate can fall short (the host's
+    /// user-data words come after the layout's, and its own slots can be
+    /// more than five): the stage's real cost is checked once it is
+    /// lowered, and it is lowered again with fewer promotions where it
+    /// does not fit ([`super::emit_program`], [`with_promotion_limit`]).
+    /// After skuza-oss/vodka v0.7.2 (60e4ffd2,
+    /// Whiskey promoted bindings, GPL-3.0), whose planner weighs loop
+    /// depth and lets every binding kind compete; here only the static
+    /// constant views compete, by reads.
+    fn plan_promoted_cbvs(&self) -> std::collections::BTreeMap<(u8, u32), u8> {
+        let mut plan = std::collections::BTreeMap::new();
+        if !promote_table_cbv() {
+            return plan;
+        }
+        let Some((most, cap)) = promotion_room(self.x.native.stage) else {
+            return plan;
+        };
+        let most = most.min(PROMOTE_MOST.with(std::cell::Cell::get));
+        let user = self
+            .x
+            .native
+            .layout
+            .iter()
+            .map(|rp| u32::from(rp.user_data) + rp.sgprs)
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(4);
+        let roots = self
+            .x
+            .native
+            .layout
+            .iter()
+            .filter(|rp| rp.root == RootType::Descriptor)
+            .count() as u32;
+        let fixed = user + 2 * roots + 5;
+        let room = cap.saturating_sub(fixed) / 2;
+        let take = most.min(room as usize);
+        if take == 0 {
+            return plan;
+        }
+        let mut uses: std::collections::BTreeMap<(u8, u32), u32> = Default::default();
+        let mut banned = std::collections::BTreeSet::new();
+        let mut picked = HashSet::new();
+        for d in &self.x.res.descriptors {
+            if d.role == Role::Sampler {
+                continue;
+            }
+            let inst = self
+                .x
+                .p
+                .blocks
+                .get(d.site.0)
+                .and_then(|b| b.insts.get(d.site.1));
+            let reads_constants = inst.is_some_and(|i| {
+                let name = i.name();
+                name.starts_with("s_buffer_load_dword") || name.starts_with("buffer_load_dword")
+            });
+            for leaf in d.source.leaves() {
+                let Source::Loaded { load, .. } = leaf else {
+                    continue;
+                };
+                let Some(a) = self.scalar.get(load) else {
+                    continue;
+                };
+                if a.dynamic.is_some() {
+                    if let Some(rp) = self.x.native.layout.get(a.param)
+                        && rp.root == RootType::Table
+                    {
+                        picked.insert(rp.slot);
+                    }
+                    continue;
+                }
+                let Some(place) = self.table_place(leaf) else {
+                    continue;
+                };
+                let good = matches!(d.source, Source::Loaded { .. })
+                    && place.1 % 8 == 0
+                    && reads_constants
+                    && !self.x.res.waterfall.loads.contains(load)
+                    && self
+                        .used_kind(leaf)
+                        .is_some_and(|u| u.kind == ResourceType::Cbv);
+                if good {
+                    *uses.entry(place).or_default() += 1;
+                } else {
+                    banned.insert(place);
+                }
+            }
+        }
+        let mut ranked: Vec<((u8, u32), u32)> = uses
+            .into_iter()
+            .filter(|(place, _)| !banned.contains(place) && !picked.contains(&place.0))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (k, (place, _)) in ranked.into_iter().take(take).enumerate() {
+            plan.insert(place, super::shader::PROMOTED_CBV_BASE + k as u8);
+        }
+        plan
+    }
+
+    /// The register of the promoted root CBV `src` reads, when `src` is
+    /// a table constant view at a place [`Self::plan_promoted_cbvs`]
+    /// promoted.
+    fn promoted_cbv_reg(&self, src: &Source) -> Option<u8> {
+        self.promoted_cbvs.get(&self.table_place(src)?).copied()
     }
 
     /// The constants of the constant view `src` names in a descriptor
@@ -15583,14 +15833,21 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             // A table's constant view: its bytes where they lie
-            // ([`Self::table_constants`]).
-            let placed = self.table_constants(src)?;
-            if placed.is_some() {
+            // ([`Self::table_constants`]), or its own root CBV when
+            // promoted (`LARP_PROMOTE_TABLE_CBV`).
+            let promoted = self.promoted_cbv_reg(src);
+            let placed = if promoted.is_some() {
+                None
+            } else {
+                self.table_constants(src)?
+            };
+            if placed.is_some() || promoted.is_some() {
                 self.note_constants(src, None);
             }
-            let h = match placed {
-                Some((h, _)) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
+            let h = match (promoted, placed) {
+                (Some(reg), _) => self.s.root_cbv_handle(reg),
+                (None, Some((h, _))) => h,
+                (None, None) => self.handle(site, src, false, (13, 0x1_0000))?,
             };
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);

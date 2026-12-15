@@ -395,8 +395,11 @@ pub fn target_status() -> String {
 
 /// Asks for a generator (1 DLSS, 2 FSR; `None`: the default, DLSS where it
 /// can generate, else FSR), from any thread at any time; taken at the
-/// title's next present.
+/// title's next present. FAVELA (14/12): 3 is Intel XeSS Frame Generation,
+/// a backend of its own taken at the start (`crate::xefg::ask_generator`):
+/// until Intel's swap chain presents, ours runs as with the default.
 pub fn ask_generator(which: Option<u32>) {
+    crate::xefg::ask_generator(which == Some(XESS_GENERATOR));
     ASKED_GENERATOR.store(
         match which {
             Some(n @ (1 | 2)) => n,
@@ -405,6 +408,10 @@ pub fn ask_generator(which: Option<u32>) {
         Relaxed,
     );
 }
+
+/// FAVELA (14/12): the generator number of Intel XeSS Frame Generation
+/// (`frame_generator = xess`).
+pub const XESS_GENERATOR: u32 = 3;
 
 /// FAVELA: the generator [`ask_generator`] named, if it named one (for
 /// `crate::slfg`'s status: FSR's does not run with Streamline).
@@ -430,6 +437,11 @@ pub fn status() -> String {
     // FAVELA (14/12): XeSS-FG's swap chain, while it presents (`crate::xefg`).
     if let Some(said) = crate::xefg::status() {
         return said;
+    }
+    // FAVELA (14/12): the generator XeSS without Intel's swap chain in this
+    // run: why, or that it comes at the next start.
+    if crate::xefg::generator_xess() {
+        return crate::xefg::generator_status();
     }
     let (generator, most) = match offered() {
         Ok(found) => found,

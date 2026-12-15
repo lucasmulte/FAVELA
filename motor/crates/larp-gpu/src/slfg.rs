@@ -255,7 +255,7 @@ pub fn backend_status() -> String {
             _ => String::new(),
         };
     }
-    let asked = ASK_BACKEND.load(Acquire) || DEFAULTED.load(Acquire);
+    let asked = beside_xess(ASK_BACKEND.load(Acquire), crate::xefg::backend_asked()) || DEFAULTED.load(Acquire);
     match DECIDED.get() {
         Some(&run) if run != asked => larp_core::i18n::text("status.taken_next_start").to_owned(),
         Some(&true) => match WHY_NOT.get() {
@@ -272,7 +272,10 @@ pub fn backend_status() -> String {
 pub fn backend_streamline() -> bool {
     *DECIDED.get_or_init(|| {
         let env = backend_word(std::env::var_os("LARP_FG_BACKEND").as_deref());
-        let asked = ASK_BACKEND.load(Acquire);
+        // FAVELA (14/12): XeSS-FG asked for (its backend, or the generator
+        // XeSS, a file edited by hand with both lines apart): Streamline
+        // stays out, one path only.
+        let asked = beside_xess(ASK_BACKEND.load(Acquire), crate::xefg::backend_asked());
         let on = chosen(env, asked);
         // FAVELA: `LARP_SL_DEFAULT=1` (not the default yet): Streamline on
         // NVIDIA where its files are there and the variable named none (the
@@ -298,6 +301,12 @@ pub fn backend_streamline() -> bool {
         }
         on
     })
+}
+
+/// FAVELA (14/12): the settings' Streamline (`asked`) counts only while
+/// XeSS-FG is not asked for (`xess`): Intel's swap chain is then the run's.
+fn beside_xess(asked: bool, xess: bool) -> bool {
+    asked && !xess
 }
 
 /// The backend: the variable's when it names one, else the settings'.
@@ -2209,6 +2218,17 @@ mod tests {
         assert!(chosen(None, true), "the settings file's streamline");
         assert!(chosen(Some(true), false), "LARP_FG_BACKEND=streamline");
         assert!(!chosen(Some(false), true), "LARP_FG_BACKEND=ngx over the file");
+    }
+
+    /// FAVELA (14/12): `frame_generator = xess` beside
+    /// `frame_generation_backend = streamline` (edited by hand): XeSS-FG
+    /// only, Streamline stays out; the variable still wins.
+    #[test]
+    fn streamline_stays_out_while_xess_fg_is_asked() {
+        assert!(!chosen(None, beside_xess(true, true)), "both lines: XeSS-FG only");
+        assert!(chosen(None, beside_xess(true, false)), "streamline alone");
+        assert!(!chosen(None, beside_xess(false, true)));
+        assert!(chosen(Some(true), beside_xess(false, true)), "LARP_FG_BACKEND=streamline wins");
     }
 
     /// Nothing of Streamline in a run that did not choose it.

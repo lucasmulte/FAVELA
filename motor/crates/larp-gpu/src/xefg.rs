@@ -38,6 +38,12 @@
 //! (4x) on Intel's. Never more: Intel's licence forbids changing the
 //! library's operation, and nothing here asks past what it says.
 //!
+//! Xe Low Latency's low latency mode follows the settings' `xell` (on by
+//! default, [`ask_xell`]) while Intel's swap chain generates nothing, and
+//! stays on while it generates whatever is asked: Intel's library generates
+//! only with it ([`low_latency`]). `frame_generator = xess` asks for this
+//! backend as `frame_generation_backend = xess` does ([`ask_generator`]).
+//!
 //! While its swap chain presents, nothing else generates or paces: the
 //! layer's own frame generation (DLSS's and FSR's on our pacer,
 //! [`crate::dlssfg`]) does not present, Streamline is not loaded, the swap
@@ -225,6 +231,12 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 static DECIDED: OnceLock<bool> = OnceLock::new();
 /// Why this run asked for XeSS-FG and has it not (for the menu).
 static WHY_NOT: OnceLock<String> = OnceLock::new();
+/// FAVELA (14/12): the settings' frame generator is XeSS
+/// (`frame_generator = xess`), given with it ([`ask_generator`]).
+static GENERATOR: AtomicBool = AtomicBool::new(false);
+/// FAVELA (14/12): the settings' `xell` (on unless asked off), given with it
+/// ([`ask_xell`]).
+static XELL_ASKED: AtomicBool = AtomicBool::new(true);
 
 /// Asks for XeSS-FG (true) or not, from the settings
 /// (`frame_generation_backend`); taken when the swap chain is first made,
@@ -245,11 +257,41 @@ pub fn backend_word(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     }
 }
 
+/// FAVELA (14/12): the settings' frame generator is XeSS (true) or not;
+/// it asks for this backend as the backend's own line does, taken when the
+/// swap chain is first made, later at the next start.
+pub fn ask_generator(xess: bool) {
+    GENERATOR.store(xess, Release);
+}
+
 /// Whether XeSS-FG is the backend asked for (the variable's word where it
-/// names one, else the settings'): `crate::slfg` gives way to it (its
-/// default does not come in then).
+/// names one, else the settings': the backend `xess`, or the generator
+/// XeSS): `crate::slfg` gives way to it (its default does not come in then).
 pub(crate) fn backend_asked() -> bool {
-    backend_word(std::env::var_os("LARP_FG_BACKEND").as_deref()).unwrap_or(ASKED.load(Acquire))
+    asked_of(backend_word(std::env::var_os("LARP_FG_BACKEND").as_deref()), ASKED.load(Acquire), GENERATOR.load(Acquire))
+}
+
+/// FAVELA (14/12): whether the settings' frame generator is XeSS.
+pub(crate) fn generator_xess() -> bool {
+    GENERATOR.load(Acquire)
+}
+
+fn asked_of(variable: Option<bool>, backend: bool, generator: bool) -> bool {
+    variable.unwrap_or(backend || generator)
+}
+
+/// FAVELA (14/12): asks for Xe Low Latency's low latency mode on (true, the
+/// default) or off, from the settings (`xell`), at any time: taken at the
+/// next frame Intel's swap chain presents ([`low_latency`]).
+pub fn ask_xell(on: bool) {
+    XELL_ASKED.store(on, Release);
+}
+
+/// The low latency mode XeLL is given: the one asked for, but on while
+/// XeSS-FG generates (`generating`, frames asked for): Intel's library
+/// generates only with it.
+pub(crate) fn low_latency(asked: bool, generating: bool) -> bool {
+    asked || generating
 }
 
 /// Whether XeSS-FG is this run's backend: decided at the first call (the
@@ -416,6 +458,8 @@ struct Running {
     interpolated: u32,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// FAVELA (14/12): the low latency mode last given to XeLL.
+    low_latency: bool,
     meter: Meter,
 }
 
@@ -540,9 +584,11 @@ pub(crate) fn swap_chain(
     if code != SUCCESS || xell.is_null() {
         return refused(format!("XeLL could not be made ({code}); XeSS-FG needs it"));
     }
-    // SAFETY: a made XeLL context. Low latency on (bit 0): frame generation
-    // is off while XeLL is not (`xess_fg_developer_guide`).
-    unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
+    let low = low_latency(XELL_ASKED.load(Acquire), crate::dlssfg::xefg_count() > 0);
+    // SAFETY: a made XeLL context. Low latency on (bit 0) unless asked off
+    // with nothing generated: frame generation is off while XeLL is not
+    // (`xess_fg_developer_guide`).
+    unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: u32::from(low) }) };
     let mut fg = null_mut();
     // SAFETY: as above.
     let code = unsafe { (api.create)(device.as_raw(), &mut fg) };
@@ -618,7 +664,10 @@ pub(crate) fn swap_chain(
          Streamline, our own frame generation and the present queue stay off)",
         most + 1
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, interpolated: 0, slept: None, meter: Meter::new() });
+    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, interpolated: 0, slept: None, low_latency: low, meter: Meter::new() });
+    if !low {
+        tracing::info!(target: "larp_gpu::host", "XeLL: low latency off (xell = off, nothing generated)");
+    }
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -659,6 +708,14 @@ pub(crate) fn tag(
     let r = running.as_mut()?;
     let api = api()?;
     let id = r.id;
+    let count = interpolations(crate::dlssfg::xefg_count(), MOST.load(Relaxed));
+    let low = low_latency(XELL_ASKED.load(Acquire), count > 0);
+    if !low {
+        // Generation off before XeLL's low latency mode goes off: frame
+        // generation is never on while XeLL is not (`xess_fg_developer_guide`).
+        set_enabled(api, r, false);
+    }
+    set_low_latency(api, r, low);
     sleep(api, r);
     // SAFETY: a live XeLL context; markers of the frame's id.
     unsafe {
@@ -666,7 +723,6 @@ pub(crate) fn tag(
             (api.xell_marker)(r.xell, id, marker);
         }
     }
-    let count = interpolations(crate::dlssfg::xefg_count(), MOST.load(Relaxed));
     if count == 0 {
         // Off: the frame's inputs are taken all the same (the next frame
         // has no earlier camera), nothing generated.
@@ -771,6 +827,23 @@ fn sleep(api: &Api, r: &mut Running) {
         r.meter.sleep_ms += f64::from(ms);
         r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
         r.slept = Some(r.id);
+    }
+}
+
+/// FAVELA (14/12): XeLL's low latency mode `on` or off where it is not so
+/// yet, said under the host's target.
+fn set_low_latency(api: &Api, r: &mut Running, on: bool) {
+    if r.low_latency != on {
+        // SAFETY: a live XeLL context.
+        let code = unsafe { (api.xell_sleep_mode)(r.xell, &SleepParams { minimum_interval_us: 0, bits: u32::from(on) }) };
+        tracing::info!(
+            target: "larp_gpu::host",
+            code,
+            "XeLL: low latency {} ({})",
+            if on { "on" } else { "off" },
+            if on && !XELL_ASKED.load(Acquire) { "xell = off, but XeSS-FG generates: Intel's library generates only with it" } else { "xell" }
+        );
+        r.low_latency = on;
     }
 }
 
@@ -889,6 +962,41 @@ pub fn backend_status() -> Option<String> {
     }
 }
 
+/// FAVELA (14/12): for the settings menu, how XeLL stands: that it runs
+/// only with XeSS-FG (not in this run), that it stays on while XeSS-FG
+/// generates though asked off; empty when it is as asked.
+pub fn xell_status() -> String {
+    let asked = XELL_ASKED.load(Acquire);
+    if !live() {
+        return xell_status_off(backend_asked(), DECIDED.get().copied(), WHY_NOT.get().map(String::as_str));
+    }
+    let generating = interpolations(crate::dlssfg::xefg_count(), MOST.load(Relaxed)) > 0;
+    if !asked && generating { larp_core::i18n::text("status.xell_kept_for_fg").to_owned() } else { String::new() }
+}
+
+/// XeLL's status while Intel's swap chain does not present: asked and not
+/// decided so (`decided`, this run's backend) comes at the next start; asked,
+/// decided and refused says why (`why`), as the frame generation's status
+/// does; not asked, that it runs only with XeSS-FG.
+fn xell_status_off(asked: bool, decided: Option<bool>, why: Option<&str>) -> String {
+    match (asked, decided, why) {
+        (true, Some(true), Some(why)) => larp_core::i18n::format("status.xefg_not_in", &[&why]),
+        (true, Some(true), None) => larp_core::i18n::text("status.sl_not_in_log").to_owned(),
+        (true, _, _) => larp_core::i18n::text("status.taken_next_start").to_owned(),
+        _ => larp_core::i18n::text("status.xell_needs_xefg").to_owned(),
+    }
+}
+
+/// FAVELA (14/12): for the frame generation's status in the menu with the
+/// generator XeSS and Intel's swap chain not presenting: why it did not come
+/// in this run, or that it comes at the next start.
+pub(crate) fn generator_status() -> String {
+    match WHY_NOT.get() {
+        Some(why) => larp_core::i18n::format("status.xefg_not_in", &[why]),
+        None => larp_core::i18n::text("status.fg_xess_next_start").to_owned(),
+    }
+}
+
 /// For the frame generation's status in the menu: what XeSS-FG does while
 /// its swap chain presents; `None` where it does not.
 pub(crate) fn status() -> Option<String> {
@@ -926,6 +1034,39 @@ mod tests {
         // Off stays off; a library that says 0 is taken as 1.
         assert_eq!(interpolations(0, 3), 0);
         assert_eq!(interpolations(2, 0), 1);
+    }
+
+    /// FAVELA (14/12): the generator XeSS asks for the backend as its own
+    /// line does; the variable, where it names a backend, wins.
+    #[test]
+    fn the_generator_xess_asks_for_the_backend_and_the_variable_wins() {
+        assert!(asked_of(None, true, false));
+        assert!(asked_of(None, false, true), "frame_generator = xess alone");
+        assert!(!asked_of(None, false, false));
+        assert!(!asked_of(Some(false), true, true), "LARP_FG_BACKEND=ngx wins");
+        assert!(asked_of(Some(true), false, false), "LARP_FG_BACKEND=xess wins");
+    }
+
+    /// XeLL's line, Intel's swap chain not presenting: a refusal says why
+    /// (not that the generator should be XeSS, which it is).
+    #[test]
+    fn xell_status_says_why_xess_fg_was_refused() {
+        let why = xell_status_off(true, Some(true), Some("no Intel library"));
+        assert!(why.contains("no Intel library"), "{why}");
+        assert_eq!(xell_status_off(true, Some(false), None), larp_core::i18n::text("status.taken_next_start"));
+        assert_eq!(xell_status_off(true, None, None), larp_core::i18n::text("status.taken_next_start"));
+        assert_eq!(xell_status_off(false, Some(false), None), larp_core::i18n::text("status.xell_needs_xefg"));
+        assert_eq!(xell_status_off(false, Some(true), Some("x")), larp_core::i18n::text("status.xell_needs_xefg"));
+    }
+
+    /// XeLL off counts only while nothing is generated: Intel's library
+    /// generates only with its low latency mode on.
+    #[test]
+    fn xell_off_counts_only_while_nothing_is_generated() {
+        assert!(low_latency(true, false));
+        assert!(low_latency(true, true));
+        assert!(!low_latency(false, false), "off, nothing generated: off");
+        assert!(low_latency(false, true), "off, but XeSS-FG generates: kept on");
     }
 
     #[test]

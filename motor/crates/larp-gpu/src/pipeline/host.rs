@@ -364,6 +364,11 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// Root parameters of its promoted table constant views
+    /// (`LARP_PROMOTE_TABLE_CBV`): (table root parameter, dword of the
+    /// view in its table, ours, the end of the bytes the program reads of
+    /// the view at offsets fixed in its code).
+    pub(crate) promoted_cbvs: Vec<(u8, u32, u32, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -377,6 +382,10 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's translation without promoted table
+    /// constant views (`Shader::unpromoted`): the pipeline's root signature
+    /// would not hold them.
+    pub(crate) unpromoted: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -531,9 +540,44 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        translation(&self.shader, self.quad, self.unpromoted).expect("host pipelines are made from translated shaders")
     }
+}
+
+/// The translation a stage of `shader` runs: its quad mask variant with
+/// `quad`, and without promoted table constant views with `unpromoted`.
+fn translation(shader: &Shader, quad: bool, unpromoted: bool) -> Option<&Translated> {
+    if unpromoted {
+        shader.unpromoted(quad)
+    } else if quad {
+        shader.quad_translated()
+    } else {
+        shader.translated()
+    }
+}
+
+/// The dwords a D3D12 root signature holds.
+const ROOT_DWORDS: u32 = 64;
+
+/// The two compute programs of the sun's tiles, by the hash they are logged
+/// with: the depth pass of the tiled lighting (`CS_DepthProcessingHBO`) and
+/// the classifier of the sun shadow's tiles (`CS_ShadowTileClassify`).
+const SUN_TILE_PROGRAMS: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
+
+/// Whether the program of `stage` logged as `hash` is one of the sun's tile
+/// compute programs ([`SUN_TILE_PROGRAMS`]), whose pipeline is made from its
+/// translation without promoted table constant views
+/// (`LARP_PROMOTE_TABLE_CBV`, `Shader::unpromoted`).
+///
+/// skuza-oss/vodka v0.7.3 (8ae22b02f1, `nvidia_lean_compute_guard`, GPL-3.0):
+/// with promoted bindings both misclassified whole 16x16 tiles on NVIDIA
+/// RTX 40 cards (dark tiles in the sun's light), and vodka runs them with
+/// nothing promoted on NVIDIA; the cause is not known there. Here both
+/// promote constant views (two and five of them), on by default since
+/// 15/12, and each is dispatched a few times a frame, so nothing is gained
+/// by promoting them: they run as before the promotions, on every host.
+fn sun_tile_program(stage: &str, hash: &str) -> bool {
+    stage == "compute" && SUN_TILE_PROGRAMS.contains(&hash)
 }
 
 pub(crate) struct HostPipeline {
@@ -671,11 +715,49 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
-        }
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            translation(s, quad, false)?;
+        }
+        // Promoted table constant views (`LARP_PROMOTE_TABLE_CBV`) fit each
+        // stage's share of the root signature (`larp_shader`'s
+        // `emit_program`), but a stage of the pipeline with none can take
+        // more than its share: where the stages together would pass the 64
+        // dwords, the stages with promotions run their translations without
+        // them, as with the switch off, and the pipeline is made.
+        let dwords = |unpromoted| {
+            stages
+                .iter()
+                .map(|&(s, _, quad)| translation(s, quad, unpromoted).map_or(0, |t| t.host.root_dwords()))
+                .sum::<u32>()
+        };
+        let promotes = stages
+            .iter()
+            .any(|&(s, _, quad)| translation(s, quad, false).is_some_and(|t| !t.host.promoted_cbvs.is_empty()));
+        let guarded = promotes && compute.is_some_and(|cs| sun_tile_program(cs.stage, &cs.hash));
+        let unpromoted = promotes && (guarded || dwords(false) > ROOT_DWORDS);
+        if guarded {
+            for &(s, _, quad) in &stages {
+                translation(s, quad, true)?;
+            }
+            tracing::info!(
+                target: "larp_gpu::host",
+                ?shaders,
+                "host pipeline: a compute program of the sun's tiles; made from its translation without promoted \
+                 constant views (vodka v0.7.3's guard against dark 16x16 tiles)"
+            );
+        } else if unpromoted {
+            let with = dwords(false);
+            for &(s, _, quad) in &stages {
+                translation(s, quad, true)?;
+            }
+            tracing::info!(
+                target: "larp_gpu::host",
+                ?shaders,
+                with,
+                without = dwords(true),
+                "host pipeline: its stages' promoted constant views would pass the root signature's 64 dwords; \
+                 made from their translations without them"
+            );
         }
         let host = host()?;
 
@@ -687,7 +769,7 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+            let translated = translation(shader, quad, unpromoted)?;
             let t = &translated.host;
             // (a translation whose queries trace structures picked from the view heap: the host
             // keeps the heap's structure slots its own, as for a replacement that does)
@@ -699,6 +781,7 @@ impl HostPipeline {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
+                promoted_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !heap_rays
@@ -706,6 +789,7 @@ impl HostPipeline {
                     && larp_shader::emit::sites::walker(&shader.container),
                 heap_structures: heap_rays || crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                unpromoted,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -723,6 +807,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            let mut promoted_params: Vec<(u8, u32, u32, u32)> = Vec::new();
             for (slots, kind, out) in [
                 (
                     &t.root_cbvs,
@@ -786,7 +871,26 @@ impl HostPipeline {
                         });
                         continue;
                     }
-                    out.push((slot, params.len() as u32));
+                    // A promoted table constant view: its register is
+                    // ours, its bytes are the table view's (`crate::draw`
+                    // binds them by table place, not by root view).
+                    let promoted = (kind == D3D12_ROOT_PARAMETER_TYPE_CBV
+                        && slot >= larp_shader::emit::PROMOTED_CBV_BASE)
+                        .then(|| t.promoted_cbvs.iter().find(|p| p.0 == slot))
+                        .flatten();
+                    match promoted {
+                        Some(&(_, table, dword)) => {
+                            // (what the program reads past the view's size at fixed
+                            // offsets, which the bind brings up to date too)
+                            let reach = t
+                                .constant_reads
+                                .iter()
+                                .find(|r| r.0 == table && r.1 == dword)
+                                .map_or(0, |r| r.2);
+                            promoted_params.push((table, dword, params.len() as u32, reach));
+                        }
+                        None => out.push((slot, params.len() as u32)),
+                    }
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -817,17 +921,28 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            stage.promoted_cbvs = promoted_params;
             bound.push(stage);
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                // (under the product's target: a pipeline refused here drops every draw of it)
+                let dwords: u32 = params
+                    .iter()
+                    .map(|p| match p.ParameterType {
+                        // SAFETY: the union member the type names.
+                        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+                        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                        _ => 2,
+                    })
+                    .sum();
+                tracing::warn!(target: "larp_gpu::host", error = %e, ?shaders, dwords, unpromoted, "host root signature: refused");
                 return None;
             }
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, unpromoted)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -961,8 +1076,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, unpromoted));
+            let vs = &translation(stages[0].0, false, unpromoted)?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -1384,6 +1499,25 @@ fn root_signature(
             super::samplers::Places::Unknown => Vec::new(),
         };
         Ok((device.CreateRootSignature(0, bytes)?, name))
+    }
+}
+
+#[cfg(test)]
+mod sun_tile_tests {
+    use super::*;
+
+    /// The guard takes the two compute programs alone: no other program,
+    /// and no other stage logged with one of their hashes.
+    #[test]
+    fn only_the_two_sun_tile_compute_programs_run_unpromoted() {
+        for hash in SUN_TILE_PROGRAMS {
+            assert!(sun_tile_program("compute", hash));
+            for stage in ["vertex", "pixel", "mesh"] {
+                assert!(!sun_tile_program(stage, hash));
+            }
+        }
+        assert!(!sun_tile_program("compute", "2f03a2df10503cee"));
+        assert!(!sun_tile_program("compute", ""));
     }
 }
 

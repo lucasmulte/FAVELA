@@ -204,10 +204,40 @@ pub fn set(key: &str, to: Option<usize>) -> Result<Changed, Refused> {
         Changed::To(_) if s.opts[o].def.target == Target::Console => follow_console_in(s, was_series_s).0,
         _ => Follow::Same,
     };
+    // FAVELA (14/12): and XeSS Frame Generation's other line.
+    let xess = match changed {
+        Changed::To(_) => follow_xess_in(s, o),
+        Changed::Same => None,
+    };
     if let Changed::To(when) = changed {
-        write(s, &format!("{key} {was} -> {} ({when:?}){}", s.opts[o].text(to), follow_said(followed)));
+        write(s, &format!("{key} {was} -> {} ({when:?}){}{}", s.opts[o].text(to), follow_said(followed), xess_said(xess)));
     }
     Ok(changed)
+}
+
+/// FAVELA (14/12): after option `o` changed (the F10 menu, the settings'
+/// API), the other line of XeSS Frame Generation it takes along, generator
+/// or backend ([`larp_game::settings::xess_follow`], as the launcher writes
+/// them), as [`change_in`] changes one (not written here; one a variable
+/// fixes is left); the line it set.
+pub(super) fn follow_xess_in(s: &mut State, o: usize) -> Option<Line> {
+    use larp_game::settings::{FRAME_GENERATION_BACKEND_KEY, FRAME_GENERATOR_KEY, xess_follow};
+    let key = s.opts[o].def.key;
+    let generator = file_text(s, FRAME_GENERATOR_KEY);
+    let backend = file_text(s, FRAME_GENERATION_BACKEND_KEY);
+    let (other, text) = xess_follow(key, generator.as_deref(), backend.as_deref())?;
+    let p = s.opts.iter().position(|x| x.def.key == other)?;
+    let pick = match text {
+        Some(t) => super::parse(s.opts[p].def, t)?,
+        None => None,
+    };
+    changeable(s, other, pick).ok()?;
+    (change_in(s, p, pick) != Changed::Same).then(|| (other, text.unwrap_or("default"), s.opts[p].def.page))
+}
+
+/// What [`follow_xess_in`] did, for the line of the log.
+pub(super) fn xess_said(line: Option<Line>) -> String {
+    line.map_or_else(String::new, |(key, text, _)| format!("; {key} -> {text} with it (XeSS Frame Generation)"))
 }
 
 /// A line of the file another console sets: key, text, the option's page.
@@ -640,6 +670,52 @@ mod tests {
         // A title's option has no such default.
         let quality = at(&s, "directional_shadow_quality");
         assert_eq!(effective(&s.opts[quality], None), None);
+    }
+
+    /// FAVELA (14/12): XeSS Frame Generation's two lines follow each other
+    /// on F10 as the launcher writes them: the generator XeSS takes the
+    /// backend to xess (which waits for the next start), another generator
+    /// takes it back to ngx; the backend xess takes the generator to XeSS,
+    /// another backend takes it back to its default.
+    #[test]
+    fn the_generator_xess_and_its_backend_follow_each_other() {
+        // The generator asked of `larp_gpu` (global) back to its default
+        // however the test ends, a failure included: others read it.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                larp_gpu::dlssfg::ask_generator(None);
+            }
+        }
+        let _reset = Reset;
+        let mut s = state_of("frame_generator = dlss\n");
+        let to = |s: &mut State, key: &str, text: Option<&str>| {
+            let o = at(s, key);
+            let pick = text.map(|t| s.opts[o].def.choices.iter().position(|c| c.text == t).expect("a choice"));
+            assert_ne!(change_in(s, o, pick), Changed::Same, "{key}");
+            follow_xess_in(s, o)
+        };
+        let set = to(&mut s, "frame_generator", Some("xess"));
+        assert_eq!(set.map(|(k, v, _)| (k, v)), Some(("frame_generation_backend", "xess")));
+        assert_eq!((chosen_in(&s, "frame_generator"), chosen_in(&s, "frame_generation_backend")), ("xess", "xess"));
+        let backend = at(&s, "frame_generation_backend");
+        assert_eq!(s.opts[backend].running, None, "the backend waits for the next start");
+        assert!(s.file.text().contains("frame_generation_backend = xess"));
+        let set = to(&mut s, "frame_generator", Some("fsr"));
+        assert_eq!(set.map(|(k, v, _)| (k, v)), Some(("frame_generation_backend", "ngx")));
+        // Picked on the backend's row: the generator comes along, and goes back to its default.
+        let set = to(&mut s, "frame_generation_backend", Some("xess"));
+        assert_eq!(set.map(|(k, v, _)| (k, v)), Some(("frame_generator", "xess")));
+        let generator = at(&s, "frame_generator");
+        assert_eq!(s.opts[generator].running, s.opts[generator].wanted, "the generator is taken at once");
+        let set = to(&mut s, "frame_generation_backend", Some("streamline"));
+        assert_eq!(set.map(|(k, v, _)| (k, v)), Some(("frame_generator", "default")));
+        assert_eq!(s.opts[generator].wanted, None);
+        // Nothing else takes anything along.
+        assert_eq!(to(&mut s, "reflex", Some("off")), None);
+        // Read again, the file says the same.
+        let again = state_of(&s.file.text());
+        assert_eq!((chosen_in(&again, "frame_generator"), chosen_in(&again, "frame_generation_backend")), ("default", "streamline"));
     }
 
     /// The console of `s` becomes `to`, as [`set`] does it (but for the writing).

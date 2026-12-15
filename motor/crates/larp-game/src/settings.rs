@@ -40,6 +40,11 @@ pub enum Target {
     /// 0 off, 1 on. Never with frame generation; needs Reflex and NVIDIA's
     /// component.
     FrameWarp,
+    /// FAVELA (14/12): Intel Xe Low Latency's low latency mode while Intel's
+    /// swap chain presents (`larp_gpu::xefg`): 0 off, 1 on (the default).
+    /// While XeSS Frame Generation generates it stays on whatever is asked:
+    /// Intel's library generates only with it.
+    Xell,
     /// AMD's low latency mode, Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1
     /// on. With Reflex also on, one of the two runs, by the card
     /// (`larp_gpu::antilag::choose`).
@@ -78,7 +83,10 @@ pub enum Target {
     /// (`larp_gpu::dlssfg::ask_target`): 0 the monitor's refresh, else 30 to
     /// 1000 frames a second.
     FrameGenerationTarget,
-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR; FAVELA
+    /// (14/12): 3 Intel XeSS Frame Generation (`larp_gpu::xefg`), which goes
+    /// with `frame_generation_backend = xess` ([`xess_follow`]) and takes hold
+    /// at the next start (Intel's swap chain is made once).
     FrameGenerator,
     /// FAVELA: how DLSS frame generation reaches the driver
     /// (`larp_gpu::slfg::ask_backend`): 0 the layer's own NGX path, 1 NVIDIA
@@ -163,6 +171,7 @@ impl Target {
             Target::DisplayMode => Some("the launcher's, else fullscreen"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
+            Target::Xell => Some("on"),
             Target::AntiLag => Some("off"),
             Target::AntiLagMaxFps => Some("off"),
             Target::FrameGeneration => Some("off"),
@@ -197,6 +206,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::Xell
             | Target::AntiLag
             | Target::AntiLagMaxFps
             | Target::Upscaler
@@ -352,6 +362,14 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+/// FAVELA (14/12): the frame-rate cap's word for its top choice
+/// (`frame_rate = unlimited`): the most the title offers, [`FRAME_RATE_MOST`].
+pub const FRAME_RATE_UNLIMITED: &str = "unlimited";
+/// FAVELA (14/12): the most frames a second the title's frame-rate cap
+/// offers (its record's imax, the menu's top; not measured in play above
+/// 60 yet): what `unlimited` writes.
+pub const FRAME_RATE_MOST: u32 = 144;
+
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
@@ -478,6 +496,36 @@ const fn fov(key: &'static str, label: &'static str, about: &'static str, view: 
 
 /// FAVELA: the key of Frame Warp (`frame_warp = off|on`).
 pub const FRAME_WARP_KEY: &str = "frame_warp";
+
+/// FAVELA (14/12): the keys of the frame generator (`frame_generator =
+/// dlss|fsr|xess`) and of Intel Xe Low Latency (`xell = on|off`, on by
+/// default; the launcher's Jogar tab writes both too).
+pub const FRAME_GENERATOR_KEY: &str = "frame_generator";
+pub const XELL_KEY: &str = "xell";
+
+/// FAVELA (14/12): XeSS Frame Generation is one choice in two lines, the
+/// generator (`frame_generator = xess`) and the backend
+/// (`frame_generation_backend = xess`, Intel's swap chain, made once at the
+/// start): after `changed` (one of the two keys) became what the file now
+/// says, the other line it takes along, as the launcher writes them: the
+/// generator XeSS takes the backend to `xess`; another generator takes a
+/// backend of XeSS's back to `ngx`; the backend `xess` takes the generator to
+/// XeSS; another backend takes a generator of XeSS's back to its default
+/// (`None`). `None` when the other line already agrees. The words as the
+/// file has them (`None`: no line, or `default`).
+pub fn xess_follow(changed: &str, generator: Option<&str>, backend: Option<&str>) -> Option<(&'static str, Option<&'static str>)> {
+    let xess = |w: Option<&str>, number: &str| w.is_some_and(|w| w.trim().eq_ignore_ascii_case("xess") || w.trim() == number);
+    // (the generator's number for XeSS is 3, the backend's 2; `xefg` the variable's other word)
+    let generator_xess = xess(generator, "3");
+    let backend_xess = xess(backend, "2") || backend.is_some_and(|w| w.trim().eq_ignore_ascii_case("xefg"));
+    match changed {
+        FRAME_GENERATOR_KEY if generator_xess && !backend_xess => Some((FRAME_GENERATION_BACKEND_KEY, Some("xess"))),
+        FRAME_GENERATOR_KEY if !generator_xess && backend_xess => Some((FRAME_GENERATION_BACKEND_KEY, Some("ngx"))),
+        FRAME_GENERATION_BACKEND_KEY if backend_xess && !generator_xess => Some((FRAME_GENERATOR_KEY, Some("xess"))),
+        FRAME_GENERATION_BACKEND_KEY if !backend_xess && generator_xess => Some((FRAME_GENERATOR_KEY, None)),
+        _ => None,
+    }
+}
 pub const ANTI_LAG_MAX_FPS_KEY: &str = "anti_lag_max_fps";
 
 /// FAVELA: the key of the display mode (`larp_gpu::display_mode`), and the key of the switch it
@@ -759,12 +807,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. Unlimited: the most the game itself offers, 144 (its menu's own top).",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply.
+        // FAVELA (14/12, the user's request "limite de quadros deveria ter
+        // ilimitado"): 120 and unlimited too. The host paces the title's
+        // frames by the interval it asks for and nothing else
+        // (`larp_gpu::frame`; its presents go at interval 0, tearing
+        // allowed), so this cap is the only limiter there is. Unlimited is
+        // the most the title's own record of the option allows
+        // (frameRateLimit's imax, 144: analise-cgbj menu-jogo-seletores-0912):
+        // a host clock run faster than the cap would run the game's clock
+        // fast as well (its least step is one interval of the cap).
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c(FRAME_RATE_UNLIMITED, FRAME_RATE_MOST as f64)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -982,12 +1039,12 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_GENERATION_TARGET"),
     },
     Setting {
-        key: "frame_generator",
+        key: FRAME_GENERATOR_KEY,
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, or AMD FSR's. Either works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or Intel XeSS Frame Generation (2x on NVIDIA and AMD cards, up to 4x on Intel Arc; it goes with the backend xess, taken at the next start, with Intel's Xe Low Latency in place of Reflex and Anti-Lag 2). Each works with any upscaler of ours.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -1030,6 +1087,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FRAME_WARP"),
+    },
+    Setting {
+        key: XELL_KEY,
+        page: Page::Picture,
+        label: "Intel XeLL (low latency)",
+        about: "Intel's Xe Low Latency: the game's frame starts as late as the card can take it, so what the pad does shows sooner. It runs with XeSS Frame Generation (frame generator XeSS), in place of NVIDIA Reflex and AMD Anti-Lag 2, which stay off then. While XeSS generates frames it stays on whatever is chosen here: Intel's library generates only with it. Off counts while XeSS generates none.",
+        target: Target::Xell,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_XELL"),
     },
     Setting {
         key: ANTI_LAG_KEY,
@@ -1380,5 +1447,54 @@ mod ray_reconstruction_tests {
         assert!(!Target::RayReconstruction.in_block(), "one of the layer's own options, no field of the title's");
         // One option only sets it.
         assert_eq!(SETTINGS.iter().filter(|s| s.target == Target::RayReconstruction).count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod xess_tests {
+    use super::{FRAME_GENERATION_BACKEND_KEY, FRAME_GENERATOR_KEY, SETTINGS, Target, When, XELL_KEY, xess_follow};
+
+    /// FAVELA (14/12): XeSS is a frame generator of the file (its word, 3),
+    /// and the two lines of XeSS Frame Generation follow each other as the
+    /// launcher writes them.
+    #[test]
+    fn xess_is_a_frame_generator_and_its_backend_goes_with_it() {
+        let g = SETTINGS.iter().find(|s| s.key == FRAME_GENERATOR_KEY).expect("the generator");
+        assert_eq!(g.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("dlss", 1.0), ("fsr", 2.0), ("xess", 3.0)]);
+        let b = FRAME_GENERATION_BACKEND_KEY;
+        // The generator takes the backend along.
+        assert_eq!(xess_follow(FRAME_GENERATOR_KEY, Some("xess"), None), Some((b, Some("xess"))));
+        assert_eq!(xess_follow(FRAME_GENERATOR_KEY, Some("XeSS"), Some("ngx")), Some((b, Some("xess"))));
+        assert_eq!(xess_follow(FRAME_GENERATOR_KEY, Some("3"), Some("streamline")), Some((b, Some("xess"))));
+        assert_eq!(xess_follow(FRAME_GENERATOR_KEY, Some("xess"), Some("xess")), None, "already so");
+        assert_eq!(xess_follow(FRAME_GENERATOR_KEY, Some("dlss"), Some("xess")), Some((b, Some("ngx"))));
+        assert_eq!(xess_follow(FRAME_GENERATOR_KEY, None, Some("2")), Some((b, Some("ngx"))), "the default after XeSS");
+        assert_eq!(xess_follow(FRAME_GENERATOR_KEY, Some("fsr"), Some("streamline")), None, "Streamline is not XeSS's: left");
+        assert_eq!(xess_follow(FRAME_GENERATOR_KEY, Some("dlss"), None), None);
+        // The backend takes the generator along.
+        assert_eq!(xess_follow(b, Some("dlss"), Some("xess")), Some((FRAME_GENERATOR_KEY, Some("xess"))));
+        assert_eq!(xess_follow(b, None, Some("xefg")), Some((FRAME_GENERATOR_KEY, Some("xess"))));
+        assert_eq!(xess_follow(b, Some("xess"), Some("ngx")), Some((FRAME_GENERATOR_KEY, None)));
+        assert_eq!(xess_follow(b, Some("xess"), None), Some((FRAME_GENERATOR_KEY, None)));
+        assert_eq!(xess_follow(b, Some("fsr"), Some("ngx")), None);
+        // Any other key: nothing.
+        assert_eq!(xess_follow("reflex", Some("xess"), None), None);
+    }
+
+    /// XeLL: a switch on by default, taken while the game runs, the
+    /// variable `LARP_XELL` winning over the file.
+    #[test]
+    fn xell_is_a_switch_on_by_default_taken_at_once() {
+        let x = SETTINGS.iter().find(|s| s.key == XELL_KEY).expect("the XeLL row");
+        assert_eq!(x.target, Target::Xell);
+        assert_eq!(x.target.layer_default(), Some("on"));
+        assert!(!x.target.in_block());
+        assert_eq!(x.when, When::Now);
+        assert_eq!(x.env, Some("LARP_XELL"));
+        assert_eq!(x.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "on"]);
+        // Right under Frame Warp, before Anti-Lag 2 (the latency rows together).
+        let at = |k: &str| SETTINGS.iter().position(|s| s.key == k).expect("the row");
+        assert_eq!(at(XELL_KEY), at("frame_warp") + 1);
+        assert!(at(XELL_KEY) < at("anti_lag"));
     }
 }

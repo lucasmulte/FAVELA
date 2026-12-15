@@ -2,6 +2,15 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.17
+Lançador 0.6.17 (o mesmo da 0.6.16) + motor **FAVELA-33** (commit 0a4e615).
+- **Ligações promovidas ligadas por padrão** (porte do vodka v0.7.2): as visões constantes estáticas das tabelas viram visões de raiz, no tamanho exato de cada uma. Medido no jogo (4K, RT, DLSS Qualidade, FG 2x, cópia do save), ABBA na mesma sessão: 40,2/40,5 → 38,7/38,8 ms por quadro (**−1,5/−1,7 ms**); na prova original do mecanismo, **−2,0 ms** (39,3 → 37,3). `LARP_PROMOTE_TABLE_CBV=0` volta ao jeito antigo.
+- Guarda exata da assinatura de raiz (nada é promovido se não couber; nenhum desenho some); os dois programas de computação do bloco do sol rodam sem as visões promovidas; correção das leituras constantes sobre bytes escritos por um programa da mesma lista (cópia na placa; leitura no lugar limitada a 256 B).
+- Limite de quadros **120** e **Ilimitado** (até 144) aparecem no lançador: o motor declara `fps_ilimitado=1`.
+- Geração de quadros da Intel (XeSS FG) com a chave do XeLL (`frame_generator = xess`); não testado em placa Intel.
+- Portes do larpcity/larp #6576 (cadeia de eliminação protegida) e #6706 (janelas de sombra recusam faixas tomadas; desligado por padrão).
+- Depois de atualizar, os shaders são preparados de novo uma vez.
+
 ## 0.6.16
 
 Lançador 0.6.16 com o **mesmo motor da 0.6.15** (FAVELA-32, commit 724bac8, já testado no jogo). O motor novo vem numa próxima versão, depois de testado no jogo.

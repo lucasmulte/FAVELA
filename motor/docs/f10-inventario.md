@@ -52,6 +52,7 @@ As abas Mods (ações, não opções) e Controle (o atalho do controle e os "Ata
 | `dlss5` | NVIDIA e DLSS | DLSS 5 | ao vivo |
 | `reflex` | NVIDIA e DLSS | NVIDIA Reflex | ao vivo |
 | `frame_warp` | NVIDIA e DLSS | Reflex 2 (Frame Warp, experimental) | ao vivo |
+| `xell` | NVIDIA e DLSS | Intel XeLL (low latency) | ao vivo |
 | `anti_lag` | NVIDIA e DLSS | AMD Anti-Lag 2 | ao vivo |
 | `anti_lag_max_fps` | NVIDIA e DLSS | Anti-Lag 2 frame limit | ao vivo |
 | `texture_detail` | Texturas | Texture detail | ao vivo |

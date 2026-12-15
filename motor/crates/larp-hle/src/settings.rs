@@ -394,8 +394,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
-            // (FAVELA 14/12: XeSS's number)
-            "3" if s.target == Target::Upscaler => Some(3.0),
+            // (FAVELA 14/12: XeSS's number, the upscaler's and the generator's)
+            "3" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -442,7 +442,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // FAVELA (13/12): (no variable: `larp_gpu::hdr` reads `LARP_HDR*` itself, at the start)
         Target::Hdr(_) => None,
         // Off or on, by the text or as 0 and 1.
-        Target::AntiLag | Target::FirstPerson | Target::RayReconstruction => match text.trim() {
+        Target::AntiLag | Target::Xell | Target::FirstPerson | Target::RayReconstruction => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -578,6 +578,8 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
         }),
         Target::AntiLag => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameWarp => larp_gpu::framewarp::set(value == Some(1.0)),
+        // FAVELA (14/12): on unless asked off (its default, as before the option).
+        Target::Xell => larp_gpu::xefg::ask_xell(value != Some(0.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set(crate::population::Group::Crowd, value),
         Target::TrafficDensity => crate::population::set(crate::population::Group::Traffic, value),
@@ -758,6 +760,8 @@ fn display_choice(target: Target, text: &str) -> String {
         // (FAVELA 14/12: Intel's name for it)
         "xess" => return "XeSS".to_owned(),
         "monitor" => Some("menu.choice.monitor"),
+        // (FAVELA 14/12: the frame-rate cap's, the title's most: 144)
+        larp_game::settings::FRAME_RATE_UNLIMITED => Some("menu.choice.unlimited"),
         "fullscreen" => Some("menu.choice.fullscreen"),
         "borderless" => Some("menu.choice.borderless"),
         "windowed" => Some("menu.choice.windowed"),
@@ -792,6 +796,7 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::AntiLag => larp_gpu::antilag::status(),
         Target::FrameWarp => larp_gpu::framewarp::status(),
+        Target::Xell => larp_gpu::xefg::xell_status(),
         Target::FirstPerson => crate::firstperson::status(),
         Target::CrowdDensity => crate::population::status(crate::population::Group::Crowd),
         Target::TrafficDensity => crate::population::status(crate::population::Group::Traffic),
@@ -1948,6 +1953,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::Xell
             | Target::AntiLag
             | Target::AntiLagMaxFps
             | Target::Upscaler
@@ -2031,6 +2037,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::Xell
             | Target::AntiLag
             | Target::AntiLagMaxFps
             | Target::Upscaler
@@ -3161,5 +3168,36 @@ mod hdr_tests {
         assert_eq!(text("hdr_max_nits", "999"), None, "a luminance not offered is reported and ignored");
         assert_eq!(text("hdr_paper_white", "150"), Some(Some("150")));
         assert_eq!(text("hdr_paper_white", "80"), Some(Some("80")));
+    }
+}
+
+/// FAVELA (14/12, the user's request "limite de quadros deveria ter
+/// ilimitado"): the frame-rate cap takes 120 and unlimited (the title's
+/// most, 144) beside 30, 40 and 60; the title's own 144 reads as unlimited.
+#[cfg(test)]
+mod frame_rate_tests {
+    use super::{SETTINGS, display_choice, parse};
+    use larp_game::settings::{FRAME_RATE_MOST, FRAME_RATE_UNLIMITED};
+
+    #[test]
+    fn the_cap_takes_120_and_unlimited_the_titles_most() {
+        let row = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("the row");
+        let text = |value: &str| parse(row, value).map(|p| p.map(|i| row.choices[i].text));
+        let value = |value: &str| parse(row, value).flatten().map(|i| row.choices[i].value);
+        for (word, fps) in [("30", 30.0), ("40", 40.0), ("60", 60.0), ("120", 120.0), (FRAME_RATE_UNLIMITED, f64::from(FRAME_RATE_MOST))] {
+            assert_eq!(text(word), Some(Some(word)), "{word}");
+            assert_eq!(value(word), Some(fps), "{word}");
+        }
+        assert_eq!(FRAME_RATE_MOST, 144);
+        assert_eq!(text("144"), Some(Some(FRAME_RATE_UNLIMITED)), "the title's own most reads as unlimited");
+        assert_eq!(text("default"), Some(None));
+        assert_eq!(text("90"), None, "a rate not offered is reported and ignored");
+        // (one choice per rate, so a value read back from the title names one)
+        let mut rates: Vec<u64> = row.choices.iter().map(|c| c.value as u64).collect();
+        rates.dedup();
+        assert_eq!(rates.len(), row.choices.len());
+        assert_eq!(display_choice(row.target, FRAME_RATE_UNLIMITED), larp_core::i18n::text("menu.choice.unlimited"));
+        assert!(larp_core::i18n::text("menu.choice.unlimited").contains("144"));
+        assert_eq!(display_choice(row.target, "120"), "120");
     }
 }

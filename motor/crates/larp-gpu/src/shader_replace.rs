@@ -626,6 +626,12 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
     false
 }
 
+/// Whether the folder has a usable replacement for program `hash` of
+/// `stage` that [`apply`] would try (it may still refuse it).
+pub fn has(hash: &str, stage: &str) -> bool {
+    !skip_nvidia_shadow_oom(hash, stage) && file(hash, stage).is_some()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -767,6 +773,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
