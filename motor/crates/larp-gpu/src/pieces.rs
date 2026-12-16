@@ -52,8 +52,8 @@
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
 //!   to the copy queue ahead of the next host submission, which runs behind
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
-//!   ([`MOST`]): a making past the bound waits for a submission to take
-//!   them, at most a second. The table's lock protects the table: upload
+//!   ([`MOST`]): a making past the bound waits for a submission or a
+//!   cancellation to free room, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
 //!   afterwards ([`upload`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
@@ -343,8 +343,10 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Copies waiting for the next submission.
     copies: Vec<crate::host::CopyUp>,
+    /// The queued copies' bytes plus room reserved by makings still reading
+    /// their bytes outside the lock ([`wait_for_room`]).
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
@@ -360,7 +362,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+/// Signalled when a submission or a cancellation frees upload room.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -1024,7 +1026,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -1036,7 +1038,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -1052,7 +1054,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
+/// took them or a making gave its room back (at most a second, counted);
+/// then reserves `len` with them until its copy is taken ([`take`]) or the
+/// making gives it back ([`release_room`]).
 fn wait_for_room(len: u64) {
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
@@ -1071,9 +1075,13 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
+/// Gives back `len` reserved bytes whose copy was not queued, under the
+/// state `g` holds, and wakes makings waiting for room once it is let go.
+fn release_room<G: std::ops::DerefMut<Target = Option<State>>>(mut g: G, len: u64) {
+    if let Some(s) = g.as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
+        drop(g);
+        DRAINED.notify_all();
     }
 }
 
@@ -1090,16 +1098,86 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    // Only the queued copies' bytes: room reserved by makings still reading
+    // their bytes stays counted until they queue or give it back.
+    let queued: u64 = copies.iter().map(|c| c.len).sum();
+    s.bytes = s.bytes.saturating_sub(queued);
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
+    if !copies.is_empty() {
         DRAINED.notify_all();
     }
     copies
+}
+
+/// Port of larpcity/larp #6855's tests (ExzoTikStyle): the room reserved
+/// by makings not yet queued survives a submission, and giving room back
+/// wakes a making waiting for it.
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    /// The process-wide state swapped for an empty one for one test, and
+    /// back after it.
+    struct Own(Option<State>, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Own {
+        fn new() -> Own {
+            static ONE: Mutex<()> = Mutex::new(());
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            Own(state().replace(State::default()), one)
+        }
+    }
+
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let ours = std::mem::replace(&mut *state(), self.0.take());
+            HAS_COPIES.store(state().as_ref().is_some_and(|s| !s.copies.is_empty()), Ordering::Release);
+            drop(ours);
+        }
+    }
+
+    fn bytes() -> u64 {
+        state().as_ref().map_or(0, |s| s.bytes)
+    }
+
+    #[test]
+    fn a_submission_keeps_room_reserved_by_makings_not_yet_queued() {
+        let _own = Own::new();
+        wait_for_room(37);
+        wait_for_room(19);
+        HAS_COPIES.store(true, Ordering::Release);
+        assert!(take().is_empty());
+        assert_eq!(bytes(), 56);
+        release_room(state(), 19);
+        assert_eq!(bytes(), 37);
+        release_room(state(), 37);
+        assert_eq!(bytes(), 0);
+    }
+
+    #[test]
+    fn giving_room_back_wakes_a_making_waiting_for_it() {
+        let _own = Own::new();
+        wait_for_room(37);
+        wait_for_room(MOST - 37);
+        // Holding the state until the wait starts: no notification is lost.
+        let mut g = state();
+        let cancel = std::thread::spawn(|| release_room(state(), MOST - 37));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while g.as_ref().unwrap().bytes == MOST {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let (next, result) = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner());
+            g = next;
+            assert!(!result.timed_out(), "giving room back did not signal DRAINED");
+        }
+        assert_eq!(g.as_ref().unwrap().bytes, 37);
+        drop(g);
+        cancel.join().unwrap();
+        release_room(state(), 37);
+        assert_eq!(bytes(), 0);
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`

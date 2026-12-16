@@ -206,6 +206,39 @@ fn api() -> Option<&'static Api> {
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
+/// FAVELA (15/12, for 0.6.18): the frame limit the launcher asks for
+/// (`LARP_REFLEX_LIMIT_US`: the shortest frame, in microseconds; the old
+/// engine's `VICTORY_REFLEX_LIMIT_US` under this engine's name). Unset, 0
+/// or a word that is not a number: no limit, as every build before. Read
+/// at every give: the limit is part of the mode given to the driver (and
+/// of Streamline's options, `crate::slfg::reflex_set`).
+pub(crate) fn frame_limit_us() -> u32 {
+    frame_limit_us_of(std::env::var("LARP_REFLEX_LIMIT_US").ok().as_deref())
+}
+
+fn frame_limit_us_of(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_limit_us_of;
+
+    #[test]
+    fn no_limit_without_a_number() {
+        assert_eq!(frame_limit_us_of(None), 0);
+        assert_eq!(frame_limit_us_of(Some("")), 0);
+        assert_eq!(frame_limit_us_of(Some("0")), 0);
+        assert_eq!(frame_limit_us_of(Some("soon")), 0);
+    }
+
+    #[test]
+    fn a_limit_is_its_microseconds() {
+        assert_eq!(frame_limit_us_of(Some("16667")), 16667);
+        assert_eq!(frame_limit_us_of(Some(" 8333 ")), 8333);
+    }
+}
+
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
@@ -231,7 +264,7 @@ fn give(wanted: u8) {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
-                minimum_interval_us: 0,
+                minimum_interval_us: frame_limit_us(),
                 use_markers: 1,
                 use_min_queue_time: 0,
                 reserved: [0; 30],

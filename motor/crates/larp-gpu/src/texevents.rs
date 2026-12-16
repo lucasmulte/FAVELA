@@ -431,8 +431,13 @@ pub(crate) struct Hosted {
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
     /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
+    /// the host had no memory for it with the placed textures' allocator
+    /// made. A miss while the allocator was not made (a failed make
+    /// resting, `crate::texheap`) leaves it unset, for a later ask.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Held while [`Hosted::texture`] makes it: one that asks meanwhile
+    /// waits for that one's.
+    making: Mutex<()>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -761,6 +766,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            making: Mutex::new(()),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -821,27 +827,42 @@ impl Hosted {
 
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// the host had no memory for it, and has none at any later ask; or
+    /// the placed textures' allocator was not made (a failed make resting,
+    /// `crate::texheap`), and a later ask tries again (larpcity/larp
+    /// #4950).
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                // One made early is taken; one being made early is waited
-                // for. From here on none is made early.
-                let (early, waited) = self.early.close_timed();
-                if let Some(waited) = waited {
-                    early_waited(waited);
-                }
-                if let Some(made) = early {
-                    return Some(made);
-                }
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        let _making = lock_any(&self.making);
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        // One made early is taken; one being made early is waited for.
+        // From here on none is made early.
+        let (early, waited) = self.early.close_timed();
+        if let Some(waited) = waited {
+            early_waited(waited);
+        }
+        let made = match early {
+            Some(made) => Some(made),
+            None => {
+                // Asked on both sides: an allocator made meanwhile must not
+                // leave this miss kept for the run.
+                let ready = crate::texheap::allocator_ready();
                 let made = self.make_texture(by);
                 if made.is_none() {
+                    if !(ready && crate::texheap::allocator_ready()) {
+                        return None;
+                    }
                     NOT_MADE.fetch_add(1, Relaxed);
                 }
                 made
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+            }
+        };
+        let _ = self.made.set(made);
+        self.made.get().and_then(Option::as_ref).map(|(texture, _)| texture)
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s

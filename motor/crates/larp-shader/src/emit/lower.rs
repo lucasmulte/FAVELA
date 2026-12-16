@@ -5914,7 +5914,8 @@ impl<'a> Lower<'a> {
 
     /// Whether SM 6.2 native 16-bit `half` codegen is active for this shader.
     fn native_f16_on(&self) -> bool {
-        super::native_fp16()
+        // FAVELA (16/12): per program too (`LARP_NATIVE_FP16_PROGRAMS`), by the hash entered in `emit`.
+        super::native_fp16_for(super::by_hash::current_hash())
     }
 
     /// Reinterprets the low 16 bits of an `i32` as a native SM 6.2 `half`.

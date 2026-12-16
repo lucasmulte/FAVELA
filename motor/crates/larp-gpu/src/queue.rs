@@ -43,8 +43,9 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 enum Held {
     /// The queue waits for the fence to reach the value (a reference held:
-    /// larpcity 6e1c82a #3033).
-    Wait(crate::fence::FenceRef, u64),
+    /// larpcity 6e1c82a #3033; a signal that reached it remembered:
+    /// larpcity #6859).
+    Wait(crate::fence::FenceWait),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -349,11 +350,7 @@ fn drain_held(all: bool) {
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
-                    {
-                        break;
-                    }
+                    Some(Held::Wait(wait)) if !all && !wait.met() => break,
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None if !all => {
                             at_value = true;
@@ -552,11 +549,12 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(Held::Wait(fence, value)) => {
+            Some(Held::Wait(wait)) => {
                 format!(
-                    "a wait for the fence {:#x} to reach {value} (now {})",
-                    fence.addr(),
-                    crate::fence::value(fence.as_this())
+                    "a wait for the fence {:#x} to reach {} (now {})",
+                    wait.fence.addr(),
+                    wait.target,
+                    crate::fence::value(wait.fence.as_this())
                 )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
@@ -826,7 +824,20 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
-        let now = crate::fence::value(fence);
+        // Registered with the fence under the queue's lock, before anything
+        // settles (lock order: the queue's, then the fence's waiters; a
+        // signal lets the waiters go before any queue drains).
+        let (now, behind) = {
+            let mut held = lock(&queue(this).held);
+            let now = crate::fence::value(fence);
+            let behind_work = !held.is_empty();
+            if (behind_work || now < value)
+                && let Some(wait) = crate::fence::FenceWait::register(fence, value, behind_work)
+            {
+                held.push(Held::Wait(wait));
+            }
+            (now, !held.is_empty())
+        };
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -836,14 +847,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let behind = {
-            let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
-            }
-            behind
-        };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1301,6 +1304,36 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+
+        // Port of larpcity/larp #6859's queue test (ExzoTikStyle), adapted:
+        // a signal held behind the wait shows whether it was let through.
+        // Two deferred signals settled in a row (10, then 5) before the
+        // queue looks still meet a wait for 10.
+        let (q, gate, after) = (make_queue(), make_fence(0), make_fence(0));
+        assert_eq!(wait(q, gate, 10), S_OK);
+        assert_eq!(signal(q, after, 1), S_OK);
+        {
+            let _guard = releasing(Releaser::Helper);
+            crate::fence::set(gate, 10);
+            crate::fence::set(gate, 5);
+            drain_held(false);
+        }
+        assert_eq!(crate::fence::value(after), 1, "a value reached and moved back must meet the wait");
+        assert!(lock(&queue(q).held).is_empty());
+        // A new wait for the same value is not met by the old signal.
+        assert_eq!(wait(q, gate, 10), S_OK);
+        assert_eq!(signal(q, after, 2), S_OK);
+        {
+            let _guard = releasing(Releaser::Helper);
+            drain_held(false);
+            assert_eq!(crate::fence::value(after), 1);
+            crate::fence::set(gate, 10);
+            drain_held(false);
+        }
+        assert_eq!(crate::fence::value(after), 2);
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(gate), 0);
+        assert_eq!(release_com(after), 0);
     }
 
     const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709

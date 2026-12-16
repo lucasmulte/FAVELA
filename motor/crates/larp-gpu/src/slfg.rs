@@ -1302,9 +1302,10 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
-        // (Reflex's own frame limiter, which NVIDIA's dynamic is made for,
-        // is not used yet: the guide's 6.3.)
-        frame_limit_us: 0,
+        // FAVELA (15/12, for 0.6.18): Reflex's own frame limiter, which
+        // NVIDIA's dynamic is made for (the guide's 6.3): the launcher's
+        // limit (`LARP_REFLEX_LIMIT_US`), 0 for none.
+        frame_limit_us: crate::reflex::frame_limit_us(),
         use_markers_to_optimize: false,
         virtual_key: 0,
         id_thread: 0,

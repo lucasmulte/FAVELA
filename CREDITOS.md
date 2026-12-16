@@ -17,6 +17,21 @@ O motor FAVELA é **trabalho de outras pessoas com mais coisas por cima**. Sem e
 
 O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md` do motor, dentro dessa pasta, trazem os nomes e os créditos mais detalhados. Foram trechos portados com crédito do VIctory-NVIDIA (GPL-3.0), que também é citado lá. / The commit history in [`motor/`](motor/) and the engine's own `README.md` and `CHANGELOG.md` inside it carry the more detailed names and credits. Some parts were ported with credit from VIctory-NVIDIA (GPL-3.0), also cited there.
 
+## Portes da 0.6.18 (motor FAVELA-34) / Ports in 0.6.18 (engine FAVELA-34)
+
+Seis correções do larpcity/larp, GPL-3.0, com o autor e o PR na mensagem de cada commit em [`motor/`](motor/). / Six fixes from larpcity/larp, GPL-3.0; each commit in [`motor/`](motor/) names the author and the PR.
+
+### larpcity/larp
+
+| Área / Area | PRs |
+|---|---|
+| Geometria de ray tracing sem triângulos empacotados nem índices não lê endereço inválido / A ray-tracing geometry with no packed triangles and no indices no longer reads an invalid address | larpcity/larp#6856 (ExzoTikStyle) |
+| Contagem dos envios em partes sem apagar reservas em leitura; espera por espaço acorda na hora / Piecewise upload accounting keeps reservations still being read; waits for room wake at once | larpcity/larp#6855 (ExzoTikStyle) |
+| Resolves de MSAA conferidos; casos inválidos pulados com aviso (`LARP_LIST_GUARDS`) / MSAA resolves validated; invalid cases skipped with a warning (`LARP_LIST_GUARDS`) | larpcity/larp#6862 (ExzoTikStyle) |
+| Espera de cerca cumprida mesmo se um sinal posterior volta o valor (`LARP_FENCE_THRESHOLDS`) / A fence wait stays fulfilled when a later signal winds the value back (`LARP_FENCE_THRESHOLDS`) | larpcity/larp#6859 (ExzoTikStyle) |
+| Na escala 1, todo upscaler recebe o tamanho real da saída / At scale 1 every upscaler gets the real output size | larpcity/larp#6803 (tasoby, carrying #3690 by xmorvay) |
+| Alocador das texturas colocadas tenta de novo depois de uma falha / The placed-texture allocator retries after a failure | larpcity/larp#4950 (saurabhbhoir456) |
+
 ## Portes da 0.6.17 (motor FAVELA-33) / Ports in 0.6.17 (engine FAVELA-33)
 
 O motor FAVELA-33 traz as ligações promovidas do vodka e dois portes do larpcity/larp. / The FAVELA-33 engine brings vodka's promoted bindings and two larpcity/larp ports.

@@ -39,6 +39,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod placedrt;
+mod present;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -63,6 +64,8 @@ pub mod dlssfg;
 /// loaded before the host device on the cards they are for; from skuza-oss/vodka.
 mod extras;
 pub mod rr;
+/// FAVELA: DLSS 5's neural rendering experiment on the upscaler's NGX path (`LARP_DLSS5`; [`crate::dlss`]).
+pub mod nr;
 /// FAVELA (13/12): the title's cinema bars and the window's told to DLSS frame generation (`LARP_FG_BARS`).
 mod bars;
 /// FAVELA (10/12): the swap chain on a queue of its own (`LARP_FG_PRESENT_QUEUE=1`).

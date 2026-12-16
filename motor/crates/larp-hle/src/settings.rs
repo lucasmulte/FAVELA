@@ -605,7 +605,8 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
             // FAVELA (14/12): XeSS-FG, taken when the swap chain is first made.
             larp_gpu::xefg::ask_backend(value == Some(2.0));
         }
-        Target::NeuralRendering => {}
+        // FAVELA: DLSS 5's word, taken at the start (`larp_gpu::nr`).
+        Target::NeuralRendering => larp_gpu::nr::ask(value.map(|v| v == 1.0)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::Language => {
             const LANG_TAGS: [&str; 8] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "pt-BR"];

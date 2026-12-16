@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.17" src="https://img.shields.io/badge/vers%C3%A3o-0.6.17-107c10">
+  <img alt="Versão 0.6.18" src="https://img.shields.io/badge/vers%C3%A3o-0.6.18-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="docs/PERGUNTAS-COMUNS.md">Perguntas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
@@ -92,6 +92,8 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 6. Escolha a **predefinição** (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Médio, Xbox Series X Alto, PS5 Pro ou PC), ou deixe o botão **Configurar para o meu PC** escolher, e clique em **JOGAR**.
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
+
+**Versão 0.6.18:** lançador 0.6.18 com o motor **FAVELA-34**: o lançador baixa a tabela BCPack do anexo da release (conferida por tamanho e SHA-256; o instalador não a traz), a opção experimental **FP16 nativo por programa** (desligada por padrão; medida só em NVIDIA, em AMD/Intel não testada), o degrau **PC (Extremo)** na escada de qualidade (experimental) e seis correções portadas do larpcity/larp. Veja as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.18).
 
 **Versão 0.6.17:** lançador 0.6.17 com o motor **FAVELA-33**: ligações promovidas ligadas por padrão (medido no jogo, ABBA na mesma sessão: **−1,5 a −1,7 ms por quadro** nesta versão; **−2,0 ms** na prova original do mecanismo), guarda exata da assinatura de raiz, os programas de computação do sol fora das promovidas, correção das leituras constantes, limite de quadros 120 e Ilimitado no lançador e geração de quadros da Intel (XeSS FG) com XeLL. Veja as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.17).
 

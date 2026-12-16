@@ -575,6 +575,10 @@ pub const FRAME_GENERATION_TARGET_KEY: &str = "frame_generation_target";
 pub const FRAME_GENERATION_BACKEND_KEY: &str = "frame_generation_backend";
 pub const FRAME_GENERATION_BACKEND_WHEN: &str = "Streamline is loaded before the device is made, once, at start";
 
+/// FAVELA: the key of DLSS 5's row, and why it waits for the next start.
+pub const DLSS5_KEY: &str = "dlss5";
+pub const DLSS5_WHEN: &str = "its feature is made with the upscaler's context, once, at start";
+
 /// Why `reflection_quality` waits for the next start instead of the title's frame reset:
 /// a crash (0x80000003) was reported after changing reflections during play. Ported from
 /// vodka v0.7.0 (commit ad61e457, vodka issue #931), GPL-3.0: the choice is written at once
@@ -839,7 +843,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size, each side as a part of the output's: native 1.0 (with the upscaler off the game's own TAA, under DLSS DLAA, under FSR Native AA; Series X only, needs the most VRAM), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. With the upscaler off only Native changes the game's two thirds.",
+        about: "Render size, each side as a part of the output's: native 1.0 (with the upscaler off the game's own TAA, under DLSS DLAA, under FSR Native AA; Series X only, needs the most VRAM), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, these to the nearest multiple of 16 pixels (native is the output size itself). With the upscaler off only Native changes the game's two thirds.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -1059,14 +1063,14 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FG_BACKEND"),
     },
     Setting {
-        key: "dlss5",
+        key: DLSS5_KEY,
         page: Page::Picture,
         label: "DLSS 5",
-        about: "NVIDIA's neural rendering: a model that adds light and material detail to the finished frame, beside upscaling and frame generation. It runs once NVIDIA publishes its plugin for developers (sl.dlss_nr.dll).",
+        about: "NVIDIA's neural rendering: a model that adds light and material detail to the finished frame, beside upscaling and frame generation. A quality mode, not a speed one: the pass costs frames of its own (measured +9.4 ms at 4K on the project's card). It goes with the DLSS upscaler and NVIDIA's own components (sl.dlss_nr.dll and the model nvngx_dlssnr.dll, both signed by NVIDIA) in the package; without them the status line says they are not there. Taken at the next start.",
         target: Target::NeuralRendering,
-        choices: &[c("off", 0.0)],
-        when: When::Now,
-        env: None,
+        choices: SWITCH,
+        when: When::Start(DLSS5_WHEN),
+        env: Some("LARP_DLSS5"),
     },
     Setting {
         key: "reflex",
@@ -1426,6 +1430,27 @@ mod when_tests {
             assert_eq!(s.when, RT_LOCAL_SHADOWS_WHEN);
         }
         assert!(matches!(RT_LOCAL_SHADOWS_WHEN, When::Start(_)));
+    }
+}
+
+/// FAVELA: DLSS 5's option (`larp_gpu::nr`).
+#[cfg(test)]
+mod dlss5_tests {
+    use super::{DLSS5_KEY, DLSS5_WHEN, Page, SETTINGS, Target, When};
+
+    #[test]
+    fn dlss5_is_a_switch_off_by_default_taken_at_the_next_start() {
+        let s = SETTINGS.iter().find(|s| s.key == DLSS5_KEY).expect("the option is there");
+        assert_eq!(s.target, Target::NeuralRendering);
+        assert_eq!(s.env, Some("LARP_DLSS5"));
+        assert_eq!(s.when, When::Start(DLSS5_WHEN));
+        assert_eq!(s.page, Page::Picture);
+        let choices: Vec<(&str, f64)> = s.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("off", 0.0), ("on", 1.0)]);
+        assert_eq!(Target::NeuralRendering.layer_default(), Some("off"));
+        assert!(!Target::NeuralRendering.in_block(), "one of the layer's own options, no field of the title's");
+        // One option only sets it.
+        assert_eq!(SETTINGS.iter().filter(|s| s.target == Target::NeuralRendering).count(), 1);
     }
 }
 

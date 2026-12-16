@@ -3,7 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -28,8 +28,87 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// What waits for the value to reach its own: events to set (handles as
+    /// integers) and queues' waits ([`FenceWait`]). Registering and each
+    /// signal's publication share this lock.
+    waiters: Mutex<Vec<(u64, Completion)>>,
+}
+
+enum Completion {
+    Event(usize),
+    /// A queue's wait: set once a signal reached it, which a later signal
+    /// moving the fence back (deferred signals settled in a row, 10 then 5)
+    /// does not undo.
+    Threshold(Arc<OnceLock<()>>),
+}
+
+/// `LARP_FENCE_THRESHOLDS` (default on; read once): a queue's wait for a
+/// fence is met by a signal that reached its value even when a later signal
+/// moved the fence back before the queue looked ([`FenceWait`]). Ported from
+/// larpcity/larp #6859 (ExzoTikStyle). `0`: a wait looks only at the value
+/// now, as before.
+fn thresholds_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_FENCE_THRESHOLDS").is_none() || larp_core::switch::on("LARP_FENCE_THRESHOLDS");
+        if !on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_FENCE_THRESHOLDS=0: a queue's fence wait looks only at the value now (a value reached and moved back before it looks is missed)"
+            );
+        }
+        on
+    })
+}
+
+/// One queue's wait for a fence to reach `target`, holding a reference to
+/// the fence until it is let go (larpcity 6e1c82a #3033), and registered
+/// with it so a signal that reaches `target` is remembered.
+pub(crate) struct FenceWait {
+    pub(crate) fence: FenceRef,
+    pub(crate) target: u64,
+    reached: Option<Arc<OnceLock<()>>>,
+}
+
+impl FenceWait {
+    /// Registered before anything settles. A wait `behind_work` (the queue
+    /// holds something before it) is registered even if the value is there
+    /// now: it takes its place in line, and a signal before this one does
+    /// not count for it. `None`: not behind work and already reached.
+    pub(crate) fn register(this: This, target: u64, behind_work: bool) -> Option<Self> {
+        let f = fence(this);
+        let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if !behind_work && f.value.load(Ordering::Acquire) >= target {
+            return None;
+        }
+        let reached = thresholds_on().then(|| {
+            let reached = Arc::new(OnceLock::new());
+            waiters.push((target, Completion::Threshold(Arc::clone(&reached))));
+            reached
+        });
+        drop(waiters);
+        Some(Self { fence: FenceRef::retain(this), target, reached })
+    }
+
+    /// The value is there now (a signal, or a list's bottom-of-pipe write),
+    /// or a signal reached it since the wait was registered.
+    pub(crate) fn met(&self) -> bool {
+        value(self.fence.as_this()) >= self.target || self.reached.as_ref().is_some_and(|r| r.get().is_some())
+    }
+}
+
+impl Drop for FenceWait {
+    fn drop(&mut self) {
+        // A signal takes its own registrations away; a direct write, a forced
+        // pass at a present or the queue's release ends a wait without one.
+        if let Some(reached) = &self.reached
+            && reached.get().is_none()
+        {
+            let f = fence(self.fence.as_this());
+            let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            waiters.retain(|(_, w)| !matches!(w, Completion::Threshold(r) if Arc::ptr_eq(r, reached)));
+        }
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -198,7 +277,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, Completion::Event(event as usize)));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -210,14 +289,21 @@ pub(crate) fn set(this: This, value: u64) {
     fence.value.store(value, Ordering::Release);
     wake_address((&raw const fence.value).cast());
     crate::framewaits::reached(this as usize, value);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
+    waiters.retain(|(wanted, completion)| {
+        if *wanted > value {
+            return true;
         }
-        !reached
+        match completion {
+            Completion::Event(event) => {
+                set_event(*event);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::fence_set(*event);
+            }
+            Completion::Threshold(reached) => {
+                let _ = reached.set(());
+            }
+        }
+        false
     });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
@@ -249,3 +335,51 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+
+/// Port of larpcity/larp #6859's fence test (ExzoTikStyle).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        out
+    }
+
+    #[test]
+    fn letting_a_wait_go_keeps_its_peer_and_direct_writes_still_count() {
+        let f = make_fence(0);
+        let register = |target| FenceWait::register(f, target, false).expect("fence below target");
+        assert!(FenceWait::register(f, 0, false).is_none());
+        let first = register(10);
+        let peer = register(10);
+        let higher = register(11);
+        drop(first);
+        assert_eq!(fence(f).waiters.lock().unwrap().len(), 2);
+        set(f, 10);
+        set(f, 5);
+        assert!(peer.met(), "a value reached and moved back still meets the wait");
+        assert!(!higher.met());
+        // A list writing the value without a signal.
+        fence(f).value.store(11, Ordering::Release);
+        assert!(higher.met());
+        drop((peer, higher));
+        assert!(fence(f).waiters.lock().unwrap().is_empty());
+        assert_eq!(release(f), 0);
+    }
+
+    #[test]
+    fn a_wait_behind_work_does_not_count_a_signal_before_it() {
+        let f = make_fence(0);
+        set(f, 10);
+        let wait = FenceWait::register(f, 10, true).expect("behind work: always registered");
+        set(f, 5);
+        assert!(!wait.met());
+        set(f, 10);
+        set(f, 5);
+        assert!(wait.met());
+        drop(wait);
+        assert_eq!(release(f), 0);
+    }
+}

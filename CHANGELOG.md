@@ -2,6 +2,16 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.18
+Lançador 0.6.18 + motor **FAVELA-34** (commit b66399b).
+- **A tabela BCPack é baixada pelo lançador** do anexo da release (a mais recente, depois a v0.6.17) e instalada só se tiver 77.982 bytes e o SHA-256 conhecido. O instalador não traz a tabela.
+- **FP16 nativo por programa** (experimental, desligado por padrão; NVIDIA, AMD e Intel): caixa em Configurações > Tela; dois programas em meia precisão nativa (`LARP_NATIVE_FP16_PROGRAMS=padrao`). Medido só em NVIDIA (−1,27 ms no ABBA leve, tela inicial igual byte a byte); em AMD/Intel, não testado.
+- **Degrau PC (Extremo)** na linha Qualidade, acima do PS5 Pro, marcado pelo lançador como experimental e não recomendado (o motor declara `perfil_extremo=1`).
+- Seis correções portadas do larpcity/larp: #6856, #6855, #6862 (`LARP_LIST_GUARDS`, ligado), #6859 (`LARP_FENCE_THRESHOLDS`, ligado), #6803 e #4950.
+- O motor já entende `LARP_PRESENT_SYNC` e `LARP_REFLEX_LIMIT_US`, mas o lançador ainda não as manda; DLSS 5 só preparado, travado e invisível.
+- Fora desta versão: o preparo dos shaders dentro da janela do jogo.
+- Depois de atualizar, os shaders são preparados de novo uma vez.
+
 ## 0.6.17
 Lançador 0.6.17 (o mesmo da 0.6.16) + motor **FAVELA-33** (commit 0a4e615).
 - **Ligações promovidas ligadas por padrão** (porte do vodka v0.7.2): as visões constantes estáticas das tabelas viram visões de raiz, no tamanho exato de cada uma. Medido no jogo (4K, RT, DLSS Qualidade, FG 2x, cópia do save), ABBA na mesma sessão: 40,2/40,5 → 38,7/38,8 ms por quadro (**−1,5/−1,7 ms**); na prova original do mecanismo, **−2,0 ms** (39,3 → 37,3). `LARP_PROMOTE_TABLE_CBV=0` volta ao jeito antigo.

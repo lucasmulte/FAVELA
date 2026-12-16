@@ -628,6 +628,105 @@ pub fn native_fp16() -> bool {
     })
 }
 
+/// FAVELA (16/12): the programs measured and checked with native 16-bit codegen on their own
+/// (`muse/relatorios/fp16-nativo-abba-2026-12-16.md`): the pixel program 4a399c41 (its float16
+/// arithmetic emulated costs 67 % of its time on NVIDIA) and the compute 71883e40
+/// (TemporalResolve2). What `LARP_NATIVE_FP16_PROGRAMS=padrao` names.
+pub const NATIVE_FP16_VETTED: &[u64] = &[0x4a39_9c41_7a23_9bc8, 0x7188_3e40_620a_567a];
+
+/// `LARP_NATIVE_FP16_PROGRAMS`'s value: program hashes (the 16 hex digits a program is known by,
+/// `by_hash::hash`), separated by commas, spaces or semicolons; `padrao` (or `default`) stands for
+/// [`NATIVE_FP16_VETTED`]. Unreadable entries are left out. Unset or empty: none.
+fn parse_native_fp16_programs(value: Option<&str>) -> Vec<u64> {
+    let mut out = Vec::new();
+    for item in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|s| !s.is_empty()) {
+        if item.eq_ignore_ascii_case("padrao") || item.eq_ignore_ascii_case("default") {
+            out.extend_from_slice(NATIVE_FP16_VETTED);
+        } else if let Ok(h) = u64::from_str_radix(item.trim_start_matches("0x").trim_start_matches('#'), 16) {
+            out.push(h);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The programs whose translation emits native 16-bit `half` operations when the global
+/// [`native_fp16`] is off (`LARP_NATIVE_FP16_PROGRAMS`, opt-in, empty by default). The global
+/// switch changes the image of at least one interface program (the "Space" key prompt of the
+/// title screen), so the native forms go only where a program was measured and checked.
+pub fn native_fp16_programs() -> &'static [u64] {
+    #[cfg(test)]
+    if let Some(list) = TEST_NATIVE_FP16_PROGRAMS.with(std::cell::Cell::get) {
+        return list;
+    }
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_native_fp16_programs(std::env::var("LARP_NATIVE_FP16_PROGRAMS").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`native_fp16_programs`] for the tests of this thread.
+    pub(crate) static TEST_NATIVE_FP16_PROGRAMS: std::cell::Cell<Option<&'static [u64]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether native 16-bit codegen is on for the program `hash`: on a host that offers it and
+/// without `LARP_F16_NEAREST=1`, every program with `LARP_NATIVE_FP16=1`, else the programs of
+/// `LARP_NATIVE_FP16_PROGRAMS`. 0 (no program entered) is never in the list.
+pub fn native_fp16_for(hash: u64) -> bool {
+    native_fp16_in(hash, native_fp16(), native_fp16_programs(), !f16_nearest() && lower::host_native_fp16())
+}
+
+/// [`native_fp16_for`] with its inputs given (`global`: [`native_fp16`]; `host`: whether the host
+/// and `LARP_F16_NEAREST` allow native forms at all).
+fn native_fp16_in(hash: u64, global: bool, list: &[u64], host: bool) -> bool {
+    host && (global || (hash != 0 && list.binary_search(&hash).is_ok()))
+}
+
+#[cfg(test)]
+mod native_fp16_programs_tests {
+    use super::*;
+
+    #[test]
+    fn the_list_reads_hashes_and_the_vetted_name() {
+        assert!(parse_native_fp16_programs(None).is_empty());
+        assert!(parse_native_fp16_programs(Some("")).is_empty());
+        assert!(parse_native_fp16_programs(Some(" , ;")).is_empty());
+        let mut vetted = NATIVE_FP16_VETTED.to_vec();
+        vetted.sort_unstable();
+        assert_eq!(parse_native_fp16_programs(Some("padrao")), vetted);
+        assert_eq!(parse_native_fp16_programs(Some("DEFAULT")), vetted);
+        assert_eq!(
+            parse_native_fp16_programs(Some("71883e40620a567a, #4a399c417a239bc8;0x71883e40620a567a not-a-hash")),
+            vetted,
+            "prefixes and repeats; an unreadable entry is left out"
+        );
+        assert_eq!(parse_native_fp16_programs(Some("2af15279e972b948")), vec![0x2af1_5279_e972_b948]);
+    }
+
+    #[test]
+    fn only_listed_programs_get_native_forms_and_only_where_the_host_allows() {
+        let list = parse_native_fp16_programs(Some("padrao"));
+        let (pixel, compute, other) = (0x4a39_9c41_7a23_9bc8, 0x7188_3e40_620a_567a, 0x2af1_5279_e972_b948);
+        assert!(native_fp16_in(pixel, false, &list, true));
+        assert!(native_fp16_in(compute, false, &list, true));
+        assert!(!native_fp16_in(other, false, &list, true), "a program outside the list is translated as before");
+        assert!(!native_fp16_in(0, false, &list, true), "no program entered");
+        assert!(!native_fp16_in(pixel, false, &list, false), "a host without native 16-bit ops");
+        assert!(!native_fp16_in(pixel, false, &[], true), "empty by default: as before");
+        assert!(native_fp16_in(other, true, &[], true), "the global switch still covers every program");
+        assert!(!native_fp16_in(other, true, &[], false));
+    }
+
+    #[test]
+    fn the_test_override_is_the_list_read() {
+        static LIST: &[u64] = &[1, 2];
+        TEST_NATIVE_FP16_PROGRAMS.set(Some(LIST));
+        assert_eq!(native_fp16_programs(), LIST);
+        TEST_NATIVE_FP16_PROGRAMS.set(None);
+    }
+}
+
 /// Whether `s_barrier` omits the global UAV memory fence bit when CFG reachability proves no UAV
 /// store/atomic can reach that barrier (`LARP_SMART_BARRIER=1`, opt-in).
 pub fn smart_barrier() -> bool {

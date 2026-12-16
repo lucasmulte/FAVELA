@@ -49,7 +49,7 @@ As abas Mods (ações, não opções) e Controle (o atalho do controle e os "Ata
 | `frame_generation_target` | NVIDIA e DLSS | Dynamic target | ao vivo |
 | `frame_generator` | NVIDIA e DLSS | Frame generator | ao vivo |
 | `frame_generation_backend` | NVIDIA e DLSS | Frame generation backend | reinício |
-| `dlss5` | NVIDIA e DLSS | DLSS 5 | ao vivo |
+| `dlss5` | NVIDIA e DLSS | DLSS 5 | reinício |
 | `reflex` | NVIDIA e DLSS | NVIDIA Reflex | ao vivo |
 | `frame_warp` | NVIDIA e DLSS | Reflex 2 (Frame Warp, experimental) | ao vivo |
 | `xell` | NVIDIA e DLSS | Intel XeLL (low latency) | ao vivo |

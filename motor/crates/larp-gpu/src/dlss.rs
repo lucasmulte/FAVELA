@@ -435,12 +435,36 @@ pub fn live() -> bool {
 
 /// FAVELA: whether NVIDIA's plugin of DLSS 5 (`sl.dlss_nr`, the feature 1004 of
 /// Streamline's headers) lies in the model folder `LARP_DLSS_PATH`. Looked for
-/// only: the public SDK (Streamline 2.14.16, DLSS 310.9.16) ships neither the
-/// plugin nor the header of its options, so there is no call to make yet.
+/// only: the plugin and the model ([`neural_rendering_runtime`]) do ship with
+/// games that run DLSS 5 (Streamline 2.14.16, DLSS 310.9.16, NVIDIA-signed),
+/// and the header of the plugin's options (`sl_dlss_nr.h`), which is
+/// in no SDK, was recovered from the plugin itself on 2026-12-15
+/// (`crate::slfg::abi::DlssNrOptions`). The call this engine makes is
+/// NGX's, on its own path: [`neural_render`], behind `LARP_DLSS5`
+/// ([`crate::nr`]; `docs/dlss5-design.md`).
 pub fn neural_rendering() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
         std::env::var_os("LARP_DLSS_PATH").is_some_and(|p| std::path::Path::new(&p).join("sl.dlss_nr.dll").is_file())
+    })
+}
+/// FAVELA: whether the model of DLSS 5 (`nvngx_dlssnr.dll`, the NGX feature
+/// 18 the plugin runs) lies where the core looks for it: in the model folder
+/// `LARP_DLSS_PATH`, beside the plugin [`neural_rendering`] looks for, or
+/// beside the engine's own executable -- the place the proof of 2026-12-15
+/// found it at (the core refused the feature until the model stood beside
+/// the executable that runs; the package puts it there). Looked for only,
+/// like it.
+pub fn neural_rendering_runtime() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let in_path = std::env::var_os("LARP_DLSS_PATH")
+            .is_some_and(|p| std::path::Path::new(&p).join("nvngx_dlssnr.dll").is_file());
+        let beside = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("nvngx_dlssnr.dll").is_file()))
+            .unwrap_or(false);
+        in_path || beside
     })
 }
 
@@ -594,7 +618,8 @@ pub fn answers() -> bool {
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// line of the title's grid ([`GRID`]) that is not past the output's; at
+/// native the output's own size ([`scaled_size`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let selected = taken();
     let mut scale = f32::from_bits(selected as u32);
@@ -633,10 +658,13 @@ fn lit_scale(width: i32, height: i32, scale: f32) -> f32 {
 }
 
 /// Each side the scale of the output's, to the nearest line of the title's
-/// grid ([`GRID`]) not past the output's; native DLAA uses the output
-/// rectangle itself, 1080-line outputs too (vodka bc10254c).
-fn scaled_size(width: i32, height: i32, scale: f32, upscaler: u32) -> (i32, i32) {
-    let unit = if upscaler == DLSS && scale == 1.0 { 1 } else { GRID };
+/// grid ([`GRID`]) not past the output's; native (DLAA, FSR Native AA) uses
+/// the output rectangle itself, 1080-line outputs too (vodka bc10254c for
+/// DLSS; larpcity/larp #6803 for every upscaler: the grid line below 1080
+/// is 1072, and native was upscaled by 8 lines). `_upscaler` stays for the
+/// callers and tests that name one.
+fn scaled_size(width: i32, height: i32, scale: f32, _upscaler: u32) -> (i32, i32) {
+    let unit = if scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit) + 0.5).floor() as i32;
         lines.min(output / unit).max(1) * unit
@@ -668,6 +696,12 @@ const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
 /// FAVELA: `NVSDK_NGX_Feature_RayReconstruction` (`nvsdk_ngx_defs.h`), the
 /// model `nvngx_dlssd.dll` ([`crate::rr`]).
 const NGX_FEATURE_RAY_RECONSTRUCTION: i32 = 13;
+/// FAVELA: DLSS 5's neural rendering feature, the one the Streamline
+/// plugin's backend runs (its `DLSSNR.*` parameters;
+/// `docs/dlss5-design.md`). The public `nvsdk_ngx_defs.h` enum this
+/// list is mirrored from does not name it; the plugin's own strings
+/// and its create call do (18).
+const NGX_FEATURE_NEURAL_RENDERING: i32 = 18;
 /// `NVSDK_NGX_Result_Success`.
 const NGX_SUCCESS: u32 = 0x1;
 const DLSS_IS_HDR: i32 = 1 << 0;
@@ -1267,6 +1301,10 @@ struct Context {
     /// Whether [`Context::rr`] ever held a feature: what a dispatch with
     /// Ray Reconstruction off reads in place of taking its lock.
     rr_made: AtomicBool,
+    /// FAVELA: DLSS 5's neural rendering feature ([`neural_render`]),
+    /// apart from Super Resolution's: none until `LARP_DLSS5` asks
+    /// for its evaluation and a frame has been upscaled.
+    nr: Mutex<Option<Arc<Feature>>>,
 }
 
 /// FAVELA: what a Ray Reconstruction feature is asked for.
@@ -1563,6 +1601,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         history: History::default(),
         rr: Mutex::new(RrSlot::default()),
         rr_made: AtomicBool::new(false),
+        nr: Mutex::new(None),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -2020,6 +2059,175 @@ fn ray_reconstruct(
     Some(reset)
 }
 
+
+/// Makes a neural rendering feature on `list` for an output of
+/// `output`, with the parameters the plugin's own backend sets at the
+/// making: the output's size and its preset hint, under the generic
+/// masks Super Resolution's making sets too. `None`: the core refused
+/// (or no map could be had) -- [`crate::nr`] has ended the experiment
+/// for the run by the time this returns.
+fn make_nr_feature(ngx: &Ngx, list: *mut c_void, output: [u32; 2]) -> Option<Feature> {
+    let mut params = std::ptr::null_mut();
+    // SAFETY: the export; it writes the map's pointer.
+    let result = unsafe { (ngx.allocate)(&mut params) };
+    if !succeeded(result) || params.is_null() {
+        crate::nr::create_refused(result);
+        return None;
+    }
+    let map = Map { params, layout: ngx.layout };
+    map.set_u32(c"CreationNodeMask", 1);
+    map.set_u32(c"VisibilityNodeMask", 1);
+    map.set_u32(c"DLSSNR.Width", output[0]);
+    map.set_u32(c"DLSSNR.Height", output[1]);
+    map.set_u32(c"DLSSNR.Hint.Render.Preset", 0);
+    map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: an open host list, a map of the core's and its out pointer.
+    let result = unsafe { (ngx.create)(list, NGX_FEATURE_NEURAL_RENDERING, params, &mut handle) };
+    if !succeeded(result) || handle.is_null() {
+        // SAFETY: a map from `allocate`.
+        unsafe { (ngx.destroy)(params) };
+        crate::nr::create_refused(result);
+        return None;
+    }
+    crate::nr::feature_made(output);
+    Some(Feature { handle: handle as usize, params: params as usize, render: output, output, auto_exposure: false, packed: None })
+}
+
+/// The parameters of a neural rendering evaluation, the plugin's own
+/// set (`DLSSNR.*`): the finished colour read and written in place
+/// (the uplift's output may be its input's own resource), the frame's
+/// depth and motion vectors with their subrects, and the tuning at
+/// neutral values -- an intensity of 1.0 (the one default the
+/// recovered options themselves carry), the strengths at 1.0, no
+/// automatic mask, the first style and preset. The experiment's
+/// knobs ([`crate::nr::knobs`]) may scale the tuning and ask for the
+/// automatic mask; a run that names neither sees the values above.
+fn set_nr_evaluation(map: &Map, e: &Evaluated, output: [u32; 2], vectors: [u32; 2], depth_inverted: bool, reset: bool) {
+    map.set_resource(c"DLSSNR.Color", e.out);
+    map.set_resource(c"DLSSNR.Output", e.out);
+    map.set_resource(c"DLSSNR.Depth", e.depth);
+    map.set_resource(c"DLSSNR.MVec", e.vectors);
+    map.set_u32(c"DLSSNR.Width", output[0]);
+    map.set_u32(c"DLSSNR.Height", output[1]);
+    map.set_u32(c"DLSSNR.ColorSubrectBaseX", 0);
+    map.set_u32(c"DLSSNR.ColorSubrectBaseY", 0);
+    map.set_u32(c"DLSSNR.ColorSubrectWidth", output[0]);
+    map.set_u32(c"DLSSNR.ColorSubrectHeight", output[1]);
+    map.set_u32(c"DLSSNR.OutputSubrectBaseX", 0);
+    map.set_u32(c"DLSSNR.OutputSubrectBaseY", 0);
+    map.set_u32(c"DLSSNR.OutputSubrectWidth", output[0]);
+    map.set_u32(c"DLSSNR.OutputSubrectHeight", output[1]);
+    map.set_u32(c"DLSSNR.DepthSubrectBaseX", 0);
+    map.set_u32(c"DLSSNR.DepthSubrectBaseY", 0);
+    map.set_u32(c"DLSSNR.DepthSubrectWidth", e.render[0]);
+    map.set_u32(c"DLSSNR.DepthSubrectHeight", e.render[1]);
+    map.set_u32(c"DLSSNR.MVecSubrectBaseX", 0);
+    map.set_u32(c"DLSSNR.MVecSubrectBaseY", 0);
+    map.set_u32(c"DLSSNR.MVecSubrectWidth", vectors[0]);
+    map.set_u32(c"DLSSNR.MVecSubrectHeight", vectors[1]);
+    let scale = sanitize_mv_scale(e.scale);
+    map.set_f32(c"DLSSNR.MVecScaleX", scale[0]);
+    map.set_f32(c"DLSSNR.MVecScaleY", scale[1]);
+    map.set_u32(c"DLSSNR.DepthInverted", u32::from(depth_inverted));
+    map.set_u32(c"DLSSNR.Reset", u32::from(reset));
+    map.set_u32(c"DLSSNR.Hint.Render.Preset", 0);
+    let knobs = crate::nr::knobs();
+    map.set_f32(c"DLSSNR.Intensity", knobs.tune);
+    map.set_f32(c"DLSSNR.LocalToneStrength", knobs.tune);
+    map.set_f32(c"DLSSNR.LocalStructureStrength", knobs.tune);
+    map.set_f32(c"DLSSNR.SkinStructureStrength", knobs.tune);
+    map.set_u32(c"DLSSNR.UseAutoMask", u32::from(knobs.auto_mask));
+    map.set_u32(c"DLSSNR.MaskBlendMode", 0);
+    map.set_u32(c"DLSSNR.Style", 0);
+}
+
+/// FAVELA: DLSS 5's neural rendering on the finished frame
+/// ([`crate::nr`]), behind `LARP_DLSS5` alone, called where a dispatch
+/// has been evaluated: stage 1 makes a feature once, on this list, and
+/// lets it go again with the list's run; stage 2 keeps a feature of
+/// the output's size in the context and evaluates it in place on the
+/// upscaler's output. A refusal at either step ends it for the run,
+/// and the frame goes out as it would have without it.
+fn neural_render(
+    ngx: &Ngx,
+    ctx: &Context,
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    e: &Evaluated,
+    output: [u32; 2],
+    reset: bool,
+) {
+    if !crate::nr::wanted() || crate::nr::stopped() {
+        return;
+    }
+    let raw = list.list.as_raw();
+    if !crate::nr::evaluates() {
+        // Stage 1: the making alone, once in the run.
+        if !crate::nr::probe_once() {
+            return;
+        }
+        let made = {
+            let _held = lock();
+            make_nr_feature(ngx, raw, output)
+        };
+        // The making records into the list, made or refused.
+        state.after_foreign(list);
+        if let Some(feature) = made {
+            crate::nr::create_made();
+            // The list's run holds it until it has run; its drop then
+            // releases it, as an evaluated feature's does.
+            list.hold(Box::new(Arc::new(feature)));
+        }
+        return;
+    }
+    // Stage 2: a feature of the output's size, then its evaluation.
+    let mut made_here = false;
+    let feature = {
+        let mut slot = ctx.nr.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|f| f.output == output) {
+            slot.clone()
+        } else {
+            let old = slot.take();
+            drop(old);
+            made_here = true;
+            let made = {
+                let _held = lock();
+                make_nr_feature(ngx, raw, output)
+            };
+            *slot = made.map(Arc::new);
+            slot.clone()
+        }
+    };
+    if made_here {
+        // The making records into the list, made or refused.
+        state.after_foreign(list);
+    }
+    let Some(feature) = feature else { return };
+    crate::cardzones::own(list, "layer: upscaler (DLSS NR)");
+    let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+    let vectors = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { output } else { e.render };
+    let result = {
+        let _held = lock();
+        set_nr_evaluation(&map, e, output, vectors, ctx.flags & FFX_DEPTH_INVERTED != 0, reset);
+        // SAFETY: an open host list, a live feature and its map; the
+        // resources are the upscaler's own, kept by the list.
+        unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+    };
+    // NGX left the list in a state of its own.
+    state.after_foreign(list);
+    // The list's run needs the feature: released only after it.
+    list.hold(Box::new(feature));
+    if succeeded(result) {
+        crate::nr::eval_ran();
+    } else {
+        // The feature goes, and the experiment with it.
+        let gone = ctx.nr.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(gone);
+        crate::nr::eval_failed(result);
+    }
+}
+
 /// A title resource's host copy, made readable as a draw's shader view is
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
@@ -2305,6 +2513,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
             ctx.history.evaluated(frame);
+            // FAVELA: DLSS 5's neural rendering on the finished frame,
+            // where `LARP_DLSS5` asks for it ([`crate::nr`]); with it
+            // off, nothing here is called and the frame is as it was.
+            neural_render(ngx, ctx, list, state, &evaluated, upscale, reset);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
@@ -2607,10 +2819,13 @@ mod native_tests {
         assert_eq!(resolved_scale(1.0, SeriesS, DLSS, None), QUALITY, "pools not ready");
         assert_eq!(resolved_scale(1.0, SeriesX, OWN, None), 1.0, "the Series X as before");
         assert_eq!(resolved_scale(0.5, SeriesS, DLSS, None), 0.5);
-        // Native DLAA renders the output rectangle itself; scaled modes keep the grid.
+        // Native (DLAA, FSR Native AA) renders the output rectangle itself
+        // (larpcity/larp #6803 for FSR); scaled modes keep the grid.
         assert_eq!(scaled_size(1920, 1080, 1.0, DLSS), (1920, 1080));
-        assert_eq!(scaled_size(1920, 1080, 1.0, FSR), (1920, 1072));
+        assert_eq!(scaled_size(1920, 1080, 1.0, FSR), (1920, 1080));
+        assert_eq!(scaled_size(1664, 936, 1.0, FSR), (1664, 936));
         assert_eq!(scaled_size(2560, 1440, 2.0 / 3.0, DLSS), (1712, 960));
+        assert_eq!(scaled_size(1920, 1080, 2.0 / 3.0, FSR), (1280, 720));
     }
 
     /// The render size for an output and a scale asked for.
@@ -2723,8 +2938,10 @@ mod rr_tests {
     #[test]
     fn the_feature_is_ray_reconstruction_and_success_is_success() {
         // `nvsdk_ngx_defs.h`: SuperSampling 1, RayReconstruction 13; Result_Success 1.
+        // Neural rendering (DLSS 5) is 18, the plugin's own backend's word for it.
         assert_eq!(super::NGX_FEATURE_SUPER_SAMPLING, 1);
         assert_eq!(super::NGX_FEATURE_RAY_RECONSTRUCTION, 13);
+        assert_eq!(super::NGX_FEATURE_NEURAL_RENDERING, 18);
         assert!(super::succeeded(super::NGX_SUCCESS));
         assert!(!super::succeeded(0xBAD0_0000) && !super::succeeded(0xBAD0_0010));
     }

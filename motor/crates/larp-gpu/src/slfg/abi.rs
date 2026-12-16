@@ -54,6 +54,11 @@ pub const FEATURE_REQUIREMENTS: StructType =
 pub const DLSS_OPTIONS: StructType = guid(0x6ac8_26e4, 0x4c61, 0x4101, [0xa9, 0x2d, 0x63, 0x8d, 0x42, 0x10, 0x57, 0xb8]);
 pub const DLSS_OPTIMAL_SETTINGS: StructType =
     guid(0xef1d_0957, 0xfd58, 0x4df7, [0xb5, 0x04, 0x8b, 0x69, 0xd8, 0xaa, 0x6b, 0x76]);
+/// FAVELA: the type id of `sl::DLSSNROptions`, DLSS 5's options. No
+/// header carries it; it was recovered from the plugin itself
+/// (2.14.16) on 2026-12-15 -- the id its `slSetData` searches the
+/// chained structures for (`DlssNrOptions` below).
+pub const DLSS_NR_OPTIONS: StructType = guid(0x29df_dfe0, 0x273a, 0x4e72, [0xb4, 0x92, 0x2d, 0xc8, 0x23, 0xd5, 0xb1, 0xad]);
 pub const DLSSG_OPTIONS: StructType = guid(0xfac5_f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]);
 pub const DLSSG_STATE: StructType = guid(0xcc8a_c8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]);
 pub const REFLEX_OPTIONS: StructType = guid(0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]);
@@ -69,6 +74,14 @@ pub const FEATURE_DLSS: u32 = 0;
 pub const FEATURE_REFLEX: u32 = 3;
 pub const FEATURE_PCL: u32 = 4;
 pub const FEATURE_DLSS_G: u32 = 1000;
+/// FAVELA: `sl::kFeatureDLSS_NR` (`sl_core_types.h` of the same headers):
+/// DLSS 5's neural rendering. Its plugin (`sl.dlss_nr.dll`) and model
+/// (`nvngx_dlssnr.dll`) ship with games, but its options header
+/// (`sl_dlss_nr.h`) is in no SDK: the structure was recovered from
+/// the plugin itself (`DLSS_NR_OPTIONS`, `DlssNrOptions` below), and
+/// the feature is asked of NGX's core on the upscaler's path instead
+/// (`crate::nr`; `docs/dlss5-design.md`).
+pub const FEATURE_DLSS_NR: u32 = 1004;
 
 // Buffer types (`sl::BufferType`).
 pub const BUFFER_DEPTH: u32 = 0;
@@ -83,6 +96,13 @@ pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
 /// part of the back buffer frame generation runs on (its subrect; from
 /// larpcity/larp#5190, GPL-3.0).
 pub const BUFFER_BACKBUFFER: u32 = 53;
+/// FAVELA: the uplift buffers of DLSS 5's neural rendering
+/// (`sl_core_types.h`): the finished colour it reads, the colour it
+/// writes (which may be the input's own resource) and an optional
+/// control mask.
+pub const BUFFER_UPLIFT_INPUT_COLOR: u32 = 70;
+pub const BUFFER_UPLIFT_OUTPUT_COLOR: u32 = 71;
+pub const BUFFER_UPLIFT_CONTROL_MASK: u32 = 72;
 
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;
@@ -424,6 +444,71 @@ impl DlssOptions {
     }
 }
 
+/// `sl::DLSSNROptions` (version 4): DLSS 5's neural rendering options.
+///
+/// The header (`sl_dlss_nr.h`) is in no SDK. This layout was recovered
+/// from the plugin itself (2.14.16) on 2026-12-15: the type id above is
+/// the one its `slSetData` searches the chained structures for, and the
+/// fields below are the ones that search's normalising copy reads --
+/// by offset, by kind, and by the version that brings each -- with the
+/// defaults that copy fills in for the fields a shorter version has
+/// not got (a float of 1.0, a word of 3, a word of 0). The copy the
+/// plugin keeps is 0x50 bytes, as this structure is. The mode and the
+/// output size are named as `DLSSOptions` names them and as the
+/// backend's own log prints them ("preset=%u performanceMode=%u");
+/// the backend takes the modes `eUltraQuality`, `eMaxQuality` and
+/// `eDLAA` and refuses the rest. The remaining words are named by
+/// their offset until a run proves what they steer; the tuning the
+/// backend evaluates by (its `DLSSNR.*` parameters) is set on NGX's
+/// parameter map on this engine's own path ([`crate::nr`]), not here.
+/// Nothing calls this yet: it is the recovered header, written down
+/// where route A of `docs/dlss5-design.md` takes it up.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssNrOptions {
+    pub base: BaseStructure,
+    /// The performance mode (`sl::DLSSMode`).
+    pub mode: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub word_2c: u32,
+    pub word_30: u32,
+    /// Version 2 brought the words that follow up to `float_40`.
+    pub word_34: u32,
+    pub word_38: u32,
+    pub byte_3c: u8,
+    /// The plugin's own default, for a structure of version 1, is 1.0.
+    pub float_40: f32,
+    /// Version 3. The plugin's own default is 3.
+    pub word_44: u32,
+    /// Version 4. The plugin's own default is 0.
+    pub word_48: u32,
+    pad_4c: u32,
+}
+
+impl DlssNrOptions {
+    /// A structure of version 4 as the plugin itself would fill it
+    /// from one of version 1: the mode and the output size named, and
+    /// every later field at the plugin's own default for it.
+    pub fn new(mode: u32, output: [u32; 2]) -> Self {
+        DlssNrOptions {
+            base: BaseStructure::new(DLSS_NR_OPTIONS, 4),
+            mode,
+            output_width: output[0],
+            output_height: output[1],
+            word_2c: 0,
+            word_30: 0,
+            word_34: 0,
+            word_38: 0,
+            byte_3c: FALSE,
+            float_40: 1.0,
+            word_44: 3,
+            word_48: 0,
+            pad_4c: 0,
+        }
+    }
+}
+
 /// `sl::DLSSOptimalSettings`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -680,6 +765,7 @@ pub type SlSetD3DDevice = unsafe extern "C" fn(*mut c_void) -> i32;
 // Per-feature functions (`slGetFeatureFunction`).
 pub type SlDlssGetOptimalSettings = unsafe extern "C" fn(*const DlssOptions, *mut DlssOptimalSettings) -> i32;
 pub type SlDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssOptions) -> i32;
+pub type SlDlssNrSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssNrOptions) -> i32;
 pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
@@ -763,6 +849,32 @@ mod tests {
         assert_eq!(offset_of!(AdapterInfo, vk_physical_device), 48);
     }
 
+    /// FAVELA: the DLSS 5 values of the same headers (`sl_core_types.h`).
+    #[test]
+    fn dlss_nr_values_match_the_headers() {
+        assert_eq!(FEATURE_DLSS_NR, 1004);
+        assert_eq!(BUFFER_UPLIFT_INPUT_COLOR, 70);
+        assert_eq!(BUFFER_UPLIFT_OUTPUT_COLOR, 71);
+        assert_eq!(BUFFER_UPLIFT_CONTROL_MASK, 72);
+    }
+
+    /// FAVELA: the recovered `sl::DLSSNROptions` (no header asserts
+    /// it; the plugin's own reading of the structure does, 2026-12-15).
+    #[test]
+    fn dlss_nr_options_lay_out_as_the_plugin_reads_them() {
+        assert_eq!(DLSS_NR_OPTIONS.data1, 0x29df_dfe0);
+        assert_eq!(offset_of!(DlssNrOptions, mode), 32);
+        assert_eq!(offset_of!(DlssNrOptions, output_width), 36);
+        assert_eq!(offset_of!(DlssNrOptions, output_height), 40);
+        assert_eq!(offset_of!(DlssNrOptions, byte_3c), 60);
+        assert_eq!(offset_of!(DlssNrOptions, float_40), 64);
+        assert_eq!(offset_of!(DlssNrOptions, word_44), 68);
+        assert_eq!(offset_of!(DlssNrOptions, word_48), 72);
+        assert_eq!(size_of::<DlssNrOptions>(), 80);
+        let options = DlssNrOptions::new(6, [3840, 2160]);
+        assert_eq!((options.mode, options.float_40, options.word_44, options.word_48), (6, 1.0, 3, 0));
+        assert_eq!(options.base.version, 4);
+    }
     /// Fields the SDK does not assert, laid out as the headers' C++ would.
     #[test]
     fn feature_structures_lay_out_as_the_headers() {

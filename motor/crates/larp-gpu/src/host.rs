@@ -2848,6 +2848,16 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
             && o4.Native16BitShaderOpsSupported.as_bool();
         larp_shader::emit::set_host_native_fp16(native_fp16_hw);
+        // FAVELA (16/12): the proof line of the per-program native 16-bit codegen, on every card
+        // (the `native_fp16 = ` of the translator's line below comes out only on AMD).
+        if !larp_shader::emit::native_fp16_programs().is_empty() {
+            tracing::info!(
+                host_supports = native_fp16_hw,
+                global = larp_shader::emit::native_fp16(),
+                programs = %larp_shader::emit::native_fp16_programs().iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","),
+                "LARP_NATIVE_FP16_PROGRAMS: native 16-bit half codegen only for these programs (measurement; off by default)"
+            );
+        }
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`, port of larp-amd 9e3068f7, larp-amd #80), where the table
         // knows it (or `LARP_AMD_GEN` names one); else by what the driver lacks: byte offset
@@ -17163,7 +17173,9 @@ impl Host {
                 }
                 // (FAVELA 14/12: XeSS-FG's swap chain may present at interval 1,
                 // `LARP_XEFG_VSYNC=1`, `crate::xefg::present_args`.)
-                let (interval, flags) = if xefg { crate::xefg::present_args(present_flags()) } else { (0, present_flags()) };
+                // (FAVELA 15/12: our own chain may wait for the screen,
+                // `LARP_PRESENT_SYNC`, `crate::present::present_args`.)
+                let (interval, flags) = if xefg { crate::xefg::present_args(present_flags()) } else { crate::present::present_args(present_flags()) };
                 presented(p.swap_chain.Present(interval, flags));
                 if let Some(q) = own_queue {
                     q.presented();

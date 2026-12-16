@@ -610,7 +610,7 @@
     "setting.tree_tessellation_enabled.label": "Tree tessellation",
     "setting.upscaler.about": "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or Intel XeSS Super Resolution (XMX on Intel Arc, DP4a on other cards: dearer than DLSS on an RTX), in place of the title's own (off), which renders at two thirds of the output size, or at all of it with the mode Native (the game's TAA, no AI). XeSS needs Intel's libxess.dll from the launcher; without it, the upscaler chosen before answers.",
     "setting.upscaler.label": "Upscaler",
-    "setting.upscaler_mode.about": "Render size, each side as a part of the output's: native 1.0 (with the upscaler off the game's own TAA, under DLSS DLAA, under FSR Native AA; Series X only, needs the most VRAM), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. With the upscaler off only Native changes the game's two thirds.",
+    "setting.upscaler_mode.about": "Render size, each side as a part of the output's: native 1.0 (with the upscaler off the game's own TAA, under DLSS DLAA, under FSR Native AA; Series X only, needs the most VRAM), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, these to the nearest multiple of 16 pixels (native is the output size itself). With the upscaler off only Native changes the game's two thirds.",
     "setting.upscaler_mode.label": "Upscaler mode",
     "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. The title's own sharpening never runs with an upscaler.",
     "setting.upscaler_sharpening.label": "Upscaler sharpening",
