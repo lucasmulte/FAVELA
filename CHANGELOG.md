@@ -9,6 +9,7 @@ Lançador 0.6.18 + motor **FAVELA-34** (commit b66399b).
 - **Degrau PC (Extremo)** na linha Qualidade, acima do PS5 Pro, marcado pelo lançador como experimental e não recomendado (o motor declara `perfil_extremo=1`).
 - Seis correções portadas do larpcity/larp: #6856, #6855, #6862 (`LARP_LIST_GUARDS`, ligado), #6859 (`LARP_FENCE_THRESHOLDS`, ligado), #6803 e #4950.
 - O motor já entende `LARP_PRESENT_SYNC` e `LARP_REFLEX_LIMIT_US`, mas o lançador ainda não as manda; DLSS 5 só preparado, travado e invisível.
+- **Medido no jogo** (4K, RT, DLSS Qualidade, sem geração de quadros, cópia do save, ABBA de 300 s no mundo): 0.6.17 com 35,1 ms de mediana e 0.6.18 com 35,2 ms (+0,1 ms, dentro do ruído; p95 igual, 36,0 ms), TDR 0. Com o FP16 por programa ligado, 34,25 ms (−0,95 ms).
 - Fora desta versão: o preparo dos shaders dentro da janela do jogo.
 - Depois de atualizar, os shaders são preparados de novo uma vez.
 
