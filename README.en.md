@@ -39,7 +39,7 @@
 | **Disk** | about 10 GB for the prepared graphics data |
 | **.NET** | .NET 10 Desktop Runtime |
 | **The game** | **your own copy**, obtained legally |
-| **BCPack table** | your own BCPack table. It is **not included** and FAVELA **never downloads it**; without it some ground and map textures render black. The launcher puts **your** file in the right place: see [How to install your BCPack table](#bcpack-table) |
+| **BCPack table** | it is **not in the installer**: since 0.6.18 the launcher downloads it from FAVELA's releases page (today, the v0.6.17 attachment) and installs it only if the size and SHA-256 match; you can also point to your own file. Without it some ground and map textures render black. See [How to install your BCPack table](#bcpack-table) |
 | **Controller** | DualSense (USB or Bluetooth), Xbox controller, or keyboard and mouse |
 
 ## Install
@@ -49,7 +49,7 @@
 1. **Download** `FAVELA-Setup-<version>.exe` from the [releases page](https://github.com/lucasmulte/FAVELA/releases/latest) (optionally check its SHA-256 against `SHA256SUMS.txt`). Windows may warn because the installer is not signed: *More info > Run anyway*.
 2. **Install** (no administrator needed).
 3. **Pick your game** (FAVELA looks for it by itself on first start).
-4. **Install your BCPack table** with the launcher's **Choose my BCPack file…** button (see [How to install your BCPack table](#bcpack-table)).
+4. **BCPack table:** the launcher downloads and checks it by itself; without internet, use the **Choose my BCPack file…** button (see [How to install your BCPack table](#bcpack-table)).
 5. **DLSS / FSR:** AMD's **FSR** now comes with the installer (since 0.6.12). For **DLSS**, download NVIDIA's official libraries in the **DLSS** tab, signature-checked; the same tab updates FSR.
 6. Choose a **preset** (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Medium, Xbox Series X High, PS5 Pro or PC), or let the **Set up for my PC** button choose, and press **PLAY**.
 
@@ -65,7 +65,7 @@ On first start a small screen **prepares the shaders** for a few minutes (about 
 
 <a id="bcpack-table"></a>
 
-The BCPack table is **not included** and FAVELA **never downloads it**: each person uses **their own** `bcpack-tables.bin` file.
+The BCPack table is **not in the installer**. Since 0.6.18, when it is missing, the launcher downloads the `bcpack-tables.bin` file from FAVELA's releases page on GitHub (today, the v0.6.17 attachment) and installs it only if it is exactly 77,982 bytes with the known SHA-256; a different file is refused. Without internet, or if you prefer, use **your own** file:
 
 1. When the table is missing, the launcher shows *Your BCPack table is missing* above the **PLAY** button (the first time it finds the game, it also asks).
 2. Click **Choose my BCPack file…** and pick your file, or **drag the file** onto the warning.

@@ -31,7 +31,7 @@ Short answers to what comes up most. If your question is not here, see [How to r
 
 **What it is:** the game keeps some of its textures in a compressed format called *BCPack*. Opening those textures needs a table file (`bcpack-tables.bin`). Without it, **some ground and map textures turn black**. The rest of the game works.
 
-**Everyone uses THEIR OWN.** FAVELA **does not include** this table and **never downloads it**. We do not ask for it, publish it or say where to get it.
+**The installer does not include this table.** Since 0.6.18 the launcher downloads it from FAVELA's releases page on GitHub (today, the v0.6.17 attachment) and installs it only if it is exactly 77,982 bytes with the known SHA-256; a different file is refused. If the download fails (for example, without internet), you can point to your own file:
 
 **How to point the launcher to your table:**
 

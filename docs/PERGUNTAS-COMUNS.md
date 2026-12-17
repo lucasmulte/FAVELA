@@ -31,7 +31,7 @@ Respostas curtas para o que mais aparece. Se a sua dúvida não estiver aqui, ve
 
 **O que é:** o jogo guarda parte das texturas num formato comprimido chamado *BCPack*. Para abrir essas texturas é preciso um arquivo de tabela (`bcpack-tables.bin`). Sem ele, **algumas texturas do chão e dos mapas ficam pretas**. O resto do jogo funciona.
 
-**Cada pessoa usa a SUA.** O FAVELA **não traz** essa tabela e **nunca a baixa**. Não pedimos, não publicamos e não indicamos de onde tirar.
+**O instalador não traz essa tabela.** Desde a 0.6.18 o lançador a baixa da página de releases do FAVELA no GitHub (hoje, do anexo da v0.6.17) e só a instala se tiver exatamente 77.982 bytes e o SHA-256 conhecido; um arquivo diferente é recusado. Se o download falhar (por exemplo, sem internet), você pode apontar o seu próprio arquivo:
 
 **Como apontar a sua tabela no lançador:**
 
