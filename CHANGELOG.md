@@ -4,7 +4,7 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudo
 
 ## 0.6.18
 Lançador 0.6.18 + motor **FAVELA-34** (commit b66399b).
-- **A tabela BCPack é baixada pelo lançador** do anexo da release (a mais recente, depois a v0.6.17) e instalada só se tiver 77.982 bytes e o SHA-256 conhecido. O instalador não traz a tabela.
+- **A tabela BCPack é baixada pelo lançador** da página de releases do FAVELA (hoje, do anexo da v0.6.17; a 0.6.18 não anexa a tabela) e instalada só se tiver 77.982 bytes e o SHA-256 conhecido. O instalador não traz a tabela.
 - **FP16 nativo por programa** (experimental, desligado por padrão; NVIDIA, AMD e Intel): caixa em Configurações > Tela; dois programas em meia precisão nativa (`LARP_NATIVE_FP16_PROGRAMS=padrao`). Medido só em NVIDIA (−1,27 ms no ABBA leve, tela inicial igual byte a byte); em AMD/Intel, não testado.
 - **Degrau PC (Extremo)** na linha Qualidade, acima do PS5 Pro, marcado pelo lançador como experimental e não recomendado (o motor declara `perfil_extremo=1`).
 - Seis correções portadas do larpcity/larp: #6856, #6855, #6862 (`LARP_LIST_GUARDS`, ligado), #6859 (`LARP_FENCE_THRESHOLDS`, ligado), #6803 e #4950.
