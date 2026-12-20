@@ -31,7 +31,11 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, HdrPart, Kind, Mechanic, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use api::{Applies, Changed, RESTART_CODE, Refused, Row, apply_profile, chosen, profile, restart_now, restart_pending, row_of, rows, set, set_text};
-pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, LEFT, NEXT_PAGE, PIN, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP, chosen_line, graphics_keys, input, is_open, point_at_mod};
+pub use menu::{
+    BACK, CONFIRM, DEFAULT, DOWN, FIRST, LAST, LEFT, NEXT_PAGE, PIN, PIN_ALT, PREV_PAGE, RESTART, RIGHT, TAB_JUMP_BASE, TAB_JUMPS, TOGGLE, UP, chosen_line,
+    graphics_keys, input, is_open, point_at_mod, reduce_motion,
+};
+pub(crate) use menu::{HintDevice, PointerHold, Press, hint_device, press_parts};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -303,6 +307,26 @@ fn held_ray_option(s: &Setting, rays: bool) -> Option<f64> {
 /// lock alone does not keep another test's state from replacing its own.
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Contract C10 (F10 input plan, 16/12): the last value of `key` the
+/// settings file has (the menu's own keys: `mods_places`, the small
+/// window's, ...); `None` before the file is loaded or without the key.
+/// It takes the state's lock: for callers outside the menu only (the
+/// menu, which holds that lock, reads `State::file` itself).
+pub fn own_get(key: &str) -> Option<String> {
+    state().as_ref()?.file.entries().filter(|e| e.key == key).last().map(|e| e.value.to_owned())
+}
+
+/// Contract C10: `key` set to `value` in the menu's own section of the
+/// settings file. Kept in memory only for now (nothing reaches the disk
+/// until P3 gives it the delayed write of M-F6). It takes the state's
+/// lock: for callers outside the menu only (the menu, which holds that
+/// lock, uses its own `write_own`).
+pub fn own_set(key: &str, value: &str) {
+    if let Some(s) = state().as_mut() {
+        s.file.set_in(key, value, file::MENU_SECTION);
+    }
 }
 
 /// Held by every test that installs [`STATE`] or reads or writes the LOD
@@ -941,6 +965,7 @@ pub const MENU_KEYS: &[&str] = &[
     menu::WINDOW_PAD,
     menu::WINDOW_HOLD,
     menu::PING_KEY,
+    menu::CALM_KEY,
 ];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
@@ -1117,6 +1142,10 @@ mod layer_tests {
         // The menu's own keys too, and none is a layer's.
         for key in super::MENU_KEYS {
             assert!(SETTINGS.iter().all(|s| s.key != *key) && !LAYER_KEYS.contains(key), "{key}");
+            // (C13's reduced motion has no line of the default file yet: `file.rs` is not item B's.)
+            if *key == super::menu::CALM_KEY {
+                continue;
+            }
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
     }

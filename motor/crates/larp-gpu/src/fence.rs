@@ -201,8 +201,10 @@ pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usi
     }
 }
 
-/// [`wait_on_address`] for a word of the layer's own (not title memory):
-/// not counted as a word the CPU waits on (`LARP_LIST_JOIN`).
+/// [`wait_on_address`] for a word of the layer's own that no list writes
+/// (a lane of the fed heap, `crate::heapfeed`): not counted as a word the
+/// CPU waits on (`LARP_LIST_JOIN`). Where address waits are unavailable
+/// it yields.
 ///
 /// # Safety
 ///
@@ -212,7 +214,7 @@ pub(crate) unsafe fn wait_on_own_address(addr: *const c_void, cmp: *const c_void
         // SAFETY: the caller passes live equally sized values.
         unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
     } else {
-        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+        std::thread::yield_now();
         false
     }
 }

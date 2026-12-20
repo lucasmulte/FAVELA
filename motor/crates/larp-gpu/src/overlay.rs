@@ -21,9 +21,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The colour of a span of text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tone {
     Heading,
+    /// (The default since contract C13: the menu's lines' `Default`.)
+    #[default]
     Text,
     Dim,
     /// A value as it stands.

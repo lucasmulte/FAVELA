@@ -152,6 +152,14 @@ impl BtConfig {
     pub(super) fn any(&self) -> bool {
         self.haptics != Haptics::Off || self.speaker
     }
+
+    /// The speaker's volume in percent, back from its byte (C13, final
+    /// review 17/12: the F10 menu says "muted" at 0; the byte's 40 steps
+    /// make 1 and 2 % the same as 0).
+    pub(super) fn volume_percent(&self) -> u8 {
+        let step = u32::from(self.volume.clamp(VOLUME_LOW, VOLUME_HIGH) - VOLUME_LOW);
+        (step * 100 / u32::from(VOLUME_HIGH - VOLUME_LOW)) as u8
+    }
 }
 
 /// `LARP_DS_SPEAKER_VOLUME` (0..100, more is 100) as the pad's volume byte.
@@ -963,7 +971,13 @@ mod stream {
                     };
                     match report.map(|r| w.send(&r)) {
                         None => stats.encode_failed += 1,
-                        Some(Ok(())) => stats.sent += 1,
+                        Some(Ok(())) => {
+                            stats.sent += 1;
+                            if out == Out::Audio {
+                                // (C13, final review 17/12: the F10 menu's speaker line shows it playing.)
+                                super::super::speaker_sounded(true);
+                            }
+                        }
                         Some(Err(error)) => {
                             stats.failed += 1;
                             failures += 1;
@@ -1052,6 +1066,11 @@ mod tests {
         assert_eq!(vars(&[("LARP_DS_BT_BUFFER", "999")]).buffer, 255);
         assert_eq!(vars(&[("LARP_DS_BT_BUFFER", "x")]).buffer, 48);
         assert_eq!((speaker_volume(0), speaker_volume(100), speaker_volume(500)), (0x3d, 0x64, 0x64));
+        // C13 (final review, 17/12): the volume back in percent, for the F10 menu's speaker line.
+        assert_eq!(none.volume_percent(), 100);
+        assert_eq!(c.volume_percent(), 48, "50 % is byte 0x50, 19 of 39 steps");
+        assert_eq!(vars(&[("LARP_DS_SPEAKER_VOLUME", "0")]).volume_percent(), 0);
+        assert_eq!(vars(&[("LARP_DS_SPEAKER_VOLUME", "2")]).volume_percent(), 0, "the same byte as 0");
     }
 
     #[test]

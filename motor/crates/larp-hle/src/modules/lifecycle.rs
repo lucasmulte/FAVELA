@@ -495,7 +495,11 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         wm::WM_MOUSEMOVE => mnk::on_pointer_moved(),
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
-        wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
+        wm::WM_ACTIVATE if wparam & 0xffff == 0 => mnk::on_focus_lost(),
+        wm::WM_SIZE if wparam == wm::SIZE_MINIMIZED as usize => mnk::on_focus_lost(),
+        wm::WM_MOVE | wm::WM_SIZE | wm::WM_ACTIVATE | wm::WM_DISPLAYCHANGE | wm::WM_DPICHANGED => {
+            mnk::refresh_cursor_clip(hwnd);
+        }
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
             mnk::VK_TOGGLE => {
                 mnk::toggle_capture();
@@ -591,6 +595,16 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// Contract C3 (F10 input plan, 16/12): the characters typed into our own
+/// menus (`WM_CHAR`), in order, while the small window takes the input or
+/// the F10 menu captures text. Nothing pushes them yet: P1 does.
+static TYPED: Mutex<Vec<char>> = Mutex::new(Vec::new());
+
+/// Contract C3: the characters typed since the last call, taken.
+pub fn typed_take() -> Vec<char> {
+    std::mem::take(&mut *TYPED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 static ENDING: AtomicBool = AtomicBool::new(false);

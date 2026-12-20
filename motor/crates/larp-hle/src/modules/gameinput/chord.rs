@@ -40,6 +40,10 @@ pub const ALL: u32 = 0xFFFF;
 pub const MOST_BUTTONS: u32 = 3;
 /// A pad's B, which cancels a recording (the keyboard's Escape does too).
 pub const PAD_B: u32 = B;
+/// Contract C12 (F10 input plan, 16/12; M-C1): the pad's PS or Guide
+/// button, above [`ALL`]: never one of the title's bits, taken out before a
+/// pad reaches it. No pad sets it yet.
+pub const GUIDE: u32 = 0x1_0000;
 
 /// The chord until the player chooses another: View + Menu (Create +
 /// Options), as before.
@@ -162,6 +166,14 @@ static HOLD_MS: AtomicU32 = AtomicU32::new(DEFAULT_HOLD_MS);
 /// The menu records a chord: no chord is made meanwhile, and every button
 /// held then is held back after it until let go.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+/// Contract C9 (M-C1): the Guide/PS button held opens the menu. Kept, read
+/// by nothing yet.
+static GUIDE_HOLD: AtomicBool = AtomicBool::new(false);
+
+/// Contract C9: whether holding [`GUIDE`] opens and closes the menu.
+pub fn guide_hold_enabled(on: bool) {
+    GUIDE_HOLD.store(on, Ordering::Relaxed);
+}
 
 /// The chord that opens the menu (0: none), and how long it is held.
 pub fn set(chord: u32, hold_ms: u32) {

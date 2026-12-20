@@ -8,6 +8,9 @@
 //! - Every file the loader sees gets one line under `larp_gpu::host`: loaded, failed (with the
 //!   Windows error), left to its plugin host, or skipped as a file name already seen in an
 //!   earlier folder.
+//! - FAVELA (17/12): the same, per file, goes to the launcher's result file (`FAVELA_MODS_RESULT`,
+//!   section `codigo`, `larp_hle::modules::mods_result`) for its "last game" badges; with
+//!   `LARP_NO_MODS=1` the section says `desligado`. The log lines did not change.
 //!
 //! FAVELA: the inherited MFG Unlocker loader (`LARP_MFG_UNLOCKER`, `LARP_MFG_UNLOCKER_DLL`) is
 //! gone from here. Since 13/12 `LARP_MFG_UNLOCKER` is read only by `larp_gpu`'s `extras` module: the
@@ -18,6 +21,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use larp_hle::modules::mods_result::{self, CodeResult};
 
 /// The log target of the loader's lines: the product filter shows it.
 const LOG: &str = "larp_gpu::host";
@@ -179,6 +184,22 @@ fn report(event: ModEvent) {
     }
 }
 
+/// The result file's word for one [`ModEvent`]: the file and what became of it.
+fn code_result(event: &ModEvent) -> (&Path, CodeResult) {
+    match event {
+        ModEvent::Loaded(path) => (path.as_path(), CodeResult::Carregado),
+        ModEvent::Failed(path, code) => (path.as_path(), CodeResult::Falhou(*code)),
+        ModEvent::LeftToHost { asi, .. } => (asi.as_path(), CodeResult::DeixadoAoHost),
+        ModEvent::Duplicate { path, .. } => (path.as_path(), CodeResult::Duplicado),
+    }
+}
+
+/// Puts one [`ModEvent`] in the result file (nothing without `FAVELA_MODS_RESULT`).
+fn registrar(event: &ModEvent) {
+    let (path, result) = code_result(event);
+    mods_result::codigo_arquivo(path, result);
+}
+
 /// A mods folder's identity for reading it once: its components, lowercase
 /// (Windows file names ignore case; `C:\x\mods` and `c:\X\mods\` are one folder).
 fn folder_key(dir: &Path) -> Vec<String> {
@@ -190,8 +211,10 @@ fn folder_key(dir: &Path) -> Vec<String> {
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         tracing::info!(target: LOG, "mods: LARP_NO_MODS=1, no native mod is loaded");
+        mods_result::codigo_desligado();
         return;
     }
+    mods_result::codigo_inicio();
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -221,7 +244,12 @@ pub fn load_mods() {
         })
         .collect();
 
-    load_folders(folders, load_library, report);
+    load_folders(folders, load_library, |e| {
+        registrar(&e);
+        report(e)
+    });
+    // The result file's files come in batches after the first few: the rest now.
+    mods_result::codigo_fim();
 }
 
 #[cfg(test)]
@@ -493,6 +521,88 @@ mod load_folders_tests {
                 r"C:\Users\me\AppData\Local\larp\mods\Own.asi",
             ])
         );
+    }
+
+    #[test]
+    fn cada_evento_vira_uma_linha() {
+        // Every file the loader sees, whatever became of it, is one entry of
+        // the result file, with the same path and the matching word.
+        let root = folder(r"C:\Larp\mods", &["ViceHook.dll", "Kerosene.asi", "broken.dll"]);
+        let local = folder(r"C:\Users\me\AppData\Local\larp\mods", &["kerosene.asi", "own.dll"]);
+        let total = root.len() + local.len();
+        let mut lines: Vec<(PathBuf, CodeResult)> = Vec::new();
+        load_folders(
+            vec![root, local],
+            |path| if path.ends_with("broken.dll") { Err(126) } else { Ok(()) },
+            |event| {
+                let (path, result) = code_result(&event);
+                lines.push((path.to_path_buf(), result));
+            },
+        );
+        assert_eq!(lines.len(), total);
+        assert_eq!(
+            lines,
+            [
+                (PathBuf::from(r"C:\Larp\mods\ViceHook.dll"), CodeResult::Carregado),
+                (PathBuf::from(r"C:\Larp\mods\broken.dll"), CodeResult::Falhou(126)),
+                (PathBuf::from(r"C:\Larp\mods\Kerosene.asi"), CodeResult::DeixadoAoHost),
+                (PathBuf::from(r"C:\Users\me\AppData\Local\larp\mods\kerosene.asi"), CodeResult::Duplicado),
+                (PathBuf::from(r"C:\Users\me\AppData\Local\larp\mods\own.dll"), CodeResult::Carregado),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_mods_grava_desligado() {
+        let dir = std::env::temp_dir().join(format!("favela-mods-desligado-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = dir.join("favela.log.mods.json");
+        let _env = mods_result::TEST_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        mods_result::reset_for_tests();
+        // SAFETY: the tests that set these two variables hold `TEST_ENV`; only
+        // this test sets them here, and it unsets them.
+        unsafe {
+            std::env::set_var("LARP_NO_MODS", "1");
+            std::env::set_var(mods_result::ENV, &result);
+        }
+        load_mods();
+        unsafe {
+            std::env::remove_var("LARP_NO_MODS");
+            std::env::remove_var(mods_result::ENV);
+        }
+        mods_result::reset_for_tests();
+        let text = std::fs::read_to_string(&result).expect("the result file is written");
+        assert!(text.starts_with("{\"formato\":1"), "{text}");
+        assert!(text.contains(r#""codigo":{"estado":"desligado","arquivos":[]}"#), "{text}");
+        assert!(!text.contains("\"dados\""), "the list is the overlay's to report: {text}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no .tmp left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_igual_ao_de_antes() {
+        // The launcher's older versions and the tools read these lines: they
+        // stay word for word.
+        let source = include_str!("mods.rs").split("#[cfg(test)]").next().unwrap();
+        for text in [
+            r#"tracing::info!(target: LOG, mod_name = %name, path = %dll.display(), "mods: loaded");"#,
+            r#"eprintln!("Mod {name} loaded ({}).", dll.display());"#,
+            r#""mods: not loaded: LoadLibraryW failed with Windows error {code}""#,
+            r#"eprintln!("Mod {name} did not load (Windows error {code}): running without it.");"#,
+            r#""mods: skipped: left to its plugin host {host_file}, which loads the .asi files beside it""#,
+            r#"eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");"#,
+            r#""mods: skipped: the same file name was already taken from an earlier mods folder""#,
+            r#"eprintln!("Mod {name}: skipped ({}), {} comes first.", path.display(), first.display());"#,
+            r#"tracing::info!(target: LOG, "mods: LARP_NO_MODS=1, no native mod is loaded");"#,
+        ] {
+            assert_eq!(source.matches(text).count(), 1, "{text}");
+        }
+        // Each event is still reported, after it is put in the result file,
+        // and what waits of the result file is written once the loader is done.
+        let source = source.replace("\r\n", "\n");
+        assert_eq!(source.matches("registrar(&e);\n        report(e)\n    });\n").count(), 1);
+        assert_eq!(source.matches("mods_result::codigo_fim();").count(), 1);
     }
 
     #[test]

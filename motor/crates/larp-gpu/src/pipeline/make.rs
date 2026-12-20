@@ -1979,9 +1979,33 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
+// Synthetic catalog registrations have no device or shader replacement
+// service. Keep the real registration path but do not spawn GPU workers
+// which would consume the pending catalog and change unrelated test counts.
+#[cfg(test)]
+thread_local! {
+    static CATALOG_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn catalog_only<T>(register: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CATALOG_ONLY.set(self.0);
+        }
+    }
+    let _reset = Reset(CATALOG_ONLY.replace(true));
+    register()
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
+    #[cfg(test)]
+    if CATALOG_ONLY.get() {
+        return Arc::new(p);
+    }
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);

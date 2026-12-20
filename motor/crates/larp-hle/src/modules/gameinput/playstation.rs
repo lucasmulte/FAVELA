@@ -454,6 +454,60 @@ fn vibration(level: f32) -> Trigger {
     }
 }
 
+/// Contract C9 (F10 input plan, 16/12; M-C2): the DualSense's options set
+/// live by the F10 menu. Each is kept here, read by nothing yet: P2 moves
+/// the `LazyLock`s of the variables onto these.
+pub mod live {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    /// What the light bar shows.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum Lightbar {
+        /// The colour the title asks for (as before).
+        #[default]
+        Game,
+        /// One colour of the player's.
+        Fixed([u8; 3]),
+        Off,
+    }
+
+    static TRIGGERS: AtomicBool = AtomicBool::new(true);
+    static TRIGGER_STRENGTH: AtomicU32 = AtomicU32::new(100);
+    /// [`Lightbar`] packed: 0 the game's, 1 off, `0x100_0000 | rgb` fixed.
+    static LIGHTBAR: AtomicU32 = AtomicU32::new(0);
+    static POLICE: AtomicBool = AtomicBool::new(true);
+    static RUMBLE_PCT: AtomicU32 = AtomicU32::new(100);
+
+    /// The adaptive triggers on or off.
+    pub fn set_triggers(on: bool) {
+        TRIGGERS.store(on, Ordering::Relaxed);
+    }
+
+    /// The triggers' strength, in percent (25 to 100).
+    pub fn set_trigger_strength(pct: u8) {
+        TRIGGER_STRENGTH.store(u32::from(pct), Ordering::Relaxed);
+    }
+
+    pub fn set_lightbar(light: Lightbar) {
+        let packed = match light {
+            Lightbar::Game => 0,
+            Lightbar::Off => 1,
+            Lightbar::Fixed([r, g, b]) => 0x100_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+        };
+        LIGHTBAR.store(packed, Ordering::Relaxed);
+    }
+
+    /// The light bar flashes with the police after the player.
+    pub fn set_police(on: bool) {
+        POLICE.store(on, Ordering::Relaxed);
+    }
+
+    /// The motors' strength, in percent (0 to 100).
+    pub fn set_rumble_pct(pct: u8) {
+        RUMBLE_PCT.store(u32::from(pct), Ordering::Relaxed);
+    }
+}
+
 /// The light bar colour the title's own effects asked for last (target 4 of
 /// its effect objects: type 1 sets the colour from the bytes at +0x10, type 2
 /// puts the default back), as the PS5 build shows it. `None` until the title

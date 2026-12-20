@@ -32,9 +32,9 @@ mod drop_pause;
 pub mod haptics;
 pub mod mnk;
 pub mod mouse;
-mod playstation;
+pub mod playstation;
 mod script;
-mod sdl;
+pub mod sdl;
 mod stats;
 mod taps;
 

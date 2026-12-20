@@ -244,7 +244,7 @@ fn contours(bytes: &[u8]) -> Option<Vec<Contour<EmPoint>>> {
 mod tests {
     use larp_core::pad::fallback_key;
 
-    use super::super::{ICONS, key_label};
+    use super::super::{ICONS, KeyArt, key_label};
     use larp_formats::gfx::{Contour, Edge};
 
     use super::{EM_PIXELS, Fonts, contours};
@@ -256,6 +256,7 @@ mod tests {
             .iter()
             .flat_map(|(_, controls)| controls.iter())
             .filter_map(|&control| key_label(fallback_key(control)))
+            .map(KeyArt::text)
             .flat_map(str::chars)
             .collect();
 

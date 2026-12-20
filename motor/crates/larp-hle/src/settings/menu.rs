@@ -30,7 +30,7 @@
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Setting, Target, When};
-use larp_gpu::menu::{self, Icon, Line, Mark, Screen, Tab};
+use larp_gpu::menu::{self, HintPart, Hit, Icon, Line, Mark, Pic, Screen, Tab};
 use larp_gpu::overlay::Tone;
 
 use super::{Pick, QUEUED, State, file, state};
@@ -52,6 +52,16 @@ pub const DEFAULT: u32 = 0x200;
 pub const RESTART: u32 = 0x400;
 /// The chosen mod pinned to the favourites on top of its tab, or taken out.
 pub const PIN: u32 = 0x800;
+/// Contract C6 (F10 input plan, 16/12; M-K7): the first and the last line
+/// of the tab (Home, End), a second key for [`PIN`] (F), and a jump to the
+/// tab `n` (keys 1 to 9): `TAB_JUMP_BASE << n`, `n` below [`TAB_JUMPS`].
+/// [`BACK`] (Backspace too) and [`PREV_PAGE`] (Shift+Tab too) are the ones
+/// above. Defined, not given by the hub nor read here yet.
+pub const FIRST: u32 = 0x1000;
+pub const LAST: u32 = 0x2000;
+pub const PIN_ALT: u32 = 0x4000;
+pub const TAB_JUMP_BASE: u32 = 0x1_0000;
+pub const TAB_JUMPS: usize = 9;
 
 /// The process's exit code that asks for the game to be started again
 /// (`Jogar-BaseNova-SeriesX.cmd` does): the settings API's.
@@ -120,6 +130,23 @@ pub(super) const WINDOW_KEY: &str = "mods_window_key";
 pub(super) const WINDOW_SIDE: &str = "mods_window_side";
 pub(super) const WINDOW_PAD: &str = "mods_window_pad";
 pub(super) const WINDOW_HOLD: &str = "mods_window_hold";
+/// C13 (F10 art, B7): reduced motion, `on` or `off` (the Controle tab's
+/// line under "Interface").
+pub(super) const CALM_KEY: &str = "menu_reduce_motion";
+
+/// C13 (B7): [`Menu::calm`] as the small window of mods reads it (without
+/// the settings' lock).
+static CALM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// C13 (B7): whether the menus change their highlight without animation.
+pub fn reduce_motion() -> bool {
+    CALM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// C13 (B7): reduced motion as the settings file has it.
+fn calm_of(file: &file::File) -> bool {
+    file.entries().filter(|e| e.key == CALM_KEY).last().is_some_and(|e| e.value.trim().eq_ignore_ascii_case("on"))
+}
 
 /// The small window's settings as the file writes them, in the order of
 /// the choices of `window_side` (the others' are in `crate::mods`).
@@ -205,7 +232,7 @@ const CONTROL_WINDOW: [&str; 3] = ["window_key", "window_pad", "window_hold"];
 /// The tabs: each's name (a key of the locales) and picture.
 const TABS: [(&str, Icon); 13] = [
     ("menu.tab.mods", Icon::Mods),
-    ("menu.tab.extreme", Icon::Mods),
+    ("menu.tab.extreme", Icon::Extreme),
     ("menu.tab.controle", Icon::Controle),
     ("menu.tab.mechanics", Icon::Mechanics),
     ("menu.tab.nvidia", Icon::Upscaling),
@@ -218,6 +245,9 @@ const TABS: [(&str, Icon); 13] = [
     ("menu.tab.speed", Icon::Speed),
     ("menu.tab.screen", Icon::Screen),
 ];
+
+/// C13 (F10 art, B1): the Online and Rede tabs (an online session's), after [`TABS`].
+const ONLINE_TABS: [(&str, Icon); 2] = [("menu.tab.online", Icon::Online), ("menu.tab.rede", Icon::Rede)];
 
 /// The tab an option is in, by its key: a gameplay mechanic's in Mecânicas, else by
 /// [`settings_tab_of`] (an option not named there is in the picture's).
@@ -344,6 +374,11 @@ pub(super) struct Menu {
     /// The mods' groups (by their name's key) opened or folded otherwise
     /// than at first ([`Menu::folded`]).
     toggled: Vec<&'static str>,
+    /// C13 (F10 art, B3): what the pointer is over and holds pressed.
+    pointer: PointerHold<Hit>,
+    /// C13 (B7): reduced motion ([`CALM_KEY`]): the highlight changes
+    /// without its 90 ms transition.
+    calm: bool,
 }
 
 impl Menu {
@@ -389,7 +424,9 @@ impl Menu {
             }
         }
         tell_window();
-        Menu { favorites, ..Menu::default() }
+        let calm = calm_of(file);
+        CALM.store(calm, std::sync::atomic::Ordering::Relaxed);
+        Menu { favorites, calm, ..Menu::default() }
     }
 
     /// The mods kept on top of their tab.
@@ -523,6 +560,11 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
         }
         return false;
     }
+    // C13 (F10 art, B3): the pointer over the menu: what it is over, what it
+    // holds pressed, and a press let go on what it pressed.
+    if pointer_input(s) && s.menu.open {
+        show(s);
+    }
     let (tab, pick) = (s.menu.tab, on_pick_row(s));
     let now = Instant::now();
     let act = acts(held, was, &mut s.menu.repeat, now, |d| repeats(tab, d, pick));
@@ -545,6 +587,68 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
         show(s);
     }
     true
+}
+
+/// C13 (F10 art, B3): one poll of the pointer over the open menu
+/// (`mnk::overlay_pointer`, C4; what is under it, `menu::hit`, C5): true
+/// if the screen changed. C4 tells the left button's press, not its hold:
+/// a press is let go at the next poll, so a click acts on what it pressed.
+fn pointer_input(s: &mut State) -> bool {
+    let Some(p) = crate::modules::gameinput::mnk::overlay_pointer() else {
+        // (Final review, 17/12: no pointer, or the game without the focus:
+        // nothing is under it or held, so the light does not stay on a line
+        // and a press begun before acts on nothing once it is back.)
+        return s.menu.pointer.clear();
+    };
+    let before = (s.menu.pointer.hover, s.menu.pointer.shown_pressed());
+    let target = s.menu.pointer.step(menu::hit(p.x, p.y), p.left);
+    let acted = target.is_some_and(|t| pointer_act(s, t));
+    acted || before != (s.menu.pointer.hover, s.menu.pointer.shown_pressed())
+}
+
+/// C13 (B3): a click let go on `target`: a tab is opened; a line chosen
+/// (a second click on the chosen one is A); the chosen line's ‹ or › is
+/// left or right where its value is chosen with them ([`Line::steps`]),
+/// unless the value stands at that end. True if anything changed.
+fn pointer_act(s: &mut State, target: Hit) -> bool {
+    let tab = s.menu.tab;
+    match target {
+        Hit::Tab(t) if t < tab_count() && t != tab => {
+            settle_now(s);
+            s.menu.tab = t;
+            true
+        }
+        Hit::Row(r) | Hit::StepLeft(r) | Hit::StepRight(r) => {
+            let (lines, at) = lines_of(s);
+            let Some(line) = lines.get(r) else { return false };
+            // (A group's name of the mods opens and folds; the other headings are never chosen.)
+            if line.header && !is_mods_tab(tab) {
+                return false;
+            }
+            // (Final review, 17/12: one click on a ‹ › never does an action, a
+            // switch or a mod done once, the Online tab's "Sair" among them: on
+            // a line not chosen yet it only chooses it, and only the lines
+            // whose value is chosen with them have them.)
+            let act = match target {
+                Hit::StepLeft(_) | Hit::StepRight(_) if r != at => 0,
+                Hit::StepLeft(_) | Hit::StepRight(_) if !line.steps => return false,
+                Hit::StepLeft(_) if !line.at_first => LEFT,
+                Hit::StepRight(_) if !line.at_last => RIGHT,
+                Hit::Row(_) if r == at => CONFIRM,
+                Hit::Row(_) => 0,
+                _ => return false,
+            };
+            if r != at {
+                settle_now(s);
+                s.menu.cursor[tab] = r;
+            }
+            if act != 0 {
+                let _ = act_on(s, act);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// FAVELA (13/12): the value being chosen ([`Menu::edit`]) is set now, on
@@ -631,12 +735,14 @@ fn preset_line(s: &State, edit: Option<usize>) -> Line {
         label: text("game_menu.profile.label").to_owned(),
         value: preset_name(showing),
         choosing: edit.is_some(),
+        steps: true,
         about: text(if extreme { "game_menu.profile.about_extreme" } else { "game_menu.profile.about" }).to_owned(),
         status: String::new(),
         seal: text("menu.when.reset").to_owned(),
         tone: Tone::Later,
         header: false,
         mark: preset_mark(showing),
+        ..Default::default()
     }
 }
 
@@ -705,6 +811,7 @@ fn close_with(s: &mut State, sources: u32) {
     s.menu.restart = false;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.pointer = PointerHold::default();
     s.menu.swallow = Some(CloseHold { sources: s.menu.held & sources, deadline: Instant::now() + SWALLOW_MAX });
     menu::hide();
 }
@@ -1003,6 +1110,7 @@ fn online_lines(s: &State) -> (Vec<Line>, usize) {
             tone: if r.cabecalho { Tone::Heading } else if r.acao.is_some() { Tone::Now } else { Tone::Fixed },
             header: r.cabecalho,
             mark: None,
+            ..Default::default()
         })
         .collect();
     (lines, at)
@@ -1029,15 +1137,29 @@ fn act_on_control(s: &mut State, act: u32) {
         close(s);
         return;
     }
-    let at = s.menu.cursor[CONTROL_TAB].min(CONTROL_ROWS - 1);
+    let extra = control_extra();
+    let rows = CONTROL_ROWS + extra.len();
+    let at = s.menu.cursor[CONTROL_TAB].min(rows - 1);
     if act & (UP | DOWN) != 0 {
-        let step = if act & DOWN != 0 { 1 } else { CONTROL_ROWS - 1 };
-        let mut to = (at + step) % CONTROL_ROWS;
-        // (The heading of the shortcuts is passed over.)
-        if to == ROW_SHORTCUTS {
-            to = (to + step) % CONTROL_ROWS;
+        let step = if act & DOWN != 0 { 1 } else { rows - 1 };
+        // (The headings are passed over: the shortcuts', C13's "Interface" and the pads'.)
+        let heading = |r: usize| r == ROW_SHORTCUTS || matches!(r.checked_sub(CONTROL_ROWS).and_then(|k| extra.get(k)), Some(ControlExtra::Heading(_)));
+        let mut to = (at + step) % rows;
+        for _ in 0..rows {
+            if !heading(to) {
+                break;
+            }
+            to = (to + step) % rows;
         }
         s.menu.cursor[CONTROL_TAB] = to;
+        return;
+    }
+    // C13 (F10 art, B7): reduced motion, set at once and written to the file.
+    if let Some(ControlExtra::ReduceMotion) = at.checked_sub(CONTROL_ROWS).and_then(|k| extra.get(k)) {
+        if act & (DEFAULT | CONFIRM | LEFT | RIGHT) != 0 {
+            let on = act & DEFAULT == 0 && !s.menu.calm;
+            set_calm(s, on);
+        }
         return;
     }
     if let Some(&key) = at.checked_sub(ROW_WINDOW).and_then(|k| CONTROL_WINDOW.get(k)) {
@@ -1064,6 +1186,13 @@ fn act_on_control(s: &mut State, act: u32) {
         }
         _ => {}
     }
+}
+
+/// C13 (B7): reduced motion on or off, from now on and in the file.
+fn set_calm(s: &mut State, on: bool) {
+    s.menu.calm = on;
+    CALM.store(on, std::sync::atomic::Ordering::Relaxed);
+    write_own(s, CALM_KEY, if on { "on" } else { "off" });
 }
 
 /// The chord that opens the menu is `to` (0: none), from now on and in the file.
@@ -1186,6 +1315,7 @@ fn control_lines(s: &State) -> Vec<Line> {
         tone: Tone::Now,
         header: false,
         mark: None,
+        ..Default::default()
     };
     let record = match &s.menu.capture {
         Some(c) => format("controle.record.listening", &[&c.left_s(chord::now_ms())]),
@@ -1201,6 +1331,9 @@ fn control_lines(s: &State) -> Vec<Line> {
         line("hold", hold, String::new()),
         line("key", "F10".to_owned(), String::new()),
     ];
+    // (The chord and the hold are chosen with ‹ ›; the recording is started, F10 is fixed.)
+    lines[ROW_CHORD].steps = true;
+    lines[ROW_HOLD].steps = true;
     // Quick shortcuts: the small window of mods, as on Mods extremos > Janelinha.
     lines.push(Line {
         label: text("controle.shortcuts.label").to_owned(),
@@ -1212,6 +1345,7 @@ fn control_lines(s: &State) -> Vec<Line> {
         tone: Tone::Heading,
         header: true,
         mark: None,
+        ..Default::default()
     });
     let shown = crate::mods::shown();
     for key in CONTROL_WINDOW {
@@ -1219,14 +1353,40 @@ fn control_lines(s: &State) -> Vec<Line> {
         let value = shown.get(i).map(|m| m.value.clone()).unwrap_or_default();
         lines.push(Line {
             label: text(&format!("mods.{key}.label")).to_owned(),
-            value: format!("‹ {value} ›"),
+            // (C13: the ‹ › are drawn by the menu, never in the value's text.)
+            value,
             choosing: true,
+            steps: true,
             about: text(&format!("mods.{key}.about")).to_owned(),
             status: window_warning(key).map(|w| text(w).to_owned()).unwrap_or_default(),
             seal: text("menu.effect.now").to_owned(),
             tone: Tone::Now,
             header: false,
             mark: None,
+            ..Default::default()
+        });
+    }
+    // C13 (F10 art, B5, B7): "Interface" (reduced motion), the pads and the speaker.
+    for row in control_extra() {
+        lines.push(match row {
+            ControlExtra::Heading(key) => Line {
+                label: text(&format!("{key}.label")).to_owned(),
+                about: text(&format!("{key}.about")).to_owned(),
+                tone: Tone::Heading,
+                header: true,
+                ..Default::default()
+            },
+            ControlExtra::ReduceMotion => Line {
+                label: text("setting.reduce_motion.label").to_owned(),
+                value: text(if s.menu.calm { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                about: text("setting.reduce_motion.about").to_owned(),
+                seal: text("menu.effect.now").to_owned(),
+                tone: Tone::Now,
+                steps: true,
+                ..Default::default()
+            },
+            ControlExtra::Pad(pad) => pad_line(&pad),
+            ControlExtra::Speaker => speaker_line(),
         });
     }
     lines
@@ -1301,6 +1461,9 @@ fn mod_lines(s: &State) -> (Vec<Line>, usize) {
                 tone: Tone::Heading,
                 header: true,
                 mark: None,
+                // C13 (F10 art, B2): the group's picture.
+                lead: crate::mods_janela::group_pic(key),
+                ..Default::default()
             }),
             // (A mod that does not work in this build yet: shown, greyed, with why, never pressed.)
             Row::Mod(i) if crate::mods::not_yet(i) => shown.get(i).map(|m| Line {
@@ -1313,18 +1476,28 @@ fn mod_lines(s: &State) -> (Vec<Line>, usize) {
                 tone: Tone::Fixed,
                 header: false,
                 mark: None,
+                badges: crate::mods_janela::mod_badges(i, m),
+                ..Default::default()
             }),
             Row::Mod(i) => shown.get(i).map(|m| Line {
                 label: text(&format!("mods.{}.label", m.key)).to_owned(),
                 value: match (m.kind, m.on) {
-                    (Kind::Pick, _) => format!("‹ {} ›", m.value),
+                    // (C13: the ‹ › are drawn by the menu, never in the value's text.)
+                    (Kind::Pick, _) => m.value.clone(),
                     (Kind::Once, _) => text("mods.value.once").to_owned(),
                     (Kind::Switch, true) => text("menu.choice.on").to_owned(),
                     (Kind::Switch, false) => text("menu.choice.off").to_owned(),
                 },
                 choosing: m.kind == Kind::Pick,
+                // (A mod that picks a value and the small window's settings; a
+                // switch or a mod done once takes A, a click or a press of a side.)
+                steps: m.kind == Kind::Pick || window_setting(m.key).is_some(),
                 about: text(&format!("mods.{}.about", m.key)).to_owned(),
-                status: text(mod_state_text(m.state)).to_owned(),
+                // C13 (F10 art, B2): a risky mod says so first ("do not save with it on").
+                status: match crate::mods_janela::risk_text(crate::mods::risk_of(i)) {
+                    Some(risk) => format!("{}  {}", text(risk), text(mod_state_text(m.state))),
+                    None => text(mod_state_text(m.state)).to_owned(),
+                },
                 seal: text(if favorites.contains(&i) { "mods.seal.pinned" } else { "mods.seal.unpinned" }).to_owned(),
                 tone: match m.state {
                     Mod::Ready => Tone::Now,
@@ -1333,6 +1506,8 @@ fn mod_lines(s: &State) -> (Vec<Line>, usize) {
                 },
                 header: false,
                 mark: None,
+                badges: crate::mods_janela::mod_badges(i, m),
+                ..Default::default()
             }),
         })
         .collect();
@@ -1529,12 +1704,14 @@ fn line(s: &State, o: usize, edit: Option<usize>) -> Line {
         label: setting_label(opt.def).to_owned(),
         value: opt.display_text(shown),
         choosing: edit.is_some(),
+        steps: true,
         about: setting_about(opt.def).to_owned(),
         status: String::new(),
         seal: String::new(),
         tone: Tone::Now,
         header: false,
         mark: mark_of(opt.def.key, shown.map(|i| opt.def.choices[i].text), &|key| word_of(s, key)),
+        ..Default::default()
     };
     if let (Some((text, _)), Some(var)) = (&opt.env, opt.def.env) {
         line.value = text.clone();
@@ -1558,15 +1735,14 @@ fn line(s: &State, o: usize, edit: Option<usize>) -> Line {
     line
 }
 
-/// The screen for the menu as it stands, shown from the next present.
-fn show(s: &State) {
-    use larp_core::i18n::{format, text};
+/// The lines of the tab shown, and the chosen one.
+fn lines_of(s: &State) -> (Vec<Line>, usize) {
     let tab = s.menu.tab;
     let mods = is_mods_tab(tab);
     let control = tab == CONTROL_TAB;
     let online = tab == ONLINE_TAB || tab == REDE_TAB;
     let list = if mods || control || online { Vec::new() } else { on_tab(s, tab) };
-    let (lines, at): (Vec<Line>, usize) = if mods {
+    if mods {
         mod_lines(s)
     } else if online {
         online_lines(s)
@@ -1585,6 +1761,28 @@ fn show(s: &State) {
         };
         let at = s.menu.cursor[tab].min(lines.len().saturating_sub(1));
         (lines, at)
+    }
+}
+
+/// The screen for the menu as it stands, shown from the next present.
+fn show(s: &State) {
+    use larp_core::i18n::{format, text};
+    let tab = s.menu.tab;
+    let mods = is_mods_tab(tab);
+    let control = tab == CONTROL_TAB;
+    let online = tab == ONLINE_TAB || tab == REDE_TAB;
+    let (lines, at) = lines_of(s);
+    // C13 (F10 art, B4): the hints in pieces, with the buttons of the device used last.
+    let hints: &[(Press, &str)] = if mods {
+        &HINTS_MODS
+    } else if online {
+        &HINTS_ONLINE
+    } else if control {
+        &HINTS_CONTROLE
+    } else if s.menu.edit.is_some() {
+        &HINTS_EDIT
+    } else {
+        &HINTS_BROWSE
     };
     // FAVELA: in an online session the footer says the ping to the server (coloured) and where it is, when nothing else is to be said.
     let note = if s.menu.note.is_none() && !s.menu.restart && s.menu.capture.is_none() && s.menu.edit.is_none() && waiting(s) == 0 && crate::online::ativo() {
@@ -1606,8 +1804,7 @@ fn show(s: &State) {
     menu::show(Screen {
         title: text("menu.title").to_owned(),
         tabs: TABS.iter().enumerate().map(|(at, &(name, icon))| Tab { name: text(name).to_owned(), icon, marks: tab_marks(at).to_vec() })
-            .chain(crate::online::ativo().then(|| Tab { name: text("menu.tab.online").to_owned(), icon: Icon::Mods, marks: Vec::new() }))
-            .chain(crate::online::ativo().then(|| Tab { name: text("menu.tab.rede").to_owned(), icon: Icon::Speed, marks: Vec::new() }))
+            .chain(ONLINE_TABS.iter().filter(|_| crate::online::ativo()).map(|&(name, icon)| Tab { name: text(name).to_owned(), icon, marks: Vec::new() }))
             .collect(),
         tab,
         lines,
@@ -1628,7 +1825,399 @@ fn show(s: &State) {
             }),
             open_hint()
         ),
+        dropdown: None,
+        ui_scale: 1.0,
+        ui_opacity: 1.0,
+        hover: s.menu.pointer.hover,
+        pressed: s.menu.pointer.shown_pressed(),
+        hint_parts: hint_parts(hints, hint_device(), chord::chord()),
+        calm: s.menu.calm,
+        ..Default::default()
     });
+}
+
+/// C13 (F10 art, B3): the pointer over one of our menus: what it is over
+/// (`hover`, which never moves the cursor) and what the left button holds
+/// pressed. An action is taken only when the button is let go over the
+/// same thing it went down on ([`PointerHold::step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerHold<T> {
+    pub hover: Option<T>,
+    pressed: Option<T>,
+    down: bool,
+    /// The press under way acts on nothing when let go (it closed a list).
+    swallow: bool,
+}
+
+impl<T> Default for PointerHold<T> {
+    fn default() -> Self {
+        PointerHold { hover: None, pressed: None, down: false, swallow: false }
+    }
+}
+
+impl<T: Copy + PartialEq> PointerHold<T> {
+    /// One poll: `under`, what the pointer is over now, and `down`, whether
+    /// the left button is held. What to act on: the thing the press began
+    /// on, when it is let go over it.
+    pub fn step(&mut self, under: Option<T>, down: bool) -> Option<T> {
+        self.hover = under;
+        let acted = match (self.down, down) {
+            (false, true) => {
+                self.pressed = if self.swallow { None } else { under };
+                None
+            }
+            (true, false) => {
+                let at = self.pressed.take().filter(|p| under == Some(*p));
+                self.swallow = false;
+                at
+            }
+            _ => None,
+        };
+        self.down = down;
+        acted
+    }
+
+    /// What to draw pressed: the thing pressed, while the pointer is on it.
+    pub fn shown_pressed(&self) -> Option<T> {
+        self.pressed.filter(|p| self.hover == Some(*p))
+    }
+
+    /// The pointer gone (none, the game without the focus, the window
+    /// closed or left): nothing is under it, pressed or held, so a press
+    /// begun before acts on nothing once it is back (final review, 17/12).
+    /// True if what is drawn changes.
+    pub fn clear(&mut self) -> bool {
+        let drawn = self.hover.is_some() || self.shown_pressed().is_some();
+        *self = PointerHold { hover: None, pressed: None, down: false, swallow: false };
+        drawn
+    }
+
+    /// The press under way (or the next one, if the button is up) acts on
+    /// nothing: a click outside a list closes the list and does not reach
+    /// the line under it. (For the list of every value, C8, once it opens.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn swallow(&mut self) {
+        self.pressed = None;
+        self.swallow = true;
+    }
+}
+
+/// C13 (F10 art, B6): how long the letters typed to jump in a list are kept
+/// after the last one.
+const PREFIX_KEPT: Duration = Duration::from_millis(900);
+
+/// C13 (B6): the letters typed over an open list to jump to the first item
+/// they begin (without case or accents), cleared [`PREFIX_KEPT`] after the
+/// last one. For the list of every value (`Dropdown`, C8) once it opens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct TypedPrefix {
+    text: String,
+    last: Option<Instant>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl TypedPrefix {
+    /// What is typed, as `Dropdown::prefix` shows it at `now`.
+    pub fn text(&mut self, now: Instant) -> &str {
+        if self.last.is_some_and(|at| now.duration_since(at) >= PREFIX_KEPT) {
+            self.text.clear();
+            self.last = None;
+        }
+        &self.text
+    }
+
+    /// `c` typed at `now`; the item of `items` the letters typed so far
+    /// begin, if any.
+    pub fn push(&mut self, c: char, now: Instant, items: &[String]) -> Option<usize> {
+        let _ = self.text(now);
+        self.text.push(c);
+        self.last = Some(now);
+        let want = crate::mods_janela::fold(&self.text);
+        items.iter().position(|item| crate::mods_janela::fold(item).starts_with(&want))
+    }
+
+    /// The list closed: nothing typed.
+    pub fn clear(&mut self) {
+        *self = TypedPrefix::default();
+    }
+}
+
+/// C13 (F10 art, B3): whether a line's value stands at its first or its
+/// last (`at` of `n`) where its list does not go round (`wraps` false):
+/// its ‹ or › is drawn inactive. Every list of the menu goes round today
+/// (13/12: left past the first is the last), so no line sets them yet.
+#[allow(dead_code)]
+fn ends(at: usize, n: usize, wraps: bool) -> (bool, bool) {
+    if wraps || n == 0 {
+        return (false, false);
+    }
+    (at == 0, at + 1 >= n)
+}
+
+/// C13 (F10 art, B4): whose buttons the hints show: the last device used
+/// (a Switch Pro or another pad has the Xbox's names, as the title's own
+/// prompts do).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HintDevice {
+    Xbox,
+    PlayStation,
+    Keyboard,
+}
+
+/// The device the player used last ([`crate::modules::gameinput::last_used`]);
+/// before any, the keyboard (F10 opened the menu).
+pub(crate) fn hint_device() -> HintDevice {
+    use crate::modules::gameinput::{Used, last_used};
+    match last_used() {
+        Used::PlayStation => HintDevice::PlayStation,
+        Used::Pad => HintDevice::Xbox,
+        Used::Keys | Used::Nothing => HintDevice::Keyboard,
+    }
+}
+
+/// C13 (B4): what a hint asks to press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Press {
+    /// Up and down.
+    Move,
+    /// Left and right.
+    Change,
+    Confirm,
+    Back,
+    /// The tab before and after.
+    Tabs,
+    /// The line back to its default (X, Delete).
+    Default,
+    /// F12, Y.
+    Restart,
+    /// R3, Insert.
+    Pin,
+}
+
+/// C13 (B4): the buttons or keys of `press` on `device`, as the kit draws
+/// them (the keyboard's by their words: the kit has Del, PgUp, PgDn and Esc
+/// of its own).
+pub(crate) fn press_parts(press: Press, device: HintDevice) -> Vec<HintPart> {
+    use HintDevice::{Keyboard, PlayStation, Xbox};
+    fn key(k: &str) -> HintPart {
+        HintPart::Key(k.to_owned())
+    }
+    fn pics(p: &[Pic]) -> Vec<HintPart> {
+        p.iter().map(|&p| HintPart::Button(p)).collect()
+    }
+    match (press, device) {
+        (Press::Move, Keyboard) => vec![key("↑"), key("↓")],
+        (Press::Move, _) => pics(&[Pic::PadDpadCima, Pic::PadDpadBaixo]),
+        (Press::Change, Keyboard) => vec![key("←"), key("→")],
+        (Press::Change, _) => pics(&[Pic::PadDpadEsq, Pic::PadDpadDir]),
+        (Press::Confirm, Keyboard) => vec![key("Enter")],
+        (Press::Confirm, Xbox) => pics(&[Pic::PadA]),
+        (Press::Confirm, PlayStation) => pics(&[Pic::PsCruz]),
+        (Press::Back, Keyboard) => vec![key("Esc")],
+        (Press::Back, Xbox) => pics(&[Pic::PadB]),
+        (Press::Back, PlayStation) => pics(&[Pic::PsCirculo]),
+        (Press::Tabs, Keyboard) => vec![key("PgUp"), key("PgDn")],
+        (Press::Tabs, Xbox) => pics(&[Pic::PadLb, Pic::PadRb]),
+        (Press::Tabs, PlayStation) => pics(&[Pic::PsL1, Pic::PsR1]),
+        (Press::Default, Keyboard) => vec![key("Del")],
+        (Press::Default, Xbox) => pics(&[Pic::PadX]),
+        (Press::Default, PlayStation) => pics(&[Pic::PsQuadrado]),
+        (Press::Restart, Keyboard) => vec![key("F12")],
+        (Press::Restart, Xbox) => pics(&[Pic::PadY]),
+        (Press::Restart, PlayStation) => pics(&[Pic::PsTriangulo]),
+        (Press::Pin, Keyboard) => vec![key("Ins")],
+        (Press::Pin, _) => pics(&[Pic::PadAnalogicoR3]),
+    }
+}
+
+/// C13 (B4): a chord's buttons (`chord::text`'s names) as pictures on `device`.
+fn chord_parts(chord_bits: u32, device: HintDevice) -> Vec<HintPart> {
+    let ps = device == HintDevice::PlayStation;
+    chord::text(chord_bits)
+        .split('+')
+        .filter_map(|name| {
+            Some(HintPart::Button(match name {
+                "menu" if ps => Pic::PsOptions,
+                "menu" => Pic::PadMenu,
+                "view" if ps => Pic::PsCreate,
+                "view" => Pic::PadView,
+                "a" if ps => Pic::PsCruz,
+                "a" => Pic::PadA,
+                "b" if ps => Pic::PsCirculo,
+                "b" => Pic::PadB,
+                "x" if ps => Pic::PsQuadrado,
+                "x" => Pic::PadX,
+                "y" if ps => Pic::PsTriangulo,
+                "y" => Pic::PadY,
+                "up" => Pic::PadDpadCima,
+                "down" => Pic::PadDpadBaixo,
+                "left" => Pic::PadDpadEsq,
+                "right" => Pic::PadDpadDir,
+                "lb" if ps => Pic::PsL1,
+                "lb" => Pic::PadLb,
+                "rb" if ps => Pic::PsR1,
+                "rb" => Pic::PadRb,
+                "ls" => Pic::PadAnalogicoL3,
+                "rs" => Pic::PadAnalogicoR3,
+                "lt" if ps => Pic::PsL2,
+                "lt" => Pic::PadLt,
+                "rt" if ps => Pic::PsR2,
+                "rt" => Pic::PadRt,
+                _ => return None,
+            }))
+        })
+        .collect()
+}
+
+/// C13 (B4): the hints of a screen (each what to press and its words, a
+/// key of the locales) in pieces for `device`, then what opens the menu
+/// (F10, and the chord on a pad): groups apart by a space.
+fn hint_parts(hints: &[(Press, &str)], device: HintDevice, chord_bits: u32) -> Vec<HintPart> {
+    use larp_core::i18n::text;
+    let gap = || HintPart::Text("   ".to_owned());
+    let mut parts = Vec::new();
+    for &(press, words) in hints {
+        if !parts.is_empty() {
+            parts.push(gap());
+        }
+        parts.extend(press_parts(press, device));
+        parts.push(HintPart::Text(text(words).to_owned()));
+    }
+    parts.push(gap());
+    parts.push(HintPart::Key("F10".to_owned()));
+    if chord_bits != 0 && device != HintDevice::Keyboard {
+        parts.push(HintPart::Text(text("menu.hint.or").to_owned()));
+        parts.extend(chord_parts(chord_bits, device));
+    }
+    parts.push(HintPart::Text(text("menu.hint.open").to_owned()));
+    parts
+}
+
+/// C13 (B4): the hints of each screen of the menu, as `menu.hints.*` says them.
+const HINTS_BROWSE: [(Press, &str); 6] = [
+    (Press::Move, "menu.hint.move"),
+    (Press::Change, "menu.hint.change"),
+    (Press::Tabs, "menu.hint.tab"),
+    (Press::Default, "menu.hint.default"),
+    (Press::Restart, "menu.hint.restart"),
+    (Press::Back, "menu.hint.close"),
+];
+const HINTS_EDIT: [(Press, &str); 3] = [(Press::Change, "menu.hint.choose"), (Press::Confirm, "menu.hint.apply"), (Press::Back, "menu.hint.undo")];
+const HINTS_MODS: [(Press, &str); 6] = [
+    (Press::Move, "menu.hint.move"),
+    (Press::Confirm, "menu.hint.switch"),
+    (Press::Pin, "menu.hint.pin"),
+    (Press::Default, "menu.hint.all_off"),
+    (Press::Tabs, "menu.hint.tab"),
+    (Press::Back, "menu.hint.close"),
+];
+const HINTS_CONTROLE: [(Press, &str); 6] = [
+    (Press::Move, "menu.hint.move"),
+    (Press::Change, "menu.hint.change_now"),
+    (Press::Confirm, "menu.hint.record"),
+    (Press::Default, "menu.hint.reset"),
+    (Press::Tabs, "menu.hint.tab"),
+    (Press::Back, "menu.hint.close"),
+];
+const HINTS_ONLINE: [(Press, &str); 4] =
+    [(Press::Move, "menu.hint.move"), (Press::Confirm, "menu.hint.do"), (Press::Tabs, "menu.hint.tab"), (Press::Back, "menu.hint.close")];
+
+/// C13 (F10 art, B5, B7): the Controle tab's rows after its fixed ones
+/// ([`CONTROL_ROWS`]): "Interface" (reduced motion), then the pads SDL has
+/// open, each with its kind, how it is joined and its battery, and the
+/// DualSense's speaker.
+#[derive(Debug, Clone, PartialEq)]
+enum ControlExtra {
+    Heading(&'static str),
+    ReduceMotion,
+    Pad(crate::modules::gameinput::sdl::PadInfo),
+    Speaker,
+}
+
+fn control_extra() -> Vec<ControlExtra> {
+    use crate::modules::gameinput::sdl::{PadFamily, pads_info};
+    let mut rows = vec![ControlExtra::Heading("controle.interface"), ControlExtra::ReduceMotion];
+    let pads = pads_info();
+    if !pads.is_empty() {
+        rows.push(ControlExtra::Heading("controle.pads"));
+        let speaker = pads.iter().any(|p| matches!(p.family, PadFamily::DualSense | PadFamily::DualSenseEdge));
+        rows.extend(pads.into_iter().map(ControlExtra::Pad));
+        if speaker {
+            rows.push(ControlExtra::Speaker);
+        }
+    }
+    rows
+}
+
+/// C13 (B5): a pad's kind as the kit draws it.
+fn pad_pic(family: crate::modules::gameinput::sdl::PadFamily) -> Pic {
+    use crate::modules::gameinput::sdl::PadFamily;
+    match family {
+        PadFamily::Xbox => Pic::CtlXbox,
+        PadFamily::DualSense => Pic::CtlDualsense,
+        PadFamily::DualSenseEdge => Pic::CtlDualsenseEdge,
+        PadFamily::DualShock4 => Pic::CtlDualshock4,
+        PadFamily::SwitchPro => Pic::CtlSwitchPro,
+        PadFamily::Generic => Pic::CtlGenerico,
+    }
+}
+
+/// C13 (B5): a pad's battery as the kit draws it, and as its words say it.
+fn power_parts(power: crate::modules::gameinput::sdl::Power) -> (Pic, String) {
+    use crate::modules::gameinput::sdl::Power;
+    use larp_core::i18n::text;
+    match power {
+        Power::Battery(p) => (
+            match p {
+                0..=10 => Pic::Bat0,
+                11..=37 => Pic::Bat25,
+                38..=62 => Pic::Bat50,
+                63..=87 => Pic::Bat75,
+                _ => Pic::Bat100,
+            },
+            format!("{p} %"),
+        ),
+        Power::Charging(_) => (Pic::BatCarregando, text("controller.power.charging").to_owned()),
+        Power::Wired => (Pic::BatComFio, text("controller.power.wired").to_owned()),
+        Power::Unknown => (Pic::BatDesconhecida, text("controller.power.unknown").to_owned()),
+    }
+}
+
+/// C13 (B5): a pad SDL has open as a line of the Controle tab.
+fn pad_line(pad: &crate::modules::gameinput::sdl::PadInfo) -> Line {
+    use larp_core::i18n::{format, text};
+    let (battery, power) = power_parts(pad.power);
+    let link = if pad.wireless { "controller.link.bluetooth" } else { "controller.link.usb" };
+    Line {
+        label: if pad.name.is_empty() { pad.family.kind().to_owned() } else { pad.name.clone() },
+        value: power,
+        about: format("controle.pad.about", &[&(pad.slot + 1), &text(link)]),
+        tone: Tone::Value,
+        lead: Some(pad_pic(pad.family)),
+        badges: vec![if pad.wireless { Pic::CtlBluetooth } else { Pic::CtlUsb }, battery],
+        ..Default::default()
+    }
+}
+
+/// C13 (B5): the DualSense's speaker as a line of the Controle tab.
+fn speaker_line() -> Line {
+    use crate::modules::gameinput::haptics::{SpeakerNow, speaker_now};
+    use larp_core::i18n::text;
+    let (value, badge) = match speaker_now() {
+        SpeakerNow::Playing => ("controller.speaker.playing", Some(Pic::SomTocando)),
+        SpeakerNow::Muted => ("controller.speaker.muted", Some(Pic::SomMudo)),
+        SpeakerNow::Headset => ("controller.speaker.headset", Some(Pic::SomFone)),
+        SpeakerNow::Off => ("controller.speaker.idle", None),
+    };
+    Line {
+        label: text("controle.speaker.label").to_owned(),
+        value: text(value).to_owned(),
+        about: text("controle.speaker.about").to_owned(),
+        tone: Tone::Value,
+        badges: badge.into_iter().collect(),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -2104,4 +2693,385 @@ mod tests {
             assert!(larp_core::i18n::lookup(key).is_some(), "{key} has no text");
         }
     }
+
+    /// C13 (F10 art): a menu's state for a test, its file at a path of its own.
+    fn art_state(name: &str) -> (super::super::State, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("larp-f10-arte-{name}-{}.ini", std::process::id()));
+        let opts: Vec<super::super::Opt> =
+            SETTINGS.iter().map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect();
+        let s = super::super::State { path: path.clone(), file: super::file::File::parse(""), opts, menu: Default::default(), manager: None, live: true, applied: true, unread: false };
+        (s, path)
+    }
+
+    /// C13 (F10 art, B1): the tabs of C13 have their own pictures, and no
+    /// two tabs share one.
+    #[test]
+    fn abas_novas_com_icone_proprio() {
+        use larp_gpu::menu::Icon;
+        assert_eq!(TABS[EXTREME_TAB].1, Icon::Extreme);
+        assert_eq!(TABS[MODS_TAB].1, Icon::Mods);
+        assert_eq!(super::ONLINE_TABS, [("menu.tab.online", Icon::Online), ("menu.tab.rede", Icon::Rede)]);
+        let all: Vec<Icon> = TABS.iter().chain(super::ONLINE_TABS.iter()).map(|t| t.1).collect();
+        for (n, icon) in all.iter().enumerate() {
+            assert!(!all[..n].contains(icon), "{icon:?} twice");
+        }
+        for (name, _) in super::ONLINE_TABS {
+            assert!(larp_core::i18n::lookup(name).is_some(), "{name} has no text");
+        }
+    }
+
+    /// C13 (B4): the hints in pieces: a pad's buttons as pictures of its
+    /// own family (no ✕○□△ in words on the Xbox's), the keyboard's as keys.
+    #[test]
+    fn rodape_xbox_ps_teclado_em_partes() {
+        use super::{HINTS_BROWSE, HINTS_CONTROLE, HINTS_EDIT, HINTS_MODS, HINTS_ONLINE, HintDevice, Press, hint_parts, press_parts};
+        use larp_gpu::menu::{HintPart, Pic};
+        let xbox_only = [Pic::PadA, Pic::PadB, Pic::PadX, Pic::PadY, Pic::PadLb, Pic::PadRb, Pic::PadLt, Pic::PadRt, Pic::PadMenu, Pic::PadView];
+        for hints in [&HINTS_BROWSE[..], &HINTS_EDIT, &HINTS_MODS, &HINTS_CONTROLE, &HINTS_ONLINE] {
+            for device in [HintDevice::Xbox, HintDevice::PlayStation, HintDevice::Keyboard] {
+                let parts = hint_parts(hints, device, chord::DEFAULT);
+                let words: String = parts.iter().filter_map(|p| if let HintPart::Text(t) = p { Some(t.as_str()) } else { None }).collect();
+                let buttons: Vec<Pic> = parts.iter().filter_map(|p| if let HintPart::Button(b) = p { Some(*b) } else { None }).collect();
+                assert!(!words.chars().any(|c| "✕○□△".contains(c)), "{device:?}: {words}");
+                match device {
+                    HintDevice::Xbox => assert!(buttons.iter().all(|b| !format!("{b:?}").starts_with("Ps")), "{buttons:?}"),
+                    HintDevice::PlayStation => assert!(buttons.iter().all(|b| !xbox_only.contains(b)), "{buttons:?}"),
+                    HintDevice::Keyboard => assert!(buttons.is_empty(), "{buttons:?}"),
+                }
+                assert!(parts.contains(&HintPart::Key("F10".to_owned())));
+                for (_, key) in hints {
+                    assert!(larp_core::i18n::lookup(key).is_some(), "{key} has no text");
+                }
+            }
+        }
+        let key = |k: &str| vec![HintPart::Key(k.to_owned())];
+        assert_eq!(press_parts(Press::Confirm, HintDevice::Xbox), [HintPart::Button(Pic::PadA)]);
+        assert_eq!(press_parts(Press::Confirm, HintDevice::PlayStation), [HintPart::Button(Pic::PsCruz)]);
+        assert_eq!(press_parts(Press::Confirm, HintDevice::Keyboard), key("Enter"));
+        assert_eq!(press_parts(Press::Back, HintDevice::PlayStation), [HintPart::Button(Pic::PsCirculo)]);
+        assert_eq!(press_parts(Press::Back, HintDevice::Keyboard), key("Esc"));
+        assert_eq!(press_parts(Press::Default, HintDevice::Keyboard), key("Del"));
+        assert_eq!(press_parts(Press::Tabs, HintDevice::Keyboard), [HintPart::Key("PgUp".to_owned()), HintPart::Key("PgDn".to_owned())]);
+        assert_eq!(press_parts(Press::Tabs, HintDevice::PlayStation), [HintPart::Button(Pic::PsL1), HintPart::Button(Pic::PsR1)]);
+        assert_eq!(press_parts(Press::Restart, HintDevice::Xbox), [HintPart::Button(Pic::PadY)]);
+        // The chord that opens the menu, on a pad only, by its buttons.
+        let edit = hint_parts(&HINTS_EDIT, HintDevice::Xbox, chord::DEFAULT);
+        assert!(edit.contains(&HintPart::Button(Pic::PadView)) && edit.contains(&HintPart::Button(Pic::PadMenu)));
+        let edit = hint_parts(&HINTS_EDIT, HintDevice::PlayStation, chord::DEFAULT);
+        assert!(edit.contains(&HintPart::Button(Pic::PsCreate)) && edit.contains(&HintPart::Button(Pic::PsOptions)));
+        assert!(!hint_parts(&HINTS_EDIT, HintDevice::Xbox, 0).iter().any(|p| matches!(p, HintPart::Button(Pic::PadView))));
+    }
+
+    /// C13 (B3): the pointer over a line never moves the cursor; a click
+    /// on it does.
+    #[test]
+    fn sobre_nao_move_o_foco() {
+        use larp_gpu::menu::Hit;
+        let (mut s, path) = art_state("sobre");
+        let tab = super::preset_tab() + 1;
+        s.menu.tab = tab;
+        s.menu.open = true;
+        s.menu.cursor[tab] = 0;
+        for r in [2, 3, 1, 2] {
+            assert_eq!(s.menu.pointer.step(Some(Hit::Row(r)), false), None);
+            assert_eq!(s.menu.pointer.hover, Some(Hit::Row(r)));
+            assert_eq!(s.menu.cursor[tab], 0, "hovering is no move");
+        }
+        assert_eq!(s.menu.pointer.shown_pressed(), None);
+        // Pressed, it is drawn pressed while the pointer stays on it.
+        assert_eq!(s.menu.pointer.step(Some(Hit::Row(2)), true), None);
+        assert_eq!(s.menu.pointer.shown_pressed(), Some(Hit::Row(2)));
+        assert_eq!(s.menu.cursor[tab], 0, "not until let go");
+        let target = s.menu.pointer.step(Some(Hit::Row(2)), false);
+        assert_eq!(target, Some(Hit::Row(2)));
+        assert!(super::pointer_act(&mut s, Hit::Row(2)));
+        assert_eq!(s.menu.cursor[tab], 2, "the click chose it");
+        // A tab clicked opens.
+        assert!(super::pointer_act(&mut s, Hit::Tab(MODS_TAB)));
+        assert_eq!(s.menu.tab, MODS_TAB);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// C13 (B3): an arrow acts when let go on it, not when let go elsewhere.
+    #[test]
+    fn seta_aplica_ao_soltar_dentro() {
+        use larp_gpu::menu::Hit;
+        let _globals = crate::settings::test_globals();
+        let queued = super::super::QUEUED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut hold = super::PointerHold::default();
+        // Pressed on the ›, let go off it (on its line, then outside): nothing.
+        assert_eq!(hold.step(Some(Hit::StepRight(3)), true), None);
+        assert_eq!(hold.step(Some(Hit::Row(3)), true), None);
+        assert_eq!(hold.shown_pressed(), None, "not drawn pressed off it");
+        assert_eq!(hold.step(Some(Hit::Row(3)), false), None);
+        assert_eq!(hold.step(Some(Hit::StepRight(3)), true), None);
+        assert_eq!(hold.step(None, false), None);
+        // Pressed and let go on it (even after going off and back): it acts.
+        assert_eq!(hold.step(Some(Hit::StepRight(3)), true), None);
+        assert_eq!(hold.step(None, true), None);
+        assert_eq!(hold.step(Some(Hit::StepRight(3)), false), Some(Hit::StepRight(3)));
+        // Let go, the line's › is a right press: an option set at once changes.
+        let (mut s, path) = art_state("seta");
+        let o = s
+            .opts
+            .iter()
+            .position(|o| o.def.target.in_block() && super::applies(o.when(true)) == crate::settings::Applies::Now && tab_of(o.def.key) >= super::FIRST_SETTINGS_TAB)
+            .expect("an option set at once");
+        let tab = tab_of(s.opts[o].def.key);
+        let row = super::on_tab(&s, tab).iter().position(|&i| i == o).unwrap() + super::preset_rows(tab);
+        s.menu.tab = tab;
+        s.menu.open = true;
+        // (Final review, 17/12: on a line not chosen yet, a click on › only chooses it.)
+        assert!(super::pointer_act(&mut s, Hit::StepRight(row)));
+        assert_eq!(s.menu.cursor[tab], row);
+        assert_eq!(s.opts[o].wanted, None, "only chosen by the first click");
+        assert!(super::pointer_act(&mut s, Hit::StepRight(row)));
+        assert_eq!(s.opts[o].wanted, Some(0), "set by the click on › of the chosen line");
+        let _ = std::fs::remove_file(&path);
+        super::super::QUEUED.store(queued, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Final review (17/12): a click on the ‹ › of a mod's switch or of a
+    /// mod done once never presses it (chosen or not), nor on any line of
+    /// the Online tabs, the pads' or the speaker's; the picks, the options,
+    /// the small window's settings and reduced motion have them.
+    #[test]
+    fn seta_so_em_linha_de_escolha() {
+        use crate::mods::{Kind, MODS, Row};
+        use larp_gpu::menu::Hit;
+        let (mut s, path) = art_state("seta-escolha");
+        s.menu.open = true;
+        s.menu.tab = MODS_TAB;
+        let rows = s.menu.mod_rows(false);
+        let (lines, _) = super::lines_of(&s);
+        for (r, row) in rows.iter().enumerate() {
+            let Row::Mod(i) = *row else {
+                assert!(!lines[r].steps, "a group's name");
+                continue;
+            };
+            let window = super::window_setting(MODS[i].key).is_some();
+            assert_eq!(lines[r].steps, MODS[i].kind == Kind::Pick || window, "{}", MODS[i].key);
+        }
+        let r = rows.iter().position(|row| matches!(*row, Row::Mod(i) if MODS[i].kind == Kind::Switch && super::window_setting(MODS[i].key).is_none()));
+        if let Some(r) = r {
+            let Row::Mod(i) = rows[r] else { unreachable!() };
+            let on = crate::mods::shown()[i].on;
+            s.menu.cursor[MODS_TAB] = r;
+            assert!(!super::pointer_act(&mut s, Hit::StepRight(r)), "a switch's › does nothing");
+            assert_eq!(crate::mods::shown()[i].on, on);
+        }
+        s.menu.tab = CONTROL_TAB;
+        let lines = super::control_lines(&s);
+        assert!(lines[super::ROW_CHORD].steps && lines[super::ROW_HOLD].steps);
+        assert!(!lines[super::ROW_RECORD].steps && !lines[3].steps, "the recording and F10");
+        for (k, row) in super::control_extra().iter().enumerate() {
+            let want = *row == super::ControlExtra::ReduceMotion;
+            assert_eq!(lines[CONTROL_ROWS + k].steps, want, "{row:?}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Final review (17/12): the pointer gone clears what it held: the light
+    /// goes and a press begun before acts on nothing once it is back.
+    #[test]
+    fn ponteiro_some_e_zera() {
+        use larp_gpu::menu::Hit;
+        let mut hold = super::PointerHold::default();
+        assert!(!hold.clear(), "nothing drawn");
+        assert_eq!(hold.step(Some(Hit::Row(2)), true), None);
+        assert!(hold.clear(), "the light and the press go");
+        assert_eq!(hold.hover, None);
+        assert_eq!(hold.step(Some(Hit::Row(2)), false), None, "let go after it came back: no click");
+        assert_eq!(hold.step(Some(Hit::Row(2)), true), None);
+        assert_eq!(hold.step(Some(Hit::Row(2)), false), Some(Hit::Row(2)), "a new click acts");
+    }
+
+    /// C13 (B3): a value at an end of a list that does not go round marks
+    /// it; every list of the menu goes round, so no line marks either.
+    #[test]
+    fn sem_volta_marca_extremos() {
+        assert_eq!(super::ends(0, 4, false), (true, false));
+        assert_eq!(super::ends(3, 4, false), (false, true));
+        assert_eq!(super::ends(1, 4, false), (false, false));
+        assert_eq!(super::ends(0, 1, false), (true, true));
+        assert_eq!(super::ends(0, 4, true), (false, false));
+        assert_eq!(super::ends(0, 0, false), (false, false));
+        let (mut s, path) = art_state("extremos");
+        s.menu.open = true;
+        for tab in 0..TABS.len() {
+            s.menu.tab = tab;
+            let (lines, _) = super::lines_of(&s);
+            assert!(lines.iter().all(|l| !l.at_first && !l.at_last), "tab {tab}: every list goes round");
+            assert!(lines.iter().all(|l| !l.value.contains(['‹', '›'])), "tab {tab}: no arrow in a value's text");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// C13 (B6): the letters typed over a list jump to the item they begin
+    /// (no case, no accents) and are cleared 900 ms after the last one.
+    #[test]
+    fn prefixo_limpa_em_900ms() {
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let items: Vec<String> = ["Desligado", "Médio", "Máximo", "Ultra"].iter().map(|s| (*s).to_owned()).collect();
+        let mut p = super::TypedPrefix::default();
+        assert_eq!(p.text(ms(0)), "");
+        assert_eq!(p.push('m', ms(0), &items), Some(1));
+        assert_eq!(p.push('A', ms(500), &items), Some(2), "\"ma\" is Máximo's, without case or accent");
+        assert_eq!(p.text(ms(1399)), "mA");
+        assert_eq!(p.text(ms(1400)), "", "900 ms after the last letter");
+        assert_eq!(p.push('u', ms(1500), &items), Some(3), "a new word");
+        assert_eq!(p.push('x', ms(1600), &items), None);
+        p.clear();
+        assert_eq!(p.text(ms(1700)), "");
+    }
+
+    /// C13 (B6): a click outside an open list closes it and its release
+    /// does not reach the line under it.
+    #[test]
+    fn cancelar_lista_nao_aciona_a_linha_de_baixo() {
+        use larp_gpu::menu::Hit;
+        let mut hold = super::PointerHold::default();
+        let mut list_open = true;
+        // Pressed on line 4, outside the open list: the list closes, the press is swallowed.
+        assert_eq!(hold.step(Some(Hit::Row(4)), true), None);
+        if list_open && !matches!(hold.hover, Some(Hit::List(_) | Hit::ListScroll(_))) {
+            list_open = false;
+            hold.swallow();
+        }
+        assert!(!list_open);
+        assert_eq!(hold.shown_pressed(), None);
+        assert_eq!(hold.step(Some(Hit::Row(4)), false), None, "let go on line 4: nothing");
+        // The next click is the line's.
+        assert_eq!(hold.step(Some(Hit::Row(4)), true), None);
+        assert_eq!(hold.step(Some(Hit::Row(4)), false), Some(Hit::Row(4)));
+        // Swallowed with the button up (Esc closed the list): the next press is swallowed too.
+        hold.swallow();
+        assert_eq!(hold.step(Some(Hit::Row(1)), true), None);
+        assert_eq!(hold.step(Some(Hit::Row(1)), false), None);
+        assert_eq!(hold.step(Some(Hit::Row(1)), true), None);
+        assert_eq!(hold.step(Some(Hit::Row(1)), false), Some(Hit::Row(1)));
+    }
+
+    /// C13 (B7): reduced motion, on the Controle tab, set and written to
+    /// the file at once, and read back from it.
+    #[test]
+    fn movimento_reduzido_gravado() {
+        let (mut s, path) = art_state("calmo");
+        s.menu.tab = CONTROL_TAB;
+        s.menu.open = true;
+        let at = CONTROL_ROWS + super::control_extra().iter().position(|r| *r == super::ControlExtra::ReduceMotion).expect("the line");
+        // Down from the window's last row passes the heading and lands on it.
+        s.menu.cursor[CONTROL_TAB] = CONTROL_ROWS - 1;
+        super::act_on_control(&mut s, DOWN);
+        assert_eq!(s.menu.cursor[CONTROL_TAB], at);
+        assert!(!s.menu.calm);
+        super::act_on_control(&mut s, super::CONFIRM);
+        assert!(s.menu.calm && super::reduce_motion());
+        assert!(super::calm_of(&s.file));
+        let written = std::fs::read_to_string(&path).expect("written at once");
+        assert!(super::calm_of(&super::file::File::parse(&written)), "{written}");
+        let line = super::control_lines(&s).into_iter().nth(at).expect("its line");
+        assert_eq!(line.value, larp_core::i18n::text("menu.choice.on"));
+        super::act_on_control(&mut s, super::DEFAULT);
+        assert!(!s.menu.calm && !super::reduce_motion());
+        assert!(!super::calm_of(&super::file::File::parse(&std::fs::read_to_string(&path).unwrap())));
+        assert!(crate::settings::MENU_KEYS.contains(&super::CALM_KEY));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// C13 (B5): a pad's line: its kind, how it is joined, its battery in
+    /// a picture and in words.
+    #[test]
+    fn linha_do_controle_tem_tipo_ligacao_e_bateria() {
+        use crate::modules::gameinput::sdl::{PadFamily, PadInfo, Power};
+        use larp_gpu::menu::Pic;
+        let mut pad = PadInfo::new(1, "DualSense Wireless Controller".to_owned(), "DualSense".to_owned(), true, Some(72));
+        let line = super::pad_line(&pad);
+        assert_eq!(line.lead, Some(Pic::CtlDualsense));
+        assert_eq!(line.badges, [Pic::CtlBluetooth, Pic::Bat75]);
+        assert_eq!(line.value, "72 %");
+        assert!(line.about.contains('2'), "{}", line.about);
+        for (p, pic) in [(0, Pic::Bat0), (10, Pic::Bat0), (11, Pic::Bat25), (37, Pic::Bat25), (38, Pic::Bat50), (62, Pic::Bat50), (63, Pic::Bat75), (87, Pic::Bat75), (88, Pic::Bat100), (100, Pic::Bat100)] {
+            assert_eq!(super::power_parts(Power::Battery(p)).0, pic, "{p} %");
+        }
+        for (power, pic, key) in [
+            (Power::Charging(Some(40)), Pic::BatCarregando, "controller.power.charging"),
+            (Power::Wired, Pic::BatComFio, "controller.power.wired"),
+            (Power::Unknown, Pic::BatDesconhecida, "controller.power.unknown"),
+        ] {
+            assert_eq!(super::power_parts(power), (pic, larp_core::i18n::text(key).to_owned()));
+        }
+        pad.wireless = false;
+        pad.family = PadFamily::Xbox;
+        pad.power = Power::Wired;
+        let line = super::pad_line(&pad);
+        assert_eq!((line.lead, line.badges), (Some(Pic::CtlXbox), vec![Pic::CtlUsb, Pic::BatComFio]));
+        for (family, pic) in [(PadFamily::DualSenseEdge, Pic::CtlDualsenseEdge), (PadFamily::DualShock4, Pic::CtlDualshock4), (PadFamily::SwitchPro, Pic::CtlSwitchPro), (PadFamily::Generic, Pic::CtlGenerico)] {
+            assert_eq!(super::pad_pic(family), pic);
+        }
+    }
+
+    /// C13 (B8): every key C13 adds is in Portuguese and in English (the
+    /// others take the English).
+    #[test]
+    fn chaves_novas_existem_em_pt_br_e_en() {
+        let pt = include_str!("../../../../locales/pt-BR.json");
+        let en = include_str!("../../../../locales/en.json");
+        for key in C13_KEYS {
+            let quoted = format!("\"{key}\":");
+            assert!(pt.contains(&quoted), "pt-BR has no {key}");
+            assert!(en.contains(&quoted), "en has no {key}");
+            assert!(larp_core::i18n::lookup(key).is_some(), "{key}");
+        }
+        assert!(pt.contains("\"mods.risk.extreme\": \"Não salve com este mod ligado\""));
+        assert!(pt.contains("\"battery.notice\": \"Controle {0}: bateria {1} %\""));
+    }
+
+    /// C13's keys of the locales (B8).
+    const C13_KEYS: &[&str] = &[
+        "mods.risk.extreme",
+        "mods.risk.mission",
+        "controller.power.charging",
+        "controller.power.wired",
+        "controller.power.unknown",
+        "controller.speaker.playing",
+        "controller.speaker.muted",
+        "controller.speaker.idle",
+        "controller.speaker.headset",
+        "controller.link.usb",
+        "controller.link.bluetooth",
+        "controle.interface.label",
+        "controle.interface.about",
+        "controle.pads.label",
+        "controle.pads.about",
+        "controle.pad.about",
+        "controle.speaker.label",
+        "controle.speaker.about",
+        "setting.reduce_motion.label",
+        "setting.reduce_motion.about",
+        "battery.notice",
+        "menu.hint.move",
+        "menu.hint.change",
+        "menu.hint.change_now",
+        "menu.hint.tab",
+        "menu.hint.default",
+        "menu.hint.reset",
+        "menu.hint.restart",
+        "menu.hint.close",
+        "menu.hint.choose",
+        "menu.hint.apply",
+        "menu.hint.undo",
+        "menu.hint.switch",
+        "menu.hint.pin",
+        "menu.hint.all_off",
+        "menu.hint.record",
+        "menu.hint.do",
+        "menu.hint.or",
+        "menu.hint.open",
+        "mods.window.hint.closes",
+        "mods.window.hint.back",
+        "mods.window.hint.clear",
+        "mods.window.hint.use",
+    ];
 }

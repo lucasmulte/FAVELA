@@ -134,6 +134,97 @@ pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
     next
 }
 
+/// Contract C11 (F10 input plan, 16/12): `vk` is one of the mouse's
+/// sensitivity keys (today `[` and `]` by their virtual key; P1 moves them
+/// to the character, for ABNT2), no player switching device.
+pub fn is_sensitivity_key(vk: u8) -> bool {
+    matches!(u32::from(vk), VK_SENS_DOWN | VK_SENS_UP)
+}
+
+/// Contract C4 (M-K2): the pointer over our own menus (the F10 menu, the
+/// small window while it takes the input).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pointer {
+    /// Where, as fractions of the window's client area (0 to 1).
+    pub x: f32,
+    pub y: f32,
+    /// The left and the right button went down since the last call.
+    pub left: bool,
+    pub right: bool,
+    /// The wheel's notches since the last call (up is positive).
+    pub wheel: i32,
+}
+
+/// Contract C4: the pointer, while one of our menus wants it. None yet:
+/// P1 fills it in from the window's messages.
+pub fn overlay_pointer() -> Option<Pointer> {
+    None
+}
+
+/// Contract C9 (F10 input plan, 16/12; M-K1): mouse and keyboard's options
+/// set live by the F10 menu. Each is kept here, read by nothing yet: P1
+/// moves the `LazyLock`s of the variables onto these.
+pub mod live {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    /// 1.0 as bits: `f32::to_bits(1.0)`.
+    const ONE: u32 = 0x3F80_0000;
+
+    static SENSITIVITY: AtomicU32 = AtomicU32::new(ONE);
+    static AIM_MULT: AtomicU32 = AtomicU32::new(ONE);
+    static INVERT_Y: AtomicBool = AtomicBool::new(false);
+    static INVERT_WHEEL: AtomicBool = AtomicBool::new(false);
+    static LMB_MELEE: AtomicBool = AtomicBool::new(true);
+    static IGNORE_WITH_PAD: AtomicBool = AtomicBool::new(false);
+    static WALK_TOGGLE: AtomicBool = AtomicBool::new(false);
+    static STEER_RAMP: AtomicBool = AtomicBool::new(false);
+
+    /// The mouse's sensitivity as a multiplier (1.0 = 0.0015 rad a count).
+    pub fn set_sensitivity(mult: f32) {
+        SENSITIVITY.store(mult.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The sensitivity's multiplier while aiming.
+    pub fn set_aim_mult(mult: f32) {
+        AIM_MULT.store(mult.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_invert_y(on: bool) {
+        INVERT_Y.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_invert_wheel(on: bool) {
+        INVERT_WHEEL.store(on, Ordering::Relaxed);
+    }
+
+    /// The left click hits on foot with no weapon out.
+    pub fn set_lmb_melee(on: bool) {
+        LMB_MELEE.store(on, Ordering::Relaxed);
+    }
+
+    /// Mouse and keyboard ignored while a pad is in use (but F6, F9, F10).
+    pub fn set_ignore_with_pad(on: bool) {
+        IGNORE_WITH_PAD.store(on, Ordering::Relaxed);
+    }
+
+    /// Walking slowly (left Alt) toggles instead of being held.
+    pub fn set_walk_toggle(on: bool) {
+        WALK_TOGGLE.store(on, Ordering::Relaxed);
+    }
+
+    /// A and D steer through a short ramp while driving.
+    pub fn set_steer_ramp(on: bool) {
+        STEER_RAMP.store(on, Ordering::Relaxed);
+    }
+
+    /// The variable `name` is set (not empty): the option it sets is locked
+    /// to it, and the menu says so.
+    pub fn env_locked(name: &str) -> bool {
+        std::env::var_os(name).is_some_and(|v| !v.is_empty())
+    }
+}
+pub use live::env_locked;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -818,40 +909,77 @@ fn motion_is_the_players(acc: &mut (u64, i32), dx: i32, dy: i32, now: u64) -> bo
     acc.1 >= MOTION_COUNTS
 }
 
-/// Keeps the cursor inside the window's client area (1 px in).
+// M-K5: check on the existing input poll, never spin or add a timer thread.
+static NEXT_CLIP_CHECK: AtomicU64 = AtomicU64::new(0);
+static CLIP_WRITE: Mutex<()> = Mutex::new(());
+
+fn claim_clip_check(next: &AtomicU64, now: u64) -> bool {
+    let due = next.load(Ordering::Relaxed);
+    now >= due && next.compare_exchange(due, now.saturating_add(50_000), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+fn client_clip(left: i32, top: i32, right: i32, bottom: i32) -> Option<RECT> {
+    let w = right.checked_sub(left)?;
+    let h = bottom.checked_sub(top)?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let inset = i32::from(w > 4 && h > 4);
+    Some(RECT { left: left + inset, top: top + inset, right: right - inset, bottom: bottom - inset })
+}
+
+fn same_clip(a: &RECT, b: &RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+/// Restore only a lost or displaced clip, including on monitors left of the primary.
 pub(crate) fn refresh_cursor_clip(hwnd: HWND) {
-    if !mouse_captured() || hwnd.is_null() {
+    if !mouse_captured() || hwnd.is_null() || !focused() {
         return;
     }
     let mut rect = RECT::default();
-    // SAFETY: plain queries on a live window.
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: output pointers are local. Never hold the write lock across window geometry queries.
     unsafe {
-        if wm::GetClientRect(hwnd, &mut rect) == 0 {
+        if wm::IsIconic(hwnd) != 0 || wm::GetClientRect(hwnd, &mut rect) == 0
+            || ClientToScreen(hwnd, &mut origin) == 0 {
             return;
         }
-        let mut tl = POINT {
-            x: rect.left,
-            y: rect.top,
-        };
-        let mut br = POINT {
-            x: rect.right,
-            y: rect.bottom,
-        };
-        if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
+        let Some(target) = client_clip(origin.x, origin.y,
+            origin.x.saturating_add(rect.right), origin.y.saturating_add(rect.bottom)) else { return };
+        let _guard = lock(&CLIP_WRITE);
+        if !mouse_captured() || GAME_HWND.load(Ordering::Relaxed) != hwnd as usize || !focused() {
             return;
         }
-        if br.x - tl.x > 4 && br.y - tl.y > 4 {
-            tl.x += 1;
-            tl.y += 1;
-            br.x -= 1;
-            br.y -= 1;
+        if wm::GetClipCursor(&mut rect) == 0 || !same_clip(&rect, &target) {
+            wm::ClipCursor(&target);
         }
-        wm::ClipCursor(&RECT {
-            left: tl.x,
-            top: tl.y,
-            right: br.x,
-            bottom: br.y,
-        });
+    }
+}
+
+#[cfg(test)]
+mod k5_tests {
+    use super::*;
+    #[test]
+    fn checks_once_per_interval() {
+        let next = AtomicU64::new(0);
+        assert!(claim_clip_check(&next, 0));
+        assert!(!claim_clip_check(&next, 49_999));
+        assert!(claim_clip_check(&next, 50_000));
+        assert!(!claim_clip_check(&next, 50_000));
+    }
+    #[test]
+    fn negative_origin_and_drift() {
+        let a = client_clip(-1920, -100, 0, 980).unwrap();
+        assert_eq!((a.left,a.top,a.right,a.bottom),(-1919,-99,-1,979));
+        assert!(same_clip(&a,&a));
+        assert!(!same_clip(&a,&client_clip(-1920,-100,1,980).unwrap()));
+    }
+    #[test]
+    fn no_empty_clip() {
+        assert!(client_clip(0,0,0,20).is_none());
+        assert!(client_clip(0,0,20,-1).is_none());
+        assert_eq!(client_clip(0,0,2,2).unwrap().right,2);
     }
 }
 
@@ -957,10 +1085,15 @@ fn apply_capture(capture: bool) {
         // also one whose message the window has still to see: the click that
         // brings the window to the front does so before its message.
         SWALLOWED.store(LATCHED.load(Ordering::Relaxed) | buttons_down(), Ordering::Relaxed);
+        NEXT_CLIP_CHECK.store(now_us().saturating_add(50_000), Ordering::Relaxed);
         refresh_cursor_clip(hwnd);
         tracing::info!("mouse and keyboard: mouse captured");
     } else {
         SWALLOWED.store(0, Ordering::Relaxed);
+        let _guard = lock(&CLIP_WRITE);
+        if mouse_captured() {
+            return;
+        }
         // SAFETY: lets the cursor go.
         unsafe { wm::ClipCursor(std::ptr::null()) };
         tracing::info!(
@@ -1234,6 +1367,9 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         }
     }
     apply_capture(blocked.is_none());
+    if mouse_captured() && claim_clip_check(&NEXT_CLIP_CHECK, now_us()) {
+        refresh_cursor_clip(GAME_HWND.load(Ordering::Relaxed) as HWND);
+    }
     refresh_pointer();
     let seat = mousehook::vehicle_seat();
     let (m, held) = mouse_pad(seat);

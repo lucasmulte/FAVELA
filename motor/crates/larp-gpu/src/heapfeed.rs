@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -192,6 +192,10 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// With LARP_FEED_LANES ([`lanes`]): its ticket, its place in the one
+    /// order of every staged write (0 otherwise, and for a send's own
+    /// copies of small writes).
+    pub(crate) order: u64,
 }
 
 /// The card buffer and what it is of.
@@ -218,7 +222,7 @@ struct Feed {
     /// Cached CPU staging for small announcements, coalesced (overlaps
     /// deduplicated in write order and touching ranges merged) in `send()`.
     small_bytes: Vec<u8>,
-    small_spans: Vec<(u64, usize, usize, u32)>,
+    small_spans: Vec<SmallSpan>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -227,6 +231,10 @@ struct Feed {
     /// send's cut, one bit a line (LARP_HEAP_DIRECT; [`mark_direct`],
     /// [`cut_direct`]). Empty for a copy fed through the copy queue.
     direct_marks: Vec<u64>,
+    /// With LARP_FEED_SPLIT ([`split`]): the next small write's sequence,
+    /// and the bytes the lanes were given room for, since the last send.
+    lane_seq: u64,
+    lane_bytes: usize,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -248,6 +256,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     direct_marks: Vec::new(),
+    lane_seq: 0,
+    lane_bytes: 0,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -258,7 +268,838 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
 
 /// Reusable cleared staging buffers for `small_bytes` / `small_spans` to avoid
 /// per-send heap reallocations.
-static SPARE_SMALL: Mutex<(Vec<u8>, Vec<(u64, usize, usize, u32)>)> = Mutex::new((Vec::new(), Vec::new()));
+static SPARE_SMALL: Mutex<(Vec<u8>, Vec<SmallSpan>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// K5 uses SPLIT's locked admission and private capture, never the independent
+/// LANES ticket domain. SPLIT applies the usual model/direct/wide exclusions.
+fn k5() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_FEED_K5");
+        let on = asked && split() && !lanes();
+        if asked {
+            tracing::info!(target: "larp_gpu::host", on, "segmented feed (LARP_FEED_K5)");
+        }
+        on
+    })
+}
+
+// Reuse the two existing SPLIT budgets (private + shared) as one bounded
+// private budget. On exhaustion the WC copy itself becomes an order barrier.
+fn lane_room(k5: bool, behind: bool, used: usize, n: usize) -> bool {
+    let limit = if k5 { 2 * SMALL_BATCH_MAX } else { SMALL_BATCH_MAX };
+    (k5 || !behind) && n <= SMALL_LIMIT && used <= limit - n
+}
+
+/// `LARP_FEED_SPLIT=1` (off unless asked for, read once): a small
+/// announcement takes, under the feed's lock, only its place in the order
+/// (a sequence) and its room in the batch; its bytes are read from title
+/// memory into a staging lane of the announcing thread's own after the
+/// feed's lock is let go, the lane's own lock held from before ([`written`]).
+/// A send takes every lane's lock in turn under the feed's lock
+/// ([`drain_lanes`]), so every sequence handed out before it is in its lane
+/// with its bytes when the send takes them, and the small writes then
+/// coalesce by sequence as before ([`small_runs`]). A sequence is handed out
+/// after the sequences before it, and its bytes are read after that, so
+/// where writes overlap the latest bytes win, as with the bytes read under
+/// the feed's lock. Not with the check, `LARP_HEAP_COALESCE_WIDE` or
+/// `LARP_HEAP_DIRECT`, which keep the staged writes in the feed itself.
+fn split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_FEED_SPLIT") || larp_core::switch::on("LARP_FEED_K5");
+        #[cfg(feature = "diagnostics")]
+        let checking = check_on();
+        #[cfg(not(feature = "diagnostics"))]
+        let checking = false;
+        let on = asked && !checking && !coalesce_wide() && !crate::perf_flags::heap_direct();
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            asked,
+            "the fed graphics heap: small writes read into lanes of their threads' own, outside the feed's lock (LARP_FEED_SPLIT)"
+        );
+        on
+    })
+}
+
+/// A title thread's small writes staged since the last send
+/// (LARP_FEED_SPLIT, [`split`]), and cleared vectors to swap in at a send.
+struct Lane {
+    bytes: Vec<u8>,
+    spans: Vec<SmallSpan>,
+    spare: (Vec<u8>, Vec<SmallSpan>),
+}
+
+type LaneRef = Arc<Mutex<Lane>>;
+
+/// Every lane made (one a thread that announced).
+static LANES: Mutex<Vec<LaneRef>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static LANE: std::cell::OnceCell<LaneRef> = const { std::cell::OnceCell::new() };
+}
+
+/// This thread's lane, made and listed at its first ask (with no lock but
+/// the list's held).
+fn my_lane() -> LaneRef {
+    LANE.with(|cell| {
+        cell.get_or_init(|| {
+            let lane = Arc::new(Mutex::new(Lane {
+                bytes: Vec::new(),
+                spans: Vec::new(),
+                spare: (Vec::new(), Vec::new()),
+            }));
+            LANES.lock().unwrap_or_else(|e| e.into_inner()).push(lane.clone());
+            lane
+        })
+        .clone()
+    })
+}
+
+fn lock_lane(lane: &LaneRef) -> std::sync::MutexGuard<'_, Lane> {
+    lane.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A lane's writes taken by a send: the lane, its bytes and its spans.
+type TakenLane = (LaneRef, Vec<u8>, Vec<SmallSpan>);
+
+/// At a send, under the feed's lock: every lane's staged writes, their
+/// vectors swapped for the lane's spares (each lane's lock taken in turn:
+/// an announcement holding its lane is reading its bytes, and the send
+/// waits for them); the sequences begin again.
+fn drain_lanes(feed: &mut Feed) -> Vec<TakenLane> {
+    feed.lane_seq = 0;
+    feed.lane_bytes = 0;
+    // (With LARP_FEED_LANES the lanes are the tickets': [`gather`].)
+    if !split() || lanes() {
+        return Vec::new();
+    }
+    let lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for lane in lanes.iter() {
+        let mut l = lock_lane(lane);
+        if l.spans.is_empty() {
+            continue;
+        }
+        let (bytes, spans) = std::mem::take(&mut l.spare);
+        let bytes = std::mem::replace(&mut l.bytes, bytes);
+        let spans = std::mem::replace(&mut l.spans, spans);
+        out.push((lane.clone(), bytes, spans));
+    }
+    out
+}
+
+/// With the feed's lock let go: the lanes' writes joined to `bytes` and
+/// `spans` (their offsets moved), and the lanes' vectors given back,
+/// cleared, as their spares.
+fn join_lanes(taken: Vec<TakenLane>, bytes: &mut Vec<u8>, spans: &mut Vec<SmallSpan>) {
+    for (lane, mut b, mut sp) in taken {
+        let base = bytes.len();
+        bytes.extend_from_slice(&b);
+        spans.extend(sp.iter().map(|&(at, off, len, seq)| (at, off + base, len, seq)));
+        b.clear();
+        sp.clear();
+        let mut l = lock_lane(&lane);
+        if l.spare.0.capacity() < b.capacity() {
+            l.spare.0 = b;
+        }
+        if l.spare.1.capacity() < sp.capacity() {
+            l.spare.1 = sp;
+        }
+    }
+}
+
+/// `LARP_FEED_LANES=1` (off unless asked for, read once): a small
+/// announcement (up to [`LANE_SMALL`], once the heap's range is known) does
+/// not take the feed's lock at all. It takes a ticket from one counter of
+/// the whole feed ([`Lanes::ticket`]) and reads its bytes into a lane of the
+/// announcing thread's own, under that lane's lock alone ([`Lanes::announce`]).
+/// Every other staged write takes a ticket from the same counter, under the
+/// feed's lock: the small writes that fall back to it and the larger copies
+/// ([`Queued::order`]). A ticket is always had before its bytes are read, so
+/// of two writes of the same bytes the one with the later ticket read them
+/// after the other's announcement began, and a send lays the writes in
+/// ticket order ([`gather`], [`in_ticket_order`]): the later ticket lands
+/// last. So a small write no longer takes the upload-memory path just
+/// because a larger copy waits ahead of it.
+///
+/// The lanes of `LARP_FEED_SPLIT` are implied: with this on, the bytes of
+/// small writes are staged in their threads' lanes outside the feed's lock
+/// whether or not that switch is asked for, and its sequences under the
+/// feed's lock are not used. Not with the check, `LARP_HEAP_COALESCE_WIDE`
+/// or `LARP_HEAP_DIRECT`, as `LARP_FEED_SPLIT`.
+///
+/// Ported from Kelvaroq (GPL-3.0-or-later),
+/// engine/crates/kelvaroq-gpu/src/memory/fed_heap/lanes.rs (adapted: the
+/// lanes feed FAVELA's `small_runs`, the card's own ranges wait for the
+/// announcements in flight, and no hole between writes is bridged). A wait
+/// for a lane has no limit and gives nothing up, as a wait for the feed's
+/// lock has none: past [`LANE_WAIT_MOST`] it only warns and turns the lanes
+/// off for the run.
+fn lanes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_FEED_LANES");
+        #[cfg(feature = "diagnostics")]
+        let checking = check_on();
+        #[cfg(not(feature = "diagnostics"))]
+        let checking = false;
+        let on = asked && !checking && !coalesce_wide() && !crate::perf_flags::heap_direct();
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            asked,
+            "the fed graphics heap: small writes announced by ticket in lanes of their threads' own, without the feed's lock (LARP_FEED_LANES)"
+        );
+        on
+    })
+}
+
+/// The largest announcement a lane takes without the feed's lock: what the
+/// small path under the feed's lock takes ([`SMALL_LIMIT`]), so the lanes
+/// cover what `LARP_FEED_SPLIT`'s did.
+const LANE_SMALL: usize = SMALL_LIMIT;
+/// The most bytes a lane holds between two sends, a small batch's
+/// ([`SMALL_BATCH_MAX`]): past it an announcement takes the path under the
+/// feed's lock.
+const LANE_MOST: usize = SMALL_BATCH_MAX;
+/// A lane's `busy` while its thread is about to take a ticket.
+const LANE_PENDING: u64 = u64::MAX;
+/// How often an announcement tries again when the card's own ranges change
+/// under it, before it takes the path under the feed's lock.
+const LANE_ATTEMPTS: usize = 4;
+/// A wait for a lane: spins, then yields, then sleeps on the lane's word.
+const LANE_SPINS: u32 = 512;
+const LANE_YIELDS: u32 = 64;
+const LANE_SLEEP_MS: u32 = 50;
+/// How long a send or a change of the card's own ranges waits for one lane
+/// before it says so (an announcement copies at most [`LANE_SMALL`] bytes:
+/// tens of microseconds). Past it the wait is counted, warned of once, and
+/// the lanes are off for the run ([`Lanes::past_limit`]); the wait itself
+/// goes on, and nothing is given up.
+const LANE_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Small writes staged in the order their tickets were had: the bytes, and
+/// per write its offset from the heap's start, its offset in the bytes, its
+/// length and its ticket. (The shape a send joins: bytes and spans with a
+/// `u64` order.)
+#[derive(Default)]
+struct Batch {
+    bytes: Vec<u8>,
+    spans: Vec<SmallSpan>,
+}
+
+impl Batch {
+    const fn new() -> Batch {
+        Batch { bytes: Vec::new(), spans: Vec::new() }
+    }
+
+    /// The writes with a ticket of `cut` or later move to `rest` (appended,
+    /// their offsets moved); those before `cut` stay. How many moved. The
+    /// writes lie in ticket order, and their bytes in the same order.
+    /// Ported from Kelvaroq (GPL-3.0-or-later),
+    /// engine/crates/kelvaroq-gpu/src/memory/fed_heap/lanes.rs (adapted).
+    fn split(&mut self, cut: u64, rest: &mut Batch) -> usize {
+        let keep = self.spans.partition_point(|s| s.3 < cut);
+        let Some(first) = self.spans.get(keep) else { return 0 };
+        let base = first.1;
+        let to = rest.bytes.len();
+        rest.bytes.extend_from_slice(&self.bytes[base..]);
+        rest.spans.extend(self.spans[keep..].iter().map(|&(at, off, len, ticket)| (at, off - base + to, len, ticket)));
+        let moved = self.spans.len() - keep;
+        self.spans.truncate(keep);
+        self.bytes.truncate(base);
+        moved
+    }
+
+    /// Its writes appended to `to` (their offsets moved), and itself cleared.
+    fn join_into(&mut self, to: &mut Batch) {
+        let base = to.bytes.len();
+        to.bytes.extend_from_slice(&self.bytes);
+        to.spans.extend(self.spans.iter().map(|&(at, off, len, ticket)| (at, off + base, len, ticket)));
+        self.clear();
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.spans.clear();
+    }
+}
+
+/// A lane's counts since the last frame line: per [`Event`], copies staged
+/// and their bytes; announcements refused in part (the card's own memory)
+/// and those bytes; announcements taken and their bytes; announcements that
+/// fell back to the feed's lock, the lane full, the card's own ranges
+/// changing, and the lanes off.
+const LANE_COUNTS: usize = 2 * EVENTS + 7;
+const LC_REFUSED: usize = 2 * EVENTS;
+const LC_TAKEN: usize = 2 * EVENTS + 2;
+const LC_CAPPED: usize = 2 * EVENTS + 4;
+const LC_CHANGED: usize = 2 * EVENTS + 5;
+const LC_OFF: usize = 2 * EVENTS + 6;
+
+/// A title thread's lane (LARP_FEED_LANES, [`lanes`]): the small writes it
+/// announced since the last send that took them, in ticket order. `busy` is
+/// 0, [`LANE_PENDING`] while the thread is about to take a ticket, or the
+/// ticket whose bytes it is reading into the lane; a send and a change of
+/// the card's own ranges wait on it. On lines of its own, so the threads'
+/// lanes share none.
+/// Ported from Kelvaroq (GPL-3.0-or-later),
+/// engine/crates/kelvaroq-gpu/src/memory/fed_heap/lanes.rs (adapted).
+#[repr(align(128))]
+struct TicketLane {
+    busy: AtomicU64,
+    /// Threads asleep on `busy`.
+    sleepers: AtomicU32,
+    /// Its thread ended: another thread may take it over.
+    gone: AtomicBool,
+    batch: Mutex<Batch>,
+    counts: [AtomicU64; LANE_COUNTS],
+}
+
+impl TicketLane {
+    const fn new() -> TicketLane {
+        TicketLane {
+            busy: AtomicU64::new(0),
+            sleepers: AtomicU32::new(0),
+            gone: AtomicBool::new(false),
+            batch: Mutex::new(Batch::new()),
+            counts: [const { AtomicU64::new(0) }; LANE_COUNTS],
+        }
+    }
+
+    fn batch(&self) -> std::sync::MutexGuard<'_, Batch> {
+        self.batch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn count(&self, at: usize, n: u64) {
+        self.counts[at].fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Whoever sleeps on `busy` looks at it again.
+    fn wake(&self) {
+        if self.sleepers.load(Ordering::SeqCst) != 0 {
+            crate::fence::wake_address(self.busy.as_ptr().cast());
+        }
+    }
+
+    /// The announcement is over (or stepped back): `busy` is 0, and whoever
+    /// sleeps on it is woken.
+    fn idle(&self) {
+        self.busy.store(0, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Waits while `blocks(busy)`, with no limit: spins, yields, then sleeps
+    /// on the word (woken by [`TicketLane::idle`] and when the ticket is
+    /// had, or after [`LANE_SLEEP_MS`]). Nothing is given up: the wait ends
+    /// when the lane's thread goes on, as a wait for the feed's lock held
+    /// by a stopped thread does. `past` is called once if the wait passes
+    /// [`LANE_WAIT_MOST`] (the caller warns and turns the lanes off), and
+    /// the wait goes on. Whether it waited at all.
+    fn wait(&self, blocks: impl Fn(u64) -> bool, past: impl FnOnce()) -> bool {
+        let (mut spun, mut yielded, mut waited) = (0u32, 0u32, false);
+        let mut since: Option<std::time::Instant> = None;
+        let mut past = Some(past);
+        loop {
+            let busy = self.busy.load(Ordering::SeqCst);
+            if !blocks(busy) {
+                return waited;
+            }
+            waited = true;
+            if spun < LANE_SPINS {
+                std::hint::spin_loop();
+                spun += 1;
+            } else if yielded < LANE_YIELDS {
+                std::thread::yield_now();
+                yielded += 1;
+            } else {
+                let since = *since.get_or_insert_with(std::time::Instant::now);
+                if past.is_some() && since.elapsed() >= LANE_WAIT_MOST {
+                    if let Some(past) = past.take() {
+                        past();
+                    }
+                }
+                self.sleepers.fetch_add(1, Ordering::SeqCst);
+                let busy = self.busy.load(Ordering::SeqCst);
+                if blocks(busy) {
+                    // SAFETY: `busy` is a live 8-byte word of a lane never
+                    // freed, compared with the 8-byte value read from it.
+                    unsafe {
+                        crate::fence::wait_on_own_address(
+                            self.busy.as_ptr().cast(),
+                            (&raw const busy).cast(),
+                            size_of::<u64>(),
+                            LANE_SLEEP_MS,
+                        );
+                    }
+                }
+                self.sleepers.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// An announcement in flight in a lane: its `busy` goes back to 0 (and its
+/// sleepers are woken) when this is dropped, on every return and also if
+/// the copy panics, so no send or change of the card's own ranges is left
+/// waiting on it.
+struct InFlight<'a>(&'a TicketLane);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.idle();
+    }
+}
+
+/// `[from, to)` without the ranges in `skip` (sorted and apart), in order,
+/// as [`outside`] gives them, with no vector made.
+struct Outside<'a> {
+    at: usize,
+    to: usize,
+    skip: &'a [(usize, usize)],
+}
+
+impl<'a> Outside<'a> {
+    fn new(from: usize, to: usize, skip: &'a [(usize, usize)]) -> Outside<'a> {
+        Outside { at: from, to, skip }
+    }
+}
+
+impl Iterator for Outside<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<(usize, usize)> {
+        while self.at < self.to {
+            let Some((&(a, b), rest)) = self.skip.split_first() else {
+                let piece = (self.at, self.to);
+                self.at = self.to;
+                return Some(piece);
+            };
+            if a >= self.to {
+                self.skip = &[];
+                continue;
+            }
+            self.skip = rest;
+            if b <= self.at {
+                continue;
+            }
+            let from = self.at;
+            self.at = b;
+            if a > from {
+                return Some((from, a));
+            }
+        }
+        None
+    }
+}
+
+/// Why an announcement left its lane for the path under the feed's lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fell {
+    /// The lane holds [`LANE_MOST`] bytes.
+    Capped,
+    /// The card's own ranges are changing.
+    Changed,
+    /// The lanes are off for the run ([`Lanes::past_limit`]).
+    Off,
+}
+
+/// The card's own ranges as a thread last saw them, and their generation.
+struct OwnSeen {
+    generation: u64,
+    ranges: Option<Arc<[(usize, usize)]>>,
+}
+
+impl OwnSeen {
+    /// (An odd generation: none is ever seen as current, so the first
+    /// announcement reads the ranges.)
+    const fn new() -> OwnSeen {
+        OwnSeen { generation: u64::MAX, ranges: None }
+    }
+}
+
+/// The ticket counter on lines of its own: every announcing thread writes
+/// it, and what lies beside it in [`Lanes`] is mostly read.
+#[repr(align(128))]
+struct Padded(AtomicU64);
+
+/// What the lanes share (LARP_FEED_LANES): the ticket counter, the card's
+/// own ranges with their generation, the lanes made, and the sends' lock.
+/// One for the feed ([`TICKETS`]); the tests make their own.
+struct Lanes {
+    /// The next ticket (from 1): one order for every staged write, in a
+    /// lane or under the feed's lock.
+    ticket: Padded,
+    /// The generation of `own`: odd while the ranges change
+    /// ([`Lanes::own_change`]).
+    own_gen: AtomicU64,
+    /// The card's own ranges, sorted and apart, as the lanes read them
+    /// (the same as `Feed::cards_own` whenever `own_gen` is even).
+    own: RwLock<Option<Arc<[(usize, usize)]>>>,
+    /// Every lane made, never freed.
+    lanes: Mutex<Vec<&'static TicketLane>>,
+    /// One change of the card's own ranges at a time.
+    changing: Mutex<()>,
+    /// One send gathers at a time (not the feed's lock), and the cleared
+    /// batches the sends swap in.
+    sender: Mutex<Vec<Batch>>,
+    /// Since the last frame line: lanes a send waited for, and the
+    /// nanoseconds; announcements too large for a lane.
+    waits: [AtomicU64; 2],
+    large: AtomicU64,
+    /// Set when a wait for a lane passed [`LANE_WAIT_MOST`]: no new
+    /// announcement enters a lane ([`Lanes::past_limit`]). Nothing staged is
+    /// dropped, and every wait still ends only when its lane's thread goes
+    /// on. Cleared again at a frame line with no such wait since the one
+    /// before ([`Lanes::settle`]): one long preemption does not turn the
+    /// lanes off for the run.
+    off: AtomicBool,
+    /// Waits for a lane that passed [`LANE_WAIT_MOST`], since the start.
+    past: AtomicU64,
+    /// `past` at the last frame line ([`Lanes::settle`]).
+    past_seen: AtomicU64,
+    /// The warning of a wait past the limit was said (once per run).
+    warned: AtomicBool,
+}
+
+/// The feed's lanes.
+static TICKETS: Lanes = Lanes::new();
+
+impl Lanes {
+    const fn new() -> Lanes {
+        Lanes {
+            ticket: Padded(AtomicU64::new(1)),
+            own_gen: AtomicU64::new(0),
+            own: RwLock::new(None),
+            lanes: Mutex::new(Vec::new()),
+            changing: Mutex::new(()),
+            sender: Mutex::new(Vec::new()),
+            waits: [const { AtomicU64::new(0) }; 2],
+            large: AtomicU64::new(0),
+            off: AtomicBool::new(false),
+            past: AtomicU64::new(0),
+            past_seen: AtomicU64::new(0),
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    /// The next ticket.
+    fn ticket(&self) -> u64 {
+        self.ticket.0.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// The ticket counter as it is: a send's cut.
+    fn cut(&self) -> u64 {
+        self.ticket.0.load(Ordering::SeqCst)
+    }
+
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<&'static TicketLane>> {
+        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lanes made so far, the list's lock let go: what a send or a
+    /// change of the card's own ranges waits for with no lock of the lanes'
+    /// held. Lanes are never freed; one made after this takes its first
+    /// ticket after it (at a send's cut or later), and reads the card's own
+    /// ranges after it (a change made the generation odd before this).
+    fn snapshot(&self) -> Vec<&'static TicketLane> {
+        self.list().clone()
+    }
+
+    /// A lane for a thread: one whose thread ended, if it is idle and
+    /// empty, else a new one, listed and never freed.
+    /// Ported from Kelvaroq (GPL-3.0-or-later),
+    /// engine/crates/kelvaroq-gpu/src/memory/fed_heap/lanes.rs (adapted).
+    fn register(&self) -> &'static TicketLane {
+        let mut list = self.list();
+        for &lane in list.iter() {
+            if !lane.gone.load(Ordering::Acquire) {
+                continue;
+            }
+            let Ok(batch) = lane.batch.try_lock() else { continue };
+            if batch.spans.is_empty() && lane.busy.load(Ordering::SeqCst) == 0 {
+                lane.gone.store(false, Ordering::Release);
+                return lane;
+            }
+        }
+        let lane: &'static TicketLane = Box::leak(Box::new(TicketLane::new()));
+        list.push(lane);
+        lane
+    }
+
+    /// A wait for a lane passed [`LANE_WAIT_MOST`] (`at`: where): counted,
+    /// and the lanes are off for the run, so every later announcement takes
+    /// the path under the feed's lock (said once, with a warning). Nothing
+    /// is given up or dropped: the wait goes on until the lane's thread
+    /// does, as a wait for the feed's lock held by a stopped thread would
+    /// (the announcing thread takes no lock a send or a change holds
+    /// between setting `busy` and clearing it, so the wait cannot hold the
+    /// thread it waits for).
+    fn past_limit(&self, at: &str) {
+        self.past.fetch_add(1, Ordering::SeqCst);
+        self.off.store(true, Ordering::SeqCst);
+        if !self.warned.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                target: "larp_gpu::host",
+                at,
+                "the fed heap's lanes: a wait for a lane passed {} ms (its thread stopped inside an announcement); the wait \
+                 goes on, nothing is dropped, and the lanes are off until a frame line with no such wait: announcements \
+                 take the path under the feed's lock meanwhile (LARP_FEED_LANES; said once)",
+                LANE_WAIT_MOST.as_millis()
+            );
+        }
+    }
+
+    /// At each frame line: the lanes come back on if no wait passed
+    /// [`LANE_WAIT_MOST`] since the line before. Safe at any time: no wait
+    /// gives up, so lanes on or off never lose a write. Whether they were
+    /// turned back on.
+    fn settle(&self) -> bool {
+        let past = self.past.load(Ordering::SeqCst);
+        let before = self.past_seen.swap(past, Ordering::SeqCst);
+        past == before && self.off.swap(false, Ordering::SeqCst)
+    }
+
+    /// Title bytes `[from, to)` of the heap that begins at `start`, announced
+    /// in `lane` (the calling thread's) without the feed's lock: what of
+    /// them lies outside the card's own ranges is read with `take` into the
+    /// lane under one ticket. `Ok`: the bytes staged. `Err`: nothing was
+    /// staged, and the announcement takes the path under the feed's lock.
+    ///
+    /// The order of the steps is what a send and a change of the card's own
+    /// ranges rely on. `busy` is [`LANE_PENDING`] before the ticket is taken
+    /// and the ticket after, until the bytes are in the lane: a send that
+    /// read the counter as `cut` and then finds `busy` 0 or at `cut` or
+    /// later knows every write of this lane before `cut` is in it. The
+    /// generation is read before `busy` is set and again after: a change
+    /// that made it odd and then found `busy` 0 knows this thread stages
+    /// nothing more with the ranges of before.
+    /// Ported from Kelvaroq (GPL-3.0-or-later),
+    /// engine/crates/kelvaroq-gpu/src/memory/fed_heap/lanes.rs (adapted).
+    fn announce(
+        &self,
+        lane: &TicketLane,
+        seen: &mut OwnSeen,
+        (start, from, to): (usize, usize, usize),
+        event: Event,
+        mut take: impl FnMut(usize, &mut Vec<u8>, usize),
+    ) -> Result<usize, Fell> {
+        for _ in 0..LANE_ATTEMPTS {
+            if self.off.load(Ordering::Relaxed) {
+                return Err(Fell::Off);
+            }
+            let generation = self.own_gen.load(Ordering::SeqCst);
+            if generation & 1 != 0 {
+                return Err(Fell::Changed);
+            }
+            if seen.generation != generation {
+                seen.ranges = self.own.read().unwrap_or_else(|e| e.into_inner()).clone();
+                seen.generation = generation;
+            }
+            lane.busy.store(LANE_PENDING, Ordering::SeqCst);
+            // From here `busy` goes back to 0 when `flight` is dropped.
+            let flight = InFlight(lane);
+            let ticket = self.ticket();
+            lane.busy.store(ticket, Ordering::SeqCst);
+            // (A send asleep on the pending word goes on if this ticket is
+            // at its cut or later.)
+            lane.wake();
+            if self.own_gen.load(Ordering::SeqCst) != generation {
+                drop(flight);
+                continue;
+            }
+            let mut batch = lane.batch();
+            if batch.bytes.len() + (to - from) > LANE_MOST {
+                drop(batch);
+                drop(flight);
+                return Err(Fell::Capped);
+            }
+            let (mut kept, mut pieces) = (0, 0);
+            for (a, b) in Outside::new(from, to, seen.ranges.as_deref().unwrap_or(&[])) {
+                let n = b - a;
+                let off = batch.bytes.len();
+                take(a, &mut batch.bytes, n);
+                batch.spans.push(((a - start) as u64, off, n, ticket));
+                kept += n;
+                pieces += 1;
+            }
+            drop(batch);
+            drop(flight);
+            lane.count(2 * event as usize, pieces);
+            lane.count(2 * event as usize + 1, kept as u64);
+            lane.count(LC_TAKEN, 1);
+            lane.count(LC_TAKEN + 1, kept as u64);
+            if kept < to - from {
+                lane.count(LC_REFUSED, 1);
+                lane.count(LC_REFUSED + 1, (to - from - kept) as u64);
+            }
+            return Ok(kept);
+        }
+        Err(Fell::Changed)
+    }
+
+    /// The card's own ranges become `joined` (sorted and apart); `set` puts
+    /// them in the feed, under its lock. False, and nothing done, if they
+    /// are `joined` already.
+    ///
+    /// Kelvaroq publishes the new ranges and sets the feed's at once. Here
+    /// the change also waits for the announcements in flight, which closes
+    /// a race of the lanes: an announcement that read the generation before
+    /// it became odd, and found it unchanged after taking its ticket, is
+    /// still reading bytes into its lane with the ranges of before, without
+    /// the feed's lock; were the change to return meanwhile, bytes of a
+    /// range the card now owns could be staged after the caller was told
+    /// the feed refuses them, and their copy would later land over what the
+    /// card wrote. So: the generation becomes odd (no new announcement
+    /// enters a lane, and one between its two reads of the generation steps
+    /// back); the new ranges are published; every lane is waited for until
+    /// its `busy` is 0 (each holds at most the one announcement that passed
+    /// its second read; none can pass it now), with no limit
+    /// ([`TicketLane::wait`]) and with no lock of the lanes' held; then the
+    /// feed's ranges are set under its lock and the generation becomes
+    /// even. Under the feed's lock the ranges change as before, so an
+    /// announcement on that path is either before the change or after it.
+    fn own_change(&self, joined: &[(usize, usize)], set: impl FnOnce()) -> bool {
+        let _one = self.changing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.own.read().unwrap_or_else(|e| e.into_inner()).as_deref().unwrap_or(&[]) == joined {
+            return false;
+        }
+        self.own_gen.fetch_add(1, Ordering::SeqCst);
+        *self.own.write().unwrap_or_else(|e| e.into_inner()) = Some(joined.into());
+        for lane in self.snapshot() {
+            lane.wait(|busy| busy != 0, || self.past_limit("a change of the card's own ranges"));
+        }
+        set();
+        self.own_gen.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// At a send, under the sends' lock and not the feed's: every lane's
+    /// writes with a ticket before `cut` (the ticket counter, read by the
+    /// caller before this) joined to `joined`; the writes at `cut` or later
+    /// stay in their lanes. Each lane is waited for while its thread is
+    /// about to take a ticket or is reading the bytes of one before `cut`,
+    /// with no limit ([`TicketLane::wait`]): after that the lane holds
+    /// every write of its before `cut`, and its thread's next ticket is
+    /// `cut` or later. No lane is passed over and nothing is dropped.
+    /// `pool`: cleared batches to swap in.
+    /// Ported from Kelvaroq (GPL-3.0-or-later),
+    /// engine/crates/kelvaroq-gpu/src/memory/fed_heap/lanes.rs (adapted).
+    fn take_below(&self, cut: u64, pool: &mut Vec<Batch>, joined: &mut Batch) {
+        for lane in self.snapshot() {
+            let blocks = |busy: u64| busy == LANE_PENDING || (busy != 0 && busy < cut);
+            if blocks(lane.busy.load(Ordering::SeqCst)) {
+                let asked = std::time::Instant::now();
+                lane.wait(blocks, || self.past_limit("a send"));
+                self.waits[0].fetch_add(1, Ordering::Relaxed);
+                self.waits[1].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let mut batch = lane.batch();
+            if batch.spans.first().is_none_or(|s| s.3 >= cut) {
+                continue;
+            }
+            let mut taken = std::mem::replace(&mut *batch, pool.pop().unwrap_or_default());
+            taken.split(cut, &mut *batch);
+            drop(batch);
+            taken.join_into(joined);
+            pool.push(taken);
+        }
+    }
+
+    /// The lanes' counts since the last frame line, summed and cleared.
+    fn counts(&self) -> [u64; LANE_COUNTS] {
+        let mut sum = [0u64; LANE_COUNTS];
+        for lane in self.list().iter() {
+            for (s, c) in sum.iter_mut().zip(&lane.counts) {
+                *s += c.swap(0, Ordering::Relaxed);
+            }
+        }
+        sum
+    }
+}
+
+/// A thread's hold on its lane (LARP_FEED_LANES), with the card's own
+/// ranges as it last saw them: when the thread ends the lane is free for
+/// another.
+struct LaneHold {
+    lane: &'static TicketLane,
+    seen: OwnSeen,
+}
+
+impl Drop for LaneHold {
+    fn drop(&mut self) {
+        self.lane.gone.store(true, Ordering::Release);
+    }
+}
+
+thread_local! {
+    static HOLD: std::cell::RefCell<Option<LaneHold>> = const { std::cell::RefCell::new(None) };
+}
+
+/// LARP_FEED_LANES: title bytes `[from, to)` of the heap that begins at
+/// `start`, announced in the calling thread's lane without the feed's lock
+/// ([`Lanes::announce`]). False if they were not (counted by why): the
+/// announcement then takes the path under the feed's lock.
+fn lane_written(start: usize, from: usize, to: usize, event: Event) -> bool {
+    let done = HOLD.try_with(|cell| {
+        // (Held already only if an announcement were made from inside one.)
+        let mut hold = cell.try_borrow_mut().ok()?;
+        let hold = hold.get_or_insert_with(|| LaneHold { lane: TICKETS.register(), seen: OwnSeen::new() });
+        Some((hold.lane, TICKETS.announce(hold.lane, &mut hold.seen, (start, from, to), event, take_append)))
+    });
+    match done {
+        Ok(Some((_, Ok(kept)))) => {
+            // After the ticket was taken: a send that took its cut after
+            // clearing this takes the write, and one that took it before
+            // cleared this before, so the write is never left unflagged.
+            if kept > 0 && !QUEUED.load(Ordering::SeqCst) {
+                QUEUED.store(true, Ordering::SeqCst);
+            }
+            true
+        }
+        Ok(Some((lane, Err(fell)))) => {
+            match fell {
+                Fell::Capped => lane.count(LC_CAPPED, 1),
+                Fell::Changed => lane.count(LC_CHANGED, 1),
+                Fell::Off => lane.count(LC_OFF, 1),
+            }
+            false
+        }
+        // The thread is ending, or announces from inside an announcement.
+        _ => false,
+    }
+}
+
+/// LARP_FEED_LANES: the lanes' line, with each frame line.
+fn lanes_line(frames: f64, c: &[u64; LANE_COUNTS]) {
+    let n = |v: u64| v as f64 / frames;
+    let waits = TICKETS.waits.each_ref().map(|w| w.swap(0, Ordering::Relaxed));
+    let large = TICKETS.large.swap(0, Ordering::Relaxed);
+    // Read before settling: the line says whether the lanes were off over
+    // the frames it covers.
+    let off = TICKETS.off.load(Ordering::Relaxed);
+    let back = TICKETS.settle();
+    tracing::info!(
+        target: "larp_gpu::host",
+        "the fed heap's lanes per frame (LARP_FEED_LANES): {:.0} small writes taken without the feed's lock ({:.1} KB); \
+         fell back {:.1} (cap {:.1}, own changed {:.1}, large {:.1}, lanes off {:.1}); the send waited {:.2} times for a \
+         lane ({:.1} Ãƒâ€šÃ‚Âµs); waits past the limit since the start {} (lanes off: {}{})",
+        n(c[LC_TAKEN]),
+        c[LC_TAKEN + 1] as f64 / 1e3 / frames,
+        n(c[LC_CAPPED] + c[LC_CHANGED] + c[LC_OFF] + large),
+        n(c[LC_CAPPED]),
+        n(c[LC_CHANGED]),
+        n(large),
+        n(c[LC_OFF]),
+        n(waits[0]),
+        waits[1] as f64 / 1e3 / frames,
+        TICKETS.past.load(Ordering::Relaxed),
+        off,
+        if back { ", back on now" } else { "" },
+    );
+}
 
 /// Announcements up to this size (when no large copy is ahead of them) stage in
 /// cached RAM and coalesce in `send()`.
@@ -287,6 +1128,119 @@ pub(crate) fn check_on() -> bool {
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// LARP_FEED_LOCKSTAT=1 (telemetry, off by default): the feed's lock
+/// measured where the announcements, the sends and the sends' staging take
+/// it: the wait to take it (timed only when another held it: a `try_lock`
+/// first) and the time held, in nanoseconds, said with each frame line.
+fn lockstat() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FEED_LOCKSTAT");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "the fed graphics heap: its lock measured where it is taken, waits and holds in nanoseconds (LARP_FEED_LOCKSTAT)"
+            );
+        }
+        on
+    })
+}
+
+/// [`lockstat`]'s places: announcements whose ranges all took the small
+/// path (cached RAM or a lane), announcements with a range copied into
+/// upload memory under the lock (over [`SMALL_LIMIT`], behind a larger
+/// copy, past the small batch, or wanting upload memory made), the sends'
+/// swaps, the staging the sends cut, announcements before the heap was made.
+const LS_SMALL: usize = 0;
+const LS_SLOW: usize = 1;
+const LS_SEND: usize = 2;
+const LS_CUT: usize = 3;
+const LS_OTHER: usize = 4;
+const LS_PLACES: usize = 5;
+/// Per place: takings, of them waited, nanoseconds waited, nanoseconds
+/// held; then small ranges copied under the lock behind a larger copy,
+/// ranges over [`SMALL_LIMIT`] copied under it and their bytes, and the
+/// nanoseconds the sends' lane drains held it.
+static LS: [AtomicU64; 4 * LS_PLACES + 7] = [const { AtomicU64::new(0) }; 4 * LS_PLACES + 7];
+const LS_OPPORTUNITY: usize = 4 * LS_PLACES + 4;
+const LS_RECOVERED: usize = 4 * LS_PLACES + 5;
+const LS_FULL: usize = 4 * LS_PLACES + 6;
+const LS_BEHIND: usize = 4 * LS_PLACES;
+const LS_LARGE: usize = 4 * LS_PLACES + 1;
+const LS_LARGE_BYTES: usize = 4 * LS_PLACES + 2;
+const LS_DRAIN_NS: usize = 4 * LS_PLACES + 3;
+
+/// One taking of the feed's lock under [`lockstat`]: when it was had, and
+/// the nanoseconds waited for it (0: no other held it).
+struct LsTake {
+    had: std::time::Instant,
+    waited: u64,
+}
+
+/// The feed's lock, its taking measured with LARP_FEED_LOCKSTAT.
+fn feed_ls() -> (std::sync::MutexGuard<'static, Feed>, Option<LsTake>) {
+    if !lockstat() {
+        return (feed(), None);
+    }
+    let (guard, waited) = match FEED.try_lock() {
+        Ok(g) => (g, 0),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), 0),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let asked = std::time::Instant::now();
+            let g = feed();
+            (g, (asked.elapsed().as_nanos() as u64).max(1))
+        }
+    };
+    (guard, Some(LsTake { had: std::time::Instant::now(), waited }))
+}
+
+/// Counts a taking of [`feed_ls`] at `place`, its lock just let go.
+fn ls_done(place: usize, take: Option<LsTake>) {
+    let Some(take) = take else { return };
+    let held = take.had.elapsed().as_nanos() as u64;
+    let at = 4 * place;
+    LS[at].fetch_add(1, Ordering::Relaxed);
+    if take.waited > 0 {
+        LS[at + 1].fetch_add(1, Ordering::Relaxed);
+        LS[at + 2].fetch_add(take.waited, Ordering::Relaxed);
+    }
+    LS[at + 3].fetch_add(held, Ordering::Relaxed);
+}
+
+/// [`lockstat`]'s line, with each frame line: per frame, by place.
+fn ls_line(frames: f64) {
+    let v: [u64; 4 * LS_PLACES + 7] = std::array::from_fn(|i| LS[i].swap(0, Ordering::Relaxed));
+    let n = |x: u64| x as f64 / frames;
+    let ms = |x: u64| x as f64 / 1e6 / frames;
+    let place = |p: usize| {
+        format!(
+            "{:.0} taken ({:.0} waited) {:.3} ms waited {:.3} ms held",
+            n(v[4 * p]),
+            n(v[4 * p + 1]),
+            ms(v[4 * p + 2]),
+            ms(v[4 * p + 3])
+        )
+    };
+    tracing::info!(
+        target: "larp_gpu::host",
+        "the fed heap's lock per frame (LARP_FEED_LOCKSTAT): small announcements {}; announcements copying under the lock {}; \
+         sends {}; the sends' staging {}; before the heap {}; small ranges copied under the lock behind a larger copy {:.1}; \
+         ranges over 1 MiB copied under it {:.2} ({:.2} MB); the sends' lane drains {:.3} ms; small ranges behind a larger copy {:.1}; K5 recovered {:.1}; batch full WC {:.1}",
+        place(LS_SMALL),
+        place(LS_SLOW),
+        place(LS_SEND),
+        place(LS_CUT),
+        place(LS_OTHER),
+        n(v[LS_BEHIND]),
+        n(v[LS_LARGE]),
+        v[LS_LARGE_BYTES] as f64 / 1e6 / frames,
+        ms(v[LS_DRAIN_NS]),
+        n(v[LS_OPPORTUNITY]),
+        n(v[LS_RECOVERED]),
+        n(v[LS_FULL]),
+    );
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
@@ -352,7 +1306,12 @@ impl Feed {
         // Fast path: small runtime announcements stage in cached RAM and coalesce
         // (overlap-deduplicated + touching ranges merged) in `send()`, avoiding
         // per-announcement write-combined cuts and COM resource clones.
-        if self.queued.is_empty() && n <= SMALL_LIMIT && self.small_bytes.len() + n <= SMALL_BATCH_MAX {
+        // With LARP_FEED_LANES every staged write has a ticket and the sends lay
+        // them in ticket order, so a small write stays small behind a larger
+        // copy. Its ticket is had before its bytes are read ([`lanes`]).
+        let lanes = lanes();
+        if !k5() && (lanes || self.queued.is_empty()) && n <= SMALL_LIMIT && self.small_bytes.len() + n <= SMALL_BATCH_MAX {
+            let ticket = if lanes { TICKETS.ticket() } else { 0 };
             let off = self.small_bytes.len();
             if coalesce_wide() {
                 take_append(from, &mut self.small_bytes, n);
@@ -364,13 +1323,36 @@ impl Feed {
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.small_bytes[off..off + n]);
             }
-            let seq = self.small_spans.len() as u32;
+            // With LARP_FEED_SPLIT the lanes' writes number from `lane_seq`; a small
+            // write that falls here (its lane's batch full) takes the next one too,
+            // or it would tie with older lane writes and could lose to them in
+            // `small_runs`.
+            let seq = if lanes {
+                ticket
+            } else if split() {
+                let s = self.lane_seq;
+                self.lane_seq += 1;
+                s
+            } else {
+                self.small_spans.len() as u64
+            };
             self.small_spans.push(((from - start) as u64, off, n, seq));
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         let len = n as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        // LARP_FEED_LANES: the copy's ticket, had before its bytes are read.
+        let order = if lanes {
+            TICKETS.ticket()
+        } else if k5() {
+            // Reserve only after cut_from succeeds: retries cannot consume a barrier.
+            let order = self.lane_seq;
+            self.lane_seq += 1;
+            order
+        } else {
+            0
+        };
         // With LARP_HEAP_COALESCE_WIDE=1: the small writes staged before this
         // one that it covers whole go up under it (the small ones are copied
         // first, [`send`]) and are dropped, once its upload memory is had.
@@ -386,12 +1368,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `n` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, n) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, n);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -613,6 +1595,17 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // LARP_FEED_LANES: a small announcement, once the heap's range is known,
+    // goes into this thread's lane with the feed's lock never taken. One
+    // that cannot (the lane full, the card's own ranges changing, too
+    // large) goes on below, under the feed's lock, counted.
+    if stop != 0 && lanes() {
+        if len > LANE_SMALL {
+            TICKETS.large.fetch_add(1, Ordering::Relaxed);
+        } else if lane_written(start, address.max(start), end.min(stop), event) {
+            return;
+        }
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -621,11 +1614,26 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     // Whether any of it went in directly (LARP_HEAP_DIRECT).
     let mut direct = false;
+    // LARP_FEED_SPLIT: this thread's lane, had before the feed's lock.
+    // (Not with LARP_FEED_LANES: what comes here then is staged in the feed
+    // itself, with a ticket.)
+    let segmented = k5();
+    let lane = if split() && !lanes() { Some(my_lane()) } else { None };
     loop {
-        let mut feed = feed();
+        // LARP_FEED_SPLIT: the lane's lock, taken under the feed's lock at
+        // the first range given a sequence, and the ranges to read into it
+        // once the feed's lock is let go: (offset in the heap, title
+        // address, length, sequence).
+        let mut lane_held: Option<std::sync::MutexGuard<'_, Lane>> = None;
+        let mut later: Vec<SmallSpan> = Vec::new();
+        let (mut feed, ls) = feed_ls();
         let held = std::time::Instant::now();
+        // LARP_FEED_LOCKSTAT: whether a range was copied into upload memory
+        // under the lock in this section.
+        let mut slow = false;
         let Some(heap) = &feed.heap else {
             drop(feed);
+            ls_done(LS_OTHER, ls);
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
@@ -656,8 +1664,51 @@ pub fn written(address: usize, len: usize, event: Event) {
                         continue;
                     }
                 }
+                let behind = !feed.queued.is_empty();
+                // SPLIT: K5 also admits small ranges behind a WC barrier. Each is
+                // read into the lane once the feed's lock is let go.
+                if let Some(lane) = &lane {
+                    let n = b - a;
+                    if lane_room(segmented, behind, feed.lane_bytes, n) {
+                        if behind && ls.is_some() {
+                            LS[LS_OPPORTUNITY].fetch_add(1, Ordering::Relaxed);
+                            LS[LS_RECOVERED].fetch_add(1, Ordering::Relaxed);
+                        }
+                        if lane_held.is_none() {
+                            lane_held = Some(lock_lane(lane));
+                        }
+                        let seq = feed.lane_seq;
+                        feed.lane_seq += 1;
+                        feed.lane_bytes += n;
+                        later.push(((a - start) as u64, a, n, seq));
+                        QUEUED.store(true, Ordering::Release);
+                        kept += n;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, n as u64);
+                        continue;
+                    }
+                }
+                let n = b - a;
+                let full = feed.small_bytes.len() + n > SMALL_BATCH_MAX;
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
+                        if ls.is_some() {
+                            if n > SMALL_LIMIT {
+                                LS[LS_LARGE].fetch_add(1, Ordering::Relaxed);
+                                LS[LS_LARGE_BYTES].fetch_add(n as u64, Ordering::Relaxed);
+                                slow = true;
+                            } else {
+                                if behind && !lanes() {
+                                    LS[LS_OPPORTUNITY].fetch_add(1, Ordering::Relaxed);
+                                    LS[LS_BEHIND].fetch_add(1, Ordering::Relaxed);
+                                    slow = true;
+                                }
+                                if segmented || full {
+                                    LS[LS_FULL].fetch_add(1, Ordering::Relaxed);
+                                    slow = true;
+                                }
+                            }
+                        }
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
@@ -684,12 +1735,22 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        ls_done(if slow { LS_SLOW } else { LS_SMALL }, ls);
         if direct {
             // SAFETY: a store fence behind this announcement's direct
             // writes, before any submission sent after it can run.
             unsafe { std::arch::x86_64::_mm_sfence() };
         }
         count(HELD_US, held.elapsed().as_micros() as u64);
+        // LARP_FEED_SPLIT: the ranges given a sequence, read into the lane
+        // with the feed's lock let go and the lane's still held.
+        if let Some(mut l) = lane_held.take() {
+            for &(at, from, n, seq) in &later {
+                let off = l.bytes.len();
+                take_append(from, &mut l.bytes, n);
+                l.spans.push((at, off, n, seq));
+            }
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -730,6 +1791,13 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
         }
+    }
+    // LARP_FEED_LANES: the lanes read the ranges without the feed's lock,
+    // so the change waits for the announcements in flight
+    // ([`Lanes::own_change`]).
+    if lanes() {
+        TICKETS.own_change(&joined, || feed().cards_own = joined.clone());
+        return;
     }
     feed().cards_own = joined;
 }
@@ -1622,9 +2690,23 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    if lockstat() {
+        ls_line(frames);
+    }
+    let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    // LARP_FEED_LANES: the lanes' copies by event and their ranges refused
+    // join the feed's.
+    let lanes_counts = lanes().then(|| TICKETS.counts());
+    if let Some(lc) = &lanes_counts {
+        for (sum, n) in c.iter_mut().zip(&lc[..LC_REFUSED + 2]) {
+            *sum += n;
+        }
+    }
     if !made() {
         return;
+    }
+    if let Some(lc) = &lanes_counts {
+        lanes_line(frames, lc);
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
@@ -1735,16 +2817,18 @@ fn lie(copies: &[CopyUp]) {
 fn cut_staging(len: u64, number: u64) -> Option<Piece> {
     let mut made: Option<Made> = None;
     loop {
-        let mut feed = feed();
+        let (mut feed, ls) = feed_ls();
         match feed.staging.cut_from(len, &mut made) {
             Ok(piece) => {
                 feed.staging.taken(piece.arena, number);
                 drop(feed);
+                ls_done(LS_CUT, ls);
                 drop(made);
                 return Some(piece);
             }
             Err(want) => {
                 drop(feed);
+                ls_done(LS_CUT, ls);
                 drop(made.take());
                 match want.make() {
                     Some(m) => made = Some(m),
@@ -1816,8 +2900,9 @@ fn lie_queued(copies: &[Queued]) {
 }
 
 /// One small write staged in `Feed::small_bytes`: its offset from the heap's
-/// start, its offset in the staged bytes, its length and its sequence.
-type SmallSpan = (u64, usize, usize, u32);
+/// start, its offset in the staged bytes, its length and its sequence (with
+/// LARP_FEED_LANES its ticket, [`lanes`]).
+type SmallSpan = (u64, usize, usize, u64);
 
 /// A run to copy: (offset from the heap's start, whether its bytes are in the
 /// merged bytes (else in the staged ones), their offset there, length).
@@ -2016,16 +3101,222 @@ fn prune_covered(spans: &mut Vec<SmallSpan>, from: u64, to: u64) -> usize {
     before - spans.len()
 }
 
+/// What a send lays, in order ([`in_ticket_order`]): small writes' runs
+/// (with the merged bytes some of them lie in), or the larger copy at this
+/// index.
+enum Laid<'a> {
+    Runs(&'a [SmallRun], &'a [u8]),
+    Large(usize),
+}
+
+/// LARP_FEED_LANES: the small writes `spans` (their bytes in `bytes`; the
+/// fourth field the ticket) and the larger copies whose tickets are `orders`
+/// (ascending), given to `lay` in ticket order: the runs ([`small_runs`]) of
+/// the small writes before the first larger copy, that copy, the runs of
+/// those between it and the next, and so on. The host records the copies in
+/// the order given and never lets an earlier copy land over a later one of
+/// the same bytes (`crate::host` `copy_runs`: it is left out if later copies
+/// cover it whole, else the later one begins a run behind a barrier), so
+/// where writes overlap the one with the latest ticket lands last. With no
+/// larger copy the small writes are one group, as without the switch.
+/// Sorts `spans`.
+fn in_ticket_order(spans: &mut [SmallSpan], bytes: &[u8], orders: &[u64], mut lay: impl FnMut(Laid<'_>)) {
+    let mut merged: Vec<u8> = Vec::new();
+    if orders.is_empty() {
+        if !spans.is_empty() {
+            let runs = small_runs(spans, bytes, &mut merged, None);
+            lay(Laid::Runs(&runs, &merged));
+        }
+        return;
+    }
+    spans.sort_unstable_by_key(|s| s.3);
+    let mut from = 0;
+    for (k, &order) in orders.iter().enumerate() {
+        let to = from + spans[from..].partition_point(|s| s.3 < order);
+        if from < to {
+            merged.clear();
+            let runs = small_runs(&mut spans[from..to], bytes, &mut merged, None);
+            lay(Laid::Runs(&runs, &merged));
+        }
+        lay(Laid::Large(k));
+        from = to;
+    }
+    if from < spans.len() {
+        merged.clear();
+        let runs = small_runs(&mut spans[from..], bytes, &mut merged, None);
+        lay(Laid::Runs(&runs, &merged));
+    }
+}
+
+/// LARP_FEED_LANES: what a send takes, every staged write with a ticket
+/// before its cut: the small writes (the lanes' and those staged under the
+/// feed's lock, joined), the larger copies in ticket order, and the card
+/// buffer.
+///
+/// Under the sends' lock ([`Lanes::sender`]): [`QUEUED`] is cleared, then
+/// the cut is read (the ticket counter), then the lanes are taken with no
+/// feed's lock ([`Lanes::take_below`]), then the feed's lock is taken only
+/// for what it holds: its small writes and its larger copies before the cut
+/// (both lie in ticket order, their tickets had under that lock; those at
+/// the cut or later stay, with their bytes, for the next send) and the
+/// staging pieces taken by `number`. A write under the feed's lock with a
+/// ticket before the cut was staged in the section that took the ticket, so
+/// it is there when the send has the lock. A write with a ticket at the cut
+/// or later set [`QUEUED`] after the send cleared it.
+fn gather(number: u64) -> Option<(Batch, Vec<Queued>, ID3D12Resource)> {
+    let mut pool = TICKETS.sender.lock().unwrap_or_else(|e| e.into_inner());
+    QUEUED.store(false, Ordering::SeqCst);
+    let cut = TICKETS.cut();
+    let mut joined = pool.pop().unwrap_or_default();
+    TICKETS.take_below(cut, &mut pool, &mut joined);
+    let mut locked = Batch::new();
+    let mut rest = pool.pop().unwrap_or_default();
+    let (queued, buffer) = {
+        let (mut feed, ls) = feed_ls();
+        let Some(buffer) = feed.heap.as_ref().map(|heap| heap.shadow.buffer.clone()) else {
+            drop(feed);
+            ls_done(LS_SEND, ls);
+            joined.clear();
+            pool.push(joined);
+            pool.push(rest);
+            return None;
+        };
+        if !feed.small_spans.is_empty() {
+            locked.bytes = std::mem::take(&mut feed.small_bytes);
+            locked.spans = std::mem::take(&mut feed.small_spans);
+            locked.split(cut, &mut rest);
+            feed.small_bytes = std::mem::take(&mut rest.bytes);
+            feed.small_spans = std::mem::take(&mut rest.spans);
+        }
+        let keep = feed.queued.partition_point(|q| q.order < cut);
+        let later = feed.queued.split_off(keep);
+        let queued = std::mem::replace(&mut feed.queued, later);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        cut_direct(&mut feed);
+        drop(feed);
+        ls_done(LS_SEND, ls);
+        (queued, buffer)
+    };
+    locked.join_into(&mut joined);
+    for spare in [locked, rest] {
+        if spare.bytes.capacity() > 0 && pool.len() < 16 {
+            pool.push(spare);
+        }
+    }
+    if joined.spans.is_empty() && queued.is_empty() {
+        joined.clear();
+        pool.push(joined);
+        return None;
+    }
+    Some((joined, queued, buffer))
+}
+
+/// Small writes' runs packed into as few staging pieces as may be, each
+/// piece taken by submission `number`, and their copies appended to `out`
+/// in the runs' order; pieces with a buffer of their own to `own_buffers`.
+fn stage_runs(
+    runs: &[SmallRun],
+    bytes: &[u8],
+    merged: &[u8],
+    number: u64,
+    out: &mut Vec<Queued>,
+    own_buffers: &mut Vec<(ID3D12Resource, usize)>,
+) {
+    let mut idx = 0;
+    while idx < runs.len() {
+        let mut chunk_bytes = 0usize;
+        let mut end = idx;
+        while end < runs.len() {
+            let len = runs[end].3;
+            if chunk_bytes > 0 && chunk_bytes + len > STAGING_CHUNK_MAX {
+                break;
+            }
+            chunk_bytes += len;
+            end += 1;
+            if chunk_bytes >= STAGING_CHUNK_MAX {
+                break;
+            }
+        }
+        if let Some(piece) = cut_staging(chunk_bytes as u64, number) {
+            let mut cursor = 0usize;
+            for &(at, from_merged, off, len) in &runs[idx..end] {
+                let src = if from_merged { &merged[off..off + len] } else { &bytes[off..off + len] };
+                // SAFETY: `piece.data` maps `chunk_bytes` of write-combined upload memory.
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), piece.data.add(cursor), len) };
+                out.push(Queued {
+                    buffer: piece.buffer.clone(),
+                    offset: piece.offset + cursor as u64,
+                    // Non-arena pieces are retired once via `own_buffers`.
+                    arena: Some(usize::MAX),
+                    at,
+                    len: len as u64,
+                    order: 0,
+                });
+                cursor += len;
+            }
+            if piece.arena.is_none() {
+                own_buffers.push((piece.buffer, chunk_bytes));
+            }
+        }
+        idx = end;
+    }
+}
+
+fn stage_ordered(
+    spans: &mut [SmallSpan],
+    bytes: &[u8],
+    queued: Vec<Queued>,
+    number: u64,
+    out: &mut Vec<Queued>,
+    own_buffers: &mut Vec<(ID3D12Resource, usize)>,
+) {
+    debug_assert!(queued.windows(2).all(|pair| pair[0].order < pair[1].order));
+    let orders: Vec<u64> = queued.iter().map(|q| q.order).collect();
+    let mut larger: Vec<Option<Queued>> = queued.into_iter().map(Some).collect();
+    in_ticket_order(spans, bytes, &orders, |laid| match laid {
+        Laid::Runs(runs, merged) => stage_runs(runs, bytes, merged, number, out, own_buffers),
+        Laid::Large(k) => out.extend(larger[k].take()),
+    });
+}
+
+/// [`take_for_send`] with LARP_FEED_LANES: what [`gather`] took, as copies
+/// in ticket order ([`in_ticket_order`]).
+fn take_for_send_lanes(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<(ID3D12Resource, usize)>)> {
+    let (mut small, queued, buffer) = gather(number)?;
+    let mut out: Vec<Queued> = Vec::with_capacity(small.spans.len() + queued.len());
+    let mut own_buffers: Vec<(ID3D12Resource, usize)> = Vec::new();
+    stage_ordered(&mut small.spans, &small.bytes, queued, number, &mut out, &mut own_buffers);
+    small.clear();
+    {
+        let mut pool = TICKETS.sender.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 16 {
+            pool.push(small);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if crate::cardzones::times() {
+        lie_queued(&out);
+    }
+    Some((out, buffer, own_buffers))
+}
+
 /// Drains queued fed-heap copies (both coalesced small writes and large queued
 /// staging copies) for submission `number` so `Host::submit` can batch them
 /// with disjoint `pieces_send` / `small_send` copies in one zero-clone send.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<(ID3D12Resource, usize)>)> {
+    if lanes() {
+        return take_for_send_lanes(number);
+    }
     let (spare_bytes, spare_spans) = {
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
     };
-    let (mut small_bytes, mut small_spans, queued, buffer, bridge) = {
-        let mut feed = feed();
+    let (mut small_bytes, mut small_spans, queued, buffer, bridge, lanes) = {
+        let (mut feed, ls) = feed_ls();
         QUEUED.store(false, Ordering::Release);
         let small_bytes = std::mem::replace(&mut feed.small_bytes, spare_bytes);
         let small_spans = std::mem::replace(&mut feed.small_spans, spare_spans);
@@ -2034,10 +3325,24 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
             feed.staging.taken(q.arena, number);
         }
         cut_direct(&mut feed);
-        let heap = feed.heap.as_ref()?;
+        let drained = lockstat().then(std::time::Instant::now);
+        let lanes = drain_lanes(&mut feed);
+        if let Some(t) = drained {
+            LS[LS_DRAIN_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let Some(heap) = feed.heap.as_ref() else {
+            drop(feed);
+            ls_done(LS_SEND, ls);
+            join_lanes(lanes, &mut Vec::new(), &mut Vec::new());
+            return None;
+        };
         let bridge = if small_spans.len() > 1 { Bridge::of(&feed) } else { None };
-        (small_bytes, small_spans, queued, heap.shadow.buffer.clone(), bridge)
+        let taken = (small_bytes, small_spans, queued, heap.shadow.buffer.clone(), bridge, lanes);
+        drop(feed);
+        ls_done(LS_SEND, ls);
+        taken
     };
+    join_lanes(lanes, &mut small_bytes, &mut small_spans);
     if small_spans.is_empty() && queued.is_empty() {
         small_bytes.clear();
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2053,7 +3358,10 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
     let mut out: Vec<Queued> = Vec::with_capacity(small_spans.len() + queued.len());
     let mut own_buffers: Vec<(ID3D12Resource, usize)> = Vec::new();
 
-    if !small_spans.is_empty() {
+    let mut queued = queued;
+    if k5() && !queued.is_empty() {
+        stage_ordered(&mut small_spans, &small_bytes, std::mem::take(&mut queued), number, &mut out, &mut own_buffers);
+    } else if !small_spans.is_empty() {
         let mut merged_bytes: Vec<u8> = Vec::new();
         let runs = small_runs(&mut small_spans, &small_bytes, &mut merged_bytes, bridge.as_ref());
 
@@ -2085,6 +3393,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
                         arena: Some(usize::MAX),
                         at,
                         len: len as u64,
+                        order: 0,
                     });
                     cursor += len;
                 }
@@ -2123,12 +3432,37 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
 /// to the copy queue (`Host::copy_send`) for large uploads, in the order
 /// queued, the staging pieces taken by `number`.
 pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Vec<CopyUp>>) {
+    // Both ordered modes use the same submission path.
+    if lanes() || k5() {
+        let Some((out, buffer, own_buffers)) = take_for_send(number) else { return };
+        let copies: Vec<CopyUp> = out
+            .iter()
+            .map(|q| CopyUp {
+                class: CopyClass::Heap,
+                to: buffer.clone(),
+                from: q.buffer.clone(),
+                offset: q.offset,
+                at: q.at,
+                len: q.len,
+            })
+            .collect();
+        host.queue_copies(number, copies, inline);
+        for (buf, _) in own_buffers {
+            crate::host::retire_submitted(buf);
+        }
+        for q in out {
+            if q.arena.is_none() {
+                crate::host::retire_submitted(q.buffer);
+            }
+        }
+        return;
+    }
     let (spare_bytes, spare_spans) = {
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
     };
-    let (mut small_bytes, mut small_spans, queued, buffer, bridge) = {
-        let mut feed = feed();
+    let (mut small_bytes, mut small_spans, queued, buffer, bridge, lanes) = {
+        let (mut feed, ls) = feed_ls();
         QUEUED.store(false, Ordering::Release);
         let small_bytes = std::mem::replace(&mut feed.small_bytes, spare_bytes);
         let small_spans = std::mem::replace(&mut feed.small_spans, spare_spans);
@@ -2137,10 +3471,24 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
             feed.staging.taken(q.arena, number);
         }
         cut_direct(&mut feed);
-        let Some(heap) = &feed.heap else { return };
+        let drained = lockstat().then(std::time::Instant::now);
+        let lanes = drain_lanes(&mut feed);
+        if let Some(t) = drained {
+            LS[LS_DRAIN_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let Some(heap) = &feed.heap else {
+            drop(feed);
+            ls_done(LS_SEND, ls);
+            join_lanes(lanes, &mut Vec::new(), &mut Vec::new());
+            return;
+        };
         let bridge = if small_spans.len() > 1 { Bridge::of(&feed) } else { None };
-        (small_bytes, small_spans, queued, heap.shadow.buffer.clone(), bridge)
+        let taken = (small_bytes, small_spans, queued, heap.shadow.buffer.clone(), bridge, lanes);
+        drop(feed);
+        ls_done(LS_SEND, ls);
+        taken
     };
+    join_lanes(lanes, &mut small_bytes, &mut small_spans);
     if small_spans.is_empty() && queued.is_empty() {
         small_bytes.clear();
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2247,7 +3595,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Bridge, SmallSpan, full_cover_latest, prune_covered, small_runs, take_append};
+    use super::{
+        Batch, Bridge, Event, Fell, Laid, Lane, LaneRef, Lanes, Outside, OwnSeen, SmallRun, SmallSpan, TakenLane,
+        full_cover_latest, in_ticket_order, join_lanes, outside, prune_covered, small_runs, take_append,
+    };
+    use std::sync::{Arc, Mutex};
 
     /// The bytes the runs put at each offset, `len` long, untouched bytes 0xEE.
     fn lay(runs: &[(u64, bool, usize, usize)], bytes: &[u8], merged: &[u8], len: usize) -> Vec<u8> {
@@ -2257,6 +3609,50 @@ mod wide_tests {
             out[at as usize..at as usize + n].copy_from_slice(src);
         }
         out
+    }
+
+    #[test]
+    fn k5_switch_respects_lane_exclusion() {
+        let expected = larp_core::switch::on("LARP_FEED_K5")
+            && !super::lanes() && !super::coalesce_wide() && !crate::perf_flags::heap_direct();
+        #[cfg(feature = "diagnostics")]
+        let expected = expected && !super::check_on();
+        assert_eq!(super::k5(), expected);
+        if expected {
+            assert!(super::split());
+        }
+    }
+
+    #[test]
+    fn k5_admission_is_bounded_and_opt_in() {
+        use super::{lane_room, SMALL_BATCH_MAX as batch, SMALL_LIMIT as limit};
+        assert!(!lane_room(false, true, 0, 1));
+        assert!(lane_room(true, true, batch, limit));
+        assert!(lane_room(true, true, 2 * batch - 1, 1));
+        assert!(!lane_room(true, true, 2 * batch, 1));
+        assert!(!lane_room(true, false, 0, limit + 1));
+    }
+
+    #[test]
+    fn k5_replays_split_lanes_across_wc_barriers() {
+        // P1 P2 G3 P4 P5 G6 P7: join out of order, including a partial overwrite.
+        let mut spans = [(1, 0, 2, 7), (0, 2, 2, 4), (0, 4, 4, 1), (2, 8, 2, 5), (1, 10, 2, 2)];
+        let bytes = b"774411115522";
+        let mut steps = Vec::new();
+        let mut image = [0; 4];
+        in_ticket_order(&mut spans, bytes, &[3, 6], |part| {
+            match part {
+                Laid::Large(k) => image.fill(if k == 0 { b'3' } else { b'6' }),
+                Laid::Runs(runs, merged) => {
+                    for &(at, combined, off, len) in runs {
+                        let src = if combined { merged } else { bytes };
+                        image[at as usize..at as usize + len].copy_from_slice(&src[off..off + len]);
+                    }
+                }
+            }
+            steps.push(image);
+        });
+        assert_eq!(steps, [*b"1221", *b"3333", *b"4455", *b"6666", *b"6776"]);
     }
 
     #[test]
@@ -2344,5 +3740,511 @@ mod wide_tests {
         take_append(src.as_ptr() as usize, &mut dst, src.len());
         assert_eq!(&dst[..2], &[0xDE, 0xAD]);
         assert_eq!(&dst[2..], src.as_slice());
+    }
+
+    fn lane_of(bytes: Vec<u8>, spans: Vec<SmallSpan>) -> LaneRef {
+        Arc::new(Mutex::new(Lane { bytes, spans, spare: (Vec::new(), Vec::new()) }))
+    }
+
+    /// LARP_FEED_SPLIT: writes of two lanes joined at a send coalesce by
+    /// their sequences, whatever lane holds them, and the lanes get their
+    /// vectors back as spares.
+    #[test]
+    fn lanes_join_by_sequence() {
+        // Lane a: offset 0..8 at sequence 2, and 16..20 at sequence 0.
+        let a = lane_of(vec![0xA2; 8].into_iter().chain([0xA0; 4]).collect(), vec![(0, 0, 8, 2), (16, 8, 4, 0)]);
+        // Lane b: offset 4..12 at sequence 1, and 18..22 at sequence 3.
+        let b = lane_of(vec![0xB1; 8].into_iter().chain([0xB3; 4]).collect(), vec![(4, 0, 8, 1), (18, 8, 4, 3)]);
+        let taken: Vec<TakenLane> = [&a, &b]
+            .iter()
+            .map(|lane| {
+                let mut l = lane.lock().unwrap();
+                let bytes = std::mem::take(&mut l.bytes);
+                let spans = std::mem::take(&mut l.spans);
+                ((*lane).clone(), bytes, spans)
+            })
+            .collect();
+        let (mut bytes, mut spans) = (Vec::new(), Vec::new());
+        join_lanes(taken, &mut bytes, &mut spans);
+        assert_eq!(spans.len(), 4);
+        let mut merged = Vec::new();
+        let runs = small_runs(&mut spans, &bytes, &mut merged, None);
+        assert_eq!(runs.len(), 2);
+        let run = |r: SmallRun| -> Vec<u8> {
+            let (_, from_merged, off, len) = r;
+            if from_merged { merged[off..off + len].to_vec() } else { bytes[off..off + len].to_vec() }
+        };
+        // 0..12: sequence 2 (lane a) over sequence 1 (lane b) where they overlap.
+        assert_eq!(runs[0].0, 0);
+        let mut want = vec![0xA2; 8];
+        want.extend([0xB1; 4]);
+        assert_eq!(run(runs[0]), want);
+        // 16..22: sequence 3 (lane b) over sequence 0 (lane a).
+        assert_eq!(runs[1].0, 16);
+        assert_eq!(run(runs[1]), vec![0xA0, 0xA0, 0xB3, 0xB3, 0xB3, 0xB3]);
+        assert!(a.lock().unwrap().spare.0.capacity() >= 12);
+        assert!(b.lock().unwrap().spare.1.capacity() >= 2);
+    }
+
+    /// LARP_FEED_LANES: the pieces an announcement in a lane walks are the
+    /// pieces the path under the feed's lock gets.
+    #[test]
+    fn outside_without_a_vector_gives_the_same_pieces() {
+        let skip = [(10, 20), (30, 35), (40, 50), (90, 95)];
+        for from in 0..100 {
+            for to in from..=100 {
+                assert_eq!(Outside::new(from, to, &skip).collect::<Vec<_>>(), outside(from, to, &skip), "{from}..{to}");
+                assert_eq!(Outside::new(from, to, &[]).collect::<Vec<_>>(), outside(from, to, &[]), "{from}..{to}");
+            }
+        }
+    }
+
+    /// Title memory of the test's own, zeroed, never freed: its address.
+    fn title(len: usize) -> usize {
+        Box::leak(vec![0u8; len].into_boxed_slice()).as_mut_ptr() as usize
+    }
+
+    /// The title writes `len` bytes of `value` at `at`.
+    fn poke(at: usize, len: usize, value: u8) {
+        // SAFETY: memory of [`title`], written by one thread at a time (the
+        // tests order their threads by channels).
+        unsafe { std::ptr::write_bytes(at as *mut u8, value, len) };
+    }
+
+    /// The tests' path under the feed's lock: a new ticket, then the bytes
+    /// as they are now, outside the card's own ranges `own`.
+    fn locked_write(tl: &Lanes, locked: &mut Batch, own: &[(usize, usize)], (start, from, to): (usize, usize, usize)) {
+        let ticket = tl.ticket();
+        for (a, b) in outside(from, to, own) {
+            let off = locked.bytes.len();
+            take_append(a, &mut locked.bytes, b - a);
+            locked.spans.push(((a - start) as u64, off, b - a, ticket));
+        }
+    }
+
+    /// One send of the tests: the lanes' writes and those of the tests'
+    /// locked path before the cut, laid over `heap` in ticket order; the
+    /// later ones stay. The cut, and the lanes' tickets taken.
+    fn test_send(tl: &Lanes, heap: &mut [u8], locked: &mut Batch) -> (u64, Vec<u64>) {
+        let cut = tl.cut();
+        let (mut pool, mut joined) = (Vec::new(), Batch::new());
+        tl.take_below(cut, &mut pool, &mut joined);
+        let mut tickets: Vec<u64> = joined.spans.iter().map(|s| s.3).collect();
+        tickets.sort_unstable();
+        let mut rest = Batch::new();
+        locked.split(cut, &mut rest);
+        locked.join_into(&mut joined);
+        *locked = rest;
+        joined.spans.sort_by_key(|s| s.3);
+        for &(at, off, len, _) in &joined.spans {
+            heap[at as usize..at as usize + len].copy_from_slice(&joined.bytes[off..off + len]);
+        }
+        (cut, tickets)
+    }
+
+    /// LARP_FEED_LANES: a lane whose thread stops inside an announcement
+    /// (while it reads its bytes) is waited for by a send past the wait
+    /// limit, with no limit: nothing is given up. At the limit the wait is
+    /// counted and the lanes go off for the run, with one warning. When the
+    /// thread comes back the send goes on, and every write before its cut
+    /// is in what it took, the stopped one too: the card's copy is what the
+    /// path under the feed's lock would have laid. With the lanes off an
+    /// announcement steps back to that path, and what the lanes still hold
+    /// is still taken.
+    #[test]
+    fn a_lane_stuck_in_an_announcement_is_waited_for_and_loses_no_write() {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let tl: &'static Lanes = Box::leak(Box::new(Lanes::new()));
+        let start = title(32);
+        // The card's copy as the sends lay it, and the tests' locked path.
+        let (mut heap, mut locked) = (vec![0u8; 32], Batch::new());
+        // SAFETY: memory of [`title`], read when no thread writes it.
+        let now = || unsafe { std::slice::from_raw_parts(start as *const u8, 32) }.to_vec();
+
+        // A healthy lane: 0..16 holds 1.
+        poke(start, 16, 1);
+        let healthy = tl.register();
+        let mut seen = OwnSeen::new();
+        assert_eq!(tl.announce(healthy, &mut seen, (start, start, start + 16), Event::Layer, take_append), Ok(16));
+
+        // Another thread announces 8..24, holding 2, and stops in its copy.
+        poke(start + 8, 16, 2);
+        let (in_copy, copied) = channel::<()>();
+        let (let_go, released) = channel::<()>();
+        let stopped = std::thread::spawn(move || {
+            let lane = tl.register();
+            let mut seen = OwnSeen::new();
+            let done = tl.announce(lane, &mut seen, (start, start + 8, start + 24), Event::Layer, |src, dst, n| {
+                in_copy.send(()).unwrap();
+                released.recv().unwrap();
+                take_append(src, dst, n);
+            });
+            (lane, done)
+        });
+        copied.recv_timeout(Duration::from_secs(30)).expect("the announcement did not come to its copy");
+        // It comes back well after the wait limit.
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            let_go.send(()).unwrap();
+        });
+
+        // A send waits for it, past the limit, and takes both writes.
+        let since = Instant::now();
+        let (_, tickets) = test_send(tl, &mut heap, &mut locked);
+        assert!(since.elapsed() >= Duration::from_millis(500), "the send did not wait for the stopped lane");
+        assert_eq!(tickets.len(), 2, "a write before the cut did not come to the send");
+        assert!(tl.off.load(Ordering::SeqCst));
+        assert_eq!(tl.past.load(Ordering::SeqCst), 1);
+        // The next frame line saw the wait: still off; a quiet one after it: back on.
+        assert!(!tl.settle());
+        assert!(tl.off.load(Ordering::SeqCst));
+        assert!(tl.settle());
+        assert!(!tl.off.load(Ordering::SeqCst));
+        tl.off.store(true, Ordering::SeqCst);
+        back.join().unwrap();
+        let (lane, done) = stopped.join().unwrap();
+        assert_eq!(done, Ok(16));
+        assert_eq!(lane.busy.load(Ordering::SeqCst), 0);
+        assert!(lane.batch().spans.is_empty());
+        assert_eq!(heap, now());
+        assert_eq!(&heap[8..24], &[2; 16]);
+
+        // The lanes are off: an announcement steps back, and its write is
+        // made under the lock.
+        poke(start + 4, 8, 3);
+        assert_eq!(tl.announce(healthy, &mut seen, (start, start + 4, start + 12), Event::Layer, take_append), Err(Fell::Off));
+        assert_eq!(healthy.busy.load(Ordering::SeqCst), 0);
+        locked_write(tl, &mut locked, &[], (start, start + 4, start + 12));
+        let since = Instant::now();
+        let (_, tickets) = test_send(tl, &mut heap, &mut locked);
+        assert!(since.elapsed() < Duration::from_millis(200));
+        assert!(tickets.is_empty());
+        assert_eq!(heap, now());
+    }
+
+    /// LARP_FEED_LANES: a change of the card's own ranges waits for an
+    /// announcement in flight in a lane, past the wait limit too (counted,
+    /// the lanes off, nothing given up): the write staged with the ranges
+    /// of before has its ticket, and is whole in its lane, before the
+    /// change returns.
+    #[test]
+    fn a_change_of_the_cards_own_waits_for_a_lane_stuck_in_an_announcement() {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let tl: &'static Lanes = Box::leak(Box::new(Lanes::new()));
+        let start = title(16);
+        poke(start, 16, 7);
+        let (in_copy, copied) = channel::<()>();
+        let (let_go, released) = channel::<()>();
+        let stopped = std::thread::spawn(move || {
+            let lane = tl.register();
+            let mut seen = OwnSeen::new();
+            let done = tl.announce(lane, &mut seen, (start, start, start + 16), Event::Layer, |src, dst, n| {
+                in_copy.send(()).unwrap();
+                released.recv().unwrap();
+                take_append(src, dst, n);
+            });
+            (lane, done)
+        });
+        copied.recv_timeout(Duration::from_secs(30)).expect("the announcement did not come to its copy");
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            let_go.send(()).unwrap();
+        });
+        let since = Instant::now();
+        assert!(tl.own_change(&[(start + 8, start + 16)], || {}));
+        let after = tl.cut();
+        assert!(since.elapsed() >= Duration::from_millis(500), "the change did not wait for the lane");
+        assert!(tl.off.load(Ordering::SeqCst));
+        assert_eq!(tl.past.load(Ordering::SeqCst), 1);
+        back.join().unwrap();
+        let (lane, done) = stopped.join().unwrap();
+        // Whole, with the ranges of before, and before the change returned.
+        assert_eq!(done, Ok(16));
+        let spans = lane.batch().spans.clone();
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].3 < after);
+        assert_eq!(lane.busy.load(Ordering::SeqCst), 0);
+    }
+
+    /// LARP_FEED_LANES: a send takes from a lane only the writes with a
+    /// ticket before its cut; those at the cut or later stay, with their
+    /// bytes, for the next send.
+    #[test]
+    fn a_lane_batch_splits_at_the_cut() {
+        let mut batch = Batch {
+            bytes: vec![1, 1, 2, 2, 2, 3, 4, 4],
+            spans: vec![(0, 0, 2, 5), (8, 2, 3, 7), (16, 5, 1, 7), (24, 6, 2, 9)],
+        };
+        let mut rest = Batch { bytes: vec![9], spans: vec![(99, 0, 1, 3)] };
+        assert_eq!(batch.split(7, &mut rest), 3);
+        assert_eq!(batch.bytes, vec![1, 1]);
+        assert_eq!(batch.spans, vec![(0, 0, 2, 5)]);
+        assert_eq!(rest.bytes, vec![9, 2, 2, 2, 3, 4, 4]);
+        assert_eq!(rest.spans, vec![(99, 0, 1, 3), (8, 1, 3, 7), (16, 4, 1, 7), (24, 5, 2, 9)]);
+        // A cut past every ticket moves nothing.
+        assert_eq!(batch.split(100, &mut rest), 0);
+        assert_eq!(batch.spans.len(), 1);
+        // A cut before every ticket moves all.
+        let mut all = Batch::new();
+        assert_eq!(batch.split(1, &mut all), 1);
+        assert!(batch.spans.is_empty() && batch.bytes.is_empty());
+        assert_eq!((all.bytes, all.spans), (vec![1, 1], vec![(0, 0, 2, 5)]));
+    }
+
+    /// LARP_FEED_LANES: small writes and larger copies laid in ticket order
+    /// leave, where they overlap, the bytes of the latest ticket: for every
+    /// order of the tickets of five writes and every choice of which of
+    /// them are larger copies.
+    #[test]
+    fn tickets_lay_newer_writes_over_older_with_larger_copies_between() {
+        // (offset, length): four that overlap and one apart.
+        let writes: [(usize, usize); 5] = [(0, 8), (4, 8), (6, 4), (2, 12), (20, 4)];
+        let mut tickets = [0u64; 5];
+        let mut cases = 0;
+        for code in 0..5usize.pow(5) {
+            let digits: [usize; 5] = std::array::from_fn(|i| code / 5usize.pow(i as u32) % 5);
+            if (0..5).any(|i| (0..i).any(|j| digits[i] == digits[j])) {
+                continue;
+            }
+            for (t, d) in tickets.iter_mut().zip(digits) {
+                *t = 10 + d as u64;
+            }
+            for large in 0..32u32 {
+                cases += 1;
+                // The plain replay, in ticket order.
+                let mut want = vec![0xEE; 24];
+                let mut by_ticket: Vec<usize> = (0..5).collect();
+                by_ticket.sort_by_key(|&i| tickets[i]);
+                for &i in &by_ticket {
+                    want[writes[i].0..writes[i].0 + writes[i].1].fill(i as u8 + 1);
+                }
+                // The small ones staged in the array's order (as lanes join:
+                // not by ticket), the larger ones by ticket.
+                let (mut bytes, mut spans): (Vec<u8>, Vec<SmallSpan>) = (Vec::new(), Vec::new());
+                let mut larger: Vec<usize> = Vec::new();
+                for i in 0..5 {
+                    if large & (1 << i) != 0 {
+                        larger.push(i);
+                    } else {
+                        spans.push((writes[i].0 as u64, bytes.len(), writes[i].1, tickets[i]));
+                        bytes.extend(std::iter::repeat_n(i as u8 + 1, writes[i].1));
+                    }
+                }
+                larger.sort_by_key(|&i| tickets[i]);
+                let orders: Vec<u64> = larger.iter().map(|&i| tickets[i]).collect();
+                let mut got = vec![0xEE; 24];
+                in_ticket_order(&mut spans, &bytes, &orders, |laid| match laid {
+                    Laid::Runs(runs, merged) => {
+                        for &(at, from_merged, off, n) in runs {
+                            let src = if from_merged { &merged[off..off + n] } else { &bytes[off..off + n] };
+                            got[at as usize..at as usize + n].copy_from_slice(src);
+                        }
+                    }
+                    Laid::Large(k) => {
+                        let i = larger[k];
+                        got[writes[i].0..writes[i].0 + writes[i].1].fill(i as u8 + 1);
+                    }
+                });
+                assert_eq!(got, want, "tickets {tickets:?}, larger copies {large:#07b}");
+            }
+        }
+        assert_eq!(cases, 120 * 32);
+    }
+
+    /// One send of the stress below: the lanes' writes before the cut,
+    /// checked and laid over `model`.
+    fn stress_send(tl: &Lanes, model: &mut [u8], last_cut: &mut u64, record: &mut Vec<(u64, usize, usize)>, pool: &mut Vec<Batch>) {
+        let cut = tl.cut();
+        let mut joined = Batch::new();
+        tl.take_below(cut, pool, &mut joined);
+        // The plain replay in ticket order. Every write is whole 8-byte
+        // words holding its thread's round, which only grows: a word never
+        // goes back.
+        let mut plain = model.to_vec();
+        let mut by_ticket = joined.spans.clone();
+        by_ticket.sort_by_key(|s| s.3);
+        for &(at, off, len, ticket) in &by_ticket {
+            assert!(ticket < cut, "a send took ticket {ticket} at its cut {cut} or later");
+            assert!(ticket >= *last_cut, "ticket {ticket} came to a send after the cut {last_cut} of the one before");
+            let at = at as usize;
+            for w in (0..len).step_by(8) {
+                let new = u64::from_ne_bytes(joined.bytes[off + w..off + w + 8].try_into().unwrap());
+                let old = u64::from_ne_bytes(plain[at + w..at + w + 8].try_into().unwrap());
+                assert!(new >= old, "ticket {ticket} put round {new} over round {old}");
+                plain[at + w..at + w + 8].copy_from_slice(&joined.bytes[off + w..off + w + 8]);
+            }
+            record.push((ticket, at, len));
+        }
+        // The send's own join lays the same bytes.
+        let (bytes, spans) = (&joined.bytes[..], &mut joined.spans[..]);
+        in_ticket_order(spans, bytes, &[], |laid| {
+            if let Laid::Runs(runs, merged) = laid {
+                for &(at, from_merged, off, n) in runs {
+                    let src = if from_merged { &merged[off..off + n] } else { &bytes[off..off + n] };
+                    model[at as usize..at as usize + n].copy_from_slice(src);
+                }
+            }
+        });
+        assert!(model[..] == plain[..], "the send's join differs from the replay in ticket order");
+        *last_cut = cut;
+    }
+
+    /// LARP_FEED_LANES, the race of the card's own ranges changing under
+    /// announcements in lanes (the lanes' protocol with memory of the
+    /// test's own; the feed's lock, upload memory and the host are not in
+    /// it). Four threads announce in their lanes without pause, one changes
+    /// the card's own ranges again and again (more, fewer, wider, narrower),
+    /// one sends: cuts, takes and joins. Checked: no write whose ticket was
+    /// had after a change finished, and before the next began, holds a byte
+    /// of the ranges that change made the card's; a send takes exactly the
+    /// tickets between the cut before and its own; where writes overlap the
+    /// later ticket holds the later bytes, in the plain replay and in the
+    /// send's join alike; and it all ends within the test's time.
+    #[test]
+    fn lanes_stress_cards_own_changes_under_announcers_and_sends() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        const THREADS: usize = 4;
+        const REGION: usize = 4096;
+        const CHANGES: usize = 600;
+        let tl: &'static Lanes = Box::leak(Box::new(Lanes::new()));
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let start = Box::leak(vec![0u8; THREADS * REGION].into_boxed_slice()).as_mut_ptr() as usize;
+        let step = |rng: &mut u64| {
+            *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (*rng >> 33) as usize
+        };
+
+        let announcers: Vec<_> = (0..THREADS)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let lane = tl.register();
+                    let mut seen = OwnSeen::new();
+                    let base = start + i * REGION;
+                    let mut rng = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 1);
+                    let (mut round, mut staged, mut fell) = (0u64, 0u64, 0u64);
+                    while !stop.load(Ordering::Relaxed) {
+                        // (A bound on what the test records, should the
+                        // changes take long on a busy machine.)
+                        if staged >= 200_000 {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        round += 1;
+                        let words = 1 + step(&mut rng) % 16;
+                        let first = step(&mut rng) % (REGION / 8 - words);
+                        let (from, to) = (base + 8 * first, base + 8 * (first + words));
+                        for at in (from..to).step_by(8) {
+                            // SAFETY: the region is this thread's alone, and
+                            // only this thread reads it (into its lane).
+                            unsafe { (at as *mut u64).write_unaligned(round) };
+                        }
+                        match tl.announce(lane, &mut seen, (start, from, to), Event::Layer, take_append) {
+                            Ok(_) => staged += 1,
+                            // (Under the feed's lock in the feed; here the
+                            // write is simply not staged.)
+                            Err(_) => fell += 1,
+                        }
+                    }
+                    (staged, fell)
+                })
+            })
+            .collect();
+
+        let changer = std::thread::spawn(move || {
+            // Per change: the ticket counter before it began and after it
+            // finished, and the ranges it set.
+            let mut log: Vec<(u64, u64, Vec<(usize, usize)>)> = Vec::new();
+            let mut rng = 0x1234_5678u64;
+            let mut changed = 0;
+            for k in 0..CHANGES {
+                let mut own: Vec<(usize, usize)> = (0..k % 4)
+                    .map(|_| {
+                        let a = start + 8 * (step(&mut rng) % (THREADS * REGION / 8 - 256));
+                        (a, a + 8 * (1 + step(&mut rng) % (1 + 36 * (k % 7))))
+                    })
+                    .collect();
+                own.sort_unstable();
+                let mut joined: Vec<(usize, usize)> = Vec::new();
+                for (a, b) in own {
+                    match joined.last_mut() {
+                        Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                        _ => joined.push((a, b)),
+                    }
+                }
+                let before = tl.cut();
+                changed += usize::from(tl.own_change(&joined, || {}));
+                let after = tl.cut();
+                log.push((before, after, joined));
+                // Announcements get through between two changes.
+                let until = Instant::now() + Duration::from_micros(50);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            (log, changed)
+        });
+
+        let sender = std::thread::spawn(move || {
+            let mut model = vec![0u8; THREADS * REGION];
+            let (mut last_cut, mut record, mut pool, mut sends) = (0u64, Vec::new(), Vec::new(), 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                stress_send(tl, &mut model, &mut last_cut, &mut record, &mut pool);
+                sends += 1;
+                std::thread::yield_now();
+            }
+            (model, last_cut, record, pool, sends)
+        });
+
+        // No wait of the lanes hangs: every thread ends within the limit.
+        let limit = Instant::now() + Duration::from_secs(120);
+        while !(changer.is_finished() && sender.is_finished() && announcers.iter().all(|a| a.is_finished())) {
+            assert!(Instant::now() < limit, "the lanes' stress did not end: a wait of the lanes hangs");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (log, changed) = changer.join().unwrap();
+        let (mut model, mut last_cut, mut record, mut pool, sends) = sender.join().unwrap();
+        let (mut staged, mut fell) = (0, 0);
+        for a in announcers {
+            let (s, f) = a.join().unwrap();
+            staged += s;
+            fell += f;
+        }
+        // What the lanes still hold.
+        stress_send(tl, &mut model, &mut last_cut, &mut record, &mut pool);
+        assert!(tl.list().iter().all(|lane| lane.batch().spans.is_empty() && lane.busy.load(Ordering::SeqCst) == 0));
+
+        let mut held = 0u64;
+        for &(ticket, at, len) in &record {
+            // The last change finished when this ticket was had.
+            let k = log.partition_point(|c| c.1 <= ticket);
+            if k == 0 {
+                continue;
+            }
+            // (Had after the next change began: between two sets.)
+            if log.get(k).is_some_and(|next| next.0 <= ticket) {
+                continue;
+            }
+            held += 1;
+            let (a, b) = (start + at, start + at + len);
+            let own = &log[k - 1].2;
+            assert!(
+                !own.iter().any(|&(x, y)| x < b && a < y),
+                "ticket {ticket}, had after change {} finished, holds bytes {a:#x}..{b:#x} of the card's own {own:x?}",
+                k - 1
+            );
+        }
+        println!(
+            "lanes' stress: {staged} announcements staged, {fell} fell back, {} writes in {sends} sends, {held} held against \
+             a finished change, {changed} of {CHANGES} changes changed the ranges; {} waits past the limit",
+            record.len(),
+            tl.past.load(Ordering::SeqCst),
+        );
+        assert!(staged > 0 && held > 0 && changed > CHANGES / 2 && sends > 0);
     }
 }

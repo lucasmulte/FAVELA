@@ -1261,6 +1261,39 @@ pub fn all_off() -> usize {
     n
 }
 
+/// Contract C7 (F10 input plan, 16/12): every mod of one tab (the extreme
+/// one or the other) turned off, and the places of those that were on, for
+/// [`restore_on`] to undo. Nothing is turned off yet: P5 fills it in.
+pub fn all_off_in_tab(extreme: bool) -> Vec<usize> {
+    let _ = extreme;
+    Vec::new()
+}
+
+/// Contract C7: the mods at these places turned on again (the undo of
+/// [`all_off_in_tab`]). Nothing yet.
+pub fn restore_on(places: &[usize]) {
+    let _ = places;
+}
+
+/// Contract C7 (M-M1): how risky a mod is to keep on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Risk {
+    /// Safe anywhere.
+    #[default]
+    Safe,
+    /// Take care in a mission.
+    Mission,
+    /// Extreme: do not save the game with it on.
+    Extreme,
+}
+
+/// Contract C7: the risk of the mod at `i` in [`MODS`]. Every mod is
+/// [`Risk::Safe`] until P5 gives each its own.
+pub fn risk_of(i: usize) -> Risk {
+    let _ = i;
+    Risk::Safe
+}
+
 /// (`wired`: something takes the orders; with nothing to take it, the order
 /// to let go is not given, as no deed was done either.)
 fn all_off_in(m: &mut Mods, wired: bool) -> usize {

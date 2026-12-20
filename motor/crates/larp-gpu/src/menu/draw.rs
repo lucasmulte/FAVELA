@@ -61,8 +61,13 @@ float4 ps(V v) : SV_Target {
 "#;
 
 /// Textures' places in the heap: the letters', the pictures', and room for
-/// the letters' to be made anew as it grows.
-const PLACES: u32 = 64;
+/// the letters' to be made anew as it grows. Places are never taken back (an
+/// earlier list on the card may still read a view let go), so there is room
+/// for many: each size of the menu chosen may make the letters anew. The
+/// kit's pictures are 18 textures since the F10 art (item A: the panel's
+/// frame and glass, the logo, two atlases, the marks, the keys). A view is
+/// 32 bytes or so of the card's memory.
+const PLACES: u32 = 256;
 /// A vertex of egui's: two floats, two floats, four bytes.
 const VERTEX: usize = 20;
 
@@ -172,7 +177,7 @@ struct Geometry {
 }
 
 /// A clip in points as pixels of the picture; none if nothing of it is on it.
-fn clip(rect: egui::Rect, scale: f32, (width, height): (u32, u32)) -> Option<RECT> {
+pub(super) fn clip(rect: egui::Rect, scale: f32, (width, height): (u32, u32)) -> Option<RECT> {
     let side = |v: f32, most: u32| if v.is_nan() { 0 } else { (v * scale).round().clamp(0.0, most as f32) as i32 };
     let cut = RECT {
         left: side(rect.min.x, width),
@@ -293,10 +298,12 @@ impl Renderer {
         }
         let (mut copies, mut let_go) = (Vec::new(), Vec::new());
         let drawn = self.geometry.as_ref().map(|g| g.of);
+        // (A screen in a transition, 90 ms, is laid out again at each present.)
+        let busy = self.look.busy();
         let (number, screen) = {
             let screen = super::SCREEN.lock().unwrap_or_else(|e| e.into_inner());
             match screen.as_ref() {
-                Some((number, screen)) if drawn != Some((*number, size.0, size.1)) => (*number, screen.clone()),
+                Some((number, screen)) if busy || drawn != Some((*number, size.0, size.1)) => (*number, screen.clone()),
                 _ => return Ok((copies, let_go)),
             }
         };
@@ -305,7 +312,8 @@ impl Renderer {
             copies.push(copy(host, &texture.resource, (0, 0), picture.size, &picture.rgba)?);
             self.textures.insert(TextureId::User(at as u64), texture);
         }
-        let Frame { primitives, set, free, scale } = self.look.frame(&screen, size, self.began.elapsed().as_secs_f64());
+        let Frame { primitives, set, free, scale, laid } = self.look.frame(&screen, size, self.began.elapsed().as_secs_f64());
+        super::remember(laid, size, number);
         for (id, delta) in set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |d| (id, d))) {
             let egui::ImageData::Color(image) = &delta.image;
             let part = (image.size[0] as u32, image.size[1] as u32);

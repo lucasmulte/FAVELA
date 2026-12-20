@@ -11500,6 +11500,11 @@ impl<'a> Lower<'a> {
     fn plan_list_words(&self) -> std::collections::BTreeSet<(u8, u32)> {
         let mut plan = std::collections::BTreeSet::new();
         let on = TEST_LIST_WORD_ROOT.with(std::cell::Cell::get).unwrap_or_else(list_word_root);
+        // (in tests, `with_lote_switches`' mask too: with `LARP_INLINE_SHIFTS` on there, the root
+        // constant is off, as `list_word_root` makes it in a run with the variable; the two do not
+        // join yet)
+        #[cfg(test)]
+        let on = on && !LOTE_OVERRIDE.with(std::cell::Cell::get).is_some_and(|m| m & lote::INLINE_SHIFTS != 0);
         if !on || PROMOTE_MOST.with(std::cell::Cell::get) == 0 {
             return plan;
         }

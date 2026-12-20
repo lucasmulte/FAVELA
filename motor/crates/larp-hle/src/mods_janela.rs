@@ -19,6 +19,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::mods::{self, Kind, MODS};
+use crate::settings::PointerHold;
+use larp_gpu::menu::{CompactHit, HintPart, Pic};
 
 /// The pad's buttons as [`input`] takes them.
 pub const PAD_A: u32 = 1;
@@ -82,6 +84,8 @@ struct Window {
     /// A press refused here (the mod's state), shown until the next mod's.
     refused: Option<(String, u64)>,
     shown: Option<larp_gpu::menu::Compact>,
+    /// C13 (F10 art, B3): what the pointer is over and holds pressed.
+    pointer: PointerHold<CompactHit>,
 }
 
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
@@ -145,6 +149,33 @@ pub fn set_favorites(favorites: Vec<usize>) {
 pub fn is_open() -> bool {
     window().as_ref().is_some_and(|w| w.open)
 }
+
+/// Contract C1 (F10 input plan, 16/12): the window is open and focused,
+/// read without the window's lock. Kept by [`input`], [`configure`] and
+/// closing once P5 wires it; nothing stores it yet, so it stays false.
+static TAKES_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// Contract C1: whether the window takes the keyboard, the mouse and the
+/// pads now (open and focused), so the hub holds them back from the title.
+pub fn takes_input() -> bool {
+    TAKES_INPUT.load(Ordering::Acquire)
+}
+
+/// Contract C2: the keys held when the window gave the input back, held
+/// back from the title until each is let go (at most 2 s). None yet.
+pub fn swallowed_keys() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Contract C2: the pad's buttons (`PAD_*` bits) held when the window gave
+/// the input back, held back like [`swallowed_keys`]. None yet.
+pub fn swallowed_buttons() -> u32 {
+    0
+}
+
+/// Contract C7: the F10 menu closed (`settings::menu`'s `close_with`): the
+/// window, if open, is drawn again. Nothing yet.
+pub fn menu_closed() {}
 
 /// `text` without case and accents, to look in.
 pub fn fold(text: &str) -> String {
@@ -235,12 +266,157 @@ fn state_text(state: mods::State) -> &'static str {
     }
 }
 
+/// C13 (F10 art, B2): the picture before a group's name (the F10 menu's
+/// header and the window's). The extreme tab's groups have their own since
+/// Codex's second delivery. (Câmera, Clima, Dificuldade and Recentes have
+/// pictures in the kit and no group yet: P5's keys, when it makes them,
+/// are `mods.group.camera`, `.weather`, `.difficulty` and `.recent`.)
+pub fn group_pic(key: &str) -> Option<Pic> {
+    Some(match key {
+        "mods.group.favorites" => Pic::GrupoFavoritos,
+        "mods.group.player" => Pic::GrupoJogador,
+        "mods.group.police" => Pic::GrupoPolicia,
+        "mods.group.vehicle" => Pic::GrupoVeiculo,
+        "mods.group.spawn" => Pic::GrupoGerar,
+        "mods.group.weapons" => Pic::GrupoArmas,
+        "mods.group.world" => Pic::GrupoMundo,
+        "mods.group.time" => Pic::GrupoTempo,
+        "mods.group.places" => Pic::GrupoLugares,
+        "mods.group.character" => Pic::GrupoPersonagem,
+        "mods.group.size" => Pic::GrupoTamanho,
+        "mods.group.cars" => Pic::GrupoCarros,
+        "mods.group.fun" => Pic::GrupoDiversao,
+        "mods.group.window" => Pic::GrupoJanela,
+        "mods.group.camera" => Pic::GrupoCamera,
+        "mods.group.weather" => Pic::GrupoClima,
+        "mods.group.difficulty" => Pic::GrupoDificuldade,
+        "mods.group.recent" => Pic::GrupoRecentes,
+        _ => return None,
+    })
+}
+
+/// C13 (B2): a mod's seal of its state: not in this build yet, on, waiting
+/// for the title or what carries orders out, or not usable here. A mod
+/// that can be used and is not switched on has none (its value says it).
+pub fn state_pic(not_yet: bool, state: mods::State, kind: Kind, on: bool) -> Option<Pic> {
+    use mods::State::{NoTitle, Off, OtherBuild, Ready, Waiting};
+    if not_yet {
+        return Some(Pic::SeloAindaNao);
+    }
+    match state {
+        Ready if kind == Kind::Switch && on => Some(Pic::SeloLigado),
+        Ready => None,
+        Waiting | NoTitle => Some(Pic::SeloEsperando),
+        Off | OtherBuild => Some(Pic::SeloIndisponivel),
+    }
+}
+
+/// C13 (B2): a mod's risk seal: none for a safe one (D9: a shield on every
+/// line is noise; the risk is said in its text only when there is one).
+pub fn risk_pic(risk: mods::Risk) -> Option<Pic> {
+    match risk {
+        mods::Risk::Safe => None,
+        mods::Risk::Mission => Some(Pic::RiscoCuidado),
+        mods::Risk::Extreme => Some(Pic::RiscoExtremo),
+    }
+}
+
+/// C13 (B2): what a mod's risk says (a key of the locales), if anything.
+pub fn risk_text(risk: mods::Risk) -> Option<&'static str> {
+    match risk {
+        mods::Risk::Safe => None,
+        mods::Risk::Mission => Some("mods.risk.mission"),
+        mods::Risk::Extreme => Some("mods.risk.extreme"),
+    }
+}
+
+/// C13 (B2): the seals of mod `i` as shown (`m`), in their order: its
+/// state, then its risk. Its value is said in words as well, always.
+pub fn mod_badges(i: usize, m: &mods::Shown) -> Vec<Pic> {
+    state_pic(mods::not_yet(i), m.state, m.kind, m.on).into_iter().chain(risk_pic(mods::risk_of(i))).collect()
+}
+
+/// C13 (F10 art, B4): the window's last line in pieces, with the buttons of
+/// the device used last: what opens it (`key`, a key's name, or `pad`, the
+/// pad's buttons in words), then, while it takes the input, what each key does.
+fn footer_parts(key: Option<&str>, pad: Option<&str>, focused: bool) -> Vec<HintPart> {
+    use crate::settings::{HintDevice, Press, hint_device, press_parts};
+    use larp_core::i18n::text;
+    let device = hint_device();
+    let words = |k: &str| HintPart::Text(text(k).to_owned());
+    let gap = || HintPart::Text("   ".to_owned());
+    let mut parts: Vec<HintPart> = match (key, pad) {
+        (Some(k), None) => vec![HintPart::Key(k.to_owned())],
+        (Some(k), Some(_)) if device == HintDevice::Keyboard => vec![HintPart::Key(k.to_owned())],
+        (_, Some(p)) => vec![HintPart::Text(p.to_owned())],
+        (None, None) => Vec::new(),
+    };
+    if !focused {
+        parts.push(words("mods.window.hint.use"));
+        return parts;
+    }
+    parts.push(words("mods.window.hint.closes"));
+    parts.push(gap());
+    parts.extend(press_parts(Press::Back, device));
+    parts.push(words("mods.window.hint.back"));
+    parts.push(gap());
+    for press in [Press::Move, Press::Change, Press::Confirm] {
+        parts.extend(press_parts(press, device));
+    }
+    parts.push(gap());
+    parts.extend(press_parts(Press::Default, device));
+    parts.push(words("mods.window.hint.clear"));
+    parts
+}
+
+/// C13 (B3): a click let go on `target`: a mod's line is chosen (a second
+/// click on the chosen one presses it), the chosen pick's ‹ or › chooses.
+/// True if anything changed.
+fn pointer_act(w: &mut Window, target: CompactHit) -> bool {
+    let favorites = w.favorites.clone().unwrap_or_else(mods::default_favorites);
+    let (items, _, _) = list(&favorites, &w.search, &label_of);
+    match target {
+        CompactHit::Row(r) if matches!(items.get(r), Some(Item::Mod(_))) => {
+            if on_mod(&items, w.at) == r {
+                press(w);
+            } else {
+                w.at = r;
+            }
+            true
+        }
+        CompactHit::StepLeft(r) | CompactHit::StepRight(r) => {
+            let Some(&Item::Mod(i)) = items.get(r) else { return false };
+            // (Final review, 17/12: as the F10 menu's, a line not chosen yet is
+            // only chosen; only a pick has its ‹ ›, drawn on the chosen line.)
+            if on_mod(&items, w.at) != r {
+                w.at = r;
+                return true;
+            }
+            if MODS[i].kind == Kind::Pick {
+                mods::step(i, matches!(target, CompactHit::StepRight(_)));
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// The window's poll share: the keys held now (with what each writes) and
 /// the pad's buttons held ([`PAD_A`]...). True if the game is to get none of
 /// this poll's input (the window takes it). Nothing while the F10 menu is
 /// open: the menu comes first.
 pub fn input(keys: &[(u8, u32)], buttons: u32) -> bool {
-    if !ACTIVE.load(Ordering::Acquire) || crate::settings::is_open() {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    // (`is_open` lets the menu's lock go before the window's is taken.)
+    if crate::settings::is_open() {
+        // Final review (17/12): the menu over it takes the pointer; a press
+        // begun on the window acts on nothing once the menu is gone.
+        if let Some(w) = window().as_mut() {
+            w.pointer = PointerHold::default();
+        }
         return false;
     }
     let mut guard = window();
@@ -254,6 +430,8 @@ pub fn input(keys: &[(u8, u32)], buttons: u32) -> bool {
     let key = w.key != 0 && new_keys.iter().any(|k| k.0 == w.key);
     let held_alone = w.pad_hold != HOLD_NONE && new_buttons & PAD_HOLD != 0;
     if key || combo || held_alone {
+        // (Opened, taken again or closed: what the pointer held before is let go.)
+        w.pointer = PointerHold::default();
         match (w.open, w.focused) {
             (false, _) => {
                 w.open = true;
@@ -273,9 +451,25 @@ pub fn input(keys: &[(u8, u32)], buttons: u32) -> bool {
         return true;
     }
     if !w.open || !w.focused {
+        // (Final review, 17/12: the game has the input: nothing held.)
+        w.pointer = PointerHold::default();
         return false;
     }
     // The window has the input: nothing of it goes to the game.
+    // C13 (F10 art, B3): the pointer (C4; what is under it, C5): C4 tells
+    // the press, not the hold, so a click acts at the next poll.
+    let mut pointed = false;
+    match crate::modules::gameinput::mnk::overlay_pointer() {
+        Some(p) => {
+            let before = (w.pointer.hover, w.pointer.shown_pressed());
+            if let Some(target) = w.pointer.step(larp_gpu::menu::compact_hit(p.x, p.y), p.left) {
+                pointed |= pointer_act(w, target);
+            }
+            pointed |= before != (w.pointer.hover, w.pointer.shown_pressed());
+        }
+        // (Final review, 17/12: no pointer, or the game without the focus.)
+        None => pointed |= w.pointer.clear(),
+    }
     let now = Instant::now();
     let dir_of = |vk: u8| match vk {
         VK_UP => UP,
@@ -301,11 +495,12 @@ pub fn input(keys: &[(u8, u32)], buttons: u32) -> bool {
         }
         _ => {}
     }
-    let mut changed = act != 0;
+    let mut changed = act != 0 || pointed;
     for &(vk, code) in &new_keys {
         match vk {
             VK_ESCAPE => {
                 w.focused = false;
+                w.pointer = PointerHold::default();
                 changed = true;
             }
             VK_BACK => {
@@ -333,6 +528,7 @@ pub fn input(keys: &[(u8, u32)], buttons: u32) -> bool {
     }
     if new_buttons & PAD_B != 0 {
         w.focused = false;
+        w.pointer = PointerHold::default();
         changed = true;
     }
     if new_buttons & PAD_X != 0 && !w.search.is_empty() {
@@ -411,6 +607,16 @@ fn status(w: &Window) -> Option<(String, larp_gpu::overlay::Tone)> {
     Some((format!("{} {label}: {said}", if t.ok { "✓" } else { "✗" }), if t.ok { Tone::Now } else { Tone::Fixed }))
 }
 
+/// Final review (17/12): while the window takes the input on a risky mod,
+/// its last line says the risk in words ("do not save with it on"), as the
+/// F10 menu's status does: the seal alone says nothing where its picture
+/// is missing.
+fn risk_status(w: &Window, items: &[Item]) -> Option<(String, larp_gpu::overlay::Tone)> {
+    let Some(&Item::Mod(i)) = items.get(on_mod(items, w.at)).filter(|_| w.focused) else { return None };
+    let risk = risk_text(mods::risk_of(i))?;
+    Some((format!("⚠ {}: {}", label_of(i), larp_core::i18n::text(risk)), larp_gpu::overlay::Tone::Later))
+}
+
 /// The window as it stands, for the screen.
 fn compact(w: &Window) -> larp_gpu::menu::Compact {
     use larp_core::i18n::{format, text};
@@ -421,12 +627,21 @@ fn compact(w: &Window) -> larp_gpu::menu::Compact {
     let lines = items
         .iter()
         .map(|item| match *item {
-            Item::Header(key) => larp_gpu::menu::CompactLine { label: text(key).to_owned(), value: String::new(), tone: Tone::Heading, header: true },
+            Item::Header(key) => larp_gpu::menu::CompactLine {
+                label: text(key).to_owned(),
+                value: String::new(),
+                tone: Tone::Heading,
+                header: true,
+                // C13 (F10 art, B2): the group's picture.
+                lead: group_pic(key),
+                ..Default::default()
+            },
             Item::Mod(i) => {
                 let m = &shown[i];
                 let value = match (m.kind, m.on) {
                     _ if mods::not_yet(i) => text("mods.value.not_yet").to_owned(),
-                    (Kind::Pick, _) => format!("‹ {} ›", m.value),
+                    // (C13: the ‹ › are drawn by the menu, never in the value's text.)
+                    (Kind::Pick, _) => m.value.clone(),
                     (Kind::Once, _) => text("mods.value.once").to_owned(),
                     (Kind::Switch, true) => text("menu.choice.on").to_owned(),
                     (Kind::Switch, false) => text("menu.choice.off").to_owned(),
@@ -437,7 +652,16 @@ fn compact(w: &Window) -> larp_gpu::menu::Compact {
                     mods::State::Waiting | mods::State::NoTitle => Tone::Later,
                     mods::State::Off | mods::State::OtherBuild => Tone::Fixed,
                 };
-                larp_gpu::menu::CompactLine { label: label_of(i), value, tone, header: false }
+                larp_gpu::menu::CompactLine {
+                    label: label_of(i),
+                    value,
+                    tone,
+                    header: false,
+                    badges: mod_badges(i, m),
+                    // (Final review, 17/12: only a pick has ‹ ›, on the chosen line.)
+                    steps: m.kind == Kind::Pick && !mods::not_yet(i),
+                    ..Default::default()
+                }
             }
         })
         .collect();
@@ -459,7 +683,15 @@ fn compact(w: &Window) -> larp_gpu::menu::Compact {
         right: w.right,
         focused: w.focused,
         footer: format(if w.focused { "mods.window.footer" } else { "mods.window.footer_game" }, &[&opens]),
-        status: status(w),
+        status: risk_status(w, &items).or_else(|| status(w)),
+        scale: 1.0,
+        opacity: 1.0,
+        place: larp_gpu::menu::Place::Side,
+        hover: w.pointer.hover,
+        pressed: w.pointer.shown_pressed(),
+        footer_parts: footer_parts(key, pad, w.focused),
+        calm: crate::settings::reduce_motion(),
+        ..Default::default()
     }
 }
 
@@ -658,5 +890,95 @@ mod tests {
         assert_eq!(pad_hold().0, HOLD_NONE);
         assert!(!ACTIVE.load(Ordering::Relaxed));
         *window() = None;
+    }
+
+    /// C13 (F10 art, B2): one seal for each state of a mod, and its value
+    /// in words always there (a seal never alone).
+    #[test]
+    fn selo_segue_o_estado() {
+        use mods::State::{NoTitle, Off, OtherBuild, Ready, Waiting};
+        assert_eq!(state_pic(true, Ready, Kind::Switch, true), Some(Pic::SeloAindaNao), "not in this build first");
+        assert_eq!(state_pic(false, Ready, Kind::Switch, true), Some(Pic::SeloLigado));
+        assert_eq!(state_pic(false, Ready, Kind::Switch, false), None, "off: its value says so");
+        assert_eq!(state_pic(false, Ready, Kind::Once, false), None);
+        for state in [Waiting, NoTitle] {
+            assert_eq!(state_pic(false, state, Kind::Pick, false), Some(Pic::SeloEsperando), "{state:?}");
+        }
+        for state in [Off, OtherBuild] {
+            assert_eq!(state_pic(false, state, Kind::Switch, true), Some(Pic::SeloIndisponivel), "{state:?}");
+        }
+        let w = Window { right: true, ..Window::default() };
+        let shown = compact(&w);
+        assert!(shown.lines.iter().any(|l| !l.header));
+        for line in shown.lines.iter().filter(|l| !l.header) {
+            assert!(!line.value.trim().is_empty(), "{}: a value in words", line.label);
+            assert!(!line.value.contains(['‹', '›']), "{}: the arrows are the menu's", line.label);
+            assert!(line.badges.len() <= 2, "{}: {:?}", line.label, line.badges);
+        }
+    }
+
+    /// C13 (B2): an extreme mod says not to save with it on, in words and
+    /// with its seal; one that takes care in a mission, its own.
+    #[test]
+    fn risco_extremo_avisa_nao_salvar() {
+        assert_eq!(risk_pic(mods::Risk::Extreme), Some(Pic::RiscoExtremo));
+        assert_eq!(risk_text(mods::Risk::Extreme), Some("mods.risk.extreme"));
+        assert_eq!(risk_pic(mods::Risk::Mission), Some(Pic::RiscoCuidado));
+        assert_eq!(risk_text(mods::Risk::Mission), Some("mods.risk.mission"));
+        let pt = include_str!("../../../locales/pt-BR.json");
+        assert!(pt.contains("\"mods.risk.extreme\": \"Não salve com este mod ligado\""));
+        let said = larp_core::i18n::lookup("mods.risk.extreme").expect("its words");
+        assert!(!said.is_empty() && said != "mods.risk.extreme");
+    }
+
+    /// C13 (B2, D9): a safe mod draws no risk seal.
+    #[test]
+    fn seguro_sem_figura() {
+        assert_eq!(risk_pic(mods::Risk::Safe), None);
+        assert_eq!(risk_text(mods::Risk::Safe), None);
+        let shown = mods::shown();
+        for i in (0..MODS.len()).filter(|&i| mods::risk_of(i) == mods::Risk::Safe) {
+            let badges = mod_badges(i, &shown[i]);
+            assert!(!badges.iter().any(|b| matches!(b, Pic::RiscoSeguro | Pic::RiscoCuidado | Pic::RiscoExtremo)), "{}: {badges:?}", MODS[i].key);
+        }
+    }
+
+    /// C13 (B2; Codex's second delivery): every group has its picture, the
+    /// extreme tab's their own (no stand-in any more), none shared.
+    #[test]
+    fn grupo_extremo_tem_figura_propria() {
+        assert_eq!(group_pic("mods.group.favorites"), Some(Pic::GrupoFavoritos));
+        let mut seen = vec![Pic::GrupoFavoritos];
+        for g in mods::GROUPS {
+            let pic = group_pic(g.key()).unwrap_or_else(|| panic!("{} has no picture", g.key()));
+            assert!(!seen.contains(&pic), "{}: {pic:?} twice", g.key());
+            seen.push(pic);
+        }
+        for (g, pic) in [
+            (mods::Group::Character, Pic::GrupoPersonagem),
+            (mods::Group::Size, Pic::GrupoTamanho),
+            (mods::Group::Cars, Pic::GrupoCarros),
+            (mods::Group::Fun, Pic::GrupoDiversao),
+            (mods::Group::Window, Pic::GrupoJanela),
+        ] {
+            assert!(g.extreme());
+            assert_eq!(group_pic(g.key()), Some(pic));
+        }
+        assert_eq!(group_pic("mods.group.nothing"), None);
+        // The window's headers carry them too.
+        let w = Window { right: true, ..Window::default() };
+        for line in compact(&w).lines.iter().filter(|l| l.header) {
+            assert!(line.lead.is_some(), "{}", line.label);
+        }
+    }
+
+    /// C13 (B4): the window's last line in pieces: what opens it first.
+    #[test]
+    fn rodape_da_janelinha_em_partes() {
+        let parts = footer_parts(Some("F4"), None, true);
+        assert_eq!(parts.first(), Some(&HintPart::Key("F4".to_owned())));
+        assert!(parts.len() > 6);
+        let game = footer_parts(None, Some("RB + ↓"), false);
+        assert_eq!(game, [HintPart::Text("RB + ↓".to_owned()), HintPart::Text(larp_core::i18n::text("mods.window.hint.use").to_owned())]);
     }
 }

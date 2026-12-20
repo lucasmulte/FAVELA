@@ -21,6 +21,7 @@ pub mod kernel;
 pub mod lifecycle;
 pub mod media;
 pub mod mod_overlay;
+pub mod mods_result;
 pub mod net;
 pub mod placement;
 pub mod saveinfo;

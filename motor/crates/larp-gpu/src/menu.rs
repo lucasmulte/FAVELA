@@ -18,13 +18,16 @@
 //! and `menu/telas.rs`, of 02/12/2026), GPL-3.0-or-later as this repository.
 
 pub(crate) mod draw;
+mod layout;
 mod look;
+#[cfg(test)]
+mod render_check;
 
 use std::sync::Mutex;
 
 use crate::overlay::{Band, Panel, Row, Span, Tone};
 
-/// A tab's picture (the launcher's kit).
+/// A picture of the launcher's kit: a tab's, or a group's of mods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Upscaling,
@@ -42,29 +45,314 @@ pub enum Icon {
     Controle,
     /// FAVELA: the gameplay mechanics (first person, field of view, ...).
     Mechanics,
+    /// Contract C13 (F10 art, 17/12): the tabs of Codex's first F10
+    /// delivery not drawn yet (the screens' makers still send their stand-ins):
+    /// Mods extremos, Online, Rede, and the keyboard and mouse, sound and
+    /// keys pages. (The extreme groups' pictures, here before C13, are
+    /// [`Pic`]s now: a group is a line's `lead`, never a tab.)
+    Extreme,
+    Online,
+    Rede,
+    KeyboardMouse,
+    Som,
+    Teclas,
 }
 
-/// The icons' files, in [`Icon`]'s order. One the folder does not have is
-/// looked for under its stand-in's name ([`ICON_STAND_IN`]).
-const ICONS: [&str; 12] = [
-    "ic-upscaling-64.png",
-    "ic-imagem-64.png",
-    "ic-motores-64.png",
-    "ic-preparar-64.png",
-    "ic-mundo-64.png",
-    "ic-mods-64.png",
-    "ic-ray-tracing-64.png",
-    "ic-desempenho-64.png",
-    "ic-medidores-64.png",
-    "ic-trapacas-64.png",
-    "ic-controle-64.png",
-    "ic-mecanicas-64.png",
+/// The icons' files without their size, in [`Icon`]'s order: the kit has
+/// each at 32 and 64 pixels (`ic-mods-32.png`, `ic-mods-64.png`; F10 art,
+/// item A: the one drawn is chosen by its size in pixels). One the folder
+/// does not have is looked for under its stand-in's name ([`ICON_STAND_IN`]).
+pub(crate) const ICONS: [&str; 18] = [
+    "ic-upscaling",
+    "ic-imagem",
+    "ic-motores",
+    "ic-preparar",
+    "ic-mundo",
+    // (16/12, Codex's second F10 delivery: the water's own, a drop and a wave.)
+    "ic-agua",
+    "ic-ray-tracing",
+    "ic-desempenho",
+    "ic-medidores",
+    // (F10 art, item A: the mods' own; `ic-trapacas` was never in the kit,
+    // and the Mods, Mods extremos and Online tabs had no icon.)
+    "ic-mods",
+    "ic-controle",
+    "ic-mecanicas",
+    "ic-extremo",
+    "ic-online",
+    "ic-rede",
+    "ic-teclado-mouse",
+    "ic-som",
+    "ic-teclas",
 ];
 
-/// The kit's file drawn for an icon whose own file is not there: the
-/// Controle and Mecânicas tabs' have none yet in the launcher's kit.
-pub(crate) const ICON_STAND_IN: [(Icon, &str); 2] =
-    [(Icon::Controle, "ic-medidores-64.png"), (Icon::Mechanics, "ic-motores-64.png")];
+/// The kit's file drawn for an icon whose own file is not there (a
+/// `menu-arte` folder copied before the kit had it, §4.1): the Controle and
+/// Mecânicas tabs' came with Codex's first F10 delivery, the water's with
+/// the second; until then the pictures drawn before. C13's tabs fall back
+/// to the mods' (Mods extremos, Online), the speed's (Rede) and the gauges'
+/// (the keyboard and mouse, sound and keys pages), all in the oldest folder.
+pub(crate) const ICON_STAND_IN: [(Icon, &str); 9] = [
+    (Icon::Controle, "ic-medidores"),
+    (Icon::Mechanics, "ic-motores"),
+    (Icon::Water, "ic-mods"),
+    (Icon::Extreme, "ic-mods"),
+    (Icon::Online, "ic-mods"),
+    (Icon::Rede, "ic-desempenho"),
+    (Icon::KeyboardMouse, "ic-medidores"),
+    (Icon::Som, "ic-medidores"),
+    (Icon::Teclas, "ic-medidores"),
+];
+
+/// Contract C13 (F10 art, 17/12): a picture of the launcher's kit other
+/// than a tab's ([`Icon`]): a group's of mods (a header's `lead`), the
+/// search's and the signs, a pad's kind, its battery and its speaker, the
+/// mods' seals and risks, and the pads' buttons for the hints. Each is in
+/// the kit at two sizes, `-32` and `-64` ([`Pic::file`] gives the name
+/// without them); item A reads and draws them, with stand-ins where the
+/// folder lacks one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pic {
+    // The groups of mods (the kit's root): the mods' tab's and its own lists...
+    GrupoJogador,
+    GrupoPolicia,
+    GrupoVeiculo,
+    GrupoGerar,
+    GrupoArmas,
+    GrupoMundo,
+    GrupoTempo,
+    GrupoLugares,
+    GrupoFavoritos,
+    GrupoRecentes,
+    GrupoCamera,
+    GrupoClima,
+    GrupoDificuldade,
+    // ... and the extreme tab's (Codex's second F10 delivery).
+    GrupoPersonagem,
+    GrupoTamanho,
+    GrupoCarros,
+    GrupoDiversao,
+    GrupoJanela,
+    // The search and the signs.
+    Busca,
+    Ok,
+    Aviso,
+    Config,
+    // A pad's kind and how it is joined.
+    CtlXbox,
+    CtlDualsense,
+    CtlDualsenseEdge,
+    CtlDualshock4,
+    CtlSwitchPro,
+    CtlGenerico,
+    CtlTecladoMouse,
+    CtlUsb,
+    CtlBluetooth,
+    // Its battery.
+    Bat0,
+    Bat25,
+    Bat50,
+    Bat75,
+    Bat100,
+    BatCarregando,
+    BatComFio,
+    BatDesconhecida,
+    Bat0Aviso,
+    Bat25Aviso,
+    // Its speaker.
+    SomTocando,
+    SomMudo,
+    SomFone,
+    // The seals (folder `selos`): a mod's state and its risk.
+    SeloLigado,
+    SeloEsperando,
+    SeloIndisponivel,
+    SeloAindaNao,
+    RiscoSeguro,
+    RiscoCuidado,
+    RiscoExtremo,
+    // The pads' buttons (folder `botoes`): Xbox's and the generic ones...
+    PadA,
+    PadB,
+    PadX,
+    PadY,
+    PadLb,
+    PadRb,
+    PadLt,
+    PadRt,
+    PadMenu,
+    PadView,
+    PadDpad,
+    PadDpadCima,
+    PadDpadBaixo,
+    PadDpadEsq,
+    PadDpadDir,
+    PadAnalogicoEsq,
+    PadAnalogicoDir,
+    PadAnalogicoClique,
+    PadAnalogicoL3,
+    PadAnalogicoR3,
+    // ... and PlayStation's.
+    PsCruz,
+    PsCirculo,
+    PsQuadrado,
+    PsTriangulo,
+    PsL1,
+    PsR1,
+    PsL2,
+    PsR2,
+    PsOptions,
+    PsCreate,
+    PsTouchpad,
+    PsBotaoPs,
+}
+
+impl Pic {
+    /// Every picture, in its order (`Pic::ALL[p as usize] == p`).
+    pub const ALL: [Pic; 83] = {
+        use Pic::*;
+        [
+            GrupoJogador, GrupoPolicia, GrupoVeiculo, GrupoGerar, GrupoArmas, GrupoMundo, GrupoTempo, GrupoLugares,
+            GrupoFavoritos, GrupoRecentes, GrupoCamera, GrupoClima, GrupoDificuldade, GrupoPersonagem, GrupoTamanho,
+            GrupoCarros, GrupoDiversao, GrupoJanela, Busca, Ok, Aviso, Config, CtlXbox, CtlDualsense, CtlDualsenseEdge,
+            CtlDualshock4, CtlSwitchPro, CtlGenerico, CtlTecladoMouse, CtlUsb, CtlBluetooth, Bat0, Bat25, Bat50, Bat75,
+            Bat100, BatCarregando, BatComFio, BatDesconhecida, Bat0Aviso, Bat25Aviso, SomTocando, SomMudo, SomFone,
+            SeloLigado, SeloEsperando, SeloIndisponivel, SeloAindaNao, RiscoSeguro, RiscoCuidado, RiscoExtremo, PadA,
+            PadB, PadX, PadY, PadLb, PadRb, PadLt, PadRt, PadMenu, PadView, PadDpad, PadDpadCima, PadDpadBaixo,
+            PadDpadEsq, PadDpadDir, PadAnalogicoEsq, PadAnalogicoDir, PadAnalogicoClique, PadAnalogicoL3, PadAnalogicoR3,
+            PsCruz, PsCirculo, PsQuadrado, PsTriangulo, PsL1, PsR1, PsL2, PsR2, PsOptions, PsCreate, PsTouchpad, PsBotaoPs,
+        ]
+    };
+
+    /// Its folder in the kit (`""`: the root, `"selos"` or `"botoes"`) and
+    /// its name without the size (`"grupo-jogador"`: the files are
+    /// `grupo-jogador-32.png` and `grupo-jogador-64.png`).
+    pub const fn file(self) -> (&'static str, &'static str) {
+        use Pic::*;
+        match self {
+            GrupoJogador => ("", "grupo-jogador"),
+            GrupoPolicia => ("", "grupo-policia"),
+            GrupoVeiculo => ("", "grupo-veiculo"),
+            GrupoGerar => ("", "grupo-gerar"),
+            GrupoArmas => ("", "grupo-armas"),
+            GrupoMundo => ("", "grupo-mundo"),
+            GrupoTempo => ("", "grupo-tempo"),
+            GrupoLugares => ("", "grupo-lugares"),
+            GrupoFavoritos => ("", "grupo-favoritos"),
+            GrupoRecentes => ("", "grupo-recentes"),
+            GrupoCamera => ("", "grupo-camera"),
+            GrupoClima => ("", "grupo-clima"),
+            GrupoDificuldade => ("", "grupo-dificuldade"),
+            GrupoPersonagem => ("", "grupo-personagem"),
+            GrupoTamanho => ("", "grupo-tamanho"),
+            GrupoCarros => ("", "grupo-carros"),
+            GrupoDiversao => ("", "grupo-diversao"),
+            GrupoJanela => ("", "grupo-janela"),
+            Busca => ("", "ic-busca"),
+            Ok => ("", "ic-ok"),
+            Aviso => ("", "ic-aviso"),
+            Config => ("", "ic-config"),
+            CtlXbox => ("", "ctl-xbox"),
+            CtlDualsense => ("", "ctl-dualsense"),
+            CtlDualsenseEdge => ("", "ctl-dualsense-edge"),
+            CtlDualshock4 => ("", "ctl-dualshock4"),
+            CtlSwitchPro => ("", "ctl-switch-pro"),
+            CtlGenerico => ("", "ctl-generico"),
+            CtlTecladoMouse => ("", "ctl-teclado-mouse"),
+            CtlUsb => ("", "ctl-usb"),
+            CtlBluetooth => ("", "ctl-bluetooth"),
+            Bat0 => ("", "bat-0"),
+            Bat25 => ("", "bat-25"),
+            Bat50 => ("", "bat-50"),
+            Bat75 => ("", "bat-75"),
+            Bat100 => ("", "bat-100"),
+            BatCarregando => ("", "bat-carregando"),
+            BatComFio => ("", "bat-com-fio"),
+            BatDesconhecida => ("", "bat-desconhecida"),
+            Bat0Aviso => ("", "bat-0-aviso"),
+            Bat25Aviso => ("", "bat-25-aviso"),
+            SomTocando => ("", "som-controle-tocando"),
+            SomMudo => ("", "som-controle-mudo"),
+            SomFone => ("", "som-controle-fone"),
+            SeloLigado => ("selos", "selo-ligado"),
+            SeloEsperando => ("selos", "selo-esperando"),
+            SeloIndisponivel => ("selos", "selo-indisponivel"),
+            SeloAindaNao => ("selos", "selo-ainda-nao"),
+            RiscoSeguro => ("selos", "risco-seguro"),
+            RiscoCuidado => ("selos", "risco-cuidado"),
+            RiscoExtremo => ("selos", "risco-extremo"),
+            PadA => ("botoes", "pad-a"),
+            PadB => ("botoes", "pad-b"),
+            PadX => ("botoes", "pad-x"),
+            PadY => ("botoes", "pad-y"),
+            PadLb => ("botoes", "pad-lb"),
+            PadRb => ("botoes", "pad-rb"),
+            PadLt => ("botoes", "pad-lt"),
+            PadRt => ("botoes", "pad-rt"),
+            PadMenu => ("botoes", "pad-menu"),
+            PadView => ("botoes", "pad-view"),
+            PadDpad => ("botoes", "pad-dpad"),
+            PadDpadCima => ("botoes", "pad-dpad-cima"),
+            PadDpadBaixo => ("botoes", "pad-dpad-baixo"),
+            PadDpadEsq => ("botoes", "pad-dpad-esq"),
+            PadDpadDir => ("botoes", "pad-dpad-dir"),
+            PadAnalogicoEsq => ("botoes", "pad-analogico-esq"),
+            PadAnalogicoDir => ("botoes", "pad-analogico-dir"),
+            PadAnalogicoClique => ("botoes", "pad-analogico-clique"),
+            PadAnalogicoL3 => ("botoes", "pad-analogico-l3"),
+            PadAnalogicoR3 => ("botoes", "pad-analogico-r3"),
+            PsCruz => ("botoes", "ps-cruz"),
+            PsCirculo => ("botoes", "ps-circulo"),
+            PsQuadrado => ("botoes", "ps-quadrado"),
+            PsTriangulo => ("botoes", "ps-triangulo"),
+            PsL1 => ("botoes", "ps-l1"),
+            PsR1 => ("botoes", "ps-r1"),
+            PsL2 => ("botoes", "ps-l2"),
+            PsR2 => ("botoes", "ps-r2"),
+            PsOptions => ("botoes", "ps-options"),
+            PsCreate => ("botoes", "ps-create"),
+            PsTouchpad => ("botoes", "ps-touchpad"),
+            PsBotaoPs => ("botoes", "ps-botao-ps"),
+        }
+    }
+}
+
+/// Contract C13: a piece of the hints' line: words, a pad's button (its
+/// picture) or a keyboard key (a cap drawn with the words in it; the kit's
+/// own drawing where it has one: Del, PgUp, PgDn, Esc, Ctrl, Alt).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HintPart {
+    Text(String),
+    Button(Pic),
+    Key(String),
+}
+
+/// Contract C13: a part of a scroll bar, under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollPart {
+    Track,
+    Thumb,
+}
+
+/// Contract C13 (B5/A7): how low a pad's battery is, for its notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryNotice {
+    /// At or under 25%: its charge in percent.
+    Low(u8),
+    /// At or under 5%.
+    Empty,
+}
+
+/// Contract C13: tells once that pad `pad`'s battery is low. Nothing yet
+/// (A7, §1.3): the screen's one slot (`SCREEN`) holds the menu, the small
+/// window or one notice, so a card of its own waits for that slot to be
+/// made two; the sender's call stays. `pad` is SDL's slot, from 0: the
+/// Controle tab says "Controle {slot + 1}", and so must the notice
+/// (`battery.notice`); [`BatteryNotice::Empty`] has no text of its own yet
+/// (`battery.notice_empty`, asked of P6).
+pub fn battery_notice(pad: usize, power: BatteryNotice) {
+    let _ = (pad, power);
+}
 
 /// FAVELA (13/12/2026): whose an option or a tab is, by a small mark beside
 /// it: drawn in the menu's text colour, see-through, never in a brand's own
@@ -110,7 +398,7 @@ pub struct Tab {
 }
 
 /// One option of the chosen tab.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Line {
     pub label: String,
     pub value: String,
@@ -127,6 +415,23 @@ pub struct Line {
     pub header: bool,
     /// FAVELA (13/12): whose the option is, drawn after its label.
     pub mark: Option<Mark>,
+    /// Contract C13 (F10 art, 17/12): a picture before the label (a group's
+    /// on its header, a pad's kind on its line); `None`: none (as before).
+    pub lead: Option<Pic>,
+    /// Contract C13: pictures between the label and the value, in this
+    /// order: state, risk, how a pad is joined, its battery, its speaker.
+    /// Named `badges` because `seal` is "when a change takes effect".
+    pub badges: Vec<Pic>,
+    /// Contract C13 (B3): the value is at its first or its last (no wrap
+    /// around): the ‹ or the › is drawn inactive. Both false: as before.
+    pub at_first: bool,
+    pub at_last: bool,
+    /// Contract C13 (final review, 17/12): the value is chosen with ‹ ›
+    /// (an option, a mod that picks a value, the small window's settings):
+    /// they are drawn on the chosen line and answer the pointer there.
+    /// False (an action, a switch, a reading, a group's name): no ‹ ›, and
+    /// a click only chooses the line.
+    pub steps: bool,
 }
 
 /// What the menu shows.
@@ -141,6 +446,61 @@ pub struct Screen {
     /// A line above the hints, and its colour.
     pub note: Option<(String, Tone)>,
     pub hints: String,
+    /// Contract C8 (F10 input plan, 16/12): a list opened over the chosen
+    /// line (M-F4); `None`: none (as before). Not drawn yet.
+    pub dropdown: Option<Dropdown>,
+    /// Contract C8 (M-F7): the menu's size (0.8 to 1.5) and opacity (0 to
+    /// 1); 1.0 each is the menu as before. Applied here (P4): the size
+    /// multiplies egui's pixels a point, once, so every measure of the
+    /// layout scales with it and is rounded only to pixels (the sender must
+    /// not scale anything itself); the opacity multiplies the panel's only,
+    /// the text stays. Out of range or not a number: clamped, or 1.0.
+    pub ui_scale: f32,
+    pub ui_opacity: f32,
+    /// Contract C13 (F10 art, 17/12): what is under the pointer and what it
+    /// holds pressed (the press is acted on at its release over the same).
+    /// `None`: nothing (as before).
+    pub hover: Option<Hit>,
+    pub pressed: Option<Hit>,
+    /// Contract C13 (B4): the hints in pieces, with the pad's buttons and
+    /// the keys as pictures; empty: [`Screen::hints`] as before.
+    pub hint_parts: Vec<HintPart>,
+    /// Contract C13 (B7): reduced motion: no 90 ms transitions.
+    pub calm: bool,
+}
+
+impl Default for Screen {
+    fn default() -> Screen {
+        Screen {
+            title: String::new(),
+            tabs: Vec::new(),
+            tab: 0,
+            lines: Vec::new(),
+            at: 0,
+            note: None,
+            hints: String::new(),
+            dropdown: None,
+            ui_scale: 1.0,
+            ui_opacity: 1.0,
+            hover: None,
+            pressed: None,
+            hint_parts: Vec::new(),
+            calm: false,
+        }
+    }
+}
+
+/// Contract C8: a list of every value of the chosen line, opened over it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Dropdown {
+    pub items: Vec<String>,
+    /// The value marked in the list.
+    pub chosen: usize,
+    /// The first item shown (the list scrolls).
+    pub first: usize,
+    /// Contract C13 (B6): what was typed to jump in the list (cleared after
+    /// 900 ms by the sender); empty: nothing.
+    pub prefix: String,
 }
 
 /// The notice that the menu is there ([`hint`]).
@@ -173,15 +533,192 @@ pub struct Compact {
     /// The keys, and what the last mod did.
     pub footer: String,
     pub status: Option<(String, Tone)>,
+    /// Contract C8 (F10 input plan, 16/12; M-J3, idea from Kelvaroq
+    /// (GPL-3), reimplemented): the window's size (1.0 as before), opacity
+    /// (1.0 as before) and place on its side. Applied here (P4): the size
+    /// multiplies egui's pixels a point, once (0.8 to 1.5; the sender must
+    /// not scale anything itself); the opacity multiplies the window's
+    /// glass, the text stays; the place moves it along its side.
+    pub scale: f32,
+    pub opacity: f32,
+    pub place: Place,
+    /// Contract C13 (F10 art, 17/12): what is under the pointer and what it
+    /// holds pressed; `None`: nothing (as before).
+    pub hover: Option<CompactHit>,
+    pub pressed: Option<CompactHit>,
+    /// Contract C13 (B4): the footer in pieces; empty: [`Compact::footer`].
+    pub footer_parts: Vec<HintPart>,
+    /// Contract C13: a list of every value of the chosen line, over it.
+    pub dropdown: Option<Dropdown>,
+    /// Contract C13 (B7): reduced motion.
+    pub calm: bool,
+}
+
+impl Default for Compact {
+    fn default() -> Compact {
+        Compact {
+            title: String::new(),
+            search: String::new(),
+            count: String::new(),
+            lines: Vec::new(),
+            at: 0,
+            right: false,
+            focused: false,
+            footer: String::new(),
+            status: None,
+            scale: 1.0,
+            opacity: 1.0,
+            place: Place::default(),
+            hover: None,
+            pressed: None,
+            footer_parts: Vec::new(),
+            dropdown: None,
+            calm: false,
+        }
+    }
+}
+
+/// Contract C8: where on its side ([`Compact::right`]) the small window is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Place {
+    /// Under the game's notices, down to above the bottom third (as before).
+    #[default]
+    Side,
+    /// At the top of its side.
+    Top,
+    /// In the middle of its side.
+    Middle,
+}
+
+/// Contract C5 (F10 input plan, 16/12; M-F2, idea from Kelvaroq (GPL-3),
+/// reimplemented): what of the F10 menu is under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// A tab, by its place.
+    Tab(usize),
+    /// A line, by its place in [`Screen::lines`].
+    Row(usize),
+    /// The ‹ or the › of a line's value.
+    StepLeft(usize),
+    StepRight(usize),
+    /// An item of the open [`Dropdown`].
+    List(usize),
+    /// Contract C13: the list's scroll bar, and the open dropdown's.
+    Scroll(ScrollPart),
+    ListScroll(ScrollPart),
+}
+
+/// Contract C5: what of the small window is under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactHit {
+    /// A line, by its place in [`Compact::lines`].
+    Row(usize),
+    /// The search field.
+    Search,
+    /// Outside the window.
+    Outside,
+    /// Contract C13: the ‹ or the › of a line's value, the scroll bar and
+    /// an item of the open [`Compact::dropdown`].
+    StepLeft(usize),
+    StepRight(usize),
+    Scroll(ScrollPart),
+    List(usize),
+}
+
+/// Where each thing of the menu or the small window drawn last went, the
+/// picture's size (pixels) it was laid out for and the number of the
+/// screen drawn (`SCREEN`'s): `hit()` and `compact_hit()` answer from it
+/// (F10 art, item A).
+static LAID: Mutex<Option<(layout::Laid, (u32, u32), u64)>> = Mutex::new(None);
+
+/// The number of the first screen shown with what is shown now (its tab,
+/// lines, filter, chosen line...; the pointer's light and press do not
+/// count): a layout drawn from an older one is stale (final review,
+/// 17/12: a click right after a key moved the list, or right after the
+/// menu opened again, answered from the old drawing).
+static CONTENT_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Keeps the layout of a frame drawn from screen `number` on a picture of
+/// `size` pixels.
+pub(crate) fn remember(laid: Option<layout::Laid>, size: (u32, u32), number: u64) {
+    if let Some(laid) = laid {
+        *LAID.lock().unwrap_or_else(|e| e.into_inner()) = Some((laid, size, number));
+    }
+}
+
+/// Whether `a` and `b` show the same, but for the pointer's light and press.
+fn same_content(a: &Shown, b: &Shown) -> bool {
+    match (a, b) {
+        (Shown::Menu(a), Shown::Menu(b)) => *a == Screen { hover: a.hover, pressed: a.pressed, ..b.clone() },
+        (Shown::Compact(a), Shown::Compact(b)) => *a == Compact { hover: a.hover, pressed: a.pressed, ..b.clone() },
+        _ => a == b,
+    }
+}
+
+/// Whether a layout drawn from screen `number` still answers for what is shown.
+fn fresh(number: u64) -> bool {
+    number >= CONTENT_FROM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A place given in fractions of the client area, in points of a layout
+/// for `size` pixels at `scale` pixels a point (the back buffer is the
+/// client area, stretched if need be).
+fn point_of(x: f32, y: f32, size: (u32, u32), scale: f32) -> Option<egui::Pos2> {
+    (x.is_finite() && y.is_finite() && scale > 0.0).then(|| egui::pos2(x * size.0 as f32 / scale, y * size.1 as f32 / scale))
+}
+
+/// What is shown now: the menu (`Some(true)`), the small window (`Some(false)`).
+fn shown_kind() -> Option<bool> {
+    match SCREEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some((_, Shown::Menu(_))) => Some(true),
+        Some((_, Shown::Compact(_))) => Some(false),
+        _ => None,
+    }
+}
+
+/// Contract C5: what of the F10 menu shown last is at `x`, `y` (fractions
+/// of the window's client area, 0 to 1), from the rectangles of the last
+/// frame drawn (§4.6: the open list, the ‹ ›, the scroll bar, the lines,
+/// the tabs). None while the menu is not shown or not drawn yet.
+pub fn hit(x: f32, y: f32) -> Option<Hit> {
+    if shown_kind() != Some(true) {
+        return None;
+    }
+    let laid = LAID.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((layout::Laid::Menu(l), size, number)) = laid.as_ref() else { return None };
+    if !fresh(*number) {
+        return None;
+    }
+    l.hit(point_of(x, y, *size, l.scale)?)
+}
+
+/// Contract C5: what of the small window shown last is at `x`, `y`
+/// (fractions of the client area); `Outside` past it.
+pub fn compact_hit(x: f32, y: f32) -> Option<CompactHit> {
+    if shown_kind() != Some(false) {
+        return None;
+    }
+    let laid = LAID.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((layout::Laid::Compact(l), size, number)) = laid.as_ref() else { return None };
+    if !fresh(*number) {
+        return None;
+    }
+    l.hit(point_of(x, y, *size, l.scale)?)
 }
 
 /// A line of the small window: a mod, its value, its colour; or a group's name.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CompactLine {
     pub label: String,
     pub value: String,
     pub tone: Tone,
     pub header: bool,
+    /// Contract C13: as [`Line`]'s.
+    pub lead: Option<Pic>,
+    pub badges: Vec<Pic>,
+    pub at_first: bool,
+    pub at_last: bool,
+    pub steps: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -264,6 +801,9 @@ pub fn show(screen: Screen) {
 
 fn put(slot: &mut Option<(u64, Shown)>, shown: Shown, panel: Panel) -> u64 {
     let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !slot.as_ref().is_some_and(|(_, was)| same_content(was, &shown)) {
+        CONTENT_FROM.store(number, std::sync::atomic::Ordering::Relaxed);
+    }
     *slot = Some((number, shown));
     crate::overlay::show(panel);
     number
@@ -509,6 +1049,34 @@ pub(crate) mod tests {
     /// One test at a time has the shown screen.
     static ONE: Mutex<()> = Mutex::new(());
 
+    /// Final review (17/12): a layout answers only for the content it was
+    /// drawn from: the pointer's light keeps it; a line chosen anew, or the
+    /// menu opened again, does not.
+    #[test]
+    fn a_layout_drawn_before_a_change_answers_nothing() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        hide();
+        let mut s = screen(4, 1);
+        show(s.clone());
+        let first = NUMBER.load(Relaxed);
+        assert!(fresh(first));
+        s.hover = Some(Hit::Row(2));
+        show(s.clone());
+        s.pressed = Some(Hit::Row(2));
+        show(s.clone());
+        assert!(fresh(first), "the pointer's light and press keep the layout");
+        s.at = 2;
+        show(s.clone());
+        assert!(!fresh(first), "a line chosen anew");
+        let second = NUMBER.load(Relaxed);
+        assert!(fresh(second));
+        hide();
+        show(s);
+        assert!(!fresh(second), "the menu opened again");
+        hide();
+    }
+
     #[test]
     fn the_notice_never_covers_the_menu_nor_comes_back_over_it() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -532,6 +1100,7 @@ pub(crate) mod tests {
             value: value.into(),
             tone,
             header,
+            ..Default::default()
         };
         Compact {
             title: "FAVELA · Mods".into(),
@@ -552,6 +1121,10 @@ pub(crate) mod tests {
             focused: true,
             footer: "F4 fecha · Esc volta ao jogo · ↑↓ ←→ Enter".into(),
             status: Some(("✓ Consertar o veículo: feito".into(), Tone::Now)),
+            scale: 1.0,
+            opacity: 1.0,
+            place: Place::Side,
+            ..Default::default()
         }
     }
 
@@ -578,12 +1151,14 @@ pub(crate) mod tests {
             label: format!("Geração de quadros {i}"),
             value: "qualidade".into(),
             choosing: i == at,
+            steps: true,
             about: "Quadros criados entre os do jogo: 2x, 3x ou 4x. Precisa do DLSS ou do FSR ligado.".into(),
             status: "DLSS funcionando.".into(),
             seal: "na hora".into(),
             tone: Tone::Now,
             header: false,
             mark: None,
+            ..Default::default()
         };
         Screen {
             title: "Ajustes no jogo".into(),
@@ -608,6 +1183,10 @@ pub(crate) mod tests {
             at,
             note: Some(("Reiniciar agora? F12 ou △ de novo confirma.".into(), Tone::Later)),
             hints: "↑↓ mover    ←→ mudar    F12 ou △ reiniciar    Esc ou ○ fechar".into(),
+            dropdown: None,
+            ui_scale: 1.0,
+            ui_opacity: 1.0,
+            ..Default::default()
         }
     }
 
@@ -623,6 +1202,7 @@ pub(crate) mod tests {
             tone,
             header: false,
             mark: None,
+            ..Default::default()
         };
         let ready = "Pronto.";
         let mut s = screen(0, 1);
@@ -671,6 +1251,7 @@ pub(crate) mod tests {
             tone: Tone::Now,
             header: false,
             mark,
+            ..Default::default()
         };
         let mut s = screen(0, 0);
         s.title = "Ajustes no jogo".into();
@@ -725,6 +1306,7 @@ pub(crate) mod tests {
             tone: Tone::Now,
             header: false,
             mark,
+            ..Default::default()
         };
         s.tab = 4;
         s.lines = vec![
@@ -741,6 +1323,40 @@ pub(crate) mod tests {
         ];
         s.at = 0;
         s
+    }
+
+    /// Contract C13: every picture of the kit in its place once, by its
+    /// folder and its name without the size.
+    #[test]
+    fn every_pic_is_in_its_place_once() {
+        let mut seen = std::collections::HashSet::new();
+        for (at, pic) in Pic::ALL.into_iter().enumerate() {
+            assert_eq!(pic as usize, at, "{pic:?}");
+            let (folder, name) = pic.file();
+            assert!(["", "selos", "botoes"].contains(&folder), "{pic:?}");
+            assert!(!name.is_empty() && !name.ends_with("-32") && !name.ends_with("-64") && !name.contains('.'), "{pic:?}");
+            assert!(seen.insert((folder, name)), "{pic:?} twice");
+        }
+        // (Codex's second F10 delivery: the extreme groups.)
+        assert_eq!(Pic::GrupoPersonagem.file(), ("", "grupo-personagem"));
+        assert_eq!(Pic::GrupoJanela.file(), ("", "grupo-janela"));
+        assert_eq!(Pic::PsBotaoPs.file(), ("botoes", "ps-botao-ps"));
+    }
+
+    /// Contract C13: the new fields' defaults are the menu as before.
+    #[test]
+    fn c13_defaults_change_nothing() {
+        let (s, c) = (Screen::default(), Compact::default());
+        assert_eq!((s.ui_scale, s.ui_opacity, c.scale, c.opacity), (1.0, 1.0, 1.0, 1.0));
+        assert!(s.hover.is_none() && s.pressed.is_none() && s.hint_parts.is_empty() && !s.calm && s.dropdown.is_none());
+        assert!(c.hover.is_none() && c.pressed.is_none() && c.footer_parts.is_empty() && c.dropdown.is_none() && !c.calm);
+        assert_eq!(c.place, Place::Side);
+        let (l, cl) = (Line::default(), CompactLine::default());
+        assert!(l.lead.is_none() && l.badges.is_empty() && !l.at_first && !l.at_last && l.tone == Tone::Text);
+        assert!(cl.lead.is_none() && cl.badges.is_empty() && !cl.at_first && !cl.at_last);
+        assert!(Dropdown::default().prefix.is_empty());
+        battery_notice(0, BatteryNotice::Low(25));
+        battery_notice(1, BatteryNotice::Empty);
     }
 
     #[test]

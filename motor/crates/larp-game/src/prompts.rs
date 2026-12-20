@@ -31,6 +31,11 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
+#[cfg(test)]
+mod render_check;
+#[cfg(test)]
+mod svg;
+mod teclas;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,40 +181,225 @@ pub(crate) struct Glyph {
     pub(crate) advance_ems: f64,
 }
 
+/// A key or mouse control drawn from the designer's kit instead of lettered:
+/// the kit's `teclas\tecla-*.svg` (Codex's F10 deliveries 1 and 2), embedded
+/// as outlines by [`teclas::tecla`] (`prompts/TECLAS-LEIA.md`). Esc, Ctrl and
+/// Alt are the delivery 2 `-evenodd` drawings, whose letters keep their holes
+/// with one fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Tecla {
+    Esc,
+    Ctrl,
+    Alt,
+    Shift,
+    Tab,
+    CapsLock,
+    Enter,
+    Backspace,
+    Espaco,
+    Del,
+    PgUp,
+    PgDn,
+    SetaCima,
+    SetaBaixo,
+    SetaEsq,
+    SetaDir,
+    #[cfg_attr(not(test), allow(dead_code, reason = "no key names it; the wheel and the pointer are not keys"))]
+    Mouse,
+    MouseEsq,
+    MouseDir,
+    MouseMeio,
+    Mouse4,
+    Mouse5,
+    #[cfg_attr(not(test), allow(dead_code, reason = "no key names it; the wheel and the pointer are not keys"))]
+    MouseRodaCima,
+    #[cfg_attr(not(test), allow(dead_code, reason = "no key names it; the wheel and the pointer are not keys"))]
+    MouseRodaBaixo,
+    #[cfg_attr(not(test), allow(dead_code, reason = "no key names it; the wheel and the pointer are not keys"))]
+    MouseMover,
+}
+
+impl Tecla {
+    #[cfg_attr(not(test), allow(dead_code, reason = "the table's tests walk every drawing"))]
+    pub(crate) const ALL: [Self; 25] = [
+        Self::Esc,
+        Self::Ctrl,
+        Self::Alt,
+        Self::Shift,
+        Self::Tab,
+        Self::CapsLock,
+        Self::Enter,
+        Self::Backspace,
+        Self::Espaco,
+        Self::Del,
+        Self::PgUp,
+        Self::PgDn,
+        Self::SetaCima,
+        Self::SetaBaixo,
+        Self::SetaEsq,
+        Self::SetaDir,
+        Self::Mouse,
+        Self::MouseEsq,
+        Self::MouseDir,
+        Self::MouseMeio,
+        Self::Mouse4,
+        Self::Mouse5,
+        Self::MouseRodaCima,
+        Self::MouseRodaBaixo,
+        Self::MouseMover,
+    ];
+
+    /// The kit's drawing, `teclas\<name>.svg`, and its width in its own
+    /// units; every drawing is 64 units high.
+    pub(crate) const fn file(self) -> (&'static str, u8) {
+        match self {
+            Self::Esc => ("tecla-esc-evenodd", 128),
+            Self::Ctrl => ("tecla-ctrl-evenodd", 128),
+            Self::Alt => ("tecla-alt-evenodd", 128),
+            Self::Shift => ("tecla-shift", 128),
+            Self::Tab => ("tecla-tab", 128),
+            Self::CapsLock => ("tecla-capslock", 128),
+            Self::Enter => ("tecla-enter", 128),
+            Self::Backspace => ("tecla-backspace", 128),
+            Self::Espaco => ("tecla-espaco", 128),
+            Self::Del => ("tecla-del", 128),
+            Self::PgUp => ("tecla-pgup", 128),
+            Self::PgDn => ("tecla-pgdn", 128),
+            Self::SetaCima => ("tecla-seta-cima", 64),
+            Self::SetaBaixo => ("tecla-seta-baixo", 64),
+            Self::SetaEsq => ("tecla-seta-esq", 64),
+            Self::SetaDir => ("tecla-seta-dir", 64),
+            Self::Mouse => ("tecla-mouse", 64),
+            Self::MouseEsq => ("tecla-mouse-esq", 64),
+            Self::MouseDir => ("tecla-mouse-dir", 64),
+            Self::MouseMeio => ("tecla-mouse-meio", 64),
+            Self::Mouse4 => ("tecla-mouse-4", 64),
+            Self::Mouse5 => ("tecla-mouse-5", 64),
+            Self::MouseRodaCima => ("tecla-mouse-roda-cima", 64),
+            Self::MouseRodaBaixo => ("tecla-mouse-roda-baixo", 64),
+            Self::MouseMover => ("tecla-mouse-mover", 64),
+        }
+    }
+
+    /// Its lettering, for a cap that letters every key because one of them
+    /// has no drawing (as the caps were lettered before the drawings).
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::Esc => "Esc",
+            Self::Ctrl => "Ctrl",
+            Self::Alt => "Alt",
+            Self::Shift => "Shift",
+            Self::Tab => "Tab",
+            Self::CapsLock => "Caps",
+            Self::Enter => "\u{21B5}",
+            Self::Backspace => "\u{232B}",
+            Self::Espaco => "Space",
+            Self::Del => "Del",
+            Self::PgUp => "PgUp",
+            Self::PgDn => "PgDn",
+            Self::SetaCima => "\u{2191}",
+            Self::SetaBaixo => "\u{2193}",
+            Self::SetaEsq => "\u{2190}",
+            Self::SetaDir => "\u{2192}",
+            Self::Mouse | Self::MouseMover => "Mouse",
+            Self::MouseEsq => "LMB",
+            Self::MouseDir => "RMB",
+            Self::MouseMeio => "MMB",
+            Self::Mouse4 => "M4",
+            Self::Mouse5 => "M5",
+            Self::MouseRodaCima => "MW\u{2191}",
+            Self::MouseRodaBaixo => "MW\u{2193}",
+        }
+    }
+}
+
+/// One edge of an embedded drawing's contour, in the drawing's units, y down,
+/// from where the previous edge ended: a contour starts where its last edge
+/// ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Seg {
+    Line([f32; 2]),
+    /// A quadratic curve: its control, then its end.
+    Quad([f32; 2], [f32; 2]),
+}
+
+/// The contour `segs` make, every point moved by `place`.
+fn contour_of<P: Copy>(segs: &[Seg], place: impl Fn([f32; 2]) -> P) -> Contour<P> {
+    let end = |seg: &Seg| match *seg {
+        Seg::Line(to) | Seg::Quad(_, to) => to,
+    };
+    Contour {
+        start: place(segs.last().map_or([0.0; 2], end)),
+        edges: segs
+            .iter()
+            .map(|seg| match *seg {
+                Seg::Line(to) => Edge::Line(place(to)),
+                Seg::Quad(control, to) => Edge::Curve {
+                    control: place(control),
+                    to: place(to),
+                },
+            })
+            .collect(),
+    }
+}
+
+/// What a key cap shows for one key: lettering, or one of the kit's drawings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyArt {
+    Text(&'static str),
+    Art(Tecla),
+}
+
+impl KeyArt {
+    /// Its lettering; a drawing's is the one it had before the drawings.
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::Text(text) => text,
+            Self::Art(tecla) => tecla.text(),
+        }
+    }
+}
+
 /// What a key cap shows for a virtual key; `None` for a key without one.
 /// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
 /// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
-/// pad binds none of them.
-fn key_label(virtual_key: u8) -> Option<&'static str> {
+/// pad binds none of them. Letters and digits are lettered, every other key
+/// is the kit's drawing.
+fn key_label(virtual_key: u8) -> Option<KeyArt> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
+    use KeyArt::{Art, Text};
     Some(match virtual_key {
-        0x01 => "LMB",
-        0x02 => "RMB",
-        0x04 => "MMB",
-        0x05 => "M4",
-        0x06 => "M5",
-        VK_BACK => "\u{232B}",
-        VK_TAB => "Tab",
-        VK_RETURN => "\u{21B5}",
-        0x10 | 0xA0 | 0xA1 => "Shift",
-        0x11 | 0xA2 | 0xA3 => "Ctrl",
-        0x12 | 0xA4 | 0xA5 => "Alt",
-        VK_ESCAPE => "Esc",
-        0x20 => "Space",
-        VK_LEFT => "\u{2190}",
-        VK_UP => "\u{2191}",
-        VK_RIGHT => "\u{2192}",
-        VK_DOWN => "\u{2193}",
+        0x01 => Art(Tecla::MouseEsq),
+        0x02 => Art(Tecla::MouseDir),
+        0x04 => Art(Tecla::MouseMeio),
+        0x05 => Art(Tecla::Mouse4),
+        0x06 => Art(Tecla::Mouse5),
+        VK_BACK => Art(Tecla::Backspace),
+        VK_TAB => Art(Tecla::Tab),
+        VK_RETURN => Art(Tecla::Enter),
+        0x10 | 0xA0 | 0xA1 => Art(Tecla::Shift),
+        0x11 | 0xA2 | 0xA3 => Art(Tecla::Ctrl),
+        0x12 | 0xA4 | 0xA5 => Art(Tecla::Alt),
+        0x14 => Art(Tecla::CapsLock),
+        VK_ESCAPE => Art(Tecla::Esc),
+        0x20 => Art(Tecla::Espaco),
+        0x21 => Art(Tecla::PgUp),
+        0x22 => Art(Tecla::PgDn),
+        0x2E => Art(Tecla::Del),
+        VK_LEFT => Art(Tecla::SetaEsq),
+        VK_UP => Art(Tecla::SetaCima),
+        VK_RIGHT => Art(Tecla::SetaDir),
+        VK_DOWN => Art(Tecla::SetaBaixo),
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
-            DIGITS.get(at..=at)?
+            Text(DIGITS.get(at..=at)?)
         }
         b'A'..=b'Z' => {
             // As the player's keyboard prints it ([`use_printed_letters`]).
             let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
             let at = usize::from(letter.wrapping_sub(b'A'));
-            LETTERS.get(at..=at)?
+            Text(LETTERS.get(at..=at)?)
         }
         _ => return None,
     })
@@ -239,7 +429,28 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
-fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
+/// Contract C9 (F10 input plan, 16/12; M-K8): the prompts' style the F10
+/// menu chose, over `LARP_PROMPTS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StyleChoice {
+    /// As `LARP_PROMPTS` and the device in use say (as before).
+    #[default]
+    Auto,
+    Xbox,
+    PlayStation,
+    Keyboard,
+}
+
+/// The [`StyleChoice`] set last, as its `u8`. Kept, read by nothing yet:
+/// P1 has the hook follow it.
+static STYLE_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Contract C9: the prompts' style, set live.
+pub fn set_style(choice: StyleChoice) {
+    STYLE_CHOICE.store(choice as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn input_labels(controls: &[PadControl]) -> Option<Vec<KeyArt>> {
     labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
 
@@ -248,7 +459,7 @@ fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
-) -> Option<Vec<&'static str>> {
+) -> Option<Vec<KeyArt>> {
     controls
         .iter()
         .map(|&control| match bound {
@@ -283,6 +494,105 @@ fn cap() -> Contour {
             Edge::Line(point(low, near)),
             corner(low, low, near, low),
         ],
+    }
+}
+
+/// The gap between two of the kit's drawings on one cap, in their units.
+const ART_GAP: f64 = 8.0;
+/// The height of every drawing of the kit, and the width of the widest, in
+/// their units.
+const ART_HEIGHT: f64 = 64.0;
+const ART_WIDEST: f64 = 128.0;
+
+/// The rows the kit's drawings of `keys` are set in: one, or two of two for
+/// four keys, as [`label`] sets letters.
+fn art_rows(keys: &[Tecla]) -> Vec<&[Tecla]> {
+    if keys.len() == 4 {
+        keys.chunks(2).collect()
+    } else {
+        vec![keys]
+    }
+}
+
+/// A row's width in the drawings' units: each drawing's own, and the gaps.
+fn art_row_width(row: &[Tecla]) -> f64 {
+    let gaps = row.len().saturating_sub(1) as f64;
+    row.iter().map(|key| f64::from(key.file().1)).sum::<f64>() + ART_GAP * gaps
+}
+
+/// Twips per unit of the kit's drawings for `keys`. One key: the widest
+/// drawing's width across the label's room, the same for every key, so the
+/// wide keys come out the same height and none is squeezed (the whole
+/// drawing counts, not its ink). More keys: smaller, to fit them all.
+fn art_scale(keys: &[Tecla]) -> f64 {
+    let rows = art_rows(keys);
+    let width = rows.iter().map(|row| art_row_width(row)).fold(0.0, f64::max);
+    let count = rows.len() as f64;
+    let height = ART_HEIGHT * count + ART_GAP * (count - 1.0);
+    let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
+    (room / ART_WIDEST).min(room / width).min(room / height)
+}
+
+/// The kit's drawings of `keys` placed in the cell at [`art_scale`], each
+/// whole drawing centred in its row and the rows in the cell. `None` for no
+/// keys.
+fn art_label(keys: &[Tecla]) -> Option<Vec<Contour>> {
+    if keys.is_empty() {
+        return None;
+    }
+    let scale = art_scale(keys);
+    let rows = art_rows(keys);
+    let count = rows.len() as f64;
+    let middle = f64::from(CELL_TWIPS) / 2.0;
+    let mut top = middle - (ART_HEIGHT * count + ART_GAP * (count - 1.0)) * scale / 2.0;
+    let mut contours = Vec::new();
+    for row in rows {
+        let mut left = middle - art_row_width(row) * scale / 2.0;
+        for &key in row {
+            // Inside the cell by construction, so the conversion keeps the
+            // value.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a position inside one icon cell"
+            )]
+            let twips = |[x, y]: [f32; 2]| Point {
+                x: (left + f64::from(x) * scale).round() as i32,
+                y: (top + f64::from(y) * scale).round() as i32,
+            };
+            contours.extend(teclas::tecla(key).iter().map(|segs| contour_of(segs, twips)));
+            left += (f64::from(key.file().1) + ART_GAP) * scale;
+        }
+        top += (ART_HEIGHT + ART_GAP) * scale;
+    }
+    Some(contours)
+}
+
+/// The keys of `keys` that letters only can show: none when every key has a
+/// drawing, else every key, a drawing's by its old lettering (one cap does
+/// not mix drawings and letters).
+fn lettered(keys: &[KeyArt]) -> Vec<&'static str> {
+    if keys.iter().all(|key| matches!(key, KeyArt::Art(_))) {
+        Vec::new()
+    } else {
+        keys.iter().map(|key| key.text()).collect()
+    }
+}
+
+/// The label of a cap for `keys`: the kit's drawings when every key has
+/// one ([`art_label`]), else lettering from `glyphs` ([`label`]).
+fn cap_label(keys: &[KeyArt], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
+    let letters = lettered(keys);
+    if letters.is_empty() {
+        let drawings: Vec<Tecla> = keys
+            .iter()
+            .filter_map(|key| match *key {
+                KeyArt::Art(tecla) => Some(tecla),
+                KeyArt::Text(_) => None,
+            })
+            .collect();
+        art_label(&drawings)
+    } else {
+        label(&letters, glyphs)
     }
 }
 
@@ -483,8 +793,8 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
+/// `movie` with each known icon drawn as a key cap, labelled with the kit's
+/// drawings ([`Tecla`]) or `glyph`'s outlines.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
@@ -500,7 +810,7 @@ pub(crate) fn key_caps(
     for character in icons
         .iter()
         .filter_map(|&(number, _)| input_labels(controls(number)?))
-        .flatten()
+        .flat_map(|keys| lettered(&keys))
         .flat_map(str::chars)
     {
         if asked.insert(character)
@@ -519,7 +829,8 @@ pub(crate) fn key_caps(
         let Some(keys) = controls(*number).and_then(input_labels) else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
+        let Some(label) =
+            cap_label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
         else {
             continue;
         };
@@ -933,14 +1244,17 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{
+        CELL_TWIPS, Glyph, ICONS, KeyArt, Refusal, Tecla, art_label, art_scale, cap_label, controls,
+        icon_number, input_labels, key_caps, key_label, label,
+    };
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
-        assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(input_labels(&move_right_stick), Some(vec![KeyArt::Text("I"), KeyArt::Text("J")]));
+        assert_eq!(input_labels(&[C::RightStick]), Some(vec![KeyArt::Text("H")]));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -1101,10 +1415,14 @@ mod tests {
 
     #[test]
     fn a_movie_where_no_icon_can_be_drawn_is_left_alone() {
-        assert_eq!(
-            key_caps(&icon_movie(&known_icons()), &|_| None),
-            Err(Refusal::NothingDrawn)
-        );
+        // No glyphs, and the icons the kit's drawings could label (arrows,
+        // Enter, Backspace, Esc, Tab) share their back shapes with a sprite.
+        let mut parts = parts(&known_icons());
+        let numbers = [4u16, 5, 6, 7, 8, 9, 10, 11, 30, 31, 38, 39];
+        let shared = (1..).zip(numbers).map(|(depth, number)| place(depth, 100 * number));
+        parts.sprites.push((100, shared.collect()));
+
+        assert_eq!(key_caps(&parts.movie(), &|_| None), Err(Refusal::NothingDrawn));
     }
 
     #[test]
@@ -1228,39 +1546,24 @@ mod tests {
 
     #[test]
     fn an_icon_whose_key_has_no_glyph_keeps_its_picture() {
-        let no_arrows = |character: char| {
-            if ('\u{2190}'..='\u{2193}').contains(&character) {
-                None
-            } else {
-                square(character)
-            }
-        };
+        let no_w = |character: char| if character == 'W' { None } else { square(character) };
 
-        let redrawn = key_caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
+        let redrawn = key_caps(&icon_movie(&known_icons()), &no_w).unwrap();
 
-        // Icons 4 to 11 are the direction pad's, on the arrow keys.
-        redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)));
+        // W is the left stick's up: icons 12, 17, 18, 20 and 58 letter it.
+        redrawn_only(&redrawn, |id| ![12, 17, 18, 20, 58].contains(&(id / 100)));
     }
 
     #[test]
-    fn the_enter_key_labels_the_a_button_and_backspace_the_b_button() {
-        let only = |wanted: char| {
-            move |character: char| {
-                if character == wanted {
-                    square(character)
-                } else {
-                    None
-                }
-            }
-        };
+    fn keys_with_a_drawing_need_no_glyph() {
+        let redrawn = key_caps(&icon_movie(&known_icons()), &|_| None).unwrap();
 
-        let enter = key_caps(&icon_movie(&known_icons()), &only('\u{21B5}')).unwrap();
-        let backspace = key_caps(&icon_movie(&known_icons()), &only('\u{232B}')).unwrap();
-
-        redrawn_only(&enter, |id| id / 100 == 30);
-        redrawn_only(&backspace, |id| id / 100 == 31);
-        assert_eq!(key_label(VK_RETURN), Some("\u{21B5}"));
-        assert_eq!(key_label(VK_BACK), Some("\u{232B}"));
+        // The arrows (4 to 11), Enter (30), Backspace (31), Esc (38) and Tab
+        // (39) are the kit's drawings; every other icon is lettered.
+        let drawn = |number: u16| (4..=11).contains(&number) || [30, 31, 38, 39].contains(&number);
+        redrawn_only(&redrawn, |id| drawn(id / 100));
+        assert_eq!(key_label(VK_RETURN), Some(KeyArt::Art(Tecla::Enter)));
+        assert_eq!(key_label(VK_BACK), Some(KeyArt::Art(Tecla::Backspace)));
         assert_eq!(controls(30), Some(&[PadControl::A][..]));
         assert_eq!(controls(31), Some(&[PadControl::B][..]));
     }
@@ -1275,8 +1578,9 @@ mod tests {
 
         key_caps(&icon_movie(&known_icons()), &counting).unwrap();
 
-        // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
-        assert_eq!(asked.get(), 27);
+        // The stand-in pad's 16 letters; arrows, Esc, Tab, Enter and
+        // Backspace are drawings.
+        assert_eq!(asked.get(), 16);
     }
 
     #[test]
@@ -1284,9 +1588,64 @@ mod tests {
         for control in ICONS.iter().flat_map(|(_, controls)| controls.iter()) {
             assert!(key_label(fallback_key(*control)).is_some(), "{control:?}");
         }
-        assert_eq!(key_label(0x1B), Some("Esc"));
-        assert_eq!(key_label(b'Q'), Some("Q"));
+        assert_eq!(key_label(0x1B), Some(KeyArt::Art(Tecla::Esc)));
+        assert_eq!(key_label(b'Q'), Some(KeyArt::Text("Q")));
         assert_eq!(key_label(0x70), None);
+    }
+
+    #[test]
+    fn capslock_tem_rotulo() {
+        assert_eq!(key_label(0x14), Some(KeyArt::Art(Tecla::CapsLock)));
+        // And the F10 footer's keys of the kit's delivery 2.
+        assert_eq!(key_label(0x2E), Some(KeyArt::Art(Tecla::Del)));
+        assert_eq!(key_label(0x21), Some(KeyArt::Art(Tecla::PgUp)));
+        assert_eq!(key_label(0x22), Some(KeyArt::Art(Tecla::PgDn)));
+    }
+
+    #[test]
+    fn ctrl_alt_and_esc_are_the_evenodd_drawings() {
+        for (key, tecla, file) in [
+            (0x11, Tecla::Ctrl, "tecla-ctrl-evenodd"),
+            (0xA5, Tecla::Alt, "tecla-alt-evenodd"),
+            (0x1B, Tecla::Esc, "tecla-esc-evenodd"),
+        ] {
+            assert_eq!(key_label(key), Some(KeyArt::Art(tecla)));
+            assert_eq!(tecla.file(), (file, 128));
+        }
+    }
+
+    #[test]
+    fn toda_tecla_cabe_na_celula() {
+        let margin = CELL_TWIPS / 8;
+        let fits = |keys: &[Tecla]| {
+            let contours = art_label(keys).unwrap();
+            assert!(!contours.is_empty(), "{keys:?}");
+            assert!(
+                contours.iter().flat_map(Contour::points).all(|p| {
+                    (margin..=CELL_TWIPS - margin).contains(&p.x) && (margin..=CELL_TWIPS - margin).contains(&p.y)
+                }),
+                "{keys:?}"
+            );
+        };
+        for tecla in Tecla::ALL {
+            fits(&[tecla]);
+        }
+        fits(&[Tecla::SetaCima, Tecla::SetaBaixo, Tecla::SetaEsq, Tecla::SetaDir]);
+        fits(&[Tecla::Espaco, Tecla::Enter]);
+        // Alone, every drawing at one size: the widest across the room, so
+        // a wide key is 390 twips high.
+        let room = f64::from(CELL_TWIPS - 2 * super::LABEL_MARGIN_TWIPS);
+        assert!(Tecla::ALL.iter().all(|&tecla| art_scale(&[tecla]) == room / 128.0));
+    }
+
+    #[test]
+    fn a_cap_mixing_a_drawing_and_letters_letters_both() {
+        let keys = [KeyArt::Art(Tecla::Espaco), KeyArt::Text("5")];
+        assert_eq!(
+            cap_label(&keys, &squares("Space5")),
+            label(&["Space", "5"], &squares("Space5"))
+        );
+        assert_eq!(cap_label(&[KeyArt::Art(Tecla::Tab)], &HashMap::new()), art_label(&[Tecla::Tab]));
     }
 
     #[test]
@@ -1298,13 +1657,16 @@ mod tests {
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec![KeyArt::Art(Tecla::Shift)]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec![KeyArt::Art(Tecla::MouseEsq)]));
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::X, PadControl::Y]),
+            Some(vec![KeyArt::Art(Tecla::Espaco), KeyArt::Text("5")])
+        );
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.
-        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec![KeyArt::Art(Tecla::Enter)]));
     }
 
     fn line(x: i32, y: i32) -> Edge {

@@ -4405,6 +4405,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let _cs = crate::cpustages::scope(crate::cpustages::Stage::DPrepare);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -4445,6 +4446,7 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        let _cs = crate::cpustages::scope(crate::cpustages::Stage::DInput);
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -4525,6 +4527,7 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
+        let _cs = crate::cpustages::scope(crate::cpustages::Stage::DTargetsUsed);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
@@ -4591,6 +4594,8 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _cs = crate::cpustages::scope(crate::cpustages::Stage::DBind);
+        let cs_mark = crate::cpustages::scope(crate::cpustages::Stage::DMark);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -4605,6 +4610,8 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        drop(cs_mark);
+        let cs_root = crate::cpustages::scope(crate::cpustages::Stage::DRoot);
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -4662,6 +4669,7 @@ impl State {
                 list.keep(&p.root);
             }
         }
+        drop(cs_root);
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -4701,6 +4709,7 @@ impl State {
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
+            let cs_tables = crate::cpustages::scope(crate::cpustages::Stage::DTables);
             let list_view = if plan.lists {
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
@@ -4718,6 +4727,7 @@ impl State {
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
+            drop(cs_tables);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
@@ -4732,6 +4742,7 @@ impl State {
             // copied back into title memory afterwards.
             let writes = t.stores;
             // Title memory by address: what the shader finds it by.
+            let cs_memory = crate::cpustages::scope(crate::cpustages::Stage::DMemory);
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
@@ -4745,7 +4756,9 @@ impl State {
             } else {
                 None
             };
+            drop(cs_memory);
             if let Some((param, dwords)) = stage.user_data {
+                let _cs = crate::cpustages::scope(crate::cpustages::Stage::DUserData);
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
@@ -4800,6 +4813,7 @@ impl State {
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
+            let cs_views = crate::cpustages::scope(crate::cpustages::Stage::DRootViews);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
@@ -4896,6 +4910,8 @@ impl State {
             // the view's bytes bound as a root CBV of their own, as a
             // root view's are above. A table the title did not set, or
             // a view that is not a constant view, reads zeros.
+            drop(cs_views);
+            let cs_promoted = crate::cpustages::scope(crate::cpustages::Stage::DPromoted);
             for &(table, dword, param, reach) in &stage.promoted_cbvs {
                 let view = match self.roots_ref(compute).get(usize::from(table)) {
                     Some(&Root::Table(base)) => {
@@ -4921,6 +4937,8 @@ impl State {
                 // process.
                 unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
             }
+            drop(cs_promoted);
+            let _cs_uav = crate::cpustages::scope(crate::cpustages::Stage::DRootUav);
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -5713,7 +5731,10 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                let _cs = crate::cpustages::scope(crate::cpustages::Stage::DHostCall);
+                unsafe { list.list.Dispatch(x, y, z) }
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -6739,7 +6760,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list with everything set.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            {
+                let _cs = crate::cpustages::scope(crate::cpustages::Stage::DHostCall);
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8330,7 +8354,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
+            let cs_notes = crate::cpustages::scope(crate::cpustages::Stage::DNotes);
+            #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("draw"));
+            #[cfg(not(feature = "diagnostics"))]
+            drop(cs_notes);
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -8339,10 +8367,13 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            {
+                let _cs = crate::cpustages::scope(crate::cpustages::Stage::DHostCall);
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8364,6 +8395,7 @@ impl State {
     /// the host pipeline's depth, stencil and blend state and the targets
     /// it drew into (diagnostics).
     pub(crate) fn queried(&self, list: &HostList, ran: bool) {
+        let _cs = crate::cpustages::scope(crate::cpustages::Stage::DNotes);
         if !list.queries().open() {
             return;
         }
@@ -8503,7 +8535,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
+            let cs_notes = crate::cpustages::scope(crate::cpustages::Stage::DNotes);
+            #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("indexed"));
+            #[cfg(not(feature = "diagnostics"))]
+            drop(cs_notes);
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -8513,10 +8549,13 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            {
+                let _cs = crate::cpustages::scope(crate::cpustages::Stage::DHostCall);
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

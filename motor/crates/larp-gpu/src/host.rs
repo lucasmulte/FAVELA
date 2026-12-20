@@ -9189,8 +9189,10 @@ impl Host {
     /// `LARP_INLINE_COPY_KB`, else `copy_send_refs`) with batched retirement.
     fn small_and_heap_send(&self, number: u64, allow_inline: bool) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
+        let _cs = crate::cpustages::scope(crate::cpustages::Stage::SBatch);
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
+            let _cs = crate::cpustages::scope(crate::cpustages::Stage::SOwned);
             crate::shadow::owned_sends(number)
         } else {
             Vec::new()
@@ -9199,6 +9201,7 @@ impl Host {
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
         let heap = if crate::heapfeed::queued() {
+            let _cs = crate::cpustages::scope(crate::cpustages::Stage::SHeapFeed);
             crate::heapfeed::take_for_send(number)
         } else {
             None
@@ -9299,12 +9302,14 @@ impl Host {
                 }
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+                let _cs = crate::cpustages::scope(crate::cpustages::Stage::SRetire);
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
         if owned.is_empty() {
             return;
         }
+        let _cs_readback = crate::cpustages::scope(crate::cpustages::Stage::SReadback);
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -9655,7 +9660,10 @@ impl Host {
             self.copies_behind_tiles();
         }
         let opt = crate::perf_flags::opt_copy_batch();
-        let mut runs = copy_runs(copies);
+        let mut runs = {
+            let _cs = crate::cpustages::scope(crate::cpustages::Stage::SRuns);
+            copy_runs(copies)
+        };
         if runs.is_empty() {
             return;
         }
@@ -9732,8 +9740,10 @@ impl Host {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
+                            let _cs = crate::cpustages::scope(crate::cpustages::Stage::SRecord);
                             emit_run(&list, run, &mut local);
                         }
+                        let _cs = crate::cpustages::scope(crate::cpustages::Stage::SExecute);
                         list.Close()?;
                         crate::submitzones::queue_call!(Execute, self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]));
                         Ok(())
@@ -9765,7 +9775,11 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, run, &mut local);
+                    {
+                        let _cs = crate::cpustages::scope(crate::cpustages::Stage::SRecord);
+                        emit_run(&list, run, &mut local);
+                    }
+                    let _cs = crate::cpustages::scope(crate::cpustages::Stage::SExecute);
                     list.Close()?;
                     crate::submitzones::queue_call!(Execute, self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]));
                     Ok(())
@@ -12733,12 +12747,19 @@ impl Host {
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
-        self.signal_copies();
+        {
+            let _cs = crate::cpustages::scope(crate::cpustages::Stage::SSignal);
+            self.signal_copies();
+        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
-        crate::sparse::send(self);
+        {
+            let _cs = crate::cpustages::scope(crate::cpustages::Stage::SSparse);
+            crate::sparse::send(self);
+        }
         if !inline_copies.is_empty() {
+            let _cs = crate::cpustages::scope(crate::cpustages::Stage::SInline);
             self.flush_inline_copies(this_submission, &inline_copies);
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
@@ -16962,6 +16983,9 @@ impl Meter {
             }
             if !queue_calls.is_empty() {
                 tracing::info!("{queue_calls}");
+            }
+            for line in crate::cpustages::line(frames) {
+                tracing::info!("{line}");
             }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \

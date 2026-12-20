@@ -74,7 +74,7 @@
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 mod bt;
@@ -280,6 +280,127 @@ pub(super) fn haptics_on() -> bool {
 /// Whether anything here was asked for: without it the mixer is not hooked.
 pub fn wanted() -> bool {
     wants(config(), bt::bt_config())
+}
+
+/// Contract C9 (F10 input plan, 16/12; M-S1, M-S3): the pad's speaker set
+/// live by the F10 menu. Each is kept here, read by nothing yet: P2 moves
+/// the variables' configuration onto these.
+pub mod live {
+    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+    /// What the pad's speaker plays.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum Speaker {
+        #[default]
+        Off,
+        /// The phone's calls.
+        Calls,
+        /// The calls and the police radio.
+        CallsRadio,
+    }
+
+    /// Where a call is heard.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum CallMode {
+        /// In the pad and in the headphones or the TV (as before).
+        #[default]
+        Copy,
+        /// In the pad alone.
+        OnlyPad,
+    }
+
+    static SPEAKER: AtomicU8 = AtomicU8::new(0);
+    static CALL_MODE: AtomicU8 = AtomicU8::new(0);
+    static VOLUME: AtomicU8 = AtomicU8::new(100);
+    /// The gain in dB, as `f32` bits.
+    static GAIN_DB: AtomicU32 = AtomicU32::new(0);
+
+    pub fn set_speaker(speaker: Speaker) {
+        SPEAKER.store(speaker as u8, Ordering::Relaxed);
+    }
+
+    pub fn set_call_mode(mode: CallMode) {
+        CALL_MODE.store(mode as u8, Ordering::Relaxed);
+    }
+
+    /// The speaker's volume, in percent (0 is silent).
+    pub fn set_volume(pct: u8) {
+        VOLUME.store(pct, Ordering::Relaxed);
+    }
+
+    pub fn set_gain_db(db: f32) {
+        GAIN_DB.store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    /// C13 (F10 art, B5): what the speaker plays, as last set.
+    pub fn speaker() -> Speaker {
+        match SPEAKER.load(Ordering::Relaxed) {
+            1 => Speaker::Calls,
+            2 => Speaker::CallsRadio,
+            _ => Speaker::Off,
+        }
+    }
+
+    /// C13 (B5): the speaker's volume, in percent, as last set.
+    pub fn volume() -> u8 {
+        VOLUME.load(Ordering::Relaxed)
+    }
+}
+
+/// Contract C13 (F10 art, 17/12): what the pad's speaker does now, for its
+/// picture on the Controle tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeakerNow {
+    #[default]
+    Off,
+    Playing,
+    Muted,
+    /// Headphones in the pad: they play instead.
+    Headset,
+}
+
+/// C13 (B5): the speaker sounded this recently: it is playing.
+const PLAYING_WITHIN_MS: u64 = 300;
+
+/// C13 (B5): when frames last went to the pad's speaker (ms of
+/// [`super::chord::now_ms`], plus one: 0 is never), by USB or (final
+/// review, 17/12) by Bluetooth's Opus frames.
+static SPEAKER_WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Whether the speaker's last frames went by Bluetooth (its own volume,
+/// `LARP_DS_SPEAKER_VOLUME`, counts then).
+static SPEAKER_BY_BT: AtomicBool = AtomicBool::new(false);
+
+/// C13 (B5): frames went to the pad's speaker now, by Bluetooth (`bt`) or USB.
+fn speaker_sounded(bt: bool) {
+    SPEAKER_BY_BT.store(bt, Ordering::Relaxed);
+    SPEAKER_WRITTEN.store(super::chord::now_ms() + 1, Ordering::Relaxed);
+}
+
+/// Contract C13: what the pad's speaker does now: playing when it is on
+/// (`LARP_DS_SPEAKER`, Bluetooth's, or the menu's choice) and sounded in
+/// the last 300 ms; muted when it is on at volume 0 (the menu's, and over
+/// Bluetooth `LARP_DS_SPEAKER_VOLUME` too) or off; the headset is phase 2
+/// (never yet).
+pub fn speaker_now() -> SpeakerNow {
+    let (c, b) = (config(), bt::bt_config());
+    let on = capture_speaker(c, b) || live::speaker() != live::Speaker::Off;
+    let written = SPEAKER_WRITTEN.load(Ordering::Relaxed).checked_sub(1);
+    // (Bluetooth's volume where it sounded last, or where it is the only way on.)
+    let by_bt = b.speaker && (SPEAKER_BY_BT.load(Ordering::Relaxed) || !c.speaker);
+    let volume = if by_bt { live::volume().min(b.volume_percent()) } else { live::volume() };
+    speaker_state(on, volume, written.map(|at| super::chord::now_ms().saturating_sub(at)))
+}
+
+/// C13 (B5): [`speaker_now`] from whether the speaker is `on`, its
+/// `volume` and how long ago it last sounded (`None`: never).
+fn speaker_state(on: bool, volume: u8, since_ms: Option<u64>) -> SpeakerNow {
+    if !on || volume == 0 {
+        SpeakerNow::Muted
+    } else if since_ms.is_some_and(|ms| ms <= PLAYING_WITHIN_MS) {
+        SpeakerNow::Playing
+    } else {
+        SpeakerNow::Off
+    }
 }
 
 fn wants(c: &Config, b: &bt::BtConfig) -> bool {
@@ -529,6 +650,10 @@ fn player_take(r: &mut Rings, c: &Config, haptics: &mut [[f32; 2]], speaker: &mu
         r.speaker.clear();
         0
     };
+    if got_s > 0 {
+        // (C13: the F10 menu's speaker line shows it playing.)
+        speaker_sounded(false);
+    }
     (got_h, got_s)
 }
 
@@ -1212,6 +1337,17 @@ mod player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C13 (F10 art, B5): the speaker's picture on the Controle tab.
+    #[test]
+    fn alto_falante_tocando_mudo_ou_parado() {
+        assert_eq!(speaker_state(true, 80, Some(120)), SpeakerNow::Playing);
+        assert_eq!(speaker_state(true, 80, Some(300)), SpeakerNow::Playing);
+        assert_eq!(speaker_state(true, 80, Some(301)), SpeakerNow::Off, "quiet for a while");
+        assert_eq!(speaker_state(true, 80, None), SpeakerNow::Off, "never sounded");
+        assert_eq!(speaker_state(true, 0, Some(10)), SpeakerNow::Muted, "volume 0");
+        assert_eq!(speaker_state(false, 80, Some(10)), SpeakerNow::Muted, "the speaker off");
+    }
 
     #[test]
     fn haptics_joaat_of_names() {

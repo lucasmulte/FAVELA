@@ -198,6 +198,9 @@ api! {
 struct Optional {
     get_gamepad_path: Option<unsafe extern "C" fn(Gamepad) -> *const c_char>,
     get_gamepad_connection_state: Option<unsafe extern "C" fn(Gamepad) -> c_int>,
+    /// C13 (F10 art, B5): the pad's power and its USB product id.
+    get_gamepad_power_info: Option<unsafe extern "C" fn(Gamepad, *mut c_int) -> c_int>,
+    get_gamepad_product: Option<unsafe extern "C" fn(Gamepad) -> u16>,
 }
 
 impl Optional {
@@ -212,6 +215,21 @@ impl Optional {
     fn connection(&self, gamepad: Gamepad) -> c_int {
         // SAFETY: an open gamepad.
         self.get_gamepad_connection_state.map_or(0, |f| unsafe { f(gamepad) })
+    }
+
+    /// The pad's power ([`power_of`]); not known when SDL cannot say.
+    fn power(&self, gamepad: Gamepad) -> Power {
+        let Some(f) = self.get_gamepad_power_info else { return Power::Unknown };
+        let mut pct: c_int = -1;
+        // SAFETY: an open gamepad and room for the percent.
+        let state = unsafe { f(gamepad, &mut pct) };
+        power_of(state, pct)
+    }
+
+    /// The pad's USB product id, 0 when SDL cannot say.
+    fn product(&self, gamepad: Gamepad) -> u16 {
+        // SAFETY: an open gamepad.
+        self.get_gamepad_product.map_or(0, |f| unsafe { f(gamepad) })
     }
 }
 
@@ -254,6 +272,10 @@ impl Api {
                     c"SDL_GetGamepadConnectionState".as_ptr().cast(),
                 )
                 .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> c_int>(f)),
+                get_gamepad_power_info: GetProcAddress(module, c"SDL_GetGamepadPowerInfo".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad, *mut c_int) -> c_int>(f)),
+                get_gamepad_product: GetProcAddress(module, c"SDL_GetGamepadProduct".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> u16>(f)),
             }
         };
         Ok((api, optional, path))
@@ -399,6 +421,215 @@ static PLAYSTATION_LISTED: AtomicU32 = AtomicU32::new(0);
 /// (`super::playstation_pad_present`).
 pub(super) fn playstation_listed() -> bool {
     PLAYSTATION_LISTED.load(Ordering::Relaxed) != 0
+}
+
+/// Contract C9 (F10 input plan, 16/12; M-C3): a pad SDL has open, for the
+/// F10 menu's list of pads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PadInfo {
+    /// Its slot (0 to `PADS - 1`).
+    pub slot: usize,
+    pub name: String,
+    /// What it is ("DualSense", "Xbox", "Switch Pro", ...).
+    pub kind: String,
+    /// Over Bluetooth (else USB, or not known).
+    pub wireless: bool,
+    /// Its battery, in percent; `None`: wired or not known.
+    pub battery: Option<u8>,
+    /// Contract C13 (F10 art, 17/12): how it is powered, for its battery's
+    /// picture. By default from `battery` ([`PadInfo::new`]); P2/B tell
+    /// wired and charging apart where SDL says so.
+    pub power: Power,
+    /// Contract C13: its family, for its picture and the hints' buttons.
+    /// By default from `kind`.
+    pub family: PadFamily,
+}
+
+/// Contract C13: how a pad is powered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Power {
+    #[default]
+    Unknown,
+    /// On a cable, with no battery to tell.
+    Wired,
+    /// Charging, at this percent if known.
+    Charging(Option<u8>),
+    /// On its battery, at this percent.
+    Battery(u8),
+}
+
+/// Contract C13: a pad's family (its picture, its buttons' names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PadFamily {
+    Xbox,
+    DualSense,
+    DualSenseEdge,
+    DualShock4,
+    SwitchPro,
+    #[default]
+    Generic,
+}
+
+impl PadFamily {
+    /// The family of a pad SDL calls `kind` ("DualSense", "Xbox", ...).
+    pub fn of_kind(kind: &str) -> PadFamily {
+        let k = kind.to_ascii_lowercase();
+        if k.contains("edge") {
+            PadFamily::DualSenseEdge
+        } else if k.contains("dualsense") || k.contains("ps5") {
+            PadFamily::DualSense
+        } else if k.contains("dualshock") || k.contains("ps4") {
+            PadFamily::DualShock4
+        } else if k.contains("switch") {
+            PadFamily::SwitchPro
+        } else if k.contains("xbox") {
+            PadFamily::Xbox
+        } else {
+            PadFamily::Generic
+        }
+    }
+}
+
+impl PadInfo {
+    /// A pad as SDL tells it, its power and family taken from `battery` and
+    /// `kind` as before C13: `Some(p)` is `Battery(p)`, anything else
+    /// `Unknown`.
+    pub fn new(slot: usize, name: String, kind: String, wireless: bool, battery: Option<u8>) -> PadInfo {
+        let power = battery.map_or(Power::Unknown, Power::Battery);
+        let family = PadFamily::of_kind(&kind);
+        PadInfo { slot, name, kind, wireless, battery, power, family }
+    }
+}
+
+/// `SDL_PowerState` (SDL 3.4's `SDL_power.h`).
+const SDL_POWERSTATE_ERROR: c_int = -1;
+const SDL_POWERSTATE_UNKNOWN: c_int = 0;
+const SDL_POWERSTATE_ON_BATTERY: c_int = 1;
+const SDL_POWERSTATE_NO_BATTERY: c_int = 2;
+const SDL_POWERSTATE_CHARGING: c_int = 3;
+const SDL_POWERSTATE_CHARGED: c_int = 4;
+
+/// `SDL_GamepadType` (SDL 3.4's `SDL_gamepad.h`) the families tell apart.
+const SDL_GAMEPAD_TYPE_XBOX360: c_int = 2;
+const SDL_GAMEPAD_TYPE_XBOXONE: c_int = 3;
+const SDL_GAMEPAD_TYPE_PS4: c_int = 5;
+const SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: c_int = 7;
+/// Sony's vendor and the DualSense Edge's product (USB ids).
+const SONY_VENDOR: u16 = 0x054C;
+const DUALSENSE_EDGE_PRODUCT: u16 = 0x0DF2;
+
+/// How often the thread asks SDL for the pads' power again (it is cheap,
+/// but the battery moves slowly).
+const POWER_EVERY: Duration = Duration::from_secs(2);
+
+/// C13 (F10 art, B5): a pad's power as SDL's `SDL_GetGamepadPowerInfo`
+/// says it (`state`, and `pct`, -1 when not known).
+pub(crate) fn power_of(state: c_int, pct: c_int) -> Power {
+    let pct = u8::try_from(pct).ok().map(|p| p.min(100));
+    match state {
+        SDL_POWERSTATE_ON_BATTERY => pct.map_or(Power::Unknown, Power::Battery),
+        SDL_POWERSTATE_CHARGING => Power::Charging(pct),
+        SDL_POWERSTATE_NO_BATTERY | SDL_POWERSTATE_CHARGED => Power::Wired,
+        SDL_POWERSTATE_ERROR | SDL_POWERSTATE_UNKNOWN => Power::Unknown,
+        _ => Power::Unknown,
+    }
+}
+
+/// C13 (B5): a pad's family by SDL's type and its USB ids (the DualSense
+/// Edge is a DualSense to SDL's type).
+pub(crate) fn family_of(kind: c_int, vendor: u16, product: u16) -> PadFamily {
+    match kind {
+        SDL_GAMEPAD_TYPE_PS5 if vendor == SONY_VENDOR && product == DUALSENSE_EDGE_PRODUCT => PadFamily::DualSenseEdge,
+        SDL_GAMEPAD_TYPE_PS5 => PadFamily::DualSense,
+        SDL_GAMEPAD_TYPE_PS4 => PadFamily::DualShock4,
+        SDL_GAMEPAD_TYPE_XBOX360 | SDL_GAMEPAD_TYPE_XBOXONE => PadFamily::Xbox,
+        SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO => PadFamily::SwitchPro,
+        _ => PadFamily::Generic,
+    }
+}
+
+impl PadFamily {
+    /// Its name as [`PadInfo::kind`] has it ([`PadFamily::of_kind`] reads it back).
+    pub fn kind(self) -> &'static str {
+        match self {
+            PadFamily::Xbox => "Xbox",
+            PadFamily::DualSense => "DualSense",
+            PadFamily::DualSenseEdge => "DualSense Edge",
+            PadFamily::DualShock4 => "DualShock 4",
+            PadFamily::SwitchPro => "Switch Pro",
+            PadFamily::Generic => "Generic",
+        }
+    }
+}
+
+/// C13 (B5): the battery's notice, once a limit: [`BatteryWatch::step`].
+const LOW_AT: u8 = 25;
+const EMPTY_AT: u8 = 5;
+/// A notice is given again once the battery rose this far above its limit
+/// (or the pad charges).
+const REARM_ABOVE: u8 = 10;
+
+/// C13 (B5): when a pad's battery is told low (at [`LOW_AT`] %) or empty
+/// (at [`EMPTY_AT`] %): once each, until it rose [`REARM_ABOVE`] points
+/// above the limit or the pad charges or is wired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BatteryWatch {
+    low_told: bool,
+    empty_told: bool,
+}
+
+impl BatteryWatch {
+    /// The pad's power now: the notice to give, if any.
+    pub(crate) fn step(&mut self, power: Power) -> Option<larp_gpu::menu::BatteryNotice> {
+        use larp_gpu::menu::BatteryNotice;
+        let Power::Battery(p) = power else {
+            if matches!(power, Power::Charging(_) | Power::Wired) {
+                *self = BatteryWatch::default();
+            }
+            return None;
+        };
+        if p >= LOW_AT + REARM_ABOVE {
+            self.low_told = false;
+        }
+        if p >= EMPTY_AT + REARM_ABOVE {
+            self.empty_told = false;
+        }
+        if p <= EMPTY_AT && !self.empty_told {
+            // (Empty says low too: no second card for the same fall.)
+            self.empty_told = true;
+            self.low_told = true;
+            return Some(BatteryNotice::Empty);
+        }
+        if p <= LOW_AT && !self.low_told {
+            self.low_told = true;
+            return Some(BatteryNotice::Low(p));
+        }
+        None
+    }
+}
+
+/// The pads SDL has open, as the F10 menu lists them (kept by SDL's thread).
+static PADS_INFO: Mutex<[Option<PadInfo>; PADS]> = Mutex::new([const { None }; PADS]);
+
+/// Contract C9: the pads SDL has open, by slot, with their family and
+/// power (C13, B5); none without SDL.
+pub fn pads_info() -> Vec<PadInfo> {
+    lock(&PADS_INFO).iter().flatten().cloned().collect()
+}
+
+/// Contract C9 (M-C6): Steam's virtual pad (0x28DE:0x11FF) is open: Steam
+/// Input stands between the pad and the game. Not looked for yet.
+pub fn steam_virtual() -> bool {
+    false
+}
+
+/// Contract C9 (M-C7): A/B and X/Y swapped by what the pad has written on
+/// them (Nintendo's family). Kept, read by nothing yet.
+static LABEL_SWAP: AtomicBool = AtomicBool::new(false);
+
+/// Contract C9: whether A/B and X/Y follow the pad's labels.
+pub fn set_label_swap(on: bool) {
+    LABEL_SWAP.store(on, Ordering::Relaxed);
 }
 
 /// FAVELA: the game is ending ([`stop_effects`]): the thread releases the
@@ -599,6 +830,10 @@ struct Pad {
     /// running for it: its connection id in `super::playstation`'s list
     /// ([`playstation::adopt`]) and its HID path.
     bt_audio: Option<(u64, Vec<u16>)>,
+    /// C13 (F10 art, B5): the pad as the F10 menu lists it ([`PADS_INFO`]),
+    /// and its battery's notices.
+    info: PadInfo,
+    battery: BatteryWatch,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -668,6 +903,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// C13 (B5): when the pads' power was last asked for.
+    power_at: Instant,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -688,6 +925,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        power_at: Instant::now(),
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -710,6 +948,33 @@ impl Thread<'_> {
         self.read();
         self.effects();
         self.rumble();
+        self.power();
+    }
+
+    /// C13 (F10 art, B5): every [`POWER_EVERY`], the pads' power asked for
+    /// again, kept for the F10 menu ([`pads_info`]), and a battery running
+    /// low told once ([`BatteryWatch`], `larp_gpu::menu::battery_notice`).
+    fn power(&mut self) {
+        if self.power_at.elapsed() < POWER_EVERY {
+            return;
+        }
+        self.power_at = Instant::now();
+        for (slot, pad) in self.pads.iter_mut().enumerate() {
+            let Some(pad) = pad else { continue };
+            let power = self.optional.power(pad.gamepad);
+            if let Some(notice) = pad.battery.step(power) {
+                tracing::info!(slot, ?notice, "host pads: battery low: {}", pad.name);
+                larp_gpu::menu::battery_notice(slot, notice);
+            }
+            if pad.info.power != power {
+                pad.info.power = power;
+                pad.info.battery = match power {
+                    Power::Battery(p) | Power::Charging(Some(p)) => Some(p),
+                    _ => None,
+                };
+                lock(&PADS_INFO)[slot] = Some(pad.info.clone());
+            }
+        }
     }
 
     /// The DualSense pads' trigger effects and light bar, as
@@ -825,6 +1090,7 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&PADS_INFO)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -863,6 +1129,26 @@ impl Thread<'_> {
                 bt_audio = self.dualsense_audio(slot, gamepad);
             }
             let raw = Raw::read(&self.api, gamepad);
+            // C13 (F10 art, B5): its family, how it is joined and its power, for the F10 menu.
+            let family = family_of(kind, vendor, self.optional.product(gamepad));
+            let power = self.optional.power(gamepad);
+            let mut info = PadInfo::new(
+                slot,
+                name.clone(),
+                family.kind().to_owned(),
+                self.optional.connection(gamepad) == SDL_JOYSTICK_CONNECTION_WIRELESS,
+                match power {
+                    Power::Battery(p) | Power::Charging(Some(p)) => Some(p),
+                    _ => None,
+                },
+            );
+            info.power = power;
+            info.family = family;
+            lock(&PADS_INFO)[slot] = Some(info.clone());
+            let mut battery = BatteryWatch::default();
+            if let Some(notice) = battery.step(power) {
+                larp_gpu::menu::battery_notice(slot, notice);
+            }
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
@@ -874,6 +1160,8 @@ impl Thread<'_> {
                 rumble_due: false,
                 effects: Effects::default(),
                 bt_audio,
+                info,
+                battery,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -1011,6 +1299,8 @@ impl Thread<'_> {
 
     /// Closes the pads (a DualSense with its triggers released) and stops SDL.
     fn stop(&mut self) {
+        // (C13, final review 17/12: the F10 menu's Controle tab lists none of them any more.)
+        *lock(&PADS_INFO) = Default::default();
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             if pad.playstation {
                 PLAYSTATION_LISTED.fetch_sub(1, Ordering::Relaxed);
@@ -1198,5 +1488,57 @@ mod tests {
         assert_eq!(back[DS5_ENABLE_BITS1], 0x80);
         assert_eq!(back[7], 0);
         assert_eq!(back[5], 0);
+    }
+
+    /// C13 (F10 art, B5): each of SDL's power states, as the F10 menu's
+    /// battery picture takes it.
+    #[test]
+    fn bateria_por_estado_sdl() {
+        assert_eq!(power_of(SDL_POWERSTATE_ON_BATTERY, 72), Power::Battery(72));
+        assert_eq!(power_of(SDL_POWERSTATE_ON_BATTERY, -1), Power::Unknown, "a battery of no known charge");
+        assert_eq!(power_of(SDL_POWERSTATE_ON_BATTERY, 140), Power::Battery(100));
+        assert_eq!(power_of(SDL_POWERSTATE_CHARGING, 40), Power::Charging(Some(40)));
+        assert_eq!(power_of(SDL_POWERSTATE_CHARGING, -1), Power::Charging(None));
+        assert_eq!(power_of(SDL_POWERSTATE_NO_BATTERY, -1), Power::Wired);
+        assert_eq!(power_of(SDL_POWERSTATE_CHARGED, 100), Power::Wired);
+        assert_eq!(power_of(SDL_POWERSTATE_ERROR, 50), Power::Unknown);
+        assert_eq!(power_of(SDL_POWERSTATE_UNKNOWN, 50), Power::Unknown);
+        // The families, by SDL's type and the USB ids.
+        assert_eq!(family_of(SDL_GAMEPAD_TYPE_PS5, SONY_VENDOR, DUALSENSE_EDGE_PRODUCT), PadFamily::DualSenseEdge);
+        assert_eq!(family_of(SDL_GAMEPAD_TYPE_PS5, SONY_VENDOR, 0x0CE6), PadFamily::DualSense);
+        assert_eq!(family_of(SDL_GAMEPAD_TYPE_PS4, SONY_VENDOR, 0x09CC), PadFamily::DualShock4);
+        assert_eq!(family_of(SDL_GAMEPAD_TYPE_XBOXONE, 0x045E, 0x0B13), PadFamily::Xbox);
+        assert_eq!(family_of(SDL_GAMEPAD_TYPE_XBOX360, 0x045E, 0x028E), PadFamily::Xbox);
+        assert_eq!(family_of(SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO, 0x057E, 0x2009), PadFamily::SwitchPro);
+        assert_eq!(family_of(1, 0x1234, 0x5678), PadFamily::Generic);
+        // Each family's name reads back as itself.
+        for f in [PadFamily::Xbox, PadFamily::DualSense, PadFamily::DualSenseEdge, PadFamily::DualShock4, PadFamily::SwitchPro, PadFamily::Generic] {
+            assert_eq!(PadFamily::of_kind(f.kind()), f, "{f:?}");
+        }
+    }
+
+    /// C13 (B5): the battery's notice once a limit, again only after it
+    /// rose 10 points above it or the pad charged.
+    #[test]
+    fn aviso_bateria_uma_vez_por_limite() {
+        use larp_gpu::menu::BatteryNotice;
+        let mut w = BatteryWatch::default();
+        let told: Vec<Option<BatteryNotice>> = [80, 30, 25, 24, 20, 26, 25, 34, 25].into_iter().map(|p| w.step(Power::Battery(p))).collect();
+        assert_eq!(told, [None, None, Some(BatteryNotice::Low(25)), None, None, None, None, None, None], "low once: 34 is not 10 above 25");
+        assert_eq!(w.step(Power::Battery(35)), None);
+        assert_eq!(w.step(Power::Battery(22)), Some(BatteryNotice::Low(22)), "again after 35");
+        assert_eq!(w.step(Power::Battery(5)), Some(BatteryNotice::Empty));
+        assert_eq!(w.step(Power::Battery(4)), None);
+        assert_eq!(w.step(Power::Battery(12)), None, "neither: 12 is under 15 and 35");
+        assert_eq!(w.step(Power::Unknown), None);
+        assert_eq!(w.step(Power::Battery(3)), None, "not known for a while is no charge");
+        assert_eq!(w.step(Power::Charging(Some(4))), None);
+        assert_eq!(w.step(Power::Battery(4)), Some(BatteryNotice::Empty), "charging rearms both");
+        // Empty at once (a pad joined at 3 %) says it once, not low after it.
+        let mut w = BatteryWatch::default();
+        assert_eq!(w.step(Power::Battery(3)), Some(BatteryNotice::Empty));
+        assert_eq!(w.step(Power::Battery(20)), None);
+        assert_eq!(w.step(Power::Wired), None);
+        assert_eq!(w.step(Power::Battery(20)), Some(BatteryNotice::Low(20)));
     }
 }
