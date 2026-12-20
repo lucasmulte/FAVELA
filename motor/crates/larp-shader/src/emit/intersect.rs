@@ -35,7 +35,8 @@ enum NodeAt {
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::memory`]),
     /// and the node's address, for the second half of a 128-byte node.
-    Memory { handle: V, byte: V, low: V, high: V },
+    /// `slot`: the heap slot `handle` is made from (`LARP_BVH_SAME_PAGE`).
+    Memory { handle: V, byte: V, low: V, high: V, slot: V },
 }
 
 /// The ray operands, as floats.
@@ -158,12 +159,13 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte) = self.memory(low, high, guard);
+                let (handle, byte, slot) = self.memory_slot(low, high, guard);
                 NodeAt::Memory {
                     handle,
                     byte,
                     low,
                     high,
+                    slot,
                 }
             }
         };
@@ -232,6 +234,9 @@ impl<'a> Lower<'a> {
             let (handle, mut byte) = match at {
                 NodeAt::Buffer { handle, byte } => (handle, byte),
                 NodeAt::Memory { handle, byte, .. } if node_byte < 64 => (handle, byte),
+                NodeAt::Memory { low, high, slot, byte, .. } if super::lote_on(super::lote::BVH_SAME_PAGE) => {
+                    *second.get_or_insert_with(|| self.bvh_second_half(low, high, slot, byte))
+                }
                 NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
                     let (low, high) = self.address_plus(low, high, 64);
                     // Every lane in this block runs the instruction.
@@ -261,6 +266,49 @@ impl<'a> Lower<'a> {
             }
         }
         out
+    }
+
+    /// `LARP_BVH_SAME_PAGE` (idea of funk-larp `LARP_BVH_SAME_PAGE`, commits 368ca8bbe4 and
+    /// 5baa3ad3af, GPL-3.0; our own code): the copy and byte of a 128-byte node's second half
+    /// (bytes 64 to 127), as [`Self::bvh_node_words`] takes them (the byte less 64), looked up
+    /// in the directory only where it lies in another 64 KiB page than the first half.
+    ///
+    /// Exact: the second lookup is of the address `low + 64`. Where the first half's byte in
+    /// its page (`low & 0xFFFF`) is below `0x10000 - 64`, that address is in the same page
+    /// (no carry into the page number, none into the high dword, the same directory entry,
+    /// the same clamp to the directory), so the lookup gives the first half's copy, slot and
+    /// fault note, and its byte is the first half's plus 64: the first half's own handle
+    /// and byte, made again from its slot after the join. A node is 64 bytes on 64 (the
+    /// descriptor's base is in 256-byte units and a pointer counts 64-byte units), so only a
+    /// node that begins at byte `0xFFC0` of its page takes the lookup; the test does not lean
+    /// on that alignment. The page's missing-copy note is the first lookup's (the same page
+    /// number at the same place, stored by the same lanes: those of the instruction's guard).
+    fn bvh_second_half(&mut self, low: V, high: V, slot: V, byte: V) -> (V, V) {
+        super::lote_count(super::lote::BVH_SAME_PAGE);
+        let c = self.cur;
+        let page_mask = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(c, Bin::And, low, page_mask);
+        let last = self.s.m.i32(0x1_0000 - 64);
+        let same = self.s.m.cmp(c, pred::IULT, within, last);
+        let (near, far, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(same, near, far));
+        self.s.m.terminate(near, Term::Br(join));
+        self.cur = far;
+        let (low2, high2) = self.address_plus(low, high, 64);
+        // Every lane in this block runs the instruction.
+        let (_, byte2, slot2) = self.memory_slot(low2, high2, None);
+        let k64 = self.s.m.i32(64);
+        let byte2 = self.s.m.bin(self.cur, Bin::Sub, byte2, k64);
+        let far_end = self.cur;
+        self.s.m.terminate(far_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let slot_phi = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(slot_phi, vec![(slot, near), (slot2, far_end)]);
+        let byte_phi = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(byte_phi, vec![(byte, near), (byte2, far_end)]);
+        let handle = self.s.heap_handle(join, slot_phi, false, true, (11 | 0x1000, 0));
+        (handle, byte_phi)
     }
 
     /// The node's title address: the descriptor's

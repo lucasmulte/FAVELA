@@ -779,6 +779,61 @@ fn take_rt_buffer(
     Some((handle, Some(PooledRtBuffer { resource: Some(resource), cap })))
 }
 
+/// `LARP_RT_BLAS_TLAS_BARRIER` (build de teste do dono: on unless `0`/`off`/`false`/`no`, a correction of exactness whose
+/// image is checked against the 0.6.18 by that build's proof; read once; FAVELA 16/12, frente
+/// Kelvaroq): in one call of the title's structure builds ([`record_jobs`]), a top-level build that
+/// comes after bottom-level builds of the same call waits for them (a UAV barrier, or a scoped
+/// BUILD to BUILD one with [`rt_narrow_barriers`]). Before, the builds of a call were recorded back
+/// to back, and D3D12 leaves a top level reading a bottom level built in the same stretch a race.
+/// The order of the builds is the title's; nothing else changes. Idea from Kelvaroq 0.3.1-test.46
+/// (`KELVAROQ_RT_BUILD_BARRIER`, `kelvaroq-gpu/src/raytracing/structures.rs`
+/// `bottom_then_top_barrier`/`barriers_before`; GPL-3.0-or-later, the Kelvaroq contributors).
+fn blas_tlas_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // (build de teste do dono 16/12: on, the orchestrator's order; `0` turns it off, as the F10 line
+        // `exp_blas_tlas_barrier_off` does)
+        let on = larp_core::switch::asked("LARP_RT_BLAS_TLAS_BARRIER") != Some(false);
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            "host ray tracing: a top-level build waits for the bottom-level builds before it in the same call (LARP_RT_BLAS_TLAS_BARRIER)"
+        );
+        on
+    })
+}
+
+/// For the builds of one call in their order (`true`: a top level), whether a barrier goes before
+/// each: before a top level with a bottom level built since the call's start or the last barrier.
+fn barriers_before(tops: impl Iterator<Item = bool>, on: bool) -> Vec<bool> {
+    let mut bottom_built = false;
+    tops.map(|top| {
+        let wait = on && top && bottom_built;
+        if wait {
+            bottom_built = false;
+        }
+        bottom_built |= !top;
+        wait
+    })
+    .collect()
+}
+
+/// Calls with a top level after bottom levels of their own ([`blas_tlas_barrier`]): said once when
+/// it first happens, counted for the report.
+static BOTTOM_THEN_TOP: AtomicU64 = AtomicU64::new(0);
+
+fn note_bottom_then_top() {
+    let n = BOTTOM_THEN_TOP.fetch_add(1, Ordering::Relaxed) + 1;
+    // (said at 1, 64, 4096, 262144: how often the title does it, for the report)
+    if n == 1 || (n.is_power_of_two() && n.trailing_zeros() % 6 == 0) {
+        tracing::info!(
+            target: "larp_gpu::host",
+            times = n,
+            "host ray tracing: a top-level build after bottom-level builds of its own call, a barrier between them (LARP_RT_BLAS_TLAS_BARRIER)"
+        );
+    }
+}
+
 /// A scoped global barrier on `l` ([`rt_narrow_barriers`]) in place of a
 /// UAV barrier on everything; on a compute list with the graphics stages
 /// and accesses a compute list does not take turned into what it does
@@ -3164,7 +3219,8 @@ fn describe_raw_unsanitized(raw: RawGeometry, stand_in: u64) -> Result<Described
 /// levels always keep the title's flags (promoting static ones leaked ray-traced sunlight
 /// indoors in the fork that measured it). Applied in [`host_inputs`], so the prebuild sizing, the
 /// builds and the updates of a structure all see the same flags (an update must match its
-/// source build's flags). Read once per run; off by default (the title's flags unchanged).
+/// source build's flags). Read once per run; on by default since the FAVELA pilha (owner's order
+/// 17/12); `0`/`off`/`false`/`no` keeps the title's flags.
 /// Idea and measure (+4% fps, same binary on/off): bullee04-glitch/larp-cnf 834e46a1 and
 /// 47e08385 (`LARP_RT_FAST_TRACE`, TLAS-only default), after VODKA f12cd372.
 fn tlas_fast_trace_flags(top: bool, flags: u32) -> u32 {
@@ -3172,7 +3228,9 @@ fn tlas_fast_trace_flags(top: bool, flags: u32) -> u32 {
     let on = *ON.get_or_init(|| {
         let on = tlas_fast_trace_of(std::env::var("LARP_TLAS_FAST_TRACE").ok().as_deref());
         if on {
-            tracing::info!(target: "larp_gpu::host", "host ray tracing: LARP_TLAS_FAST_TRACE=1, top levels built with PREFER_FAST_TRACE (bottom levels unchanged)");
+            tracing::info!(target: "larp_gpu::host", "host ray tracing: LARP_TLAS_FAST_TRACE on (default), top levels built with PREFER_FAST_TRACE (bottom levels unchanged)");
+        } else {
+            tracing::info!(target: "larp_gpu::host", "host ray tracing: LARP_TLAS_FAST_TRACE off (asked), top levels keep the title's flags");
         }
         on
     });
@@ -3189,8 +3247,10 @@ fn tlas_fast_trace_flags(top: bool, flags: u32) -> u32 {
     out
 }
 
+/// A fast-trace switch's value (`LARP_TLAS_FAST_TRACE`, `LARP_BLAS_STATIC_FAST_TRACE`): on unless
+/// `0`, `off`, `false` or `no` (on by default since the FAVELA pilha, owner's order 17/12).
 fn tlas_fast_trace_of(env: Option<&str>) -> bool {
-    matches!(env.map(str::trim), Some("1" | "on" | "true"))
+    !matches!(env.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
 }
 
 fn tlas_fast_trace_apply(on: bool, top: bool, flags: u32) -> u32 {
@@ -3201,6 +3261,62 @@ fn tlas_fast_trace_apply(on: bool, top: bool, flags: u32) -> u32 {
     } else {
         flags
     }
+}
+
+/// FAVELA (17/12; on by default since the FAVELA pilha, owner's order 17/12, `0` turns it off):
+/// `LARP_BLAS_STATIC_FAST_TRACE`, the
+/// STATIC bottom levels built preferring fast traversal too (`PREFER_FAST_TRACE`, with
+/// `PREFER_FAST_BUILD` cleared). Static: the title built it without `ALLOW_UPDATE` (so nothing
+/// updates it) and this is not an update (`PERFORM_UPDATE`); a bottom level the title updates keeps
+/// its flags. The choice reads only the flags, so a structure's prebuild sizing, its build and its
+/// copies all see the same ones (applied in [`host_inputs`] with [`tlas_fast_trace_flags`]).
+/// Why: 47 % of the heaviest ray program's samples (`f22a76fc`) wait in the traversal's
+/// `Proceed` (fa-gi §4). Fidelity watch: promoting bottom levels leaked ray-traced sunlight
+/// indoors in the fork that tried it (bullee04-glitch/larp-cnf, all bottom levels); the proof
+/// needs indoor scenes with sun.
+fn blas_static_fast_trace_apply(on: bool, top: bool, flags: u32) -> u32 {
+    const ALLOW_UPDATE: u32 = 0x1;
+    const PERFORM_UPDATE: u32 = 0x20;
+    if on && !top && flags & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    }
+}
+
+/// Bottom levels promoted by [`blas_static_fast_trace_flags`] (prebuilds and builds), for the report.
+static BLAS_FAST_TRACE_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`blas_static_fast_trace_apply`] with `LARP_BLAS_STATIC_FAST_TRACE` (read once), and its proof lines.
+fn blas_static_fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = tlas_fast_trace_of(std::env::var("LARP_BLAS_STATIC_FAST_TRACE").ok().as_deref());
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "host ray tracing: LARP_BLAS_STATIC_FAST_TRACE on (default), static bottom levels (no ALLOW_UPDATE) built with \
+                 PREFER_FAST_TRACE (bottom levels the title updates unchanged)"
+            );
+        } else {
+            tracing::info!(target: "larp_gpu::host", "host ray tracing: LARP_BLAS_STATIC_FAST_TRACE off (asked), bottom levels keep the title's flags");
+        }
+        on
+    });
+    let out = blas_static_fast_trace_apply(on, top, flags);
+    if out != flags {
+        let n = BLAS_FAST_TRACE_PROMOTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n <= 1 << 20 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                promoted = n,
+                "host ray tracing: static bottom levels promoted to fast trace so far (title flags {flags:#x} -> {out:#x})"
+            );
+        }
+    }
+    out
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -3218,7 +3334,9 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(tlas_fast_trace_flags(top, flags) as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+            blas_static_fast_trace_flags(top, tlas_fast_trace_flags(top, flags)) as i32,
+        ),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -4152,7 +4270,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
+        // (LARP_RT_BLAS_TLAS_BARRIER, on: a top level after bottom levels of this call waits for them)
+        let waits = barriers_before(
+            descs.iter().map(|(d, _, _)| d.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL),
+            blas_tlas_barrier(),
+        );
+        for (((desc, _, slot), at), wait) in descs.iter_mut().zip(&scratch_at).zip(waits) {
+            if wait {
+                note_bottom_then_top();
+                if narrow {
+                    rt_global_barrier(
+                        l,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                    );
+                } else {
+                    l4.ResourceBarrier(&[uav_barrier()]);
+                }
+            }
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -6932,13 +7069,15 @@ mod tlas_fast_trace_tests {
     const UPDATE: u32 = 0x20;
 
     #[test]
-    fn the_switch_reads_only_explicit_on_words() {
-        assert!(!tlas_fast_trace_of(None));
-        assert!(!tlas_fast_trace_of(Some("0")));
-        assert!(!tlas_fast_trace_of(Some("")));
-        assert!(!tlas_fast_trace_of(Some("all")));
+    fn the_switch_is_on_unless_explicitly_off() {
+        assert!(tlas_fast_trace_of(None));
+        assert!(tlas_fast_trace_of(Some("")));
         assert!(tlas_fast_trace_of(Some("1")));
         assert!(tlas_fast_trace_of(Some(" on ")));
+        assert!(!tlas_fast_trace_of(Some("0")));
+        assert!(!tlas_fast_trace_of(Some(" OFF ")));
+        assert!(!tlas_fast_trace_of(Some("false")));
+        assert!(!tlas_fast_trace_of(Some("no")));
     }
 
     #[test]
@@ -6948,6 +7087,23 @@ mod tlas_fast_trace_tests {
         // An update of that top level: same flags plus PERFORM_UPDATE, so it matches its build.
         assert_eq!(tlas_fast_trace_apply(true, true, top | UPDATE), ALLOW_UPDATE | ALLOW_COMPACTION | FAST_TRACE | UPDATE);
         assert_eq!(tlas_fast_trace_apply(true, true, 0), FAST_TRACE);
+    }
+
+    #[test]
+    fn static_bottom_levels_only_with_their_switch() {
+        // Static (no ALLOW_UPDATE, not an update): promoted, compaction kept.
+        assert_eq!(blas_static_fast_trace_apply(true, false, FAST_BUILD), FAST_TRACE);
+        assert_eq!(blas_static_fast_trace_apply(true, false, FAST_BUILD | ALLOW_COMPACTION), FAST_TRACE | ALLOW_COMPACTION);
+        assert_eq!(blas_static_fast_trace_apply(true, false, 0), FAST_TRACE);
+        // Updatable or an update: the title's flags (an update must match its build).
+        for flags in [ALLOW_UPDATE, ALLOW_UPDATE | FAST_BUILD, ALLOW_UPDATE | UPDATE, UPDATE | FAST_BUILD] {
+            assert_eq!(blas_static_fast_trace_apply(true, false, flags), flags);
+        }
+        // Top levels are the TLAS switch's; off changes nothing.
+        for flags in [0, FAST_BUILD, ALLOW_COMPACTION] {
+            assert_eq!(blas_static_fast_trace_apply(true, true, flags), flags);
+            assert_eq!(blas_static_fast_trace_apply(false, false, flags), flags);
+        }
     }
 
     #[test]
@@ -7155,5 +7311,22 @@ mod geometry_sanitize_tests {
         assert!(!update_keeps_counts(true, false));
         assert!(!update_keeps_counts(false, true));
         assert!(!update_keeps_counts(true, true));
+    }
+}
+
+#[cfg(test)]
+mod blas_tlas_barrier_tests {
+    use super::barriers_before;
+
+    #[test]
+    fn a_top_level_after_bottom_levels_of_its_call_waits_once() {
+        // B B T T B T: a barrier before the first T, none before the second, one before the last.
+        let got = barriers_before([false, false, true, true, false, true].into_iter(), true);
+        assert_eq!(got, vec![false, false, true, false, false, true]);
+        // Top levels first, or only one kind: no barrier.
+        assert_eq!(barriers_before([true, true, false].into_iter(), true), vec![false; 3]);
+        assert_eq!(barriers_before([false, false].into_iter(), true), vec![false; 2]);
+        // Off: never.
+        assert_eq!(barriers_before([false, true].into_iter(), false), vec![false; 2]);
     }
 }

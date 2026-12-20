@@ -223,25 +223,34 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
-/// Whether the title's SHADER_RESOURCE layout is kept on the host (`LARP_KEEP_SRV_LAYOUT=1`, off
-/// unless set) instead of being widened to GENERIC_READ with COPY_SOURCE ([`side`]): RDNA keeps a
+/// Whether the title's SHADER_RESOURCE layout is kept on the host (`LARP_KEEP_SRV_LAYOUT`)
+/// instead of being widened to GENERIC_READ with COPY_SOURCE ([`side`]): RDNA keeps a
 /// texture's DCC/HTILE compression in SHADER_RESOURCE, and decompresses it for GENERIC_READ. The
-/// layer's in-list copies then bracket their reads ([`bracket_in_list`]). Vendor-neutral, opt-in:
-/// an NVIDIA A/B candidate for the -15 ms goal, never measured here.
+/// layer's in-list copies then bracket their reads ([`bracket_in_list`]). `1` on, `0` off; unset,
+/// by the vendor profile (`crate::vendor_profile`, item A1): on AMD cards only, UNTESTED there
+/// (the Kelvaroq contributors keep SHADER_RESOURCE on every card, `BARRIER_BRACKET_INTO`); an
+/// NVIDIA A/B candidate otherwise, off.
 ///
 /// Port of VGLALALA/vodka-rdna 098203d (pull request 78, by Sting Zhang; itself larpcity/larp
 /// pull request 5502 by vezlin1, open), GPL-3.0-or-later; adapted on 2026-12-14 for FAVELA
-/// (the proof line under `larp_gpu::host`).
+/// (the proof line under `larp_gpu::host`); the AMD default on 2026-12-16, after the Kelvaroq
+/// contributors' vendor table (GPL-3.0-or-later).
 pub(crate) fn keep_srv_layout() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_KEEP_SRV_LAYOUT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        let value = std::env::var("LARP_KEEP_SRV_LAYOUT").ok();
+        let vendor = crate::vendor_profile::vendor();
+        let on = crate::vendor_profile::state_in(crate::vendor_profile::Lever::KeepSrvLayout, value.as_deref(), vendor);
         if on {
+            let why = if crate::vendor_profile::asked(value.as_deref()).is_some() {
+                "LARP_KEEP_SRV_LAYOUT=1"
+            } else {
+                "the AMD default of the vendor profile, UNTESTED on AMD cards"
+            };
             tracing::info!(
                 target: "larp_gpu::host",
-                "barriers: the title's SHADER_RESOURCE layout kept on the host, in-list copies bracketed (LARP_KEEP_SRV_LAYOUT=1, opt-in, A/B)"
+                vendor = format_args!("{vendor:#06x}"),
+                "barriers: the title's SHADER_RESOURCE layout kept on the host, in-list copies bracketed ({why})"
             );
         }
         on
@@ -1305,7 +1314,46 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[g], &[]);
 }
 
+/// A full barrier (anything before, anything after): the RT gathers' ordering
+/// (`crate::vendor_profile::rt_gathers`, the Kelvaroq contributors' `ORDER_ALL`).
+pub(crate) const ORDER_ALL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
+
+/// Before the title's exposure sums and meter on Intel (`LARP_ARC_EXPOSURE_WAIT`): every earlier
+/// access done before the compute that follows (the Kelvaroq contributors' `FLUSH`).
+pub(crate) const EXPOSURE_FLUSH: Global =
+    Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+
+/// Before the title's exposure sums on Intel, after [`EXPOSURE_FLUSH`]: compute writes before
+/// compute reads (the Kelvaroq contributors' `WAIT`).
+pub(crate) const EXPOSURE_WAIT: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+/// Records a global barrier of a vendor rule (`crate::vendor_profile`) into `list`, named `what`
+/// in a diagnostics build's list of operations. Like [`wait`], what is held of the title's waits
+/// is recorded first.
+pub(crate) fn vendor_wait(list: &HostList, g: Global, what: &'static str) {
+    if merge::active() {
+        merge::flush(list);
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("wait (ours, {what}): global {}", g.text()));
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = what;
+    let mut g = g;
+    if list.is_compute() {
+        sanitize_compute_global(&mut g);
+    }
+    record(&list.list7, &[g], &[]);
+}
+
 pub(crate) mod merge;
+
+/// `LARP_DISCARD_ZERO=1`: textures the title discards whole into a layout no pass fills
+/// whole, zeroed there (idea of OBERON-gg/miranda `MIRANDA_DISCARD_ZERO`, GPL-3.0).
+pub(crate) mod discard;
 
 pub(crate) mod coalesce;
 
@@ -1392,6 +1440,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
+        // `LARP_DISCARD_ZERO=1`: a whole texture discarded into a layout no pass fills whole
+        // goes to COPY_DEST, is copied from zero, and then to the title's layout
+        // ([`discard`]); recorded at once, like the depth twins' copies.
+        let mut zeroed = Vec::new();
+        if discard::on() {
+            for t in &mut read.textures {
+                if discard::candidate(t) {
+                    if let Some(z) = discard::split(t) {
+                        zeroed.push(z);
+                    }
+                }
+            }
+        }
+        let at_once = !read.twins.is_empty() || !zeroed.is_empty();
         // `LARP_WAIT_MERGE=1`: a wait of global barriers alone is held back
         // ([`merge`]); one with texture barriers is recorded as before,
         // after what was held, in a call of its own.
@@ -1401,7 +1463,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let merging = merge::on();
         let coalescing = coalesce::holds();
         let globals_only = read.textures.is_empty() && read.twins.is_empty();
-        if (merging && !globals_only && !coalescing) || (coalescing && !read.twins.is_empty()) {
+        if (merging && !globals_only && !coalescing) || (coalescing && at_once) {
             merge::flush(list);
         }
         if !is_compute {
@@ -1418,7 +1480,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
-            if coalescing && read.twins.is_empty() {
+            if coalescing && !at_once {
                 coalesce::push(list, &read.kept, &read.textures);
             } else if merging && globals_only {
                 // (Counted as recorded when it is: `merge::put`.)
@@ -1430,6 +1492,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 #[cfg(feature = "diagnostics")]
                 recorded(list, stats::SITE_TITLE);
             }
+        }
+        if !zeroed.is_empty() {
+            discard::record(list, &zeroed);
         }
         if !is_compute {
             for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {

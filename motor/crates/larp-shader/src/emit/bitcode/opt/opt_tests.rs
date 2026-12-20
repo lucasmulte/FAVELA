@@ -1206,6 +1206,8 @@ fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                         "dx.op.annotateHandle" => a[1],
                         "dx.op.bufferLoad.i32" => memory[((a[0] ^ a[1]) % 16) as usize],
                         "dx.op.waveReadLaneFirst.i32" => a[1],
+                        // A live lane (`helper_exit`'s fuzz test).
+                        "dx.op.isHelperLane.i1" => 0,
                         // One lane: nothing to wait for; in the trace, compared with the
                         // covered ones left out ([`without_covered_barriers`]).
                         "dx.op.barrier" => {
@@ -1818,4 +1820,672 @@ fn every_pass_leaves_what_random_programs_with_tables_store() {
         .filter(|&m| (m & (REUSE | FIXED)) != (REUSE | FIXED))
         .collect();
     fuzz(1..=400, true, &masks);
+}
+
+/// FAVELA (`LARP_PS_HELPER_EXIT`): `random_program` with the lowering's guard on each first-lane
+/// read (`select(isHelperLane(), own, first)`, `helper_reads_own` in `lower.rs`), and without
+/// its discards (with one, `helper_exit` leaves the program as it is). Returns the guards made.
+fn with_helper_guards(m: &mut Module) -> usize {
+    let discard: Vec<bool> = m.funcs.iter().map(|f| f.name == "dx.op.discard").collect();
+    let insts = &m.insts;
+    for b in &mut m.blocks {
+        b.body.retain(|&i| !matches!(&insts[i as usize].op, Op::Call(f, _) if discard[*f as usize]));
+    }
+    let (i1t, i32t) = (m.int(1), m.int(32));
+    let hty = m.func_ty(i1t, vec![i32t]);
+    m.ptr(hty);
+    let V::Func(helper) = m.function("dx.op.isHelperLane.i1", hty, Some(Attr::ReadOnly), false) else { unreachable!() };
+    let k221 = m.i32(221);
+    let mut guards: Vec<(u32, u32)> = Vec::new();
+    for b in 0..m.blocks.len() {
+        let mut body = Vec::new();
+        for &i in &m.blocks[b].body.clone() {
+            body.push(i);
+            let Op::Call(f, a) = m.insts[i as usize].op.clone() else { continue };
+            if m.funcs[f as usize].name != "dx.op.waveReadLaneFirst.i32" {
+                continue;
+            }
+            let h = m.insts.len() as u32;
+            m.insts.push(super::super::Inst { ty: i1t, op: Op::Call(helper, vec![k221]), flags: 0 });
+            let s = m.insts.len() as u32;
+            m.insts.push(super::super::Inst { ty: i32t, op: Op::Select(V::Inst(h), a[1], V::Inst(i)), flags: 0 });
+            body.extend([h, s]);
+            guards.push((i, s));
+        }
+        m.blocks[b].body = body;
+    }
+    for &(f, s) in &guards {
+        for i in 0..m.insts.len() {
+            if i as u32 != s {
+                map_operands(&mut m.insts[i].op, |v| if v == V::Inst(f) { V::Inst(s) } else { v });
+            }
+        }
+        for blk in &mut m.blocks {
+            if let Some(Term::CondBr(c, t, e)) = blk.term
+                && c == V::Inst(f)
+            {
+                blk.term = Some(Term::CondBr(V::Inst(s), t, e));
+            }
+        }
+    }
+    guards.len()
+}
+
+/// `helper_exit` then each of a few pass masks on guarded random programs: the same effects as
+/// the guarded program in a live lane, for every input, and a module whose values dominate
+/// their uses; the guards' selects gone after the clean-up.
+#[test]
+fn helper_exit_leaves_what_random_programs_store() {
+    use super::super::helper_exit::HelperExit;
+    let mut done = 0;
+    for seed in 1..=300u64 {
+        let mut plain = random_program(seed, false);
+        let guards = with_helper_guards(&mut plain);
+        if let Err(e) = verify(&plain) {
+            panic!("seed {seed}: the guarded program has {e}");
+        }
+        let inputs = fuzz_inputs(seed);
+        let expected: Vec<_> = inputs.iter().map(|i| without_covered_barriers(run(&plain, i))).collect();
+        for passes in [0, DEFAULT, ALL] {
+            let mut m = random_program(seed, false);
+            with_helper_guards(&mut m);
+            let r = m.helper_exit();
+            if guards == 0 {
+                assert_eq!(r, HelperExit::NoHelperRead, "seed {seed}");
+                continue;
+            }
+            assert_eq!(r, HelperExit::Done(guards), "seed {seed}");
+            if passes != 0 {
+                m.optimise(passes);
+            }
+            if let Err(e) = verify(&m) {
+                panic!("seed {seed}, passes {passes}: {e}");
+            }
+            for (i, want) in inputs.iter().zip(&expected) {
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| without_covered_barriers(run(&m, i))))
+                    .unwrap_or_else(|_| panic!("seed {seed}, passes {passes}: the program panicked on {i:?}"));
+                assert_eq!(&got, want, "seed {seed}, passes {passes}");
+            }
+            let helper_reads = m
+                .blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.isHelperLane.i1"))
+                .count();
+            assert_eq!(helper_reads, 1, "seed {seed}, passes {passes}: the entry's read alone");
+            if passes != 0 {
+                let guarded_selects = m.insts.iter().enumerate().any(|(i, x)| {
+                    matches!(x.op, Op::Select(c, ..) if c != V::Inst(i as u32) && m.blocks.iter().any(|b| b.body.contains(&(i as u32)))
+                        && matches!(c, V::Inst(h) if matches!(&m.insts[h as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.isHelperLane.i1")))
+                });
+                assert!(!guarded_selects, "seed {seed}, passes {passes}: a select on isHelperLane is left");
+            }
+            m.write();
+            done += 1;
+        }
+    }
+    assert!(done > 300, "{done} programs changed: the generator makes first-lane reads");
+}
+
+// ---- FAVELA (16/12, fa-vegetacao): the uniform cache of a folded mesh ----
+// (`Module::cache_fold_uniforms`, `LARP_FOLD_CACHE_PROGRAMS`.) Random mesh programs of 128
+// lanes as the lowering makes them (the table chain t252 -> t253 -> a view of the title's,
+// lane and uniform branches, guarded divisions, the first lane's copy, vertex outputs), folded
+// to 32 x 4 and then cached; every lane of the group run by an interpreter that holds the
+// group's shared memory: block 0 of every lane first (the cache's words and its barrier),
+// then each lane's passes. The outputs, the title's reads (in order) and any read of the
+// shift table past its end must be the same as the fold's alone.
+
+/// The calls and handles of a mesh program.
+struct MeshFns {
+    tid: V,
+    counts: V,
+    out: V,
+    raw: V,
+    cb: V,
+    wave: V,
+    bin: V,
+    heap: V,
+    annotate: V,
+    props: V,
+    user: V,
+    t252: V,
+    t253: V,
+}
+
+fn mesh_kit() -> (Kit, MeshFns) {
+    let mut k = kit();
+    let (i32t, void, i1t, i8t) = (k.m.int(32), k.m.void(), k.m.int(1), k.m.int(8));
+    let b = k.b;
+    let h = handles(&mut k.m, b);
+    let tid = func(&mut k.m, "dx.op.flattenedThreadIdInGroup.i32", i32t, vec![i32t], Some(Attr::ReadNone));
+    let counts = func(&mut k.m, "dx.op.setMeshOutputCounts", void, vec![i32t, i32t, i32t], Some(Attr::NoUnwind));
+    let out = func(&mut k.m, "dx.op.storeVertexOutput.i32", void, vec![i32t; 6], Some(Attr::NoUnwind));
+    let raw = func(&mut k.m, "dx.op.rawBufferLoad.i32", i32t, vec![i32t; 6], Some(Attr::ReadOnly));
+    let wave = func(&mut k.m, "dx.op.waveReadLaneFirst.i32", i32t, vec![i32t, i32t], Some(Attr::NoUnwind));
+    let bin = func(&mut k.m, "dx.op.binary.i32", i32t, vec![i32t, i32t, i32t], Some(Attr::ReadNone));
+    let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+    let _ = i1t;
+    let (space, srv, k217, k216, no) = (k.m.i32(ROOT_CBV_SPACE), k.m.i8(0), k.m.i32(217), k.m.i32(216), k.m.bool(false));
+    let table = |m: &mut Module, slot: u32| {
+        let s = m.i32(slot);
+        let bind = m.aggregate(bind_ty, &[s, s, space, srv]);
+        let made = m.call(b, h.binding, vec![k217, bind, s, no]);
+        m.call(b, h.annotate, vec![k216, made, h.props])
+    };
+    let t252 = table(&mut k.m, u32::from(SLOT_TABLES));
+    let t253 = table(&mut k.m, u32::from(SLOT_SHIFTS));
+    let f = MeshFns { tid, counts, out, raw, cb: h.cb, wave, bin, heap: h.heap, annotate: h.annotate, props: h.props, user: h.user, t252, t253 };
+    (k, f)
+}
+
+struct MeshGen {
+    k: Kit,
+    f: MeshFns,
+    rng: u64,
+    regs: Vec<V>,
+    cur: usize,
+    tid: V,
+    rows: u32,
+}
+
+impl MeshGen {
+    fn next(&mut self, n: u64) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) % n
+    }
+    fn reg(&mut self) -> V {
+        let n = self.next(self.regs.len() as u64) as usize;
+        self.regs[n]
+    }
+    fn value(&mut self) -> V {
+        if self.next(4) == 0 {
+            let k = [0u32, 1, 5, 31, 64, u32::MAX, 0x8000_0000, 0x7f_ffff][self.next(8) as usize];
+            self.k.m.i32(k)
+        } else {
+            self.reg()
+        }
+    }
+    fn set(&mut self, v: V) {
+        let n = self.next(self.regs.len() as u64) as usize;
+        self.regs[n] = v;
+    }
+    fn umin(&mut self, a: V, k: u32) -> V {
+        let (op, kk) = (self.k.m.i32(40), self.k.m.i32(k));
+        self.k.m.call(self.cur, self.f.bin, vec![op, a, kk])
+    }
+    fn raw(&mut self, h: V, at: V) -> V {
+        let (op, z, one, four) = (self.k.m.i32(139), self.k.m.i32(0), self.k.m.i32(1), self.k.m.i32(4));
+        self.k.m.call(self.cur, self.f.raw, vec![op, h, at, z, one, four])
+    }
+    fn branch(&mut self, c: V, depth: u32, else_too: bool) {
+        let (t, e, j) = (self.k.m.new_block(), self.k.m.new_block(), self.k.m.new_block());
+        self.k.m.terminate(self.cur, Term::CondBr(c, t, e));
+        let saved = self.regs.clone();
+        self.cur = t;
+        self.code(depth);
+        let (tr, tb) = (self.regs.clone(), self.cur);
+        self.k.m.terminate(tb, Term::Br(j));
+        self.regs = saved;
+        self.cur = e;
+        if else_too {
+            self.code(depth);
+        }
+        let (er, eb) = (self.regs.clone(), self.cur);
+        self.k.m.terminate(eb, Term::Br(j));
+        self.cur = j;
+        let i32t = self.k.m.int(32);
+        for n in 0..self.regs.len() {
+            self.regs[n] = if tr[n] == er[n] {
+                tr[n]
+            } else {
+                let p = self.k.m.phi(j, i32t);
+                self.k.m.set_phi(p, vec![(tr[n], tb), (er[n], eb)]);
+                p
+            };
+        }
+    }
+    fn code(&mut self, depth: u32) {
+        let n = 2 + self.next(6);
+        for _ in 0..n {
+            let b = self.cur;
+            match self.next(14) {
+                0..=2 => {
+                    let ops = [Bin::Add, Bin::Sub, Bin::Mul, Bin::Xor, Bin::And, Bin::Or, Bin::Shl, Bin::LShr];
+                    let op = ops[self.next(8) as usize];
+                    let (x, mut y) = (self.value(), self.value());
+                    if matches!(op, Bin::Shl | Bin::LShr) {
+                        let k31 = self.k.m.i32(31);
+                        y = self.k.m.bin(b, Bin::And, y, k31);
+                    }
+                    let v = self.k.m.bin(b, op, x, y);
+                    self.set(v);
+                }
+                3 => {
+                    let x = self.value();
+                    let cap = [999_999, 2_097_151, 100][self.next(3) as usize];
+                    let v = self.umin(x, cap);
+                    self.set(v);
+                }
+                4 => {
+                    // A table list's word: (x >> 5) << 2 of t252.
+                    let x = self.value();
+                    let (k5, k2) = (self.k.m.i32(5), self.k.m.i32(2));
+                    let s = self.k.m.bin(b, Bin::LShr, x, k5);
+                    let at = self.k.m.bin(b, Bin::Shl, s, k2);
+                    let t = self.f.t252;
+                    let v = self.raw(t, at);
+                    self.set(v);
+                }
+                5 => {
+                    // A shift: UMin(x, 2^21 - 1) << 2 of t253 (proven inside it).
+                    let x = self.value();
+                    let s = self.umin(x, 2_097_151);
+                    let k2 = self.k.m.i32(2);
+                    let at = self.k.m.bin(b, Bin::Shl, s, k2);
+                    let t = self.f.t253;
+                    let v = self.raw(t, at);
+                    self.set(v);
+                }
+                6 => {
+                    // t253 at an offset nothing bounds: never moved (a read past its end faults).
+                    let x = self.value();
+                    let t = self.f.t253;
+                    let v = self.raw(t, x);
+                    self.set(v);
+                }
+                7 => {
+                    // A read through a view of the title's: never moved.
+                    let (x, at) = (self.value(), self.value());
+                    let idx = self.umin(x, 999_999);
+                    let (k218, k216, no) = (self.k.m.i32(218), self.k.m.i32(216), self.k.m.bool(false));
+                    let made = self.k.m.call(b, self.f.heap, vec![k218, idx, no, no]);
+                    let h = self.k.m.call(b, self.f.annotate, vec![k216, made, self.f.props]);
+                    let v = self.raw(h, at);
+                    self.set(v);
+                }
+                8 => {
+                    let x = self.value();
+                    let op = self.k.m.i32(118);
+                    let v = self.k.m.call(b, self.f.wave, vec![op, x]);
+                    self.set(v);
+                }
+                9 => {
+                    let (x, y, t, e) = (self.value(), self.value(), self.value(), self.value());
+                    let p = [pred::EQ, pred::IULT, pred::SLT, pred::NE][self.next(4) as usize];
+                    let c = self.k.m.cmp(b, p, x, y);
+                    let v = self.k.m.select(b, c, t, e);
+                    self.set(v);
+                }
+                10 => {
+                    // A division by a register, behind `y != 0` (the interpreter panics on 0).
+                    let (x, y) = (self.value(), self.reg());
+                    let zero = self.k.m.i32(0);
+                    let c = self.k.m.cmp(b, pred::NE, y, zero);
+                    let (t, j) = (self.k.m.new_block(), self.k.m.new_block());
+                    self.k.m.terminate(b, Term::CondBr(c, t, j));
+                    let q = self.k.m.bin(t, Bin::UDiv, x, y);
+                    self.k.m.terminate(t, Term::Br(j));
+                    let i32t = self.k.m.int(32);
+                    let p = self.k.m.phi(j, i32t);
+                    self.k.m.set_phi(p, vec![(q, t), (zero, b)]);
+                    self.cur = j;
+                    self.set(p);
+                }
+                11 => {
+                    let x = self.value();
+                    let (z, row) = (self.k.m.i32(0), self.k.m.i32(self.rows));
+                    self.rows += 1;
+                    let tid = self.tid;
+                    self.k.m.call(b, self.f.out, vec![z, z, row, z, x, tid]);
+                }
+                12 if depth > 0 => {
+                    // A branch on what the lane holds or on what every lane holds.
+                    let (x, y) = (self.value(), self.value());
+                    let p = [pred::IULT, pred::EQ, pred::SGT][self.next(3) as usize];
+                    let c = self.k.m.cmp(b, p, x, y);
+                    let both = self.next(2) == 0;
+                    self.branch(c, depth - 1, both);
+                }
+                _ => {
+                    let row = self.next(4) as u32;
+                    let (k59, row) = (self.k.m.i32(59), self.k.m.i32(row));
+                    let v = self.k.m.call(b, self.f.cb, vec![k59, self.f.user, row]);
+                    self.set(v);
+                }
+            }
+        }
+    }
+}
+
+/// A mesh program of 128 lanes (not folded yet).
+fn mesh_program(seed: u64) -> Module {
+    let (k, f) = mesh_kit();
+    let b = k.b;
+    let mut g = MeshGen { k, f, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, regs: Vec::new(), cur: b, tid: V::Const(0), rows: 0 };
+    let (k168, k128, k96, k59) = (g.k.m.i32(168), g.k.m.i32(128), g.k.m.i32(96), g.k.m.i32(59));
+    g.k.m.call(b, g.f.counts, vec![k168, k128, k128]);
+    let tid = g.k.m.call(b, g.f.tid, vec![k96]);
+    g.tid = tid;
+    g.regs.push(tid);
+    for r in 0..4u32 {
+        let row = g.k.m.i32(r);
+        let v = g.k.m.call(b, g.f.cb, vec![k59, g.f.user, row]);
+        g.regs.push(v);
+    }
+    let three = g.k.m.i32(3);
+    let t3 = g.k.m.bin(b, Bin::Mul, tid, three);
+    g.regs.push(t3);
+    g.code(3);
+    g.code(2);
+    for r in 0..g.regs.len() {
+        let (z, row) = (g.k.m.i32(0), g.k.m.i32(1000 + r as u32));
+        let (v, tid) = (g.regs[r], g.tid);
+        g.k.m.call(g.cur, g.f.out, vec![z, z, row, z, v, tid]);
+    }
+    g.k.m.terminate(g.cur, Term::Ret);
+    g.k.m
+}
+
+fn mesh_mix(seed: u64, a: u64, b: u64) -> u64 {
+    let mut x = seed ^ a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.rotate_left(29);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (x ^ (x >> 27)) & 0xffff_ffff
+}
+
+/// Runs every lane of `lanes` of a folded (and maybe cached) mesh program: block 0 of each
+/// lane in turn, sharing the group's memory, then each lane's passes to its return. Per lane,
+/// the events: outputs, the title's reads, reads of t253 past its end ("fault").
+fn run_mesh(m: &Module, lanes: &[u32], seed: u64) -> Vec<Vec<(String, Vec<u64>)>> {
+    let shifts_end = u64::from(crate::emit::shader::SLOT_STRIDES_COUNT) * 4;
+    let mut lds: HashMap<(u32, u64), u64> = HashMap::new();
+    let mut vals: Vec<Vec<Option<u64>>> = vec![vec![None; m.insts.len()]; lanes.len()];
+    let mut traces: Vec<Vec<(String, Vec<u64>)>> = vec![Vec::new(); lanes.len()];
+    let mut place: Vec<(usize, usize)> = vec![(0, usize::MAX); lanes.len()];
+    let eval = |vals: &[Option<u64>], v: V| -> u64 {
+        match v {
+            V::Inst(i) => vals[i as usize].expect("a value defined before its use"),
+            V::Const(c) => match (&m.consts[c as usize].1, m.int_bits(m.consts[c as usize].0)) {
+                (Const::Int(x), Some(bits)) => *x as u64 & mask(bits),
+                (Const::Float(bits), _) => u64::from(*bits),
+                _ => 0,
+            },
+            V::Global(g) => u64::from(g) << 32,
+            V::Func(_) => panic!("a function as a value"),
+        }
+    };
+    // Runs lane `n` from its place; with `only_entry`, stops at the end of block 0.
+    let mut step = |n: usize, only_entry: bool, lds: &mut HashMap<(u32, u64), u64>| {
+        let lane = u64::from(lanes[n]);
+        let (mut b, mut from) = place[n];
+        for _ in 0..40_000 {
+            let blk = &m.blocks[b];
+            let joined: Vec<(u32, u64)> = blk
+                .phis
+                .iter()
+                .map(|&p| {
+                    let Op::Phi(inc) = &m.insts[p as usize].op else { panic!() };
+                    let v = inc.iter().find(|x| x.1 == from).expect("a value for the edge taken");
+                    (p, eval(&vals[n], v.0))
+                })
+                .collect();
+            for (p, x) in joined {
+                vals[n][p as usize] = Some(x);
+            }
+            for &i in &blk.body {
+                let inst = &m.insts[i as usize];
+                let bits = m.int_bits(inst.ty);
+                let r = match &inst.op {
+                    Op::Bin(op, x, y) => {
+                        let (x, y) = (eval(&vals[n], *x), eval(&vals[n], *y));
+                        let bits = bits.expect("integer arithmetic");
+                        let r = match op {
+                            Bin::Add => x.wrapping_add(y),
+                            Bin::Sub => x.wrapping_sub(y),
+                            Bin::Mul => x.wrapping_mul(y),
+                            Bin::And => x & y,
+                            Bin::Or => x | y,
+                            Bin::Xor => x ^ y,
+                            Bin::Shl | Bin::LShr if y >= u64::from(bits) => panic!("a shift by {y}"),
+                            Bin::Shl => x << y,
+                            Bin::LShr => x >> y,
+                            Bin::UDiv if y == 0 => panic!("a division by zero"),
+                            Bin::UDiv => x / y,
+                            _ => panic!("an operation the generator does not make"),
+                        };
+                        r & mask(bits)
+                    }
+                    Op::Cmp(p, x, y) => {
+                        let wide = m.int_bits(m.type_of(*x)).expect("integer compare");
+                        let (x, y) = (eval(&vals[n], *x), eval(&vals[n], *y));
+                        let (sx, sy) = (signed(wide, x), signed(wide, y));
+                        u64::from(match *p {
+                            pred::EQ => x == y,
+                            pred::NE => x != y,
+                            pred::IULT => x < y,
+                            pred::SLT => sx < sy,
+                            pred::SGT => sx > sy,
+                            _ => panic!("a compare the generator does not make"),
+                        })
+                    }
+                    Op::Select(c, t, f) => {
+                        if eval(&vals[n], *c) != 0 { eval(&vals[n], *t) } else { eval(&vals[n], *f) }
+                    }
+                    Op::Cast(op, x) => {
+                        let x = eval(&vals[n], *x);
+                        match op {
+                            Cast::Bitcast | Cast::ZExt => x,
+                            _ => panic!("a cast the generator does not make"),
+                        }
+                    }
+                    Op::Gep(_, p, idx) => {
+                        let p = eval(&vals[n], *p);
+                        p + (eval(&vals[n], idx[1]) & 0xffff_ffff)
+                    }
+                    Op::Store(p, v) => {
+                        let (p, v) = (eval(&vals[n], *p), eval(&vals[n], *v));
+                        let key = ((p >> 32) as u32, p & 0xffff_ffff);
+                        if let Some(&old) = lds.get(&key) {
+                            assert_eq!(old, v, "lanes wrote different values to the same shared word");
+                        }
+                        lds.insert(key, v);
+                        0
+                    }
+                    Op::Load(p) => {
+                        let p = eval(&vals[n], *p);
+                        *lds.get(&((p >> 32) as u32, p & 0xffff_ffff)).expect("a shared word read before it is written")
+                    }
+                    Op::Call(f, args) => {
+                        let a: Vec<u64> = args.iter().map(|&v| eval(&vals[n], v)).collect();
+                        let name = m.funcs[*f as usize].name.as_str();
+                        match name {
+                            "dx.op.flattenedThreadIdInGroup.i32" => lane,
+                            "dx.op.binary.i32" => {
+                                let (x, y) = (a[1] as u32, a[2] as u32);
+                                u64::from(match a[0] {
+                                    40 => x.min(y),
+                                    39 => x.max(y),
+                                    op => panic!("binary.i32 {op}"),
+                                })
+                            }
+                            "dx.op.cbufferLoadLegacy.i32" => mesh_mix(seed, 59, a[2]),
+                            "dx.op.createHandleFromBinding" => (1 << 40) | a[2],
+                            "dx.op.createHandleFromHeap" => (2 << 40) | a[1],
+                            "dx.op.annotateHandle" => a[1],
+                            "dx.op.rawBufferLoad.i32" => {
+                                let (h, at) = (a[1], a[2]);
+                                match (h >> 40, h & 0xff_ffff_ffff) {
+                                    (1, 252) => mesh_mix(seed, 252, at),
+                                    (1, 253) => {
+                                        if at + 4 > shifts_end {
+                                            traces[n].push(("fault t253".into(), vec![at]));
+                                            0
+                                        } else {
+                                            mesh_mix(seed, 253, at)
+                                        }
+                                    }
+                                    (2, idx) => {
+                                        traces[n].push(("title read".into(), vec![idx, at]));
+                                        mesh_mix(seed, idx, at)
+                                    }
+                                    other => panic!("a read through {other:?}"),
+                                }
+                            }
+                            // Every lane's own value: the cache moves this only of a value
+                            // every lane holds alike.
+                            "dx.op.waveReadLaneFirst.i32" => a[1],
+                            "dx.op.setMeshOutputCounts" | "dx.op.storeVertexOutput.i32" => {
+                                traces[n].push((name.to_owned(), a));
+                                0
+                            }
+                            "dx.op.barrier" => 0,
+                            _ => panic!("a call of {name} the generator does not make"),
+                        }
+                    }
+                    _ => panic!("an instruction the generator does not make"),
+                };
+                vals[n][i as usize] = Some(r);
+            }
+            if only_entry && b == 0 {
+                let Some(Term::Br(t)) = blk.term else { panic!("block 0 of a fold branches to its loop") };
+                place[n] = (t, 0);
+                return;
+            }
+            from = b;
+            b = match blk.term.expect("a terminator") {
+                Term::Ret => {
+                    traces[n].push(("ret".into(), Vec::new()));
+                    return;
+                }
+                Term::Br(t) => t,
+                Term::CondBr(c, t, f) => {
+                    if eval(&vals[n], c) != 0 { t } else { f }
+                }
+            };
+        }
+        traces[n].push(("still running".into(), Vec::new()));
+    };
+    for n in 0..lanes.len() {
+        step(n, true, &mut lds);
+    }
+    for n in 0..lanes.len() {
+        step(n, false, &mut lds);
+    }
+    traces
+}
+
+/// The fold of a mesh program of 128 lanes; panics if it does not fold.
+fn folded_mesh(seed: u64) -> Module {
+    let mut m = mesh_program(seed);
+    if let Err(e) = verify(&m) {
+        panic!("seed {seed}: the generator made {e}");
+    }
+    let i32t = m.int(32);
+    assert!(m.fold_mesh_wave32(4, i32t), "seed {seed}: the program does not fold");
+    m
+}
+
+#[test]
+fn the_uniform_cache_of_random_folded_meshes_changes_no_lane() {
+    let lanes = [0u32, 3, 17, 31];
+    let (mut cached, mut moved, mut reloads) = (0usize, 0u32, 0u32);
+    for seed in 1..=500u64 {
+        let plain = folded_mesh(seed);
+        let mut m = folded_mesh(seed);
+        let made = m.cache_fold_uniforms();
+        if let Err(e) = verify(&m) {
+            panic!("seed {seed}: {e}");
+        }
+        m.write();
+        if let Some((_, c)) = made {
+            cached += 1;
+            moved += c.moved;
+            reloads += c.reloads;
+        }
+        for s in [seed, seed ^ 0xdead_beef] {
+            let want = run_mesh(&plain, &lanes, s);
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_mesh(&m, &lanes, s)))
+                .unwrap_or_else(|_| panic!("seed {seed}/{s}: the cached program panicked"));
+            assert_eq!(got, want, "seed {seed}/{s}");
+        }
+    }
+    // The programs hold the chains the cache is for: it finds work in a good part of them (216 of
+    // 500 at the first run; for the rest it declines, and they check that declining changes nothing).
+    eprintln!("uniform cache: {cached} of 500 programs cached, {moved} values moved, {reloads} reads back");
+    assert!(cached > 150 && moved > 2000 && reloads > 500, "{cached} cached, {moved} moved, {reloads} reads back");
+}
+
+/// One pass's table chain leaves the loop: the list word, its UMin and the shift read go to
+/// block 0 and into shared memory; the title's read, its handle, the lane's value, the
+/// division and the unbounded shift read stay; block 0 ends its words with one barrier.
+#[test]
+fn the_uniform_cache_moves_the_table_chain_and_leaves_the_rest() {
+    let (mut k, f) = mesh_kit();
+    let b0 = k.b;
+    let i32t = k.m.int(32);
+    let (k168, k128, k96, k59, k0, k1, k4, k5, k2, k139) =
+        (k.m.i32(168), k.m.i32(128), k.m.i32(96), k.m.i32(59), k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(5), k.m.i32(2), k.m.i32(139));
+    k.m.call(b0, f.counts, vec![k168, k128, k128]);
+    let tid = k.m.call(b0, f.tid, vec![k96]);
+    let row = k.m.call(b0, f.cb, vec![k59, f.user, k0]);
+    let body = k.m.new_block();
+    k.m.terminate(b0, Term::Br(body));
+    let s = k.m.bin(body, Bin::LShr, row, k5);
+    let at = k.m.bin(body, Bin::Shl, s, k2);
+    let word = k.m.call(body, f.raw, vec![k139, f.t252, at, k0, k1, k4]);
+    let (k40, k999, k218, k216, no) = (k.m.i32(40), k.m.i32(999_999), k.m.i32(218), k.m.i32(216), k.m.bool(false));
+    let idx = k.m.call(body, f.bin, vec![k40, word, k999]);
+    let kslot = k.m.i32(2_097_151);
+    let slot = k.m.call(body, f.bin, vec![k40, word, kslot]);
+    let soff = k.m.bin(body, Bin::Shl, slot, k2);
+    let shift = k.m.call(body, f.raw, vec![k139, f.t253, soff, k0, k1, k4]);
+    let unbounded = k.m.call(body, f.raw, vec![k139, f.t253, word, k0, k1, k4]);
+    let made = k.m.call(body, f.heap, vec![k218, idx, no, no]);
+    let h = k.m.call(body, f.annotate, vec![k216, made, f.props]);
+    let lane_at = k.m.bin(body, Bin::Add, tid, shift);
+    let title = k.m.call(body, f.raw, vec![k139, h, lane_at, k0, k1, k4]);
+    let div = k.m.bin(body, Bin::UDiv, row, k5);
+    let sum = k.m.bin(body, Bin::Add, title, div);
+    let sum = k.m.bin(body, Bin::Add, sum, unbounded);
+    let extra: Vec<V> = (0..6u32).map(|n| { let kn = k.m.i32(n); k.m.bin(body, Bin::Xor, word, kn) }).collect();
+    let mut acc = sum;
+    for e in extra {
+        acc = k.m.bin(body, Bin::Add, acc, e);
+    }
+    k.m.call(body, f.out, vec![k0, k0, k0, k0, acc, tid]);
+    k.m.terminate(body, Term::Ret);
+    let _ = i32t;
+    let plain = { let mut p = Module::default(); std::mem::swap(&mut p, &mut k.m); p };
+    let mut m = plain;
+    let i32t = m.int(32);
+    assert!(m.fold_mesh_wave32(4, i32t));
+    let before = run_mesh(&m, &[0, 9, 31], 7);
+    let (_, c) = m.cache_fold_uniforms().expect("the chain is cached");
+    verify(&m).unwrap();
+    m.write();
+    assert_eq!(run_mesh(&m, &[0, 9, 31], 7), before);
+    let in0 = |m: &Module, v: V| m.blocks[0].body.contains(&inst_id(v));
+    for v in [s, at, word, idx, slot, soff, shift] {
+        assert!(in0(&m, v), "{v:?} computed once, before the loop");
+    }
+    for v in [made, h, title, lane_at, div, unbounded] {
+        assert!(!in0(&m, v), "{v:?} stays in the loop");
+    }
+    assert!(c.words >= 3 && c.reloads >= 3, "{c:?}");
+    let barriers = m.blocks[0].body.iter().filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier")).count();
+    assert_eq!(barriers, 1);
+}
+
+/// Not a fold's loop, or too little to move: nothing changes.
+#[test]
+fn the_uniform_cache_leaves_what_is_no_fold_alone() {
+    let mut k = kit();
+    let b = k.b;
+    let one = k.m.i32(1);
+    let _ = k.m.call(b, k.pure, vec![one, one, one]);
+    k.m.terminate(b, Term::Ret);
+    assert!(k.m.cache_fold_uniforms().is_none());
 }

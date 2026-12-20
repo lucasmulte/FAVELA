@@ -658,6 +658,7 @@
     "splash.cpu": "Uso da CPU: {0}%",
     "splash.elapsed": "decorrido {0}",
     "splash.esc_background": "Esc: deixar em segundo plano",
+    "splash.esc_hold_card": "segure Esc para tirar esta tela (o jogo segue carregando)…",
     "splash.esc_hold_show": "segure Esc para ver o jogo…",
     "splash.left_little": "quase pronto",
     "splash.left_minutes": "faltam ~{0} min {1} s",

@@ -106,7 +106,7 @@ pub fn device_at_start(playstation: bool) -> Option<Used> {
 /// the game, or it is motion alone while a host pad is connected
 /// ([`device::mouse_picks_keys`]).
 pub(crate) fn note_mouse_used(motion_only: bool) {
-    if device::mouse_picks_keys(motion_only, larp_gpu::splash::covering(), host_pad_connected()) {
+    if device::mouse_picks_keys(motion_only, larp_gpu::splash::holds_input(), host_pad_connected()) {
         note_used(Used::Keys);
     }
 }
@@ -1906,7 +1906,8 @@ mod host {
     /// mouse slow with it in front, 10/12/2026). The screen reads its Esc
     /// itself; F9 and the other keys of ours wait for the game to be shown.
     pub(super) fn keys() -> Vec<KeyState> {
-        if larp_gpu::splash::covering() {
+        // (FAVELA 16/12: and while the preparation's card is up over it, `holds_input`.)
+        if larp_gpu::splash::holds_input() {
             return Vec::new();
         }
         let mut down: Vec<u8> = Vec::new();

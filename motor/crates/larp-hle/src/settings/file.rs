@@ -37,6 +37,7 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Experiments => "experimentos",
     }
 }
 
@@ -191,6 +192,7 @@ fn localize_start_reason(why: &str) -> &str {
         "the game's code is changed before it runs, once, at start" => "setting.start_reason.code_patch",
         larp_game::settings::REFLECTION_QUALITY_WHEN => "setting.start_reason.reflections",
         larp_game::settings::HDR_WHEN => "setting.start_reason.hdr",
+        larp_game::settings::EXPERIMENT_WHEN => return "a chave do experimento é lida uma vez, ao abrir",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -210,13 +212,17 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Untested] {
+    for page in [Page::Picture, Page::Untested, Page::Experiments] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
+            ),
+            Page::Experiments => out.push_str(
+                "; Experimentos (FAVELA): chaves em medição, desligadas; cada uma ligada vira a variável LARP_* dela\n\
+                 ; no início da próxima abertura (uma variável já definida no ambiente vence).\n",
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));

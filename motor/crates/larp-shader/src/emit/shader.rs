@@ -62,6 +62,26 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// dword for it ([`USER_VIEW_BIAS`]).
 pub const SLOT_SHIFTS: u8 = 253;
 
+/// `LARP_INLINE_SHIFTS` (FAVELA 16/12, after the idea of skuza-oss/vodka PR #3386
+/// `VODKA_INLINE_SHIFTS` and larpcity/larp #6605, GPL-3.0; our own code): the bits of a
+/// table list's word ([`SLOT_TABLES`]) that hold its raw view's shift over 4 (0 to 3: 0, 4,
+/// 8 or 12 bytes, as [`SLOT_SHIFTS`] would give), from bit [`SHIFT_IN_WORD_AT`]. The host
+/// writes them with every word that names a host slot, and the shader takes the slot (or
+/// the place of bytes in the heap view) as the word without them: a raw view read through
+/// a table needs no read of [`SLOT_SHIFTS`], whose address hung on the word read before it.
+///
+/// They are free: a word names a host slot below [`SLOT_STRIDES_COUNT`] (2^21; every slot
+/// of a view heap lies below it), or it has bit 31 set ([`CONSTANTS_IN_HEAP`],
+/// [`BYTES_IN_HEAP`]) and a place in its low 28 bits (an offset below [`CONSTANTS_REACH`],
+/// in units of 16 bytes: below 2^27). Bits 28 to 30 of a word are 0 either way
+/// (`const` checks below); a place's word never carries a shift.
+pub const SHIFT_IN_WORD: u32 = 3 << SHIFT_IN_WORD_AT;
+/// The low bit of [`SHIFT_IN_WORD`].
+pub const SHIFT_IN_WORD_AT: u32 = 29;
+const _: () = assert!(SLOT_STRIDES_COUNT <= 1 << SHIFT_IN_WORD_AT);
+const _: () = assert!(CONSTANTS_REACH / 16 <= 1 << 28);
+const _: () = assert!(SHIFT_IN_WORD & CONSTANTS_IN_HEAP == 0);
+
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
 /// the byte offset of the table's list there times 8, and the descriptor at
@@ -208,6 +228,13 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// The same rows read at an unknown row are always right. Ported from larpcity
 /// 038c34e (GPL-3.0-or-later), there on by default on NVIDIA; opt-in here.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets
+/// (`LARP_LIST_WORD_ROOT`, `lower.rs` `list_word_root`): the word the
+/// stage's lists ([`SLOT_TABLES`]) hold at this bind for entry
+/// `dword / 8` of the descriptor table of root parameter `slot`, the
+/// word the program would load from the list. (`sites::USER_POSITIONS`
+/// takes 0x10b and `sites::USER_RTAS_HEAP` 0x10c.)
+pub const USER_LIST_WORD: u32 = 0x10d;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -913,6 +940,19 @@ impl Shader {
         let passes = threads / 32;
         if self.m.fold_mesh_wave32(passes, self.t.i32) {
             self.threads = Some([32, 1, 1]);
+            // FAVELA (16/12, fa-vegetacao): the uniform cache, for the programs asked
+            // (`LARP_FOLD_CACHE_PROGRAMS`); the shared memory it makes is the group's
+            // (the PSV0 names its bytes).
+            if super::fold_cache_for(super::by_hash::current_hash())
+                && let Some((lds, made)) = self.m.cache_fold_uniforms()
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                self.lds = Some(lds);
+                self.lds_dwords = made.words.max(1);
+                super::FOLD_CACHE_PROGRAMS.fetch_add(1, Relaxed);
+                super::FOLD_CACHE_MOVED.fetch_add(u64::from(made.moved), Relaxed);
+                super::FOLD_CACHE_WORDS.fetch_add(u64::from(made.words), Relaxed);
+            }
             true
         } else {
             false
@@ -926,6 +966,13 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        // FAVELA (`LARP_PS_HELPER_EXIT`, off by default): helper lanes leave at the entry of a
+        // pixel program with no quad read, so its first-lane reads are uniform again; before
+        // the clean-up, which folds the guards' selects.
+        if self.pixel && super::ps_helper_exit_for(super::by_hash::current_hash()) {
+            let done = self.m.helper_exit();
+            super::count_ps_helper_exit(done);
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

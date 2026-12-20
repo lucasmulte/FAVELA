@@ -21,6 +21,7 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod amdgen;
+mod vendor_profile;
 pub mod achievements;
 pub mod photo;
 pub mod preview;

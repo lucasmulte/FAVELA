@@ -140,6 +140,13 @@ static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 static PREP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
+/// Whether the whole panel (F9) is what shows: the only view that reads
+/// the card's busy share ([`second`]; the small one stops at the rate).
+/// FAVELA (17/12, vodka-async G2): the card's clock runs only for it.
+pub(crate) fn whole_shown() -> bool {
+    toggles() % VIEWS == WHOLE && super::shown()
+}
+
 pub(crate) fn second(busy_percent: f64, copied_mb: f64, prep_ms: f64) {
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);

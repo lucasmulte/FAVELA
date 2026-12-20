@@ -1,8 +1,8 @@
 # Código-fonte do motor FAVELA / FAVELA engine source
 
-Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.18** (motor **FAVELA-34**), como exige a GPL-3.0. É a árvore do commit **b66399b** (`b66399b2788fb6dbb22a44a1d85bc6b2c3d7918b`) do ramo de integração do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders do jogo (nem corrigidos nem traduzidos) e sem arquivos de nenhum jogo.
+Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.19** (motor **FAVELA-36**), como exige a GPL-3.0. É a árvore do commit **4c303ee** (`4c303eeb30340aea17681f81cdba937c2cd35a7a`) do ramo de integração do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders do jogo (nem corrigidos nem traduzidos) e sem arquivos de nenhum jogo.
 
-This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.18** (engine **FAVELA-34**), as the GPL-3.0 requires: the tree of commit **b66399b** (`b66399b2788fb6dbb22a44a1d85bc6b2c3d7918b`) of the project's integration branch (tracked files only), **without** `target/`, BCPack tables, any of the game's shaders (corrected or translated) and any game file.
+This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.19** (engine **FAVELA-36**), as the GPL-3.0 requires: the tree of commit **4c303ee** (`4c303eeb30340aea17681f81cdba937c2cd35a7a`) of the project's integration branch (tracked files only), **without** `target/`, BCPack tables, any of the game's shaders (corrected or translated) and any game file.
 
 Diferenças em relação ao commit (só textos, para não publicar caminhos do PC de desenvolvimento): os caminhos de desenvolvimento `D:\…` viraram `X:\favela…` (comentários, documentação e alguns testes), um texto de teste perdeu o nome de uma pasta de pacote do Windows, e os finais de linha estão em LF. O `perfis-qualidade.ini` entra no executável (`include_str!`): no binário, essa linha de comentário ainda traz o caminho original; os valores são os mesmos. Arquivos tocados:
 
@@ -16,14 +16,17 @@ Differences from the commit (text only, so that no development-PC paths are publ
 - `crates/larp-gpu/src/overlay.rs`: caminho de desenvolvimento -> X:\favela (2x)
 - `crates/larp-gpu/src/splash.rs`: caminho de desenvolvimento -> X:\favela (3x)
 - `crates/larp-hle/src/modules/saveinfo.rs`: pasta de pacote do Windows -> App_x (1x)
-- `docs/dlss5-design.md`: caminho de desenvolvimento -> X:\favela (1x)
+
+Fora desta pasta / Left out of this folder:
+
+- `docs/dlss5-design.md`: documento de projeto de uma função desligada; não entra na compilação
 
 ## Compilar / Build
 
 - Rust na versão de `rust-toolchain.toml`, ferramentas C++ do MSVC e um Windows SDK. Veja `README.md` e `docs/setup-and-quickstart.md` (herdados do ReLarpory).
-- O binário do instalador foi compilado com `cargo build --locked --release -p larp --features external-tables --target x86_64-pc-windows-msvc`, `CARGO_PROFILE_RELEASE_DEBUG=0`, `CARGO_PROFILE_RELEASE_STRIP=symbols` e `RUSTFLAGS` com `--remap-path-prefix` (para não gravar a pasta do usuário). Isso muda só os textos de caminho dentro do binário, não o funcionamento.
+- Esta fonte foi publicada depois do instalador, na 0.6.25. O binário foi compilado com `cargo build --locked --release -p larp --features external-tables --target x86_64-pc-windows-msvc`.
 - A compilação precisa de uma **tabela BCPack sua**, em `crates/larp-formats/src/bcpack-tables.bin` (ignorada pelo git), ou compile com `--features external-tables` e ponha a tabela ao lado do executável (ou em `%LOCALAPPDATA%\FAVELA\bcpack\`). A tabela **não** é distribuída aqui.
 
 - Rust at the version in `rust-toolchain.toml`, the MSVC C++ tools and a Windows SDK. See `README.md` and `docs/setup-and-quickstart.md` (inherited from ReLarpory).
-- The installer's binary was built with `cargo build --locked --release -p larp --features external-tables --target x86_64-pc-windows-msvc`, `CARGO_PROFILE_RELEASE_DEBUG=0`, `CARGO_PROFILE_RELEASE_STRIP=symbols` and `RUSTFLAGS` with `--remap-path-prefix` (so the user's folder is not recorded). That changes only the path strings inside the binary, not how it works.
+- This source was published after the installer, with 0.6.25. The binary was built with `cargo build --locked --release -p larp --features external-tables --target x86_64-pc-windows-msvc`.
 - Building needs **your own BCPack table** in `crates/larp-formats/src/bcpack-tables.bin` (ignored by git), or build with `--features external-tables` and put the table beside the executable (or in `%LOCALAPPDATA%\FAVELA\bcpack\`). The table is **not** distributed here.

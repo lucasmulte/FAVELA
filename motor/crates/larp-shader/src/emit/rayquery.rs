@@ -114,6 +114,44 @@ impl<'a> Lower<'a> {
 //
 //impl<'a> Lower<'a> {
 //~ end
+//~ ray tracing
+    /// `read`'s committed-hit values from block `d`: with [`rq_branch`] read in a block of their
+    /// own that only the lanes where `hit` holds enter, each joined by a phi to its value for a
+    /// miss (`miss`, made only then: constants, or values made in `d` before the call); else read
+    /// in `d` as they are, `miss` not called, so the translation is the one before the switch.
+    /// Returns the block to go on in and the values.
+    fn committed_reads(
+        &mut self,
+        d: usize,
+        hit: V,
+        read: impl FnOnce(&mut Self, usize) -> Vec<V>,
+        miss: impl FnOnce(&mut Self) -> Vec<V>,
+    ) -> (usize, Vec<V>) {
+        if !super::rq_branch() {
+            let values = read(self, d);
+            return (d, values);
+        }
+        let (get, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(d, Term::CondBr(hit, get, join));
+        let values = read(self, get);
+        self.s.m.terminate(get, Term::Br(join));
+        let misses = miss(self);
+        debug_assert_eq!(values.len(), misses.len());
+        let joined = values
+            .into_iter()
+            .zip(misses)
+            .map(|(v, m)| {
+                let ty = self.s.m.type_of(v);
+                let phi = self.s.m.phi(join, ty);
+                self.s.m.set_phi(phi, vec![(v, get), (m, d)]);
+                phi
+            })
+            .collect();
+        (join, joined)
+    }
+//~ was
+//~ end
+
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
@@ -287,17 +325,42 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+//~ ray tracing
+        // (LARP_RQ_BRANCH: read only where the query hit; every reader selects on `hit`.)
+        let (done_end, t) = if site.needs_t() {
+            let (end, t) = self.committed_reads(
+                done,
+                hit,
+                |l, b| vec![l.s.op(b, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq])],
+                |_| vec![no_t],
+            );
+            (end, t.first().copied())
+        } else {
+            (done, None)
+        };
+        self.s.m.terminate(done_end, Term::Br(join));
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        self.s.m.set_phi(phi, vec![(hit, done_end), (fls, c)]);
         let mut values = vec![(phi, fls)];
         if let Some(t) = t {
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            self.s.m.set_phi(phi_t, vec![(t, done_end), (no_t, c)]);
             values.push((phi_t, no_t));
         }
+//~ was
+//        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+//        self.s.m.terminate(done, Term::Br(join));
+//        self.cur = join;
+//        let phi = self.s.m.phi(join, i1);
+//        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+//        let mut values = vec![(phi, fls)];
+//        if let Some(t) = t {
+//            let phi_t = self.s.m.phi(join, f32t);
+//            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+//            values.push((phi_t, no_t));
+//        }
+//~ end
         let out = self.end_guarded(gate, &values);
         Ok(Traced { hit: out[0], t: t.map(|_| out[1]) })
     }
@@ -785,27 +848,68 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
-        let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
 //~ ray tracing
-        let mut fields = self.query_fields(d, rq, true);
-        // (the object-to-world matrix's rows, where a load after the ring reads one)
-        if !s.matrix().is_empty() {
-            let rows = self.query_matrix(d, rq);
-            fields.extend(rows);
-        }
-//~ was
-//        let fields = self.query_fields(d, rq, true);
-//~ end
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        // LARP_RQ_BRANCH: the committed hit's state (t, facing, barycentrics, the fields, the
+        // matrix rows, the geometry) is read only where the query hit; a miss takes the values
+        // below, and every reader of these selects on `hit` (the samples of a diagnostics build
+        // read the raw t and facing: there a miss gives t max and front-facing false). Off, the
+        // reads and the constants after them come in the order they did before the switch.
+        let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
+        let has_matrix = !s.matrix().is_empty();
+        let miss_t = super::rq_branch().then(|| self.as_float(ray[7]));
+        let (after, read) = self.committed_reads(
+            d,
+            hit,
+            |l, b| {
+                let t = l.s.op(b, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+                let front = l.s.op(b, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+                let bary = needs_bary.then(|| l.query_barycentrics(b, rq, true));
+                let mut fields = l.query_fields(b, rq, true);
+                // (the object-to-world matrix's rows, where a load after the ring reads one)
+                if has_matrix {
+                    let rows = l.query_matrix(b, rq);
+                    fields.extend(rows);
+                }
+                // (for the samples: the geometry index itself)
+                let geometry = l.s.op(b, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+                let mut values = vec![t, front, geometry];
+                values.extend(bary.iter().flatten().copied());
+                values.extend(fields);
+                values
+            },
+            |l| {
+                let (fls, zero, no_t) = (l.s.m.bool(false), l.s.m.i32(0), l.s.m.f32(0));
+                let n_bary = 2 * usize::from(needs_bary);
+                let n_fields = 5 + if has_matrix { 12 } else { 0 };
+                let mut m = vec![miss_t.unwrap_or(no_t), fls, zero];
+                m.extend(std::iter::repeat_n(no_t, n_bary));
+                m.extend(std::iter::repeat_n(zero, n_fields));
+                m
+            },
+        );
+        self.cur = after;
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        let (t, front, geometry) = (read[0], read[1], read[2]);
+        let bary: Option<[V; 2]> = needs_bary.then(|| [read[3], read[4]]);
+        let fields: Vec<V> = read[3 + 2 * usize::from(needs_bary)..].to_vec();
         let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
+//~ was
+//        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+//        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+//        let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
+//        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
+//        let fields = self.query_fields(d, rq, true);
+//        // (for the samples: the geometry index itself)
+//        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+//        let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+//        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+//        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+//        values.extend(fields.iter().map(|&v| (v, zero)));
+//        let out = self.end_guarded(gate, &values);
+//~ end
         let j = self.cur;
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
         let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();

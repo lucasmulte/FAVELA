@@ -154,6 +154,11 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// FAVELA (16/12, build de teste do dono): an experiment in measurement: the variable `.0`
+    /// (a `LARP_*` switch) given the value `.1` at the next start when the line is on
+    /// (`larp_hle::settings::apply_experiments`, before the title and any translation read it),
+    /// unless the variable is already set. Off by default.
+    Experiment(&'static str, &'static str),
 }
 
 impl Target {
@@ -194,6 +199,7 @@ impl Target {
             Target::Hdr(HdrPart::Output) => Some("off"),
             Target::Hdr(HdrPart::MaxNits) => Some("auto"),
             Target::Hdr(HdrPart::PaperWhite) => Some("150"),
+            Target::Experiment(..) => Some("off"),
         }
     }
 
@@ -230,6 +236,7 @@ impl Target {
             | Target::Console
             | Target::HostRt
             | Target::Hdr(_)
+            | Target::Experiment(..)
             | Target::Language => false,
         }
     }
@@ -330,6 +337,9 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// FAVELA (16/12): the experiments in measurement ([`Target::Experiment`]), section
+    /// `[experimentos]`.
+    Experiments,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -425,6 +435,23 @@ const fn untested(
     when: When,
 ) -> Setting {
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
+}
+
+/// FAVELA (16/12): why an experiment waits for the next start.
+pub const EXPERIMENT_WHEN: &str = "an experiment's switch is read once, before the title starts";
+
+/// FAVELA (16/12, build de teste do dono): one experiment in measurement ([`Target::Experiment`]).
+const fn experiment(key: &'static str, label: &'static str, about: &'static str, var: &'static str, value: &'static str) -> Setting {
+    Setting {
+        key,
+        page: Page::Experiments,
+        label,
+        about,
+        target: Target::Experiment(var, value),
+        choices: SWITCH,
+        when: When::Start(EXPERIMENT_WHEN),
+        env: None,
+    }
 }
 
 /// The key of the console's option, which `larp run` reads before the rest.
@@ -1334,6 +1361,30 @@ pub const SETTINGS: &[Setting] = &[
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    // FAVELA (16/12, build de teste do dono): the experiments in measurement, each off by default
+    // and at the next start (`larp_hle::settings::apply_experiments`), on the Desempenho tab.
+    experiment("exp_list_word_root_off", "Experimento: desligar a T2 list word na raiz", "A T2 (LARP_LIST_WORD_ROOT: a list word lida em lugar fixo vira root constant, menos leituras de tabela) vem LIGADA nesta build. Ligar esta linha a DESLIGA (LARP_LIST_WORD_ROOT=0). Com INLINE_SHIFTS ligado ela já se desliga sozinha (as duas ainda não se juntam).", "LARP_LIST_WORD_ROOT", "0"),
+    experiment("exp_inline_shifts", "Experimento: shifts embutidos", "Em medição. LARP_INLINE_SHIFTS (lote dos forks): o deslocamento da tabela vai na própria palavra, uma leitura a menos por recurso.", "LARP_INLINE_SHIFTS", "1"),
+    experiment("exp_legacy_denom_floor", "Experimento: piso do denominador legado", "Em medição. LARP_LEGACY_DENOM_FLOOR (lote dos forks): divisão legada com piso no denominador, menos instruções.", "LARP_LEGACY_DENOM_FLOOR", "1"),
+    experiment("exp_discard_zero", "Experimento: descarte sem zerar", "Em medição. LARP_DISCARD_ZERO (lote dos forks): barreiras de textura que só descartam conteúdo deixam de zerar.", "LARP_DISCARD_ZERO", "1"),
+    experiment("exp_fast_commit", "Experimento: commit rápido de pipelines", "Em medição. LARP_FAST_COMMIT (lote dos forks): o carregamento do mundo para de consultar pipelines quando a resposta já não muda (menos CPU).", "LARP_FAST_COMMIT", "1"),
+    experiment("exp_rq_branch", "Experimento: RayQuery com desvio", "Desligado nesta build: na pilha ele CUSTOU +2,2 ms (decomposição de 17/12), apesar de −1,23 ms sozinho. Fica de fora até a causa ser achada. Ligar esta linha o liga (LARP_RQ_BRANCH=1), só para comparar.", "LARP_RQ_BRANCH", "1"),
+    experiment("exp_mesh_counts", "Experimento: contagens exatas dos mesh", "Em medição. LARP_MESH_COUNTS=exact: o mesh shader declara as contagens exatas de vértices e primitivas.", "LARP_MESH_COUNTS", "exact"),
+    experiment("exp_tlas_fast_trace_off", "Experimento: desligar a TLAS para traçado rápido", "A TLAS para traçado rápido (a estrutura de topo do RT feita para traçar rápido) vem LIGADA nesta build. Ligar esta linha a DESLIGA (LARP_TLAS_FAST_TRACE=0).", "LARP_TLAS_FAST_TRACE", "0"),
+    experiment("exp_clzero_shared_off", "Experimento: desligar as regiões compartilhadas do clzero", "As regiões graváveis compartilhadas entre threads na emulação do clzero (fc4: −1,08 ms, quadro 512 igual) vêm LIGADAS nesta build. Ligar esta linha as DESLIGA (LARP_CLZERO_SHARED_REGIONS=0).", "LARP_CLZERO_SHARED_REGIONS", "0"),
+    experiment("exp_blas_static_fast_trace_off", "Experimento: desligar a BLAS estática para traçado rápido", "A BLAS estática para traçado rápido (as estruturas de baixo que o jogo nunca atualiza feitas para traçar rápido) vem LIGADA nesta build. Ligar esta linha a DESLIGA (LARP_BLAS_STATIC_FAST_TRACE=0).", "LARP_BLAS_STATIC_FAST_TRACE", "0"),
+    experiment("exp_blas_tlas_barrier_off", "Experimento: tirar a barreira BLAS→TLAS", "Correção de exatidão LIGADA nesta build. Ligar esta linha a DESLIGA (LARP_RT_BLAS_TLAS_BARRIER=0), só para comparar.", "LARP_RT_BLAS_TLAS_BARRIER", "0"),
+    experiment("exp_fp16_safe", "Experimento: FP16 modo seguro", "Em medição. LARP_NATIVE_FP16_SAFE: o FP16 nativo só onde o resultado é o exato (FMA, rcp, sqrt e NaN pelo caminho exato).", "LARP_NATIVE_FP16_SAFE", "1"),
+    experiment("exp_fp16_off", "Experimento: desligar o FP16 por programa", "O FP16 por programa (−1,27 ms, quadro igual) vem LIGADO nesta build. Ligar esta linha o DESLIGA (LARP_NATIVE_FP16_PROGRAMS=0), para comparar.", "LARP_NATIVE_FP16_PROGRAMS", "0"),
+    experiment("exp_wait_merge", "Experimento: juntar esperas", "Em medição. LARP_WAIT_MERGE: esperas globais do jogo seguradas até o próximo trabalho (menos barreiras).", "LARP_WAIT_MERGE", "1"),
+    experiment("exp_ps_helper_exit", "Experimento: tela cheia sem lanes auxiliares", "Em medição. LARP_PS_HELPER_EXIT=familia: nos 6 shaders da luz por tiles, as lanes auxiliares saem na entrada (laço de luzes uniforme).", "LARP_PS_HELPER_EXIT", "familia"),
+    experiment("exp_fold_cache", "Experimento: cache da vegetação dobrada", "Em medição. LARP_FOLD_CACHE_PROGRAMS=vegetacao: os mesh da vegetação calculam uma vez o que cada passada repete (−8 a −17 % de executado nesses shaders).", "LARP_FOLD_CACHE_PROGRAMS", "vegetacao"),
+    experiment("exp_legacy_kpos", "Experimento: produto legado por constante", "Em medição. LARP_LEGACY_KPOS=familia: produto legado por constante positiva sem a guarda (bit a bit igual; ganho pequeno).", "LARP_LEGACY_KPOS", "familia"),
+    experiment("exp_dlss_recovery", "Experimento: M3 saída bilinear se o DLSS falhar", "Correção de fidelidade, sem prova ainda. LARP_DLSS_RECOVERY (Kelvaroq M3): quadro que o DLSS não avalia vira a cor nativa ampliada por bilinear, em vez de imagem velha.", "LARP_DLSS_RECOVERY", "1"),
+    experiment("exp_dlss_mask_check", "Experimento: M4 máscara reativa do DLSS", "Correção de fidelidade, sem prova ainda. LARP_DLSS_MASK_CHECK (Kelvaroq M4): a máscara reativa só vai ao Ray Reconstruction quando o NGX consegue lê-la.", "LARP_DLSS_MASK_CHECK", "1"),
+    experiment("exp_hdr_linear_ui", "Experimento: M1 interface em luz linear no HDR", "Correção de fidelidade, sem prova ainda. LARP_HDR_LINEAR_UI (Kelvaroq M1): no HDR10 com plano de interface, a interface é composta sobre a cena em luz linear.", "LARP_HDR_LINEAR_UI", "1"),
+    experiment("exp_hdr_metadata", "Experimento: M2 metadados HDR do monitor", "Correção de fidelidade, sem prova ainda. LARP_HDR_METADATA (Kelvaroq M2): SetHDRMetaData(HDR10) e a saída do monitor depois de SetColorSpace1.", "LARP_HDR_METADATA", "1"),
+    experiment("exp_sharpener_cas", "Experimento: afiador CAS no lugar do NIS", "Sem prova ainda (A/B visual pendente). LARP_SHARPENER=cas: AMD FidelityFX CAS (MIT) no lugar do NIS quando a nitidez for maior que 0. Sem esta linha, o NIS como na 0.6.17.", "LARP_SHARPENER", "cas"),
 ];
 
 #[cfg(test)]

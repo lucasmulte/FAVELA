@@ -794,10 +794,308 @@ pub(crate) fn record_picture(
     }
 }
 
+/// FAVELA (16/12/2026): the preparation's card (`crate::splash`, the module
+/// doc) over the whole frame: one texture of the card's size (its whole
+/// picture sent once for each size, then only its band as what it says
+/// changes, copied into the texture where it is), drawn as one quad over the
+/// whole output, stretched if the output's size changed before the card was
+/// drawn for it, with the alpha of its fade. The colours as the menu's
+/// (`colours`: linear for a half-float back buffer, PQ for HDR10).
+struct CardSprite {
+    pipelines: Vec<Pipeline>,
+    heap: ID3D12DescriptorHeap,
+    step: u32,
+    /// The ring's next place (as [`Sprite`]'s).
+    next: u32,
+    texture: Option<Texture>,
+    /// The numbers of the whole picture and of the band in the texture.
+    uploaded: (u64, u64),
+    /// The quad: on an output of what size, with what alpha.
+    quad: Option<(((u32, u32), u8), (ID3D12Resource, u32), (ID3D12Resource, u32))>,
+}
+
+/// Places of the card's ring.
+const CARD_PLACES: u32 = 8;
+
+static CARD: Mutex<Option<CardSprite>> = Mutex::new(None);
+
+/// The quad over a whole `output`, its colour `alpha` (the picture's alpha is
+/// multiplied by it, and so are its colours: the menu's blending of colours
+/// with their alpha multiplied in).
+fn card_quad(output: (u32, u32), alpha: u8) -> Vec<u8> {
+    let (x1, y1) = (output.0 as f32, output.1 as f32);
+    let mut vertices = Vec::with_capacity(4 * VERTEX);
+    for (x, y, u, v) in [(0.0f32, 0.0f32, 0.0f32, 0.0f32), (x1, 0.0, 1.0, 0.0), (x1, y1, 1.0, 1.0), (0.0, y1, 0.0, 1.0)] {
+        for f in [x, y, u, v] {
+            vertices.extend_from_slice(&f.to_le_bytes());
+        }
+        vertices.extend_from_slice(&[alpha; 4]);
+    }
+    vertices
+}
+
+/// Whether the band at `at` of `size` is inside a picture of `whole`.
+fn band_inside(at: (u32, u32), size: (u32, u32), whole: (u32, u32)) -> bool {
+    size.0 != 0 && size.1 != 0 && at.0.saturating_add(size.0) <= whole.0 && at.1.saturating_add(size.1) <= whole.1
+}
+
+impl CardSprite {
+    fn new(host: &Host) -> Result<CardSprite, Failed> {
+        // SAFETY: plain creation and a query.
+        let (heap, step) = unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: CARD_PLACES,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(failed)?;
+            (heap, host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV))
+        };
+        Ok(CardSprite { pipelines: Vec::new(), heap, step, next: 0, texture: None, uploaded: (0, 0), quad: None })
+    }
+
+    /// A texture of `size` at the ring's next place.
+    fn texture(&mut self, host: &Host, size: (u32, u32)) -> Result<Texture, Failed> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size.0),
+            Height: size.1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation; the out pointer is ours.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut made,
+            )
+        }
+        .map_err(failed)?;
+        let resource = made.ok_or_else(|| "no texture".to_owned())?;
+        let place = self.next % CARD_PLACES;
+        self.next = self.next.wrapping_add(1);
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        // SAFETY: a place of our heap and a live texture.
+        unsafe {
+            let mut at = self.heap.GetCPUDescriptorHandleForHeapStart();
+            at.ptr += (place * self.step) as usize;
+            host.device.CreateShaderResourceView(&resource, Some(&view), at);
+        }
+        Ok(Texture { resource, size, place })
+    }
+
+    /// The CPU part: the pipeline, the texture, what of the card it lacks,
+    /// and the quad. Returns the copies to record first, and what earlier
+    /// lists may read that is let go.
+    fn prepare(
+        &mut self,
+        host: &Host,
+        format: DXGI_FORMAT,
+        output: (u32, u32),
+        card: &crate::splash::CardPicture,
+        alpha: u8,
+    ) -> Result<(Vec<Copy>, Vec<ID3D12Resource>), Failed> {
+        if !self.pipelines.iter().any(|p| p.format == format) {
+            self.pipelines.push(Pipeline::new(&host.device, format).map_err(failed)?);
+        }
+        let mut let_go = Vec::new();
+        if self.texture.as_ref().is_none_or(|t| t.size != card.size) {
+            let texture = self.texture(host, card.size)?;
+            let_go.extend(self.texture.replace(texture).map(|old| old.resource));
+            self.uploaded = (0, 0);
+        }
+        let texture = self.texture.as_ref().ok_or_else(|| "no texture".to_owned())?;
+        let mut copies = Vec::new();
+        if self.uploaded.0 != card.full_number {
+            copies.push(copy(host, &texture.resource, (0, 0), card.size, &card.full)?);
+            // The band again over it: the whole picture may be older than the band.
+            self.uploaded = (card.full_number, 0);
+        }
+        if self.uploaded.1 != card.band_number && band_inside(card.band_at, card.band_size, card.size) {
+            copies.push(copy(host, &texture.resource, card.band_at, card.band_size, &card.band)?);
+            self.uploaded.1 = card.band_number;
+        }
+        let key = (output, alpha);
+        if self.quad.as_ref().is_none_or(|q| q.0 != key) {
+            let vertices = upload(host, &card_quad(output, alpha))?;
+            let indices: Vec<u8> = [0u32, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+            let indices = upload(host, &indices)?;
+            if let Some(old) = self.quad.replace((key, vertices, indices)) {
+                let_go.extend([old.1.0, old.2.0]);
+            }
+        }
+        Ok((copies, let_go))
+    }
+
+    /// The recording. `back` is a copy destination, and is left one.
+    fn record(&self, host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, format: DXGI_FORMAT, output: (u32, u32), copies: &[Copy]) {
+        const SHOWN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let (Some(texture), Some(quad), Some(pipeline)) =
+            (&self.texture, &self.quad, self.pipelines.iter().find(|p| p.format == format))
+        else {
+            return;
+        };
+        // SAFETY: an open list; a live texture and upload buffers of the
+        // sizes said; a live back buffer in the state said; our pipeline for
+        // its format, our heap and our buffers.
+        unsafe {
+            for c in copies {
+                list.ResourceBarrier(&[transition(&c.to, SHOWN, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&c.from),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: c.size.0,
+                                Height: c.size.1,
+                                Depth: 1,
+                                RowPitch: c.pitch,
+                            },
+                        },
+                    },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&c.to),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&to, c.at.0, c.at.1, 0, &from, None);
+                list.ResourceBarrier(&[transition(&c.to, D3D12_RESOURCE_STATE_COPY_DEST, SHOWN)]);
+            }
+            let (_, vertices, indices) = quad;
+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            let target = host.rtv(0, Some(back), None);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.SetGraphicsRootSignature(&pipeline.root);
+            list.SetPipelineState(&pipeline.state);
+            let (mode, white) = colours(format);
+            let per_point = [1.0 / output.0 as f32, 1.0 / output.1 as f32];
+            let constants = [per_point[0].to_bits(), per_point[1].to_bits(), mode, white.to_bits()];
+            list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.IASetVertexBuffers(
+                0,
+                Some(&[D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: vertices.0.GetGPUVirtualAddress(),
+                    SizeInBytes: vertices.1,
+                    StrideInBytes: VERTEX as u32,
+                }]),
+            );
+            list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: indices.0.GetGPUVirtualAddress(),
+                SizeInBytes: indices.1,
+                Format: DXGI_FORMAT_R32_UINT,
+            }));
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: output.0 as f32, Height: output.1 as f32, MaxDepth: 1.0, ..Default::default() }]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: output.0 as i32, bottom: output.1 as i32 }]);
+            let start = self.heap.GetGPUDescriptorHandleForHeapStart();
+            let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start.ptr + u64::from(texture.place * self.step) };
+            list.SetGraphicsRootDescriptorTable(1, table);
+            list.DrawIndexedInstanced(6, 1, 0, 0, 0);
+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+    }
+}
+
+/// Records the preparation's `card` over the whole of `back` (a copy
+/// destination, left one; `output` of `format`) with `alpha` (0 to 1).
+/// Returns what the caller keeps until the list has run; none if it cannot
+/// be drawn (then `crate::splash` puts its screen up in its place).
+pub(crate) fn record_card(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    output: (u32, u32),
+    card: &crate::splash::CardPicture,
+    alpha: f32,
+) -> Option<Vec<ID3D12Resource>> {
+    if output.0 == 0 || output.1 == 0 || card.size.0 == 0 || card.size.1 == 0 {
+        return None;
+    }
+    let full = card.size.0 as usize * card.size.1 as usize * 4;
+    if card.full.len() < full {
+        return None;
+    }
+    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut sprite = CARD.lock().unwrap_or_else(|e| e.into_inner());
+    if sprite.is_none() {
+        match CardSprite::new(host) {
+            Ok(made) => *sprite = Some(made),
+            Err(why) => {
+                tracing::warn!("splash: the card cannot be drawn ({why}); the screen instead");
+                return None;
+            }
+        }
+    }
+    let s = sprite.as_mut()?;
+    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.prepare(host, format, output, card, alpha)));
+    match prepared {
+        Ok(Ok((copies, mut keep))) => {
+            s.record(host, list, back, format, output, &copies);
+            keep.extend(copies.into_iter().map(|c| c.from));
+            keep.extend(s.texture.iter().map(|t| t.resource.clone()));
+            keep.extend(s.quad.iter().flat_map(|q| [q.1.0.clone(), q.2.0.clone()]));
+            Some(keep)
+        }
+        Ok(Err(why)) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("splash: the card cannot be drawn ({why}); the screen instead"));
+            // What it holds may be half made: made again at the next (what
+            // the card may still read of it stays alive, as the menu's).
+            std::mem::forget(sprite.take());
+            None
+        }
+        Err(_) => {
+            std::mem::forget(sprite.take());
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Rect, pos2};
+
+    #[test]
+    fn the_card_covers_the_whole_output_with_its_alpha() {
+        let v = card_quad((2560, 1440), 128);
+        assert_eq!(v.len(), 4 * VERTEX);
+        let f = |at: usize| f32::from_le_bytes(v[at..at + 4].try_into().unwrap());
+        // Its corners: the output's, the texture's whole.
+        let corners: Vec<(f32, f32, f32, f32)> = (0..4).map(|i| (f(i * VERTEX), f(i * VERTEX + 4), f(i * VERTEX + 8), f(i * VERTEX + 12))).collect();
+        assert_eq!(corners, [(0.0, 0.0, 0.0, 0.0), (2560.0, 0.0, 1.0, 0.0), (2560.0, 1440.0, 1.0, 1.0), (0.0, 1440.0, 0.0, 1.0)]);
+        // Every channel of the colour is the alpha (the colours multiplied by it too).
+        assert!((0..4).all(|i| v[i * VERTEX + 16..i * VERTEX + 20] == [128; 4]));
+        assert!(band_inside((10, 20), (100, 50), (110, 70)));
+        assert!(!band_inside((10, 20), (101, 50), (110, 70)));
+        assert!(!band_inside((0, 0), (0, 50), (110, 70)));
+        assert!(!band_inside((u32::MAX, 0), (2, 1), (110, 70)));
+    }
 
     #[test]
     fn a_clip_is_kept_inside_the_picture() {

@@ -139,6 +139,11 @@ pub(crate) struct Shadow {
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
     mapped: bool,
+    /// `buffer` is in GPU_UPLOAD memory and `data` maps it: the layer
+    /// writes the copy's bytes where they lie instead of sending them up
+    /// through the copy queue (the fed heap with `LARP_HEAP_DIRECT`, a
+    /// buffer object's copy with `LARP_OBJECT_DIRECT`).
+    direct: bool,
     /// The memory is the GPU's
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
@@ -2200,6 +2205,7 @@ impl Shadow {
             seen: AtomicU64::new(u64::MAX),
             window: false,
             mapped: false,
+            direct: false,
             owned: false,
             taken: false,
             pieces: false,
@@ -2322,6 +2328,44 @@ impl Shadow {
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let lead = if loose_rgb32_on() { LEAD } else { 0 };
+        // LARP_HEAP_DIRECT (PLANO-0616 P3): the copy in GPU_UPLOAD memory
+        // the CPU maps, over a heap of its own as the device-local one's,
+        // so the lines below it serve the same element grids; the feed
+        // writes the title's bytes into it where they lie. Not with the
+        // heap check: its model is of what went up through the queue.
+        #[cfg(feature = "diagnostics")]
+        let heap_check = crate::heapfeed::check_on();
+        #[cfg(not(feature = "diagnostics"))]
+        let heap_check = false;
+        if crate::perf_flags::heap_direct() && !heap_check {
+            if let Some((buffer, heap, data)) =
+                host()?.mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, lead)
+            {
+                crate::host::name(&buffer, || {
+                    format!("the title's graphics heap {start:#x}+{len:#x}, fed directly in GPU_UPLOAD memory")
+                });
+                tracing::info!(
+                    target: "larp_gpu::host",
+                    lead_kib = lead >> 10,
+                    "fed graphics heap: its copy is in GPU_UPLOAD memory the CPU maps, and the feed writes the \
+                     title's bytes into it where they lie (LARP_HEAP_DIRECT; design after vodka-rdna#79 / \
+                     larpcity/larp#5707, GPL-3.0)"
+                );
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+                *shadow.watched.get_mut() = NOT_WATCHED;
+                shadow.owned = true;
+                shadow.fed = true;
+                shadow.direct = true;
+                shadow.lines = Some(Lines { heap, lead, bytes: size, made: Mutex::new(Vec::new()) });
+                return Some(shadow);
+            }
+            tracing::warn!(
+                target: "larp_gpu::host",
+                "fed graphics heap: no GPU_UPLOAD memory for a direct copy; fed through the copy queue"
+            );
+        }
         let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, lead)?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         tracing::info!(
@@ -2425,6 +2469,13 @@ impl Shadow {
         self.fed
     }
 
+    /// The copy's CPU mapping, where the layer writes its bytes directly
+    /// instead of sending them up through the copy queue
+    /// ([`Shadow::direct`]): `None` for every other copy.
+    pub(crate) fn direct_data(&self) -> Option<*mut u8> {
+        (self.direct && !self.data.is_null()).then_some(self.data)
+    }
+
     /// Whether what shaders write stays in the host buffer with nothing to
     /// declare, compare or copy back: the fed heap (its card buffer holds
     /// the card's writes alone).
@@ -2476,6 +2527,28 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
+        // LARP_OBJECT_DIRECT (PLANO-0616 P3): the copy in GPU_UPLOAD
+        // memory the CPU maps, committed and so zeroed, as a committed
+        // buffer is: a close's bytes are written into it where they lie
+        // ([`direct_upload`]) instead of going up through the copy queue.
+        // Falls back to the shapes below where no such buffer can be made.
+        if crate::perf_flags::object_direct() {
+            if let Some((buffer, data)) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true) {
+                crate::host::name(&buffer, || {
+                    format!("buffer object {start:#x}+{len:#x}, uploaded directly in GPU_UPLOAD memory")
+                });
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+                *shadow.watched.get_mut() = NOT_WATCHED;
+                shadow.owned = true;
+                shadow.uploaded = Some(object);
+                shadow.direct = true;
+                UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+                UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+                return Some(shadow);
+            }
+        }
         let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
         // No piece without the zeros its tail takes.
         let zeroed = zeroed || !crate::perf_flags::placed_uploaded_copies() || host.zeros().is_none();
@@ -4254,6 +4327,45 @@ fn first_sends(
     Ok((sends, piece))
 }
 
+/// A direct copy's bytes (`LARP_OBJECT_DIRECT`, [`Shadow::direct_data`]),
+/// now, into the copy where they lie: read from title memory beside (the
+/// mapping is write-combined, never read back) and copied in, with a
+/// store fence behind them, so no submission and no copy queue stands
+/// between the write and the lists that read the copy. The bookkeeping of
+/// an upload is the queued path's ([`crate::bufobj::sent`], the counts).
+fn direct_upload(shadow: &Arc<Shadow>, data: *mut u8, why: Upload) {
+    let len = shadow.len;
+    let mut beside = vec![0u8; len as usize];
+    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+        // A page not readable reads as zeros.
+        beside.fill(0);
+    }
+    // SAFETY: `data` maps the copy's buffer, of the copy's size on
+    // 64 KiB, at least `len` bytes; written only, never read.
+    unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, len as usize) };
+    // SAFETY: a store fence: the writes are out before any list sent
+    // after this can run.
+    unsafe { std::arch::x86_64::_mm_sfence() };
+    match &shadow.uploaded {
+        Some(object) => {
+            let why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            crate::bufobj::sent(object, why, &beside);
+        }
+        None => {
+            if let Some(rb) = &shadow.readback {
+                crate::copyback::readbacks::sent_up(rb, &beside);
+            } else if !matches!(why, Upload::Readback) {
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
@@ -4262,6 +4374,11 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    // LARP_OBJECT_DIRECT: a direct copy's bytes go in where they lie.
+    if let Some(data) = shadow.direct_data() {
+        direct_upload(shadow, data, why);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5087,7 +5204,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            // LARP_OBJECT_DIRECT: a direct copy's first bytes go in where
+            // they lie, once it is stored below; no upload memory is cut
+            // for them and none can be wanting.
+            let direct_first = first && copy.direct_data().is_some();
+            let sends = if first && !direct_first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -5136,6 +5257,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                None if direct_first => {
+                    if let Some(data) = copy.direct_data() {
+                        direct_upload(&copy, data, Upload::First);
+                    }
+                }
                 None if first => no_upload(&copy),
                 None => {}
             }

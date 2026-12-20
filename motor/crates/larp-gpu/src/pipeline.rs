@@ -715,17 +715,44 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || no_draws() {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// `LARP_NO_DRAWS=1` (diagnostic only, off by default; FAVELA 16/12): no title pipeline gets a
+/// host pipeline, so nothing is translated or compiled and every draw, mesh dispatch and dispatch
+/// of the title is dropped (the screen stays black). The title's own code, its streaming, its
+/// memory and the layer's other services (uploads, copies, structure builds, presentation) run as
+/// before: the frame time then is the CPU floor no graphics work can lower. Idea from iamdarshg/
+/// kelvaroq `native/patches/0061-no-draw.patch` (`VICTORY_NO_DRAWS`, after Cold Project VI's switch
+/// of the same name; GPL-3.0); our own code. Proof line (warn, once): `LARP_NO_DRAWS=1: ...`.
+pub(crate) fn no_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = no_draws_from(std::env::var("LARP_NO_DRAWS").ok().as_deref());
+        if on {
+            tracing::warn!(
+                target: "larp_gpu::host",
+                "LARP_NO_DRAWS=1: no host pipelines, nothing translated, every draw and dispatch of the title dropped (diagnostic: the CPU floor)"
+            );
+        }
+        on
+    })
+}
+
+/// [`no_draws`] for a value of `LARP_NO_DRAWS`: on only for `1`.
+fn no_draws_from(v: Option<&str>) -> bool {
+    v.map(str::trim) == Some("1")
 }
 
 /// Whether a draw with `this`, one that can be left out of a frame if `can`
 /// says so, is: its host pipeline is not made, and a worker makes it
 /// ([`make::left_for_later`]).
 pub(crate) fn left_for_later(this: This, can: impl FnOnce() -> bool) -> bool {
-    !this.is_null() && !pipeline(this).skipped && make::left_for_later(&pipeline(this).host, can)
+    // (`LARP_NO_DRAWS`: nothing is queued to be made; the draw is dropped where it is prepared.)
+    !this.is_null() && !no_draws() && !pipeline(this).skipped && make::left_for_later(&pipeline(this).host, can)
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -1419,4 +1446,18 @@ pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
 /// on disk (`blobs::entries`), for `crate::prep`'s journal.
 pub(crate) fn blob_folder() -> Option<String> {
     blobs::entries().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod no_draws_tests {
+    use super::no_draws_from;
+
+    #[test]
+    fn no_draws_only_for_one() {
+        assert!(no_draws_from(Some("1")));
+        assert!(no_draws_from(Some(" 1 ")));
+        for off in [None, Some(""), Some("0"), Some("on"), Some("true")] {
+            assert!(!no_draws_from(off), "{off:?}");
+        }
+    }
 }

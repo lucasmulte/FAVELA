@@ -16,7 +16,26 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-const MADE_STRIPES: usize = 64;
+/// Stripes of the locks that make host slots: 64 by slot index as before,
+/// or with `LARP_VODKA_STRIPES` (skuza-oss/vodka 8a34cee8, GPL-3.0,
+/// CREDITOS.md) 4096 by a hash of it, so power-of-two strides of slots no
+/// longer pile onto one lock.
+const MADE_STRIPES: usize = 4096;
+const MADE_STRIPES_OLD: usize = 64;
+
+#[inline]
+fn made_stripe(index: usize) -> usize {
+    made_stripe_at(index as u32, crate::perf_flags::vodka_stripes())
+}
+
+#[inline]
+fn made_stripe_at(index: u32, hashed: bool) -> usize {
+    if hashed {
+        (index.wrapping_mul(0x9e37_79b1) >> (u32::BITS - MADE_STRIPES.ilog2())) as usize
+    } else {
+        index as usize & (MADE_STRIPES_OLD - 1)
+    }
+}
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -1356,6 +1375,23 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
     }
 
+    /// The shift host slot `index` holds ([`HostHeap::set_shift`]; 0 past the
+    /// table or without one), as the table of shifts says it: for a table
+    /// list's word that carries it (`LARP_INLINE_SHIFTS`).
+    pub(crate) fn shift_of(&self, index: u32) -> u32 {
+        self.shifts
+            .as_ref()
+            .and_then(|s| s.2.held.get(index as usize))
+            .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// How many times a shift of this heap's table changed: read before
+    /// [`HostHeap::shift_of`], a count that has not moved since says the
+    /// shifts read then still hold.
+    pub(crate) fn shift_epoch(&self) -> u64 {
+        self.shifts.as_ref().map_or(0, |s| s.2.epoch.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
@@ -1377,7 +1413,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[made_stripe(index as usize)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1421,7 +1457,7 @@ impl HostHeap {
             if !shows(index) {
                 continue;
             }
-            let _stripe = self.made_locks[index & (MADE_STRIPES - 1)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.made_locks[made_stripe(index)].0.lock().unwrap_or_else(|e| e.into_inner());
             if !shows(index) {
                 continue;
             }
@@ -1449,7 +1485,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = &self.made_locks[made_stripe(index as usize)].0;
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1679,7 +1715,7 @@ impl HostHeap {
         // `is_buffer` before it is read here (`note_buffer` changes it only
         // under this lock), and every later making sees the hold through
         // the same mutex.
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[made_stripe(index as usize)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2129,7 +2165,7 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[made_stripe(index as usize)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -2449,7 +2485,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[made_stripe(index as usize)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2490,7 +2526,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[made_stripe(index as usize)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2541,7 +2577,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[made_stripe(index as usize)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2839,6 +2875,10 @@ pub(crate) struct Shifts {
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
+    /// How many times a dword's shift changed ([`write_shift`]): a table list
+    /// whose words carry their slots' shifts (`LARP_INLINE_SHIFTS`,
+    /// `larp_shader::emit::SHIFT_IN_WORD`) checks them again when it moved.
+    epoch: std::sync::atomic::AtomicU64,
 }
 // SAFETY: the mapping stands for the run; a slot's dword has one writer at a
 // time ([`write_shift`]).
@@ -2855,7 +2895,7 @@ impl Shifts {
     /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { card, held }
+        Self { card, held, epoch: std::sync::atomic::AtomicU64::new(0) }
     }
 }
 
@@ -2876,6 +2916,8 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
         return;
     }
     held.store(shift as u8, Relaxed);
+    // (After the store: a reader that sees the new count sees the shift.)
+    shifts.epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
@@ -4656,6 +4698,21 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vodka_made_stripes_spread_strides_and_off_keeps_64() {
+        for stride in [64u32, 4096] {
+            let mut seen = vec![false; MADE_STRIPES];
+            for i in 0..256 {
+                seen[made_stripe_at(i * stride, true)] = true;
+            }
+            assert!(seen.iter().filter(|&&hit| hit).count() > 200);
+        }
+        for i in 0..1000u32 {
+            assert_eq!(made_stripe_at(i, false), i as usize % 64);
+            assert!(made_stripe_at(i, true) < MADE_STRIPES);
+        }
+    }
 
     /// From larpcity/larp#5522 (Ortomanic), GPL-3.0.
     #[test]

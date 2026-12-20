@@ -6,6 +6,31 @@ Como cada opção do menu F10 (e da aba Gráficos do menu do próprio jogo) pega
 - **recarrega (refaz a imagem)**: muda sem reiniciar o jogo, pelo "frame reset" do próprio jogo (refaz alvos e passes; a imagem pode segurar por um instante). No F10 aplica sozinha 0,4 s depois de soltar a seta (uma recarga só ao passar por vários valores); Enter aplica já, Esc antes disso desfaz.
 - **reinício**: vai para o settings.ini na hora; a linha diz "Precisa reiniciar" e o que esta abertura tem, e o aviso do F10 conta quantas esperam. F12 ou △ (duas vezes) reinicia o jogo com todas elas: o jogo fecha do jeito seguro (espera o salvamento) e reabre sozinho pelo que o abriu, no último salvamento.
 
+**Experimentos** (16/12/2026, build de teste do dono; seção `[experimentos]` do settings.ini, linhas `exp_*` na aba Desempenho, cada uma desligada por padrão): chaves em medição, sem veredito. Uma linha ligada pega como **reinício**: no início da próxima abertura, antes do jogo e de qualquer tradução de shader, `larp run` (`larp_hle::settings::apply_experiments`) põe a variável `LARP_*` dela com o valor dela, a menos que a variável já esteja no ambiente (a do ambiente vence). `exp_list_word_root` não é aplicada junto com `LARP_INLINE_SHIFTS` (as duas ainda não se juntam). Linhas que invertem um padrão (17/12, pilha, ordem do dono: ligados por padrão sem chave no ambiente): `exp_fp16_off` (FP16 por programa), `exp_blas_tlas_barrier_off` (barreira BLAS→TLAS), `exp_list_word_root_off` (T2), `exp_tlas_fast_trace_off` e `exp_blas_static_fast_trace_off` (fast trace do RT). `LARP_MESH_COUNTS=exact` segue fora na NVIDIA (padrão por fornecedor: só na AMD).
+
+- `exp_list_word_root_off` → `LARP_LIST_WORD_ROOT=0`: a T2 vem LIGADA na pilha; a linha a desliga. Com INLINE_SHIFTS ligado ela já se desliga sozinha.
+- `exp_inline_shifts` → `LARP_INLINE_SHIFTS=1`: Em medição. LARP_INLINE_SHIFTS (lote dos forks): o deslocamento da tabela vai na própria palavra, uma leitura a menos por recurso.
+- `exp_legacy_denom_floor` → `LARP_LEGACY_DENOM_FLOOR=1`: Em medição. LARP_LEGACY_DENOM_FLOOR (lote dos forks): divisão legada com piso no denominador, menos instruções.
+- `exp_discard_zero` → `LARP_DISCARD_ZERO=1`: Em medição. LARP_DISCARD_ZERO (lote dos forks): barreiras de textura que só descartam conteúdo deixam de zerar.
+- `exp_fast_commit` → `LARP_FAST_COMMIT=1`: Em medição. LARP_FAST_COMMIT (lote dos forks): o carregamento do mundo para de consultar pipelines quando a resposta já não muda (menos CPU).
+- `exp_rq_branch` → `LARP_RQ_BRANCH=1`: DESLIGADO na build final (na pilha custou +2,2 ms, decomposição de 17/12; sozinho −1,23 ms). A linha o liga, só para comparar.
+- `exp_mesh_counts` → `LARP_MESH_COUNTS=exact`: Em medição. LARP_MESH_COUNTS=exact: o mesh shader declara as contagens exatas de vértices e primitivas.
+- `exp_tlas_fast_trace_off` → `LARP_TLAS_FAST_TRACE=0`: a TLAS para traçado rápido vem LIGADA na pilha; a linha a desliga.
+- `exp_clzero_shared_off` → `LARP_CLZERO_SHARED_REGIONS=0`: as regiões compartilhadas do clzero vêm LIGADAS na build final (fc4 −1,08 ms); a linha as desliga.
+- `exp_blas_static_fast_trace_off` → `LARP_BLAS_STATIC_FAST_TRACE=0`: a BLAS estática para traçado rápido vem LIGADA na pilha; a linha a desliga.
+- `exp_blas_tlas_barrier_off` → `LARP_RT_BLAS_TLAS_BARRIER=0`: Correção de exatidão LIGADA nesta build. Ligar esta linha a DESLIGA (LARP_RT_BLAS_TLAS_BARRIER=0), só para comparar.
+- `exp_fp16_safe` → `LARP_NATIVE_FP16_SAFE=1`: Em medição. LARP_NATIVE_FP16_SAFE: o FP16 nativo só onde o resultado é o exato (FMA, rcp, sqrt e NaN pelo caminho exato).
+- `exp_fp16_off` → `LARP_NATIVE_FP16_PROGRAMS=0`: O FP16 por programa (−1,27 ms, quadro igual) vem LIGADO nesta build. Ligar esta linha o DESLIGA (LARP_NATIVE_FP16_PROGRAMS=0), para comparar.
+- `exp_wait_merge` → `LARP_WAIT_MERGE=1`: Em medição. LARP_WAIT_MERGE: esperas globais do jogo seguradas até o próximo trabalho (menos barreiras).
+- `exp_ps_helper_exit` → `LARP_PS_HELPER_EXIT=familia`: Em medição. LARP_PS_HELPER_EXIT=familia: nos 6 shaders da luz por tiles, as lanes auxiliares saem na entrada (laço de luzes uniforme).
+- `exp_fold_cache` → `LARP_FOLD_CACHE_PROGRAMS=vegetacao`: Em medição. LARP_FOLD_CACHE_PROGRAMS=vegetacao: os mesh da vegetação calculam uma vez o que cada passada repete (−8 a −17 % de executado nesses shaders).
+- `exp_legacy_kpos` → `LARP_LEGACY_KPOS=familia`: Em medição. LARP_LEGACY_KPOS=familia: produto legado por constante positiva sem a guarda (bit a bit igual; ganho pequeno).
+- `exp_dlss_recovery` → `LARP_DLSS_RECOVERY=1`: Correção de fidelidade, sem prova ainda. LARP_DLSS_RECOVERY (Kelvaroq M3): quadro que o DLSS não avalia vira a cor nativa ampliada por bilinear, em vez de imagem velha.
+- `exp_dlss_mask_check` → `LARP_DLSS_MASK_CHECK=1`: Correção de fidelidade, sem prova ainda. LARP_DLSS_MASK_CHECK (Kelvaroq M4): a máscara reativa só vai ao Ray Reconstruction quando o NGX consegue lê-la.
+- `exp_hdr_linear_ui` → `LARP_HDR_LINEAR_UI=1`: Correção de fidelidade, sem prova ainda. LARP_HDR_LINEAR_UI (Kelvaroq M1): no HDR10 com plano de interface, a interface é composta sobre a cena em luz linear.
+- `exp_hdr_metadata` → `LARP_HDR_METADATA=1`: Correção de fidelidade, sem prova ainda. LARP_HDR_METADATA (Kelvaroq M2): SetHDRMetaData(HDR10) e a saída do monitor depois de SetColorSpace1.
+- `exp_sharpener_cas` → `LARP_SHARPENER=cas`: Sem prova ainda (A/B visual pendente). LARP_SHARPENER=cas: AMD FidelityFX CAS (MIT) no lugar do NIS quando a nitidez for maior que 0. Sem esta linha, o NIS como na 0.6.17.
+
 **Chaves de ao vivo** (13/12/2026, cada uma desligada por padrão; com a chave desligada a opção fica **reinício**, como na tabela): `LARP_FG_BACKEND_LIVE=1` faz `frame_generation_backend` pegar **ao vivo**: o Streamline é carregado no início e recebe o dispositivo seja qual for o caminho escolhido (placa NVIDIA e os arquivos do Streamline presentes), e uma troca refaz a cadeia de troca entre dois quadros (sem apresentação nossa em andamento, DLSS-G desligado e apresentado uma vez, a nossa geração de quadros solta), pelo proxy de fábrica do Streamline ou sem ele; sem o Streamline carregado (outra placa, arquivos ausentes, falha ao entregar o dispositivo ou ao fazer a cadeia pelo proxy) a opção volta a **reinício**. `LARP_REFLECTION_LIVE=1` faz `reflection_quality` pegar como **recarrega (refaz a imagem)**, pelo "frame reset" do próprio jogo, como as outras qualidades que o jogo separa (a larpcity faz assim); desligada, só na próxima abertura (vodka #931: um travamento relatado ao ir de baixo para ultra durante o jogo). As duas aparecem em `LARP_*_LIVE` na lista `LIVE_SWITCHES` (`crates/larp-hle/src/settings.rs`), e o teste da tabela confere que cada uma está neste parágrafo.
 
 **Resolução continua reinício** (13/12/2026): o jogo faz a janela, os buffers de trás e o plano da interface uma vez, em `rdev_init`, num bloco de buffers de trás do tamanho da saída da abertura (64 MiB no Series X), e nenhum código dele os refaz; o "frame reset" refaz os alvos pela resolução como ela está, então trocar a resolução durante o jogo deixaria os alvos de um tamanho e os buffers de trás de outro (e a interface, o aspecto da câmera e a lista de modos são do tamanho da abertura). A nossa cadeia de troca já segue sozinha o tamanho que o jogo apresenta (`ResizeBuffers` no `present`), então o lado do motor não é o bloqueio. Para mudar o custo de imagem na hora já existem a ampliação e o modo de ampliação (**recarrega**).
@@ -144,3 +169,25 @@ As abas Mods (ações, não opções) e Controle (o atalho do controle e os "Ata
 | `vrs_enabled` | Desempenho | Variable-rate shading | ao vivo |
 | `timecycle_quality` | Imagem | Time-of-day quality | ao vivo |
 | `manual_mip_bias` | Texturas | Texture level bias | ao vivo |
+| `exp_list_word_root_off` | Desempenho | Experimento: desligar a T2 list word na raiz | reinício |
+| `exp_inline_shifts` | Desempenho | Experimento: shifts embutidos | reinício |
+| `exp_legacy_denom_floor` | Desempenho | Experimento: piso do denominador legado | reinício |
+| `exp_discard_zero` | Desempenho | Experimento: descarte sem zerar | reinício |
+| `exp_fast_commit` | Desempenho | Experimento: commit rápido de pipelines | reinício |
+| `exp_rq_branch` | Desempenho | Experimento: RayQuery com desvio | reinício |
+| `exp_mesh_counts` | Desempenho | Experimento: contagens exatas dos mesh | reinício |
+| `exp_tlas_fast_trace_off` | Desempenho | Experimento: desligar a TLAS para traçado rápido | reinício |
+| `exp_clzero_shared_off` | Desempenho | Experimento: desligar as regiões compartilhadas do clzero | reinício |
+| `exp_blas_static_fast_trace_off` | Desempenho | Experimento: desligar a BLAS estática para traçado rápido | reinício |
+| `exp_blas_tlas_barrier_off` | Desempenho | Experimento: tirar a barreira BLAS→TLAS | reinício |
+| `exp_fp16_safe` | Desempenho | Experimento: FP16 modo seguro | reinício |
+| `exp_fp16_off` | Desempenho | Experimento: desligar o FP16 por programa | reinício |
+| `exp_wait_merge` | Desempenho | Experimento: juntar esperas | reinício |
+| `exp_ps_helper_exit` | Desempenho | Experimento: tela cheia sem lanes auxiliares | reinício |
+| `exp_fold_cache` | Desempenho | Experimento: cache da vegetação dobrada | reinício |
+| `exp_legacy_kpos` | Desempenho | Experimento: produto legado por constante | reinício |
+| `exp_dlss_recovery` | Desempenho | Experimento: M3 saída bilinear se o DLSS falhar | reinício |
+| `exp_dlss_mask_check` | Desempenho | Experimento: M4 máscara reativa do DLSS | reinício |
+| `exp_hdr_linear_ui` | Desempenho | Experimento: M1 interface em luz linear no HDR | reinício |
+| `exp_hdr_metadata` | Desempenho | Experimento: M2 metadados HDR do monitor | reinício |
+| `exp_sharpener_cas` | Desempenho | Experimento: afiador CAS no lugar do NIS | reinício |

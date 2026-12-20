@@ -237,7 +237,7 @@ pub fn graphics_keys() -> Vec<&'static str> {
     let mut keys: Vec<(usize, bool, usize, &'static str)> = larp_game::settings::SETTINGS
         .iter()
         .enumerate()
-        .filter(|(_, s)| tab_of(s.key) >= FIRST_SETTINGS_TAB)
+        .filter(|(_, s)| tab_of(s.key) >= FIRST_SETTINGS_TAB && s.page != Page::Experiments)
         .map(|(i, s)| (tab_of(s.key), s.page == Page::Untested, i, s.key))
         .collect();
     keys.sort_unstable();
@@ -304,6 +304,8 @@ fn settings_tab_of(key: &str) -> usize {
         larp_game::settings::PREP_CPU_LIMIT_KEY => 7,
         "fps_counter" | "resolution" | "display_mode" | "language" => 8,
         larp_game::settings::HDR_KEY | larp_game::settings::HDR_MAX_NITS_KEY | larp_game::settings::HDR_PAPER_WHITE_KEY => 8,
+        // FAVELA (16/12): the experiments in measurement, on Desempenho.
+        k if k.starts_with("exp_") => 7,
         _ => 1,
     }
 }
@@ -1794,6 +1796,7 @@ mod tests {
             let page = match def.page {
                 larp_game::settings::Page::Picture => "Picture",
                 larp_game::settings::Page::Untested => "Untested",
+                larp_game::settings::Page::Experiments => "Experiments",
             };
             let choices: Vec<String> = def.choices.iter().map(|c| format!("{}:{}", c.text, c.value)).collect();
             println!("CAT\t{}\t{page}\t{}\t{}\t{:?}\t{}", def.key, clean(def.label), clean(def.about), def.when, choices.join("|"));

@@ -543,7 +543,7 @@ pub(crate) fn start() {
             let now = crate::frame::current();
             let made = now.saturating_sub(frames);
             frames = now;
-            let playing = made > 0 && !crate::splash::covering();
+            let playing = made > 0 && !crate::splash::up();
             let upscaled = crate::dlss::on() || crate::dlssfg::running().is_some();
             send(Msg::Second(Second { playing, frames: made, rt_cores: crate::rt::asked(), upscaled }));
         }

@@ -100,6 +100,11 @@ use crate::emit::shader::{
 #[cfg(test)]
 mod opt_tests;
 
+// FAVELA (16/12, fa-vegetacao): the uniform cache of a folded mesh (`LARP_FOLD_CACHE_PROGRAMS`).
+mod foldcache;
+#[allow(unused_imports)]
+pub(crate) use foldcache::FoldCache;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -175,6 +180,11 @@ thread_local! {
     pub(crate) static TEST_VIEW_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// [`hits`] of this thread alone (the tests run side by side).
     static TEST_HITS: [std::cell::Cell<u64>; 6] = const { [const { std::cell::Cell::new(0) }; 6] };
+}
+
+/// `LARP_LEGACY_DENOM_FLOOR` ([`Module::quotient_never_zero`]).
+fn denom_floor() -> bool {
+    crate::emit::lower::lote_on(crate::emit::lower::lote::LEGACY_DENOM_FLOOR)
 }
 
 /// The null slot heap view indices are clamped to in the translation being
@@ -423,7 +433,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -1699,6 +1709,12 @@ impl Module {
                         if self.is_provably_nonzero_finite_f32(z_arg) {
                             return Some(f);
                         }
+                        // `LARP_LEGACY_DENOM_FLOOR`: a quotient that never compares equal to 0
+                        // ([`Self::quotient_never_zero`]) makes the test always false.
+                        if denom_floor() && self.quotient_never_zero(z_arg, 4) {
+                            crate::emit::lower::lote_count(crate::emit::lower::lote::LEGACY_DENOM_FLOOR);
+                            return Some(f);
+                        }
                         let fin_a = self.is_provably_finite_f32(ma, 6);
                         let fin_b = self.is_provably_finite_f32(mb, 6);
                         if fin_a
@@ -1739,6 +1755,19 @@ impl Module {
                         if host_fast && ((fin_a && fin_b) || nz_a || nz_b) {
                             return Some(f);
                         }
+                        // `LARP_LEGACY_DENOM_FLOOR`: the test of a factor that is a quotient
+                        // which never compares equal to 0 ([`Self::quotient_never_zero`]) is
+                        // always false: it leaves the guard, which keeps the other's (both
+                        // such: no guard).
+                        let (q_a, q_b) = if denom_floor() {
+                            (self.quotient_never_zero(ma, 4), self.quotient_never_zero(mb, 4))
+                        } else {
+                            (false, false)
+                        };
+                        if (q_a || nz_a) && (q_b || nz_b) {
+                            crate::emit::lower::lote_count(crate::emit::lower::lote::LEGACY_DENOM_FLOOR);
+                            return Some(f);
+                        }
                         let (c_ma, c_mb) = if z1 == ma { (c1, c2) } else { (c2, c1) };
                         if nz_a {
                             c = c_mb;
@@ -1751,6 +1780,14 @@ impl Module {
                             inner = true;
                         } else if host_fast && fin_b {
                             c = c_mb;
+                            inner = true;
+                        } else if q_a {
+                            crate::emit::lower::lote_count(crate::emit::lower::lote::LEGACY_DENOM_FLOOR);
+                            c = c_mb;
+                            inner = true;
+                        } else if q_b {
+                            crate::emit::lower::lote_count(crate::emit::lower::lote::LEGACY_DENOM_FLOOR);
+                            c = c_ma;
                             inner = true;
                         }
                     }
@@ -3382,6 +3419,45 @@ impl Module {
                 self.exact_pos_lower_bound_bits(args[1], depth)
             }
             _ => None,
+        }
+    }
+
+    /// `LARP_LEGACY_DENOM_FLOOR` (FAVELA 16/12; after the idea of skuza-oss/vodka PR #2991,
+    /// cesar51, GPL-3.0; our own code and our own proof): whether the float `v` never compares
+    /// equal to 0.0 (`fcmp oeq v, 0.0` false for every input), whether the host flushes
+    /// denormals or not. `v` is `fdiv(k, d)` with `k` a constant, normal and not 0, and `d`
+    /// provably finite with `|d| <= 2^e` ([`Self::bounded_in`]) where
+    /// `e <= floor(log2 |k|) + 124`; or a select of two such.
+    ///
+    /// Proof: `d` is never NaN or infinite. Where `d` is 0 (or a denormal the host flushes)
+    /// the quotient is an infinity, not 0. Elsewhere `|k / d| >= |k| / 2^e >= 2^-124`
+    /// exactly, so the rounded (or approximate, to 2.5 ULP or a reciprocal's error) quotient
+    /// is a normal number of at least 2^-125, which no flush makes 0. So the legacy product's
+    /// test of that factor (`select(a == 0 || b == 0, +0, a * b)`) is false for every input
+    /// and leaves it with the same result; the test of the other factor stays (the `+0` of
+    /// a factor 0, a NaN times 0 and so on are the other's). The vodka idea puts a floor
+    /// `FMax(d, f32::MIN_POSITIVE)` under the denominator to prove the quotient finite; the
+    /// test only needs it not 0, so no floor is added, and the quotient's other readers see
+    /// the same value as without the switch. (The other factor's test cannot go: `-0 * q` is
+    /// `-0` where the console gives `+0`, and a factor that is a denormal compares as 0 only
+    /// where the host flushes, which the translation does not fix: no `fp32-denorm-mode`.)
+    pub(crate) fn quotient_never_zero(&self, v: V, depth: u32) -> bool {
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        let V::Inst(i) = self.strip(v) else { return false };
+        let inst = &self.insts[i as usize];
+        if self.types[inst.ty.0 as usize] != TypeDef::Float {
+            return false;
+        }
+        match inst.op {
+            Op::Bin(Bin::SDiv, k, d) => {
+                let Some(k) = self.float_k(k) else { return false };
+                if !k.is_finite() || k.abs() < f32::MIN_POSITIVE {
+                    return false;
+                }
+                self.bounded_in(d, 12).is_some_and(|e| e <= k.abs().log2().floor() + 124.0)
+            }
+            Op::Select(_, a, b) => self.quotient_never_zero(a, depth) && self.quotient_never_zero(b, depth),
+            _ => false,
         }
     }
 

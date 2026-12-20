@@ -520,7 +520,10 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            // (or it reads list words as root constants, `LARP_LIST_WORD_ROOT`: the bind makes the
+            // lists for their words, though the shader may load none from them)
+            lists: host.root_srvs.contains(&SLOT_TABLES)
+                || host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_LIST_WORD)),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             // (or structures picked from the view heap, `sites::USER_RTAS_HEAP`)
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s))
@@ -730,9 +733,16 @@ impl HostPipeline {
                 .map(|&(s, _, quad)| translation(s, quad, unpromoted).map_or(0, |t| t.host.root_dwords()))
                 .sum::<u32>()
         };
-        let promotes = stages
-            .iter()
-            .any(|&(s, _, quad)| translation(s, quad, false).is_some_and(|t| !t.host.promoted_cbvs.is_empty()));
+        // (list words read as root constants, `LARP_LIST_WORD_ROOT`, take room the same way, and
+        // the translation without promotions has none either)
+        let promotes = stages.iter().any(|&(s, _, quad)| {
+            translation(s, quad, false).is_some_and(|t| {
+                !t.host.promoted_cbvs.is_empty()
+                    || t.host.user_data.iter().any(|u| {
+                        u.root == larp_shader::RootType::Other(larp_shader::emit::USER_LIST_WORD)
+                    })
+            })
+        });
         let guarded = promotes && compute.is_some_and(|cs| sun_tile_program(cs.stage, &cs.hash));
         let unpromoted = promotes && (guarded || dwords(false) > ROOT_DWORDS);
         if guarded {

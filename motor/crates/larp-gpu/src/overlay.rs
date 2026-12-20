@@ -231,9 +231,16 @@ pub fn notice_at_top(lines: &[&str], for_ms: u64) {
     });
 }
 
-/// Whether a panel is to be drawn.
+/// Whether a panel is to be drawn, or the preparation's card
+/// (`crate::splash::card_up`).
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) || crate::splash::card_up()
+}
+
+/// Whether the preparation's card can be drawn into a back buffer of
+/// `format` (a `DXGI_FORMAT`): the formats the panels are.
+pub(crate) fn supports(format: i32) -> bool {
+    copy::texel(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format)).is_some()
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -771,7 +778,7 @@ mod copy {
         (!panels.is_empty()).then_some(PreparedPanels(panels))
     }
 
-    fn texel(format: DXGI_FORMAT) -> Option<Texel> {
+    pub(super) fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
             DXGI_FORMAT_B8G8R8A8_UNORM => Texel::Bgra8,
@@ -796,8 +803,15 @@ mod copy {
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
         let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        // FAVELA (16/12): the preparation's card over the whole frame
+        // (`crate::splash`); the menu and the bar at the top are not drawn
+        // with it (the menu cannot be opened meanwhile, the card has the count).
+        let card = crate::splash::card_frame();
         for place in PLACES {
             if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            if card.is_some() && place != Place::Corner {
                 continue;
             }
             // FAVELA: the settings menu is drawn over the frame, see-through
@@ -821,6 +835,13 @@ mod copy {
                 panel.record(list, back);
                 buffers.push(panel.buffer);
             }
+        }
+        // The card last, over everything (the frame counter too).
+        if let Some((picture, alpha)) = card
+            && let Some(kept) = crate::menu::draw::record_card(host, list, back, format, (width, height), &picture, alpha)
+        {
+            buffers.extend(kept);
+            crate::splash::card_recorded();
         }
         (!buffers.is_empty()).then_some(buffers)
     }

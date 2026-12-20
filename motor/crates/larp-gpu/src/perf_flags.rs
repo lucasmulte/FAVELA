@@ -14,6 +14,25 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+/// Descriptor record stripes after skuza-oss/vodka 8a34cee8 / v0.7.7
+/// (GPL-3.0, CREDITOS.md): 4096 hashed stripes and a parking reader
+/// (`descriptor::read_record`), and 4096 hashed host-slot make stripes
+/// (`descriptor::host`). Read once; readers and writers agree for the run.
+#[inline]
+pub(crate) fn vodka_stripes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_VODKA_STRIPES", "vodka 4096 hashed descriptor stripes + parking reader")
+}
+
+/// Title-memory copies in place (`safecopy`) by SSE moves under 64 bytes
+/// and AVX2 from 64 on, after skuza-oss/vodka 8a34cee8 B7 (GPL-3.0,
+/// CREDITOS.md); off: one `rep movsb`.
+#[inline]
+pub(crate) fn vodka_safecopy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_VODKA_SAFECOPY", "vodka B7 SSE/AVX2 in-place title copies")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -134,6 +153,65 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
 pub(crate) fn placed_uploaded_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_PLACED_UPLOADED_COPIES", "buffer objects' uploaded copies placed in card heaps")
+}
+
+/// `LARP_HEAP_DIRECT` (opt-in): the fed graphics heap's card buffer is
+/// made in GPU_UPLOAD memory the CPU maps, and the title's announced
+/// writes are written into it where they lie instead of going up through
+/// the copy queue (`crate::heapfeed`, `crate::shadow::fed_copy`). Design
+/// after vodka-rdna#79 / larpcity/larp#5707 (GPL-3.0), as PLANO-0616's P3.
+#[inline]
+pub(crate) fn heap_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_HEAP_DIRECT");
+        tracing::info!(on, "perf: fed heap written directly in GPU_UPLOAD memory (LARP_HEAP_DIRECT)");
+        on
+    })
+}
+
+/// `LARP_OBJECT_DIRECT` (opt-in): a buffer object's uploaded copy is made
+/// in GPU_UPLOAD memory the CPU maps, and a closed write lock's bytes are
+/// written into it where they lie instead of going up through the copy
+/// queue (`crate::shadow::uploaded_copy`). PLANO-0616's P3, with
+/// [`heap_direct`].
+#[inline]
+pub(crate) fn object_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_OBJECT_DIRECT");
+        tracing::info!(on, "perf: buffer objects written directly in GPU_UPLOAD memory (LARP_OBJECT_DIRECT)");
+        on
+    })
+}
+
+/// `LARP_FEED_EARLY` (opt-in): the fed heap's copies queued so far are
+/// sent (and the copy fence signalled) right after a submission's
+/// preparing, ahead of the refresh work it sets up, instead of after it
+/// (`crate::host::submit_held`). The "send early" part of larpcity/larp
+/// #6200, as PLANO-0616's P3.
+#[inline]
+pub(crate) fn feed_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FEED_EARLY");
+        tracing::info!(on, "perf: fed heap copies sent ahead of the preparing (LARP_FEED_EARLY)");
+        on
+    })
+}
+
+/// `LARP_COPY_SEND_EARLY` (opt-in): a submission's batched copies
+/// (`crate::host::small_and_heap_send`) are sent and the copy fence
+/// signalled right after its preparing, and again at the usual place for
+/// what the preparing itself queued (PLANO-0616's P1).
+#[inline]
+pub(crate) fn copy_send_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_COPY_SEND_EARLY");
+        tracing::info!(on, "perf: batched copies sent ahead of the preparing (LARP_COPY_SEND_EARLY)");
+        on
+    })
 }
 
 /// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above; port of

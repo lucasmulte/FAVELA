@@ -56,6 +56,12 @@ pub fn run(
         erro::stop(Code::BuildDesconhecida, &unknown_build(exe, hash.as_str()));
     }
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    // FAVELA (16/12, build de teste do dono): the F10's experiments that are on, as their
+    // `LARP_*` variables, before anything reads a switch (a variable already set wins).
+    for (var, value) in larp_hle::settings::apply_experiments(&settings) {
+        tracing::info!(target: "larp_gpu::host", "experimento do F10 ligado: {var}={value} (em medição; settings.ini [experimentos])");
+        println!("experiment     {var}={value}");
+    }
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
     larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(

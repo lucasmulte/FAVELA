@@ -25,6 +25,46 @@
 //! ([`second_batch`]), and goes when [`second_batch_done`] says so, at the
 //! game's second frame after it. A warm cache has one part only.
 //!
+//! FAVELA (16/12/2026): the preparation is drawn inside the game's own window
+//! wherever it can be: the card ([`card_on`], `LARP_PREP_IN_GAME=0`: the screen
+//! alone, as before). The same picture as the screen (`screen::Painter` draws
+//! it with the screen's own code, at the size of the swap chain's buffers, on
+//! a thread of ours, `larp-card`) is laid over every frame the title presents
+//! (`crate::overlay`, `crate::menu::draw::record_card`): no present of ours,
+//! no window, no cloak, no focus taken, so frame generation, Reflex and HDR
+//! see the title's frames as ever and the game's window never goes away. The
+//! title still presents while it is held (the hold keeps its input, and in the
+//! second part its wait runs on a thread that does not present: some 60
+//! frames a second of a nearly black load screen, in the logs of 13/12).
+//!
+//! * The second part: [`second_batch_counting`] / [`second_batch`] put the card
+//!   up over the game where its window is presenting; the count, the time
+//!   left, Esc and the button of the limit on the processor as on the screen
+//!   (`larp-card` reads the keys while the game's window is in front: a short
+//!   Esc minimizes it, Esc held for two seconds takes the card away and the
+//!   title still waits). When the batch is made, the card fades over the
+//!   game's second frame after it, as the screen did.
+//! * The first part: before the title has a window, the small screen in the
+//!   middle as before; once the card was on two frames of the game's (cloaked
+//!   under the screen), the screen grows over the game's window, shows it with
+//!   the card on it ([`Leave::InGame`]), and fades; the card stays until the
+//!   title has its input. Only where it is worth it ([`card_worth_it`]): with
+//!   one part (a warm cache) and little to make, the small screen stays to the
+//!   end, one passage as before.
+//! * No frame of the game's for three seconds (a hitch, the title making
+//!   pipelines on its own thread, its swap chain made again): the screen
+//!   covers the game for that gap only, and hands the window back to the card
+//!   once frames come again ([`card_gap`]; after three gaps in a part, for
+//!   good).
+//! * Whatever else goes wrong with the card, the screen for the rest of the
+//!   part: frames without the card, or no picture of it ([`card_check`]), and
+//!   the screen (made right: it covers the game's monitor in its own pixels,
+//!   opaque from its first frame, the game hidden only once it is painted)
+//!   takes its place.
+//! * The game's button flashes when it is ready if it is not in front (or
+//!   minimized), as when the screen showed it; never when the first part's
+//!   screen hands the window to the card.
+//!
 //! `LARP_SPLASH=0` leaves it out. `LARP_SPLASH_IMAGE` names the picture, a PNG
 //! read when the screen opens; none is part of this repository or program.
 //!
@@ -49,8 +89,8 @@
 //! 02/12/2026), GPL-3.0-or-later as this repository.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 /// How long the screen takes to show, to grow over the game's window, what it
@@ -59,9 +99,9 @@ const SHOW: Duration = Duration::from_millis(240);
 const GROW: Duration = Duration::from_millis(420);
 const STAY: Duration = Duration::from_millis(80);
 const FADE: Duration = Duration::from_millis(260);
-/// The same over the game's window in the second part: it fades in slower
-/// over the hidden game, and stays a little longer over its first frames.
-const SHOW_P2: Duration = Duration::from_millis(400);
+/// Over the game's window (the second part, and the card) it stays a little
+/// longer over the game's first frames. (It does not fade in there: whole
+/// from its first frame since 16/12, the desktop never seen through it.)
 const STAY_P2: Duration = Duration::from_millis(150);
 
 /// With no count of pipelines for this long in the first part, the game is
@@ -120,6 +160,556 @@ static FRAMES_SINCE_READY: AtomicU8 = AtomicU8::new(0);
 static HANDOFF_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Esc is held now (the screen says to keep holding it).
 static ESC_HELD: AtomicBool = AtomicBool::new(false);
+/// When the part being loaded began, for the time gone by the card says
+/// (the screen has its own).
+static PART_OPENED: Mutex<Option<Instant>> = Mutex::new(None);
+
+// ---------------------------------------------------------------------------
+// The card: the preparation drawn inside the game's window (module doc).
+
+/// Where the card is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Card {
+    /// Not drawn.
+    Off = 0,
+    /// Drawn over every frame, the title held.
+    Up = 1,
+    /// Fading over the game's frames, the title let go.
+    Fading = 2,
+}
+
+static CARD: AtomicU8 = AtomicU8::new(Card::Off as u8);
+
+fn card_now() -> Card {
+    match CARD.load(Ordering::Acquire) {
+        1 => Card::Up,
+        2 => Card::Fading,
+        _ => Card::Off,
+    }
+}
+
+/// The card's picture as the present lays it (see [`CardPicture`]); kept
+/// from one part to the next, so that the second part's card shows from its
+/// first frame.
+static CARD_PICTURE: Mutex<Option<Arc<CardPicture>>> = Mutex::new(None);
+/// Whether [`CARD_PICTURE`] has a picture (read without its lock).
+static CARD_HAS_PICTURE: AtomicBool = AtomicBool::new(false);
+/// The picture the present laid last, its own copy (the present and the
+/// pacer of frame generation only): laid again when `larp-card` holds
+/// [`CARD_PICTURE`] at that moment, so that no frame goes without the card.
+static CARD_LAST: Mutex<Option<Arc<CardPicture>>> = Mutex::new(None);
+/// The screen covers the game because its frames stopped for a while (not
+/// a failure of the card's): the card takes the game's window back from it
+/// once frames come again ([`presented`], `Leave::InGame`).
+static CARD_GAP_COVER: AtomicBool = AtomicBool::new(false);
+/// How many times in this part the screen took the card's place for a gap
+/// in the frames.
+static CARD_GAPS: AtomicU32 = AtomicU32::new(0);
+/// The screen that ends now hands the game's window to the card (not to the
+/// game ready): the game is not put in front nor its button flashed for it,
+/// that is said when it is ready ([`ready`]).
+static HANDED_TO_CARD: AtomicBool = AtomicBool::new(false);
+/// When the card went up in this part, and when it began to fade.
+static CARD_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+static CARD_FADE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Presents with the card drawn since it went up; presents in a row without
+/// it while it had a picture.
+static CARD_FRAMES: AtomicU32 = AtomicU32::new(0);
+static CARD_MISSES: AtomicU32 = AtomicU32::new(0);
+/// The card was recorded into the frame being presented
+/// (`crate::overlay`); read and cleared at its present ([`presented`]).
+static CARD_DRAWN: AtomicBool = AtomicBool::new(false);
+/// No card again in this part: the user took it away (Esc held), or it
+/// could not be (then the screen came instead).
+static CARD_REFUSED: AtomicBool = AtomicBool::new(false);
+/// `larp-card` runs.
+static CARD_THREAD: AtomicBool = AtomicBool::new(false);
+/// When the last frame was presented (nanoseconds from [`epoch`]; 0: never).
+static LAST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
+/// The swap chain's buffers as the last present had them: width and height
+/// (high and low halves), and their format (a `DXGI_FORMAT`).
+static OUTPUT: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_FORMAT: AtomicI32 = AtomicI32::new(0);
+
+/// Presents with the card drawn before the screen of the first part hands
+/// the game's window over to it.
+const CARD_FRAMES_TO_HAND: u32 = 2;
+/// The longest the card waits for a frame of the game's, for its first
+/// picture, and the most presents in a row without it, before the screen
+/// takes its place ([`card_check`]). A gap in the frames (a hitch, the title
+/// making pipelines on its own thread, its swap chain made again) is no
+/// failure: the screen covers the game only for it, and gives the window
+/// back to the card when frames come again, up to [`CARD_MOST_GAPS`] times
+/// in a part.
+const CARD_NO_PRESENT: Duration = Duration::from_secs(3);
+const CARD_NO_PICTURE: Duration = Duration::from_secs(3);
+const CARD_MOST_MISSES: u32 = 30;
+const CARD_MOST_GAPS: u32 = 3;
+/// With one part only (a warm cache), the first part is handed to the card
+/// only if this much is left to make (else the small screen until it is
+/// ready, one passage as before).
+const CARD_WORTH_S: u64 = 8;
+/// A frame presented this long ago still counts as the game presenting,
+/// for the card to go up ([`card_eligible`]).
+const CARD_RECENT: Duration = Duration::from_millis(500);
+/// The card's band is painted again at most this often (each paint is an
+/// upload of the band to the card, a few megabytes at 4K).
+const CARD_PAINT_GAP: Duration = Duration::from_millis(50);
+
+/// The card as `larp-card` drew it for the present: the whole picture (the
+/// screen at the size of the swap chain's buffers), drawn again only for a
+/// new size, and the band that changes as it loads (`band`), drawn again
+/// when what it says changes. RGBA, opaque, rows top to bottom. Each is
+/// numbered: the present sends to the card only what it does not have.
+#[derive(Debug)]
+pub(crate) struct CardPicture {
+    pub(crate) size: (u32, u32),
+    pub(crate) full_number: u64,
+    pub(crate) full: Arc<Vec<u8>>,
+    pub(crate) band_number: u64,
+    pub(crate) band_at: (u32, u32),
+    pub(crate) band_size: (u32, u32),
+    pub(crate) band: Vec<u8>,
+}
+
+fn epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// `LARP_PREP_IN_GAME`: the preparation drawn inside the game's window
+/// (default on); `0`: the screen alone, as before 16/12/2026.
+fn in_game() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_in_game(std::env::var("LARP_PREP_IN_GAME").ok().as_deref()))
+}
+
+fn parse_in_game(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "no" | "tela"))
+}
+
+/// The swap chain's buffers at this present: `width` by `height` of `format`
+/// (the host, at each present: the card is drawn at that size).
+pub(crate) fn output(width: u32, height: u32, format: i32) {
+    OUTPUT.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    OUTPUT_FORMAT.store(format, Ordering::Relaxed);
+}
+
+fn output_now() -> (u32, u32) {
+    let v = OUTPUT.load(Ordering::Relaxed);
+    ((v >> 32) as u32, v as u32)
+}
+
+/// How long ago the last frame was presented; `None` before any.
+fn since_present() -> Option<Duration> {
+    let at = LAST_PRESENT_NS.load(Ordering::Relaxed);
+    (at != 0).then(|| epoch().elapsed().saturating_sub(Duration::from_nanos(at)))
+}
+
+/// Whether the card is drawn over the game (up or fading).
+pub fn card_up() -> bool {
+    card_now() != Card::Off
+}
+
+/// Whether the game is loading under something of ours: the screen covers
+/// it, or the card is up over it (not once it fades: the title has its
+/// input then).
+pub fn up() -> bool {
+    covering() || card_now() == Card::Up
+}
+
+/// Whether the title's input is held by the loading: what the game's input
+/// asks (`larp-hle`'s `gameinput`). The same as [`up`].
+pub fn holds_input() -> bool {
+    up()
+}
+
+/// Why the card cannot go up now, if it cannot: `switch` is
+/// `LARP_PREP_IN_GAME`; `window`, whether there is a swap chain's window;
+/// `since_present`, the last frame's age; `format`, whether the card can be
+/// drawn into the swap chain's buffers; `amd`, whether AMD's swap chain
+/// presents (it takes only opaque copies, `crate::fsrfg`); `refused`,
+/// whether it was taken away in this part.
+fn card_eligible(switch: bool, window: bool, since_present: Option<Duration>, format: bool, amd: bool, refused: bool) -> Result<(), &'static str> {
+    if !switch {
+        return Err("LARP_PREP_IN_GAME=0");
+    }
+    if refused {
+        return Err("taken away in this part");
+    }
+    if !window {
+        return Err("no swap chain yet");
+    }
+    if since_present.is_none_or(|d| d > CARD_RECENT) {
+        return Err("the game presents no frame now");
+    }
+    if !format {
+        return Err("the swap chain's format is not one the card is drawn in");
+    }
+    if amd {
+        return Err("AMD's swap chain presents (LARP_FSR_FG_PROXY)");
+    }
+    Ok(())
+}
+
+/// What the card does at a look of `larp-card`'s, up for `up_for`: whether it
+/// has a picture, the last frame's age, the presents in a row without it,
+/// and whether the game's window is minimized (it presents nothing then,
+/// and that is no fault).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardCheck {
+    Keep,
+    /// The screen takes its place for the rest of the part, for this reason.
+    Screen(&'static str),
+    /// The game presents no frame: the screen covers it until frames come
+    /// again, then the card has the window back.
+    Gap,
+}
+
+fn card_check(up_for: Duration, picture: bool, since_present: Option<Duration>, misses: u32, minimized: bool) -> CardCheck {
+    if !picture && up_for >= CARD_NO_PICTURE {
+        return CardCheck::Screen("no picture of the card came");
+    }
+    if minimized {
+        return CardCheck::Keep;
+    }
+    if up_for >= CARD_NO_PRESENT && since_present.is_none_or(|d| d >= CARD_NO_PRESENT) {
+        return CardCheck::Gap;
+    }
+    if misses >= CARD_MOST_MISSES {
+        return CardCheck::Screen("frames were presented without the card");
+    }
+    CardCheck::Keep
+}
+
+/// Whether the first part is worth handing to the card: an opening of
+/// `parts` parts, with `left_s` seconds left to make (`u64::MAX`: not known
+/// yet). A first opening always; a warm one only when there is still a
+/// while to wait, else its small screen stays to the end (one passage).
+fn card_worth_it(parts: u8, left_s: u64) -> bool {
+    parts >= 2 || (left_s != u64::MAX && left_s >= CARD_WORTH_S)
+}
+
+/// The card's alpha `since` it began to fade: whole while it stays over the
+/// game's first frames, then eased to nothing; `None` once faded.
+fn card_alpha(since: Duration) -> Option<f32> {
+    let t = since.saturating_sub(STAY_P2).as_secs_f32() / FADE.as_secs_f32();
+    (t < 1.0).then(|| 1.0 - ease(t))
+}
+
+/// Puts the card up for `part`, if it can be (it then stays until the title
+/// has its input and the game's frame came, [`presented`]). Whether it is up.
+fn card_on(part: u8) -> bool {
+    if card_up() {
+        return true;
+    }
+    let format = crate::overlay::supports(OUTPUT_FORMAT.load(Ordering::Relaxed));
+    let eligible = card_eligible(
+        in_game(),
+        crate::host::shown_in() != 0,
+        since_present(),
+        format,
+        crate::fsrfg::proxy(),
+        CARD_REFUSED.load(Ordering::Acquire),
+    );
+    if let Err(why) = eligible {
+        tracing::info!(part, why, "splash: the preparation is not drawn in the game's window; the screen instead");
+        return false;
+    }
+    *CARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    *CARD_FADE_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    CARD_FRAMES.store(0, Ordering::Relaxed);
+    CARD_MISSES.store(0, Ordering::Relaxed);
+    CARD_DRAWN.store(false, Ordering::Relaxed);
+    CARD.store(Card::Up as u8, Ordering::Release);
+    let (w, h) = output_now();
+    tracing::info!(part, width = w, height = h, format = OUTPUT_FORMAT.load(Ordering::Relaxed), "splash: the preparation is drawn in the game's own window (the card; LARP_PREP_IN_GAME=0: the screen)");
+    card_thread();
+    true
+}
+
+/// Takes the card away at once (no fade), for `why`.
+fn card_off(why: &str) {
+    if CARD.swap(Card::Off as u8, Ordering::AcqRel) != Card::Off as u8 {
+        tracing::info!(why, "splash: the card is taken away");
+    }
+}
+
+/// The card to lay over the frame being recorded (`crate::overlay`): its
+/// picture and its alpha; `None` when there is none to lay.
+pub(crate) fn card_frame() -> Option<(Arc<CardPicture>, f32)> {
+    let alpha = match card_now() {
+        Card::Off => return None,
+        Card::Up => 1.0,
+        Card::Fading => {
+            let since = CARD_FADE_AT.lock().unwrap_or_else(|e| e.into_inner()).map_or(Duration::MAX, |at| at.elapsed());
+            match card_alpha(since) {
+                Some(a) => a,
+                None => {
+                    if CARD.compare_exchange(Card::Fading as u8, Card::Off as u8, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        tracing::info!("splash: the card faded; the game is seen");
+                    }
+                    return None;
+                }
+            }
+        }
+    };
+    // Never waited for: the picture of the frame before, if `larp-card` is putting one.
+    let picture = match CARD_PICTURE.try_lock() {
+        Ok(guard) => {
+            let picture = guard.clone();
+            drop(guard);
+            let picture = picture?;
+            // The present's own copy; the one it replaces is let go once unlocked.
+            let old = CARD_LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(picture.clone());
+            drop(old);
+            picture
+        }
+        Err(_) => CARD_LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()?,
+    };
+    Some((picture, alpha))
+}
+
+/// The card's picture is now `picture` (none: let go). The one it replaces
+/// is let go after the lock (it may be megabytes), and the present's copy
+/// too when there is none.
+fn set_card_picture(picture: Option<Arc<CardPicture>>) {
+    let none = picture.is_none();
+    let old = std::mem::replace(&mut *CARD_PICTURE.lock().unwrap_or_else(|e| e.into_inner()), picture);
+    CARD_HAS_PICTURE.store(!none, Ordering::Release);
+    drop(old);
+    if none {
+        let last = CARD_LAST.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(last);
+    }
+}
+
+/// The card was recorded into the frame about to be presented.
+pub(crate) fn card_recorded() {
+    CARD_DRAWN.store(true, Ordering::Relaxed);
+}
+
+/// Starts `larp-card` if it does not run.
+fn card_thread() {
+    if CARD_THREAD.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-card".into()).spawn(|| {
+        loop {
+            let crashed = std::panic::catch_unwind(card_loop).is_err();
+            if crashed {
+                card_fallback("the card's thread panicked");
+            }
+            CARD_THREAD.store(false, Ordering::Release);
+            // Up again between its last look and now: it goes on.
+            if !card_up() || CARD_THREAD.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        }
+    });
+    if spawned.is_err() {
+        CARD_THREAD.store(false, Ordering::Release);
+        card_fallback("no thread for the card");
+    }
+}
+
+/// The card could not be kept: it goes, and the screen covers the game in
+/// its place while the title is still held.
+fn card_fallback(why: &'static str) {
+    let part = PART.load(Ordering::Acquire);
+    CARD_REFUSED.store(true, Ordering::Release);
+    CARD_GAP_COVER.store(false, Ordering::Release);
+    let was = card_now();
+    card_off(why);
+    tracing::warn!(part, why, "splash: the card goes; the screen covers the game in its place");
+    if was != Card::Up || seen() || covering() || ready_at().is_some() || !on() {
+        return;
+    }
+    let made = cover_game(part);
+    tracing::info!(part, shown = made, "splash: the screen in place of the card");
+}
+
+/// The game presents no frame while the card is up: the screen covers it
+/// for now (the card is not refused), and the card has the window back once
+/// frames come again ([`presented`]); after [`CARD_MOST_GAPS`] such gaps in
+/// a part, for good ([`card_fallback`]).
+fn card_gap() {
+    let gaps = CARD_GAPS.fetch_add(1, Ordering::AcqRel) + 1;
+    if gaps > CARD_MOST_GAPS {
+        card_fallback("the game presents no frame, again and again");
+        return;
+    }
+    let part = PART.load(Ordering::Acquire);
+    let was = card_now();
+    card_off("the game presents no frame");
+    if was != Card::Up || seen() || covering() || ready_at().is_some() || !on() {
+        return;
+    }
+    CARD_GAP_COVER.store(true, Ordering::Release);
+    let made = cover_game(part);
+    if !made {
+        CARD_GAP_COVER.store(false, Ordering::Release);
+    }
+    tracing::warn!(part, gaps, shown = made, "splash: the game presents no frame: the screen covers it until frames come again, then the card has the window back");
+}
+
+/// `larp-card`: the card's picture, its watch, and while no screen is up
+/// what the screen's thread does (the journal, the PC kept awake, the
+/// battery, the taskbar's progress, the keys).
+fn card_loop() {
+    taskbar::here();
+    let mut painter = screen::Painter::new();
+    let mut keys = CardKeys::default();
+    let mut awake = false;
+    let mut progress: Option<taskbar::Progress> = None;
+    let mut power_looked: Option<Instant> = None;
+    let mut progress_on: isize = 0;
+    loop {
+        if !card_up() {
+            // A stretch of the card ended: what it held is let go.
+            if awake {
+                awake = false;
+                screen::keep_awake(false);
+            }
+            if progress_on != 0 {
+                taskbar::progress(progress_on, taskbar::Progress::None);
+                (progress_on, progress) = (0, None);
+            }
+            ESC_HELD.store(false, Ordering::Relaxed);
+            // Between the two parts of a first opening the thread waits, its
+            // picture kept: the second part's card is on the game from its
+            // first frames, with what it says, not a picture to be made.
+            if card_waits_for_part2() {
+                screen::wait_pumping(Duration::from_millis(100));
+                continue;
+            }
+            break;
+        }
+        // (The taskbar's object lives in this thread's apartment: its messages are served while it waits.)
+        screen::wait_pumping(Duration::from_millis(16));
+        let state = card_now();
+        let now = Instant::now();
+        let game = crate::host::shown_in();
+        let minimized = game != 0 && screen::iconic(game);
+        if state == Card::Up {
+            let up_for = CARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()).map_or(Duration::ZERO, |at| at.elapsed());
+            let picture = CARD_HAS_PICTURE.load(Ordering::Acquire);
+            match card_check(up_for, picture, since_present(), CARD_MISSES.load(Ordering::Relaxed), minimized) {
+                CardCheck::Keep => {}
+                CardCheck::Screen(why) => {
+                    card_fallback(why);
+                    continue;
+                }
+                CardCheck::Gap => {
+                    card_gap();
+                    continue;
+                }
+            }
+        } else if CARD_FADE_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() > Duration::from_secs(3)) {
+            // Fading with no frame to fade over: done all the same.
+            card_off("faded with no frame presented");
+            continue;
+        }
+        let opened = PART_OPENED.lock().unwrap_or_else(|e| e.into_inner()).or(*CARD_SINCE.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(now);
+        if let Some(picture) = painter.step(output_now(), opened) {
+            set_card_picture(Some(picture));
+        }
+        // While a screen is up (the first part's, before it hands over), its thread does the rest.
+        if seen() {
+            continue;
+        }
+        crate::prep::tick();
+        let keep = state == Card::Up && crate::prep::keeps_awake();
+        if keep != awake {
+            awake = keep;
+            screen::keep_awake(keep);
+        }
+        if power_looked.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
+            power_looked = Some(now);
+            crate::prep::set_notice(crate::prep::Notice::OnBattery, state == Card::Up && screen::on_battery());
+        }
+        if game != 0 {
+            let (made, total) = (MADE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed));
+            let p = match taskbar::Progress::of(state != Card::Up || ready_at().is_some(), made, total) {
+                taskbar::Progress::Share(share) if crate::prep::notice(crate::prep::Notice::BigShader) => taskbar::Progress::Paused(share),
+                other => other,
+            };
+            if progress != Some(p) || progress_on != game {
+                progress = Some(p);
+                progress_on = game;
+                taskbar::progress(game, p);
+            }
+        }
+        if state == Card::Up && ready_at().is_none() && game != 0 && !minimized {
+            keys.look(now, game);
+        } else {
+            ESC_HELD.store(false, Ordering::Relaxed);
+        }
+    }
+    drop(painter);
+    // Nothing more to lay: the picture's memory goes.
+    set_card_picture(None);
+    taskbar::end();
+}
+
+/// Whether the card's thread waits for the second part (between the two
+/// parts of a first opening).
+fn card_waits_for_part2() -> bool {
+    PART.load(Ordering::Acquire) == 1
+        && crate::prep::parts() >= 2
+        && matches!(crate::prep::stage(), crate::prep::Stage::Part1 | crate::prep::Stage::Handoff | crate::prep::Stage::Between)
+}
+
+/// The keys of the card, read while the game's window is in front: Esc as on
+/// the screen (a short press minimizes the game's window, held it takes the
+/// card away; `LARP_SPLASH_ESC=mostrar`, the first press takes it away; the
+/// title still waits), and the arrows, C and a click on its button for the
+/// limit on the processor.
+#[derive(Debug, Default)]
+struct CardKeys {
+    esc: Esc,
+    /// The arrows, C and the left button, down at the last look.
+    down: [bool; 4],
+}
+
+impl CardKeys {
+    fn look(&mut self, now: Instant, game: isize) {
+        const KEYS: [i32; 4] = [0x25, 0x27, 0x43, 0x01];
+        let front = screen::front_is(game);
+        let pressed: [bool; 4] = std::array::from_fn(|i| front && screen::key_down(KEYS[i]));
+        let edges: [bool; 4] = std::array::from_fn(|i| pressed[i] && !self.down[i]);
+        self.down = pressed;
+        let esc_down = front && screen::key_down(0x1b);
+        let does = self.esc.look(now, esc_down, esc_mode());
+        ESC_HELD.store(self.esc.held(now), Ordering::Relaxed);
+        match does {
+            EscDoes::Minimize => {
+                tracing::info!("splash: Esc on the card: the game's window is minimized, the shaders go on being prepared");
+                screen::minimize(game);
+            }
+            EscDoes::Reveal => {
+                CARD_REFUSED.store(true, Ordering::Release);
+                card_off(if esc_mode() == EscMode::Show {
+                    "Esc (LARP_SPLASH_ESC=mostrar): the user's choice; the title still waits for its pipelines"
+                } else {
+                    "Esc held: the user's choice; the title still waits for its pipelines"
+                });
+            }
+            EscDoes::Nothing => {}
+        }
+        if edges[0] || edges[1] || edges[2] {
+            cpu_press(!edges[0]);
+        }
+        if edges[3]
+            && let Some((x, y)) = screen::cursor_in(game, output_now())
+        {
+            let (w, h) = output_now();
+            if on_cpu_button(x, y, w as i32, h as i32) {
+                cpu_press(true);
+            }
+        }
+    }
+}
 
 /// How soon the game's windows' buttons are taken again after one of them
 /// came or was put in front (the taskbar adds a button when a window is
@@ -252,17 +842,21 @@ pub fn open() {
     if !on() || SCREEN.load(Ordering::Relaxed) != 0 || ready_at().is_some() || PART.load(Ordering::Relaxed) != 1 {
         return;
     }
+    *PART_OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let made = open_screen(None);
-    tracing::info!(shown = made, "splash: the screen while the shaders load (LARP_SPLASH=0: none)");
+    tracing::info!(shown = made, in_game = in_game(), "splash: the screen while the shaders load (LARP_SPLASH=0: none; the card in the game's window once it presents, LARP_PREP_IN_GAME=0: not)");
 }
 
-/// The screen's window on a thread of its own, over `over` (left, top,
-/// right, bottom) or as the small window in the middle; whether it is there.
-fn open_screen(over: Option<[i32; 4]>) -> bool {
+/// The screen's window on a thread of its own, over the game's window `over`
+/// (its monitor, or its frame if it has one: `screen::cover_of`, in the
+/// screen's thread's own pixels) or as the small window in the middle;
+/// whether it is there.
+fn open_screen(over: Option<isize>) -> bool {
     let (tell, told) = std::sync::mpsc::channel();
     // This screen's buttons start afresh (the screen's own is its only one).
     *BUTTONS.lock().unwrap_or_else(|e| e.into_inner()) = Buttons::new();
     BUTTONS_ASKED.store(false, Ordering::Release);
+    HANDED_TO_CARD.store(false, Ordering::Release);
     let spawned = std::thread::Builder::new().name("larp-splash".into()).spawn(move || {
         // The taskbar's buttons are put right from this thread only.
         taskbar::here();
@@ -272,10 +866,17 @@ fn open_screen(over: Option<[i32; 4]>) -> bool {
             impl Drop for Shown {
                 fn drop(&mut self) {
                     SCREEN.store(0, Ordering::Release);
+                    CARD_GAP_COVER.store(false, Ordering::Release);
                     crate::pipeline::leave_cores(false, 0);
                     reveal();
-                    // FAVELA: the game's window in its display mode, in front (`crate::display_mode`).
-                    crate::display_mode::revealed();
+                    // FAVELA: the game's window in its display mode, in front (`crate::display_mode`);
+                    // handed to the card, not ready: in front only if the screen was, never a flash
+                    // (that says the game is ready, `ready`).
+                    if HANDED_TO_CARD.swap(false, Ordering::AcqRel) {
+                        crate::display_mode::handed_to_card();
+                    } else {
+                        crate::display_mode::revealed();
+                    }
                 }
             }
             let _shown = Shown;
@@ -377,7 +978,8 @@ fn cloak(window: isize, on: bool) -> bool {
 /// the title is held). True if the screen shows it.
 pub(crate) fn count(made: u64, of: u64) -> bool {
     // (In the launcher's preparation there is no screen, but the count is its status file's.)
-    if !covering() && !crate::prep_only::on() {
+    // (With the card up, the card has it: the bar at the top is not drawn with it.)
+    if !covering() && !card_up() && !crate::prep_only::on() {
         return false;
     }
     MADE.store(made, Ordering::Relaxed);
@@ -417,9 +1019,15 @@ pub(crate) fn ready() {
         if PART.load(Ordering::Acquire) == 1 {
             crate::prep::on(crate::prep::Event::HoldReleased);
         }
-        // No screen to hand over from: the game is what is seen already.
-        if !covering() {
+        // No screen nor card to hand over from: the game is what is seen already.
+        if !covering() && !card_up() {
             crate::prep::on(crate::prep::Event::GameFrame);
+        }
+        // The card goes at the game's next frames: if the game is not what the
+        // user looks at (another program in front, or it was minimized with
+        // Esc), its button flashes, as it did when the screen showed it.
+        if !covering() && card_now() == Card::Up {
+            crate::display_mode::ready_notice();
         }
         HINT_ONCE.call_once(|| {
             crate::menu::hint::start();
@@ -445,6 +1053,17 @@ pub(crate) fn presented(window: usize) {
     if LAST_SEEN.swap(window as isize, Ordering::Relaxed) != window as isize {
         remember(window as isize);
     }
+    LAST_PRESENT_NS.store(u64::try_from(epoch().elapsed().as_nanos()).unwrap_or(u64::MAX).max(1), Ordering::Relaxed);
+    // The card: whether it was on this frame (`larp-card` watches it).
+    let card = card_now();
+    if card != Card::Off {
+        if CARD_DRAWN.swap(false, Ordering::AcqRel) {
+            CARD_FRAMES.fetch_add(1, Ordering::Relaxed);
+            CARD_MISSES.store(0, Ordering::Relaxed);
+        } else if CARD_HAS_PICTURE.load(Ordering::Acquire) {
+            CARD_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if covering() && GAME.load(Ordering::Relaxed) == 0
         && let Some(ready) = ready_at()
     {
@@ -453,7 +1072,47 @@ pub(crate) fn presented(window: usize) {
         if takes_game(PART.load(Ordering::Acquire), frames) {
             HANDOFF_MS.store(ready.elapsed().as_millis() as u64, Ordering::Relaxed);
             GAME.store(window as isize, Ordering::Release);
+            // Under the screen, which hands over to the game itself.
+            card_off("the screen hands the game over itself");
             crate::prep::on(crate::prep::Event::GameFrame);
+        }
+    } else if card == Card::Up
+        && !covering()
+        && let Some(ready) = ready_at()
+    {
+        // The card fades over the game's frames, as the screen did.
+        let frames = FRAMES_SINCE_READY.load(Ordering::Relaxed).saturating_add(1);
+        FRAMES_SINCE_READY.store(frames, Ordering::Relaxed);
+        if takes_game(PART.load(Ordering::Acquire), frames) {
+            let ms = ready.elapsed().as_millis() as u64;
+            HANDOFF_MS.store(ms, Ordering::Relaxed);
+            *CARD_FADE_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            CARD.store(Card::Fading as u8, Ordering::Release);
+            tracing::info!(
+                "splash: card handoff ready_to_game_frame_ms={ms} frames_with_card={} stay_ms={} fade_ms={} part={}",
+                CARD_FRAMES.load(Ordering::Relaxed),
+                STAY_P2.as_millis(),
+                FADE.as_millis(),
+                PART.load(Ordering::Relaxed)
+            );
+            crate::prep::on(crate::prep::Event::GameFrame);
+        }
+    } else if card == Card::Off
+        && covering()
+        && ready_at().is_none()
+        && in_game()
+        && !CARD_REFUSED.load(Ordering::Acquire)
+        && on()
+        && (CARD_GAP_COVER.load(Ordering::Acquire) || (PART.load(Ordering::Acquire) == 1 && card_worth_it(crate::prep::parts(), LEFT_S.load(Ordering::Relaxed))))
+    {
+        // The first part (worth it: `card_worth_it`): the game presents under
+        // the screen; the card goes up on its frames, and the screen hands its
+        // window over to it. The same once frames come again under the screen
+        // that covered a gap in them (`card_gap`), in either part.
+        let part = PART.load(Ordering::Acquire);
+        if !card_on(part) {
+            CARD_REFUSED.store(true, Ordering::Release);
+            CARD_GAP_COVER.store(false, Ordering::Release);
         }
     }
 }
@@ -481,8 +1140,19 @@ pub(crate) fn made_now() -> u64 {
 /// game's windows now, counting (`crate::prep::phases_begin`). Whether it
 /// did.
 pub(crate) fn second_batch_counting() -> bool {
-    if !on() || seen() || covering() {
+    if !on() || seen() || covering() || card_up() {
         return false;
+    }
+    // FAVELA (16/12): the card over the game's own frames, where it can be;
+    // nothing is waited for on the title's thread (the screen took up to 2 s).
+    if in_game() {
+        begin_part2(0);
+        if card_on(2) {
+            P2_EARLY.store(true, Ordering::Release);
+            COUNTING.store(true, Ordering::Relaxed);
+            tracing::info!("splash: the second part (pipelines the title's render phases create) is on the card, counting");
+            return true;
+        }
     }
     let made = open_part2(None);
     P2_EARLY.store(made, Ordering::Release);
@@ -509,7 +1179,7 @@ pub(crate) fn second_batch(queued: u64) -> bool {
         return false;
     }
     if P2_EARLY.load(Ordering::Acquire) {
-        if !seen() {
+        if !seen() && !card_up() {
             tracing::info!(queued, "splash: the second part's screen was taken away by the user: it is not opened again");
             return false;
         }
@@ -522,9 +1192,17 @@ pub(crate) fn second_batch(queued: u64) -> bool {
         crate::prep::on(crate::prep::Event::PhasesCounted(queued));
         return true;
     }
-    if seen() || covering() {
+    if seen() || covering() || card_up() {
         tracing::info!(queued, "splash: the second part comes while the screen is still up: it goes on as it is");
         return false;
+    }
+    if in_game() {
+        begin_part2(queued);
+        if card_on(2) {
+            crate::prep::on(crate::prep::Event::PhasesCounted(queued));
+            tracing::info!(queued, "splash: the second part (pipelines the title's render phases create) is on the card");
+            return true;
+        }
     }
     let made = open_part2(Some(queued));
     if made {
@@ -533,25 +1211,60 @@ pub(crate) fn second_batch(queued: u64) -> bool {
     made
 }
 
-/// The screen of the second part over the game's windows, with `total`
-/// pipelines to make (none: the title is still creating them, the screen
-/// counts). Whether it is up.
-fn open_part2(total: Option<u64>) -> bool {
-    let queued = total.unwrap_or(0);
-    let windows: Vec<isize> = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&w| screen::exists(w)).collect();
-    let Some(&last) = windows.last() else {
-        tracing::info!(queued, "splash: no window of the game is known: no screen for the second part, the bar at the top has the count");
-        return false;
-    };
+/// The second part begins, with `queued` pipelines to make (0: still being
+/// counted): its count, its time and its handover start afresh.
+fn begin_part2(queued: u64) {
     PART.store(2, Ordering::Release);
     *READY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PART_OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     GAME.store(0, Ordering::Release);
     MADE.store(0, Ordering::Relaxed);
     TOTAL.store(queued, Ordering::Relaxed);
     LEFT_S.store(u64::MAX, Ordering::Relaxed);
     SAMPLES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let over = screen::window_rect(last);
-    let made = open_screen(over);
+    // A new part: the card may go up again.
+    CARD_REFUSED.store(false, Ordering::Release);
+    CARD_GAP_COVER.store(false, Ordering::Release);
+    CARD_GAPS.store(0, Ordering::Release);
+}
+
+/// The screen of the second part over the game's windows, with `total`
+/// pipelines to make (none: the title is still creating them, the screen
+/// counts). Whether it is up.
+fn open_part2(total: Option<u64>) -> bool {
+    let queued = total.unwrap_or(0);
+    if !KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&w| screen::exists(w)) {
+        tracing::info!(queued, "splash: no window of the game is known: no screen for the second part, the bar at the top has the count");
+        // As before the second part began (the card may have begun it).
+        if PART.load(Ordering::Acquire) == 2 && !card_up() {
+            PART.store(1, Ordering::Release);
+            *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+        return false;
+    }
+    begin_part2(queued);
+    let made = cover_game(2);
+    if !made {
+        PART.store(1, Ordering::Release);
+        *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+    tracing::info!(queued, shown = made, counting = total.is_none(), "splash: the second part (pipelines the title's render phases create) is on the screen again");
+    made
+}
+
+/// The screen over the game's windows in `part` (the second, or the first
+/// in place of the card): over the monitor of the window the game presents
+/// in (else the last known), opaque from its first frame; the game's
+/// windows are hidden only once it is painted, so that the desktop is never
+/// seen between. Whether it is up.
+fn cover_game(part: u8) -> bool {
+    let windows: Vec<isize> = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&w| screen::exists(w)).collect();
+    let presenting = crate::host::shown_in();
+    let Some(over) = (if presenting != 0 && screen::exists(presenting) { Some(presenting) } else { windows.last().copied() }) else {
+        tracing::info!(part, "splash: no window of the game is known: no screen over it, the bar at the top has the count");
+        return false;
+    };
+    let made = open_screen(Some(over));
     if made {
         for &window in &windows {
             hide(window);
@@ -559,17 +1272,7 @@ fn open_part2(total: Option<u64>) -> bool {
         if !p2_topmost() {
             screen::below_screen(&windows);
         }
-    } else {
-        PART.store(1, Ordering::Release);
-        *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
-    tracing::info!(
-        queued,
-        shown = made,
-        counting = total.is_none(),
-        covering_rect = ?over,
-        "splash: the second part (pipelines the title's render phases create) is on the screen again"
-    );
     made
 }
 
@@ -668,16 +1371,49 @@ enum Leave {
     Game,
     /// The game is shown before its first ready frame, for this reason.
     Early(&'static str),
+    /// FAVELA (16/12): the game's window has the card on its frames
+    /// (`card_frames` of them): the screen grows over it, shows it, and
+    /// fades; the card stays until the title has its input.
+    InGame,
 }
 
-fn leave_reason(part: u8, ready_for: Option<Duration>, game: bool, total: u64, open_for: Duration) -> Leave {
+fn leave_reason(part: u8, ready_for: Option<Duration>, game: bool, total: u64, open_for: Duration, card_frames: u32) -> Leave {
     match ready_for {
         Some(_) if game => Leave::Game,
         Some(r) if r >= NO_FRAME => Leave::Early("no frame came once it had its input"),
         Some(_) => Leave::Stay,
+        None if card_frames >= CARD_FRAMES_TO_HAND => Leave::InGame,
         None if part == 1 && total == 0 && open_for >= NO_COUNT => Leave::Early("no shaders were listed"),
         None => Leave::Stay,
     }
+}
+
+/// Where the label and the count of one line of the screen go, on a line
+/// from `left` to `right`, with the count `count_w` wide at its right and
+/// `gap` between them: the label's left and right, and the count's (never
+/// over each other, nor past the line, whatever is said and at any size).
+fn split_line(count_w: i32, left: i32, right: i32, gap: i32) -> ([i32; 2], [i32; 2]) {
+    let right = right.max(left);
+    let count_left = (right - count_w.max(0)).max(left);
+    let label_right = if count_w <= 0 { right } else { (count_left - gap.max(0)).max(left) };
+    ([left, label_right], [count_left, right])
+}
+
+/// Which font the label takes: its own (`title_w` wide in it) where it fits
+/// its `room`; else the small one, cut with an ellipsis if it still does not.
+fn label_small(title_w: i32, room: i32) -> bool {
+    title_w > room
+}
+
+/// The rectangle (left, top, right, bottom) the screen covers over a game's
+/// window, all in the screen's thread's own pixels: its monitor where it
+/// has no frame (full screen and borderless), else its frame as the window
+/// manager draws it (`framed`: a window with its frame); one of them where
+/// the other is not known or is too small to be the game's.
+fn cover_rect(framed: bool, bounds: Option<[i32; 4]>, monitor: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let good = |r: &[i32; 4]| r[2] - r[0] >= 320 && r[3] - r[1] >= 240;
+    let (bounds, monitor) = (bounds.filter(good), monitor.filter(good));
+    if framed { bounds.or(monitor) } else { monitor.or(bounds) }
 }
 
 /// Whether the screen takes the user's focus when it opens: when nothing
@@ -796,7 +1532,10 @@ fn view(opened: Instant) -> View {
         let left = LEFT_S.load(Ordering::Relaxed);
         format!("{} · {}", says_left((left != u64::MAX).then_some(left)), says_elapsed(opened.elapsed().as_secs()))
     });
-    let skip = (!ready).then(|| larp_core::i18n::text(skip_key(esc_mode(), part, ESC_HELD.load(Ordering::Relaxed))));
+    // (On the card, Esc held, or pressed with `LARP_SPLASH_ESC=mostrar`, takes the card away.)
+    let on_card = card_now() == Card::Up && !seen();
+    let held = ESC_HELD.load(Ordering::Relaxed);
+    let skip = (!ready).then(|| larp_core::i18n::text(if on_card { card_skip_key(esc_mode(), part, held) } else { skip_key(esc_mode(), part, held) }));
     let note = if ready {
         None
     } else {
@@ -853,6 +1592,17 @@ fn skip_key(mode: EscMode, part: u8, held: bool) -> &'static str {
         (EscMode::Minimize, false) => "splash.esc_background",
         (EscMode::Show, _) if part == 2 => "splash.skip_part2",
         (EscMode::Show, _) => "splash.skip",
+    }
+}
+
+/// What the card says Esc does: a short press puts the game's window in the
+/// background; held, the card goes (the game keeps loading behind it).
+/// `LARP_SPLASH_ESC=mostrar`: the first press shows the game, as the screen says.
+fn card_skip_key(mode: EscMode, part: u8, held: bool) -> &'static str {
+    match mode {
+        EscMode::Minimize if held => "splash.esc_hold_card",
+        EscMode::Minimize => "splash.esc_background",
+        EscMode::Show => skip_key(EscMode::Show, part, held),
     }
 }
 
@@ -1190,11 +1940,101 @@ mod screen {
         }
     }
 
-    /// The rectangle of `window` if it has one that is seen; else the
-    /// monitor it is on.
-    pub(super) fn window_rect(window: isize) -> Option<[i32; 4]> {
+    /// What the screen covers over the game's `window` (`super::cover_rect`):
+    /// its monitor, or its frame if it has one. In this thread's pixels: on
+    /// the screen's thread (per monitor, version 2) the monitor's own, which
+    /// the screen's window is made in. (Before 16/12 this was asked on the
+    /// title's thread, which declares nothing and is told 96 DPI: at 150%
+    /// the screen covered two thirds of the monitor, in its top left corner.)
+    pub(super) fn cover_of(window: isize) -> Option<[i32; 4]> {
         let hwnd = HWND(window as *mut _);
-        rect(hwnd).filter(|r| r[2] - r[0] >= 320 && r[3] - r[1] >= 240).or_else(|| monitor(hwnd))
+        // SAFETY: a plain query of a handle (one that is gone gives 0).
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        let framed = crate::display_mode::framed(style);
+        super::cover_rect(framed, frame_bounds(hwnd).or_else(|| rect(hwnd)), monitor(hwnd))
+    }
+
+    /// `window`'s frame as the window manager draws it (without the shadow),
+    /// in pixels of the monitor whatever the thread declared.
+    fn frame_bounds(window: HWND) -> Option<[i32; 4]> {
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            // (As the tests declare it: one signature in the program.)
+            fn DwmGetWindowAttribute(window: isize, attribute: u32, value: *mut u32, size: u32) -> i32;
+        }
+        const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+        let mut r = RECT::default();
+        // SAFETY: a RECT of its size, written by the system; a window that is gone is refused.
+        let result = unsafe { DwmGetWindowAttribute(window.0 as isize, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut r).cast::<u32>(), size_of::<RECT>() as u32) };
+        (result >= 0 && r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
+    }
+
+    /// Whether `window` is minimized.
+    pub(super) fn iconic(window: isize) -> bool {
+        // SAFETY: a plain query of a handle.
+        unsafe { IsIconic(HWND(window as *mut _)) }.as_bool()
+    }
+
+    /// Whether `window` is the one in front.
+    pub(super) fn front_is(window: isize) -> bool {
+        // SAFETY: a plain query.
+        window != 0 && unsafe { GetForegroundWindow() }.0 as isize == window
+    }
+
+    /// Whether `key` (a virtual key) is down now.
+    pub(super) fn key_down(key: i32) -> bool {
+        // SAFETY: a plain query of a key.
+        (unsafe { GetAsyncKeyState(key) }) < 0
+    }
+
+    /// Waits `time` while serving this thread's messages (`larp-card`, which
+    /// has no window: the taskbar's object lives in its COM apartment, and an
+    /// apartment that serves nothing can hang whoever sends to it).
+    pub(super) fn wait_pumping(time: std::time::Duration) {
+        let until = Instant::now() + time;
+        let mut message = MSG::default();
+        loop {
+            // SAFETY: this thread's own queue; the messages dispatched as any loop does.
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            // SAFETY: no handles; woken by a message for this thread, or at the time.
+            let _ = unsafe { MsgWaitForMultipleObjects(None, false, left.as_millis().max(1) as u32, QS_ALLINPUT) };
+        }
+    }
+
+    /// Minimizes the game's `window` without waiting for its thread (which
+    /// may be in the title's wait).
+    pub(super) fn minimize(window: isize) {
+        // SAFETY: a window of this process; its thread is not waited for.
+        let _ = unsafe { ShowWindowAsync(HWND(window as *mut _), SW_MINIMIZE) };
+    }
+
+    /// Where the mouse is over the game's `window`, in the pixels of its
+    /// picture (`output`, the swap chain's buffers, stretched over the
+    /// client area); none outside it.
+    pub(super) fn cursor_in(window: isize, (width, height): (u32, u32)) -> Option<(i32, i32)> {
+        let hwnd = HWND(window as *mut _);
+        let mut at = windows::Win32::Foundation::POINT::default();
+        let mut client = RECT::default();
+        // SAFETY: plain queries of a window of this process (no message sent).
+        unsafe {
+            GetCursorPos(&mut at).ok()?;
+            ScreenToClient(hwnd, &mut at).as_bool().then_some(())?;
+            GetClientRect(hwnd, &mut client).ok()?;
+        }
+        let (cw, ch) = (client.right - client.left, client.bottom - client.top);
+        if cw <= 0 || ch <= 0 || at.x < 0 || at.y < 0 || at.x >= cw || at.y >= ch {
+            return None;
+        }
+        Some(((i64::from(at.x) * i64::from(width) / i64::from(cw)) as i32, (i64::from(at.y) * i64::from(height) / i64::from(ch)) as i32))
     }
 
     /// The menu's type, made private to this process, and its face's name;
@@ -1382,7 +2222,7 @@ mod screen {
     }
 
     /// Whether the PC runs on its battery now (`GetSystemPowerStatus`).
-    fn on_battery() -> bool {
+    pub(super) fn on_battery() -> bool {
         #[repr(C)]
         #[derive(Default)]
         struct PowerStatus {
@@ -1533,7 +2373,7 @@ mod screen {
     /// Keeps the PC from sleeping (`on`) or lets it, for this thread: the
     /// system's state is by thread, so the screen's thread sets it and
     /// takes it back.
-    fn keep_awake(on: bool) {
+    pub(super) fn keep_awake(on: bool) {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn SetThreadExecutionState(flags: u32) -> u32;
@@ -1546,7 +2386,7 @@ mod screen {
     }
 
     /// Makes the screen's window on this thread.
-    pub(super) fn make(over: Option<[i32; 4]>) -> bool {
+    pub(super) fn make(over: Option<isize>) -> bool {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
         // SAFETY: this thread's own settings, our class, once, and a window of it.
         unsafe {
@@ -1580,11 +2420,18 @@ mod screen {
             }
             let side = super::side_for(GetDpiForSystem(), work.right - work.left, work.bottom - work.top);
             let (x, y, side) = super::placed(work.left, work.top, work.right, work.bottom, side);
-            // Over the game's window (its second part), or the small one in the middle.
-            let (x, y, wide, high) = match over {
+            // Over the game's window (its second part, or the first in place of
+            // the card), or the small one in the middle. Its rectangle asked
+            // here, in this thread's pixels (`cover_of`), never in the title's.
+            let covered = over.and_then(cover_of);
+            let (x, y, wide, high) = match covered {
                 Some([l, t, r, b]) if r > l && b > t => (l, t, r - l, b - t),
                 _ => (x, y, side, side),
             };
+            let over_game = over.is_some();
+            if over_game {
+                tracing::info!(covering_rect = ?covered, "splash: the screen covers the game's monitor (or its frame), in its own pixels");
+            }
             let (font_file, face) = face();
             let now = Instant::now();
             STATE.with(|s| {
@@ -1594,10 +2441,11 @@ mod screen {
                     face,
                     frame: None,
                     opened: now,
-                    alpha: 0,
+                    // Over the game: whole from its first frame (the desktop is never seen).
+                    alpha: if over_game { 255 } else { 0 },
                     painted: now,
                     leaving: None,
-                    over_game: over.is_some(),
+                    over_game,
                     shown: None,
                     cost: super::PaintCost::default(),
                     layered: true,
@@ -1617,7 +2465,11 @@ mod screen {
             // (the class has it too, but a second part's screen finds the class made).
             crate::icon::put_on(hwnd.0 as isize);
             SCREEN.store(hwnd.0 as isize, Ordering::Release);
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), if over_game { 255 } else { 0 }, LWA_ALPHA);
+            if over_game && super::p2_topmost() {
+                // Above everything before it is first seen.
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             // The user's focus only if it is ours or the launcher's to give:
             // another program in front keeps it, and the button flashes.
             let front = GetForegroundWindow();
@@ -1631,8 +2483,10 @@ mod screen {
             let ours = front_process != 0 && front_process == windows::Win32::System::Threading::GetCurrentProcessId();
             let activate = super::should_activate(front.0.is_null(), ours, front_process != 0 && launcher(front_process));
             let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
-            if over.is_some() && super::p2_topmost() {
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if over_game {
+                // Painted now, before this returns: the game's windows are hidden
+                // only after (`super::cover_game`), over a screen already drawn.
+                let _ = UpdateWindow(hwnd);
             }
             if activate {
                 let _ = SetForegroundWindow(hwnd);
@@ -1778,7 +2632,12 @@ mod screen {
         let any = || super::HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|h| h.last().copied()).unwrap_or(0);
         let part = super::PART.load(Ordering::Relaxed);
         let ready = super::ready_at();
-        let leave = super::leave_reason(part, ready.map(|r| r.elapsed()), game != 0, super::TOTAL.load(Ordering::Relaxed), s.opened.elapsed());
+        // The card's frames count only while it is up under the small screen
+        // of the first part, or under the screen that covered a gap in the
+        // game's frames (`super::card_gap`).
+        let to_card = !s.over_game || super::CARD_GAP_COVER.load(Ordering::Acquire);
+        let card_frames = if super::card_now() == super::Card::Up && to_card { super::CARD_FRAMES.load(Ordering::Relaxed) } else { 0 };
+        let leave = super::leave_reason(part, ready.map(|r| r.elapsed()), game != 0, super::TOTAL.load(Ordering::Relaxed), s.opened.elapsed(), card_frames);
         let mode = super::esc_mode();
         // The key only counts with the screen in front (minimized, or another
         // program's, Esc is not ours); the old way, with any of our windows.
@@ -1803,6 +2662,18 @@ mod screen {
                 );
                 return Some(game);
             }
+            (super::Leave::InGame, _) => {
+                let window = crate::host::shown_in();
+                super::HANDED_TO_CARD.store(true, Ordering::Release);
+                super::CARD_GAP_COVER.store(false, Ordering::Release);
+                tracing::info!(
+                    part,
+                    card_frames,
+                    after_s = s.opened.elapsed().as_secs(),
+                    "splash: the game's window has the card on its frames: the screen grows over it, shows it and fades; the card stays until the game is ready"
+                );
+                return Some(window);
+            }
             (super::Leave::Early(why), _) => why,
             (_, super::EscDoes::Reveal) if mode == super::EscMode::Show => "Esc",
             (_, super::EscDoes::Reveal) => "Esc held: the user's choice; the title still waits for its pipelines",
@@ -1814,6 +2685,9 @@ mod screen {
             _ => return None,
         };
         tracing::info!("splash: the game is shown before its first ready frame ({why})");
+        // The game as it is: no card over it either (Esc held, or nothing came).
+        super::CARD_REFUSED.store(true, Ordering::Release);
+        super::card_off(why);
         Some(any())
     }
 
@@ -1841,6 +2715,113 @@ mod screen {
             let _ = unsafe { RemoveFontResourceExW(PCWSTR(file.as_ptr()), FR_PRIVATE.0, None) };
         }
         Some(pixels)
+    }
+
+    /// The card's picture (`super::CardPicture`), drawn with the screen's own
+    /// code on `larp-card`, at the size of the swap chain's buffers: all of it
+    /// once for each size (the picture and the shade under the text), then
+    /// only the band, when what it says changes (`super::band`,
+    /// `super::repaint_due`, at most every `super::CARD_PAINT_GAP`).
+    pub(super) struct Painter {
+        picture: Option<Picture>,
+        font_file: Option<Vec<u16>>,
+        face: &'static str,
+        frame: Option<Frame>,
+        shown: Option<super::View>,
+        painted: Instant,
+        full: Option<std::sync::Arc<Vec<u8>>>,
+        /// The numbers of the whole picture and of the band last drawn.
+        numbers: (u64, u64),
+    }
+
+    impl Painter {
+        pub(super) fn new() -> Painter {
+            let (font_file, face) = face();
+            Painter { picture: picture_of_the_screen(), font_file, face, frame: None, shown: None, painted: Instant::now(), full: None, numbers: (0, 0) }
+        }
+
+        /// The card for buffers of `width` by `height`, in the part that
+        /// began at `opened`, if it changed since the last.
+        pub(super) fn step(&mut self, (width, height): (u32, u32), opened: Instant) -> Option<std::sync::Arc<super::CardPicture>> {
+            if !(64..=16384).contains(&width) || !(64..=16384).contains(&height) {
+                return None;
+            }
+            let (w, h) = (width as i32, height as i32);
+            let view = super::view(opened);
+            if self.frame.as_ref().is_none_or(|f| f.width != w || f.height != h) {
+                self.frame = None;
+                let began = Instant::now();
+                let mut frame = Frame::new(w, h, self.face, self.picture.as_ref())?;
+                draw(&mut frame, &view, [0, 0, w, h]);
+                self.full = Some(std::sync::Arc::new(rgba_of(frame.pixels(), w, [0, 0, w, h])));
+                self.numbers.0 += 1;
+                self.frame = Some(frame);
+                tracing::info!(width, height, ms = began.elapsed().as_millis() as u64, "splash: the card is drawn at the size of the game's picture");
+            } else {
+                let since = self.painted.elapsed();
+                if since < super::CARD_PAINT_GAP || !super::repaint_due(self.shown.as_ref(), &view, since) {
+                    return None;
+                }
+                draw(self.frame.as_mut()?, &view, super::band(w, h));
+            }
+            self.painted = Instant::now();
+            let [l, t, r, b] = super::band(w, h);
+            let band = rgba_of(self.frame.as_mut()?.pixels(), w, [l, t, r, b]);
+            self.numbers.1 += 1;
+            self.shown = Some(view);
+            Some(std::sync::Arc::new(super::CardPicture {
+                size: (width, height),
+                full_number: self.numbers.0,
+                full: self.full.clone()?,
+                band_number: self.numbers.1,
+                band_at: (l as u32, t as u32),
+                band_size: ((r - l).max(0) as u32, (b - t).max(0) as u32),
+                band,
+            }))
+        }
+    }
+
+    impl Drop for Painter {
+        fn drop(&mut self) {
+            self.frame = None;
+            if let Some(file) = &self.font_file {
+                // SAFETY: the path given to `AddFontResourceExW`.
+                let _ = unsafe { RemoveFontResourceExW(PCWSTR(file.as_ptr()), FR_PRIVATE.0, None) };
+            }
+        }
+    }
+
+    /// The pixels of `px` (blue green red, rows of `width`) in `[l, t, r, b]`
+    /// as RGBA, opaque, rows top to bottom.
+    pub(super) fn rgba_of(px: &[u32], width: i32, [l, t, r, b]: [i32; 4]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(((r - l).max(0) * (b - t).max(0) * 4) as usize);
+        for y in t..b {
+            let row = (y * width) as usize;
+            for &p in &px[row + l as usize..row + r as usize] {
+                out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
+            }
+        }
+        out
+    }
+
+    /// The label's and the count's rectangles (left, right), the line's,
+    /// whether the label is small and how wide the count is, as the screen
+    /// lays them out at `width` by `height`.
+    #[cfg(test)]
+    pub(super) fn layout_at(width: i32, height: i32, said: &str, count: &str) -> Option<([i32; 2], [i32; 2], [i32; 2], bool, i32)> {
+        let (font_file, face) = face();
+        let frame = Frame::new(width, height, face, None)?;
+        let unit = width.min(height) as f32 / BASE;
+        let (ox, oy) = ((width as f32 - BASE * unit) * 0.5, (height as f32 - BASE * unit) * 0.5);
+        let row = RECT { left: (ox + 32.0 * unit) as i32, top: (oy + 402.0 * unit) as i32, right: (ox + 448.0 * unit) as i32, bottom: (oy + 426.0 * unit) as i32 };
+        let (label, count_at, small) = line_layout(frame.dc, &frame.fonts, said, count, row, unit);
+        let count_w = measure(frame.dc, frame.fonts.count, count);
+        drop(frame);
+        if let Some(file) = font_file {
+            // SAFETY: the path given to `AddFontResourceExW`.
+            let _ = unsafe { RemoveFontResourceExW(PCWSTR(file.as_ptr()), FR_PRIVATE.0, None) };
+        }
+        Some(([label.left, label.right], [count_at.left, count_at.right], [row.left, row.right], small, count_w))
     }
 
     /// The taskbar while the screen covers the game (`super::Buttons`): the
@@ -1897,8 +2878,9 @@ mod screen {
             let mut s = s.borrow_mut();
             let s = s.as_mut()?;
             let mut asked = Asked::default();
-            let show = if s.over_game { super::SHOW_P2 } else { SHOW };
-            let mut alpha = (255.0 * super::ease(now.duration_since(s.opened).as_secs_f32() / show.as_secs_f32())) as u8;
+            // Over the game it is whole from its first frame (before 16/12 it faded
+            // in over 400 ms, the desktop seen through it: "the game minimized").
+            let mut alpha = if s.over_game { 255 } else { (255.0 * super::ease(now.duration_since(s.opened).as_secs_f32() / SHOW.as_secs_f32())) as u8 };
             if s.leaving.is_none()
                 && let Some(game) = leaves(hwnd, s, now, &mut asked.minimize)
             {
@@ -2101,7 +3083,9 @@ mod screen {
                     if cpu_button_at(hwnd, x, y, true) {
                         LRESULT(HTCLIENT as isize)
                     } else {
-                        LRESULT(super::hit_test(super::PART.load(Ordering::Relaxed)) as isize)
+                        // (Over the game's window it is never dragged, in either part.)
+                        let part = if over_game() { 2 } else { super::PART.load(Ordering::Relaxed) };
+                        LRESULT(super::hit_test(part) as isize)
                     }
                 }
                 WM_SETCURSOR => {
@@ -2139,7 +3123,7 @@ mod screen {
                     let game = [super::GAME.load(Ordering::Acquire), super::LAST_SEEN.load(Ordering::Relaxed)]
                         .into_iter()
                         .find(|&w| w != 0 && exists(w));
-                    if let Some([l, t, r, b]) = game.and_then(window_rect) {
+                    if let Some([l, t, r, b]) = game.and_then(cover_of) {
                         let _ = SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE);
                     }
                     LRESULT(0)
@@ -2406,6 +3390,34 @@ mod screen {
         }
     }
 
+    /// How wide `s` is in `font` on `dc`, in its pixels.
+    fn measure(dc: HDC, font: HFONT, s: &str) -> i32 {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0;
+        }
+        let mut size = windows::Win32::Foundation::SIZE::default();
+        // SAFETY: our memory device and font, a text of its length, and our structure.
+        unsafe {
+            let old = SelectObject(dc, font.into());
+            let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
+            SelectObject(dc, old);
+        }
+        size.cx
+    }
+
+    /// Where the label (`said`) and the count go on the line `row`
+    /// (`super::split_line`): the count measured, at the right; the label
+    /// left of it, 8 units apart, in the small font if it does not fit in
+    /// its own (`super::label_small`). The label's and the count's
+    /// rectangles, and whether the label is small.
+    fn line_layout(dc: HDC, fonts: &Fonts, said: &str, count: &str, row: RECT, unit: f32) -> (RECT, RECT, bool) {
+        let count_w = measure(dc, fonts.count, count);
+        let ([ll, lr], [cl, cr]) = super::split_line(count_w, row.left, row.right, (8.0 * unit).round() as i32);
+        let small = super::label_small(measure(dc, fonts.title, said), lr - ll);
+        (RECT { left: ll, right: lr, ..row }, RECT { left: cl, right: cr, ..row }, small)
+    }
+
     fn text(dc: HDC, font: HFONT, c: [u8; 3], s: &str, mut r: RECT, format: DRAW_TEXT_FORMAT) {
         let mut wide: Vec<u16> = s.encode_utf16().collect();
         if wide.is_empty() {
@@ -2482,13 +3494,21 @@ mod screen {
             let at_100 = crate::prep::cpu_limit() >= 100;
             text(dc, frame.fonts.small, if at_100 { tint::DIM } else { tint::COUNT }, cpu, line(392.0, 10.0), DT_RIGHT);
         }
-        text(dc, frame.fonts.title, tint::TEXT, view.said, line(414.0, 12.0), DT_LEFT | DT_END_ELLIPSIS);
-        text(dc, frame.fonts.count, tint::COUNT, &view.count, line(414.0, 12.0), DT_RIGHT);
+        // What is being done and the count on one line, never over each other
+        // (FAVELA 16/12: the count was drawn over a long label, "2.295 / 21.489"
+        // over "Parte 2 de 2: o jogo está pedindo os shaders do mundo…").
+        let (label, count, small) = line_layout(dc, &frame.fonts, view.said, &view.count, line(414.0, 12.0), unit);
+        text(dc, if small { frame.fonts.small } else { frame.fonts.title }, tint::TEXT, view.said, label, DT_LEFT | DT_END_ELLIPSIS);
+        text(dc, frame.fonts.count, tint::COUNT, &view.count, count, DT_RIGHT);
+        // The times at the left and Esc at the right, the same way (Esc never more than half).
+        let times_line = line(457.0, 10.0);
+        let skip_w = view.skip.map_or(0, |skip| measure(dc, frame.fonts.small, skip).min((times_line.right - times_line.left) * 11 / 20));
+        let (times_at, skip_at) = super::split_line(skip_w, times_line.left, times_line.right, (8.0 * unit).round() as i32);
         if let Some(times) = &view.times {
-            text(dc, frame.fonts.small, tint::TEXT_2, times, line(457.0, 10.0), DT_LEFT);
+            text(dc, frame.fonts.small, tint::TEXT_2, times, RECT { left: times_at[0], right: times_at[1], ..times_line }, DT_LEFT | DT_END_ELLIPSIS);
         }
         if let Some(skip) = view.skip {
-            text(dc, frame.fonts.small, tint::DIM, skip, line(457.0, 10.0), DT_RIGHT);
+            text(dc, frame.fonts.small, tint::DIM, skip, RECT { left: skip_at[0], right: skip_at[1], ..times_line }, DT_RIGHT | DT_END_ELLIPSIS);
         }
         // SAFETY: GDI's text is in the bitmap before it is copied.
         let _ = unsafe { GdiFlush() };
@@ -2840,11 +3860,11 @@ mod tests {
     fn part2_counting_ignores_no_count() {
         let s = Duration::from_secs;
         // The first part with nothing listed for 3 minutes: the game is shown.
-        assert_eq!(leave_reason(1, None, false, 0, s(180)), Leave::Early("no shaders were listed"));
-        assert_eq!(leave_reason(1, None, false, 0, s(179)), Leave::Stay);
+        assert_eq!(leave_reason(1, None, false, 0, s(180), 0), Leave::Early("no shaders were listed"));
+        assert_eq!(leave_reason(1, None, false, 0, s(179), 0), Leave::Stay);
         // The second part counting (no total while the title creates it): never.
-        assert_eq!(leave_reason(2, None, false, 0, s(180)), Leave::Stay);
-        assert_eq!(leave_reason(2, None, false, 0, s(3600)), Leave::Stay);
+        assert_eq!(leave_reason(2, None, false, 0, s(180), 0), Leave::Stay);
+        assert_eq!(leave_reason(2, None, false, 0, s(3600), 0), Leave::Stay);
     }
 
     #[test]
@@ -2853,13 +3873,13 @@ mod tests {
         // However long a part takes (a slow PC: hours), the screen stays while it loads.
         for part in [1, 2] {
             for open in [s(1800), s(3 * 3600), s(24 * 3600)] {
-                assert_eq!(leave_reason(part, None, false, 21_579, open), Leave::Stay, "part {part}, {open:?}");
+                assert_eq!(leave_reason(part, None, false, 21_579, open, 0), Leave::Stay, "part {part}, {open:?}");
             }
         }
         // Once the title has its input: its frame, or no frame for too long.
-        assert_eq!(leave_reason(2, Some(s(1)), true, 21_579, s(9000)), Leave::Game);
-        assert_eq!(leave_reason(2, Some(s(1)), false, 21_579, s(9000)), Leave::Stay);
-        assert_eq!(leave_reason(2, Some(NO_FRAME), false, 21_579, s(9000)), Leave::Early("no frame came once it had its input"));
+        assert_eq!(leave_reason(2, Some(s(1)), true, 21_579, s(9000), 0), Leave::Game);
+        assert_eq!(leave_reason(2, Some(s(1)), false, 21_579, s(9000), 0), Leave::Stay);
+        assert_eq!(leave_reason(2, Some(NO_FRAME), false, 21_579, s(9000), 0), Leave::Early("no frame came once it had its input"));
     }
 
     #[test]
@@ -3330,4 +4350,183 @@ mod tests {
         assert_eq!(super::says_cpu(50).contains("50"), true);
     }
 
+    /// FAVELA 16/12: the label and the count of a line never over each other,
+    /// nor past the line, whatever their length (the pure layout).
+    #[test]
+    fn a_line_splits_between_the_label_and_the_count() {
+        for (left, right) in [(32, 448), (48, 672), (64, 896), (0, 1872), (100, 101), (5, 5)] {
+            for count_w in [0, 1, 40, 120, 300, 2000] {
+                for gap in [0, 8, 36] {
+                    let ([ll, lr], [cl, cr]) = split_line(count_w, left, right, gap);
+                    assert!(left <= ll && ll <= lr && lr <= cl.max(lr) && cr == right.max(left), "{left}..{right} count {count_w} gap {gap}");
+                    assert!(cl >= left && cl <= cr, "the count inside the line");
+                    if count_w > 0 && count_w + gap <= right - left {
+                        // Room for both: the count whole, the gap between them.
+                        assert_eq!(cr - cl, count_w);
+                        assert!(lr + gap <= cl, "{left}..{right} count {count_w} gap {gap}");
+                    }
+                    if count_w == 0 {
+                        assert_eq!(lr, right.max(left), "no count: the label has the line");
+                    }
+                }
+            }
+        }
+        assert!(!label_small(100, 100));
+        assert!(label_small(101, 100));
+    }
+
+    /// FAVELA 16/12: as the screen and the card lay it out with their own
+    /// fonts (GDI, into memory), at several sizes (the screen's 480, 720 and
+    /// 960 sides, a 1080p, 1440p and 4K card), with the long label of the
+    /// user's report and long counts: the count is whole and right of the
+    /// label, at least 8 units apart.
+    #[test]
+    fn the_count_is_never_drawn_over_the_label_at_any_size() {
+        let said = "Parte 2 de 2: o jogo está pedindo os shaders do mundo…";
+        for (w, h) in [(480, 480), (720, 720), (960, 960), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for count in ["2.295 / 21.489", "121.489 / 121.489", ""] {
+                let Some((label, at, line, _small, count_w)) = screen::layout_at(w, h, said, count) else {
+                    panic!("drawn at {w}x{h}");
+                };
+                let unit = w.min(h) as f32 / screen::BASE;
+                assert!(label[0] == line[0] && at[1] == line[1], "{w}x{h} {count:?}: {label:?} {at:?} {line:?}");
+                assert!(at[1] - at[0] >= count_w, "{w}x{h} {count:?}: the count whole");
+                if !count.is_empty() {
+                    assert!(label[1] + (8.0 * unit).round() as i32 <= at[0], "{w}x{h} {count:?}: {label:?} {at:?}");
+                }
+            }
+        }
+    }
+
+    /// FAVELA 16/12: what the screen covers over the game's window, in its
+    /// own pixels: the monitor without a frame, the frame with one, the other
+    /// where one is not known or too small.
+    #[test]
+    fn the_screen_covers_the_games_monitor_or_its_frame() {
+        // A 4K monitor at 150%: the screen's thread (per monitor) sees it whole.
+        let monitor = Some([0, 0, 3840, 2160]);
+        let framed = Some([100, 80, 2020, 1180]);
+        assert_eq!(cover_rect(false, framed, monitor), monitor);
+        assert_eq!(cover_rect(true, framed, monitor), framed);
+        assert_eq!(cover_rect(true, None, monitor), monitor);
+        assert_eq!(cover_rect(false, framed, None), framed);
+        // A window too small to be the game's (minimized, being made): the monitor.
+        assert_eq!(cover_rect(true, Some([-32000, -32000, -31840, -31972]), monitor), monitor);
+        assert_eq!(cover_rect(true, None, None), None);
+        // The old way (asked on the title's thread, told 96 DPI: 2560 by 1440
+        // of a 3840 by 2160 monitor at 150%) covered 2/3 of it, in its corner;
+        // the monitor in the screen's own pixels covers all of it.
+        let [l, t, r, b] = cover_rect(false, None, monitor).unwrap();
+        assert_eq!((l, t, r - l, b - t), (0, 0, 3840, 2160));
+        // A second monitor left of the first, at its own scale: as it is.
+        assert_eq!(cover_rect(false, None, Some([-2560, 0, 0, 1440])), Some([-2560, 0, 0, 1440]));
+    }
+
+    /// FAVELA 16/12: when the card goes up in the game's window, and when the
+    /// screen takes its place.
+    #[test]
+    fn the_card_goes_up_only_where_it_can_be_drawn() {
+        let ms = Duration::from_millis;
+        let recent = Some(ms(16));
+        assert_eq!(card_eligible(true, true, recent, true, false, false), Ok(()));
+        assert!(card_eligible(false, true, recent, true, false, false).is_err(), "LARP_PREP_IN_GAME=0");
+        assert!(card_eligible(true, true, recent, true, false, true).is_err(), "taken away in this part");
+        assert!(card_eligible(true, false, recent, true, false, false).is_err(), "no swap chain");
+        assert!(card_eligible(true, true, None, true, false, false).is_err(), "nothing presented yet");
+        assert!(card_eligible(true, true, Some(ms(501)), true, false, false).is_err(), "nothing presented lately");
+        assert_eq!(card_eligible(true, true, Some(ms(500)), true, false, false), Ok(()));
+        assert!(card_eligible(true, true, recent, false, false, false).is_err(), "a format it is not drawn in");
+        assert!(card_eligible(true, true, recent, true, true, false).is_err(), "AMD's swap chain");
+        assert!(parse_in_game(None));
+        assert!(parse_in_game(Some("1")));
+        assert!(!parse_in_game(Some("0")));
+        assert!(!parse_in_game(Some(" OFF ")));
+        assert!(!parse_in_game(Some("tela")));
+        // The first part goes to the card on a first opening; with one part,
+        // only when a while is left (else the small screen to the end).
+        assert!(card_worth_it(2, u64::MAX));
+        assert!(card_worth_it(2, 1));
+        assert!(!card_worth_it(1, u64::MAX));
+        assert!(!card_worth_it(1, CARD_WORTH_S - 1));
+        assert!(card_worth_it(1, CARD_WORTH_S));
+    }
+
+    #[test]
+    fn the_screen_takes_the_cards_place_when_it_is_not_drawn() {
+        let ms = Duration::from_millis;
+        let s = Duration::from_secs;
+        // Up, drawn, the game presenting: kept, however long.
+        assert_eq!(card_check(s(600), true, Some(ms(16)), 0, false), CardCheck::Keep);
+        // No picture yet: kept for 3 s, then the screen.
+        assert_eq!(card_check(ms(2999), false, Some(ms(16)), 0, false), CardCheck::Keep);
+        assert!(matches!(card_check(s(3), false, Some(ms(16)), 0, false), CardCheck::Screen(_)));
+        // No frame for three seconds: a gap (the screen until frames come
+        // again, not for good); a hitch under that, nothing; minimized, no
+        // frame is no fault.
+        assert_eq!(card_check(s(5), true, Some(s(3)), 0, false), CardCheck::Gap);
+        assert_eq!(card_check(s(5), true, Some(ms(2999)), 0, false), CardCheck::Keep);
+        assert_eq!(card_check(s(5), true, Some(s(1)), 0, false), CardCheck::Keep);
+        assert_eq!(card_check(s(5), true, Some(s(30)), 0, true), CardCheck::Keep);
+        assert_eq!(card_check(s(5), true, None, 0, false), CardCheck::Gap);
+        // Just up: three seconds to see a frame.
+        assert_eq!(card_check(ms(2999), true, None, 0, false), CardCheck::Keep);
+        // Frames without it: the screen after 30.
+        assert_eq!(card_check(s(5), true, Some(ms(16)), 29, false), CardCheck::Keep);
+        assert!(matches!(card_check(s(5), true, Some(ms(16)), 30, false), CardCheck::Screen(_)));
+    }
+
+    #[test]
+    fn the_card_fades_after_it_stays_and_hands_the_first_parts_window_over() {
+        let ms = Duration::from_millis;
+        // Whole while it stays over the game's first frames, then down to nothing.
+        assert_eq!(card_alpha(Duration::ZERO), Some(1.0));
+        assert_eq!(card_alpha(STAY_P2), Some(1.0));
+        let mid = card_alpha(STAY_P2 + FADE / 2).unwrap();
+        assert!(mid > 0.2 && mid < 0.8, "{mid}");
+        assert!(card_alpha(STAY_P2 + FADE - ms(1)).unwrap() < 0.05);
+        assert_eq!(card_alpha(STAY_P2 + FADE), None);
+        // The first part's screen hands the game over once the card was on two frames...
+        let s = Duration::from_secs;
+        assert_eq!(leave_reason(1, None, false, 60_000, s(20), 1), Leave::Stay);
+        assert_eq!(leave_reason(1, None, false, 60_000, s(20), 2), Leave::InGame);
+        // ...before saying nothing was listed...
+        assert_eq!(leave_reason(1, None, false, 0, s(200), 2), Leave::InGame);
+        // ...in the second part too, where its screen covered a gap in the frames
+        // (`leaves` counts the card's frames only then)...
+        assert_eq!(leave_reason(2, None, false, 22_000, s(20), 9), Leave::InGame);
+        assert_eq!(leave_reason(2, None, false, 22_000, s(20), 0), Leave::Stay);
+        // ...and the game's own frame still comes first once it has its input.
+        assert_eq!(leave_reason(1, Some(ms(10)), true, 60_000, s(20), 9), Leave::Game);
+        assert_eq!(card_skip_key(EscMode::Minimize, 2, false), "splash.esc_background");
+        assert_eq!(card_skip_key(EscMode::Minimize, 2, true), "splash.esc_hold_card");
+        assert_eq!(card_skip_key(EscMode::Show, 1, false), "splash.skip");
+        assert_eq!(card_skip_key(EscMode::Show, 2, true), "splash.skip_part2");
+    }
+
+    /// FAVELA 16/12: the card's band, as the card sends it, is the screen's
+    /// band (the same pixels, opaque), inside the picture.
+    #[test]
+    fn the_cards_band_is_the_screens_and_opaque() {
+        let (w, h) = (64, 48);
+        let px: Vec<u32> = (0..w * h).map(|i| 0x0010_2030 + i as u32).collect();
+        let all = screen::rgba_of(&px, w, [0, 0, w, h]);
+        assert_eq!(all.len(), (w * h * 4) as usize);
+        assert_eq!(&all[..4], &[0x10, 0x20, 0x30, 255]);
+        let band = screen::rgba_of(&px, w, [3, 5, 10, 9]);
+        assert_eq!(band.len(), 7 * 4 * 4);
+        let at = |x: i32, y: i32| px[(y * w + x) as usize];
+        let first = at(3, 5);
+        assert_eq!(&band[..4], &[(first >> 16) as u8, (first >> 8) as u8, first as u8, 255]);
+        let last = at(9, 8);
+        assert_eq!(&band[band.len() - 4..], &[(last >> 16) as u8, (last >> 8) as u8, last as u8, 255]);
+        assert!(band.chunks_exact(4).all(|p| p[3] == 255));
+        for (bw, bh) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            let [l, t, r, b] = band_of(bw, bh);
+            assert!(l >= 0 && t >= 0 && r <= bw && b <= bh && r > l && b > t, "{bw}x{bh}");
+        }
+    }
+
+    fn band_of(w: i32, h: i32) -> [i32; 4] {
+        band(w, h)
+    }
 }

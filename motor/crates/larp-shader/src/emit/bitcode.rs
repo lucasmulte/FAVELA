@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 mod banks;
+pub(crate) mod helper_exit;
 pub mod opt;
 mod pairs;
 
@@ -1360,6 +1361,48 @@ impl Module {
         }
     }
 
+    /// FAVELA (16/12): whether the f32 `v` can be a NaN only as the host's float arithmetic
+    /// makes one (no NaN carried from memory, an interpolant, an integer or a move: a sign and
+    /// payload of its own). It looks through bitcast pairs (f32 -> i32 -> f32, the registers'
+    /// round trip) for an `fadd`/`fsub`/`fmul`/`fdiv`, a fused multiply-add (`FMad`), saturate,
+    /// exp, log, sqrt or rsqrt, a conversion from an integer, or a constant that is no NaN. On
+    /// the host such a NaN is the canonical one, whose narrowing by `fptrunc` is the exact
+    /// path's bit for bit; the card test `fp16_forms_tests` checks those operations.
+    pub fn nan_only_from_arithmetic_f32(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return !k.is_nan();
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else {
+            return false;
+        };
+        let inst = &self.insts[idx as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        match &inst.op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv, _, _) => float,
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => float,
+            Op::Cast(Cast::Bitcast, x) if float => {
+                // i32 -> f32 of an f32 -> i32
+                let V::Inst(j) = *x else { return false };
+                match self.insts[j as usize].op {
+                    Op::Cast(Cast::Bitcast, y) if matches!(self.types[self.type_of(y).0 as usize], TypeDef::Float) => {
+                        self.nan_only_from_arithmetic_f32(y, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let op = args.first().and_then(|&a| self.int_value(a));
+                (name == "dx.op.tertiary.f32" && op == Some(46))
+                    || (name == "dx.op.unary.f32" && matches!(op, Some(7 | 21 | 23 | 24 | 25)))
+            }
+            _ => false,
+        }
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
@@ -1912,7 +1955,147 @@ impl Module {
     ///   others leave this one).
     ///
     /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
+    /// How many loads [`Module::hoist_fold_loads`] may take out of one
+    /// folded program. Each one stays live across the whole loop, so the
+    /// cap is also a register budget.
+    pub(crate) const FOLD_HOIST_LIMIT: usize = 16;
+
+    /// Take out of a folded wave32 loop the loads every pass would repeat
+    /// with the same operands, moving them to entry block 0, which runs
+    /// once. A load qualifies when:
+    /// - it is a `rawBufferLoad`, a `textureLoad` or a
+    ///   `textureSampleLevel` (an explicit LOD: no implicit derivatives,
+    ///   so its value cannot depend on the pass's lanes);
+    /// - its block is on every path from the loop's entry to its latch,
+    ///   so the load ran on every pass anyway and moving it speculates
+    ///   nothing;
+    /// - every instruction operand is defined in block 0 or is a load
+    ///   taken out earlier in this same walk.
+    ///
+    /// The fold's own preconditions are what make this sound: the program
+    /// holds no store, atomic, barrier or discard, so nothing can change
+    /// what a load reads between passes. Returns how many loads moved.
+    pub(crate) fn hoist_fold_loads(&mut self, header: usize, latch: usize, entry: usize) -> usize {
+        use std::collections::HashSet;
+        // The loop's body blocks: from its entry, not expanding the latch,
+        // the header or anything past them.
+        let mut in_body: HashSet<usize> = HashSet::new();
+        let mut stack = vec![entry];
+        in_body.insert(entry);
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if s != latch && s != header && in_body.insert(s) {
+                    stack.push(s);
+                }
+            }
+        }
+        // A snapshot of the body's edges, so the checks below borrow
+        // nothing of `self` while the body is being rewritten.
+        let edges: std::collections::HashMap<usize, Vec<usize>> = in_body
+            .iter()
+            .map(|&b| (b, successors(self.blocks[b].term).iter().copied().collect()))
+            .collect();
+        // Reverse postorder from the entry, so a load is considered after
+        // the loads it may feed on.
+        let mut post: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut walk = vec![(entry, 0usize)];
+        seen.insert(entry);
+        while let Some(top) = walk.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match edges[&b].get(k) {
+                Some(&s) if in_body.contains(&s) && seen.insert(s) => walk.push((s, 0)),
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    walk.pop();
+                }
+            }
+        }
+        post.reverse();
+        // Whether every path from the entry to the latch goes through `b`.
+        let dominates_latch = |from: usize, avoid: usize| -> bool {
+            if from == avoid {
+                return true;
+            }
+            let mut seen: HashSet<usize> = HashSet::new();
+            let mut stack = vec![from];
+            seen.insert(from);
+            while let Some(b) = stack.pop() {
+                if b == latch {
+                    return false;
+                }
+                for &s in edges[&b].iter() {
+                    if s != avoid && s != header && seen.insert(s) {
+                        stack.push(s);
+                    }
+                }
+            }
+            true
+        };
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in block.phis.iter().chain(&block.body) {
+                def_block[i as usize] = b;
+            }
+        }
+        let effects = self.effects();
+        let mut hoisted: HashSet<u32> = HashSet::new();
+        let mut moved = 0usize;
+        for &b in &post {
+            if moved >= Self::FOLD_HOIST_LIMIT {
+                break;
+            }
+            if !dominates_latch(entry, b) {
+                continue;
+            }
+            let ids: Vec<u32> = self.blocks[b].body.clone();
+            for id in ids {
+                if moved >= Self::FOLD_HOIST_LIMIT {
+                    break;
+                }
+                let Op::Call(f, _) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                let is_load = ["rawBufferLoad", "textureLoad", "textureSampleLevel"].iter().any(|p| {
+                    short == *p
+                        || (short.len() > p.len()
+                            && short.starts_with(p)
+                            && short.as_bytes()[p.len()] == b'.')
+                });
+                if !is_load || self.class(&effects, id) == opt::Effect::Writes {
+                    continue;
+                }
+                let mut ok = true;
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(o) = v
+                        && def_block[o as usize] != 0
+                        && !hoisted.contains(&o)
+                    {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    continue;
+                }
+                self.blocks[b].body.retain(|&x| x != id);
+                self.blocks[0].body.push(id);
+                hoisted.insert(id);
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            FOLD_HOIST_PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            FOLD_HOIST_VALUES.fetch_add(moved as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        moved
+    }
+
     pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+
         use std::collections::HashSet;
 
         if !(2..=4).contains(&passes) || self.blocks.is_empty() {
@@ -2151,6 +2334,11 @@ impl Module {
                     }
                 });
             }
+        }
+        // PLANO-0616 P2, level 1 only: take out of the folded loop the
+        // loads every pass repeats (`LARP_MESH_FOLD_HOIST`).
+        if mesh_fold_hoist() {
+            self.hoist_fold_loads(loop_header, loop_latch, old_entry);
         }
         true
     }
@@ -2690,8 +2878,32 @@ impl Writer {
     }
 }
 
+/// `LARP_MESH_FOLD_HOIST` (PLANO-0616 P2): whether the folded mesh loop's
+/// invariant loads are taken out of it. Off unless asked for.
+pub(crate) fn mesh_fold_hoist() -> bool {
+    if let Some(on) = TEST_MESH_FOLD_HOIST.with(|c| c.get()) {
+        return on;
+    }
+    std::env::var("LARP_MESH_FOLD_HOIST").is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+thread_local! {
+    /// [`mesh_fold_hoist`] for the tests of this thread.
+    pub(crate) static TEST_MESH_FOLD_HOIST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Folded programs [`Module::hoist_fold_loads`] took loads out of, and how
+/// many loads it took, since the process started.
+pub(crate) static FOLD_HOIST_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// See [`FOLD_HOIST_PROGRAMS`].
+pub(crate) static FOLD_HOIST_VALUES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -2738,4 +2950,48 @@ mod tests {
         assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
         let _ = m.write();
     }
+
+    /// PLANO-0616 P2: of two loads in a folded loop's body, the one whose
+    /// operands all come from entry block 0 leaves the loop; the one
+    /// addressed by the pass's own `flat` stays.
+    #[test]
+    fn fold_hoist_takes_only_the_invariant_load_out() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad", fty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (b0, header, body_b, latch, exit) = (
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+        );
+        let (zero, one, four) = (m.i32(0), m.i32(1), m.i32(4));
+        let outside = m.call(b0, load, vec![zero, one, zero]);
+        m.terminate(b0, Term::Br(header));
+        let iter = m.phi(header, i32t);
+        let flat = m.bin(header, Bin::Add, iter, iter);
+        m.terminate(header, Term::Br(body_b));
+        let invariant = m.call(body_b, load, vec![zero, outside, zero]);
+        let dependent = m.call(body_b, load, vec![zero, flat, zero]);
+        let _ = m.bin(body_b, Bin::Add, invariant, dependent);
+        m.terminate(body_b, Term::Br(latch));
+        let next = m.bin(latch, Bin::Add, iter, one);
+        let cont = m.cmp(latch, pred::IULT, next, four);
+        m.terminate(latch, Term::CondBr(cont, header, exit));
+        m.terminate(exit, Term::Ret);
+        m.set_phi(iter, vec![(zero, b0), (next, latch)]);
+        let V::Inst(inv_id) = invariant else { unreachable!() };
+        let V::Inst(dep_id) = dependent else { unreachable!() };
+        assert_eq!(m.hoist_fold_loads(header, latch, body_b), 1);
+        assert!(m.blocks[b0].body.contains(&inv_id), "the invariant load is in block 0");
+        assert!(m.blocks[body_b].body.contains(&dep_id), "the flat-addressed load stays");
+        assert!(!m.blocks[body_b].body.contains(&inv_id));
+        let _ = m.write();
+    }
 }
+

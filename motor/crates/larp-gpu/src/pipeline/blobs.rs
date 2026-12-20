@@ -566,7 +566,160 @@ fn invoke_create<T>(
         "pipeline-compile-CRASH tid={tid} mode={mode} kind={kind} pipeline={key} blob={name} shaders={shaders} code={:#010x} at={at}{access}",
         fault.code
     ));
+    set_aside_add(name, kind, fault.code);
     Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+// FAVELA (16/12), item A3 of the vendor profile: the pipelines the driver's compiler faulted on
+// (caught by `LARP_COMPILER_GUARD`) are set aside across runs, in `pipelines-set-aside.txt` in the
+// pipeline cache's folder of this card and driver (a new driver or card is another folder: it
+// makes them again), and passed over before they are made; after a fault, a watcher ends the run
+// when a creation has been stuck for 120 s (the driver taken as stuck where the fault left it;
+// the next run passes the pipeline over). After the Kelvaroq contributors'
+// `kelvaroq-gpu/src/pipeline/guard.rs` (`listed`, `faulted`, `watch`; GPL-3.0-or-later); their
+// journal of the pipelines in flight at an abnormal end (suspects made again alone) is not ported.
+// `LARP_COMPILER_SET_ASIDE`: `1` on, `0` off; unset, on AMD cards only (UNTESTED there), and only
+// where the guard is on.
+
+/// The file of the pipelines set aside, in the pipeline cache's folder of this card and driver.
+const SET_ASIDE_FILE: &str = "pipelines-set-aside.txt";
+
+/// How long a creation may run after a fault before the watcher ends the run.
+const SET_ASIDE_STUCK_US: u64 = 120_000_000;
+
+/// Pipelines passed over as set aside, this run.
+pub(crate) static SET_ASIDE_PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the set-aside list is kept and honoured (`LARP_COMPILER_SET_ASIDE`, by the vendor profile,
+/// with the guard on).
+fn set_aside_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = compiler_guard_enabled() && crate::vendor_profile::state(crate::vendor_profile::Lever::CompilerSetAside);
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            "pipelines: pipelines the driver's compiler faulted on are set aside across runs, with a 120 s watcher after \
+             a fault (LARP_COMPILER_SET_ASIDE: AMD on, UNTESTED on AMD cards; only with LARP_COMPILER_GUARD on)"
+        );
+        on
+    })
+}
+
+/// The names in a set-aside file's text: each line's first tab-separated field (`#` lines and
+/// empty ones skipped).
+fn parse_set_aside(text: &str) -> std::collections::HashSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split('\t').next().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned))
+        .collect()
+}
+
+/// A set-aside file's line: the pipeline's name, its kind, the fault's code and the time.
+fn set_aside_line(name: &str, kind: &str, code: u32, unix: u64) -> String {
+    format!("{name}\t{kind}\t{code:#010x}\t{unix}\n")
+}
+
+/// The set-aside list: its file (none without a pipeline cache folder: this run only) and names.
+fn set_aside_list() -> &'static Mutex<(Option<PathBuf>, std::collections::HashSet<String>)> {
+    static LIST: OnceLock<Mutex<(Option<PathBuf>, std::collections::HashSet<String>)>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let path = store().and_then(|s| s.entries.as_ref()).map(|d| d.join(SET_ASIDE_FILE));
+        let names = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Default::default, |t| parse_set_aside(&t));
+        if !names.is_empty() {
+            tracing::warn!(
+                target: "larp_gpu::host",
+                pipelines = names.len(),
+                file = ?path,
+                "compiler guard: pipelines the driver's compiler faulted on, set aside by earlier runs on this card and \
+                 driver, are passed over (their draws or dispatches are dropped; LARP_COMPILER_SET_ASIDE=0 makes them)"
+            );
+        }
+        Mutex::new((path, names))
+    })
+}
+
+/// `Err` for a pipeline named `name` that is set aside, counted and said once per name.
+fn set_aside_passed(name: &str) -> Option<windows::core::Error> {
+    if name.is_empty() || !set_aside_on() {
+        return None;
+    }
+    let list = set_aside_list().lock().unwrap_or_else(|e| e.into_inner());
+    if !list.1.contains(name) {
+        return None;
+    }
+    SET_ASIDE_PASSED.fetch_add(1, Relaxed);
+    static SAID: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(name.to_owned()) {
+        tracing::warn!(target: "larp_gpu::host", pipeline = name, file = ?list.0, "pipeline set aside for this card and driver: passed over");
+    }
+    Some(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+/// Sets aside the pipeline named `name` (of `kind`), whose creation faulted with `code`, and starts
+/// the watcher.
+fn set_aside_add(name: &str, kind: &str, code: u32) {
+    if name.is_empty() || !set_aside_on() {
+        return;
+    }
+    let written = {
+        let mut list = set_aside_list().lock().unwrap_or_else(|e| e.into_inner());
+        list.1.insert(name.to_owned());
+        list.0.clone().map(|path| {
+            use std::io::Write;
+            let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(set_aside_line(name, kind, code, unix).as_bytes()))
+                .map(|()| path)
+        })
+    };
+    tracing::warn!(
+        target: "larp_gpu::host",
+        pipeline = name,
+        kind,
+        file = ?written,
+        "compiler guard: pipeline set aside for this card and driver; no later run on them makes it again"
+    );
+    set_aside_watch();
+}
+
+/// After a fault: a thread that ends the run if a creation has run for [`SET_ASIDE_STUCK_US`].
+fn set_aside_watch() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("larp-compiler-guard".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let now = crate::host::now_us();
+                let longest = CALLS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .map(|c| (now.saturating_sub(c.3), c.2.clone()))
+                    .max_by_key(|c| c.0);
+                if let Some((us, what)) = longest
+                    && us >= SET_ASIDE_STUCK_US
+                {
+                    crate::host::fail(format_args!(
+                        "pipelines: the creation of {what} has run for {} s since the driver's compiler faulted \
+                         (LARP_COMPILER_SET_ASIDE): the driver is taken as stuck where the fault left it; the \
+                         pipeline that faulted is set aside, the next run passes over it",
+                        us / 1_000_000
+                    ));
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "compiler guard: no watcher for a driver stuck after a fault");
+        }
+    });
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
@@ -850,6 +1003,11 @@ fn pipeline_in<T>(
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+    }
+    // A pipeline the driver's compiler faulted on in an earlier run on this card and driver
+    // (`LARP_COMPILER_SET_ASIDE`): passed over.
+    if let Some(e) = set_aside_passed(name) {
+        return Err(e);
     }
     let kind_name = kind;
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -1618,6 +1776,19 @@ mod queue_tests {
 mod seh_tests {
     use super::*;
     use crate::amdgen::Vendor;
+
+    #[test]
+    fn set_aside_lines_read_back() {
+        let mut text = String::from("# pipelines the driver's compiler faulted on\n\n");
+        text.push_str(&set_aside_line("0123abcd", "graphics", 0xC000_0005, 1_797_400_000));
+        text.push_str(&set_aside_line("feedbeef", "compute", 0xE06D_7363, 1_797_400_001));
+        assert!(text.contains("0123abcd\tgraphics\t0xc0000005\t1797400000\n"), "{text}");
+        let names = super::parse_set_aside(&text);
+        assert_eq!(names.len(), 2);
+        assert!(names.contains("0123abcd") && names.contains("feedbeef"));
+        assert!(super::parse_set_aside("").is_empty());
+        assert!(super::parse_set_aside("onlyname\n").contains("onlyname"));
+    }
 
     #[test]
     fn guard_is_on_for_amd_only_unless_set() {

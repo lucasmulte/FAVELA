@@ -441,6 +441,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FrameWarp => larp_gpu::framewarp::word(&text).map(f64::from),
         // FAVELA (13/12): (no variable: `larp_gpu::hdr` reads `LARP_HDR*` itself, at the start)
         Target::Hdr(_) => None,
+        // FAVELA (16/12): no variable fixes an experiment's line (its own variable is what it sets).
+        Target::Experiment(..) => None,
         // Off or on, by the text or as 0 and 1.
         Target::AntiLag | Target::Xell | Target::FirstPerson | Target::RayReconstruction => match text.trim() {
             "0" => Some(0.0),
@@ -625,7 +627,13 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
         Target::Hdr(HdrPart::PaperWhite) => larp_gpu::hdr::ask_paper_white(value.map(|v| v as u32)),
         // The console and the host's ray tracing are read once, before the title starts
         // ([`console`], [`host_rt`]).
-        Target::Console | Target::HostRt | Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+        // FAVELA (16/12): the experiments too, before the title starts ([`apply_experiments`]).
+        Target::Console
+        | Target::HostRt
+        | Target::Experiment(..)
+        | Target::Field { .. }
+        | Target::OutputSize { .. }
+        | Target::DrawScale => {}
     }
 }
 
@@ -650,6 +658,87 @@ static CONSOLE_FROM: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::
 /// How the settings file has the title's rays traced (FAVELA): off, emulated, or on the host's
 /// ray-tracing cores (`on`, as the switch it was before, is the last); `LARP_HOST_RT` comes
 /// before it (`larp_gpu::host_ray_tracing_mode`). Off where it does not say.
+/// FAVELA (16/12, build de teste do dono): the experiments' lines of the settings file
+/// (`[experimentos]`, [`Target::Experiment`]) that are on, as the variables they name: each set
+/// to its value unless the environment already has it (a variable that is set wins). Call once,
+/// before the title starts and before any translation reads a switch (`larp run`). Returns the
+/// variables set, for the log.
+pub fn apply_experiments(settings: &Path) -> Vec<(&'static str, &'static str)> {
+    let text = std::fs::read_to_string(settings).unwrap_or_default();
+    let on: Vec<(&'static str, &'static str)> = SETTINGS
+        .iter()
+        .filter_map(|s| match s.target {
+            Target::Experiment(var, value) => Some((s.key, var, value)),
+            _ => None,
+        })
+        .filter(|(key, _, _)| experiment_on(layer_value_in(&text, key).as_deref()))
+        .map(|(_, var, value)| (var, value))
+        .collect();
+    let picked = experiments_to_set(&on, |var| std::env::var_os(var).is_some());
+    for &(var, value) in &picked {
+        // SAFETY (edition 2024 wording): called once at the start of `larp run`, before the
+        // title's threads and the host's workers exist.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var(var, value);
+        }
+    }
+    picked
+}
+
+/// An experiment's line is on: `on` (or 1, true, yes).
+fn experiment_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || ["on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+/// The experiments that are on (`on`: variable and value) that are to be set: not one the
+/// environment already has (`set`), and not `LARP_LIST_WORD_ROOT` with `LARP_INLINE_SHIFTS`
+/// (the two do not join yet: the root constant would miss the shift bits; with the shifts on and
+/// the root constant's variable unset, the translator turns it off itself).
+fn experiments_to_set(on: &[(&'static str, &'static str)], set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    let shifts = on.iter().any(|&(v, _)| v == "LARP_INLINE_SHIFTS") || set("LARP_INLINE_SHIFTS");
+    on.iter()
+        .copied()
+        .filter(|&(var, _)| !set(var))
+        .filter(|&(var, _)| !(shifts && var == "LARP_LIST_WORD_ROOT"))
+        .collect()
+}
+
+#[cfg(test)]
+mod experiment_tests {
+    use super::{experiment_on, experiments_to_set, layer_value_in, SETTINGS, Target};
+
+    #[test]
+    fn experiments_are_off_by_default_and_a_set_variable_wins() {
+        assert!(!experiment_on(None));
+        assert!(!experiment_on(Some("default")));
+        assert!(!experiment_on(Some("off")));
+        assert!(experiment_on(Some("on")));
+        assert!(experiment_on(Some(" 1 ")));
+        let text = "[experimentos]\nexp_wait_merge = on\nexp_rq_branch = default\n";
+        assert_eq!(layer_value_in(text, "exp_wait_merge").as_deref(), Some("on"));
+        let on = [("LARP_WAIT_MERGE", "1"), ("LARP_RQ_BRANCH", "1")];
+        assert_eq!(experiments_to_set(&on, |_| false), on.to_vec());
+        assert_eq!(experiments_to_set(&on, |v| v == "LARP_WAIT_MERGE"), vec![("LARP_RQ_BRANCH", "1")]);
+        let both = [("LARP_INLINE_SHIFTS", "1"), ("LARP_LIST_WORD_ROOT", "1")];
+        assert_eq!(experiments_to_set(&both, |_| false), vec![("LARP_INLINE_SHIFTS", "1")]);
+    }
+
+    #[test]
+    fn every_experiment_is_a_switch_at_start_off_by_default() {
+        let exps: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::Experiment(..))).collect();
+        assert!(exps.len() >= 10);
+        for s in exps {
+            assert!(s.key.starts_with("exp_"), "{}", s.key);
+            assert_eq!(s.page, larp_game::settings::Page::Experiments, "{}", s.key);
+            assert!(matches!(s.when, larp_game::settings::When::Start(_)), "{}", s.key);
+            assert_eq!(s.target.layer_default(), Some("off"));
+            let Target::Experiment(var, _) = s.target else { unreachable!() };
+            assert!(var.starts_with("LARP_"), "{var}");
+        }
+    }
+}
+
 pub fn host_rt(settings: &Path) -> larp_gpu::RtMode {
     host_rt_of(layer_value(settings, larp_game::settings::HOST_RT_KEY).as_deref())
 }
@@ -826,6 +915,7 @@ fn ours_status(target: Target) -> String {
         | Target::Console
         | Target::HostRt
         | Target::Hdr(_)
+        | Target::Experiment(..)
         | Target::Field { .. }
         | Target::OutputSize { .. }
         | Target::DrawScale => String::new(),
@@ -1978,6 +2068,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Console
             | Target::HostRt
             | Target::Hdr(_)
+            | Target::Experiment(..)
             | Target::Language
             | Target::DrawScale => None,
         }
@@ -2062,6 +2153,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Console
             | Target::HostRt
             | Target::Hdr(_)
+            | Target::Experiment(..)
             | Target::Language
             | Target::DrawScale => {}
         }

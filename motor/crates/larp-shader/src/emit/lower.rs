@@ -168,7 +168,10 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
-/// `LARP_MESH_COUNTS=exact` (off by default; ported from Darner's `DARNER_MESH_COUNTS`): a mesh
+/// `LARP_MESH_COUNTS=exact` (ported from Darner's `DARNER_MESH_COUNTS`; unset, on for an AMD host
+/// only, as the Kelvaroq contributors' vendor profile sets it, there on every maker; FAVELA
+/// 17/12, item A7, UNTESTED on AMD cards; NVIDIA and Intel off: on NVIDIA the pair with
+/// `LARP_RQ_BRANCH` measured +2.3 ms): a mesh
 /// program whose thread 0 requests the group's outputs (`s_sendmsg` GS_ALLOC_REQ) ahead of a
 /// barrier every thread passes once declares the counts it requested there
 /// ([`Lower::mesh_counts_now`]), not the declared maxima at its start, and culls primitives up
@@ -180,11 +183,51 @@ const GS_ALLOC_REQ: u16 = 9;
 /// primitives whatever their meshlet holds, and write every primitive twice, lost the device
 /// (a page fault in the driver's memory); exact counts got past it. Device losses with a page
 /// fault outside every resource in indirect mesh draws look the same on AMD RDNA 2.
-fn mesh_counts_exact() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
-    })
+///
+/// The variable is read once; the host at each call (it is told when the device is made), as
+/// `coherent_views`: `exact` on, `max`/`0`/`off` off, unset (or a word not understood) by the
+/// host. The translation cache keys the value it comes out at ([`mesh_counts_key`]).
+pub fn mesh_counts_exact() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_mesh_counts(std::env::var("LARP_MESH_COUNTS").ok().as_deref())).unwrap_or_else(host_amd)
+}
+
+/// What `LARP_MESH_COUNTS` asks: `exact` (or `1`/`on`) on, `max`/`maxima`/`0`/`off` off, unset or
+/// a word not understood by the host (`None`).
+fn parse_mesh_counts(value: Option<&str>) -> Option<bool> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("exact" | "1" | "on" | "true") => Some(true),
+        Some("max" | "maxima" | "0" | "off" | "false") => Some(false),
+        _ => None,
+    }
+}
+
+/// `LARP_MESH_COUNTS` as it comes out on this host, for the translation cache's key and the log:
+/// `Some("exact")` when on, nothing when off, so the keys of the hosts and runs it changes
+/// nothing for (NVIDIA and Intel unset) hold no value of it, as `no_live_quads_key`.
+pub fn mesh_counts_key() -> Option<&'static str> {
+    mesh_counts_exact().then_some("exact")
+}
+
+#[cfg(test)]
+mod mesh_counts_tests {
+    use super::parse_mesh_counts;
+
+    /// Unset is by the host (on for AMD only, item A7); set, it forces either way on any host.
+    #[test]
+    fn mesh_counts_by_vendor_unless_set() {
+        let on = |value: Option<&str>, amd: bool| parse_mesh_counts(value).unwrap_or(amd);
+        for unset in [None, Some(""), Some("auto"), Some("junk")] {
+            assert!(on(unset, true), "{unset:?}: AMD on by default");
+            assert!(!on(unset, false), "{unset:?}: NVIDIA and Intel off by default");
+        }
+        for yes in ["exact", " EXACT ", "1", "on"] {
+            assert!(on(Some(yes), false) && on(Some(yes), true), "{yes:?}");
+        }
+        for no in ["max", "maxima", "0", "off"] {
+            assert!(!on(Some(no), false) && !on(Some(no), true), "{no:?}");
+        }
+    }
 }
 
 /// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
@@ -418,6 +461,11 @@ struct Lower<'a> {
     /// `b<PROMOTED_CBV_BASE + k>`, planned before the code is lowered
     /// ([`Self::plan_promoted_cbvs`]). Empty with the switch off.
     promoted_cbvs: std::collections::BTreeMap<(u8, u32), u8>,
+    /// The table entries (root parameter, entry) whose list word the code
+    /// reads as a root constant (`LARP_LIST_WORD_ROOT`,
+    /// [`super::shader::USER_LIST_WORD`]), planned before the code is
+    /// lowered ([`Self::plan_list_words`]). Empty with the switch off.
+    list_words: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -430,6 +478,9 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
+    /// `LARP_INLINE_SHIFTS`: a table list's word as read, by the slot (or place) made of it
+    /// ([`Self::heap_slot`]), for its shift ([`Self::listed_packed_shift`]).
+    packed_words: HashMap<V, V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -2671,6 +2722,87 @@ pub fn with_promotion_limit<R>(most: usize, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&PROMOTE_MOST, most, f)
 }
 
+/// The translator switches of the 16/12 batch of fork ideas (FAVELA, claude-lote): each
+/// off unless asked for, each in [`crate::SWITCHES`] (the cache keys on it), each its bit
+/// of [`lote_switches`].
+pub mod lote {
+    /// `LARP_INLINE_SHIFTS`: a raw view's shift read from its table word's bits 29-30.
+    pub const INLINE_SHIFTS: u8 = 1;
+    /// `LARP_LEGACY_DENOM_FLOOR`: the zero test of a reciprocal that cannot be 0 left out
+    /// of the legacy product's guard.
+    pub const LEGACY_DENOM_FLOOR: u8 = 2;
+    /// `LARP_BVH_SAME_PAGE`: a 128-byte node's second half read from the first half's copy
+    /// when both lie in one page.
+    pub const BVH_SAME_PAGE: u8 = 4;
+    /// `LARP_MEMORY_FAST_FAULT`: the fault's place computed in the missing-page branch.
+    pub const MEMORY_FAST_FAULT: u8 = 8;
+    /// The switches by bit, with their variables.
+    pub const NAMES: [(u8, &str); 4] = [
+        (INLINE_SHIFTS, "LARP_INLINE_SHIFTS"),
+        (LEGACY_DENOM_FLOOR, "LARP_LEGACY_DENOM_FLOOR"),
+        (BVH_SAME_PAGE, "LARP_BVH_SAME_PAGE"),
+        (MEMORY_FAST_FAULT, "LARP_MEMORY_FAST_FAULT"),
+    ];
+}
+
+thread_local! {
+    /// See [`with_lote_switches`].
+    static LOTE_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// The 16/12 batch's switches that are on ([`lote`] bits): each `LARP_<name>=1` (or `on`,
+/// `true`, `yes`), read once; on this thread inside [`with_lote_switches`], its mask.
+pub fn lote_switches() -> u8 {
+    if let Some(mask) = LOTE_OVERRIDE.with(std::cell::Cell::get) {
+        return mask;
+    }
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        lote::NAMES.iter().fold(0, |mask, &(bit, name)| {
+            let on = std::env::var(name).ok().is_some_and(|v| lote_word_on(&v));
+            if on { mask | bit } else { mask }
+        })
+    })
+}
+
+/// Whether a value of one of the [`lote`] switches turns it on.
+fn lote_word_on(v: &str) -> bool {
+    let v = v.trim();
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+}
+
+/// Whether [`lote`] switch `bit` is on ([`lote_switches`]).
+pub(crate) fn lote_on(bit: u8) -> bool {
+    lote_switches() & bit != 0
+}
+
+/// Runs `f` with the [`lote`] switches of `mask` on and the others off, on this thread,
+/// whatever the environment says: for the tests that compare a translation with each
+/// switch off and on in one process.
+#[doc(hidden)]
+pub fn with_lote_switches<R>(mask: u8, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LOTE_OVERRIDE, Some(mask), f)
+}
+
+/// What the [`lote`] switches did since the process started, for their proof line
+/// (`larp-gpu`'s `shader translator:` line and the static translation's report):
+/// raw view shifts taken from the table word, legacy guards whose reciprocal test went,
+/// second node lookups made conditional, fault places moved into the missing-page branch.
+pub static LOTE_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`LOTE_COUNTS`] as they stand, in the order of [`lote::NAMES`].
+pub fn lote_counts() -> [u64; 4] {
+    LOTE_COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts one use of [`lote`] switch `bit` ([`LOTE_COUNTS`]).
+pub(crate) fn lote_count(bit: u8) {
+    let k = bit.trailing_zeros() as usize;
+    if let Some(c) = LOTE_COUNTS.get(k) {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The root signature dwords a stage of this kind may take with its
 /// promoted table constant views ([`Lower::plan_promoted_cbvs`]), and how
 /// many it may promote at most: a compute stage has the 64 dwords to
@@ -2682,6 +2814,202 @@ pub(super) fn promotion_room(stage: HwStage) -> Option<(usize, u32)> {
         HwStage::Ps => Some((8, 36)),
         HwStage::Vs | HwStage::Ms => Some((3, 28)),
         _ => None,
+    }
+}
+
+/// `LARP_LIST_WORD_ROOT`: the word a stage's lists
+/// ([`super::shader::SLOT_TABLES`]) hold for a table entry the code names
+/// at a fixed place (the table's user data plus a constant) is read as a
+/// root constant the host sets at each bind
+/// ([`super::shader::USER_LIST_WORD`]), not loaded from the list: the
+/// first of the dependent loads of every descriptor read through a table
+/// (list word → shift → data) leaves the L1TEX pipe for the constant
+/// bank. The host writes the lists on the CPU and the card never writes
+/// them, so the word is the one the list holds at that bind, bit for bit.
+/// On by default (FAVELA pilha, owner's order 17/12); `0` (or `off`, `false`, `no`) turns it
+/// off, and so does `LARP_INLINE_SHIFTS` on with this variable unset (the two do not join
+/// yet: the root constant would miss the shift bits). One of
+/// [`crate::SWITCHES`], so the shader cache keys on it. The idea is
+/// larpcity's #6874 part 2 (iurysf, "list words as root constants",
+/// GPL-3.0, measured −1.97 ms on an RTX 4070); this implementation is
+/// FAVELA's own, written from that description alone (DICAS 6.4 T2).
+pub fn list_word_root() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let shifts = std::env::var("LARP_INLINE_SHIFTS").ok().is_some_and(|v| lote_word_on(&v));
+        list_word_root_from(std::env::var("LARP_LIST_WORD_ROOT").ok().as_deref(), shifts)
+    })
+}
+
+/// [`list_word_root`] for a value of `LARP_LIST_WORD_ROOT` (`shifts`: `LARP_INLINE_SHIFTS` on):
+/// on unless it is one of the switch words for off; unset (or empty) and `shifts`, off.
+fn list_word_root_from(v: Option<&str>, shifts: bool) -> bool {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => !shifts,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => true,
+    }
+}
+
+thread_local! {
+    /// See [`with_list_word_limit`].
+    static LIST_WORDS_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// For tests on this thread: whether `LARP_LIST_WORD_ROOT` is on, whatever the environment
+    /// says.
+    pub(super) static TEST_LIST_WORD_ROOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with at most `most` list words read as root constants per
+/// program ([`Lower::plan_list_words`]; 0: none). Within another limit,
+/// the smaller one stands. For a stage whose root signature would not hold
+/// them ([`super::emit_program`] takes them away before any promoted
+/// constant view).
+pub fn with_list_word_limit<R>(most: usize, f: impl FnOnce() -> R) -> R {
+    let most = most.min(LIST_WORDS_MOST.with(std::cell::Cell::get));
+    crate::with_translation_setting(&LIST_WORDS_MOST, most, f)
+}
+
+#[cfg(test)]
+mod list_word_root_tests {
+    #[test]
+    fn on_unless_turned_off_or_inline_shifts_asked() {
+        for v in [Some("0"), Some("off"), Some(" OFF "), Some("false"), Some("no")] {
+            assert!(!super::list_word_root_from(v, false), "{v:?}");
+            assert!(!super::list_word_root_from(v, true), "{v:?}");
+        }
+        for v in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("true"), Some("yes")] {
+            assert!(super::list_word_root_from(v, false), "{v:?}");
+        }
+        // with LARP_INLINE_SHIFTS on, unset means off; asked for, it stays on
+        assert!(!super::list_word_root_from(None, true));
+        assert!(!super::list_word_root_from(Some(""), true));
+        assert!(super::list_word_root_from(Some("1"), true));
+    }
+
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// `s_mov_b32 sdst, src0` (an SGPR or an inline constant code).
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    /// `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_offset`.
+    const fn s_load_dwordx4(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25 | byte_offset]
+    }
+
+    /// `buffer_store_dword v[vdata], off, s[srsrc:srsrc+3], 0`.
+    const fn buffer_store_dword(vdata: u8, srsrc: u8) -> [u32; 2] {
+        [0x38 << 26 | 0x1C << 18, 0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8]
+    }
+
+    /// A compute program that loads two buffer views from its table, entries 0 and 2 (both
+    /// at fixed places: the table's user data `s4` plus 0 and 64 bytes), and stores a dword
+    /// through each.
+    fn native() -> NativeProgram {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4, 0));
+        words.extend_from_slice(&s_load_dwordx4(12, 4, 64));
+        words.extend_from_slice(&buffer_store_dword(0, 8));
+        words.extend_from_slice(&buffer_store_dword(0, 12));
+        words.push(S_ENDPGM);
+        let uav = |dword| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: dword,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![uav(0), uav(16)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// [`native`] lowered with the switch `on`, and the limit `most`.
+    fn lowered(on: bool, most: usize) -> super::Lowered {
+        let native = native();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        super::TEST_LIST_WORD_ROOT.set(Some(on));
+        let l = super::with_list_word_limit(most, || {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        });
+        super::TEST_LIST_WORD_ROOT.set(None);
+        let mut l = l.expect("lower");
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut l.dxil).expect("DXIL validation failed");
+        }
+        l
+    }
+
+    fn list_words(l: &super::Lowered) -> Vec<(u8, u32)> {
+        let word = RootType::Other(crate::emit::USER_LIST_WORD);
+        let mut w: Vec<_> = l.user_data.iter().filter(|u| u.root == word).map(|u| (u.slot, u.dword)).collect();
+        w.sort_unstable();
+        w
+    }
+
+    #[test]
+    fn fixed_table_places_read_their_list_words_as_root_constants() {
+        // Off: both descriptors come from the lists (t252), no list word in the user data.
+        let off = lowered(false, usize::MAX);
+        assert!(list_words(&off).is_empty(), "{:?}", off.user_data);
+        assert!(off.root_srvs.contains(&crate::emit::SLOT_TABLES), "{:?}", off.root_srvs);
+        // On: entries 0 and 2 of root parameter 1 (dwords 0 and 16) are root constants, and
+        // the program loads nothing from the lists.
+        let on = lowered(true, usize::MAX);
+        assert_eq!(list_words(&on), vec![(1, 0), (1, 16)], "{:?}", on.user_data);
+        assert!(!on.root_srvs.contains(&crate::emit::SLOT_TABLES), "{:?}", on.root_srvs);
+        // Each word after the layout's own dwords (user data 0..5), once.
+        let word = RootType::Other(crate::emit::USER_LIST_WORD);
+        assert!(on.user_data.iter().filter(|u| u.root == word).all(|u| u.index >= 5), "{:?}", on.user_data);
+        // Within a limit of one: one root constant, the other entry from its list.
+        let one = lowered(true, 1);
+        assert_eq!(list_words(&one).len(), 1, "{:?}", one.user_data);
+        assert!(one.root_srvs.contains(&crate::emit::SLOT_TABLES), "{:?}", one.root_srvs);
+        // With the promotions off for the stage (the unpromoted translation): none.
+        let none = super::with_promotion_limit(0, || lowered(true, usize::MAX));
+        assert!(list_words(&none).is_empty(), "{:?}", none.user_data);
+    }
+
+    #[test]
+    fn a_limit_within_a_limit_keeps_the_smaller() {
+        let most = || super::LIST_WORDS_MOST.with(std::cell::Cell::get);
+        assert_eq!(most(), usize::MAX);
+        super::with_list_word_limit(6, || {
+            assert_eq!(most(), 6);
+            super::with_list_word_limit(9, || assert_eq!(most(), 6));
+            super::with_list_word_limit(0, || assert_eq!(most(), 0));
+        });
+        assert_eq!(most(), usize::MAX);
     }
 }
 
@@ -3763,6 +4091,7 @@ impl<'a> Lower<'a> {
             slot_entries: Default::default(),
             halves_only: Default::default(),
             promoted_cbvs: Default::default(),
+            list_words: Default::default(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -3790,6 +4119,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
+            packed_words: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -4461,6 +4791,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
         self.promoted_cbvs = self.plan_promoted_cbvs();
+        self.list_words = self.plan_list_words();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -5222,6 +5553,12 @@ impl<'a> Lower<'a> {
     /// number is left for the host, for lanes that run (`guard`). Ends in a
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        let (h, byte, _) = self.memory_slot(lo, hi, guard);
+        (h, byte)
+    }
+
+    /// [`Self::memory`], and the heap slot its handle is made from.
+    pub(super) fn memory_slot(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -5261,16 +5598,33 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
+        // The fault's place: dword `page % (MEMORY_FAULTS - 1) + 1`. With
+        // `LARP_MEMORY_FAST_FAULT` (idea of funk-larp `LARP_MEMORY_FAST_FAULT`,
+        // commit 5baa3ad3af, GPL-3.0; our own code, with the same modulo, so
+        // the places stay those the host reads) it is computed in the branch
+        // of a missing page, which only the lanes that store run: the same
+        // values, out of the path of every access whose page is there.
+        let place_of = |l: &mut Self, at: usize| {
+            let places = k(l, MEMORY_FAULTS - 1);
+            let place = l.s.m.bin(at, Bin::URem, page, places);
+            let one = k(l, 1);
+            let place = l.s.m.bin(at, Bin::Add, place, one);
+            let k2 = k(l, 2);
+            l.s.m.bin(at, Bin::Shl, place, k2)
+        };
+        let fast_fault = lote_on(lote::MEMORY_FAST_FAULT);
+        let early = (!fast_fault).then(|| place_of(self, c));
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        let place = match early {
+            Some(place) => place,
+            None => {
+                lote_count(lote::MEMORY_FAST_FAULT);
+                place_of(self, self.cur)
+            }
+        };
         self.s.op(
             self.cur,
             "rawBufferStore.i32",
@@ -5288,7 +5642,7 @@ impl<'a> Lower<'a> {
         let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (h, byte, slot)
     }
 
     /// Accesses a group of one to four aligned dwords. DXIL needs a
@@ -5918,6 +6272,46 @@ impl<'a> Lower<'a> {
         super::native_fp16_for(super::by_hash::current_hash())
     }
 
+    /// Whether a native `half` arithmetic operation is left to the exact path by the safe form
+    /// (`LARP_NATIVE_FP16_SAFE`, [`super::native_fp16_safe`]): `rounds` says it rounds where the
+    /// exact path's f32-and-narrow does not round the same way by construction (fused
+    /// multiply-add, reciprocal, sqrt/rsq/log/exp), `omod` that an output modifier scales it;
+    /// under MODE's round toward zero, every arithmetic operation.
+    fn native_f16_unsafe(&self, rounds: bool, omod: u8) -> bool {
+        super::native_fp16_safe() && (rounds || omod != 0 || self.mode16 == Some(3))
+    }
+
+    /// `f` narrowed to a native `half` to nearest even (`fptrunc`). The host's conversion gives
+    /// every NaN as its canonical one (0x7FFF, measured on NVIDIA), where the exact path keeps the
+    /// sign and the payload's top bits (as the console's `v_cvt_f16_f32`); the safe form
+    /// (`LARP_NATIVE_FP16_SAFE`) puts those back, unless `f` can be a NaN only as the host's
+    /// arithmetic makes one (then both paths give 0x7FFF).
+    fn narrow_native(&mut self, f: V) -> V {
+        let f16t = self.s.f16_ty();
+        let c = self.cur;
+        let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+        if !super::native_fp16_safe() || self.s.m.nan_only_from_arithmetic_f32(f, 6) {
+            return h;
+        }
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (mag, inf) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
+        let a = self.s.m.bin(c, Bin::And, x, mag);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, inf);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let low10 = k(self, 0x3FF);
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let quiet = k(self, 0x7E00);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, sign, m);
+        let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+        let nan = self.i32_low16_to_half(nan);
+        self.s.m.select(c, is_nan, nan, h)
+    }
+
     /// Reinterprets the low 16 bits of an `i32` as a native SM 6.2 `half`.
     fn i32_low16_to_half(&mut self, low16: V) -> V {
         let f16t = self.s.f16_ty();
@@ -6142,8 +6536,7 @@ impl<'a> Lower<'a> {
         }
         if !super::f16_nearest() {
             if !rtz && self.native_f16_on() {
-                let f16t = self.s.f16_ty();
-                let h = self.s.m.cast(self.cur, Cast::FpTrunc, f, f16t);
+                let h = self.narrow_native(f);
                 return self.half_to_i32_low16(h);
             }
             if host_amd() {
@@ -6516,12 +6909,38 @@ impl<'a> Lower<'a> {
         if [a, b].iter().any(|&x| self.s.m.float_k(x).is_some_and(|k| k == 0.0)) {
             return self.s.m.f32(0);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        if self.s.m.is_provably_finite_f32(a, 6)
+        let plain = self.s.m.is_provably_finite_f32(a, 6)
             && self.s.m.is_provably_finite_f32(b, 6)
             && self.s.m.is_provably_nonneg_f32(a, 6)
-            && self.s.m.is_provably_nonneg_f32(b, 6)
-        {
+            && self.s.m.is_provably_nonneg_f32(b, 6);
+        // FAVELA (`LARP_LEGACY_KPOS`, [`super::legacy_kpos`], per program): a factor that is a
+        // constant, finite, normal and positive `k` gives `k * (x + 0.0)`, exact to the bit for
+        // every other factor `x`, with no comparison and no `select`. Only where the plain
+        // product below would not already do (else the `+ 0.0` is one more instruction).
+        if !plain && super::legacy_kpos_for(super::by_hash::current_hash()) {
+            let kpos = |x: V| self.s.m.float_k(x).is_some_and(|k| k > 0.0 && k.is_normal());
+            let pair = if kpos(a) {
+                Some((a, b))
+            } else if kpos(b) {
+                Some((b, a))
+            } else {
+                None
+            };
+            if let Some((k, x)) = pair {
+                // (`x` without the sign bit, or never zero: `k * x` alone is already the legacy
+                // product, infinities and NaN included, since `k` is neither 0 nor negative.)
+                if self.s.m.is_provably_nonneg_f32(x, 6) || self.s.m.bounded_nonzero(x, 12) {
+                    return self.s.m.bin(c, Bin::Mul, k, x);
+                }
+                // (Not `dx.op.fmad(k, x, +0)`: on the card (16/12) the driver drops the `+ 0` and
+                // gives -0 for x = -0, where the console gives +0.)
+                let plus_zero = self.s.m.f32(0);
+                let x0 = self.s.m.bin(c, Bin::Add, x, plus_zero);
+                return self.s.m.bin(c, Bin::Mul, k, x0);
+            }
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if plain {
             return m;
         }
         // FAVELA (`LARP_LEGACY_Z`, [`super::legacy_z`]): two factors taken to be finite give
@@ -11062,6 +11481,78 @@ impl<'a> Lower<'a> {
         plan
     }
 
+    /// The table entries whose list word the code reads as a root
+    /// constant (`LARP_LIST_WORD_ROOT`, [`super::shader::USER_LIST_WORD`]):
+    /// (root parameter, entry), planned before the code is lowered and
+    /// after the promoted constant views ([`Self::plan_promoted_cbvs`]),
+    /// whose places read no list word. An entry qualifies where the code
+    /// loads a view descriptor (not a sampler's, which no list holds) from
+    /// a fixed place of the table: the table's user data plus a constant,
+    /// outside a waterfall loop. That every load of the entry is fixed is
+    /// not asked: a load of it at a place the code computes still reads the
+    /// list, and finds the same word there. The most-read entries win, up
+    /// to the stage's root signature room ([`promotion_room`]); the real
+    /// cost is checked once the stage is lowered, and it is lowered again
+    /// with fewer list words where it does not fit, before any promoted
+    /// view is given up ([`super::emit_program`]). None where the
+    /// promotions are off for the stage ([`with_promotion_limit`] 0: the
+    /// translation as with both switches off).
+    fn plan_list_words(&self) -> std::collections::BTreeSet<(u8, u32)> {
+        let mut plan = std::collections::BTreeSet::new();
+        let on = TEST_LIST_WORD_ROOT.with(std::cell::Cell::get).unwrap_or_else(list_word_root);
+        if !on || PROMOTE_MOST.with(std::cell::Cell::get) == 0 {
+            return plan;
+        }
+        let Some((_, cap)) = promotion_room(self.x.native.stage) else {
+            return plan;
+        };
+        let take = (cap as usize).min(LIST_WORDS_MOST.with(std::cell::Cell::get));
+        if take == 0 {
+            return plan;
+        }
+        let mut uses: std::collections::BTreeMap<(u8, u32), u32> = Default::default();
+        for d in &self.x.res.descriptors {
+            if d.role == Role::Sampler {
+                continue;
+            }
+            for leaf in d.source.leaves() {
+                if let Some(entry) = self.list_word_entry(leaf) {
+                    *uses.entry(entry).or_default() += 1;
+                }
+            }
+        }
+        let mut ranked: Vec<((u8, u32), u32)> = uses.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        plan.extend(ranked.into_iter().take(take).map(|(entry, _)| entry));
+        plan
+    }
+
+    /// The table entry (root parameter, entry) whose list word the scalar
+    /// load of descriptor leaf `src` reads at a fixed place, as
+    /// [`Self::plan_list_words`] asks: a load from a table at the table's
+    /// user data plus a constant (a dword multiple), outside a waterfall
+    /// loop, of a place no promoted constant view takes.
+    fn list_word_entry(&self, src: &Source) -> Option<(u8, u32)> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let a = self.scalar.get(load)?;
+        let rp = self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table
+            || a.dynamic.is_some()
+            || a.offset % 4 != 0
+            || a.offset >= 1 << 20
+            || self.x.res.waterfall.loads.contains(load)
+        {
+            return None;
+        }
+        let dword = a.offset / 4 + u32::from(*first);
+        if self.promoted_cbvs.contains_key(&(rp.slot, dword)) {
+            return None;
+        }
+        Some((rp.slot, dword / 8))
+    }
+
     /// The register of the promoted root CBV `src` reads, when `src` is
     /// a table constant view at a place [`Self::plan_promoted_cbvs`]
     /// promoted.
@@ -11380,7 +11871,12 @@ impl<'a> Lower<'a> {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                // `LARP_INLINE_SHIFTS`: a word read from a table's list carries the shift
+                // (`shader.rs` `SHIFT_IN_WORD`): no read of the host's table of shifts.
+                let v = match self.packed_words.get(&index).copied() {
+                    Some(word) if self.through_tables(src, true) => self.listed_packed_shift(index, word),
+                    _ => self.listed_shift(src, index),
+                };
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -11404,6 +11900,23 @@ impl<'a> Lower<'a> {
         let (in_heap, _, offset) = self.in_heap(index);
         let shift = self.shift_at(index);
         self.s.m.select(self.cur, in_heap, offset, shift)
+    }
+
+    /// [`Self::listed_shift`] of a table list's `word` whose slot (or place) is `index`
+    /// (`LARP_INLINE_SHIFTS`, after the idea of skuza-oss/vodka PR #3386
+    /// `VODKA_INLINE_SHIFTS` and larpcity/larp #6605, GPL-3.0; our own code): the shift
+    /// from the word's bits 29-30 (`shader.rs` `SHIFT_IN_WORD`), which the host writes as
+    /// the slot's shift when it writes the word, and the place's offset where the word
+    /// names bytes in the heap view, as there.
+    fn listed_packed_shift(&mut self, index: V, word: V) -> V {
+        lote_count(lote::INLINE_SHIFTS);
+        let c = self.cur;
+        let k = self.s.m.i32(super::shader::SHIFT_IN_WORD_AT - 2);
+        let down = self.s.m.bin(c, Bin::LShr, word, k);
+        let twelve = self.s.m.i32(12);
+        let shift = self.s.m.bin(c, Bin::And, down, twelve);
+        let (in_heap, _, offset) = self.in_heap(index);
+        self.s.m.select(c, in_heap, offset, shift)
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -11573,6 +12086,15 @@ impl<'a> Lower<'a> {
         let Operand::Scalar { code, .. } = *base else {
             return Err("a descriptor load");
         };
+        // A list word read as a root constant (`LARP_LIST_WORD_ROOT`): the
+        // word the list holds at that entry, set by the host at the bind.
+        if root == RootType::Table
+            && !sampler
+            && let Some(entry) = self.list_word_entry(&Source::Loaded { load, first })
+            && self.list_words.contains(&entry)
+        {
+            return Ok(self.host_word(RootType::Other(super::shader::USER_LIST_WORD), entry.0, entry.1 * 8));
+        }
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
         let mut addr = self.i32_of(base)?;
@@ -11620,7 +12142,17 @@ impl<'a> Lower<'a> {
                     &[h, byte, iu, mask, align],
                 );
                 let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                let word = self.as_int(f);
+                if !lote_on(lote::INLINE_SHIFTS) {
+                    return word;
+                }
+                // `LARP_INLINE_SHIFTS`: the word carries its raw view's shift in bits 29-30
+                // (`shader.rs` `SHIFT_IN_WORD`); the slot (or the place, bit 31 and the low 28
+                // bits) is the rest. The word is kept for the shift ([`Self::view_shift`]).
+                let keep = self.s.m.i32(!super::shader::SHIFT_IN_WORD);
+                let slot = self.s.m.bin(c, Bin::And, word, keep);
+                self.packed_words.insert(slot, word);
+                slot
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
@@ -12476,8 +13008,7 @@ impl<'a> Lower<'a> {
                         let bits = self.f16_bits(r, true);
                         self.i32_low16_to_half(bits)
                     } else {
-                        let f16t = self.s.f16_ty();
-                        self.s.m.cast(c, Cast::FpTrunc, r, f16t)
+                        self.narrow_native(r)
                     };
                     let old_pair = inst.read(Reg::V(reg)).and_then(|o| self.f16_vals.get(&o).copied());
                     let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
@@ -13315,7 +13846,19 @@ impl<'a> Lower<'a> {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
-        if self.native_f16_on() {
+        // FAVELA (16/12): the safe form leaves what does not round as the exact path does to it
+        // (the conversion `v_cvt_f16_f32` is native in both: omod and clamp in f32, MODE's RTZ by
+        // bits).
+        let unsafe_f16 = name != "v_cvt_f16_f32"
+            && self.native_f16_unsafe(
+                matches!(
+                    name,
+                    "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" | "v_rcp_f16" | "v_sqrt_f16"
+                        | "v_rsq_f16" | "v_log_f16" | "v_exp_f16"
+                ),
+                v.omod,
+            );
+        if self.native_f16_on() && !unsafe_f16 {
             let fm = super::fast_math();
             let finish_f16 = |l: &mut Self, mut h: V| -> Result<(), Why> {
                 match v.omod {
@@ -13347,8 +13890,7 @@ impl<'a> Lower<'a> {
                     let bits = self.f16_bits(f, true);
                     self.i32_low16_to_half(bits)
                 } else {
-                    let f16t = self.s.f16_ty();
-                    self.s.m.cast(self.cur, Cast::FpTrunc, f, f16t)
+                    self.narrow_native(f)
                 };
                 return self.write_half_f16(inst, h, guard);
             }
@@ -13732,7 +14274,7 @@ impl<'a> Lower<'a> {
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
         }
-        if float && self.native_f16_on() {
+        if float && self.native_f16_on() && !self.native_f16_unsafe(op == "fma_f16", v.omod) {
             let fm = super::fast_math();
             let mut out = Vec::with_capacity(2);
             for high in [false, true] {
@@ -15586,8 +16128,7 @@ impl<'a> Lower<'a> {
                 }
             };
             if native_d16 {
-                let f16t = self.s.f16_ty();
-                let h = self.s.m.cast(c, Cast::FpTrunc, x, f16t);
+                let h = self.narrow_native(x);
                 h_xs.push(h);
                 xs.push(self.half_to_i32_low16(h));
             } else {
@@ -16181,7 +16722,8 @@ impl<'a> Lower<'a> {
             // picks from the heap (see the stores above).
             let integer = if typed && !halves { self.integer_view(src)? } else { None };
             let k16 = self.s.m.i32(16);
-            let native_d16 = !halves && self.native_f16_on();
+            let native_d16 =
+                !halves && self.native_f16_on() && !(super::native_fp16_safe() && integer.is_some());
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 let mut pair = [None, None];
@@ -16191,8 +16733,7 @@ impl<'a> Lower<'a> {
                         let low = self.s.m.i32(0xffff);
                         self.s.m.bin(c, Bin::And, f, low)
                     } else if native_d16 {
-                        let f16t = self.s.f16_ty();
-                        let hv = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+                        let hv = self.narrow_native(f);
                         pair[ch as usize - 2 * k as usize] = Some(hv);
                         self.half_to_i32_low16(hv)
                     } else {
@@ -17692,3 +18233,53 @@ mod worker_unwind {
         assert_eq!(modes(), [false; 9]);
     }
 }
+
+//~ ray tracing
+/// `LARP_RQ_BRANCH=1` (OFF by default again: on in the FAVELA pilha it COST +2.2 ms, decomposition 17/12,
+/// regua K, against -1.23 ms measured alone on regua M; out until the interaction is found;
+/// `1`/`on`/`true`/`yes` turns it on; FAVELA 16/12, idea from Kelvaroq 0.3.1-test.46
+/// `KELVAROQ_RQ_BRANCH`, `kelvaroq-shader/src/emit/rayquery.rs` `committed_reads`,
+/// GPL-3.0-or-later; our own code): after a ray query's walk, the committed hit's state (t,
+/// facing, barycentrics, instance fields, the object-to-world rows, the geometry index) is read
+/// in a branch only the lanes that hit enter, not in every lane. Exact: every reader of these
+/// values selects on the hit (a miss takes the entry registers or 0). Part of
+/// [`crate::SWITCHES`]: the shader cache keys on it.
+pub fn rq_branch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RQ_BRANCH.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| rq_branch_from(std::env::var("LARP_RQ_BRANCH").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`rq_branch`] says on this thread in tests (`None`: the variable).
+    pub(crate) static TEST_RQ_BRANCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`rq_branch`] for a value of `LARP_RQ_BRANCH`: on for `1`, `on`, `true`, `yes`.
+fn rq_branch_from(v: Option<&str>) -> bool {
+    matches!(v.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+//~ was
+//~ end
+
+//~ ray tracing
+#[cfg(test)]
+mod rq_branch_tests {
+    use super::rq_branch_from;
+
+    #[test]
+    fn only_the_words_for_on_turn_it_on() {
+        for on in ["1", "on", "true", "yes", " ON "] {
+            assert!(rq_branch_from(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
+            assert!(!rq_branch_from(off), "{off:?}");
+        }
+    }
+}
+//~ was
+//~ end

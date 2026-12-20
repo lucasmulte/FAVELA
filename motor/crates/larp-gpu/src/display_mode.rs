@@ -692,6 +692,49 @@ pub(crate) fn revealed() {
     post(window, When::Reveal);
 }
 
+/// The splash screen ended handing the game's window to the card drawn in
+/// it (`splash`), the game not ready yet: the window in its mode; put in
+/// front only if one of this process's windows (the screen) is, never its
+/// button flashed (that says the game is ready, [`ready_notice`]).
+pub(crate) fn handed_to_card() {
+    let window = crate::host::shown_in();
+    if window == 0 || crate::prep_only::on() {
+        return;
+    }
+    if ours_in_front() {
+        in_front(window);
+    }
+    post(window, When::Reveal);
+}
+
+/// The game is ready under the card (`splash`): if its window is not the one
+/// in front, or is minimized, its taskbar button flashes until it is, as at
+/// the end of the splash screen ([`in_front`]).
+pub(crate) fn ready_notice() {
+    let window = crate::host::shown_in();
+    if window == 0 || crate::prep_only::on() {
+        return;
+    }
+    // SAFETY: a plain query.
+    if unsafe { win::GetForegroundWindow() } == window && !iconic(window) {
+        return;
+    }
+    let flash = win::FlashInfo {
+        size: size_of::<win::FlashInfo>() as u32,
+        window,
+        flags: win::FLASHW_TRAY | win::FLASHW_TIMERNOFG,
+        count: 0,
+        timeout: 0,
+    };
+    // SAFETY: a structure of its size; a window that is gone is refused.
+    unsafe { win::FlashWindowEx(&flash) };
+    let other = foreground_process();
+    tracing::info!(
+        "display mode: the game is ready while not in front (in front: {} pid {other}); button flashes",
+        program_of(other)
+    );
+}
+
 /// The process of the window in front (0: none).
 fn foreground_process() -> u32 {
     let mut process = 0u32;

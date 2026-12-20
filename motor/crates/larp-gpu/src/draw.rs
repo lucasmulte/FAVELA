@@ -552,6 +552,8 @@ pub(crate) struct State {
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
     scratch: Scratch,
+    /// `LARP_INLINE_SHIFTS`: how [`State::put`] writes words ([`ShiftPack`]).
+    shift_pack: ShiftPack,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
     /// What the host list's vertex buffers and its index buffer were recorded
@@ -871,6 +873,68 @@ fn rtv_dedup() -> bool {
     })
 }
 
+/// `LARP_INLINE_SHIFTS` (FAVELA 16/12, after the idea of skuza-oss/vodka PR
+/// #3386 `VODKA_INLINE_SHIFTS` and larpcity/larp #6605, GPL-3.0; our own
+/// code): whether the translations carry a raw view's shift in its table
+/// word (`larp_shader::emit::SHIFT_IN_WORD`), as `larp_shader` reads the
+/// switch for them. The host then writes every word that names a host slot
+/// with the slot's shift ([`State::put`]), for the stages whose program is a
+/// translation (a replacement reads the words as slots: it is given a copy
+/// of the lists without the shifts).
+pub(crate) fn inline_shifts() -> bool {
+    let on = larp_shader::emit::lote_switches() & larp_shader::emit::lote::INLINE_SHIFTS != 0;
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_INLINE_SHIFTS: table lists carry their raw views' shifts in bits 29-30 of each word (no read of t253 \
+                 for a raw view read through a table); bits 28-30 of a word are free (slots below 2^21, places below 2^27)"
+            )
+        });
+    }
+    on
+}
+
+/// Table lists written again since the start because a shift of a slot they
+/// name changed after they were written (`LARP_INLINE_SHIFTS`).
+pub(crate) static INLINE_SHIFTS_REWRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// How [`State::put`] writes a list's words (`LARP_INLINE_SHIFTS`): with each
+/// slot's shift, or as they are; and the shifts the last write carried, with
+/// the count of shift changes when they were read.
+#[derive(Default)]
+struct ShiftPack {
+    on: bool,
+    codes: Vec<u8>,
+    epoch: u64,
+}
+
+/// The shift over 4 that a list's `word` carries (`LARP_INLINE_SHIFTS`): its
+/// host slot's ([`crate::descriptor::host::HostHeap::shift_of`]: 0, 4, 8 or
+/// 12 bytes, `raw_window`); none for a word that names a place of bytes (bit
+/// 31, `larp_shader::emit::CONSTANTS_IN_HEAP`).
+fn shift_code(host: &crate::descriptor::host::HostHeap, word: u32) -> u8 {
+    if word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
+        return 0;
+    }
+    let shift = host.shift_of(word);
+    debug_assert!(shift % 4 == 0 && shift <= 12, "a raw view's shift of {shift} bytes");
+    (shift / 4 & 3) as u8
+}
+
+/// `word` with the shift `code` in its bits 29-30
+/// (`larp_shader::emit::SHIFT_IN_WORD`). Those bits of a word are free (a
+/// slot below 2^21, a place's offset below 2^27: `shader.rs`'s checks); a
+/// word that had them would not be read back as its slot, and is said.
+fn packed_word(word: u32, code: u8) -> u32 {
+    if word & larp_shader::emit::SHIFT_IN_WORD != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(word = format_args!("{word:#x}"), "LARP_INLINE_SHIFTS: a table list's word uses bits 29-30"));
+    }
+    word | u32::from(code) << larp_shader::emit::SHIFT_IN_WORD_AT
+}
+
 /// The temporaries of a bind, kept with the list's state so that a bind
 /// allocates none (a run's profile: heap allocation 6% of the recording
 /// threads' samples). Each is emptied where it is filled; what one holds
@@ -1161,6 +1225,13 @@ struct Built {
     /// checked against ([`Built::filled_written`]).
     filled: Vec<(u64, u32)>,
     filled_noted: u64,
+    /// `LARP_INLINE_SHIFTS` ([`inline_shifts`]): by word, the shift over 4 its
+    /// copy at the list's place carries (`larp_shader::emit::SHIFT_IN_WORD`),
+    /// the count of the heap's shift changes when they were read
+    /// (`HostHeap::shift_epoch`) and the place they are of ([`State::fresh_shifts`]).
+    shift_codes: Vec<u8>,
+    shift_epoch: u64,
+    shift_place: (usize, u64),
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -1234,6 +1305,8 @@ impl Built {
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
         reuse_built_vec(&mut self.filled);
+        reuse_built_vec(&mut self.shift_codes);
+        self.shift_place = (0, 0);
     }
 }
 
@@ -2876,6 +2949,28 @@ fn promoted_view(list: &HostList, memo: &mut Memo, address: u64, size: u32) -> O
     Some(gpu)
 }
 
+/// The log's proof that list words are read as root constants
+/// (`LARP_LIST_WORD_ROOT`): said once, at the first bind that sets one.
+fn list_words_noted(program: &str, host: &larp_shader::emit::HostShader) {
+    static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if NOTED.load(std::sync::atomic::Ordering::Relaxed) || NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let words = host
+        .user_data
+        .iter()
+        .filter(|u| u.root == larp_shader::RootType::Other(larp_shader::emit::USER_LIST_WORD))
+        .count();
+    tracing::info!(
+        target: "larp_gpu::draw",
+        program,
+        words,
+        root_dwords = host.root_dwords(),
+        "list words as root constants (LARP_LIST_WORD_ROOT=1): the first bind that sets them; the shader reads \
+         those table entries' list words from its root constants, not from t252"
+    );
+}
+
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
 /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
 /// its address (`State::root_uav`, `State::root_srv`), or in a block
@@ -3102,6 +3197,32 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
 }
 
 #[cfg(test)]
+mod inline_shift_tests {
+    use super::packed_word;
+
+    /// `LARP_INLINE_SHIFTS`: a word with its shift reads back as the slot and the shift
+    /// the shader takes from it (`lower.rs` `heap_slot`, `listed_packed_shift`), for every
+    /// slot of a view heap's range, a place of bytes (bit 31) and every shift.
+    #[test]
+    fn a_packed_word_reads_back_as_its_slot_and_shift() {
+        let keep = !larp_shader::emit::SHIFT_IN_WORD;
+        let slots = (0..larp_shader::emit::SLOT_STRIDES_COUNT).step_by(4093).chain([larp_shader::emit::SLOT_STRIDES_COUNT - 1]);
+        for slot in slots.chain([larp_shader::emit::CONSTANTS_IN_HEAP | 0x07FF_FFFF, larp_shader::emit::CONSTANTS_IN_HEAP]) {
+            for code in 0..4u8 {
+                let code = if slot & larp_shader::emit::CONSTANTS_IN_HEAP != 0 { 0 } else { code };
+                let w = packed_word(slot, code);
+                assert_eq!(w & keep, slot, "{slot:#x} {code}");
+                assert_eq!(w >> (larp_shader::emit::SHIFT_IN_WORD_AT - 2) & 12, 4 * u32::from(code), "{slot:#x} {code}");
+                // The heap view's place: the word shifted by 4 drops the flag and the shift.
+                if slot & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
+                    assert_eq!(w << 4, slot << 4);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod names_the_same_tests {
     use super::{OWED, names_the_same, sized_for, vertices_fit};
     use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
@@ -3248,6 +3369,7 @@ impl State {
             upload_blocks,
             part,
             scratch,
+            shift_pack,
             memo,
             input_vertex,
             input_index,
@@ -3336,6 +3458,9 @@ impl State {
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
+        shift_pack.on = false;
+        shift_pack.codes.clear();
+        shift_pack.epoch = 0;
         memo.clear();
         *input_vertex = None;
         *input_index = None;
@@ -4172,6 +4297,11 @@ impl State {
         if kind == USER_ZERO {
             return 0;
         }
+        // Set by the bind from the lists it makes (`State::list_word`); 0 in
+        // the listings, which make none.
+        if kind == larp_shader::emit::USER_LIST_WORD {
+            return 0;
+        }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
             return self.quad_bits;
@@ -4466,7 +4596,11 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        if compute {
+            // FAVELA (16/12, D2 plano B): by program, or by pass only with
+            // `LARP_CARD_TIMES_LITE`.
+            crate::cardzones::dispatch(list, p);
+        } else if crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
@@ -4621,6 +4755,27 @@ impl State {
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
+                        continue;
+                    }
+                    if u.root == RootType::Other(larp_shader::emit::USER_LIST_WORD) {
+                        // The list word the shader reads as a root constant
+                        // (`LARP_LIST_WORD_ROOT`): the one the lists just
+                        // made hold; past a list's words, the null slot.
+                        values[u.index as usize] = match self.list_word(compute, u.slot, u.dword / 8) {
+                            Some(word) => word,
+                            None => {
+                                once!(
+                                    slot = u.slot,
+                                    dword = u.dword,
+                                    "list word as a root constant: an entry past its list's words, it reads the null slot"
+                                );
+                                (self.heaps[0] != 0)
+                                    .then(|| crate::descriptor::heap(self.heaps[0] as This).host().map(|h| h.title_null()))
+                                    .flatten()
+                                    .unwrap_or(0)
+                            }
+                        };
+                        list_words_noted(&stage.shader.hash, &t.host);
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
@@ -5515,6 +5670,18 @@ impl State {
         }
         if crate::rr::asked() {
             self.rr_dispatch_seen(p);
+        }
+        // FAVELA (16/12, port of the Kelvaroq contributors' Arc exposure wait, item I3 of the
+        // vendor profile): barriers ahead of the title's exposure sums and meter on Intel cards
+        // (UNTESTED there), none elsewhere unless asked.
+        if let Some(stage) = p.stages.first() {
+            let [flush, wait] = crate::vendor_profile::exposure_waits(&stage.shader.hash);
+            if flush {
+                crate::barriers::vendor_wait(list, crate::barriers::EXPOSURE_FLUSH, "before an exposure dispatch");
+            }
+            if wait {
+                crate::barriers::vendor_wait(list, crate::barriers::EXPOSURE_WAIT, "before an exposure dispatch");
+            }
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -6780,6 +6947,11 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        // `LARP_INLINE_SHIFTS`: the tables' lists carry their slots' shifts;
+        // a stage whose program is a replacement reads them without
+        // ([`inline_shifts`]).
+        let packs = inline_shifts();
+        let stage_packs = packs && !t.replaced;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -6842,9 +7014,13 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            self.shift_pack.on = packs;
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
+            if packs {
+                self.fresh_shifts(list, heap_key, host, compute, at)?;
+            }
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -6875,7 +7051,7 @@ impl State {
                     }
                 }
             }
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if twins.is_empty() && viewed.is_empty() && reach as usize <= len && stage_packs == packs {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -6969,6 +7145,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
+            self.shift_pack.on = stage_packs;
             let (chunk, offset) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
@@ -6992,19 +7169,40 @@ impl State {
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
                 {
-                    let from: &[u32] = match p.source {
-                        Source::Table(table) => &self.built_ref(compute, table).words,
-                        Source::Own(start) => &words[start..start + p.len],
+                    let (from, codes): (&[u32], &[u8]) = match p.source {
+                        Source::Table(table) => {
+                            let built = self.built_ref(compute, table);
+                            (built.words.as_slice(), built.shift_codes.as_slice())
+                        }
+                        Source::Own(start) => (&words[start..start + p.len], &[][..]),
                     };
-                    // SAFETY: room for `away` words at `to`, of the list's
-                    // scratch memory, which nothing else writes; `at` and
-                    // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    let packs_here = match p.source {
+                        Source::Table(_) => packs,
+                        Source::Own(_) => stage_packs,
+                    };
+                    if packs_here {
+                        // `LARP_INLINE_SHIFTS`: a table's list with the shifts it
+                        // carries where it lies ([`State::fresh_shifts`]), the
+                        // stage's own with its slots' shifts now.
+                        for (i, &word) in from.iter().enumerate() {
+                            let code = codes.get(i).copied().unwrap_or_else(|| shift_code(host, word));
+                            // SAFETY: as below.
+                            unsafe { to.add(at + i).write(packed_word(word, code)) };
+                        }
+                    } else {
+                        // SAFETY: room for `away` words at `to`, of the list's
+                        // scratch memory, which nothing else writes; `at` and
+                        // the list's length are within it.
+                        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    }
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
                     let built = self.built_mut(compute, table);
                     (built.chunk, built.offset) = (p.chunk, p.offset);
+                    if packs {
+                        built.shift_place = (p.chunk, p.offset);
+                    }
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
                 at += p.len;
@@ -7479,6 +7677,24 @@ impl State {
     }
 
     /// The list at `at`, which [`State::built_mut`] has made.
+    /// The word the stage's lists of this bind hold for entry `entry` of
+    /// the table of root parameter `slot` ([`State::table_lists`], just
+    /// made): what a translated shader reads as a root constant in place of
+    /// loading it from the list (`larp_shader::emit::USER_LIST_WORD`,
+    /// `LARP_LIST_WORD_ROOT`). None where the bind made no list of that
+    /// table or the entry lies past the list's words.
+    fn list_word(&self, compute: bool, slot: u8, entry: u32) -> Option<u32> {
+        let placed = self.scratch.starts.iter().find(|p| p.slot == slot)?;
+        let k = entry as usize;
+        if k >= placed.len {
+            return None;
+        }
+        match placed.source {
+            Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
+            Source::Own(start) => self.scratch.words.get(start + k).copied(),
+        }
+    }
+
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
             At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
@@ -7526,10 +7742,75 @@ impl State {
         words: &[u32],
     ) -> Option<(usize, u64)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
+        if self.shift_pack.on {
+            // `LARP_INLINE_SHIFTS`: each word with its slot's shift, and the
+            // shifts noted for the list ([`State::fresh_shifts`]).
+            self.shift_pack.epoch = host.shift_epoch();
+            self.shift_pack.codes.clear();
+            for (i, &word) in words.iter().enumerate() {
+                let code = shift_code(host, word);
+                self.shift_pack.codes.push(code);
+                // SAFETY: room for these words of the list's scratch memory,
+                // which nothing else writes.
+                unsafe { to.add(i).write(packed_word(word, code)) };
+            }
+            return Some((chunk, offset));
+        }
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
         Some((chunk, offset))
+    }
+
+    /// `LARP_INLINE_SHIFTS`: the list at `at`, just found or built
+    /// ([`State::stand`]), carries its slots' shifts as they are now
+    /// ([`Built::shift_codes`]): a list the build put anew takes the shifts it
+    /// was written with; one that stood, written before a shift of the heap
+    /// changed, has its slots' shifts compared with those it carries, and is
+    /// written again (at a new place: draws recorded before read it where it
+    /// lies) where one differs. None (the draw dropped) without room for it.
+    fn fresh_shifts(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        compute: bool,
+        at: At,
+    ) -> Option<()> {
+        let epoch = host.shift_epoch();
+        let written_epoch = self.shift_pack.epoch;
+        let mut written = std::mem::take(&mut self.shift_pack.codes);
+        let built = self.built_mut(compute, at);
+        let place = (built.chunk, built.offset);
+        if built.shift_place != place {
+            // (The build's put was the last one: its words and shifts.)
+            std::mem::swap(&mut built.shift_codes, &mut written);
+            (built.shift_epoch, built.shift_place) = (written_epoch, place);
+        }
+        self.shift_pack.codes = written;
+        let built = self.built_mut(compute, at);
+        if built.shift_epoch == epoch {
+            return Some(());
+        }
+        let same = built.shift_codes.len() == built.words.len()
+            && built.words.iter().zip(&built.shift_codes).all(|(&w, &c)| shift_code(host, w) == c);
+        if same {
+            built.shift_epoch = epoch;
+            return Some(());
+        }
+        INLINE_SHIFTS_REWRITTEN.fetch_add(1, Ordering::Relaxed);
+        let words = std::mem::take(&mut built.words);
+        let put = self.put(list, heap_key, host, &words);
+        let codes = std::mem::take(&mut self.shift_pack.codes);
+        let written_epoch = self.shift_pack.epoch;
+        let built = self.built_mut(compute, at);
+        built.words = words;
+        let (chunk, offset) = put?;
+        (built.chunk, built.offset) = (chunk, offset);
+        let old = std::mem::replace(&mut built.shift_codes, codes);
+        (built.shift_epoch, built.shift_place) = (written_epoch, (chunk, offset));
+        self.shift_pack.codes = old;
+        Some(())
     }
 
     /// The word a table's list holds for the record at `handle`, an entry
@@ -8505,6 +8786,16 @@ impl State {
         if kind == DISPATCH && crate::rr::asked() {
             self.rr_dispatch_seen(&p);
         }
+        // FAVELA (16/12, port of the Kelvaroq contributors' RT gathers' ordering, items A2/I1 of
+        // the vendor profile): full barriers around the RT gathers' indirect dispatches on AMD
+        // RDNA 2-4 and Intel cards (UNTESTED there), none on NVIDIA unless asked.
+        let gather = match p.stages.first() {
+            Some(stage) if kind == DISPATCH => crate::vendor_profile::gather_barriers(&stage.shader.hash, stage.plan.structures),
+            _ => [false, false],
+        };
+        if gather[0] {
+            crate::barriers::vendor_wait(list, crate::barriers::ORDER_ALL, "before an RT gather");
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -8554,6 +8845,9 @@ impl State {
                 )
             }
         };
+        if gather[1] {
+            crate::barriers::vendor_wait(list, crate::barriers::ORDER_ALL, "after an RT gather");
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

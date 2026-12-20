@@ -857,8 +857,57 @@ fn entry_offsets(bytes: usize, entry: usize, next: impl Fn(usize) -> u32) -> Vec
     out
 }
 
+/// `LARP_FAST_COMMIT=1` (FAVELA fa-lote-forks 16/12; idea of larpcity/larp `8f9c7e96`, PR #6845,
+/// gamingwithhomie and Sergey Aksenov, GPL-3.0; our own code): the system commit is read with
+/// `GlobalMemoryStatusEx` (about a microsecond: the same limit, `ullTotalPageFile`, and what is
+/// left of it, `ullAvailPageFile`) instead of `K32GetPerformanceInfo`, which walks every process
+/// of the system (milliseconds with hundreds of them, under a lock) and is read at every 64
+/// pipelines kept in the world's load; and the world's load stops reading it once its cap of
+/// marks is full ([`world_load_admits`]), where the answer no longer changes. Off unless given.
+fn fast_commit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FAST_COMMIT").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        });
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_FAST_COMMIT=1: the system commit is read with GlobalMemoryStatusEx, and the world's load stops reading it once its cap is full"
+            );
+        }
+        on
+    })
+}
+
 impl SystemCommit {
     fn sample() -> Option<Self> {
+        if fast_commit() {
+            return Self::sample_fast();
+        }
+        Self::sample_by_processes()
+    }
+
+    /// [`Self::sample`] with `GlobalMemoryStatusEx` ([`fast_commit`]).
+    fn sample_fast() -> Option<Self> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: MEMORYSTATUSEX is plain data; all zero is a valid value.
+        let mut mem = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
+        // SAFETY: a MEMORYSTATUSEX with its length set.
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 || mem.ullTotalPageFile == 0 {
+            return None;
+        }
+        let limit = mem.ullTotalPageFile;
+        Some(Self {
+            used: limit.saturating_sub(mem.ullAvailPageFile),
+            limit,
+            ceiling: if commit_guard_resumes() { commit_ceiling_cached(limit) } else { limit },
+        })
+    }
+
+    /// [`Self::sample`] with `K32GetPerformanceInfo` (as before).
+    fn sample_by_processes() -> Option<Self> {
         use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
         let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
         let mut info = PERFORMANCE_INFORMATION {
@@ -2044,6 +2093,11 @@ fn world_load_admits(p: &Pending) -> bool {
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+    // `LARP_FAST_COMMIT=1`: with the cap full the answer is no whatever the commit says
+    // ([`world_load_may_mark`]): it is not read again for it.
+    if fast_commit() && !under_world_load_cap(marked, cap) {
+        return false;
+    }
     // Not while paused: no mark is made then, so `marked` stays where it is
     // and every creation would sample the commit again; the progress
     // thread resumes the guard (larpcity/larp#2469).
@@ -4474,6 +4528,18 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_FAST_COMMIT`: the cheap reading gives the limit and the commit the per-process one
+    /// gives, give or take what changed between the two calls.
+    #[test]
+    fn fast_commit_sample_matches_the_per_process_one() {
+        let (Some(slow), Some(fast)) = (SystemCommit::sample_by_processes(), SystemCommit::sample_fast()) else {
+            panic!("a commit reading failed");
+        };
+        let near = |a: u64, b: u64, by: u64| a.abs_diff(b) <= by;
+        assert!(near(slow.limit, fast.limit, 256 << 20), "limits {} and {}", slow.limit, fast.limit);
+        assert!(near(slow.used, fast.used, 2 << 30), "commit {} and {}", slow.used, fast.used);
+    }
 
     /// larpcity/larp#6576: only a base culling pipeline skips the budget;
     /// its quad mask variant (the real `Pending::quad_of`) and an ordinary

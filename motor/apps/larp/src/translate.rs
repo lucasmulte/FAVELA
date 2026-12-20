@@ -291,6 +291,13 @@ pub fn run(
          {} vertex values; exports {:?}, {} still f16 pairs)",
         t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
     );
+    let [hx_done, hx_quad, hx_none] = larp_shader::emit::ps_helper_exit_counts();
+    if hx_done + hx_quad + hx_none > 0 {
+        println!(
+            "helper exit  {hx_done} pixel programs send helper lanes out at the entry; {hx_quad} kept (a quad read), \
+             {hx_none} kept (no helper read)  (LARP_PS_HELPER_EXIT)"
+        );
+    }
     println!(
         "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
         t.emitted, t.emit_programs, t.validated, t.pipelines
@@ -319,6 +326,16 @@ pub fn run(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
         t.replaced
     );
+    // FAVELA (fa-lote-forks 16/12): what the batch's translator switches did, when any is on.
+    if larp_shader::emit::lote_switches() != 0 {
+        let [shifts, denoms, same_page, fast_fault] = larp_shader::emit::lote_counts();
+        println!(
+            "lote         switches {:#x}: {shifts} raw view shifts from the table word, {denoms} legacy guard tests of a \
+             never-zero quotient left out, {same_page} node second halves by page test, {fast_fault} fault places in the \
+             missing branch",
+            larp_shader::emit::lote_switches()
+        );
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -583,6 +600,22 @@ fn check(
             "{}  takes as a view's slot alone the table entries (table, entry) {:?}",
             label(),
             shader.slot_views
+        ));
+    }
+    // The stage's root signature dwords, its list words read as root constants
+    // (`LARP_LIST_WORD_ROOT`) and its promoted table constant views.
+    if t.list {
+        let words = shader
+            .user_data
+            .iter()
+            .filter(|u| u.root == larp_shader::RootType::Other(emit::USER_LIST_WORD))
+            .count();
+        t.lines.push(format!(
+            "{}  root dwords {}; list words {}; promoted {}",
+            label(),
+            shader.root_dwords(),
+            words,
+            shader.promoted_cbvs.len()
         ));
     }
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {

@@ -313,7 +313,7 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
         );
     }
     let front = in_front(front, prep_only);
-    let held = !front || crate::settings::is_open() || larp_gpu::pipeline::holding_input() || larp_gpu::splash::covering();
+    let held = !front || crate::settings::is_open() || larp_gpu::pipeline::holding_input() || larp_gpu::splash::holds_input();
     let now = Instant::now();
     let mut s = state();
     // The window not in front: the title may be held back mid-opening, so
@@ -359,7 +359,7 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
     // why the start screen was not answered).
     // Counted only once our loading screen is gone, so the line says the
     // reason at the start screen, not "loading".
-    if !s.told_wait && s.presses == 0 && !larp_gpu::splash::covering() && !larp_gpu::pipeline::holding_input() {
+    if !s.told_wait && s.presses == 0 && !larp_gpu::splash::holds_input() && !larp_gpu::pipeline::holding_input() {
         // Some 10 s of polls (8 ms apart) with the game's picture up.
         let waited = STARTED_POLLS.fetch_add(1, Ordering::Relaxed) >= 1_250;
         if waited && decide(seen) == Act::Wait {

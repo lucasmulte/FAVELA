@@ -215,9 +215,17 @@ fn build() -> &'static [u8; 32] {
             shadow_pairs = larp_shader::emit::shadow_pairs(),
             decal_cb = larp_shader::emit::decal_cb(),
             legacy_z = larp_shader::emit::legacy_z(),
+            legacy_kpos = ?larp_shader::emit::legacy_kpos(),
             xchg_banks = larp_shader::emit::xchg_banks(),
             shader_opt = larp_shader::emit::shader_opt(),
             promote_table_cbv = larp_shader::emit::promote_table_cbv(),
+            rq_branch = larp_shader::emit::rq_branch(),
+            // FAVELA (claude-lote 16/12): the batch of fork ideas, each off unless asked for.
+            inline_shifts = larp_shader::emit::lote_switches() & larp_shader::emit::lote::INLINE_SHIFTS != 0,
+            legacy_denom_floor = larp_shader::emit::lote_switches() & larp_shader::emit::lote::LEGACY_DENOM_FLOOR != 0,
+            bvh_same_page = larp_shader::emit::lote_switches() & larp_shader::emit::lote::BVH_SAME_PAGE != 0,
+            memory_fast_fault = larp_shader::emit::lote_switches() & larp_shader::emit::lote::MEMORY_FAST_FAULT != 0,
+            list_word_root = larp_shader::emit::list_word_root(),
             "shader translator: unfused multiply-adds (LARP_FMA_SPLIT), fog tile bounds (LARP_FOG_TILE_BOUNDS), water resolve (LARP_WATER_RESOLVE), \
              rounded min/max mips, SSR pre-passes wave-wide, f16 to nearest even without the bit path, \
              mesh groups folded to one wave of 32"
@@ -291,10 +299,89 @@ fn build() -> &'static [u8; 32] {
         if larp_shader::emit::coherent_views() {
             hash.update(b"LARP_COHERENT_VIEWS=1\0");
         }
+        // `LARP_MESH_COUNTS`'s AMD default (item A7, FAVELA 17/12): nothing where it is off.
+        if let Some(value) = larp_shader::emit::mesh_counts_key() {
+            hash.update(b"LARP_MESH_COUNTS_HOST=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+        // FAVELA pilha (17/12, FILA-GPU 1n): the translator switches on by default, by their
+        // EFFECTIVE value: the raw variables above are the same (unset) whether the default is on
+        // or off, so without these an older cache would serve translations made with them off.
+        hash_effective_defaults(
+            &mut hash,
+            larp_shader::emit::list_word_root(),
+            larp_shader::emit::rq_branch(),
+            larp_shader::emit::native_fp16_programs(),
+        );
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// The translator switches that are on by default (FAVELA pilha, 17/12), as they come out on
+/// this run: `LARP_LIST_WORD_ROOT`, `LARP_RQ_BRANCH` and the per-program FP16 list
+/// (`LARP_NATIVE_FP16_PROGRAMS`, `padrao` when unset). Part of [`build`].
+fn hash_effective_defaults(hash: &mut blake3::Hasher, list_word_root: bool, rq_branch: bool, fp16_programs: &[u64]) {
+    hash.update(b"EFFECTIVE LARP_LIST_WORD_ROOT=");
+    hash.update(&[u8::from(list_word_root), 0]);
+    hash.update(b"EFFECTIVE LARP_RQ_BRANCH=");
+    hash.update(&[u8::from(rq_branch), 0]);
+    hash.update(b"EFFECTIVE LARP_NATIVE_FP16_PROGRAMS=");
+    hash.update(&(fp16_programs.len() as u64).to_le_bytes());
+    for program in fp16_programs {
+        hash.update(&program.to_le_bytes());
+    }
+    hash.update(&[0]);
+}
+
+#[cfg(test)]
+mod effective_default_tests {
+    use super::hash_effective_defaults;
+
+    fn key(list_word_root: bool, rq_branch: bool, fp16: &[u64]) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash_effective_defaults(&mut hash, list_word_root, rq_branch, fp16);
+        *hash.finalize().as_bytes()
+    }
+
+    #[test]
+    fn each_effective_default_changes_the_key() {
+        let on = key(true, true, &[1, 2]);
+        assert_eq!(on, key(true, true, &[1, 2]));
+        assert_ne!(on, key(false, true, &[1, 2]), "LARP_LIST_WORD_ROOT");
+        assert_ne!(on, key(true, false, &[1, 2]), "LARP_RQ_BRANCH");
+        assert_ne!(on, key(true, true, &[]), "LARP_NATIVE_FP16_PROGRAMS off");
+        assert_ne!(on, key(true, true, &[1]), "LARP_NATIVE_FP16_PROGRAMS list");
+    }
+
+    /// The trap of FILA-GPU 1n: with the variables unset, the raw part of the key is the same in
+    /// the old build (switches off by default) and in the pilha (on by default). The effective
+    /// part is what tells them apart: the old key had none, and the old translator's values (off,
+    /// no FP16 list) give another key than the pilha's (on, the vetted list) too.
+    #[test]
+    fn default_on_and_the_old_build_without_the_switch_key_differently() {
+        let raw = |hash: &mut blake3::Hasher| {
+            for name in ["LARP_LIST_WORD_ROOT", "LARP_RQ_BRANCH", "LARP_NATIVE_FP16_PROGRAMS"] {
+                hash.update(name.as_bytes());
+                hash.update(b"=");
+                hash.update(&[0]);
+            }
+        };
+        let mut old = blake3::Hasher::new();
+        raw(&mut old);
+        let old = *old.finalize().as_bytes();
+        let mut pilha = blake3::Hasher::new();
+        raw(&mut pilha);
+        hash_effective_defaults(&mut pilha, true, true, larp_shader::emit::NATIVE_FP16_VETTED);
+        let pilha = *pilha.finalize().as_bytes();
+        assert_ne!(old, pilha);
+        let mut old_values = blake3::Hasher::new();
+        raw(&mut old_values);
+        hash_effective_defaults(&mut old_values, false, false, &[]);
+        assert_ne!(*old_values.finalize().as_bytes(), pilha);
+    }
 }
 
 /// The translation of a console shader container, from the cache when

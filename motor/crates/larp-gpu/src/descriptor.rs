@@ -1365,17 +1365,37 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
+///
+/// `LARP_VODKA_STRIPES` (on by default; ported from skuza-oss/vodka 8a34cee8
+/// and v0.7.7, GPL-3.0, see CREDITOS.md): 4096 stripes indexed by a hash of
+/// the slot (a 64-slot stride made unrelated descriptors 2 KiB apart contend
+/// on the same writer), and a reader that meets a writer spins, yields once
+/// and then parks on the stripe's word (`WaitOnAddress`, woken by the last
+/// writer) instead of sleeping a whole timer tick. Off: the 64 stripes by
+/// slot and the 1 ms sleep, as before.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 4096;
+/// The stripes in use with `LARP_VODKA_STRIPES` off (the first ones).
+const STRIPES_OLD: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+/// Low 16 bits count the writes under way. Bit 16 asks the last writer to
+/// wake parked readers (only set with `LARP_VODKA_STRIPES`). The bits above
+/// count the writes done, in units of [`STRIPE_DONE`].
+const STRIPE_PARKED: u64 = 1 << 16;
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[stripe_index(handle, crate::perf_flags::vodka_stripes())].0
+}
+
+#[inline]
+fn stripe_index(handle: u64, hashed: bool) -> usize {
+    let slot = (handle >> 5) as usize;
+    if hashed { (slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES } else { slot % STRIPES_OLD }
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1384,7 +1404,13 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 impl Drop for Writing {
     fn drop(&mut self) {
         // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        let old = self.0.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+        // The last writer of a stripe a reader parked on wakes it.
+        if old & (STRIPE_PARKED | STRIPE_WRITERS) == (STRIPE_PARKED | 1) {
+            self.0.fetch_and(!STRIPE_PARKED, Ordering::Release);
+            crate::fence::wake_address(self.0.as_ptr().cast());
+        }
     }
 }
 
@@ -1405,6 +1431,9 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    if crate::perf_flags::vodka_stripes() {
+        return read_striped(handle, || read_words::<N>(handle));
+    }
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = 32u32;
@@ -1412,7 +1441,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & STRIPE_WRITERS == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
@@ -1435,6 +1464,70 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             std::hint::spin_loop();
         } else {
             std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+// Ported from skuza-oss/vodka v0.7.7 (GPL-3.0, CREDITOS.md): the
+// writer usually finishes in a handful of instructions. If it was
+// descheduled, boosted threads spinning on its stripe can keep it off the
+// CPU for a whole quantum. Register only against the exact state observed:
+// a change before parking makes the address comparison fail, and the
+// caller's loop validates the record again.
+#[cold]
+fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if expected != observed
+        && stripe.compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    // SAFETY: aligned live u64 values for the duration of the wait.
+    unsafe {
+        crate::fence::wait_on_own_address(stripe.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1);
+    }
+}
+
+/// Spins before one yield, and before parking ([`wait_for_writer`]).
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
+
+/// The retry protocol of [`read_record`] with `LARP_VODKA_STRIPES`, apart
+/// from the load, so tests can drive it with atomics.
+#[inline]
+fn read_striped<const N: usize>(handle: u64, mut read: impl FnMut() -> [u32; N]) -> [u32; N] {
+    use std::sync::atomic::Ordering;
+    let stripe = stripe(handle);
+    #[cfg(feature = "diagnostics")]
+    let mut again = false;
+    let mut spins: u32 = 0;
+    loop {
+        let before = stripe.load(Ordering::Acquire);
+        if before & STRIPE_WRITERS == 0 {
+            let words = read();
+            // Pair with writing's release fence before checking the stripe.
+            std::sync::atomic::fence(Ordering::Acquire);
+            if stripe.load(Ordering::Relaxed) == before {
+                #[cfg(feature = "diagnostics")]
+                if again {
+                    RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return words;
+            }
+        } else if spins >= READ_RECORD_SPINS {
+            wait_for_writer(stripe, before);
+            spins = 0;
+        }
+        spins += 1;
+        #[cfg(feature = "diagnostics")]
+        {
+            again = true;
+        }
+        if spins == READ_RECORD_YIELD {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
         }
     }
 }
@@ -2076,6 +2169,48 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod stripe_tests {
+    use super::*;
+
+    #[test]
+    fn vodka_stripes_spread_power_of_two_strides_and_off_keeps_64() {
+        for stride in [64u64 * 32, 4096 * 32] {
+            let mut seen = vec![false; STRIPES];
+            for i in 0..256u64 {
+                seen[stripe_index(0x1234_0000 + i * stride, true)] = true;
+            }
+            assert!(seen.iter().filter(|&&hit| hit).count() > 200, "stride {stride}");
+        }
+        for i in 0..1000u64 {
+            assert_eq!(stripe_index(i * 32, false), (i as usize) % STRIPES_OLD);
+        }
+    }
+
+    #[test]
+    fn read_striped_waits_out_a_writer_and_wakes_from_park() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        #[repr(align(32))]
+        struct Slot([AtomicU32; 8]);
+        let slot = Slot([const { AtomicU32::new(0) }; 8]);
+        let handle = slot.0.as_ptr() as u64;
+        let guard = writing(handle);
+        for w in &slot.0 {
+            w.store(7, Relaxed);
+        }
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| read_striped::<8>(handle, || std::array::from_fn(|j| slot.0[j].load(Relaxed))));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            for w in &slot.0 {
+                w.store(9, Relaxed);
+            }
+            drop(guard);
+            assert_eq!(reader.join().unwrap(), [9; 8]);
+        });
+        assert_eq!(stripe(handle).load(Relaxed) & (STRIPE_PARKED | STRIPE_WRITERS), 0);
+    }
+}
 
 #[cfg(test)]
 mod tests {

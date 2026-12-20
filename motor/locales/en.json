@@ -655,6 +655,7 @@
     "splash.cpu": "CPU use: {0}%",
     "splash.elapsed": "{0} elapsed",
     "splash.esc_background": "Esc: move to the background",
+    "splash.esc_hold_card": "hold Esc to hide this screen (the game keeps loading)…",
     "splash.esc_hold_show": "hold Esc to see the game…",
     "splash.left_little": "almost ready",
     "splash.left_minutes": "about {0} min {1} s left",

@@ -223,6 +223,10 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// The 64 KiB lines of the heap written directly since the last
+    /// send's cut, one bit a line (LARP_HEAP_DIRECT; [`mark_direct`],
+    /// [`cut_direct`]). Empty for a copy fed through the copy queue.
+    direct_marks: Vec<u64>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -243,6 +247,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     small_spans: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    direct_marks: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -410,6 +415,31 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    // LARP_HEAP_DIRECT: the copy is mapped; its whole range goes up
+    // where it lies, under the feed's lock, and nothing is queued.
+    if let Some(data) = shadow.direct_data() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        // SAFETY: `data` maps the copy's buffer, of `len` on 64 KiB.
+        take(start, data, len as usize);
+        // SAFETY: a store fence behind the fill's writes.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+        feed.direct_marks = vec![u64::MAX; ((len as usize) >> 16).div_ceil(64)];
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // (Before the range: a caller that finds the range finds the bytes.)
+        let _ = FED.set(shadow.clone());
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: one buffer in GPU_UPLOAD memory the CPU maps, fed from title \
+             memory at the title's announcements by writing into it where they lie; nothing compared, nothing fetched \
+             back, no guards (LARP_HEAP_DIRECT)"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -511,6 +541,54 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
     out
 }
 
+/// The fed heap's copy's CPU mapping, where the feed writes directly
+/// (LARP_HEAP_DIRECT): `None` for a copy fed through the copy queue.
+fn direct_data(feed: &Feed) -> Option<*mut u8> {
+    feed.heap.as_ref().and_then(|h| h.shadow.direct_data())
+}
+
+/// Whether a copy of part of `[from, to)` (title addresses) still waits
+/// in the feed: a copy sent later would put its older bytes over a direct
+/// write of the same bytes, so such a range takes the queued path.
+fn pending_over(feed: &Feed, from: usize, to: usize) -> bool {
+    let Some(heap) = &feed.heap else { return true };
+    let (a, b) = ((from - heap.start) as u64, (to - heap.start) as u64);
+    feed.queued.iter().any(|q| q.at < b && a < q.at + q.len)
+        || feed.small_spans.iter().any(|&(at, _, len, _)| at < b && a < at + len as u64)
+}
+
+/// Announcements and bytes the feed wrote directly since the start
+/// (LARP_HEAP_DIRECT).
+static DIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Notes the 64 KiB lines of `[off, off + len)` (offsets in the heap) as
+/// written directly since the last send's cut, and counts the write
+/// ([`DIRECT`]).
+fn mark_direct(feed: &mut Feed, off: usize, len: usize) {
+    if !feed.direct_marks.is_empty() && len > 0 {
+        let first = off >> 16;
+        let last = (off + len - 1) >> 16;
+        for line in first..=last {
+            if let Some(word) = feed.direct_marks.get_mut(line / 64) {
+                *word |= 1u64 << (line % 64);
+            }
+        }
+    }
+    DIRECT[0].fetch_add(1, Ordering::Relaxed);
+    DIRECT[1].fetch_add(len as u64, Ordering::Relaxed);
+}
+
+/// The cut, at a send ([`send`], [`take_for_send`]): the send publishes
+/// what the feed holds, and the direct marks begin again from it. (What
+/// PLANO-0616's P3 calls `cut_locked`: under the feed's lock, which every
+/// send and every announcement takes, so a direct write and a send never
+/// interleave.)
+fn cut_direct(feed: &mut Feed) {
+    for word in &mut feed.direct_marks {
+        *word = 0;
+    }
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -541,6 +619,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // Whether any of it went in directly (LARP_HEAP_DIRECT).
+    let mut direct = false;
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -558,6 +638,24 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
+                // LARP_HEAP_DIRECT: the range goes into the mapped copy
+                // where it lies, unless a copy of part of it still waits
+                // in the feed (a copy sent later would put its older
+                // bytes over these): then it takes the queued path, in
+                // order, as everything else does.
+                if let Some(data) = direct_data(&feed) {
+                    if !pending_over(&feed, a, b) {
+                        // SAFETY: `data` maps the copy's buffer, of the
+                        // heap's size on 64 KiB; `[a, b)` is the heap's.
+                        take(a, unsafe { data.add(a - start) }, b - a);
+                        mark_direct(&mut feed, a - start, b - a);
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                        kept += b - a;
+                        direct = true;
+                        continue;
+                    }
+                }
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -586,6 +684,11 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        if direct {
+            // SAFETY: a store fence behind this announcement's direct
+            // writes, before any submission sent after it can run.
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -1571,6 +1674,14 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    let d = DIRECT.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    if d[1] > 0.0 {
+        tracing::debug!(
+            "the fed graphics heap written directly per frame: {:.1} announcements, {:.2} MB (LARP_HEAP_DIRECT)",
+            d[0],
+            d[1] / 1e6,
+        );
+    }
     lie_line(frames);
 }
 
@@ -1760,6 +1871,14 @@ impl Bridge {
         if !coalesce_wide() || feed.cards_own.is_empty() {
             return None;
         }
+        // With a direct copy (LARP_HEAP_DIRECT): no bridging. A bridged
+        // run's copy covers its gaps' whole span; a direct write inside
+        // the span after the run was staged would be put back by it
+        // (PLANO-0616 P3's reviewers' condition: the direct marks cover
+        // the whole span of every joined copy, or there is no bridge).
+        if direct_data(feed).is_some() {
+            return None;
+        }
         #[cfg(feature = "diagnostics")]
         if check_on() {
             return None;
@@ -1914,6 +2033,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
+        cut_direct(&mut feed);
         let heap = feed.heap.as_ref()?;
         let bridge = if small_spans.len() > 1 { Bridge::of(&feed) } else { None };
         (small_bytes, small_spans, queued, heap.shadow.buffer.clone(), bridge)
@@ -2016,6 +2136,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
+        cut_direct(&mut feed);
         let Some(heap) = &feed.heap else { return };
         let bridge = if small_spans.len() > 1 { Bridge::of(&feed) } else { None };
         (small_bytes, small_spans, queued, heap.shadow.buffer.clone(), bridge)

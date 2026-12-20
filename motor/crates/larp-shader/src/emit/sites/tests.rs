@@ -1239,6 +1239,50 @@ mod wave64 {
     /// The same of the `lean` sites ([`LEAN`], `ray_query`'s form), captured likewise.
     const TODAY_LEAN_PLUS_ZERO: (usize, &str) = (3728, "df5cd9fe8fa9e41878a785cd9ab0091ce6be19eeda3cb07f978bbb1fb8d740c5");
     const TODAY_LEAN_REGISTER: (usize, &str) = (3784, "0edb9dd3ba29d929a18f56c7ca9d0267f62034fcb20d81e9bb2a23d9d7ea7841");
+    /// The same DXIL with the list word read as a root constant (`LARP_LIST_WORD_ROOT`, on by default
+    /// since the FAVELA pilha, 17/12): captured 17/12 12:30 (kelvaroq, wt\kel-pilha: pilha 28800bf + the test models) with the root constant on.
+    const TODAY_T2_PLUS_ZERO: (usize, &str) = (3824, "a12214bb64882517e5d9604b9f0394075a8f037efcd96765c23f61f3d3eb2cba");
+    const TODAY_T2_REGISTER: (usize, &str) = (3880, "1721642a52868cf3483ded9c97e877d1e1861da9c1f9f0785b34975a366c2c1b");
+    const TODAY_T2_LEAN_PLUS_ZERO: (usize, &str) = (3560, "4348c0adae7bd479c1b3f3da92ff7eba29ad305c083c60359dd8730cc141e6fc");
+    const TODAY_T2_LEAN_REGISTER: (usize, &str) = (3616, "25736270449383d8165b5f2cab9ef0579cbe57e09dfdd376caa87073c1185862");
+
+    /// The pinned DXIL of the sites as the list word root constant leaves them: (+0, register, lean +0,
+    /// lean register).
+    fn today_set(t2: bool) -> [(usize, &'static str); 4] {
+        if t2 {
+            [TODAY_T2_PLUS_ZERO, TODAY_T2_REGISTER, TODAY_T2_LEAN_PLUS_ZERO, TODAY_T2_LEAN_REGISTER]
+        } else {
+            [TODAY_PLUS_ZERO, TODAY_REGISTER, TODAY_LEAN_PLUS_ZERO, TODAY_LEAN_REGISTER]
+        }
+    }
+
+    /// Holds the list word root constant on or off on this thread ([`crate::emit::lower`]'s
+    /// `TEST_LIST_WORD_ROOT`) and gives back the previous choice when dropped.
+    struct ListWordRootOn(Option<bool>);
+    impl ListWordRootOn {
+        fn new(on: bool) -> Self {
+            Self(crate::emit::lower::TEST_LIST_WORD_ROOT.with(|c| c.replace(Some(on))))
+        }
+    }
+    impl Drop for ListWordRootOn {
+        fn drop(&mut self) {
+            crate::emit::lower::TEST_LIST_WORD_ROOT.with(|c| c.set(self.0));
+        }
+    }
+
+    /// Holds `LARP_RQ_BRANCH` off on this thread (the pinned DXIL was taken without it; it is on by
+    /// default in the FAVELA pilha) and gives back the previous choice when dropped.
+    struct RqBranchOff(Option<bool>);
+    impl RqBranchOff {
+        fn new() -> Self {
+            Self(crate::emit::lower::TEST_RQ_BRANCH.with(|c| c.replace(Some(false))))
+        }
+    }
+    impl Drop for RqBranchOff {
+        fn drop(&mut self) {
+            crate::emit::lower::TEST_RQ_BRANCH.with(|c| c.set(self.0));
+        }
+    }
 
     fn length_and_hash(d: &[u8]) -> (usize, String) {
         (d.len(), blake3::hash(d).to_hex().to_string())
@@ -1254,6 +1298,7 @@ mod wave64 {
     #[test]
     fn tmin_clamp_leaves_today_s_dxil_with_the_switch_off() {
         let _on = OnHost32::new();
+        let _rq = RqBranchOff::new();
         let mut validator =
             crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()).ok();
         println!("validator: {}", if validator.is_some() { "dxil.dll" } else { "none" });
@@ -1264,13 +1309,18 @@ mod wave64 {
         };
         let today = |(n, h): (usize, &str)| (n, h.to_string());
         let register = Tmin::Reg { reg: TMIN, test: 0 };
-        for wave64 in [false, true] {
-            let at = |what: &str| format!("{what}, wave64 {wave64}");
+        for (t2, wave64) in [(false, false), (false, true), (true, false), (true, true)] {
+            let _t2 = ListWordRootOn::new(t2);
+            let [t_plus_zero, t_register, t_lean_plus_zero, t_lean_register] = today_set(t2);
+            let at = |what: &str| format!("{what}, wave64 {wave64}, list word root {t2}");
             let off = TminClampOn::new(false);
             let plus_zero = tmin_dxil(Tmin::Const(0.0), wave64, 0, false);
-            assert_eq!(length_and_hash(&plus_zero), today(TODAY_PLUS_ZERO), "{}", at("+0, off"));
             let reg_off = tmin_dxil(register, wave64, 0, false);
-            assert_eq!(length_and_hash(&reg_off), today(TODAY_REGISTER), "{}", at("a register, off"));
+            // (every pinned value at once, to capture them again in one run)
+            println!("{}: +0 {:?}, register {:?}, lean +0 {:?}, lean register {:?}", at("today"), length_and_hash(&plus_zero), length_and_hash(&reg_off),
+                length_and_hash(&tmin_dxil(Tmin::Const(0.0), wave64, 0, true)), length_and_hash(&tmin_dxil(register, wave64, 0, true)));
+            assert_eq!(length_and_hash(&plus_zero), today(t_plus_zero), "{}", at("+0, off"));
+            assert_eq!(length_and_hash(&reg_off), today(t_register), "{}", at("a register, off"));
             for (f, pad) in [(-0.0f32, 20), (-1.0, 24), (f32::NEG_INFINITY, 32)] {
                 let d = tmin_dxil(Tmin::Const(f), wave64, pad, false);
                 assert_eq!(d, plus_zero, "{}", at(&format!("{f}, off: traced as +0")));
@@ -1280,10 +1330,10 @@ mod wave64 {
             validate(&nan, &at("NaN"));
             // The query without `Committed` (`ray_query`), the same t mins.
             let lean_zero = tmin_dxil(Tmin::Const(0.0), wave64, 0, true);
-            assert_eq!(length_and_hash(&lean_zero), today(TODAY_LEAN_PLUS_ZERO), "{}", at("lean +0, off"));
+            assert_eq!(length_and_hash(&lean_zero), today(t_lean_plus_zero), "{}", at("lean +0, off"));
             assert_ne!(lean_zero, plus_zero, "{}", at("lean +0: another form"));
             let lean_reg_off = tmin_dxil(register, wave64, 0, true);
-            assert_eq!(length_and_hash(&lean_reg_off), today(TODAY_LEAN_REGISTER), "{}", at("lean register, off"));
+            assert_eq!(length_and_hash(&lean_reg_off), today(t_lean_register), "{}", at("lean register, off"));
             for (f, pad) in [(-0.0f32, 20), (-1.0, 24), (f32::NEG_INFINITY, 32)] {
                 let d = tmin_dxil(Tmin::Const(f), wave64, pad, true);
                 assert_eq!(d, lean_zero, "{}", at(&format!("lean {f}, off: traced as +0")));
@@ -1318,6 +1368,41 @@ mod wave64 {
 
     /// Each variant's words decode as written: the node test at E, EXEC back at X, the view
     /// load, and the 64-bit forms in the wave64 program only.
+    /// `LARP_RQ_BRANCH` (`rayquery.rs`, frente Kelvaroq 16/12): off, the committed query and the
+    /// `lean` one translate to the pinned DXIL of the test above; on, the committed one changes (its
+    /// state read in a branch of its own) and both validate where `dxil.dll` is.
+    #[test]
+    fn rq_branch_leaves_today_s_dxil_off_and_validates_on() {
+        let _on = OnHost32::new();
+        let _clamp = TminClampOn::new(false);
+        let mut validator =
+            crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()).ok();
+        let today = |(n, h): (usize, &str)| (n, h.to_string());
+        for (t2, wave64) in [(false, false), (false, true), (true, false), (true, true)] {
+            let _t2 = ListWordRootOn::new(t2);
+            let [t_plus_zero, _, t_lean_plus_zero, _] = today_set(t2);
+            let at = |what: &str| format!("{what}, wave64 {wave64}, list word root {t2}");
+            let prev = crate::emit::lower::TEST_RQ_BRANCH.with(|c| c.replace(Some(false)));
+            let full_off = tmin_dxil(Tmin::Const(0.0), wave64, 0, false);
+            let lean_off = tmin_dxil(Tmin::Const(0.0), wave64, 0, true);
+            crate::emit::lower::TEST_RQ_BRANCH.with(|c| c.set(Some(true)));
+            let full_on = tmin_dxil(Tmin::Const(0.0), wave64, 0, false);
+            let lean_on = tmin_dxil(Tmin::Const(0.0), wave64, 0, true);
+            crate::emit::lower::TEST_RQ_BRANCH.with(|c| c.set(prev));
+            assert_eq!(length_and_hash(&full_off), today(t_plus_zero), "{}", at("committed, off"));
+            assert_eq!(length_and_hash(&lean_off), today(t_lean_plus_zero), "{}", at("lean, off"));
+            assert_ne!(full_on, full_off, "{}", at("committed, on: the reads in a branch"));
+            // (the lean query reads only the committed t, and only where its site needs it)
+            println!("{}: lean changed {}", at("rq_branch"), lean_on != lean_off);
+            println!("{}: committed {} -> {} bytes, lean {} -> {} bytes", at("rq_branch"), full_off.len(), full_on.len(), lean_off.len(), lean_on.len());
+            if let Some(v) = validator.as_mut() {
+                for (d, what) in [(&full_on, "committed, on"), (&lean_on, "lean, on")] {
+                    v.validate(&mut d.to_vec()).unwrap_or_else(|e| panic!("{}: not valid: {e}", at(what)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn wave64_words_are_the_site() {
         for v in VARIANTS {
@@ -1753,6 +1838,9 @@ mod wave64 {
             (RootType::Other(k), 1) if (k == crate::emit::USER_VIEW_ADDRESS || k == crate::emit::USER_VIEW_ADDRESS + 1) && u.dword == 16 => {
                 Ok(0)
             }
+            // (a list word read as a root constant, `LARP_LIST_WORD_ROOT`: `card::dispatch_in` gives the
+            // word its table's list holds, entry dword / 8, as `larp-gpu` `draw.rs` does; 0 here)
+            (RootType::Other(k), _) if k == crate::emit::USER_LIST_WORD => Ok(0),
             other => Err(format!("unexpected user data {other:?} (dword {})", u.dword)),
         }
     }
@@ -2210,7 +2298,13 @@ mod wave64 {
                 }
                 let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
                 for u in &shader.user_data {
-                    ud[u.index as usize] = (place.user)(u)?;
+                    // (a list word: the one the table's list above holds for entry dword / 8, as the host gives)
+                    ud[u.index as usize] = if u.root == crate::native::RootType::Other(crate::emit::USER_LIST_WORD) {
+                        (place.user)(u)?;
+                        list_words.get((u.dword / 8) as usize).copied().unwrap_or(0)
+                    } else {
+                        (place.user)(u)?
+                    };
                 }
                 list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
                 list.Dispatch(groups, 1, 1);

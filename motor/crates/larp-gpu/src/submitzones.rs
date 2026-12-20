@@ -168,6 +168,82 @@ fn stages_text(frames: f64, us: &[u64; STAGES], submissions: u64) -> String {
     )
 }
 
+/// FAVELA (16/12, frente Kelvaroq): a host queue call ([`queue_call!`]) of the layer's own.
+#[derive(Clone, Copy)]
+pub(crate) enum QueueCall {
+    /// `ExecuteCommandLists`.
+    Execute,
+    /// `ID3D12CommandQueue::Signal`.
+    Signal,
+    /// `ID3D12CommandQueue::Wait`.
+    Wait,
+    /// `UpdateTileMappings`.
+    Tiles,
+}
+
+const QUEUE_CALLS: usize = QueueCall::Tiles as usize + 1;
+const QUEUE_CALL_NAMES: [&str; QUEUE_CALLS] = ["execute", "signal", "wait", "tiles"];
+static QUEUE_US: [AtomicU64; QUEUE_CALLS] = [const { AtomicU64::new(0) }; QUEUE_CALLS];
+static QUEUE_COUNT: [AtomicU64; QUEUE_CALLS] = [const { AtomicU64::new(0) }; QUEUE_CALLS];
+
+/// With [`stages_timed`], the start of a host queue call ([`queue_call!`]); `None` otherwise
+/// (no clock read: the call is made as it is).
+#[inline]
+pub(crate) fn queue_start() -> Option<Instant> {
+    stages_timed().then(Instant::now)
+}
+
+/// The end of a host queue call [`queue_start`] began: its time and count, on whatever thread
+/// made it (the title's, the relay's, the landing's), go to the queue calls' sums.
+#[inline]
+pub(crate) fn queue_end(kind: QueueCall, start: Option<Instant>) {
+    if let Some(start) = start {
+        QUEUE_US[kind as usize].fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+        QUEUE_COUNT[kind as usize].fetch_add(1, Relaxed);
+    }
+}
+
+/// The queue calls' times since the last call, per frame of `frames` (ms), as a line; empty
+/// unless [`stages_timed`]. What a thread of queue calls (Kelvaroq's `kelvaroq-card-calls`)
+/// could take off the threads that make them: the ceiling of
+/// `muse/relatorios/kelvaroq-thread-envio-desenho-2026-12-16.md`.
+pub(crate) fn queue_calls_line(frames: f64) -> String {
+    if !stages_timed() {
+        return String::new();
+    }
+    let us: [u64; QUEUE_CALLS] = std::array::from_fn(|i| QUEUE_US[i].swap(0, Relaxed));
+    let count: [u64; QUEUE_CALLS] = std::array::from_fn(|i| QUEUE_COUNT[i].swap(0, Relaxed));
+    queue_calls_text(frames, &us, &count)
+}
+
+fn queue_calls_text(frames: f64, us: &[u64; QUEUE_CALLS], count: &[u64; QUEUE_CALLS]) -> String {
+    let frames = frames.max(1.0);
+    let total: u64 = us.iter().sum();
+    let parts: Vec<String> = QUEUE_CALL_NAMES
+        .iter()
+        .zip(us.iter().zip(count))
+        .map(|(name, (&us, &n))| format!("{name} {:.2} ({:.1} calls)", us as f64 / 1e3 / frames, n as f64 / frames))
+        .collect();
+    format!(
+        "host queue calls per frame, ms (LARP_SUBMIT_STAGES): {:.2} in all; {}",
+        total as f64 / 1e3 / frames,
+        parts.join(", ")
+    )
+}
+
+/// `$call`, a host queue call of the layer's own ([`QueueCall`]), evaluated where it is and once,
+/// as written (a `?` inside it returns as before); with `LARP_SUBMIT_STAGES=1` its time is added
+/// to [`queue_calls_line`]. Nothing else changes: the calls keep their order and their threads.
+macro_rules! queue_call {
+    ($kind:ident, $call:expr) => {{
+        let start = $crate::submitzones::queue_start();
+        let out = $call;
+        $crate::submitzones::queue_end($crate::submitzones::QueueCall::$kind, start);
+        out
+    }};
+}
+pub(crate) use queue_call;
+
 fn of(place: Place) -> Zone {
     use larp_tracy::location as at;
     if !larp_tracy::connected() {
@@ -310,6 +386,33 @@ mod tests {
         assert!(line.contains("small_send (signal_copies, sparse, inline copies) 3.00"), "{line}");
         assert!(line.contains("begin (make_waiting, order, object_send) 0.75"), "{line}");
         assert!(line.contains("lock 0.00"), "{line}");
+    }
+
+    #[test]
+    fn a_queue_call_is_evaluated_once_in_place_and_its_value_kept() {
+        // (`queue_call!` adds a clock around the expression and nothing else: the order of
+        // what it wraps and what comes after is as written, whether or not it times.)
+        let mut order = Vec::new();
+        order.push(1);
+        let got = crate::submitzones::queue_call!(Execute, {
+            order.push(2);
+            7
+        });
+        order.push(3);
+        assert_eq!((got, order), (7, vec![1, 2, 3]));
+        fn early() -> Result<u32, ()> {
+            let v: u32 = crate::submitzones::queue_call!(Signal, Err::<u32, ()>(())?);
+            Ok(v)
+        }
+        assert_eq!(early(), Err(()));
+    }
+
+    #[test]
+    fn the_queue_calls_line_says_each_kind_per_frame() {
+        let line = queue_calls_text(4.0, &[8_000, 400, 0, 1_600], &[40, 8, 0, 4]);
+        assert!(line.contains("2.50 in all"), "{line}");
+        assert!(line.contains("execute 2.00 (10.0 calls)"), "{line}");
+        assert!(line.contains("tiles 0.40 (1.0 calls)"), "{line}");
     }
 
     #[test]

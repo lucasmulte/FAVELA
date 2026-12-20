@@ -105,10 +105,36 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` on, in
 /// the switch words of `larp_core::switch`: `set LARP_CARD_TIMES=0 && ...`
 /// stores `"0 "`, which is off).
+/// FAVELA (16/12, D2 plano B): also on with `LARP_CARD_TIMES_LITE`
+/// ([`lite`]), the same sums with the marks by pass only.
 pub fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES") || lite())
 }
+
+/// FAVELA (16/12, D2 plano B), measurement only (`LARP_CARD_TIMES_LITE=1`;
+/// off unless set, and nothing with `LARP_CARD_TIMES` on, which keeps its
+/// marks by pipeline): the sums of [`times`] with a mark only where the
+/// pass or phase changes: a list's start, draws into another set of
+/// targets, dispatches after other work ([`DISPATCHES`], not by program),
+/// work of the layer's own (upscaler, frame generation, the other
+/// layers), the title's next render phase. No mark where only the
+/// pipeline changes: far fewer timestamps, so a cost that does not hide
+/// what it measures (the time between lists above all).
+pub fn lite() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_CARD_TIMES_LITE") && !larp_core::switch::on("LARP_CARD_TIMES");
+        if on {
+            tracing::info!(target: "larp_gpu::host", "LARP_CARD_TIMES_LITE=1: the card's time summed by pass, no mark by pipeline (measurement only)");
+        }
+        on
+    })
+}
+
+/// The name dispatches are marked by with [`lite`]: one mark for a run of
+/// dispatches, whatever their programs.
+pub(crate) const DISPATCHES: &str = "dispatches";
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
@@ -119,13 +145,13 @@ fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() && !lite()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if draws_by_pipeline() { 4095 } else if times() { 1023 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -395,6 +421,21 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name());
+    }
+}
+
+/// [`mark`] before a dispatch with pipeline `p`: by its program, or with
+/// [`lite`] one mark for a run of dispatches ([`DISPATCHES`]). Off, the
+/// one check [`mark`] makes.
+#[inline(always)]
+pub(crate) fn dispatch(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
+    if !on() {
+        return;
+    }
+    if lite() {
+        own(list, DISPATCHES);
+    } else {
+        mark(list, p.pso.as_raw() as u64, || pipeline(p));
     }
 }
 
@@ -1378,7 +1419,9 @@ pub(crate) fn report() {
         // alternative views of the same spans to the top 40 display.
         let mut classes = [0u64; 7];
         for (name, s) in &sums {
-            let category = if name.starts_with(DRAWS) || name == "draws" {
+            // (With `LARP_CARD_TIMES_LITE` draws are named by their
+            // targets, "draws 3840x2160, 1 target"; `DRAWS` covers both.)
+            let category = if name.starts_with("draws") {
                 0
             } else if name.starts_with("compute ") || name == "dispatches" || name.contains(" [compute ") {
                 1

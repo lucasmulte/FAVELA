@@ -552,7 +552,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
-            queue.UpdateTileMappings(
+            crate::submitzones::queue_call!(Tiles, queue.UpdateTileMappings(
                 &group[0].resource,
                 n,
                 Some(coords.as_ptr()),
@@ -563,7 +563,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 Some(offsets.as_ptr()),
                 Some(counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
-            );
+            ));
         }
     }
 }

@@ -45,7 +45,8 @@ impl Vendor {
     /// The vendor of the host device's adapter, once it is made ([`crate::host::host_if_made`]:
     /// never makes it); [`Vendor::Other`] before or without one.
     pub(crate) fn of_host() -> Vendor {
-        crate::host::host_if_made().and_then(|h| h.vendor()).map_or(Vendor::Other, Vendor::of)
+        // (posed by `LARP_VENDOR_AS`, `crate::vendor_profile`: the rules' vendor)
+        crate::host::host_if_made().and_then(|h| h.rule_vendor()).map_or(Vendor::Other, Vendor::of)
     }
 
     /// [`Vendor::of_host`], making the host device first if it is not made yet (outside tests,
@@ -55,7 +56,7 @@ impl Vendor {
         if cfg!(test) {
             return Vendor::of_host();
         }
-        crate::host::host().and_then(|h| h.vendor()).map_or(Vendor::Other, Vendor::of)
+        crate::host::host().and_then(|h| h.rule_vendor()).map_or(Vendor::Other, Vendor::of)
     }
 
     /// The name for the log.

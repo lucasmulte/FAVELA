@@ -715,6 +715,97 @@ static SITES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
+/// Microseconds those questions took (diagnostics): one about a large
+/// region can take milliseconds, as Windows walks its pages for the size.
+#[cfg(windows)]
+static QUERY_US: AtomicU64 = AtomicU64::new(0);
+/// Regions found in [`SHARED`] instead of asking Windows (diagnostics).
+#[cfg(windows)]
+static SHARED_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a writable region Windows named stays known to every thread
+/// (`LARP_CLZERO_SHARED_REGIONS`): about what a thread's own
+/// [`REGION_USES`] last at the rate the title's loops fault.
+#[cfg(windows)]
+const SHARED_LIFE: std::time::Duration = std::time::Duration::from_millis(750);
+/// The regions [`SHARED`] holds.
+#[cfg(windows)]
+const SHARED_SLOTS: usize = 16;
+
+/// A writable region Windows named, and when.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct SharedRegion {
+    start: u64,
+    end: u64,
+    at: Option<std::time::Instant>,
+}
+
+/// With `LARP_CLZERO_SHARED_REGIONS=1`: the writable regions any thread
+/// asked Windows about in the last [`SHARED_LIFE`], so that another thread
+/// (whose own slots are per thread) does not ask again; the next slot to
+/// take. Fixed size: no allocation in the exception handler.
+#[cfg(windows)]
+static SHARED: std::sync::Mutex<([SharedRegion; SHARED_SLOTS], usize)> = std::sync::Mutex::new((
+    [SharedRegion {
+        start: 0,
+        end: 0,
+        at: None,
+    }; SHARED_SLOTS],
+    0,
+));
+/// Whether [`SHARED`] is used: decided at the title's load
+/// ([`shared_regions_on`]), read without initialising in the handler.
+#[cfg(windows)]
+static SHARED_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Decides once whether writable regions are shared among threads
+/// (`LARP_CLZERO_SHARED_REGIONS`: ON by default since the FAVELA final build, fc4 measured -1.08 ms
+/// with frame 512 bit for bit; `0`/`off`/`false`/`no` turns it off), with a proof line.
+#[cfg(windows)]
+fn shared_regions_on() -> bool {
+    *SHARED_ON.get_or_init(|| {
+        let on = !env_off("LARP_CLZERO_SHARED_REGIONS");
+        tracing::info!(
+            on,
+            life_ms = SHARED_LIFE.as_millis() as u64,
+            "console instructions: writable regions Windows named are shared among threads (LARP_CLZERO_SHARED_REGIONS)"
+        );
+        on
+    })
+}
+
+/// The end of a region in [`SHARED`] that holds `at`, named less than
+/// [`SHARED_LIFE`] ago.
+#[cfg(windows)]
+fn shared_find(at: u64) -> Option<(u64, u64)> {
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    shared.0.iter().find_map(|r| {
+        let fresh = r.at.is_some_and(|t| now.saturating_duration_since(t) < SHARED_LIFE);
+        (fresh && r.start <= at && at < r.end).then_some((r.start, r.end))
+    })
+}
+
+/// Puts a region Windows just named in [`SHARED`].
+#[cfg(windows)]
+fn shared_put(start: u64, end: u64) {
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let (slots, next) = &mut *shared;
+    let i = slots
+        .iter()
+        .position(|r| r.start == start || r.at.is_none_or(|t| now.saturating_duration_since(t) >= SHARED_LIFE))
+        .unwrap_or(*next % SHARED_SLOTS);
+    if let Some(slot) = slots.get_mut(i) {
+        *slot = SharedRegion {
+            start,
+            end,
+            at: Some(now),
+        };
+    }
+    *next = (i + 1) % SHARED_SLOTS;
+}
 /// Bytes the zeroing loops zeroed (diagnostics).
 #[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
@@ -1155,11 +1246,14 @@ fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
 #[cfg(windows)]
 fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     QUERIES.fetch_add(1, Relaxed);
+    let asked = std::time::Instant::now();
     // SAFETY: the structure is plain data, which VirtualQuery fills.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
     // SAFETY: asks about an address, any address, into a local.
-    (unsafe { VirtualQuery(at as *const _, &mut info, size) } != 0).then_some(info)
+    let answered = unsafe { VirtualQuery(at as *const _, &mut info, size) } != 0;
+    QUERY_US.fetch_add(asked.elapsed().as_micros() as u64, Relaxed);
+    answered.then_some(info)
 }
 
 /// The end of the writable region that holds `at`, or None if `at` may not
@@ -1177,14 +1271,27 @@ fn writable_end(at: u64) -> Option<u64> {
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
-    let info = query(at)?;
-    let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
-    if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
-    {
-        return None;
-    }
-    let start = info.BaseAddress as u64;
-    let end = start.saturating_add(info.RegionSize as u64);
+    let shared = SHARED_ON.get().copied().unwrap_or(false);
+    let known = if shared { shared_find(at) } else { None };
+    let (start, end) = match known {
+        Some(region) => {
+            SHARED_HITS.fetch_add(1, Relaxed);
+            region
+        }
+        None => {
+            let info = query(at)?;
+            let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
+            if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE) {
+                return None;
+            }
+            let start = info.BaseAddress as u64;
+            let end = start.saturating_add(info.RegionSize as u64);
+            if shared {
+                shared_put(start, end);
+            }
+            (start, end)
+        }
+    };
     let _ = REGIONS.try_with(|r| {
         let mut regions = r.get();
         regions.remember(start, end);
@@ -1818,6 +1925,17 @@ fn host_has_clzero() -> bool {
     __cpuid(0x8000_0000).eax >= 0x8000_0008 && __cpuid(0x8000_0008).ebx & 1 != 0
 }
 
+/// Whether the environment variable says 0, off, false or no (a switch on by default).
+#[cfg(windows)]
+fn env_off(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
 /// Whether the environment variable says 1, on, true or yes.
 #[cfg(windows)]
 fn env_on(name: &str) -> bool {
@@ -1888,6 +2006,7 @@ fn start_stats_reporter() {
             .spawn(|| {
                 let mut then = std::time::Instant::now();
                 let mut last = (0u64, 0u64, 0u64);
+                let mut last_query = (0u64, 0u64);
                 let mut last_kinds = [0u64; KINDS.len()];
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(5));
@@ -1907,9 +2026,12 @@ fn start_stats_reporter() {
                         emulated,
                         emulated_per_s = format_args!("{:.0}", rate(emulated, last.1)),
                         memory_queries_per_s = format_args!("{:.0}", rate(queries, last.2)),
+                        memory_query_ms_per_s = format_args!("{:.1}", rate(QUERY_US.load(Relaxed), last_query.0) / 1e3),
+                        shared_region_hits_per_s = format_args!("{:.0}", rate(SHARED_HITS.load(Relaxed), last_query.1)),
                         veh_zeroed_mib = ZEROED.load(Relaxed) >> 20,
                         "clzero stats"
                     );
+                    last_query = (QUERY_US.load(Relaxed), SHARED_HITS.load(Relaxed));
                     let kinds: [u64; KINDS.len()] = std::array::from_fn(|i| BY_KIND[i].load(Relaxed));
                     let per_s = |i: usize| format!("{:.0}", rate(kinds[i], last_kinds[i]));
                     tracing::info!(
@@ -1979,6 +2101,7 @@ unsafe fn emit_thunks(block: *mut u8, slots: ThunkSlots, stats: bool) -> anyhow:
 /// `base` is the mapped image `info` describes, and no title code has run.
 #[cfg(windows)]
 pub(crate) unsafe fn patch_clzero_loops(base: usize, info: &larp_pe::ImageInfo) -> usize {
+    shared_regions_on();
     start_stats_reporter();
     if !env_on("LARP_PATCH_CLZERO") {
         return 0;

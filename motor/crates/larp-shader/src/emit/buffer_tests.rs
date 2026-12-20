@@ -612,6 +612,9 @@ pub(super) mod gpu {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        // (a list word read as a root constant, `LARP_LIST_WORD_ROOT`: the word the
+                        // table's list holds; here the list is the zero buffer, so 0, as the host gives)
+                        (RootType::Other(crate::emit::USER_LIST_WORD), _) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }

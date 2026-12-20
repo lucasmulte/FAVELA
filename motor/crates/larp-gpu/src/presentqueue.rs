@@ -127,7 +127,7 @@ impl PresentQueue {
         if sent[0] != 0 {
             // SAFETY: a queue and a fence of ours, at a value signalled on
             // this queue.
-            if let Err(e) = unsafe { graphics.Wait(&self.after, sent[0]) } {
+            if let Err(e) = unsafe { crate::submitzones::queue_call!(Wait, graphics.Wait(&self.after, sent[0])) } {
                 tracing::warn!(error = %e, "present queue: the graphics queue could not be told to wait for it");
             }
         }
@@ -139,7 +139,7 @@ impl PresentQueue {
         let mut sent = self.sent();
         sent[1] += 1;
         // SAFETY: our queues and fence.
-        let ordered = unsafe { graphics.Signal(&self.graphics, sent[1]).and_then(|()| self.queue.Wait(&self.graphics, sent[1])) };
+        let ordered = unsafe { crate::submitzones::queue_call!(Signal, graphics.Signal(&self.graphics, sent[1])).and_then(|()| crate::submitzones::queue_call!(Wait, self.queue.Wait(&self.graphics, sent[1]))) };
         if let Err(e) = ordered {
             tracing::warn!(error = %e, "present queue: it could not be told to wait for the graphics queue");
         }
@@ -150,7 +150,7 @@ impl PresentQueue {
         let mut sent = self.sent();
         sent[0] += 1;
         // SAFETY: our queue and fence.
-        if let Err(e) = unsafe { self.queue.Signal(&self.after, sent[0]) } {
+        if let Err(e) = unsafe { crate::submitzones::queue_call!(Signal, self.queue.Signal(&self.after, sent[0])) } {
             tracing::warn!(error = %e, "present queue: no signal after a present");
         }
     }
@@ -172,10 +172,10 @@ impl PresentQueue {
             if let Some((other, at)) = behind
                 && at != 0
             {
-                self.queue.Wait(other, at)?;
+                crate::submitzones::queue_call!(Wait, self.queue.Wait(other, at))?;
             }
-            self.queue.ExecuteCommandLists(&[Some(list.clone())]);
-            self.queue.Signal(fence, value)
+            crate::submitzones::queue_call!(Execute, self.queue.ExecuteCommandLists(&[Some(list.clone())]));
+            crate::submitzones::queue_call!(Signal, self.queue.Signal(fence, value))
         }
     }
 
@@ -185,7 +185,7 @@ impl PresentQueue {
             let mut sent = self.sent();
             sent[0] += 1;
             // SAFETY: our queue and fence.
-            if unsafe { self.queue.Signal(&self.after, sent[0]) }.is_err() {
+            if unsafe { crate::submitzones::queue_call!(Signal, self.queue.Signal(&self.after, sent[0])) }.is_err() {
                 return;
             }
             sent[0]

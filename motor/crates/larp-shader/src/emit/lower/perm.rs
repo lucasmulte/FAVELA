@@ -610,6 +610,8 @@ mod tests {
                             (RootType::Constants, 0) => case[u.dword as usize],
                             (RootType::Table, _) => 0,
                             (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                            // (a list word read as a root constant: the zero buffer's word, 0, as the host gives)
+                            (RootType::Other(crate::emit::USER_LIST_WORD), _) => 0,
                             other => return Err(format!("unexpected user data {other:?}")),
                         };
                     }

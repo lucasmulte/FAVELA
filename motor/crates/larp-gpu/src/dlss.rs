@@ -66,11 +66,18 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::ngxfiles::{RECOMMENDED, nvidia_default_for, preset_name};
 use crate::object::This;
+
+/// FAVELA (16/12): the bilinear pass a frame NGX could not evaluate writes
+/// in place of nothing ([`recover`], `LARP_DLSS_RECOVERY`).
+mod recovery;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -1305,6 +1312,10 @@ struct Context {
     /// apart from Super Resolution's: none until `LARP_DLSS5` asks
     /// for its evaluation and a frame has been upscaled.
     nr: Mutex<Option<Arc<Feature>>>,
+    /// FAVELA (16/12): a frame NGX could not evaluate (or whose feature
+    /// could not be made) was recovered ([`recover`]): the next evaluation
+    /// drops the history. Set at the failure, taken at the next dispatch.
+    restart: AtomicBool,
 }
 
 /// FAVELA: what a Ray Reconstruction feature is asked for.
@@ -1602,6 +1613,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr: Mutex::new(RrSlot::default()),
         rr_made: AtomicBool::new(false),
         nr: Mutex::new(None),
+        restart: AtomicBool::new(false),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1742,6 +1754,317 @@ fn once_failed(what: &str, result: u32) {
             "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
         );
     }
+}
+
+// FAVELA (16/12): two corrections of fidelity ported from Kelvaroq
+// 0.3.1-test.46, the Kelvaroq contributors, GPL-3.0-or-later
+// (`presentation/upscale/recovery.rs` and `recovery/`, `dlss/mask.rs`):
+// a frame NGX could not evaluate writes the native colour upscaled by
+// bilinear and the next one drops the history ([`recover`],
+// `LARP_DLSS_RECOVERY`); the title's reactive mask reaches NGX only where
+// NGX can read it ([`checked_mask`], `LARP_DLSS_MASK_CHECK`).
+
+/// Since the start: failed frames written by the bilinear pass, reactive
+/// masks not given to NGX, masks taken out of unordered access for NGX.
+static RECOVERED: AtomicU64 = AtomicU64::new(0);
+static MASK_REFUSED: AtomicU64 = AtomicU64::new(0);
+static MASK_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// A switch on by default: off for `0`, `off`, `false` or `no` (any case,
+/// about spaces); on for anything else, and where the variable is not set.
+fn switch_on(value: Option<&str>) -> bool {
+    // (off by default until the image proof; on for `1`, `on`, `true`, `yes`: owner's rule, 16/12)
+    value.map(str::trim).is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on)))
+}
+
+/// `LARP_DLSS_RECOVERY`: a failed frame recovered ([`recover`]); off by
+/// default until its image proof. Read once.
+fn recovery_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_DLSS_RECOVERY").ok().as_deref()))
+}
+
+/// `LARP_DLSS_MASK_CHECK`: the title's reactive mask checked before NGX
+/// reads it ([`checked_mask`]); off by default until its image proof. Read once.
+fn mask_check_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_DLSS_MASK_CHECK").ok().as_deref()))
+}
+
+/// A frame NGX could not evaluate, or whose feature could not be made
+/// (`cause`): with `LARP_DLSS_RECOVERY` on, the next evaluation drops the
+/// history ([`Context::restart`]), and the native colour of `e`, upscaled
+/// by bilinear to `upscale`, is written into the output in its place
+/// (`recovery`; given up for the run at its first failure, which leaves
+/// the output as it was). Kelvaroq's `Recovery::dispatch` and `native`.
+fn recover(
+    ctx: &Context,
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    e: &Evaluated,
+    upscale: [u32; 2],
+    cause: &'static str,
+) {
+    if !recovery_on() {
+        return;
+    }
+    ctx.restart.store(true, Relaxed);
+    if !recovery::record(list, state, e.color, e.out, e.render, upscale) {
+        return;
+    }
+    RECOVERED.fetch_add(1, Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            cause,
+            render = format_args!("{}x{}", e.render[0], e.render[1]),
+            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+            "DLSS: evaluation failed; the native colour, upscaled by bilinear, written in its place, and the next \
+             frame resets (LARP_DLSS_RECOVERY)"
+        );
+    }
+}
+
+/// Why the title's reactive mask is not given to NGX ([`mask_fits`],
+/// [`mask_access`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskRefusal {
+    /// Smaller than the render size (or a render size of nothing).
+    Size,
+    /// A format NGX does not read as a colour mask.
+    Format,
+    /// No plain 2D texture shaders may read: another dimension, mips,
+    /// slices, samples, or shader views denied.
+    Dimension,
+    /// In a layout NGX cannot read it in, and not unordered access.
+    Layout,
+}
+
+impl MaskRefusal {
+    fn why(self) -> &'static str {
+        match self {
+            MaskRefusal::Size => "size (smaller than the render size)",
+            MaskRefusal::Format => "format",
+            MaskRefusal::Dimension => "dimension (no plain readable 2D texture: mips, slices, samples or no shader views)",
+            MaskRefusal::Layout => "layout (neither readable by shaders nor unordered access)",
+        }
+    }
+}
+
+/// The formats taken for a reactive mask: colour formats a shader reads as
+/// floats (no typeless, integer, depth, compressed or video formats).
+fn mask_format_ok(format: DXGI_FORMAT) -> bool {
+    // FAVELA (kelvaroq 16/12): a list of what is REFUSED, so that a mask the title gives today in any
+    // colour format (typeless ones included: NGX makes its own view) still reaches NGX as before;
+    // only what NGX cannot read as a mask is left out: no format, depth and stencil, integers,
+    // block-compressed and video formats.
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let refused = matches!(
+        format,
+        DXGI_FORMAT_UNKNOWN
+            // depth and stencil (their typeless and typed views)
+            | DXGI_FORMAT_R32G8X24_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_R24G8_TYPELESS
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            | DXGI_FORMAT_D16_UNORM
+            // integers, read as integers, not as a weight
+            | DXGI_FORMAT_R32G32B32A32_UINT
+            | DXGI_FORMAT_R32G32B32A32_SINT
+            | DXGI_FORMAT_R32G32B32_UINT
+            | DXGI_FORMAT_R32G32B32_SINT
+            | DXGI_FORMAT_R16G16B16A16_UINT
+            | DXGI_FORMAT_R16G16B16A16_SINT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R32G32_SINT
+            | DXGI_FORMAT_R10G10B10A2_UINT
+            | DXGI_FORMAT_R8G8B8A8_UINT
+            | DXGI_FORMAT_R8G8B8A8_SINT
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R16G16_SINT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R8G8_SINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SINT
+    );
+    // block-compressed (BC1..BC7) and video formats
+    let compressed = (70..=99).contains(&format.0);
+    let video = format.0 >= 100;
+    !(refused || compressed || video)
+}
+
+/// The title's reactive mask, by its host texture's description, against
+/// what NGX reads at render size `render` (Kelvaroq's `dlss/mask.rs`
+/// `access`, its checks of the texture; the format is ours).
+fn mask_fits(desc: &D3D12_RESOURCE_DESC, render: [u32; 2]) -> Result<(), MaskRefusal> {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.MipLevels != 1
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0
+    {
+        return Err(MaskRefusal::Dimension);
+    }
+    if render.contains(&0) || desc.Width < u64::from(render[0]) || desc.Height < render[1] {
+        return Err(MaskRefusal::Size);
+    }
+    if !mask_format_ok(desc.Format) {
+        return Err(MaskRefusal::Format);
+    }
+    Ok(())
+}
+
+/// What NGX's read of the mask needs, by the layout it stands in here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskAccess {
+    /// Readable as it stands (or an alias view's copy, ours and readable).
+    Read,
+    /// In unordered access: taken to the shader resource layout around the
+    /// evaluation and back (Kelvaroq's `Transition`).
+    Transition,
+    /// In a layout shaders cannot read.
+    Omit,
+    /// Not known here: given as before.
+    Unknown,
+}
+
+/// Kelvaroq's `access`, by the layout (`D3D12_BARRIER_LAYOUT`) the mask's
+/// single subresource stands in where the evaluation is recorded.
+fn mask_access(layout: Option<u32>, alias: bool) -> MaskAccess {
+    use crate::barriers::{LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS};
+    // GENERIC_READ 1; the direct queue's COMMON 18, GENERIC_READ 19,
+    // SHADER_RESOURCE 21; the compute queue's 24, 25, 27.
+    const READABLE: [u32; 9] = [LAYOUT_COMMON, 1, LAYOUT_SHADER_RESOURCE, 18, 19, 21, 24, 25, 27];
+    // The direct queue's UNORDERED_ACCESS 20, the compute queue's 26.
+    const UNORDERED: [u32; 3] = [LAYOUT_UNORDERED_ACCESS, 20, 26];
+    if alias {
+        return MaskAccess::Read;
+    }
+    match layout {
+        None => MaskAccess::Unknown,
+        Some(l) if READABLE.contains(&l) => MaskAccess::Read,
+        Some(l) if UNORDERED.contains(&l) => MaskAccess::Transition,
+        Some(_) => MaskAccess::Omit,
+    }
+}
+
+/// The layout the single subresource of the title's mask `title` (host
+/// texture `texture`) stands in where `list` stands: as the list's own
+/// entries left it, else as the lists submitted so far did (Kelvaroq's
+/// `layout_here`); none where that is not one layout or not known.
+fn mask_layout(list: &crate::host::HostList, title: This, texture: &ID3D12Resource) -> Option<u32> {
+    let copy = crate::resource::host_copy_made(title)?;
+    if copy.texture.as_raw() != texture.as_raw() {
+        return None;
+    }
+    let one = |layouts: Vec<([u32; 6], u32)>| {
+        let first = layouts.first()?.1;
+        layouts.iter().all(|&(_, l)| l == first).then_some(first)
+    };
+    match list.layouts_for_read_copy(&copy) {
+        Some(here) => one(here),
+        None => one(copy.layouts()),
+    }
+}
+
+/// The reactive mask as it is given to NGX ([`checked_mask`]), and the
+/// barrier that takes it back to unordered access, recorded when this goes
+/// (after the evaluation that read it).
+struct CheckedMask<'a> {
+    resource: Option<*mut c_void>,
+    list: &'a crate::host::HostList,
+    back: Option<crate::barriers::Texture>,
+}
+
+impl Drop for CheckedMask<'_> {
+    fn drop(&mut self) {
+        if let Some(back) = self.back.take() {
+            crate::barriers::record_textures(&self.list.list, &[back]);
+        }
+    }
+}
+
+/// The title's reactive mask (`title`; its host texture `given`, from
+/// [`input`]) checked for NGX's read at render size `render`, with
+/// `LARP_DLSS_MASK_CHECK` on: one that does not fit ([`mask_fits`]) or
+/// stands in a layout shaders cannot read is not given, as if the title gave
+/// none (counted, said once for each reason); one in unordered access is
+/// taken to the shader resource layout until the returned value goes. A mask
+/// that fits and is readable is given as before, with nothing recorded.
+fn checked_mask<'a>(
+    list: &'a crate::host::HostList,
+    title: This,
+    given: Option<*mut c_void>,
+    render: [u32; 2],
+) -> CheckedMask<'a> {
+    let mut mask = CheckedMask { resource: given, list, back: None };
+    let Some(raw) = given else { return mask };
+    if !mask_check_on() {
+        return mask;
+    }
+    // SAFETY: the mask's host texture, alive while the title's resource is,
+    // through this call.
+    let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else { return mask };
+    // SAFETY: a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    let refused = match mask_fits(&desc, render) {
+        Err(why) => Some(why),
+        Ok(()) => {
+            let layout = mask_layout(list, title, texture);
+            match (mask_access(layout, crate::resource::alias_of(title).is_some()), layout) {
+                (MaskAccess::Transition, Some(layout)) => {
+                    let [there, back] = crate::barriers::around(
+                        texture,
+                        crate::barriers::WHOLE,
+                        layout,
+                        crate::barriers::ACCESS_SHADER_RESOURCE,
+                    );
+                    crate::barriers::record_textures(&list.list, &[there]);
+                    mask.back = Some(back);
+                    if MASK_MOVED.fetch_add(1, Relaxed) == 0 {
+                        tracing::info!(
+                            layout,
+                            "DLSS: the title's reactive mask stands in unordered access; taken to the shader resource \
+                             layout around Ray Reconstruction's read and back (LARP_DLSS_MASK_CHECK; said once; counted)"
+                        );
+                    }
+                    None
+                }
+                (MaskAccess::Omit, _) => Some(MaskRefusal::Layout),
+                _ => None,
+            }
+        }
+    };
+    if let Some(why) = refused {
+        mask.resource = None;
+        MASK_REFUSED.fetch_add(1, Relaxed);
+        static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+        if !SAID[why as usize].swap(true, Relaxed) {
+            tracing::warn!(
+                reason = why.why(),
+                size = format_args!("{}x{}", desc.Width, desc.Height),
+                render = format_args!("{}x{}", render[0], render[1]),
+                format = desc.Format.0,
+                dimension = desc.Dimension.0,
+                mips = desc.MipLevels,
+                slices = desc.DepthOrArraySize,
+                samples = desc.SampleDesc.Count,
+                flags = format_args!("{:#x}", desc.Flags.0),
+                "DLSS: the title's reactive mask is not given to NGX, as if the title gave none \
+                 (LARP_DLSS_MASK_CHECK; said once for each reason; counted)"
+            );
+        }
+    }
+    mask
 }
 
 /// The perf-quality value for a render-to-output ratio. A size on the
@@ -2364,6 +2687,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let (frame, asked) = (crate::frame::current(), reset);
     let reset = if reset_after_gap() { ctx.history.drops(frame, asked) } else { asked };
+    // FAVELA (16/12): the frame after one recovered drops the history
+    // ([`recover`]; Kelvaroq's `restart`). Never set with it off.
+    let restarted = recovery_on() && ctx.restart.swap(false, Relaxed);
+    let reset = reset || restarted;
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -2404,6 +2731,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // asked for and this frame has its guides ([`ray_reconstruct`]).
         let reconstructed = if rr_asked {
             let reactive = input(list, resource(0xD8));
+            // FAVELA (16/12): only a mask NGX can read reaches it; one in
+            // unordered access is taken out of it until this goes, after
+            // the evaluation ([`checked_mask`], `LARP_DLSS_MASK_CHECK`).
+            let mask = checked_mask(list, resource(0xD8), reactive, render);
+            let reactive = mask.resource;
             ray_reconstruct(
                 ngx,
                 ctx,
@@ -2480,6 +2812,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
             }
+            // FAVELA (16/12): the native colour in the output's place, and
+            // the next evaluation resets ([`recover`]).
+            recover(ctx, list, state, &evaluated, upscale, "the feature could not be made");
             return;
         };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
@@ -2542,11 +2877,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         } else {
             once_failed("evaluating", result);
+            // FAVELA (16/12): the native colour in the output's place, and
+            // the next evaluation resets ([`recover`]).
+            recover(ctx, list, state, &evaluated, upscale, "the evaluation failed");
             // (no inputs from an earlier dispatch on this list for its frame's generation,
             // VODKA #1143)
             crate::dlssfg::missed_upscale(title_list);
         }
     });
+    // A reset owed by a recovered frame that no evaluation had stays owed.
+    if restarted && code != FFX_OK {
+        ctx.restart.store(true, Relaxed);
+    }
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2657,7 +2999,8 @@ pub(crate) fn report(frames: f64) {
          with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
-         with FidelityFX",
+         with FidelityFX, {} failed frames written by bilinear (LARP_DLSS_RECOVERY{}), {} reactive masks not given to \
+         NGX and {} taken out of unordered access (LARP_DLSS_MASK_CHECK)",
         per(&EVALUATED),
         per(&FAILED),
         per(&RESETS),
@@ -2674,6 +3017,10 @@ pub(crate) fn report(frames: f64) {
         CREATED.load(Relaxed),
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
+        RECOVERED.load(Relaxed),
+        recovery::given_up().map_or(String::new(), |why| format!("; given up: {why}")),
+        MASK_REFUSED.load(Relaxed),
+        MASK_MOVED.load(Relaxed),
     );
 }
 
@@ -3034,5 +3381,129 @@ mod rr_tests {
         assert!(view_to_clip([0.1, 1000.0], 3.2, 1.7, true).is_none(), "more than half a turn");
         assert!(view_to_clip([0.1, 1000.0], fov, 0.0, true).is_none(), "no aspect");
         assert!(view_to_clip([0.1, 1000.0], fov, f32::NAN, true).is_none());
+    }
+}
+
+/// FAVELA (16/12): the two switches and the reactive mask's check ported
+/// from Kelvaroq 0.3.1-test.46 (GPL-3.0-or-later; [`recover`],
+/// [`checked_mask`]).
+#[cfg(test)]
+mod kelvaroq_tests {
+    use super::{MaskAccess, MaskRefusal, mask_access, mask_fits, mask_format_ok, switch_on};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn mask(width: u64, height: u32, format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn both_switches_are_off_unless_asked() {
+        assert!(!switch_on(None), "not set: off (until the image proof)");
+        for on in ["1", "on", "true", "yes", " 1 ", "ON", "True", "Yes"] {
+            assert!(switch_on(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no", "", "2", "anything", "00"] {
+            assert!(!switch_on(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn a_mask_of_the_render_size_or_more_is_taken() {
+        let render = [2560, 1440];
+        assert_eq!(mask_fits(&mask(2560, 1440, DXGI_FORMAT_R8_UNORM), render), Ok(()));
+        // Made for the most the title renders at, used at less.
+        assert_eq!(mask_fits(&mask(3840, 2160, DXGI_FORMAT_R8_UNORM), render), Ok(()));
+        assert_eq!(mask_fits(&mask(2559, 1440, DXGI_FORMAT_R8_UNORM), render), Err(MaskRefusal::Size));
+        assert_eq!(mask_fits(&mask(2560, 1439, DXGI_FORMAT_R8_UNORM), render), Err(MaskRefusal::Size));
+        assert_eq!(mask_fits(&mask(2560, 1440, DXGI_FORMAT_R8_UNORM), [0, 1440]), Err(MaskRefusal::Size));
+    }
+
+    #[test]
+    fn a_mask_is_a_plain_2d_texture_shaders_may_read() {
+        let render = [1920, 1080];
+        let good = mask(1920, 1080, DXGI_FORMAT_R16_FLOAT);
+        assert_eq!(mask_fits(&good, render), Ok(()));
+        let cases = [
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..good },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..good },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..good },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..good },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..good },
+            D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAGS(
+                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0,
+                ),
+                ..good
+            },
+        ];
+        for (i, desc) in cases.iter().enumerate() {
+            assert_eq!(mask_fits(desc, render), Err(MaskRefusal::Dimension), "case {i}");
+        }
+        // The dimension is said before the size.
+        let small_volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..mask(8, 8, DXGI_FORMAT_R8_UNORM) };
+        assert_eq!(mask_fits(&small_volume, render), Err(MaskRefusal::Dimension));
+    }
+
+    #[test]
+    fn a_mask_is_of_a_colour_format_read_as_floats() {
+        let render = [1920, 1080];
+        for format in [
+            DXGI_FORMAT_R8_UNORM,
+            DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R11G11B10_FLOAT,
+        ] {
+            assert!(mask_format_ok(format), "{}", format.0);
+            assert_eq!(mask_fits(&mask(1920, 1080, format), render), Ok(()), "{}", format.0);
+        }
+        // (typeless colour formats pass: NGX makes its own view, and a mask given today must still reach it)
+        for format in [DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R16G16B16A16_TYPELESS] {
+            assert!(mask_format_ok(format), "{}", format.0);
+        }
+        for format in [
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_R8_UINT,
+            DXGI_FORMAT_R32_UINT,
+            DXGI_FORMAT_R16_SINT,
+            DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_BC4_UNORM,
+            DXGI_FORMAT_NV12,
+        ] {
+            assert!(!mask_format_ok(format), "{}", format.0);
+            assert_eq!(mask_fits(&mask(1920, 1080, format), render), Err(MaskRefusal::Format), "{}", format.0);
+        }
+    }
+
+    #[test]
+    fn a_mask_in_unordered_access_is_moved_for_the_read_and_one_unreadable_is_left_out() {
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS};
+        assert_eq!(mask_access(Some(LAYOUT_SHADER_RESOURCE), false), MaskAccess::Read);
+        assert_eq!(mask_access(Some(LAYOUT_COMMON), false), MaskAccess::Read);
+        assert_eq!(mask_access(Some(1), false), MaskAccess::Read, "generic read");
+        assert_eq!(mask_access(Some(21), false), MaskAccess::Read, "the direct queue's shader resource");
+        assert_eq!(mask_access(Some(LAYOUT_UNORDERED_ACCESS), false), MaskAccess::Transition);
+        assert_eq!(mask_access(Some(20), false), MaskAccess::Transition, "the direct queue's unordered access");
+        assert_eq!(mask_access(Some(2), false), MaskAccess::Omit, "a render target");
+        assert_eq!(mask_access(Some(LAYOUT_COPY_DEST), false), MaskAccess::Omit);
+        assert_eq!(mask_access(Some(LAYOUT_UNDEFINED), false), MaskAccess::Omit, "nothing defined to read");
+        // Not known: given as before; an alias view's copy is ours, readable.
+        assert_eq!(mask_access(None, false), MaskAccess::Unknown);
+        assert_eq!(mask_access(Some(LAYOUT_UNORDERED_ACCESS), true), MaskAccess::Read);
+        assert_eq!(mask_access(None, true), MaskAccess::Read);
     }
 }

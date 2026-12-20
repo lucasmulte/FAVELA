@@ -736,6 +736,30 @@ pub(crate) fn save_read_back(
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    // FAVELA (16/12, image A/B of the S3): a 10-bit picture (the title's
+    // R10G10B10A2 presents) saved as 8-bit, each channel's top 8 bits, as
+    // `crate::photo` reads it. Only with `LARP_CAPTURE`, on the frames saved.
+    if (23..=25).contains(&f.Format.0) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: as below: the copy finished; the mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                return;
+            }
+            let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                for p in rows[y * pitch..y * pitch + w * 4].chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    rgba.extend_from_slice(&[(v >> 2 & 0xff) as u8, (v >> 12 & 0xff) as u8, (v >> 22 & 0xff) as u8, 255]);
+                }
+            }
+            buffer.Unmap(0, None);
+            save(frame, f.Width, f.Height, w * 4, false, &rgba);
+        }
+        return;
+    }
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,

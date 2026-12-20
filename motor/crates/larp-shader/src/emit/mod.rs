@@ -111,6 +111,13 @@ mod visibility_tests;
 /// The float forms of `LARP_NVIDIA_FLOAT` against the exact forms, on the card.
 #[cfg(test)]
 mod float_forms_tests;
+/// The native 16-bit codegen (full and safe) against the exact path, operation by operation,
+/// on the card (FAVELA 16/12).
+#[cfg(test)]
+mod fp16_forms_tests;
+/// The 16/12 batch's translator switches against their translations off (CPU and WARP).
+#[cfg(test)]
+mod lote_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for, shadow_pairs};
 pub mod sites;
@@ -138,13 +145,19 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views, heap_first_lane, heap_nonuniform_programs, host_amd, host_intel,
-    host_native_fp16, host_uses_wave32, set_host_amd, set_host_intel, set_host_max_wave, set_host_native_fp16,
-    promote_table_cbv, set_host_rdna2, user_zero, wave32_relax, with_promotion_limit,
+    host_native_fp16, host_uses_wave32, mesh_counts_exact, mesh_counts_key, set_host_amd, set_host_intel,
+    set_host_max_wave, set_host_native_fp16,
+    list_word_root, promote_table_cbv, set_host_rdna2, user_zero, wave32_relax, with_list_word_limit,
+    with_promotion_limit,
+    lote, lote_counts, lote_switches, with_lote_switches, LOTE_COUNTS,
 };
+//~ ray tracing
+pub use lower::rq_branch;
+//~ end
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_CBV_BASE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, SHIFT_IN_WORD, SHIFT_IN_WORD_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_LIST_WORD, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -450,6 +463,170 @@ pub(crate) fn with_legacy_z<R>(z: u8, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// FAVELA (16/12, fa-luz-compute): the programs of the light and temporal compute family
+/// (`muse/relatorios/fa-luz-compute-fase1-2026-12-16.md`) that `LARP_LEGACY_KPOS=familia` names:
+/// FinalGather 2dc364df and 940c2635, ScreenProbes_TemporalResolve 34fb51b8, Gather_Classified
+/// 8a7b6807, c7feccae and bc6ca78d, TemporalResolve2 71883e40, TemporalResolve c89f7bd3 and
+/// 34992f2b, GenerateMaterialMasks f0c91b4d.
+pub const LEGACY_KPOS_FAMILY: &[u64] = &[
+    0x2dc3_64df_5d32_78b8,
+    0x940c_2635_dc13_12f4,
+    0x34fb_51b8_a031_2e82,
+    0x8a7b_6807_6089_f7a8,
+    0xc7fe_ccae_4e01_e454,
+    0xbc6c_a78d_5425_c179,
+    0x7188_3e40_620a_567a,
+    0xc89f_7bd3_8af4_f529,
+    0x3499_2f2b_65a7_89a5,
+    0xf0c9_1b4d_2578_f5bf,
+];
+
+/// `LARP_LEGACY_KPOS`'s reading: off, every program, or the programs listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyKpos {
+    Off,
+    All,
+    Programs(Vec<u64>),
+}
+
+/// `LARP_LEGACY_KPOS`'s value: program hashes (16 hex digits, separated by commas, spaces or
+/// semicolons), `familia` for [`LEGACY_KPOS_FAMILY`], `todos` (or `all`) for every program.
+/// Unreadable entries are left out. Unset, empty or nothing readable: off. Pure, for testing.
+fn parse_legacy_kpos(value: Option<&str>) -> LegacyKpos {
+    let mut out = Vec::new();
+    for item in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|s| !s.is_empty()) {
+        if item.eq_ignore_ascii_case("todos") || item.eq_ignore_ascii_case("all") {
+            return LegacyKpos::All;
+        } else if item.eq_ignore_ascii_case("familia") || item.eq_ignore_ascii_case("family") {
+            out.extend_from_slice(LEGACY_KPOS_FAMILY);
+        } else if let Ok(h) = u64::from_str_radix(item.trim_start_matches("0x").trim_start_matches('#'), 16) {
+            out.push(h);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.is_empty() { LegacyKpos::Off } else { LegacyKpos::Programs(out) }
+}
+
+/// `LARP_LEGACY_KPOS` (FAVELA, 16/12/2026; off unless set): the console's legacy product
+/// (`v_mul_legacy_f32`, `v_mad_legacy_f32`: 0 times anything is +0) of a factor that is a
+/// constant, finite, normal and positive `k`, and any other factor `x`, written as
+/// `k * (x + 0.0)` (an `fadd` then an `fmul`, no fast-math flag) instead of a comparison of `x`
+/// with 0, the product and a `select`. Exact to the bit, whatever `x` is and whether or not the
+/// driver fuses anything (an addition before a product cannot become one multiply-add):
+/// - `x` = ±0 (or a denormal the host flushes): `x + 0.0` is +0, and `k * +0` is +0, as the
+///   console gives;
+/// - any other `x` (an infinity, a NaN and a denormal the host keeps included): `x + 0.0` is
+///   `x` itself, so the product is the plain `k * x`, as the console gives where no factor is 0
+///   (the sign of an underflow included: it is the same product).
+///
+/// A negative constant is left out (`k * +0` would be -0). The comparison of the base and the
+/// addition flush a denormal alike (the same denormal mode of the program).
+pub fn legacy_kpos() -> &'static LegacyKpos {
+    #[cfg(test)]
+    if let Some(k) = LEGACY_KPOS_FOR_TEST.with(|c| c.borrow().clone()) {
+        return Box::leak(Box::new(k));
+    }
+    static K: std::sync::OnceLock<LegacyKpos> = std::sync::OnceLock::new();
+    K.get_or_init(|| parse_legacy_kpos(std::env::var("LARP_LEGACY_KPOS").ok().as_deref()))
+}
+
+/// Whether [`legacy_kpos`] is on for the program `hash`. 0 (no program entered) is in no list.
+pub fn legacy_kpos_for(hash: u64) -> bool {
+    legacy_kpos_in(legacy_kpos(), hash)
+}
+
+fn legacy_kpos_in(k: &LegacyKpos, hash: u64) -> bool {
+    match k {
+        LegacyKpos::Off => false,
+        LegacyKpos::All => true,
+        LegacyKpos::Programs(list) => hash != 0 && list.binary_search(&hash).is_ok(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// See [`with_legacy_kpos`].
+    static LEGACY_KPOS_FOR_TEST: std::cell::RefCell<Option<LegacyKpos>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with [`legacy_kpos`] giving `k` on this thread, whatever the environment.
+#[cfg(test)]
+pub(crate) fn with_legacy_kpos<R>(k: LegacyKpos, f: impl FnOnce() -> R) -> R {
+    let before = LEGACY_KPOS_FOR_TEST.with(|c| c.replace(Some(k)));
+    let r = f();
+    LEGACY_KPOS_FOR_TEST.with(|c| c.replace(before));
+    r
+}
+
+#[cfg(test)]
+mod legacy_kpos_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_reads_hashes_the_family_and_all() {
+        assert_eq!(parse_legacy_kpos(None), LegacyKpos::Off);
+        assert_eq!(parse_legacy_kpos(Some("")), LegacyKpos::Off);
+        assert_eq!(parse_legacy_kpos(Some(" ,; x")), LegacyKpos::Off);
+        assert_eq!(parse_legacy_kpos(Some("todos")), LegacyKpos::All);
+        assert_eq!(parse_legacy_kpos(Some("2dc364df5d3278b8, ALL")), LegacyKpos::All);
+        let mut fam = LEGACY_KPOS_FAMILY.to_vec();
+        fam.sort_unstable();
+        assert_eq!(parse_legacy_kpos(Some("familia")), LegacyKpos::Programs(fam.clone()));
+        assert_eq!(parse_legacy_kpos(Some("FAMILY;#2dc364df5d3278b8")), LegacyKpos::Programs(fam));
+        assert_eq!(parse_legacy_kpos(Some("0xc89f7bd38af4f529")), LegacyKpos::Programs(vec![0xc89f_7bd3_8af4_f529]));
+        assert!(crate::SWITCHES.contains(&"LARP_LEGACY_KPOS"));
+    }
+
+    #[test]
+    fn only_listed_programs_and_never_hash_zero() {
+        let k = parse_legacy_kpos(Some("familia"));
+        assert!(legacy_kpos_in(&k, 0x2dc3_64df_5d32_78b8));
+        assert!(!legacy_kpos_in(&k, 0x2af1_5279_e972_b948));
+        assert!(!legacy_kpos_in(&k, 0));
+        assert!(legacy_kpos_in(&LegacyKpos::All, 0));
+        assert!(!legacy_kpos_in(&LegacyKpos::Off, 0x2dc3_64df_5d32_78b8));
+    }
+
+    /// The form against the console's rule on the CPU (IEEE, no flush: a denormal is not 0 in
+    /// the comparison and is kept by the addition, the host's two ways being alike), for every
+    /// hard value and a sweep of bit patterns, for constants from the least normal to the
+    /// greatest finite.
+    #[test]
+    fn the_form_is_the_legacy_product_bit_for_bit() {
+        let legacy = |k: f32, x: f32| -> u32 { if k == 0.0 || x == 0.0 { 0 } else { (k * x).to_bits() } };
+        let form = |k: f32, x: f32| -> u32 { (k * (x + 0.0)).to_bits() };
+        let same = |a: u32, b: u32| a == b || (f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan());
+        let ks = [f32::MIN_POSITIVE, 1e-30, 0.5, 1.0, 255.0, 0.30103, 1e30, f32::MAX];
+        let mut xs: Vec<u32> = vec![
+            0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF, 0x0080_0000, 0x8080_0000,
+            0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0x7F7F_FFFF, 0xFF7F_FFFF,
+            1.0f32.to_bits(), (-1.0f32).to_bits(), 1e-30f32.to_bits(), (-1e-30f32).to_bits(),
+        ];
+        let mut s: u32 = 0x9E37_79B9;
+        for _ in 0..200_000 {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            xs.push(s);
+        }
+        for &k in &ks {
+            assert!(k > 0.0 && k.is_normal());
+            for &x in &xs {
+                let x = f32::from_bits(x);
+                assert!(same(form(k, x), legacy(k, x)), "k {k:e}, x {:#010x}", x.to_bits());
+                // (`lower`: where `x` has no sign bit or is never zero, the plain `k * x` is
+                // written instead, with no `+ 0.0`; it must be the legacy product too.)
+                if x.is_sign_positive() || x != 0.0 {
+                    assert!(same((k * x).to_bits(), legacy(k, x)), "plain k {k:e}, x {:#010x}", x.to_bits());
+                }
+            }
+        }
+        // A negative constant is not covered: `k * +0` is -0 where the console gives +0.
+        assert_ne!(form(-1.0, -0.0), legacy(-1.0, -0.0));
+    }
+}
+
 /// `LARP_XCHG_BANKS` (FAVELA, 13/12/2026; off unless `1`): a console wave64 program run as two
 /// host waves of 32 that exchange values through group memory (`lower::Lower::exchange_halves`
 /// and the lane read through it) writes its exchanges into two banks of dwords instead of one,
@@ -636,10 +813,14 @@ pub const NATIVE_FP16_VETTED: &[u64] = &[0x4a39_9c41_7a23_9bc8, 0x7188_3e40_620a
 
 /// `LARP_NATIVE_FP16_PROGRAMS`'s value: program hashes (the 16 hex digits a program is known by,
 /// `by_hash::hash`), separated by commas, spaces or semicolons; `padrao` (or `default`) stands for
-/// [`NATIVE_FP16_VETTED`]. Unreadable entries are left out. Unset or empty: none.
+/// [`NATIVE_FP16_VETTED`]. Unreadable entries are left out. Empty, `0`, `off`, `nenhum` or `none`:
+/// none. FAVELA (16/12, build de teste do dono): unset is `padrao` ([`native_fp16_programs`]).
 fn parse_native_fp16_programs(value: Option<&str>) -> Vec<u64> {
     let mut out = Vec::new();
     for item in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|s| !s.is_empty()) {
+        if ["0", "off", "nenhum", "none"].iter().any(|w| item.eq_ignore_ascii_case(w)) {
+            continue;
+        }
         if item.eq_ignore_ascii_case("padrao") || item.eq_ignore_ascii_case("default") {
             out.extend_from_slice(NATIVE_FP16_VETTED);
         } else if let Ok(h) = u64::from_str_radix(item.trim_start_matches("0x").trim_start_matches('#'), 16) {
@@ -661,7 +842,9 @@ pub fn native_fp16_programs() -> &'static [u64] {
         return list;
     }
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| parse_native_fp16_programs(std::env::var("LARP_NATIVE_FP16_PROGRAMS").ok().as_deref()))
+    // FAVELA (16/12, build de teste do dono): on by default, the vetted list (measured −1.27 ms,
+    // frame 512 byte for byte the same); `LARP_NATIVE_FP16_PROGRAMS=0` turns it off.
+    LIST.get_or_init(|| parse_native_fp16_programs(Some(std::env::var("LARP_NATIVE_FP16_PROGRAMS").ok().as_deref().unwrap_or("padrao"))))
 }
 
 #[cfg(test)]
@@ -681,6 +864,44 @@ pub fn native_fp16_for(hash: u64) -> bool {
 /// and `LARP_F16_NEAREST` allow native forms at all).
 fn native_fp16_in(hash: u64, global: bool, list: &[u64], host: bool) -> bool {
     host && (global || (hash != 0 && list.binary_search(&hash).is_ok()))
+}
+
+/// FAVELA (16/12): the safe form of the native 16-bit codegen (`LARP_NATIVE_FP16_SAFE=1`, off by
+/// default; it changes nothing where [`native_fp16_for`] is off). Native `half` stays only where
+/// its result is the exact path's by construction: add, subtract, multiply, min/max, clamp,
+/// compares, trunc/floor/ceil/rndne, and the conversions (`fpext` is exact; `fptrunc` rounds to
+/// nearest even, as the exact path's narrowing does). What rounds otherwise goes the exact
+/// path's way, in f32 and narrowed once (now by `fptrunc`): the fused multiply-adds (`FMad`, op
+/// 46, which the driver may fuse or not), `v_rcp_f16` (a `half` division, the driver's
+/// precision), sqrt/rsq/log/exp, an output modifier (`omod` after a `half` rounding is a second
+/// rounding in the subnormal range), every arithmetic operation under MODE's round toward zero,
+/// and d16 buffer loads through an integer view (the native form took them as floats).
+pub fn native_fp16_safe() -> bool {
+    if let Some(on) = NATIVE_FP16_SAFE_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_NATIVE_FP16_SAFE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+thread_local! {
+    /// [`native_fp16_safe`] for the translations of this thread ([`with_native_fp16_safe`]).
+    static NATIVE_FP16_SAFE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`native_fp16_safe`] set to `on` on this thread (tests and the differential
+/// proof, which translate both sides in one process).
+pub fn with_native_fp16_safe<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let old = NATIVE_FP16_SAFE_OVERRIDE.with(|c| c.replace(Some(on)));
+    let r = f();
+    NATIVE_FP16_SAFE_OVERRIDE.with(|c| c.set(old));
+    r
 }
 
 #[cfg(test)]
@@ -724,6 +945,195 @@ mod native_fp16_programs_tests {
         TEST_NATIVE_FP16_PROGRAMS.set(Some(LIST));
         assert_eq!(native_fp16_programs(), LIST);
         TEST_NATIVE_FP16_PROGRAMS.set(None);
+    }
+}
+
+/// FAVELA (16/12, `muse/relatorios/fa-telacheia-fase1-2026-12-16.md`): the pixel programs of the
+/// deferred lighting by tiles (`PS_[NoDir_]PBR_MATERIAL_*`, drawn over `VS_TiledLighting`) with no
+/// quad read, derivative or implicit-LOD sample, whose clustered light loop
+/// [`bitcode::helper_exit`] makes uniform: STANDARD, NoDir STANDARD, NoDir CLEARCOAT,
+/// TRANSLUCENCY, CLEARCOAT and NoDir SHEEN. What `LARP_PS_HELPER_EXIT=familia` names.
+pub const PS_HELPER_EXIT_FAMILY: &[u64] = &[
+    0x1cd9_bc63_4417_a981,
+    0x48e7_4d16_cbfa_45e3,
+    0x6495_2657_564a_c80b,
+    0xa9a0_b814_cd93_8ec0,
+    0xd45b_2b89_640b_f050,
+    0x21e7_1a82_55a2_3fba,
+];
+
+/// `LARP_PS_HELPER_EXIT`'s value: `all` (every pixel program, as far as [`bitcode::helper_exit`]
+/// finds it can), or program hashes (16 hex digits, separated by commas, spaces or semicolons),
+/// where `familia` (or `family`) stands for [`PS_HELPER_EXIT_FAMILY`]. Unreadable entries are left
+/// out. Unset or empty: none.
+fn parse_ps_helper_exit(value: Option<&str>) -> (bool, Vec<u64>) {
+    let mut all = false;
+    let mut out = Vec::new();
+    for item in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|s| !s.is_empty()) {
+        if item.eq_ignore_ascii_case("all") || item.eq_ignore_ascii_case("todos") {
+            all = true;
+        } else if item.eq_ignore_ascii_case("familia") || item.eq_ignore_ascii_case("family") {
+            out.extend_from_slice(PS_HELPER_EXIT_FAMILY);
+        } else if let Ok(h) = u64::from_str_radix(item.trim_start_matches("0x").trim_start_matches('#'), 16) {
+            out.push(h);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    (all, out)
+}
+
+/// `LARP_PS_HELPER_EXIT` (opt-in, empty by default): whether every pixel program is asked, and the
+/// pixel programs whose helper lanes leave at the entry ([`bitcode::helper_exit`]).
+pub fn ps_helper_exit() -> &'static (bool, Vec<u64>) {
+    #[cfg(test)]
+    if let Some(v) = TEST_PS_HELPER_EXIT.with(std::cell::Cell::get) {
+        return v;
+    }
+    static V: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    V.get_or_init(|| parse_ps_helper_exit(std::env::var("LARP_PS_HELPER_EXIT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`ps_helper_exit`] for the tests of this thread.
+    pub(crate) static TEST_PS_HELPER_EXIT: std::cell::Cell<Option<&'static (bool, Vec<u64>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`bitcode::helper_exit`] is tried on the pixel program `hash`. 0 (no program entered)
+/// is never in the list.
+pub fn ps_helper_exit_for(hash: u64) -> bool {
+    let (all, list) = ps_helper_exit();
+    *all || (hash != 0 && list.binary_search(&hash).is_ok())
+}
+
+static PS_HELPER_EXIT_COUNTS: [std::sync::atomic::AtomicUsize; 3] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+
+/// Counts what [`bitcode::helper_exit`] did ([`ps_helper_exit_counts`]).
+pub(crate) fn count_ps_helper_exit(done: bitcode::helper_exit::HelperExit) {
+    use bitcode::helper_exit::HelperExit;
+    let k = match done {
+        HelperExit::Done(_) => 0,
+        HelperExit::QuadRead(_) => 1,
+        HelperExit::NoHelperRead => 2,
+    };
+    PS_HELPER_EXIT_COUNTS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The pixel programs `LARP_PS_HELPER_EXIT` asked so far in this process: helper lanes sent out at
+/// the entry, left as they were for a quad read (derivatives, implicit LOD, quad operations,
+/// `discard`, `WaveReadLaneAt`), left as they were with no helper read.
+pub fn ps_helper_exit_counts() -> [usize; 3] {
+    std::array::from_fn(|k| PS_HELPER_EXIT_COUNTS[k].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod ps_helper_exit_tests {
+    use super::*;
+
+    #[test]
+    fn the_list_reads_hashes_the_family_and_all() {
+        assert_eq!(parse_ps_helper_exit(None), (false, vec![]));
+        assert_eq!(parse_ps_helper_exit(Some(" , ;")), (false, vec![]));
+        let mut fam = PS_HELPER_EXIT_FAMILY.to_vec();
+        fam.sort_unstable();
+        assert_eq!(parse_ps_helper_exit(Some("familia")), (false, fam.clone()));
+        assert_eq!(parse_ps_helper_exit(Some("FAMILY, 0x1cd9bc634417a981")), (false, fam));
+        assert_eq!(parse_ps_helper_exit(Some("all")).0, true);
+        assert_eq!(parse_ps_helper_exit(Some("#7c649c422f6208e4 x")), (false, vec![0x7c64_9c42_2f62_08e4]));
+    }
+
+    #[test]
+    fn only_listed_programs_and_never_none() {
+        static V: (bool, Vec<u64>) = (false, Vec::new());
+        TEST_PS_HELPER_EXIT.set(Some(&V));
+        assert!(!ps_helper_exit_for(0x1cd9_bc63_4417_a981), "empty by default: as before");
+        TEST_PS_HELPER_EXIT.set(None);
+    }
+}
+
+/// FAVELA (16/12, fa-vegetacao): the folded vegetation meshes of the shadow cascades and the
+/// foliage G-buffer (`muse/relatorios/fa-vegetacao-*-2026-12-16.md`): what
+/// `LARP_FOLD_CACHE_PROGRAMS=vegetacao` names.
+pub const FOLD_CACHE_VEGETATION: &[u64] = &[
+    0xff2a_fa5e_9a46_0ff0,
+    0x9b33_0a4c_15bc_3e97,
+    0xdf4b_2c77_98c1_4c90,
+    0xadc5_c689_b055_2cc2,
+    0x89a6_2261_7919_c92a,
+    0xb7a8_1f5b_96f4_ca93,
+    // the other two shadow-cascade meshes of the family (same title shaders by name)
+    0x4adf_a13b_ea1c_556a,
+    0xfa74_6ce8_f67d_ac96,
+];
+
+/// `LARP_FOLD_CACHE_PROGRAMS`'s value: `todos` (or `all`) for every folded mesh, else program
+/// hashes (16 hex digits) separated by commas, spaces or semicolons, `vegetacao` standing for
+/// [`FOLD_CACHE_VEGETATION`]. Unreadable entries are left out. Unset or empty: none.
+fn parse_fold_cache_programs(value: Option<&str>) -> (bool, Vec<u64>) {
+    let (mut all, mut out) = (false, Vec::new());
+    for item in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|s| !s.is_empty()) {
+        if item.eq_ignore_ascii_case("todos") || item.eq_ignore_ascii_case("all") {
+            all = true;
+        } else if item.eq_ignore_ascii_case("vegetacao") {
+            out.extend_from_slice(FOLD_CACHE_VEGETATION);
+        } else if let Ok(h) = u64::from_str_radix(item.trim_start_matches("0x").trim_start_matches('#'), 16) {
+            out.push(h);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    (all, out)
+}
+
+/// The programs whose folded wave32 mesh loop gets the uniform cache
+/// ([`bitcode::Module::cache_fold_uniforms`]; `LARP_FOLD_CACHE_PROGRAMS`, opt-in, empty by
+/// default): `(every folded mesh, the listed hashes)`.
+pub fn fold_cache_programs() -> &'static (bool, Vec<u64>) {
+    #[cfg(test)]
+    if let Some(list) = TEST_FOLD_CACHE_PROGRAMS.with(std::cell::Cell::get) {
+        return list;
+    }
+    static LIST: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_fold_cache_programs(std::env::var("LARP_FOLD_CACHE_PROGRAMS").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`fold_cache_programs`] for the tests of this thread.
+    pub(crate) static TEST_FOLD_CACHE_PROGRAMS: std::cell::Cell<Option<&'static (bool, Vec<u64>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the folded mesh `hash` gets the uniform cache. 0 (no program entered) only with
+/// `todos`.
+pub fn fold_cache_for(hash: u64) -> bool {
+    let (all, list) = fold_cache_programs();
+    *all || (hash != 0 && list.binary_search(&hash).is_ok())
+}
+
+/// Folded programs the uniform cache changed, and the words of shared memory it made, since
+/// the process started (the proof line).
+pub static FOLD_CACHE_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// See [`FOLD_CACHE_PROGRAMS`]: instructions taken out of the loops (after merging).
+pub static FOLD_CACHE_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// See [`FOLD_CACHE_PROGRAMS`]: words of shared memory.
+pub static FOLD_CACHE_WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+mod fold_cache_programs_tests {
+    use super::*;
+
+    #[test]
+    fn the_list_reads_hashes_the_vegetation_name_and_all() {
+        assert_eq!(parse_fold_cache_programs(None), (false, vec![]));
+        assert_eq!(parse_fold_cache_programs(Some(" ;, ")), (false, vec![]));
+        let mut veg = FOLD_CACHE_VEGETATION.to_vec();
+        veg.sort_unstable();
+        assert_eq!(parse_fold_cache_programs(Some("vegetacao")), (false, veg.clone()));
+        assert_eq!(parse_fold_cache_programs(Some("VEGETACAO, ff2afa5e9a460ff0")), (false, veg));
+        assert_eq!(parse_fold_cache_programs(Some("todos")), (true, vec![]));
+        assert_eq!(parse_fold_cache_programs(Some("#9b330a4c15bc3e97 nada")), (false, vec![0x9b33_0a4c_15bc_3e97]));
     }
 }
 
@@ -2342,6 +2752,17 @@ fn emit_program(
     // pipeline fails for them.
     if let Some((_, cap)) = lower::promotion_room(native.stage) {
         let cost = |l: &lower::Lowered| root_dwords(user_dwords(&l.user_data), &l.root_cbvs, &l.root_srvs, &l.root_uavs);
+        // List words read as root constants (`LARP_LIST_WORD_ROOT`) go
+        // first, the least read left out, down to none; then the promoted
+        // views, as before.
+        let words = |l: &lower::Lowered| l.user_data.iter().filter(|u| u.root == RootType::Other(USER_LIST_WORD)).count();
+        let mut kept = words(&l);
+        while kept > 0 && cost(&l) > cap {
+            kept = kept.saturating_sub(((cost(&l) - cap) as usize).max(1));
+            l = lower::with_list_word_limit(kept, lowered)?;
+            kept = kept.min(words(&l));
+        }
+        let lowered = || lower::with_list_word_limit(kept, lowered);
         let mut most = l.promoted_cbvs.len();
         while most > 0 && cost(&l) > cap {
             let over = (cost(&l) - cap).div_ceil(2) as usize;

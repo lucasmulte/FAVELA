@@ -322,7 +322,7 @@ pub(crate) mod hint {
 
     fn run() -> Option<()> {
         // The game is seen first.
-        while crate::splash::seen() || crate::splash::covering() {
+        while crate::splash::seen() || crate::splash::up() {
             std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(AFTER);
@@ -419,7 +419,7 @@ pub mod toast {
 
     /// Whether a notice may come in: the game shown and nothing else on it.
     fn free() -> bool {
-        !crate::splash::seen() && !crate::splash::covering() && SCREEN.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        !crate::splash::seen() && !crate::splash::up() && SCREEN.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 
     /// Shows `title` whole; false if something else came in its way.

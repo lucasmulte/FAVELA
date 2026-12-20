@@ -106,6 +106,32 @@ fn legacy_z_off_writes_the_same_code() {
     assert_ne!(build_valu_cs(&p.1).dxil, strict.dxil, "LARP_LEGACY_Z=1 must write another code there");
 }
 
+/// `LARP_LEGACY_KPOS` (FAVELA, 16/12, fa-luz-compute): off, or on for a list without the
+/// program, the code is the code of before for every legacy program of the card test; on for
+/// every program, only the programs with a positive constant factor get another code (no card
+/// needed: only what is emitted is compared).
+#[cfg(windows)]
+#[test]
+fn legacy_kpos_writes_another_code_only_for_a_positive_constant_factor() {
+    use super::buffer_tests::gpu::build_valu_cs;
+    use super::{LegacyKpos, with_legacy_kpos};
+    let mut changed = 0;
+    for (name, body) in gpu::legacy_programs() {
+        let before = build_valu_cs(&body);
+        let off = with_legacy_kpos(LegacyKpos::Off, || build_valu_cs(&body));
+        assert_eq!(before.dxil, off.dxil, "{name}");
+        let other = with_legacy_kpos(LegacyKpos::Programs(vec![0x2dc3_64df_5d32_78b8]), || build_valu_cs(&body));
+        assert_eq!(before.dxil, other.dxil, "{name}: a program outside the list");
+        let all = with_legacy_kpos(LegacyKpos::All, || build_valu_cs(&body));
+        let positive = name.starts_with("v_mul_legacy_f32 255.0,")
+            || name.starts_with("v_mul_legacy_f32 0.5,")
+            || name.starts_with("v_mad_legacy_f32 4.0,");
+        assert_eq!(before.dxil != all.dxil, positive, "{name}");
+        changed += usize::from(positive);
+    }
+    assert_eq!(changed, 3, "the three programs with a positive constant factor");
+}
+
 #[test]
 fn the_mask_by_host_and_switches() {
     let of = super::rdna_float_of;
@@ -302,6 +328,22 @@ mod gpu {
                 model: Some(|[a, ..]| console_legacy_mul(255.0f32.to_bits(), a)),
             },
             Program {
+                // (FAVELA 16/12, `LARP_LEGACY_KPOS`: an inline positive constant.)
+                name: "v_mul_legacy_f32 0.5, v1",
+                body: vec![vop2(V_MUL_LEGACY, 0, K_HALF, 1)],
+                cases: singles(&HARD),
+                changes_with: 0,
+                model: Some(|[a, ..]| console_legacy_mul(0.5f32.to_bits(), a)),
+            },
+            Program {
+                // (FAVELA 16/12, `LARP_LEGACY_KPOS`: the multiply-add of a positive constant.)
+                name: "v_mad_legacy_f32 4.0, v1, v2",
+                body: vop3(V_MAD_LEGACY, 0, [K_FOUR, vgpr(1), vgpr(2)]).to_vec(),
+                cases: pairs(&HARD),
+                changes_with: 0,
+                model: None,
+            },
+            Program {
                 name: "v_mul_legacy_f32 -1.0, v1",
                 body: vec![vop2(V_MUL_LEGACY, 0, K_MINUS_ONE, 1)],
                 cases: singles(&HARD),
@@ -465,6 +507,61 @@ mod gpu {
         }
         eprintln!("legacy z: {written} codes written, {underflows} underflow zeros of the other sign, {} different", wrong.len());
         assert!(strict_written > 0, "LARP_LEGACY_Z=1 wrote no other code: the test says nothing");
+        assert!(wrong.is_empty(), "{} different:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// `LARP_LEGACY_KPOS` (FAVELA, 16/12, fa-luz-compute) on the card, for every legacy program
+    /// and every case (zeros of both signs, infinities, NaNs and denormals included): the
+    /// differences of the form from the exact form (a NaN both ways counts as the same), and from
+    /// the console's model where it has one and neither an input nor the console's result is a
+    /// denormal (the host flushes those whatever the form: the exact form too); and the programs
+    /// whose code it changes.
+    fn legacy_kpos_differences() -> (Vec<&'static str>, usize, Vec<String>) {
+        use super::super::{LegacyKpos, with_legacy_kpos};
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a hardware SM 6.6 device");
+        let mut wrong: Vec<String> = Vec::new();
+        let mut written: Vec<&'static str> = Vec::new();
+        let mut cases = 0usize;
+        for p in programs().into_iter().filter(|p| p.name.contains("legacy")) {
+            let exact = built(0, &p.body);
+            let form = with_legacy_kpos(LegacyKpos::All, || built(0, &p.body));
+            if form.dxil == exact.dxil {
+                continue;
+            }
+            written.push(p.name);
+            let want = run(&host, &exact, &p.cases, None).unwrap_or_else(|e| panic!("{}: exact: {e}", p.name));
+            let got = run(&host, &form, &p.cases, None).unwrap_or_else(|e| panic!("{}: kpos: {e}", p.name));
+            for ((case, &got), &want) in p.cases.iter().zip(&got).zip(&want) {
+                cases += 1;
+                if !same(got, want) {
+                    wrong.push(format!("{}: {case:08x?}: {got:#010x}, the exact form gives {want:#010x}", p.name));
+                }
+                if let Some(model) = p.model
+                    && case[..2].iter().all(|&x| !denormal(x))
+                    && !denormal(model(*case))
+                    && !same(got, model(*case))
+                {
+                    wrong.push(format!("{}: {case:08x?}: {got:#010x}, the console gives {:#010x}", p.name, model(*case)));
+                }
+            }
+        }
+        eprintln!(
+            "legacy kpos: {} codes written ({}), {cases} cases, {} different",
+            written.len(),
+            written.join("; "),
+            wrong.len()
+        );
+        (written, cases, wrong)
+    }
+
+    /// `k * (x + 0.0)`: the same bits as the exact form for every case, on the card. It must
+    /// write another code for the program of a positive literal (else the test says nothing).
+    #[test]
+    #[ignore = "requires D3D12; no title"]
+    fn legacy_kpos_form_gives_the_exact_forms_bits_on_every_case() {
+        let (written, _, wrong) = legacy_kpos_differences();
+        assert!(written.iter().any(|n| n.starts_with("v_mul_legacy_f32 255.0,")), "LARP_LEGACY_KPOS wrote no other code: the test says nothing");
         assert!(wrong.is_empty(), "{} different:\n{}", wrong.len(), wrong.join("\n"));
     }
 

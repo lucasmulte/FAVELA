@@ -90,6 +90,8 @@ const AUX: &[&str] = &[
     "emit/defrag_tests.rs",
     "emit/visibility_tests.rs",
     "emit/float_forms_tests.rs",
+    "emit/fp16_forms_tests.rs",
+    "emit/lote_tests.rs",
     "emit/opt_validate.rs",
     "resource/movrel_tests.rs",
     "emit/host.rs",
@@ -173,7 +175,7 @@ fn the_check_catches_an_unregistered_file() {
 fn only_modules_declared_for_tests_are_left_out() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let sources = larp_shader::sources();
-    for name in ["emit/buffer_tests.rs", "emit/float_forms_tests.rs", "emit/sites/tests.rs", "ir/tests.rs"] {
+    for name in ["emit/buffer_tests.rs", "emit/float_forms_tests.rs", "emit/fp16_forms_tests.rs", "emit/sites/tests.rs", "ir/tests.rs"] {
         assert!(test_only(&src, name), "{name}");
         let tests = std::fs::read_to_string(src.join(name)).unwrap();
         assert!(!sources.iter().any(|s| *s == tests), "{name}: tests in the translator's key");

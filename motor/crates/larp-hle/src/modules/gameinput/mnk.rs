@@ -1218,7 +1218,7 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         Some("game window out of focus")
     } else if crate::settings::is_open() {
         Some("settings")
-    } else if larp_gpu::splash::covering() {
+    } else if larp_gpu::splash::holds_input() {
         Some("loading screen")
     } else {
         mousehook::menu_or_paused_cause()
