@@ -4,11 +4,11 @@
 
 <p align="center">
   <img alt="NVIDIA RTX recomendada" src="https://img.shields.io/badge/NVIDIA%20RTX-recomendada-b184f5">
-  <img alt="AMD Radeon compatível" src="https://img.shields.io/badge/AMD%20Radeon-compat%C3%ADvel-e0607e">
+  <img alt="AMD Radeon em testes" src="https://img.shields.io/badge/AMD%20Radeon-em%20testes-e0607e">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.18" src="https://img.shields.io/badge/vers%C3%A3o-0.6.18-107c10">
+  <img alt="Versão 0.6.25" src="https://img.shields.io/badge/vers%C3%A3o-0.6.25-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="docs/PERGUNTAS-COMUNS.md">Perguntas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
@@ -69,7 +69,7 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 | | |
 |---|---|
 | **Windows** | Windows 11, 64 bits |
-| **Placa de vídeo** | **NVIDIA RTX recomendada** (DLSS, geração de quadros até 6x nas RTX 50, Reflex). **AMD Radeon também funciona** (FSR 4 nas RX 9000, FSR 3.1 nas outras, Anti-Lag 2). O lançador tem uma tela de *Requisitos* que compara o seu PC |
+| **Placa de vídeo** | **NVIDIA RTX recomendada** (DLSS, geração de quadros até 6x nas RTX 50, Reflex). **AMD Radeon:** incluída, mas não testada por nós (FSR 4 nas RX 9000, FSR 3.1 nas outras, Anti-Lag 2). O lançador tem uma tela de *Requisitos* que compara o seu PC |
 | **Processador** | um processador recente e forte (o jogo pesa mais no processador do que na placa) |
 | **Memória** | 64 GB de RAM recomendados |
 | **Disco** | cerca de 10 GB para os dados gráficos preparados |
@@ -93,15 +93,29 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
 
-**Versão 0.6.18:** lançador 0.6.18 com o motor **FAVELA-34**: o lançador baixa a tabela BCPack do anexo da release (conferida por tamanho e SHA-256; o instalador não a traz), a opção experimental **FP16 nativo por programa** (desligada por padrão; medida só em NVIDIA, em AMD/Intel não testada), o degrau **PC (Extremo)** na escada de qualidade (experimental) e seis correções portadas do larpcity/larp. Veja as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.18).
+**Versão 0.6.25:** lançador 0.6.25 com o motor <!--motor-0.6.25-->**motor a definir**<!--/motor-->. Traz a aba **Controle** (teclas, mouse, botões e DualSense), **F9** e **F10** refeitos, tela de carregamento nova, efeitos de câmera que podem ser desligados, **benchmark** no lançador, figura nas conquistas e **Adicionar à Steam**. Boa parte só passou nos testes automáticos e ainda não foi vista no jogo; o [CHANGELOG](CHANGELOG.md) diz o quê. **Não promete mais quadros por segundo** com as opções de fábrica. Veja as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
 
-**Versão 0.6.17:** lançador 0.6.17 com o motor **FAVELA-33**: ligações promovidas ligadas por padrão (medido no jogo, ABBA na mesma sessão: **−1,5 a −1,7 ms por quadro** nesta versão; **−2,0 ms** na prova original do mecanismo), guarda exata da assinatura de raiz, os programas de computação do sol fora das promovidas, correção das leituras constantes, limite de quadros 120 e Ilimitado no lançador e geração de quadros da Intel (XeSS FG) com XeLL. Veja as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.17).
+### O que vem desligado
 
-**Versão 0.6.16:** lançador 0.6.16 com o mesmo motor da 0.6.15 (FAVELA-32): página Desempenho funcionando (também durante o jogo), mods com um clique, Reconstrução de raios ativável, geração de quadros da Intel pelo lançador, lista de servidores em cartões e o botão JOGAR sempre na barra de baixo. Veja as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.16).
+- **Limite de espera do Reflex** (aba DLSS e F10; só NVIDIA, com o Reflex ligado): `15 ms` ou `automático`. Medido em um só PC, em quatro lugares do jogo: em cena pesada, 5 a 10 ms a menos por quadro, com 6 a 17 ms a mais de atraso no controle.
+- **Limpeza da memória de vídeo** quando ela passa do limite do Windows.
+- **Reflex 2**, mecânicas (primeira pessoa, campo de visão e outras) e o FPS da comunidade.
+- A **comparação do benchmark pela internet** ainda não está aberta.
 
-**Versão 0.6.15:** lançador 0.6.15 e motor FAVELA-32. Traz a correção de partículas do vodka v0.7.1 (fumaça e partículas piscando na NVIDIA; na tela ainda precisa de mais gente conferindo), portes de estabilidade do larpcity/larp e do vodka, o **Intel XeSS** (Super Resolution, e geração de quadros com XeLL em 2x fora da Intel; as DLLs vêm do lançamento oficial da Intel, nunca no instalador), portes de estabilidade para **AMD** do larp-amd e do vodka-rdna, o lançador com o passe visual do Codex e telas novas (Desempenho com o "1% low" estimado e dito como estimado, Atualizações, Diagnóstico, Aparência, Perfil), o cartão **Apoie o FAVELA** (LivePix), a aba DLSS reorganizada com **Instalar recomendados** e os extras não oficiais instaláveis em qualquer NVIDIA, com confirmação fora do suporte. Também traz o idioma na primeira abertura (English primeiro, Português em segundo) no instalador e no lançador, o nosso **servidor do Discord** com botões Discord e GitHub no lançador ([discord.gg/cEvWbuRT9K](https://discord.gg/cEvWbuRT9K)), o **catálogo de mods da comunidade (PortWatch)** na aba Mods (mods de código só com chave e confirmação, downloads conferidos do GitHub de cada mod, nunca numa sessão online), o passe de design 042 do Codex (marcas próprias; no lançador, consentimento dos registros com duas escolhas iguais e nada enviado antes de escolher; no instalador também, duas escolhas e nenhuma marcada), a correção de texturas com apelido do larpcity/larp #6697 e o carregador de mods nativos sem carregar duas vezes com o ViceHook (#2741). **O XeSS e os portes de AMD não foram testados em placa Intel ou AMD de verdade**; tudo o que roda no jogo foi visto só na RTX do PC de referência. Depois de atualizar, os shaders são preparados de novo uma vez. Veja tudo nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.15) e no [CHANGELOG](CHANGELOG.md).
+### Problemas conhecidos
 
-**Desempenho da 0.6.15:** Medido no jogo (4K, RT, DLSS Qualidade, geração de quadros 2x, cópia do save): mesmo tempo da 0.6.14 na mesma sessão (~40,4 ms por quadro; 0.6.14 40,5/40,3, 0.6.15 40,4/40,6). Sem quedas nem erros da placa. O motor final testado de novo: 40,3/40,6 ms, sem travar nem perder a placa.
+<a id="conhecidos"></a>
+
+- **Iluminação global em Ultra roda como Alta:** o Ultra do jogo ainda mostra defeitos. A sua escolha fica salva, e o F10 avisa.
+- **Sem ray tracing, ao ar livre:** imagem amarelada e clara demais debaixo de telhados, e poças que refletem pouco céu. Nos perfis Series S e Xbox 360, desligar o ray tracing pode não dar mais quadros.
+- **Sombras quadriculadas** em algumas cenas externas e **engasgos no som**: causa ainda não encontrada. Mande o registro por **Reportar problema**.
+- **Contorno em volta do personagem** com a geração de quadros da NVIDIA: use 2x fixo.
+- **DualSense com o som só no controle:** pode sobrar eco da voz no PC.
+- **AMD e Intel:** nada desta versão foi testado numa placa dessas marcas.
+- **O instalador não é assinado:** o Windows pode avisar. Confira o SHA-256.
+- Em alemão, francês, polonês, turco e chinês, parte dos textos do F10 aparece em inglês.
+
+Versões anteriores: veja o [CHANGELOG](CHANGELOG.md).
 
 ### Como instalar a sua tabela BCPack
 
@@ -118,7 +132,7 @@ Se preferir fazer à mão: crie a pasta `%LOCALAPPDATA%\FAVELA\bcpack\` e copie 
 
 ### Primeira abertura
 
-Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita. **Na 0.6.15 o tradutor de shaders mudou, então quem atualiza passa por essa preparação mais uma vez.**
+Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita. **Quem atualiza para a 0.6.25 passa por parte dessa preparação mais uma vez.**
 
 Para não esperar na telinha, use **Preparar o jogo agora** na aba Jogar: o lançador prepara os shaders antes, sem abrir o jogo, e você entra pronto. Na telinha, o botão **Uso da CPU** (50% a 100%) deixa o PC mais leve enquanto ela trabalha.
 
@@ -133,11 +147,16 @@ Para não esperar na telinha, use **Preparar o jogo agora** na aba Jogar: o lan�
 - **Predefinições** com nomes de console: Xbox 360 < Xbox One < Xbox Series S < Xbox Series X Médio < Xbox Series X Alto < PS5 Pro < PC (e Personalizado), com o gráfico do **Series X** ou do **Series S**; **Configurar para o meu PC** escolhe por você; densidade de pedestres e de trânsito.
 - **Resoluções** 16:9, ultrawide, **16:10** (2560x1600, 1920x1200, 1680x1050, 1280x800) e 1600x900; **DLAA no Series S** até 1440 linhas.
 - **Mecânicas** (F10): primeira pessoa, campo de visão, câmera do veículo ao centro e sem barras de cinema, tudo desligado por padrão.
+- **Aba Controle:** troque teclas, mouse e botões, a pé, no carro e em aeronaves; no DualSense, escolha onde sai o som, o volume, a luz, os gatilhos e a vibração.
 - **Controles:** DualSense com gatilhos adaptativos, luz, vibração HD e alto-falante (USB e Bluetooth); ícones de botão que **trocam sozinhos** entre PlayStation, Xbox e teclado; teclado e mouse como no PC.
 - **Menu F10** (ou **△ + ↑** no controle): opções do motor que **aplicam com as setas, sem Enter**, com a predefinição no topo e marcas brancas de quem é cada opção; **mods do modo história** (modo Deus, sem polícia, estrelas, clima, hora, qualquer veículo, teleporte e mais) e **Mods extremos** (tamanho, trocar de carro e mais), com favoritos e uma **janelinha de mods** por cima do jogo. Nos Mods extremos, gerar pessoa/animal funciona (testado no jogo); virar personagem ainda não funciona e aparece indisponível.
 - **Online e co-op:** tela Online simples, saves separados para Single, Multiplayer e Co-op, ping e região dos servidores, aba **Rede** no F10.
 - **Lançador:** guia da primeira abertura (com **Pular**), **Preparar o PC** (memória de shaders da NVIDIA e outros ajustes, com Desfazer), **prévias** das opções feitas no seu PC, **FSR incluso**, **Voltar à versão anterior** e um idioma só para o lançador, o F10 e o jogo.
 - **Saves com foto e porcentagem**, pontos para voltar e **Desfazer**; saves protegidos contra quedas no meio do salvamento.
+- **Benchmark:** curto (2 minutos medidos) ou completo (10 minutos medidos), sempre nos mesmos lugares do jogo, com as suas opções; o resultado fica no seu PC.
+- **F9:** quadros por segundo com gráfico dos últimos 12 segundos, canto, opacidade e tamanho à sua escolha.
+- **Efeitos de câmera:** vinheta, bordas escuras, ondas de calor e desfoque podem ser desligados.
+- **Adicionar à Steam:** põe o FAVELA na sua biblioteca, com capa e ícone.
 - **Modo foto:** as fotos vão para a aba **Fotos** do lançador.
 - **Conquistas**, **mods de arquivo** (aba Mods) e opções do motor dentro do próprio menu do jogo, com **Sair do jogo** seguro.
 
@@ -168,8 +187,10 @@ O jogo pesa mais no **processador** do que na placa; cada versão nova do motor 
 | ✅ | Saves, fotos, conquistas, mods | Funcionando |
 | ✅ | Ray tracing nos RT Cores | Funcionando |
 | ✅ | DLSS, geração de quadros (até 6x), Reflex, HDR | Funcionando |
-| ✅ | AMD: FSR 4 / 3.1, Anti-Lag 2 | Funcionando |
-| ✅ | DualSense, controle de Xbox, teclado e mouse | Funcionando |
+| 🟡 | AMD: FSR 4 / 3.1, Anti-Lag 2 | Incluído; não testado por nós em placa AMD |
+| 🟡 | Intel: XeSS | Incluído; não testado por nós em placa Intel |
+| ✅ | DualSense, controle de Xbox, teclado e mouse | Funcionando; a aba Controle é nova e foi pouco testada |
+| 🟡 | Jogar sem ray tracing | Funciona, com defeitos de luz ao ar livre |
 | 🟡 | Velocidade | 25–30 fps do jogo; melhorias de processador em andamento |
 
 ## Technical overview (English)

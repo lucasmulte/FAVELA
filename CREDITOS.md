@@ -17,6 +17,31 @@ O motor FAVELA é **trabalho de outras pessoas com mais coisas por cima**. Sem e
 
 O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md` do motor, dentro dessa pasta, trazem os nomes e os créditos mais detalhados. Foram trechos portados com crédito do VIctory-NVIDIA (GPL-3.0), que também é citado lá. / The commit history in [`motor/`](motor/) and the engine's own `README.md` and `CHANGELOG.md` inside it carry the more detailed names and credits. Some parts were ported with credit from VIctory-NVIDIA (GPL-3.0), also cited there.
 
+## Portes da 0.6.19 à 0.6.25 / Ports from 0.6.19 to 0.6.25
+
+Motor da 0.6.25 / engine of 0.6.25: <!--motor-0.6.25-->**motor a definir**<!--/motor-->. Tudo GPL-3.0 ou GPL-3.0-or-later, salvo onde diz outra licença. "Ideia" quer dizer que o código é nosso. / All GPL-3.0 or GPL-3.0-or-later unless another licence is named. "Idea" means the code is ours.
+
+| Área / Area | Origem / Source |
+|---|---|
+| Reflexos em Ultra: memória dos filtros temporais / Reflections at Ultra: the temporal filters' cache (`LARP_GI_ULTRA_CACHE`) | defeito e desenho / defect and layout: **zeldapkmn**, larpcity/larp#5225; também em / also in skuza-oss/vodka#902 |
+| Reflexos em Ultra: filtros espaciais / Reflections at Ultra: spatial filters (`LARP_GI_ULTRA_FILTER`) | observação em / first noted in skuza-oss/vodka#902; código nosso / our code |
+| Valores da iluminação global em Ultra e água / Global illumination values at Ultra, and water (`LARP_GI_ULTRA_FIX`, `LARP_WATER_RESOLVE`) | **aqu1nex**, skuza-oss/vodka#533, porte de / port of **Nerr/larp-nerr** f73e22b; linha protegida como em / row guarded as in larp-rt-ultra (**sov87**) |
+| Trava de leitura da memória / Memory read lock (`wcheap`) | larpcity/larp#5466 |
+| Efeitos de câmera / Camera effects (`LARP_VIGNETTE`, `LARP_DARK_EDGES`, `LARP_HEAT_HAZE`, `LARP_DEPTH_OF_FIELD`, `LARP_AIM_VIGNETTE`) | onde ficam os efeitos / where the effects are: **Darner** (TrustNo1), como publicado em / as released in skuza-oss/vodka; antes dele / before it, **VIda** e/and **VI-Patch** (ZiZc3). Código nosso / our code |
+| Preparo de CPU / CPU preparation (`LARP_VODKA_STRIPES`, `LARP_VODKA_SAFECOPY`, `LARP_USED_LATELY`, `LARP_CARD_CLOCK`) | skuza-oss/vodka v0.7.7 (8a34cee8, 294efd7e), **skuzadev** e colaboradores / and contributors |
+| Amostradores de comparação, desligado / Comparison samplers, off (`LARP_COMPARE_REDUCTION`) | defeito e ideia / defect and idea: **VGLALALA** (vodka-rdna bee70e6; skuza-oss/vodka#4573), por / by way of larp-more-better v0.6.3 |
+| Luz das partículas, desligado / Particle light, off (`LARP_LIGHT_ATLAS_GROUPS`) | defeito achado por / found by **mirjomi** (skuza-oss/vodka#2652); código nosso / our code |
+| Distância dos reflexos para o Ray Reconstruction, desligado / Reflection distance for Ray Reconstruction, off (`LARP_RR_HIT_SOURCE=resolve`) | skuza-oss/vodka PR 4029 (issue 4000) |
+| Alocador de 16 bytes, desligado / 16-byte allocator, off (`LARP_ALLOC16_RACE_FIX`) | ideia / idea: VIctory-xmem (PR 466, **vMohammad24**) |
+| Perfis por fabricante (AMD e Intel), barreira das estruturas de raios, fila de envio / Per-vendor profiles (AMD and Intel), ray structure barrier, upload lanes (`LARP_VENDOR_AS`, `LARP_RT_GATHER_BARRIER`, `LARP_ARC_EXPOSURE_WAIT`, `LARP_COMPILER_SET_ASIDE`, `LARP_FEED_LANES`; ideia / idea: `LARP_RQ_BRANCH`) | **Kelvaroq** e colaboradores / and contributors; não testado em AMD nem Intel / not tested on AMD or Intel |
+| Deslocamentos no tradutor, desligado / Inline shifts in the translator, off (`LARP_INLINE_SHIFTS`) | ideia / idea: skuza-oss/vodka#3386; larpcity/larp#6605 |
+| Guarda de produtos no tradutor, desligada / Product guard in the translator, off (`LARP_LEGACY_DENOM_FLOOR`) | ideia / idea: **cesar51**, skuza-oss/vodka#2991 |
+| Leitura da árvore de raios e falha rápida, desligadas / Ray tree reads and fast fault, off (`LARP_BVH_SAME_PAGE`, `LARP_MEMORY_FAST_FAULT`) | ideia / idea: funk-larp (368ca8bb, 5baa3ad3) |
+| Leitura rápida da memória em uso, desligada / Fast commit reading, off (`LARP_FAST_COMMIT`) | ideia / idea: **gamingwithhomie** e/and **Sergey Aksenov**, larpcity/larp#6845 |
+| Contagem exata nas malhas, só AMD / Exact mesh counts, AMD only (`LARP_MESH_COUNTS`) | porte de / port of **Darner** |
+| Zerar texturas descartadas, desligado / Zeroing discarded textures, off (`LARP_DISCARD_ZERO`) | ideia / idea: OBERON-gg/miranda (4e916347) |
+| Filtro de nitidez CAS, opcional / CAS sharpening, optional | **AMD FidelityFX CAS**, licença MIT / MIT licence ([texto / text](motor/crates/larp-gpu/src/cas/LICENSE.txt)) |
+
 ## Portes da 0.6.18 (motor FAVELA-34) / Ports in 0.6.18 (engine FAVELA-34)
 
 Seis correções do larpcity/larp, GPL-3.0, com o autor e o PR na mensagem de cada commit em [`motor/`](motor/). / Six fixes from larpcity/larp, GPL-3.0; each commit in [`motor/`](motor/) names the author and the PR.

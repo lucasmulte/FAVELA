@@ -2,6 +2,40 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.25
+Lançador 0.6.25 + motor <!--motor-0.6.25-->**motor a definir**<!--/motor-->. As versões 0.6.22 a 0.6.24 foram só testes internos e não saíram.
+
+**O que foi testado onde:** testes automáticos do motor e do lançador, e medições em **um só PC, com NVIDIA RTX, em 4K**. *(não visto no jogo)* marca o que só passou nos testes automáticos. Nada foi testado em placa AMD ou Intel. Esta versão não promete mais quadros por segundo com as opções de fábrica.
+
+- **Controles:** aba Controle no lançador (teclas, mouse e botões, a pé, no carro e em aeronaves); DualSense com destino do som, volume, luz, gatilhos e vibração; teclas próprias para aeronaves, Alt esquerdo anda devagar, mouse nos menus do jogo. *(não visto no jogo)*
+- **Telas:** carregamento em tela cheia com contagem dos shaders *(não visto no jogo)*; F9 com gráfico de 12 segundos, canto, opacidade e tamanho; F10 com página inicial, busca, grupos de abas, mouse e dicas do controle em uso *(página nova não vista no jogo)*.
+- **Câmera:** vinheta, vinheta da mira, bordas escuras, ondas de calor e desfoque podem ser desligados; de fábrica, como no jogo. *(não visto no jogo)*
+- **Som:** volta sozinho quando o Windows perde e recupera a saída de som. *(não visto no jogo)*
+- **Imagem:** iluminação global em Ultra roda como Alta (a escolha continua salva); interiores sem ray tracing deixam de ficar pretos (medido em um quarto do jogo); no perfil Xbox 360, o TAA do próprio jogo tira o pontilhado de fios e folhas.
+- **Conquistas:** o aviso dentro do jogo mostra a figura da conquista, e um arquivo estragado não apaga mais o que já estava registrado. *(não visto no jogo)*
+- **Benchmark no lançador:** curto (6 lugares, 2 minutos medidos) ou completo (30 lugares, 10 minutos medidos), com as suas opções e numa cópia dos seus dados. A comparação pela internet está desligada. *(não visto no jogo)*
+- **Lançador:** seções que não fecham sozinhas, estado de cada mod na última partida, importar saves, predefinição ajustada à memória de vídeo, desfazer a última predefinição. Mods com código continuam bloqueados no online, e a tela agora diz isso.
+- **Vêm desligados:** limite de espera do Reflex (15 ms ou automático; troca quadros por atraso no controle) e limpeza da memória de vídeo.
+- **Código-fonte:** esta versão publica também o código dos motores da 0.6.19 à 0.6.21, que tinham saído sem ele.
+- Depois de atualizar, parte dos shaders é preparada de novo, uma vez.
+
+## 0.6.21
+Lançador 0.6.21 + o mesmo motor da 0.6.20 (**FAVELA-37**, commit 3067ab3). [Código-fonte do motor](https://github.com/lucasmulte/FAVELA/tree/c8f4514deb8d11b83c229ad1473f741c20ab7fdc/motor), publicado depois, com a 0.6.25.
+- O instalador passa a levar o lançador completo em arquivo único: corrige a falha ao reabrir depois de instalar a 0.6.20.
+- A janela guarda o resultado da atualização mesmo quando uma mensagem de progresso chega atrasada.
+
+## 0.6.20
+Lançador da 0.6.19 + motor **FAVELA-37** (commit 3067ab3). Trocada no mesmo dia pela 0.6.21; a página de download não está mais no ar. [Código-fonte do motor](https://github.com/lucasmulte/FAVELA/tree/c8f4514deb8d11b83c229ad1473f741c20ab7fdc/motor), publicado depois, com a 0.6.25.
+- Entrada e F10 novos, preparo dos shaders dentro da janela do jogo e o resultado dos mods por partida.
+- Corte de uma espera do processador (K5), desligado por padrão.
+
+## 0.6.19
+Lançador 0.6.19 + motor **FAVELA-36** (commit 4c303ee). [Código-fonte do motor](https://github.com/lucasmulte/FAVELA/tree/161629a626aef92f149d124ee7f6c5486695fde5/motor), publicado depois, com a 0.6.25.
+- **Builds da comunidade:** downloads que continuam de onde pararam, SHA-256 do projeto conferido quando publicado, e gestão de versões.
+- **Adicionar à Steam**, em Configurações > Lançador.
+- **Mods** em cartões com foto e atualização; revisão das abas Online, Saves, DLSS/FSR/XeSS, Conquistas, Fotos e Benchmark.
+- **Motor:** portes de preparo de CPU do vodka e FP16 nativo em dois programas ligado por padrão. A nota original dizia "sem mudança de motor"; o motor era outro, o FAVELA-36, no lugar do FAVELA-34 da 0.6.18.
+
 ## 0.6.18
 Lançador 0.6.18 + motor **FAVELA-34** (commit b66399b).
 - **A tabela BCPack é baixada pelo lançador** da página de releases do FAVELA (hoje, do anexo da v0.6.17; a 0.6.18 não anexa a tabela) e instalada só se tiver 77.982 bytes e o SHA-256 conhecido. O instalador não traz a tabela.

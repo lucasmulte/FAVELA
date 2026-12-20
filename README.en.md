@@ -4,11 +4,11 @@
 
 <p align="center">
   <img alt="NVIDIA RTX recommended" src="https://img.shields.io/badge/NVIDIA%20RTX-recommended-b184f5">
-  <img alt="AMD Radeon supported" src="https://img.shields.io/badge/AMD%20Radeon-supported-e0607e">
+  <img alt="AMD Radeon in testing" src="https://img.shields.io/badge/AMD%20Radeon-in%20testing-e0607e">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Bring your own game" src="https://img.shields.io/badge/bring%20your%20own-game-f0a060">
   <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue">
-  <img alt="Version 0.6.15" src="https://img.shields.io/badge/version-0.6.15-107c10">
+  <img alt="Version 0.6.25" src="https://img.shields.io/badge/version-0.6.25-107c10">
 </p>
 
 <p align="center"><a href="README.md">Português</a> · <b>English</b> · <a href="#install">Install</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="docs/FAQ.md">Common questions</a> · <a href="#privacy">Privacy</a> · <a href="CREDITOS.md">Credits</a></p>
@@ -33,7 +33,7 @@
 | | |
 |---|---|
 | **Windows** | Windows 11, 64-bit |
-| **Graphics** | **NVIDIA RTX recommended** (DLSS, frame generation up to 6x on RTX 50, Reflex). **AMD Radeon works too** (FSR 4 on RX 9000, FSR 3.1 on others, Anti-Lag 2) |
+| **Graphics** | **NVIDIA RTX recommended** (DLSS, frame generation up to 6x on RTX 50, Reflex). **AMD Radeon:** included, but not tested by us (FSR 4 on RX 9000, FSR 3.1 on others, Anti-Lag 2) |
 | **CPU** | a recent, strong CPU (the game weighs more on the CPU than on the card) |
 | **Memory** | 64 GB RAM recommended |
 | **Disk** | about 10 GB for the prepared graphics data |
@@ -55,11 +55,31 @@
 
 **Updates:** when a new version comes out, the launcher tells you and updates with **one click**.
 
-On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **In 0.6.15 the shader translator changed, so after updating this preparation runs once more.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
+On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **Updating to 0.6.25 repeats part of this preparation once.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
 
-**Version 0.6.15:** launcher 0.6.15 and engine FAVELA-32. It brings vodka v0.7.1's particle fix (flickering smoke and particles on NVIDIA; on screen it still needs more people checking), stability ports from larpcity/larp and vodka, **Intel XeSS** (Super Resolution, and frame generation with XeLL at 2x outside Intel; the DLLs come from Intel's official release, never in the installer), **AMD** stability ports from larp-amd and vodka-rdna, the launcher with Codex's visual pass and new screens (Performance with the "1% low" estimated and labelled as such, Updates, Diagnostics, Appearance, Profile), the **Support FAVELA** card (LivePix), a reorganized DLSS tab with **Install recommended**, and the unofficial extras installable on any NVIDIA card, with confirmation outside their support. It also brings a first-run language choice (English first, Portuguese second) in the installer and the launcher, our **Discord server** with Discord and GitHub buttons in the launcher ([discord.gg/cEvWbuRT9K](https://discord.gg/cEvWbuRT9K)), the **PortWatch community mod catalogue** on the Mods tab (code mods only with a switch and a confirmation, downloads checked from each mod's own GitHub release, never in an online session), Codex's design pass 042 (our own marks; in the launcher, a logs consent with two equal choices and nothing sent before you choose; in the installer too, two choices and none preselected), larpcity/larp #6697's alias-texture fix and a native mod loader that no longer loads twice with ViceHook (#2741). **XeSS and the AMD ports were not tested on a real Intel or AMD card**; everything that runs in game was seen only on the reference PC's RTX. After updating, the shaders are prepared once more. See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.15) and the [CHANGELOG](CHANGELOG.md).
+**Version 0.6.25:** launcher 0.6.25 with the engine <!--motor-0.6.25-->**motor a definir**<!--/motor-->. It brings the **Controls** tab (keys, mouse, buttons and DualSense), redone **F9** and **F10**, a new loading screen, camera effects you can turn off, a **benchmark** in the launcher, pictures in the achievement notices and **Add to Steam**. Much of it passed only the automatic tests and has not been seen in game yet; the [CHANGELOG](CHANGELOG.md) (in Portuguese) says which parts. It **does not promise more frames per second** with the default options. See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
 
-**Performance of 0.6.15:** Measured in game (4K, RT, DLSS Quality, 2x frame generation, copy of the save): same frame time as 0.6.14 in the same session (~40.4 ms per frame; 0.6.14 40.5/40.3, 0.6.15 40.4/40.6). No drops and no card errors. The final engine tested again: 40.3/40.6 ms, no crash and no lost card.
+### Off by default
+
+- **Reflex wait limit** (DLSS tab and F10; NVIDIA only, with Reflex on): `15 ms` or `automatic`. Measured on a single PC, in four places of the game: in heavy scenes, 5 to 10 ms less per frame, with 6 to 17 ms more controller delay.
+- **Video memory clean-up** when it passes Windows' limit.
+- **Reflex 2**, the mechanics (first person, field of view and others) and community FPS.
+- **Comparing benchmarks online** is not open yet.
+
+### Known issues
+
+<a id="known-issues"></a>
+
+- **Global illumination at Ultra runs as High:** the game's Ultra still shows defects. Your choice stays saved, and F10 says so.
+- **Without ray tracing, outdoors:** a yellowish picture, too bright under roofs, and puddles that reflect little sky. In the Series S and Xbox 360 profiles, turning ray tracing off may not give more frames.
+- **Blocky shadows** in some outdoor scenes and **sound stutters**: cause not found yet. Send the log with **Report a problem**.
+- **An outline around the character** with NVIDIA frame generation: use fixed 2x.
+- **DualSense with sound on the controller only:** an echo of the voice may remain on the PC.
+- **AMD and Intel:** nothing in this version was tested on a card from either maker.
+- **The installer is not signed:** Windows may warn you. Check the SHA-256.
+- In German, French, Polish, Turkish and Chinese, part of the F10 text shows in English.
+
+Earlier versions: see the [CHANGELOG](CHANGELOG.md).
 
 ### How to install your BCPack table
 
@@ -83,6 +103,11 @@ To do it by hand instead: create the folder `%LOCALAPPDATA%\FAVELA\bcpack\` and 
 - **HDR**, **full screen**, borderless or windowed; console-named **presets** Xbox 360 < Xbox One < Xbox Series S < Xbox Series X Medium < Xbox Series X High < PS5 Pro < PC (and Custom) with the **Series X** or **Series S** look; **Set up for my PC** chooses for you; crowd and traffic density.
 - **Outputs** 16:9, ultrawide, **16:10** (2560x1600, 1920x1200, 1680x1050, 1280x800) and 1600x900; **DLAA on the Series S** up to 1440 lines.
 - **Mechanics** (F10): first person, field of view, vehicle camera auto-center and no cinema bars, all off by default; **Native** without AI (the game's TAA at 100%) apart from DLAA; **Reflex 2** experimental.
+- **Controls tab:** change keys, mouse and buttons, on foot, in cars and in aircraft; on the DualSense, choose where the sound plays, its volume, the light, the triggers and the rumble.
+- **Benchmark:** short (2 minutes measured) or full (10 minutes measured), always in the same places of the game, with your own options; the result stays on your PC.
+- **F9:** frames per second with a graph of the last 12 seconds, and your choice of corner, opacity and size.
+- **Camera effects:** vignette, dark edges, heat haze and depth of field can be turned off.
+- **Add to Steam:** puts FAVELA in your library, with cover and icon.
 - **Controls:** DualSense with adaptive triggers, light bar, HD haptics and speaker (USB and Bluetooth); button prompts that **switch by themselves** between PlayStation, Xbox and keyboard; PC-style keyboard and mouse.
 - **F10 menu** (or **△ + ↑** on the pad): engine options that **apply with the arrows, no Enter**, the preset at the top and small white marks of whose each option is; **story-mode mods** (wanted level, weather, hour, any vehicle and more) and **extreme mods** (size, swap the car and more), with favourites and a **small mods window** over the game. In extreme mods, spawning a person/animal works (tested in game); becoming a character still does not work and is shown as unavailable.
 - **Online and co-op:** a simple Online screen, separate saves for Single, Multiplayer and Co-op, servers' ping and region, a **Network** tab in the F10 menu.

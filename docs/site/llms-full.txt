@@ -8,7 +8,7 @@ Repository: https://github.com/lucasmulte/FAVELA
 Download: https://github.com/lucasmulte/FAVELA/releases/latest
 License: GPL-3.0-or-later (engine); launcher distributed in binary form with its terms in the install folder
 Languages: Portuguese (pt-BR) and English
-Current version: 0.6.15
+Current version: 0.6.25
 
 ## What it is
 
@@ -20,13 +20,13 @@ FAVELA has two parts:
 ## Requirements
 
 - Windows 11, 64-bit
-- DirectX 12 graphics card. NVIDIA RTX recommended (DLSS, DLAA, frame generation 2x to 6x on supported cards, Reflex). AMD Radeon supported (FSR 4 on RX 9000, FSR 3.1 on others, FSR frame generation, Anti-Lag 2)
+- DirectX 12 graphics card. NVIDIA RTX recommended (DLSS, DLAA, frame generation 2x to 6x on supported cards, Reflex). AMD Radeon included, not tested by the project (FSR 4 on RX 9000, FSR 3.1 on others, FSR frame generation, Anti-Lag 2)
 - A recent, strong CPU; the game is heavier on the CPU than on the GPU
 - 64 GB RAM recommended
 - About 10 GB of disk for prepared graphics data
 - .NET 10 Desktop Runtime
 - The user's own copy of the game, obtained legally
-- The user's own BCPack table; FAVELA does not include it and never downloads it. Without it some ground and map textures render black
+- A BCPack table: not in the installer; since 0.6.18 the launcher downloads it from the project's releases page and checks its size and SHA-256, or the user picks a file. Without it some ground and map textures render black
 - Controller: DualSense (USB or Bluetooth), Xbox controller, or keyboard and mouse
 
 ## Install
@@ -34,7 +34,7 @@ FAVELA has two parts:
 1. Download `FAVELA-Setup-<version>.exe` from the latest release. Optionally check the SHA-256 against `SHA256SUMS.txt`. Windows may warn because the installer is not code-signed.
 2. Install; no administrator rights are needed.
 3. Start FAVELA and pick the game folder (it searches on first start).
-4. Point the launcher to your own BCPack table with "Choose my BCPack file…".
+4. The launcher downloads and checks the BCPack table. Without internet, use "Choose my BCPack file…".
 5. For DLSS, download NVIDIA's official libraries in the launcher's DLSS tab (signature-checked). AMD FSR ships with the installer.
 6. Choose a preset (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Medium, Xbox Series X High, PS5 Pro or PC) or "Set up for my PC", then press PLAY.
 
@@ -58,10 +58,10 @@ Q: Is it free?
 A: Yes. Free download; the engine is free software under GPL-3.0-or-later.
 
 Q: Does it work on AMD?
-A: Yes, on AMD Radeon cards with DirectX 12, with FSR and Anti-Lag 2. DLSS, NVIDIA frame generation and Reflex are NVIDIA only.
+A: It should, on AMD Radeon cards with DirectX 12, with FSR and Anti-Lag 2, but the project has no AMD card to test. DLSS, NVIDIA frame generation and Reflex are NVIDIA only.
 
 Q: Some textures are black.
-A: Your own BCPack table is missing.
+A: The BCPack table is missing.
 
 Q: The first start shows a black screen.
 A: Normal; shaders are being prepared once.

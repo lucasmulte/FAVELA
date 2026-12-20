@@ -44,9 +44,9 @@ If the file does not fit (empty, wrong size or wrong content), the launcher says
 
 ## I have an AMD card. Does it work?
 
-**Yes.** FAVELA works on AMD Radeon cards with DirectX 12.
+**It should, but we have not tested it.** FAVELA includes support for AMD Radeon cards with DirectX 12; the project only has an NVIDIA card to test with.
 
-**What works on AMD:**
+**What is included for AMD:**
 
 - AMD's **FSR**, which **comes with the installer** (from version 0.6.12). You do not need to download anything to start. To update it, use the **DLSS** tab, on the FSR card.
 - **FSR 4** on **RX 9000** cards and **FSR 3.1** on the others.
@@ -119,13 +119,13 @@ If it crashes again, send the report: on the next game, FAVELA keeps a trail of 
 
 ## Does FAVELA send the game logs?
 
-**Yes, if you allow it** (it comes on, as recommended). At the end of each game, the launcher sends the **log** (a text file with what the game did), **already cleaned and anonymous**, to the project. This helps find and fix problems without you doing anything.
+**Only if you allow it.** The installer asks, with two choices and none preselected. At the end of each game, the launcher sends the **log** (a text file with what the game did), **already cleaned and anonymous**, to the project. This helps find and fix problems without you doing anything.
 
 - **Sent:** graphics card, driver, Windows, FAVELA and engine version, the picture options and the game's technical log.
 - **Not sent:** your name, the PC's name, your folders, IP, e-mail, saves, game files or the BCPack table. They are removed or replaced before anything leaves your PC.
 - Games **with a problem** (the game crashed or failed) become a report on the project's GitHub, with nothing personal. The others only enter a daily count.
 - Logs are deleted after 30 to 60 days. Without internet, they are kept on your PC and go later.
-- **To turn it off:** in the launcher, **Settings → Launcher**, untick **Send logs (recommended)**. The choice is also shown during installation.
+- **To turn it off:** in the launcher, **Settings → Launcher**, untick **Send logs**. The choice is also shown during installation.
 
 ## How to report a problem
 

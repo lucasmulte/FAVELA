@@ -44,9 +44,9 @@ Se o arquivo não servir (vazio, tamanho errado ou conteúdo errado), o lançado
 
 ## Tenho placa AMD. Funciona?
 
-**Sim.** O FAVELA funciona em placas AMD Radeon com DirectX 12.
+**Deve funcionar, mas não testamos.** O FAVELA inclui suporte a placas AMD Radeon com DirectX 12; o projeto só tem uma placa NVIDIA para testar.
 
-**O que funciona na AMD:**
+**O que está incluído para AMD:**
 
 - **FSR** da AMD, que já **vem no instalador** (a partir da versão 0.6.12). Não precisa baixar nada para começar. Para atualizar, use a aba **DLSS**, no cartão do FSR.
 - **FSR 4** nas placas **RX 9000** e **FSR 3.1** nas outras.
@@ -119,13 +119,13 @@ O **RivaTuner Statistics Server (RTSS)**, o **MSI Afterburner** e programas pare
 
 ## O FAVELA envia o registro das partidas?
 
-**Sim, se você deixar** (vem ligado, como recomendado). Ao fim de cada partida, o lançador manda o **registro** (um arquivo de texto com o que o jogo fez), **já limpo e anônimo**, para o projeto. Isso ajuda a achar e corrigir problemas sem você precisar fazer nada.
+**Só se você deixar.** O instalador pergunta, com duas escolhas e nenhuma marcada. Ao fim de cada partida, o lançador manda o **registro** (um arquivo de texto com o que o jogo fez), **já limpo e anônimo**, para o projeto. Isso ajuda a achar e corrigir problemas sem você precisar fazer nada.
 
 - **Vai:** placa de vídeo, driver, Windows, versão do FAVELA e do motor, as opções de imagem e o registro técnico da partida.
 - **Não vai:** o seu nome, o nome do PC, as suas pastas, IP, e-mail, saves, arquivos do jogo nem a tabela BCPack. Isso é tirado ou trocado antes de sair do seu PC.
 - Partidas **com problema** (o jogo caiu ou deu erro) viram um relato no GitHub do projeto, sem nada pessoal. As outras entram só numa contagem por dia.
 - Os registros são apagados depois de 30 a 60 dias. Sem internet, ficam guardados no seu PC e vão depois.
-- **Para desligar:** no lançador, **Configurações → Lançador**, desmarque **Enviar registros (recomendado)**. A escolha também aparece na instalação.
+- **Para desligar:** no lançador, **Configurações → Lançador**, desmarque **Enviar registros**. A escolha também aparece na instalação.
 
 ## Como reportar um problema
 
