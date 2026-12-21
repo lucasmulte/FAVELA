@@ -1,0 +1,168 @@
+{
+ "versao": 1,
+ "rota": "camera-rapido",
+ "revisao": "2026-12-14a",
+ "nome": "Rota de camera - Rapido (2 min: centro, via expressa, sobrevoo alto)",
+ "total_s": 120,
+ "meta_fps": 30,
+ "inicio_esperado": {
+  "pos": [
+   -5356.1,
+   3484.4,
+   66.6
+  ],
+  "tolerancia_m": 5
+ },
+ "espera_mundo_s": 45,
+ "creditos": "Coordenadas: dados comunitarios do mapa (gtadb.org and contributors; Open GTA 6 Map, fbritoferreira), CC BY 4.0, convertidos para metros do mundo e ajustados (alturas sobre o mapa de alturas do titulo); rua do motel: posicoes dos nossos logs. Erro tipico de 6 a 90 m: os trilhos ficam altos por isso.",
+ "cenas": [
+  {
+   "id": "centro",
+   "nome": "Centro (camera)",
+   "duracao_s": 40,
+   "assentar_s": 20,
+   "assentar_max_s": 90,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": null,
+    "pessoas": null
+   },
+   "radar": null,
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "altura_min": 55,
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -230,
+       -640
+      ],
+      "altura": 50,
+      "rumo": 45.0,
+      "inclinacao": -12
+     },
+     {
+      "t": 40,
+      "pos": [
+       -230,
+       560
+      ],
+      "altura": 50,
+      "rumo": 45.0,
+      "inclinacao": -12
+     }
+    ]
+   },
+   "nota": "Trilho (-230,-640) -> (-230,560), 1200 m a 30 m/s, 50 m sobre o mapa (minimo 55), rumo da camera 45 (noroeste): predios a esquerda, baia a direita."
+  },
+  {
+   "id": "via_expressa",
+   "nome": "Via expressa (camera)",
+   "duracao_s": 40,
+   "assentar_s": 20,
+   "assentar_max_s": 90,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": null,
+    "pessoas": null
+   },
+   "radar": null,
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "altura_min": 30,
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -230,
+       560
+      ],
+      "altura": 25,
+      "rumo": 257.7,
+      "inclinacao": -8
+     },
+     {
+      "t": 11.449,
+      "pos": [
+       243,
+       457
+      ],
+      "altura": 25,
+      "rumo": 264.4,
+      "inclinacao": -8
+     },
+     {
+      "t": 40,
+      "pos": [
+       1450,
+       480
+      ],
+      "altura": 25,
+      "rumo": 271.1,
+      "inclinacao": -8
+     }
+    ]
+   },
+   "nota": "Macalister Causeway: (-230,560) -> (243,457) -> (1450,480), 1691 m a 42 m/s, 25 m sobre o mapa (minimo 30), olhando para a frente."
+  },
+  {
+   "id": "sobrevoo",
+   "nome": "Sobrevoo alto (camera)",
+   "duracao_s": 40,
+   "assentar_s": 25,
+   "assentar_max_s": 100,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": null,
+    "pessoas": null
+   },
+   "radar": null,
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "altura_min": 320,
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       1700,
+       650
+      ],
+      "altura": 80,
+      "rumo": 90.0,
+      "inclinacao": -25
+     },
+     {
+      "t": 40,
+      "pos": [
+       -1100,
+       650
+      ],
+      "altura": 80,
+      "rumo": 90.0,
+      "inclinacao": -25
+     }
+    ]
+   },
+   "nota": "(1700,650) -> (-1100,650), 2800 m a 70 m/s, o maior entre 320 m e o mapa + 80 m, rumo 90 (oeste), inclinacao -25."
+  }
+ ]
+}

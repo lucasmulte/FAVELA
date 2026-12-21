@@ -1,0 +1,286 @@
+{
+ "versao": 1,
+ "rota": "favela-curta",
+ "revisao": "2-rc1",
+ "nome": "Benchmark curto (2 min medidos)",
+ "nome_en": "Short benchmark (2 min measured)",
+ "total_s": 120,
+ "meta_fps": 30,
+ "espera_mundo_s": 20,
+ "creditos": "Codigo e pontos dos nossos logs e rotas. Trilhos da cidade, da praia e do pantano: gtadb.org and contributors e Open GTA 6 Map (fbritoferreira), CC BY 4.0, pela nossa rota-camera-completo-v1. loja_posto, parada_caminhoes e fazenda: AvixWinner/open-all-interiors @f7cbb49 (GPL-3.0). lanchonete e bairro: kylepelham/El1xr docs/trainer-script.md (GPL-3.0).",
+ "cenas": [
+  {
+   "id": "varanda_210",
+   "nome": "Varanda do motel",
+   "nome_en": "Motel walkway",
+   "tipo": "primeira_pessoa",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5362.5,
+     3485.6,
+     66.7
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5362.5,
+      3485.6,
+      67.4
+     ],
+     "rumo": 210,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "posto_vivo",
+   "nome": "Posto movimentado",
+   "nome_en": "Busy gas station",
+   "tipo": "transito",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "ancora": {
+    "jogador": [
+     -5303.9,
+     3563.9,
+     64.9
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5303.9,
+      3563.9,
+      65.6
+     ],
+     "rumo": 210,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "trevo_aereo",
+   "nome": "Viaduto e estradas",
+   "nome_en": "Overpass and roads",
+   "tipo": "rodovia",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5303.9,
+     3563.9,
+     64.9
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5397.1,
+      3526.1,
+      111.3
+     ],
+     "rumo": 234.5,
+     "inclinacao": -11.4
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "baia_30",
+   "nome": "Baía vista do deque",
+   "nome_en": "Bay from the deck",
+   "tipo": "campo",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -2352.7,
+     -5522.4,
+     7.0
+    ],
+    "rumo": 30,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -2359.7,
+      -5510.3,
+      9.0
+     ],
+     "rumo": 30,
+     "inclinacao": -2
+    }
+   },
+   "nota": "Camera 14 m a frente do deque, para o entulho da historia ficar fora do quadro."
+  },
+  {
+   "id": "rodovia",
+   "nome": "Rodovia à noite",
+   "nome_en": "Highway at night",
+   "tipo": "rodovia",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -1342.2,
+     -1344.0,
+     17.8
+    ],
+    "rumo": 338.6,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -1342.2,
+      -1344.0,
+      18.8
+     ],
+     "rumo": 338.6,
+     "inclinacao": -4.6
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "cidade_obra",
+   "nome": "Rua da cidade",
+   "nome_en": "City street",
+   "tipo": "cidade",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "fixa": {
+     "pos": [
+      -441.1,
+      1278.2,
+      10.5
+     ],
+     "rumo": 140.9,
+     "inclinacao": 2.1
+    }
+   },
+   "nota": ""
+  }
+ ]
+}

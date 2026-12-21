@@ -1,0 +1,55 @@
+{
+ "rota": "nenhuma",
+ "bracos": [
+  {
+   "id": "N-base-a",
+   "motor": "dlss5base",
+   "save": "c33p",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1"
+   },
+   "ajustes": {}
+  },
+  {
+   "id": "N-novo-a",
+   "motor": "dlss5p",
+   "save": "c33p",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1"
+   },
+   "ajustes": {}
+  },
+  {
+   "id": "N-novo-b",
+   "motor": "dlss5p",
+   "save": "c33p",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1"
+   },
+   "ajustes": {
+    "dlss5": "on"
+   }
+  },
+  {
+   "id": "N-base-b",
+   "motor": "dlss5base",
+   "save": "c33p",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1"
+   },
+   "ajustes": {}
+  }
+ ]
+}

@@ -1,0 +1,65 @@
+{
+ "versao": 1,
+ "rota": "camera-p10",
+ "revisao": "2026-12-14a",
+ "nome": "Prova minima: 10 s na rua do motel (camera)",
+ "total_s": 10,
+ "meta_fps": 30,
+ "inicio_esperado": {
+  "pos": [
+   -5356.1,
+   3484.4,
+   66.6
+  ],
+  "tolerancia_m": 5
+ },
+ "espera_mundo_s": 45,
+ "creditos": "Pontos: posicoes do personagem nos nossos logs, z + 1,5 m.",
+ "cenas": [
+  {
+   "id": "rua_motel",
+   "nome": "Rua do motel (camera)",
+   "duracao_s": 10,
+   "assentar_s": 20,
+   "assentar_max_s": 90,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": null,
+    "pessoas": null
+   },
+   "radar": null,
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -5326.2,
+       3481.3,
+       68.3
+      ],
+      "rumo": 331.2,
+      "inclinacao": -5
+     },
+     {
+      "t": 10,
+      "pos": [
+       -5312.1,
+       3506.9,
+       67.1
+      ],
+      "rumo": 331.2,
+      "inclinacao": -5
+     }
+    ]
+   },
+   "nota": "(-5326.2,3481.3) -> (-5312.1,3506.9), 29 m a 3 m/s, olhos a 1,5 m sobre o personagem dos logs."
+  }
+ ]
+}

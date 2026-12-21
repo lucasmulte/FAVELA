@@ -1,0 +1,115 @@
+{
+ "versao": 1,
+ "rota": "cenas-ancoradas-vista-jogo",
+ "revisao": "2026-12-19a",
+ "nome": "Cenas ancoradas: motel exterior, rua, interior (camera de jogo atras do personagem)",
+ "total_s": 90,
+ "meta_fps": 30,
+ "espera_mundo_s": 20,
+ "vista": "jogo",
+ "creditos": "Posicoes do personagem lidas nos nossos logs (linha observe dos mods).",
+ "cenas": [
+  {
+   "id": "motel_exterior",
+   "nome": "Patio do motel (exterior)",
+   "duracao_s": 30,
+   "assentar_s": 45,
+   "assentar_max_s": 240,
+   "capturas": 2,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "desenhos_esperados": null,
+   "ancora": {
+    "jogador": [
+     -5336.1,
+     3495.8,
+     66.7
+    ],
+    "rumo": 119.7,
+    "tolerancia_m": 0.5,
+    "local": "exterior",
+    "mostrar_jogador": true
+   },
+   "nota": "Parado no patio, virado para os quartos."
+  },
+  {
+   "id": "rua",
+   "nome": "Rua do motel (exterior)",
+   "duracao_s": 30,
+   "assentar_s": 45,
+   "assentar_max_s": 240,
+   "capturas": 2,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "desenhos_esperados": null,
+   "ancora": {
+    "jogador": [
+     -5312.1,
+     3506.9,
+     65.6
+    ],
+    "rumo": 331.2,
+    "tolerancia_m": 0.5,
+    "local": "exterior",
+    "mostrar_jogador": true
+   },
+   "nota": "Na rua, olhando ao longo dela."
+  },
+  {
+   "id": "interior",
+   "nome": "Patio do motel visto das portas (exterior)",
+   "duracao_s": 30,
+   "assentar_s": 45,
+   "assentar_max_s": 240,
+   "capturas": 2,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "desenhos_esperados": null,
+   "ancora": {
+    "jogador": [
+     -5356.1,
+     3484.4,
+     66.6
+    ],
+    "rumo": 322.0,
+    "tolerancia_m": 0.5,
+    "local": "exterior",
+    "mostrar_jogador": true
+   },
+   "nota": "Conferido no jogo em 19/12: este ponto e o patio, fora dos quartos."
+  }
+ ]
+}
