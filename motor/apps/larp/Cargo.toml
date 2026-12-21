@@ -27,6 +27,9 @@ larp-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
+[dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
@@ -45,6 +48,9 @@ tracy = ["larp-tracy/tracy"]
 aftermath = ["larp-hle/aftermath"]
 # FAVELA: the build to hand out (`--features external-tables`): no BCPack tables inside.
 external-tables = ["larp-hle/external-tables"]
+# DLSS 5's proof (stages 1 and 2, the saved pairs, every `LARP_DLSS5*` variable): it goes past
+# the hold on the setting. Never in a release (`larp-gpu` `nr.rs`).
+dlss5-experimento = ["larp-hle/dlss5-experimento"]
 
 [lints]
 workspace = true

@@ -212,7 +212,7 @@ pub fn run(
             Some(Some(prompts::Style::PlayStation)) => {
                 Some(("PlayStation symbols", || Some(prompts::Style::PlayStation)))
             }
-            Some(Some(prompts::Style::KeyCaps)) => Some(("Keyboard key caps", || Some(prompts::Style::KeyCaps))),
+            Some(Some(_)) => Some(("Keyboard key caps", || Some(prompts::Style::KeyCaps))),
             None => Some(("of the device in use", prompts_in_use)),
         };
         if let (Some((label, wanted)), Some(b)) = (wanted, build) {
@@ -220,6 +220,10 @@ pub fn run(
             if let Some(keys) = mnk::prompt_keys() {
                 prompts::use_bound_keys(keys);
                 prompts::use_printed_letters(mnk::printed_letters());
+                // B13: each seat's key caps (driving: W on the throttle).
+                if let Some(seats) = mnk::seat_prompt_keys() {
+                    prompts::use_seat_keys(seats);
+                }
             }
             // SAFETY: the mapped and bound image of the build the offsets belong to, before
             // any title thread runs.
@@ -259,6 +263,8 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    // FAVELA: both off unless asked for (`LARP_ALLOC16_RACE_FIX`, `LARP_ALLOC16_WATCH`).
+    crate::alloc16::install(&hash, image.base());
     let pools_enlarged = crate::hooks::capacities(&hash, image.base());
     // 13/12, Series S DLAA (vodka bc10254c): the render pools and the back buffers' block all patched for
     // the output this run asks for, the upscaler may render natively there (larp_gpu::dlss::native_allowed).
@@ -288,6 +294,8 @@ pub fn run(
     crate::hooks::tex_jobs(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
+    // FAVELA: off unless asked for (`LARP_VOZ_SONDA`, `LARP_VOZ_IA`).
+    crate::hooks::voz(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());

@@ -1563,6 +1563,12 @@ fn skips_out(p: &Program, deep: bool, loops: bool) -> Option<Program> {
         copy_through_phis(p, &mut copy);
     }
     let root = |v: Value| if deep { follow(&copy, v) } else { v };
+//~ ray tracing
+    // FAVELA (`LARP_SHADOW_LOOPS_OPEN`): only the proof of an endless loop keeps a skip, not
+    // the caution about any loop a region that reads lanes may go round. Only with the marks
+    // ([`gone_on`]): a wave with no lane left leaves each loop at its next test.
+    let open = gone_on() && crate::emit::by_hash::loops_open();
+//~ end
     // Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
     // keep `s_cbranch_execz` skips whose skipped region contains a loop that never ends
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
@@ -1685,7 +1691,12 @@ fn skips_out(p: &Program, deep: bool, loops: bool) -> Option<Program> {
                 loop {
                     budget -= 1;
                     if budget == 0 {
-                        return false;
+//~ ray tracing
+                        // (nothing proved either way: the caution `open` leaves out is kept)
+                        return open;
+//~ was
+//                        return false;
+//~ end
                     }
                     let (decided, next) = step(at);
                     if !decided {
@@ -1738,7 +1749,11 @@ fn skips_out(p: &Program, deep: bool, loops: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+//~ ray tracing
+        decided_cycle(start.clone()) || !open && reads_lanes && any_cycle(start)
+//~ was
+//        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+//~ end
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {

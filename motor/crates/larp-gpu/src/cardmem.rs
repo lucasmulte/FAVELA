@@ -300,6 +300,70 @@ pub fn texture_drop_status() -> String {
     }
 }
 
+/// FAVELA (19/12): the settings' `vram_trim` (`LARP_VRAM_TRIM`): with the
+/// card's use past the system's budget, all the layer keeps only to save
+/// work (the kept mip textures) is given up at once, not only what the use is
+/// past the cache's line (`crate::mips` `Store::trim`). Off by default. No
+/// level the title shows changes: a kept texture is one no handle uses.
+static TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the last one was (milliseconds of the process), how many there were
+/// and what they gave up.
+static TRIM_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static TRIMS: AtomicU64 = AtomicU64::new(0);
+static TRIM_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The least time between two: what is dropped goes back to the system only
+/// once no list reads it and its heap is empty.
+const TRIM_EVERY_MS: u64 = 10_000;
+
+/// The settings' `vram_trim`.
+pub fn ask_trim(on: bool) {
+    if TRIM.swap(on, Relaxed) != on {
+        tracing::info!(target: "larp_gpu::host", on, "card memory: the layer's caches given up when the use passes the system's budget (vram_trim, LARP_VRAM_TRIM)");
+    }
+}
+
+/// Whether the caches are to be given up now, with the figures `f`.
+pub(crate) fn trim_due(f: &Figures) -> bool {
+    if !TRIM.load(Relaxed) {
+        return false;
+    }
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    // (From one on: 0 is "never".)
+    let now = BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let due = trim_now(f.used, f.budget, now, TRIM_LAST_MS.load(Relaxed));
+    if due {
+        TRIM_LAST_MS.store(now, Relaxed);
+    }
+    due
+}
+
+/// [`trim_due`]'s rule: past the budget, and [`TRIM_EVERY_MS`] since the `last` (0: none).
+fn trim_now(used: u64, budget: u64, now: u64, last: u64) -> bool {
+    budget > 0 && used > budget && (last == 0 || now >= last + TRIM_EVERY_MS)
+}
+
+/// A trim gave up `bytes`.
+pub(crate) fn trimmed_now(bytes: u64, f: &Figures) {
+    let nth = TRIMS.fetch_add(1, Relaxed) + 1;
+    TRIM_BYTES.fetch_add(bytes, Relaxed);
+    if nth <= 20 || nth.is_multiple_of(50) {
+        tracing::info!(
+            target: "larp_gpu::host",
+            nth,
+            dropped_mb = bytes >> 20,
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            "card memory: the use passed the system's budget, every kept mip texture no handle uses was given up (vram_trim)"
+        );
+    }
+}
+
+/// How many trims there were in this run and what they gave up; none before the first.
+pub(crate) fn trimmed() -> Option<(u64, u64)> {
+    let times = TRIMS.load(Relaxed);
+    (times > 0).then(|| (times, TRIM_BYTES.load(Relaxed)))
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
@@ -447,9 +511,18 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, cache_line, parse_place_pct, place_line, switch_on};
+    use super::{Figures, TRIM_EVERY_MS, cache_line, parse_place_pct, place_line, switch_on, trim_now};
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn the_trim_waits_for_the_budget_to_be_passed_and_between_two() {
+        assert!(!trim_now(8 * MB, 8 * MB, 5, 0), "at the budget: not past it");
+        assert!(trim_now(8 * MB + 1, 8 * MB, 5, 0));
+        assert!(!trim_now(9 * MB, 0, 5, 0), "no budget known");
+        assert!(!trim_now(9 * MB, 8 * MB, TRIM_EVERY_MS, 5));
+        assert!(trim_now(9 * MB, 8 * MB, TRIM_EVERY_MS + 5, 5));
+    }
 
     #[test]
     fn the_place_line_is_four_fifths_by_default_and_the_percent_is_bounded() {

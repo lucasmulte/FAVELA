@@ -38,7 +38,7 @@
 //! Story mode only. None of the title's cheat table is used (it marks the
 //! profile as having cheated): the functions are called themselves.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -347,7 +347,7 @@ static WEATHER_HELD: AtomicBool = AtomicBool::new(false);
 static SPAWN_ASKED_MS: AtomicU64 = AtomicU64::new(0);
 /// The deeds that are not done yet.
 static PENDING: Mutex<Pending> =
-    Mutex::new(Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), enter: None, proofed: Vec::new() });
+    Mutex::new(Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), enter: None, proofed: Vec::new(), scale: None });
 /// When (in ms since the start) the first of them is due; 0 with none.
 static PENDING_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -386,6 +386,8 @@ pub fn start(base: usize, queue: bool, tls_block: fn() -> usize) -> bool {
         if queue { "in the title's task queue 4 (its own cheats' queue)" } else { "at the title's game tick (LARP_MODS_TICK=1)" }
     );
     crate::mods_prova::start();
+    // FAVELA (14/12): the benchmark's camera route, with `LARP_BENCH_ROUTE` only.
+    crate::bench::start();
     true
 }
 
@@ -393,7 +395,7 @@ pub fn start(base: usize, queue: bool, tls_block: fn() -> usize) -> bool {
 /// deed that is not done yet and is due its next try, or a job of the
 /// script executor no script ran in time (dropped and said).
 fn wanted() -> bool {
-    if mods::orders_wait() || sized() || becoming() || crate::mods_script::overdue() || lists_pending() {
+    if mods::orders_wait() || sized() || becoming() || crate::mods_script::overdue() || lists_pending() || crate::bench::camera::outside_wanted() || every_frame() {
         return true;
     }
     let (on, next) = (mods::any_on(), PENDING_AT.load(Ordering::Relaxed));
@@ -535,7 +537,11 @@ fn carry_out() {
                 Order::Set(i, on) => (i, on, false),
                 Order::Do(i) => (i, true, true),
                 Order::LetGo => {
-                    let_go(base, ped, now);
+                    let_go(base, ped, now, None);
+                    continue;
+                }
+                Order::LetGoTab(extreme) => {
+                    let_go(base, ped, now, Some(extreme));
                     continue;
                 }
                 Order::Pick(i, value) => {
@@ -604,12 +610,15 @@ fn carry_out() {
         if ped.is_some() && crate::mods_lista::pending() {
             crate::mods_lista::look(crate::mods_lista::AT_ONCE, |key| {
                 // SAFETY: as above; the command takes a model's key.
-                unsafe { invoke(base, "IS_MODEL_VALID", &[key]) }.ok().map(|r| r[0] as u8 != 0)
+                invoke(base, "IS_MODEL_VALID", &[key]).ok().map(|r| r[0] as u8 != 0)
             });
         }
         become_step(base, ped, now);
         // (A job no script thread ran in time is dropped and said.)
         crate::mods_script::look_after();
+        // (FAVELA 14/12: the benchmark's fallback, the hidden player moved
+        // along the route, is carried out here, not on the script executor.)
+        crate::bench::camera::outside_step(base);
         if sized() {
             keep_size(ped);
         }
@@ -619,6 +628,42 @@ fn carry_out() {
             for i in mods::switched_on() {
                 let _ = apply(base, ped, MODS[i].key, true, false);
             }
+        }
+        // P5 (M-M9, M-M4): what holds only for the frame it is said in, said again.
+        if ped.is_some() && every_frame() {
+            per_frame(base);
+        }
+    }
+}
+
+/// P5 (M-M9, M-M4): the people's density chosen (its index in
+/// [`mods::DENSITIES`]; 0: the title's own) and the camera held calm: what
+/// the title takes for one frame only, so said at every turn.
+static PED_DENSITY_AT: AtomicUsize = AtomicUsize::new(0);
+static CAM_CALM: AtomicBool = AtomicBool::new(false);
+
+/// Whether anything is said at every turn ([`per_frame`]).
+fn every_frame() -> bool {
+    PED_DENSITY_AT.load(Ordering::Relaxed) != 0 || CAM_CALM.load(Ordering::Relaxed)
+}
+
+/// What holds for one frame said again: the people's density, the camera's
+/// shaking stopped.
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn per_frame(base: usize) {
+    // SAFETY: as the caller says; each command takes these cells.
+    unsafe {
+        let at = PED_DENSITY_AT.load(Ordering::Relaxed);
+        if let Some(&density) = mods::DENSITIES.get(at).filter(|_| at != 0) {
+            let cell = u64::from(density.to_bits());
+            let _ = invoke(base, "SET_PED_DENSITY_MULTIPLIER_THIS_FRAME", &[cell]);
+            let _ = invoke(base, "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME", &[cell]);
+        }
+        if CAM_CALM.load(Ordering::Relaxed) {
+            let _ = invoke(base, "STOP_GAMEPLAY_CAM_SHAKING", &[1]);
+            let _ = invoke(base, "SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE", &[u64::from(0.0f32.to_bits())]);
         }
     }
 }
@@ -689,10 +734,13 @@ unsafe fn apply_anywhere(base: usize, key: &str, on: bool) -> Result<(), &'stati
                     return Err(TIME_TAKEN);
                 }
                 at::<extern "system" fn(f32)>(base, &TIME_SCALE_SET)(1.0);
+                LAST_SCALE.store(1.0f32.to_bits(), Ordering::Relaxed);
                 Ok(())
             }
+            // (B47: the cap the title had before ours, or the one the player chose, back.)
             "never_wanted" if !on => {
-                at::<extern "system" fn(i32)>(base, &WANTED_SET_MAX_LEVEL)(MOST_WANTED);
+                let to = cap_after_never_wanted();
+                at::<extern "system" fn(i32)>(base, &WANTED_SET_MAX_LEVEL)(to);
                 Ok(())
             }
             _ => Err("nothing carries this mod out yet"),
@@ -849,6 +897,8 @@ struct Teleport {
     x: f32,
     y: f32,
     high: f32,
+    /// B43: the height of the place kept, if it is one.
+    kept: Option<f32>,
     back: [f32; 3],
     was_frozen: bool,
     wait: Wait,
@@ -877,6 +927,8 @@ struct Pending {
     /// The vehicles "indestructible vehicle" made so ([`vehicle_proof`]):
     /// given their own proof bits back when it is switched off.
     proofed: Vec<Proofed>,
+    /// B45: the game's speed is to be set back to 1, at this time or after.
+    scale: Option<u64>,
 }
 
 /// A vehicle whose proof bits "indestructible vehicle" set: where it was,
@@ -896,6 +948,7 @@ impl Pending {
             self.teleport.as_ref().map(|t| t.wait.next),
             self.weather,
             self.enter.as_ref().map(|e| e.wait.next),
+            self.scale,
         ]
             .into_iter()
             .chain(self.off.iter().map(|o| Some(o.next)))
@@ -952,9 +1005,9 @@ unsafe fn pending_steps(base: usize, ped: Option<usize>, now: u64) {
         return;
     }
     // (Taken out while the title is called: no lock is held over its functions.)
-    let (spawn, teleport, weather, off, enter) = {
+    let (spawn, teleport, weather, off, enter, scale) = {
         let mut p = pending();
-        (p.spawn.take(), p.teleport.take(), p.weather.take(), std::mem::take(&mut p.off), p.enter.take())
+        (p.spawn.take(), p.teleport.take(), p.weather.take(), std::mem::take(&mut p.off), p.enter.take(), p.scale.take())
     };
     // SAFETY: as the caller says.
     let (spawn, teleport, weather, off, enter) = unsafe {
@@ -966,10 +1019,15 @@ unsafe fn pending_steps(base: usize, ped: Option<usize>, now: u64) {
             enter.and_then(|e| enter_step(base, ped, e, now)),
         )
     };
+    // SAFETY: as the caller says.
+    let scale = scale.and_then(|when| unsafe { scale_step(base, when, now) });
     let mut p = pending();
     p.spawn = spawn;
     p.teleport = teleport;
     p.weather = weather;
+    if p.scale.is_none() {
+        p.scale = scale;
+    }
     // (The factory may have answered meanwhile: its newer vehicle is the one.)
     if p.enter.is_none() {
         p.enter = enter;
@@ -988,20 +1046,35 @@ unsafe fn pending_steps(base: usize, ped: Option<usize>, now: u64) {
 /// request is given back), a teleport waiting for its ground puts the
 /// player back where it was (or the vehicle it left, [`release_vehicle`]),
 /// a weather of ours is let go, and the vehicles made indestructible get
-/// their own proof bits back.
+/// their own proof bits back. P5 (B45, B11, M-M2 to M-M10): the game's
+/// speed and the car's power back, the tyres and the gravity of the
+/// vehicles left behind, the cap of stars, the recharge, the densities,
+/// the rain and the wind, the enemies' damage. `tab` (B06, C7): only the
+/// mods' tab's (`Some(false)`) or the extreme tab's (`Some(true)`); `None`:
+/// both.
 ///
 /// # Safety
 /// As [`pending_steps`].
-unsafe fn let_go(base: usize, ped: Option<usize>, now: u64) {
-    let (spawn, teleport) = {
+unsafe fn let_go(base: usize, ped: Option<usize>, now: u64, tab: Option<bool>) {
+    let (mods_tab, extreme_tab) = (tab != Some(true), tab != Some(false));
+    let (spawn, teleport) = if mods_tab {
         let mut p = pending();
         if WEATHER_HELD.load(Ordering::Relaxed) {
             p.weather = Some(now.max(1));
         }
+        // (B45: the game's speed back, once the title lets it be set.)
+        if f32::from_bits(LAST_SCALE.load(Ordering::Relaxed)) != 1.0 {
+            p.scale = Some(now.max(1));
+        }
         let taken = (p.spawn.take(), p.teleport.take());
         PENDING_AT.store(p.next(), Ordering::Relaxed);
         taken
+    } else {
+        (None, None)
     };
+    if mods_tab {
+        PED_DENSITY_AT.store(0, Ordering::Relaxed);
+    }
     // SAFETY: as the caller says; the request is the one the title was given.
     unsafe {
         if let Some(mut s) = spawn {
@@ -1019,23 +1092,92 @@ unsafe fn let_go(base: usize, ped: Option<usize>, now: u64) {
         // The vehicles made indestructible get their own proof bits back (the
         // switch's "off" did it already, unless it could not).
         if let Some(ped) = ped {
-            restore_proofed(base);
-            // (The extreme tab: its own size, and itself again.)
-            if SIZE.swap(0x3F80_0000, Ordering::Relaxed) != 0x3F80_0000 {
-                SIZED.store(true, Ordering::Relaxed);
+            if mods_tab {
+                restore_proofed(base);
+                restore_touched(base, &TYRED, "SET_VEHICLE_TYRES_CAN_BURST");
+                let_go_values(base);
             }
-            if BONE_SIZED.load(Ordering::Relaxed) {
-                post_bone_size(1.0);
-            }
-            let own = ORIGINAL_MODEL.load(Ordering::Relaxed);
-            if own != 0 && TRANSFORMED.load(Ordering::Relaxed) && !becoming() {
-                match start_become(base, ped, own) {
-                    Ok(()) => println!("mods           become: back to itself (all off)"),
-                    Err(why) => println!("mods           become: not back to itself ({why})"),
+            if extreme_tab {
+                restore_touched(base, &FLOATED, "SET_VEHICLE_GRAVITY");
+                // (The extreme tab: its own size, and itself again.)
+                if SIZE.swap(0x3F80_0000, Ordering::Relaxed) != 0x3F80_0000 {
+                    SIZED.store(true, Ordering::Relaxed);
+                }
+                if BONE_SIZED.load(Ordering::Relaxed) {
+                    post_bone_size(1.0);
+                }
+                let own = ORIGINAL_MODEL.load(Ordering::Relaxed);
+                if own != 0 && TRANSFORMED.load(Ordering::Relaxed) && !becoming() {
+                    match start_become(base, ped, own) {
+                        Ok(()) => println!("mods           become: back to itself (all off)"),
+                        Err(why) => println!("mods           become: not back to itself ({why})"),
+                    }
                 }
             }
         }
     }
+}
+
+/// The values of the mods' tab that hold something of the title's given
+/// back at "all off" (each only where it was changed; a command missing is
+/// passed over).
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn let_go_values(base: usize) {
+    // SAFETY: as the caller says; each command takes these cells, and the
+    // car's reference is the one its power was given with, on that car still.
+    unsafe {
+        if let Some(car) = POWERED.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && touched_still_there(&car)
+        {
+            let _ = invoke(base, "MODIFY_VEHICLE_TOP_SPEED", &[car.r[0], car.r[1], u64::from(0.0f32.to_bits())]);
+            println!("mods           vehicle_power: back to the car's own (all off)");
+        }
+        if WANTED_CAP_PICKED.swap(-1, Ordering::Relaxed) >= 0 && !mods::is_on("never_wanted") {
+            let to = cap_keep().give_back();
+            let _ = invoke(base, "SET_MAX_WANTED_LEVEL", &[to as u32 as u64]);
+        }
+        if RECHARGED.swap(false, Ordering::Relaxed)
+            && let Ok(player) = invoke(base, "GET_PLAYER_INDEX", &[])
+        {
+            let _ = invoke(base, "SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER", &[player[0] & 0xFFFF_FFFF, u64::from(1.0f32.to_bits())]);
+        }
+        if TRAFFIC_HELD.swap(false, Ordering::Relaxed) && !mods::is_on("no_traffic") {
+            let one = u64::from(1.0f32.to_bits());
+            command(base, &sites::CMD_SET_TRAFFIC, &[one]);
+            command(base, &sites::CMD_SET_PARKED, &[one]);
+        }
+        if WEATHER_OVERRIDE.swap(false, Ordering::Relaxed) {
+            let _ = invoke(base, "CLEAR_OVERRIDE_WEATHER", &[]);
+        }
+        if ENEMIES_CHANGED.swap(false, Ordering::Relaxed) {
+            let _ = invoke(base, "RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", &[]);
+        }
+    }
+}
+
+/// B45: the game's speed set back to 1 once the title lets it be set (it
+/// owns the time scale in some scenes), at `when` or after.
+///
+/// # Safety
+/// As [`pending_steps`].
+unsafe fn scale_step(base: usize, when: u64, now: u64) -> Option<u64> {
+    // (Slow motion switched on again owns the scale: nothing to give back.)
+    if mods::is_on("slow_motion") {
+        return None;
+    }
+    if now < when {
+        return Some(when);
+    }
+    if peek::<1>(base + TIME_WARP_BLOCKED) != Some(0) {
+        return Some(now + AGAIN_MS);
+    }
+    // SAFETY: as the caller says; the function takes the scale.
+    unsafe { at::<extern "system" fn(f32)>(base, &sites::TIME_SCALE_SET)(1.0) };
+    LAST_SCALE.store(1.0f32.to_bits(), Ordering::Relaxed);
+    println!("mods           game_speed: back to 1× (all off)");
+    None
 }
 
 /// The weather we hold is let go, once it is `when` and there is a player.
@@ -1395,6 +1537,10 @@ extern "system" fn on_spawned(_capture: *const u32, _asked: i32, vehicle: usize)
         // SAFETY: a vehicle the title has just made.
         if plausible(vehicle) && unsafe { hold_still(vehicle, false) }.is_some() {
             println!("mods           spawn_vehicle: the vehicle is in the world");
+            // (P5, M-M5: kept for "take away what I made".)
+            if let Some(id) = peek::<4>(vehicle + ENTITY_ID) {
+                note_made(&mut made_vehicles(), (vehicle, id as u32));
+            }
             spawned(vehicle);
         }
     });
@@ -1579,17 +1725,18 @@ unsafe fn teleport_step(base: usize, ped: Option<usize>, mut t: Teleport, now: u
         // still through the wait.)
         let held = Float4([t.x, t.y, t.high, 0.0]);
         at::<extern "system" fn(*const Float4)>(base, &sites::COLLISION_REQUEST_AT)(&held);
-        let from = Float4([t.x, t.y, t.high + PROBE_ABOVE, 0.0]);
+        let from = Float4([t.x, t.y, t.kept.map_or(t.high + PROBE_ABOVE, |k| k + KEPT_PROBE_ABOVE), 0.0]);
         let (mut z, mut normal) = (0.0f32, Float4([0.0; 4]));
         let found = at::<extern "system" fn(*const Float4, *mut f32, *mut Float4) -> u8>(base, &sites::GROUND_Z_PROBE)(
             &from,
             &mut z,
             &mut normal,
         );
-        if found != 0 && z.is_finite() && z.abs() < FAR {
-            set_position(base, &t.by, t.mover, [t.x, t.y, z + ABOVE_GROUND]);
+        let ground = (found != 0 && z.is_finite() && z.abs() < FAR).then_some(z);
+        if let Landing::At(z) = landing(t.kept, ground, turn == Turn::Late) {
+            set_position(base, &t.by, t.mover, [t.x, t.y, z]);
             let_move(&t);
-            println!("mods           teleport_waypoint: on the ground");
+            println!("mods           teleport: on the ground ({z:.1})");
             mods::report("teleport_waypoint", true, "on the ground");
             None
         } else if turn == Turn::Late {
@@ -1781,8 +1928,26 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
                 }
                 at::<extern "system" fn(usize, i32, f32)>(base, &PED_SET_DAMAGE_MULTIPLIER)(ped, kind, if on { 0.0 } else { 1.0 });
             }
-            "freeze_time" if !on => FROZEN_AT.store(NOT_FROZEN, Ordering::Relaxed),
+            // (P5, M-M8: the title's own pause of the clock where its command is
+            // found: it stops for good and lets go clean; else held each second.)
+            "freeze_time" if !on => {
+                FROZEN_AT.store(NOT_FROZEN, Ordering::Relaxed);
+                if CLOCK_PAUSED.swap(false, Ordering::Relaxed) {
+                    invoke(base, "PAUSE_CLOCK", &[0, 0])?;
+                }
+            }
+            "freeze_time" if CLOCK_PAUSED.load(Ordering::Relaxed) && !bench_holds_clock() => {}
+            "freeze_time" if !bench_holds_clock() && crate::natives::handler("PAUSE_CLOCK").is_some() => {
+                invoke(base, "PAUSE_CLOCK", &[1, 0])?;
+                CLOCK_PAUSED.store(true, Ordering::Relaxed);
+                println!("mods           freeze_time: the title's clock is paused");
+            }
             "freeze_time" => {
+                // (FAVELA 14/12: the benchmark's clock for its scene, `bench_hold_clock`.)
+                let bench = BENCH_CLOCK.load(Ordering::Relaxed);
+                if bench != NOT_FROZEN && FROZEN_AT.swap(bench, Ordering::Relaxed) != bench {
+                    println!("mods           freeze_time: held at {:02}:{:02} (benchmark)", bench / 60, bench % 60);
+                }
                 let mut held = FROZEN_AT.load(Ordering::Relaxed);
                 if held == NOT_FROZEN {
                     let Some(hour) = peek::<4>(base + CLOCK_HOUR).map(|h| h as u32).filter(|h| *h < 24) else {
@@ -1802,27 +1967,34 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
                 let me = player_ref(base, ped)?;
                 invoke(base, "SET_PED_CAN_RAGDOLL", &[me[0], me[1], u64::from(!on)])?;
             }
+            // (B48: each says what all of "invisible", "police ignore",
+            // "everyone ignores" and "ghost" still on ask for, so turning one
+            // off never undoes what another holds.)
             "invisible" => {
                 let me = player_ref(base, ped)?;
-                invoke(base, "SET_ENTITY_VISIBLE", &[me[0], me[1], u64::from(!on)])?;
+                let now = presence(&|k| mods::is_on(k));
+                invoke(base, "SET_ENTITY_VISIBLE", &[me[0], me[1], u64::from(now.visible)])?;
             }
             "police_ignore" => {
                 let me = player_ref(base, ped)?;
-                invoke(base, "SET_POLICE_IGNORE_PLAYER", &[me[0], me[1], u64::from(on)])?;
+                let now = presence(&|k| mods::is_on(k));
+                invoke(base, "SET_POLICE_IGNORE_PLAYER", &[me[0], me[1], u64::from(now.police_ignore)])?;
             }
             "everyone_ignore" => {
                 let me = player_ref(base, ped)?;
-                invoke(base, "SET_EVERYONE_IGNORE_PLAYER", &[me[0], me[1], u64::from(on)])?;
+                let now = presence(&|k| mods::is_on(k));
+                invoke(base, "SET_EVERYONE_IGNORE_PLAYER", &[me[0], me[1], u64::from(now.everyone_ignore)])?;
             }
             "seatbelt" => {
                 let me = player_ref(base, ped)?;
                 invoke(base, "SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE", &[me[0], me[1], u64::from(on)])?;
             }
+            // (B11: off, every vehicle it made so gets its tyres back, the
+            // ones left behind too, and with the player on foot.)
+            "tyres_proof" if !on => restore_touched(base, &TYRED, "SET_VEHICLE_TYRES_CAN_BURST"),
             "tyres_proof" => {
                 // (Set on the vehicle the player is in, again every second, as "indestructible vehicle".)
-                if let Some(v) = vehicle_ref(base)? {
-                    invoke(base, "SET_VEHICLE_TYRES_CAN_BURST", &[v[0], v[1], u64::from(!on)])?;
-                }
+                touch_vehicle(base, &TYRED, "SET_VEHICLE_TYRES_CAN_BURST", 0)?;
             }
             "vehicle_fix_full" => {
                 let v = vehicle_ref(base)?.ok_or("the character is in no vehicle")?;
@@ -1850,17 +2022,47 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
                 let speed = Float4([fx * JUMP_AHEAD, fy * JUMP_AHEAD, JUMP_UP, 0.0]);
                 at::<extern "system" fn(usize, *const Float4)>(base, &PHYSICS_SET_VELOCITY)(physics, &speed);
             }
+            // (B11, as the tyres.)
+            "vehicle_no_gravity" if !on => restore_touched(base, &FLOATED, "SET_VEHICLE_GRAVITY"),
             "vehicle_no_gravity" => {
                 // (Set on the vehicle the player is in, again every second.)
-                if let Some(v) = vehicle_ref(base)? {
-                    invoke(base, "SET_VEHICLE_GRAVITY", &[v[0], v[1], u64::from(!on)])?;
+                touch_vehicle(base, &FLOATED, "SET_VEHICLE_GRAVITY", 0)?;
+            }
+            // P5 (M-M2, M-M4, M-M5, M-M6, M-M9, M-M10).
+            "police_radio_off" if !on => {}
+            "police_radio_off" => {
+                invoke(base, "CANCEL_ALL_POLICE_REPORTS", &[])?;
+            }
+            "no_random_cops" => {
+                invoke(base, "SET_CREATE_RANDOM_COPS", &[u64::from(!on)])?;
+            }
+            "no_trains" => {
+                invoke(base, "SET_RANDOM_TRAINS", &[u64::from(!on)])?;
+            }
+            "no_cam_shake" => {
+                CAM_CALM.store(on, Ordering::Relaxed);
+                if on {
+                    invoke(base, "STOP_GAMEPLAY_CAM_SHAKING", &[1])?;
+                    invoke(base, "SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE", &[u64::from(0.0f32.to_bits())])?;
                 }
             }
+            "lightning_now" => {
+                invoke(base, "FORCE_LIGHTNING_FLASH", &[])?;
+            }
+            "delete_spawned" => {
+                let (peds, vehicles) = delete_spawned(base);
+                if peds + vehicles == 0 {
+                    return Err("nothing you made is left");
+                }
+                println!("mods           delete_spawned: {peds} person(s) and {vehicles} vehicle(s) taken away");
+            }
+            "enter_nearest" => enter_nearest(base, ped)?,
             "ghost" => {
                 let me = player_ref(base, ped)?;
-                invoke(base, "SET_ENTITY_VISIBLE", &[me[0], me[1], u64::from(!on)])?;
-                invoke(base, "SET_EVERYONE_IGNORE_PLAYER", &[me[0], me[1], u64::from(on)])?;
-                invoke(base, "SET_POLICE_IGNORE_PLAYER", &[me[0], me[1], u64::from(on)])?;
+                let now = presence(&|k| mods::is_on(k));
+                invoke(base, "SET_ENTITY_VISIBLE", &[me[0], me[1], u64::from(now.visible)])?;
+                invoke(base, "SET_EVERYONE_IGNORE_PLAYER", &[me[0], me[1], u64::from(now.everyone_ignore)])?;
+                invoke(base, "SET_POLICE_IGNORE_PLAYER", &[me[0], me[1], u64::from(now.police_ignore)])?;
             }
             "enter_last_vehicle" => {
                 let me = player_ref(base, ped)?;
@@ -1898,20 +2100,27 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
             // (Its "off", and that of the two below, is [`apply_anywhere`]'s.)
             "never_wanted" | "slow_motion" | "no_traffic" if !on => return apply_anywhere(base, key, on),
             "never_wanted" => {
+                // (B47: what the title capped the stars at, read before ours.)
+                read_title_cap(base);
                 at::<extern "system" fn(usize, i32, u8, u8, u8)>(base, &SET_WANTED)(ped, 0, 1, 1, 1);
                 at::<extern "system" fn(i32)>(base, &WANTED_SET_MAX_LEVEL)(0);
+                cap_keep().wrote(0);
             }
             "next_time" => {
                 let Some(hour) = peek::<4>(base + CLOCK_HOUR).map(|h| h as u32 as i32).filter(|h| (0..24).contains(h)) else {
                     return Err("the clock is not readable");
                 };
-                at::<extern "system" fn(i32, i32, i32)>(base, &CLOCK_SET_TIME)(next_hour(hour), 0, 0);
+                let to = next_hour(hour);
+                at::<extern "system" fn(i32, i32, i32)>(base, &CLOCK_SET_TIME)(to, 0, 0);
+                // (B44: "freeze time" holds the new hour from now on.)
+                FROZEN_AT.store(frozen_after_set(FROZEN_AT.load(Ordering::Relaxed), to), Ordering::Relaxed);
             }
             "slow_motion" => {
                 if peek::<1>(base + TIME_WARP_BLOCKED) != Some(0) {
                     return Err(TIME_TAKEN);
                 }
                 at::<extern "system" fn(f32)>(base, &TIME_SCALE_SET)(SLOW);
+                LAST_SCALE.store(SLOW.to_bits(), Ordering::Relaxed);
             }
             "repair_vehicle" => {
                 let Some(vehicle) = peek::<8>(base + PLAYER_VEHICLE).map(|v| v as usize).filter(|&v| v != 0) else {
@@ -2072,7 +2281,7 @@ unsafe fn apply(base: usize, ped: usize, key: &str, on: bool, once: bool) -> Res
                 let Some((x, y)) = pointer(base + WAYPOINT_MGR).and_then(|manager| waypoint(&mods::here, manager)) else {
                     return Err("no waypoint on the map");
                 };
-                start_teleport(base, ped, id, x, y)?;
+                start_teleport(base, ped, id, x, y, None)?;
             }
             // (Healed as "heal" does, but never brought back from down: the
             // switch keeps the health whole, once a second.)
@@ -2276,6 +2485,352 @@ fn next_hour(hour: i32) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
+// P5 (F10 input plan, 16/12): what the switches and values of the mods leave
+// on the title's things, kept so that "off" and "all off" give it back (B11,
+// B45, B47, B48), and the new mods' own (M-M2 to M-M10).
+
+/// A vehicle a switch changed: where it was, its entity id, and the
+/// reference the script commands took it by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Touched {
+    vehicle: usize,
+    id: u32,
+    r: [u64; 2],
+}
+
+/// B11: the vehicles "bulletproof tyres" and "no gravity" changed, given
+/// back when switched off (or at "all off"), the ones left behind too.
+static TYRED: Mutex<Vec<Touched>> = Mutex::new(Vec::new());
+static FLOATED: Mutex<Vec<Touched>> = Mutex::new(Vec::new());
+/// B45: the car "more top speed" gave more to, and the game's speed set last.
+static POWERED: Mutex<Option<Touched>> = Mutex::new(None);
+static LAST_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// M-M8: the clock paused by the title's own command.
+static CLOCK_PAUSED: AtomicBool = AtomicBool::new(false);
+/// What the new values changed, to be given back at "all off".
+static RECHARGED: AtomicBool = AtomicBool::new(false);
+static TRAFFIC_HELD: AtomicBool = AtomicBool::new(false);
+static WEATHER_OVERRIDE: AtomicBool = AtomicBool::new(false);
+static ENEMIES_CHANGED: AtomicBool = AtomicBool::new(false);
+/// M-M2: the most stars the player chose (-1: none).
+static WANTED_CAP_PICKED: AtomicI32 = AtomicI32::new(-1);
+
+fn locked<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `new` kept in `list` unless it is there already.
+fn note_touched(list: &mut Vec<Touched>, new: Touched) {
+    if !list.iter().any(|t| t.vehicle == new.vehicle && t.id == new.id) {
+        list.push(new);
+    }
+}
+
+/// The references of `list` whose vehicle is still that vehicle (`there`).
+fn alive_refs(list: &[Touched], there: impl Fn(&Touched) -> bool) -> Vec<[u64; 2]> {
+    list.iter().filter(|t| there(t)).map(|t| t.r).collect()
+}
+
+/// Whether the vehicle `t` changed is still that vehicle (its id, its kind).
+fn touched_still_there(t: &Touched) -> bool {
+    peek::<4>(t.vehicle + ENTITY_ID) == Some(u64::from(t.id)) && peek::<1>(t.vehicle + ENTITY_KIND) == Some(u64::from(KIND_IS_VEHICLE))
+}
+
+/// Command `name` (a vehicle's reference, then a bool) with `value` on the
+/// vehicle the player is in, kept in `list`: nothing on foot.
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn touch_vehicle(base: usize, list: &'static Mutex<Vec<Touched>>, name: &str, value: u64) -> Result<(), &'static str> {
+    let Some(car) = player_vehicle(base) else { return Ok(()) };
+    // SAFETY: as the caller says; the command takes the reference and a bool.
+    unsafe {
+        let Some(r) = vehicle_ref(base)? else { return Ok(()) };
+        invoke(base, name, &[r[0], r[1], value])?;
+        if let Some(id) = peek::<4>(car + ENTITY_ID) {
+            note_touched(&mut locked(list), Touched { vehicle: car, id: id as u32, r });
+        }
+    }
+    Ok(())
+}
+
+/// B11: command `name` with 1 (as the title has it) on every vehicle of
+/// `list` that is still there; the list emptied.
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn restore_touched(base: usize, list: &'static Mutex<Vec<Touched>>, name: &str) {
+    let taken = std::mem::take(&mut *locked(list));
+    for r in alive_refs(&taken, touched_still_there) {
+        // SAFETY: as the caller says; the reference is the one the vehicle was changed by, on that vehicle still.
+        let _ = unsafe { invoke(base, name, &[r[0], r[1], 1]) };
+    }
+}
+
+/// B44: what "freeze time" holds once the clock was set to `hour`.
+fn frozen_after_set(frozen: u32, hour: i32) -> u32 {
+    if frozen == NOT_FROZEN { NOT_FROZEN } else { hour.rem_euclid(24) as u32 * 60 }
+}
+
+/// M-M8: what "freeze time" holds once `hours` were added to the clock.
+fn frozen_after_add(frozen: u32, hours: i32) -> u32 {
+    if frozen == NOT_FROZEN { NOT_FROZEN } else { (i64::from(frozen) + i64::from(hours) * 60).rem_euclid(24 * 60) as u32 }
+}
+
+/// B48: whether the player is seen, and by whom it is let be, as all of
+/// "invisible", "police ignore", "everyone ignores" and "ghost" that are on
+/// ask (`on`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Presence {
+    visible: bool,
+    police_ignore: bool,
+    everyone_ignore: bool,
+}
+
+fn presence(on: &dyn Fn(&str) -> bool) -> Presence {
+    let ghost = on("ghost");
+    Presence {
+        visible: !(on("invisible") || ghost),
+        police_ignore: on("police_ignore") || ghost,
+        everyone_ignore: on("everyone_ignore") || ghost,
+    }
+}
+
+/// B47, M-M2: the cap of stars the title set (a mission's), kept so that
+/// ours is undone to it: the last one read that was not ours nor 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CapKeep {
+    title: Option<i32>,
+    ours: Option<i32>,
+}
+
+impl CapKeep {
+    /// The cap read now.
+    fn read(&mut self, now: i32) {
+        if (1..=MOST_WANTED).contains(&now) && Some(now) != self.ours {
+            self.title = Some(now);
+        }
+    }
+
+    /// Ours written.
+    fn wrote(&mut self, cap: i32) {
+        self.ours = Some(cap);
+    }
+
+    /// Ours let go: the cap to set back (the most, with none read).
+    fn give_back(&mut self) -> i32 {
+        self.ours = None;
+        self.title.unwrap_or(MOST_WANTED)
+    }
+}
+
+static CAP: Mutex<CapKeep> = Mutex::new(CapKeep { title: None, ours: None });
+
+fn cap_keep() -> MutexGuard<'static, CapKeep> {
+    locked(&CAP)
+}
+
+/// The cap the title has now, read where its command is found (B47).
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn read_title_cap(base: usize) {
+    if crate::natives::handler("GET_MAX_WANTED_LEVEL").is_none() {
+        return;
+    }
+    // SAFETY: as the caller says; the command takes nothing.
+    if let Ok(r) = unsafe { invoke(base, "GET_MAX_WANTED_LEVEL", &[]) } {
+        cap_keep().read(r[0] as u32 as i32);
+    }
+}
+
+/// B47: the cap "never wanted" leaves when switched off: the player's own
+/// (M-M2) if chosen, else the title's before ours.
+fn cap_after_never_wanted() -> i32 {
+    let picked = WANTED_CAP_PICKED.load(Ordering::Relaxed);
+    let mut keep = cap_keep();
+    if picked >= 0 {
+        keep.wrote(picked);
+        picked
+    } else {
+        keep.give_back()
+    }
+}
+
+/// M-M7: the settings file's key of the places kept.
+pub(crate) const PLACES_KEY: &str = "mods_places";
+static PLACES_READ: AtomicBool = AtomicBool::new(false);
+
+/// The places kept, read from the settings file once it has them (C10);
+/// a place kept in this run is never replaced by the file's.
+fn places() -> MutexGuard<'static, [Option<[f32; 3]>; mods::PLACES as usize]> {
+    let mut kept = locked(&PLACES);
+    if !PLACES_READ.load(Ordering::Relaxed)
+        && let Some(text) = crate::settings::own_get(PLACES_KEY)
+    {
+        PLACES_READ.store(true, Ordering::Relaxed);
+        for (slot, read) in kept.iter_mut().zip(parse_places(&text)) {
+            if slot.is_none() {
+                *slot = read;
+            }
+        }
+    }
+    kept
+}
+
+/// The places as the settings file keeps them: `x,y,z` each, `-` for none, joined with `;`.
+fn places_text(places: &[Option<[f32; 3]>]) -> String {
+    places
+        .iter()
+        .map(|p| p.map_or_else(|| "-".to_owned(), |[x, y, z]| format!("{x:.2},{y:.2},{z:.2}")))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// The places [`places_text`] wrote (one not read is none).
+fn parse_places(text: &str) -> Vec<Option<[f32; 3]>> {
+    text.split(';')
+        .take(mods::PLACES as usize)
+        .map(|p| {
+            let v: Vec<f32> = p.split(',').filter_map(|n| n.trim().parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+            <[f32; 3]>::try_from(v.as_slice()).ok().filter(|c| c.iter().all(|n| n.abs() < FAR))
+        })
+        .collect()
+}
+
+/// B43: where a teleport lands, with `kept` the height of a place kept,
+/// `ground` the ground found (if any), `late` its time over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Landing {
+    At(f32),
+    Wait,
+}
+
+/// How far from a place's kept height its floor may be.
+const KEPT_WITHIN: f32 = 3.0;
+/// How far above a place's kept height its floor is looked for from.
+const KEPT_PROBE_ABOVE: f32 = 2.0;
+
+fn landing(kept: Option<f32>, ground: Option<f32>, late: bool) -> Landing {
+    match (kept, ground) {
+        (Some(k), Some(g)) if (g - k).abs() <= KEPT_WITHIN => Landing::At(g + ABOVE_GROUND),
+        // (No floor near it in time: the height kept, as it was saved.)
+        (Some(k), _) if late => Landing::At(k),
+        (None, Some(g)) => Landing::At(g + ABOVE_GROUND),
+        _ => Landing::Wait,
+    }
+}
+
+/// B18: whether the vehicle left for a swapped one is taken away: only the
+/// street's own, no script's, with nobody of a story in it.
+fn may_take_replaced(ambient: bool, owned: bool, occupied: bool) -> bool {
+    ambient && !owned && !occupied
+}
+
+/// M-M5: the persons and vehicles our mods made (at most [`MOST_MADE`] of each).
+static MADE_PEDS: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+static MADE_VEHICLES: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+const MOST_MADE: usize = 32;
+
+fn made_peds() -> MutexGuard<'static, Vec<[u64; 2]>> {
+    locked(&MADE_PEDS)
+}
+
+fn made_vehicles() -> MutexGuard<'static, Vec<(usize, u32)>> {
+    locked(&MADE_VEHICLES)
+}
+
+/// `new` kept in `list` (the oldest forgotten past [`MOST_MADE`]).
+fn note_made<T: PartialEq>(list: &mut Vec<T>, new: T) {
+    if list.contains(&new) {
+        return;
+    }
+    if list.len() >= MOST_MADE {
+        list.remove(0);
+    }
+    list.push(new);
+}
+
+/// M-M5: what our mods made taken away: the persons still there, by the
+/// title's command; the vehicles that are still those vehicles, not the
+/// player's, no script's and with nobody of a story in them, by the
+/// function "clear the area" uses (where it is build 1.0.2.1's). How many of each.
+///
+/// # Safety
+/// As [`apply`].
+unsafe fn delete_spawned(base: usize) -> (usize, usize) {
+    use mods::sites::{ENTITY_SCRIPT_OWNER, VEHICLE_DELETE, VEHICLE_NONRANDOM_OCCUPANT};
+    let (peds, vehicles) = (std::mem::take(&mut *made_peds()), std::mem::take(&mut *made_vehicles()));
+    let mut taken = (0, 0);
+    // SAFETY: as the caller says; each command takes these cells (a
+    // reference by its address for the deletion), and each function is
+    // called only where it is build 1.0.2.1's.
+    unsafe {
+        for r in peds {
+            if invoke(base, "DOES_ENTITY_EXIST", &[r[0], r[1]]).is_ok_and(|e| e[0] as u8 != 0) {
+                let mut handle = r;
+                if invoke(base, "DELETE_PED", &[handle.as_mut_ptr() as u64]).is_ok() {
+                    taken.0 += 1;
+                }
+            }
+        }
+        if [VEHICLE_DELETE, VEHICLE_NONRANDOM_OCCUPANT, ENTITY_SCRIPT_OWNER].iter().all(|s| mods::there(base, s)) {
+            let player_car = peek::<8>(base + PLAYER_VEHICLE).map(|v| v as usize);
+            let occupied = at::<extern "system" fn(u32) -> u8>(base, &VEHICLE_NONRANDOM_OCCUPANT);
+            let owner = at::<extern "system" fn(usize) -> usize>(base, &ENTITY_SCRIPT_OWNER);
+            let delete = at::<extern "system" fn(usize, u32)>(base, &VEHICLE_DELETE);
+            for (vehicle, id) in vehicles {
+                let same = touched_still_there(&Touched { vehicle, id, r: [0, 0] });
+                if same && player_car != Some(vehicle) && occupied(id) == 0 && owner(vehicle) == 0 {
+                    delete(vehicle, 0);
+                    taken.1 += 1;
+                }
+            }
+        }
+    }
+    taken
+}
+
+/// How far the nearest vehicle is looked for.
+const NEAREST_WITHIN: f32 = 15.0;
+
+/// M-M6: the seat taken in a vehicle with `passengers` seats besides the
+/// driver's: the driver's if free, else the first free one.
+fn first_free_seat(passengers: u32, free: impl Fn(u64) -> bool) -> Option<u64> {
+    std::iter::once(DRIVER_SEAT).chain((0..passengers.min(16)).map(u64::from)).find(|&seat| free(seat))
+}
+
+/// M-M6: the player put in the nearest vehicle, at the wheel or in the
+/// first free seat.
+///
+/// # Safety
+/// As [`apply`]; `ped` is the live player.
+unsafe fn enter_nearest(base: usize, ped: usize) -> Result<(), &'static str> {
+    if peek::<8>(base + PLAYER_VEHICLE) != Some(0) {
+        return Err("the character is in a vehicle already");
+    }
+    let here = world_position(&mods::here, ped).ok_or("the character's place is not readable")?;
+    // SAFETY: as the caller says; each command takes these cells.
+    unsafe {
+        let me = player_ref(base, ped)?;
+        let [a, b] = vector_cells(here);
+        let v = invoke(base, "GET_CLOSEST_VEHICLE", &[a, b, u64::from(NEAREST_WITHIN.to_bits()), 0, CLOSEST_ANY])?;
+        if v[0] == 0 && v[1] == 0 {
+            return Err("no vehicle near");
+        }
+        let passengers = invoke(base, "GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[v[0], v[1]]).map_or(0, |r| r[0] as u32);
+        let free = |seat: u64| {
+            // SAFETY: as above.
+            invoke(base, "IS_VEHICLE_SEAT_FREE", &[v[0], v[1], seat]).is_ok_and(|r| r[0] as u8 != 0)
+        };
+        let seat = first_free_seat(passengers, free).ok_or("no free seat in the nearest vehicle")?;
+        invoke(base, "SET_PED_INTO_VEHICLE", &[me[0], me[1], v[0], v[1], seat])?;
+        println!("mods           enter_nearest: in seat {}", seat as i64);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // FAVELA 2026-12-13 (M1-M3): values chosen in the menu, the title's script
 // commands, places kept, a vehicle of any model with the player in it, and
 // what the test run looks at.
@@ -2423,7 +2978,9 @@ unsafe fn set_weather(base: usize, hash: u32) -> Result<i32, &'static str> {
 ///
 /// # Safety
 /// As [`apply`]; `ped` is the live player, `id` its entity id.
-unsafe fn start_teleport(base: usize, ped: usize, id: u32, x: f32, y: f32) -> Result<(), &'static str> {
+/// `kept`: the height of a place kept (B43): held there, its floor looked
+/// for within [`KEPT_WITHIN`] of it, and that height taken if none is found.
+unsafe fn start_teleport(base: usize, ped: usize, id: u32, x: f32, y: f32, kept: Option<f32>) -> Result<(), &'static str> {
     use mods::sites::*;
     if pending().teleport.is_some() {
         return Err("a teleport is under way already");
@@ -2456,7 +3013,10 @@ unsafe fn start_teleport(base: usize, ped: usize, id: u32, x: f32, y: f32) -> Re
         let Some(was_frozen) = hold_still(mover, true) else {
             return Err("the character's state is not readable");
         };
-        let high = hold_height(at::<extern "system" fn(f32, f32) -> f32>(base, &HEIGHTMAP_HEIGHT)(x, y));
+        let high = match kept.filter(|z| z.is_finite() && z.abs() < FAR) {
+            Some(z) => z + ABOVE_GROUND,
+            None => hold_height(at::<extern "system" fn(f32, f32) -> f32>(base, &HEIGHTMAP_HEIGHT)(x, y)),
+        };
         set_position(base, &by, mover, [x, y, high]);
         let mut p = pending();
         p.teleport = Some(Teleport {
@@ -2468,6 +3028,7 @@ unsafe fn start_teleport(base: usize, ped: usize, id: u32, x: f32, y: f32) -> Re
             x,
             y,
             high,
+            kept: kept.filter(|z| z.is_finite() && z.abs() < FAR),
             back,
             was_frozen,
             wait: Wait::new(now_ms(), TELEPORT_STEP_MS, TELEPORT_WAIT_MS),
@@ -2503,14 +3064,13 @@ unsafe fn pick(base: usize, ped: Option<usize>, key: &str, value: u64) -> Result
             "weather_pick" => {
                 let (name, hash) = mods::WEATHERS[at_most(mods::WEATHERS.len())?];
                 let kind = set_weather(base, hash)?;
+                WEATHER_PICKED.store(kind, Ordering::Relaxed);
                 println!("mods           weather_pick: {name} (the title's kind {kind}), held");
             }
             "hour_pick" => {
                 let hour = at_most(24)? as i32;
                 at::<extern "system" fn(i32, i32, i32)>(base, &CLOCK_SET_TIME)(hour, 0, 0);
-                if FROZEN_AT.load(Ordering::Relaxed) != NOT_FROZEN {
-                    FROZEN_AT.store(hour as u32 * 60, Ordering::Relaxed);
-                }
+                FROZEN_AT.store(frozen_after_set(FROZEN_AT.load(Ordering::Relaxed), hour), Ordering::Relaxed);
             }
             "game_speed" => {
                 let speed = mods::SPEEDS[at_most(mods::SPEEDS.len())?];
@@ -2521,24 +3081,111 @@ unsafe fn pick(base: usize, ped: Option<usize>, key: &str, value: u64) -> Result
                     return Err(TIME_TAKEN);
                 }
                 at::<extern "system" fn(f32)>(base, &TIME_SCALE_SET)(speed);
+                LAST_SCALE.store(speed.to_bits(), Ordering::Relaxed);
             }
             "save_place" => {
                 let slot = (value as usize).checked_sub(1).filter(|s| *s < mods::PLACES as usize).ok_or("no such place")?;
                 let here = world_position(&mods::here, player_vehicle(base).unwrap_or(ped)).ok_or("the character's place is not readable")?;
-                PLACES.lock().unwrap_or_else(|e| e.into_inner())[slot] = Some(here);
+                let text = {
+                    let mut places = places();
+                    places[slot] = Some(here);
+                    places_text(&places[..])
+                };
                 println!("mods           save_place: place {} is ({:.1}, {:.1}, {:.1})", slot + 1, here[0], here[1], here[2]);
+                // (P5, M-M7: kept in the settings file for the next runs; C10.)
+                crate::settings::own_set(PLACES_KEY, &text);
             }
             "go_place" => {
                 let slot = (value as usize).checked_sub(1).filter(|s| *s < mods::PLACES as usize).ok_or("no such place")?;
-                let Some([x, y, _]) = PLACES.lock().unwrap_or_else(|e| e.into_inner())[slot] else {
+                let Some([x, y, z]) = places()[slot] else {
                     return Err("nothing kept in that place yet");
                 };
-                start_teleport(base, ped, id, x, y)?;
+                // (B43: the height kept too: the floor it was on, not the roof.)
+                start_teleport(base, ped, id, x, y, Some(z))?;
             }
             "vehicle_power" => {
                 let percent = mods::POWERS[at_most(mods::POWERS.len())?];
                 let v = vehicle_ref(base)?.ok_or("the character is in no vehicle")?;
                 invoke(base, "MODIFY_VEHICLE_TOP_SPEED", &[v[0], v[1], u64::from(percent.to_bits())])?;
+                // (B45: the car given more is kept, for "all off" to give it back.)
+                let mut last = POWERED.lock().unwrap_or_else(|e| e.into_inner());
+                *last = player_vehicle(base).and_then(|car| Some(Touched { vehicle: car, id: peek::<4>(car + ENTITY_ID)? as u32, r: v }));
+                if percent == 0.0 {
+                    *last = None;
+                }
+            }
+            // P5 (M-M2): the most stars, the title's own cap given back at "—".
+            "wanted_cap" => {
+                let at = at_most(8)?;
+                read_title_cap(base);
+                let to = if at == 0 {
+                    WANTED_CAP_PICKED.store(-1, Ordering::Relaxed);
+                    if mods::is_on("never_wanted") {
+                        return Ok(());
+                    }
+                    cap_keep().give_back()
+                } else {
+                    let cap = at as i32 - 1;
+                    WANTED_CAP_PICKED.store(cap, Ordering::Relaxed);
+                    if mods::is_on("never_wanted") {
+                        return Err("never wanted is on");
+                    }
+                    cap
+                };
+                invoke(base, "SET_MAX_WANTED_LEVEL", &[to as u32 as u64])?;
+                if at != 0 {
+                    cap_keep().wrote(to);
+                }
+                println!("mods           wanted_cap: the most stars are {to}");
+            }
+            // P5 (M-M3).
+            "health_recharge" => {
+                let times = mods::RECHARGES[at_most(mods::RECHARGES.len())?];
+                let player = invoke(base, "GET_PLAYER_INDEX", &[])?[0];
+                invoke(base, "SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER", &[player & 0xFFFF_FFFF, u64::from(times.to_bits())])?;
+                RECHARGED.store(times != 1.0, Ordering::Relaxed);
+            }
+            // P5 (M-M8): hours added to the clock (the one "freeze time" holds too).
+            "advance_hours" => {
+                let hours = mods::ADVANCE_HOURS[at_most(mods::ADVANCE_HOURS.len())?];
+                invoke(base, "ADD_TO_CLOCK_TIME", &[hours as u32 as u64, 0, 0])?;
+                FROZEN_AT.store(frozen_after_add(FROZEN_AT.load(Ordering::Relaxed), hours), Ordering::Relaxed);
+            }
+            // P5 (M-M9): the traffic's density held (its commands, as "no traffic").
+            "traffic_density" => {
+                let density = mods::DENSITIES[at_most(mods::DENSITIES.len())?];
+                let cell = u64::from(density.to_bits());
+                command(base, &CMD_SET_TRAFFIC, &[cell]);
+                command(base, &CMD_SET_PARKED, &[cell]);
+                TRAFFIC_HELD.store(density != 1.0, Ordering::Relaxed);
+            }
+            "ped_density" => {
+                let at = at_most(mods::DENSITIES.len())?;
+                PED_DENSITY_AT.store(at, Ordering::Relaxed);
+                per_frame(base);
+            }
+            // P5 (M-M10): rain and wind held, the title's own again at "—".
+            "rain_level" | "wind" => {
+                let (list, name) =
+                    if key == "rain_level" { (&mods::RAIN_LEVELS[..], "SET_RAIN") } else { (&mods::WIND_SPEEDS[..], "SET_WIND_SPEED") };
+                let at = at_most(list.len())?;
+                if at == 0 {
+                    invoke(base, "CLEAR_OVERRIDE_WEATHER", &[])?;
+                    WEATHER_OVERRIDE.store(false, Ordering::Relaxed);
+                } else {
+                    invoke(base, name, &[u64::from(list[at].to_bits())])?;
+                    WEATHER_OVERRIDE.store(true, Ordering::Relaxed);
+                }
+            }
+            // P5 (M-M11; unavailable until the test run proves it, `mods::NOT_YET`).
+            "enemy_damage" => {
+                let at = at_most(mods::ENEMY_DAMAGE.len())?;
+                if at == 0 {
+                    invoke(base, "RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", &[])?;
+                } else {
+                    invoke(base, "SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", &[u64::from(mods::ENEMY_DAMAGE[at].to_bits())])?;
+                }
+                ENEMIES_CHANGED.store(at != 0, Ordering::Relaxed);
             }
             "engine" => {
                 let on = at_most(2)? == 0;
@@ -2755,6 +3402,185 @@ pub fn player_present() -> bool {
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: memory is only read.
     base != 0 && unsafe { player(base) }.is_some()
+}
+
+// FAVELA (14/12): what the benchmark's camera route (`crate::bench`) reads
+// and calls. Memory reads, and the title's own functions the deeds above
+// already call; nothing here runs without `LARP_BENCH_ROUTE`.
+
+/// The title's image (0 before [`start`]).
+pub(crate) fn base() -> usize {
+    BASE.load(Ordering::Acquire)
+}
+
+/// Where the player is (memory only).
+pub fn player_position() -> Option<[f32; 3]> {
+    let base = base();
+    // SAFETY: memory is only read.
+    let ped = (base != 0).then(|| unsafe { player(base) }).flatten()?;
+    world_position(&mods::here, ped)
+}
+
+/// Vehicles and persons in the title's pools now (slots taken), if readable.
+pub fn population() -> Option<(u64, u64)> {
+    let base = base();
+    if base == 0 {
+        return None;
+    }
+    let vehicles = pool_use(pointer(base + VEHICLE_POOL))?.0;
+    let persons = pool_use(pointer(base + PED_POOL))?.0;
+    Some((vehicles, persons))
+}
+
+/// The title's clock as it stands (hour, minute), if readable.
+pub fn clock_now() -> Option<(u32, u32)> {
+    let base = base();
+    if base == 0 {
+        return None;
+    }
+    let hour = peek::<4>(base + CLOCK_HOUR).map(|h| h as u32).filter(|h| *h < 24)?;
+    let minute = peek::<4>(base + CLOCK_HOUR + 4).map(|m| m as u32).filter(|m| *m < 60).unwrap_or(0);
+    Some((hour, minute))
+}
+
+/// The weather held (the title's kind; -1 with its own cycle), if readable.
+pub fn weather_forced() -> Option<i32> {
+    let base = base();
+    (base != 0).then(|| peek::<4>(base + WEATHER_FORCED).map(|f| f as u32 as i32)).flatten()
+}
+
+/// The title's kind of the weather "weather_pick" last held (-1: none since
+/// [`bench_forget_weather`]): what the benchmark compares [`weather_forced`] with.
+static WEATHER_PICKED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// The weather last picked, as the title's kind; none if none was since [`bench_forget_weather`].
+pub fn weather_picked() -> Option<i32> {
+    Some(WEATHER_PICKED.load(Ordering::Relaxed)).filter(|&k| k >= 0)
+}
+
+/// The benchmark is about to pick a scene's weather: the one before does not count as it.
+pub fn bench_forget_weather() {
+    WEATHER_PICKED.store(-1, Ordering::Relaxed);
+}
+
+/// The time "freeze_time" holds while the benchmark runs (minutes of the
+/// day; [`NOT_FROZEN`]: the time the switch found).
+static BENCH_CLOCK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(NOT_FROZEN);
+
+/// Whether the benchmark asks for an hour of its own: the clock is then held
+/// at it each second, not paused where it stands.
+fn bench_holds_clock() -> bool {
+    BENCH_CLOCK.load(Ordering::Relaxed) != NOT_FROZEN
+}
+
+/// "freeze_time" holds `hour`:`minute` from its next setting on (it is set
+/// again every [`AGAIN_MS`] while on): the benchmark's clock per scene.
+pub fn bench_hold_clock(hour: u32, minute: u32) {
+    BENCH_CLOCK.store((hour % 24) * 60 + minute % 60, Ordering::Relaxed);
+}
+
+/// The height map's height at (`x`, `y`) (the title's own function, as a
+/// teleport reads it); `None` where it says nothing.
+///
+/// # Safety
+/// On a thread of the title's, after [`start`].
+pub(crate) unsafe fn bench_ground_height(x: f32, y: f32) -> Option<f32> {
+    let base = base();
+    if base == 0 || !mods::there(base, &sites::HEIGHTMAP_HEIGHT) {
+        return None;
+    }
+    // SAFETY: as the caller says; build 1.0.2.1's function (its hash).
+    let h = unsafe { at::<extern "system" fn(f32, f32) -> f32>(base, &sites::HEIGHTMAP_HEIGHT)(x, y) };
+    (h.is_finite() && h != 0.0 && h.abs() < FAR).then_some(h)
+}
+
+/// The ground's collision at `place` asked for (a request lasts one update).
+///
+/// # Safety
+/// As [`bench_ground_height`].
+pub(crate) unsafe fn bench_request_collision([x, y, z]: [f32; 3]) {
+    let base = base();
+    if base == 0 || !mods::there(base, &sites::COLLISION_REQUEST_AT) {
+        return;
+    }
+    let there = Float4([x, y, z, 0.0]);
+    // SAFETY: as the caller says; the vector lives over the call.
+    unsafe { at::<extern "system" fn(*const Float4)>(base, &sites::COLLISION_REQUEST_AT)(&there) };
+}
+
+/// The height of the ground loaded under `place`, if any is (the title's own
+/// probe, as a teleport's [`teleport_step`] calls it).
+///
+/// # Safety
+/// As [`bench_ground_height`].
+pub(crate) unsafe fn bench_ground_under([x, y, z]: [f32; 3]) -> Option<f32> {
+    let base = base();
+    if base == 0 || !mods::there(base, &sites::GROUND_Z_PROBE) {
+        return None;
+    }
+    let from = Float4([x, y, z, 0.0]);
+    let (mut ground, mut normal) = (0.0f32, Float4([0.0; 4]));
+    // SAFETY: as the caller says; each vector lives over the call.
+    let found = unsafe {
+        at::<extern "system" fn(*const Float4, *mut f32, *mut Float4) -> u8>(base, &sites::GROUND_Z_PROBE)(&from, &mut ground, &mut normal)
+    };
+    (found != 0 && ground.is_finite() && ground.abs() < FAR).then_some(ground)
+}
+
+/// Whether the player is in a vehicle; `None` where it is not readable.
+pub(crate) fn bench_player_in_vehicle() -> Option<bool> {
+    let base = base();
+    (base != 0).then(|| peek::<8>(base + PLAYER_VEHICLE).map(|v| v != 0)).flatten()
+}
+
+/// The player's reference as script commands take it.
+///
+/// # Safety
+/// As [`bench_ground_height`].
+pub(crate) unsafe fn bench_player_ref() -> Result<[u64; 2], &'static str> {
+    let base = base();
+    // SAFETY: as the caller says.
+    let ped = unsafe { player(base) }.ok_or(NO_PLAYER)?;
+    // SAFETY: as the caller says; the live player.
+    unsafe { player_ref(base, ped) }
+}
+
+/// The player held still (or let move), as a teleport holds it: whether it
+/// was held before.
+///
+/// # Safety
+/// As [`bench_ground_height`].
+pub(crate) unsafe fn bench_hold_player(still: bool) -> Option<bool> {
+    let base = base();
+    // SAFETY: as the caller says.
+    let ped = unsafe { player(base) }?;
+    // SAFETY: the live player.
+    unsafe { hold_still(ped, still) }
+}
+
+/// The player (on foot, held still) put at `place` with its own function
+/// for it, as a teleport puts it: the benchmark's fallback when no script
+/// camera renders (the gameplay camera then follows the player). False
+/// where the player is in a vehicle or is not moved as build 1.0.2.1's is.
+///
+/// # Safety
+/// As [`bench_ground_height`].
+pub(crate) unsafe fn bench_glide_player(place: [f32; 3]) -> bool {
+    use mods::sites::ENTITY_SET_POSITION;
+    let base = base();
+    // SAFETY: as the caller says.
+    let Some(ped) = (unsafe { player(base) }) else { return false };
+    if peek::<8>(base + PLAYER_VEHICLE) != Some(0)
+        || pointer(ped).and_then(|table| peek::<8>(table + VTABLE_SET_POSITION)) != Some((base + ENTITY_SET_POSITION.rva) as u64)
+    {
+        return false;
+    }
+    // SAFETY: the live player on foot, whose own function this is.
+    unsafe {
+        hold_still(ped, true);
+        set_position(base, &ENTITY_SET_POSITION, ped, place);
+    }
+    true
 }
 
 /// The pool at `pool`'s slots taken and its slots, if readable.
@@ -3430,8 +4256,15 @@ unsafe fn spawn_ped_job(
             let shown = unsafe { invoke(t.base, "SET_ENTITY_VISIBLE", &[r[0], r[1], 1]) }.is_ok();
             // SAFETY: as above.
             let _ = unsafe { invoke(t.base, "SET_MODEL_AS_NO_LONGER_NEEDED", &[model]) };
+            // B46: kept for "take away what I made" (M-M5), then handed to the
+            // title as one of its own: it goes on its own, and "clear the area"
+            // may take it. (The command takes the reference by its address.)
+            note_made(&mut made_peds(), [r[0], r[1]]);
+            let mut handle = [r[0], r[1]];
+            // SAFETY: as above; the reference lives over the call.
+            let released = unsafe { invoke(t.base, "SET_PED_AS_NO_LONGER_NEEDED", &[handle.as_mut_ptr() as u64]) }.is_ok();
             println!(
-                "mods           spawn_ped: {model:#018x} made at {:.1} {:.1} {:.1} after {waited} ms, try {} (reference {:#x}:{:#x}, shown: {shown})",
+                "mods           spawn_ped: {model:#018x} made at {:.1} {:.1} {:.1} after {waited} ms, try {} (reference {:#x}:{:#x}, shown: {shown}, let go: {released})",
                 place[0],
                 place[1],
                 place[2],
@@ -3467,10 +4300,17 @@ unsafe fn take_replaced(base: usize, old: Option<(usize, u32)>) {
     if peek::<4>(vehicle + ENTITY_ID) != Some(u64::from(id)) || peek::<8>(base + PLAYER_VEHICLE) == Some(vehicle as u64) {
         return;
     }
-    // SAFETY: as the caller says; the vehicle is the one the player left (its id).
+    // SAFETY: as the caller says; the vehicle is the one the player left (its
+    // id), and each function is in `SWAP_SITES`, compared before the swap.
     unsafe {
-        if at::<extern "system" fn(usize) -> usize>(base, &sites::ENTITY_SCRIPT_OWNER)(vehicle) != 0 {
-            println!("mods           swap_vehicle: the old vehicle is a script's: left where it is");
+        let owned = at::<extern "system" fn(usize) -> usize>(base, &sites::ENTITY_SCRIPT_OWNER)(vehicle) != 0;
+        let ambient = peek::<4>(vehicle + ENTITY_POPULATION).is_some_and(|p| is_ambient(p as u32));
+        // (B18: someone in it who is not the street's: a story's passenger.)
+        let occupied = at::<extern "system" fn(u32) -> u8>(base, &sites::VEHICLE_NONRANDOM_OCCUPANT)(id) != 0;
+        if !may_take_replaced(ambient, owned, occupied) {
+            println!(
+                "mods           swap_vehicle: the old vehicle is left where it is (the street's: {ambient}, a script's: {owned}, someone of a story in it: {occupied})"
+            );
             return;
         }
         at::<extern "system" fn(usize, u32)>(base, &sites::VEHICLE_DELETE)(vehicle, 0);
@@ -3570,7 +4410,7 @@ mod tests {
         assert!((5..=19).contains(&QUEUE_DISPLACED));
         // Every mod of the catalogue is one `apply` knows: none is refused for its name.
         // (No call is made: the title is not here.)
-        const KNOWN: [&str; 62] = [
+        const KNOWN: [&str; 80] = [
             "heal",
             "invincible",
             "infinite_ammo",
@@ -3633,6 +4473,24 @@ mod tests {
             "window_side",
             "window_pad",
             "window_hold",
+            "window_scale",
+            "window_opacity",
+            "window_place",
+            "wanted_cap",
+            "police_radio_off",
+            "no_random_cops",
+            "health_recharge",
+            "no_cam_shake",
+            "delete_spawned",
+            "enter_nearest",
+            "advance_hours",
+            "traffic_density",
+            "ped_density",
+            "no_trains",
+            "rain_level",
+            "wind",
+            "lightning_now",
+            "enemy_damage",
         ];
         // In the menu's order.
         assert!(MODS.iter().map(|m| m.key).eq(KNOWN));
@@ -3744,7 +4602,7 @@ mod tests {
         assert_eq!(Wait::new(1000, 100, 5000).turn(0), Turn::NotYet);
 
         // The call-ins wake for the first of the deeds not done yet, and for none with none.
-        let mut p = Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), enter: None, proofed: Vec::new() };
+        let mut p = Pending { spawn: None, teleport: None, weather: None, off: Vec::new(), enter: None, proofed: Vec::new(), scale: None };
         assert_eq!(p.next(), 0);
         p.teleport = Some(Teleport {
             ped: 0x10_0000,
@@ -3755,6 +4613,7 @@ mod tests {
             x: 1.0,
             y: 2.0,
             high: 60.0,
+            kept: None,
             back: [0.0; 3],
             was_frozen: false,
             wait: Wait::new(2000, 100, 5000),
@@ -4064,5 +4923,115 @@ mod tests {
         let mut none = Vec::new();
         cutscene_ids(&|_, _| false, MGR, &mut none);
         assert!(none.is_empty());
+    }
+
+    /// P5 (B44): "next hour" and the hour chosen move the clock "freeze
+    /// time" holds; nothing is held while it is off. (M-M8: hours added too.)
+    #[test]
+    fn proxima_hora_atualiza_frozen_at() {
+        assert_eq!(frozen_after_set(NOT_FROZEN, 12), NOT_FROZEN);
+        assert_eq!(frozen_after_set(7 * 60 + 30, next_hour(7)), 8 * 60);
+        assert_eq!(frozen_after_set(23 * 60, next_hour(23)), 0);
+        assert_eq!(frozen_after_add(NOT_FROZEN, 3), NOT_FROZEN);
+        assert_eq!(frozen_after_add(22 * 60 + 15, 3), 60 + 15, "past midnight, round");
+        assert_eq!(frozen_after_add(60, 12), 13 * 60);
+    }
+
+    /// P5 (B48): turning one of ghost and invisible off keeps the player
+    /// unseen while the other is on; police and everyone likewise.
+    #[test]
+    fn fantasma_off_mantem_invisivel() {
+        let with = |keys: &'static [&'static str]| presence(&move |k| keys.contains(&k));
+        assert_eq!(with(&[]), Presence { visible: true, police_ignore: false, everyone_ignore: false });
+        assert!(!with(&["invisible"]).visible, "ghost off, invisible on: still unseen");
+        assert!(!with(&["ghost"]).visible, "invisible off, ghost on: still unseen");
+        assert_eq!(with(&["ghost"]), Presence { visible: false, police_ignore: true, everyone_ignore: true });
+        assert!(with(&["police_ignore"]).police_ignore && !with(&["police_ignore"]).everyone_ignore);
+        assert!(with(&["everyone_ignore", "invisible"]).everyone_ignore);
+    }
+
+    /// P5 (B43): a place kept lands on the floor it was on, never on the
+    /// roof; with no floor near in time, at the height kept.
+    #[test]
+    fn ir_ao_lugar_usa_z() {
+        // Upstairs at 40 m: the probe from 42 m finds that floor.
+        assert_eq!(landing(Some(40.0), Some(39.9), false), Landing::At(39.9 + ABOVE_GROUND));
+        // The roof (or the street) is no floor of this place: waited for, then the height kept.
+        assert_eq!(landing(Some(40.0), Some(55.0), false), Landing::Wait);
+        assert_eq!(landing(Some(40.0), Some(10.0), false), Landing::Wait);
+        assert_eq!(landing(Some(40.0), None, true), Landing::At(40.0));
+        assert_eq!(landing(Some(40.0), Some(55.0), true), Landing::At(40.0));
+        // The waypoint (no height kept): the ground found, as before.
+        assert_eq!(landing(None, Some(12.0), false), Landing::At(12.0 + ABOVE_GROUND));
+        assert_eq!(landing(None, None, true), Landing::Wait, "put back where it was by the caller");
+        // Kept across runs (M-M7): written and read back, one not kept stays none.
+        let places = [Some([1.5, -2.25, 40.0]), None, Some([1000.0, 2000.0, 3.0]), None, None];
+        let text = places_text(&places);
+        assert_eq!(text, "1.50,-2.25,40.00;-;1000.00,2000.00,3.00;-;-");
+        assert_eq!(parse_places(&text), places.to_vec());
+        assert_eq!(parse_places("nan,1,2;1,2"), vec![None, None]);
+    }
+
+    /// P5 (B11): the vehicles the tyres and the gravity were changed on get
+    /// them back, the ones left behind too; one gone is passed over.
+    #[test]
+    fn pneus_e_gravidade_desfeitos_no_off() {
+        let mut list = Vec::new();
+        let a = Touched { vehicle: 0x1000, id: 7, r: [1, 2] };
+        let b = Touched { vehicle: 0x2000, id: 9, r: [3, 4] };
+        note_touched(&mut list, a);
+        note_touched(&mut list, a);
+        note_touched(&mut list, b);
+        assert_eq!(list.len(), 2, "each vehicle once");
+        assert_eq!(alive_refs(&list, |_| true), [[1, 2], [3, 4]], "the one in use and the one left behind");
+        assert_eq!(alive_refs(&list, |t| t.id != 9), [[1, 2]], "a vehicle gone is passed over");
+        assert!(!touched_still_there(&Touched { vehicle: 0, id: 1, r: [0, 0] }));
+    }
+
+    /// P5 (B18): the old vehicle of a swap is taken away only when it is
+    /// the street's, no script's, and nobody of a story is in it.
+    #[test]
+    fn troca_nao_apaga_carro_com_ocupante() {
+        assert!(may_take_replaced(true, false, false));
+        assert!(!may_take_replaced(true, false, true), "a passenger of a story in it");
+        assert!(!may_take_replaced(true, true, false), "a script's");
+        assert!(!may_take_replaced(false, false, false), "not the street's (the player's own car)");
+        assert!(mods::MODS.iter().find(|m| m.key == "swap_vehicle").unwrap().needs.contains(&sites::VEHICLE_NONRANDOM_OCCUPANT));
+    }
+
+    /// P5 (B47, M-M2): the cap the title had is set back, never 6 over a
+    /// mission's; ours read back is not taken for the title's.
+    #[test]
+    fn teto_de_estrelas_devolve_o_anterior() {
+        let mut keep = CapKeep::default();
+        assert_eq!(keep.give_back(), MOST_WANTED, "nothing read: the most");
+        keep.read(3);
+        keep.wrote(0);
+        keep.read(0);
+        assert_eq!(keep.give_back(), 3, "the mission's cap");
+        let mut keep = CapKeep::default();
+        keep.wrote(2);
+        keep.read(2);
+        assert_eq!(keep.give_back(), MOST_WANTED, "our own 2 read back is not the title's");
+        keep.read(4);
+        keep.read(9);
+        assert_eq!(keep.give_back(), 4, "a number past the most is no cap");
+    }
+
+    /// P5 (M-M5, M-M6): what was made is kept a while, each once; a seat
+    /// is the driver's first.
+    #[test]
+    fn what_was_made_and_the_nearest_seat() {
+        let mut made = Vec::new();
+        for n in 0..(MOST_MADE + 5) {
+            note_made(&mut made, n);
+        }
+        note_made(&mut made, MOST_MADE + 4);
+        assert_eq!(made.len(), MOST_MADE);
+        assert_eq!(made[0], 5, "the oldest forgotten");
+        assert_eq!(first_free_seat(3, |_| true), Some(DRIVER_SEAT));
+        assert_eq!(first_free_seat(3, |s| s == 1), Some(1));
+        assert_eq!(first_free_seat(3, |_| false), None);
+        assert_eq!(first_free_seat(0, |s| s != DRIVER_SEAT), None);
     }
 }

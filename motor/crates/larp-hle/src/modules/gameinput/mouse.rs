@@ -185,6 +185,14 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
     }
 }
 
+/// B15 (F10 input plan, 16/12): `LARP_MOUSE_SENS` as this mode's
+/// multiplier, in either meaning the variable has: from 0.05 up a
+/// multiplier, below it radians a count (mouse and keyboard's, 0.0015 =
+/// 1.0). Pure.
+pub(super) fn legacy_sens(value: f32) -> f32 {
+    super::mnk::sens_from_env(value) / 0.0015
+}
+
 fn load_config() -> &'static Bindings {
     static CONFIG: OnceLock<Bindings> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -192,7 +200,8 @@ fn load_config() -> &'static Bindings {
             .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.05)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(legacy_sens)
             .unwrap_or(1.0);
         let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
@@ -480,7 +489,8 @@ pub fn handle_window_message(
         wm::WM_MOUSEWHEEL => {
             if CAPTURED.load(Ordering::Relaxed) {
                 let delta = ((wparam >> 16) as u16) as i16;
-                let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
+                // B24: the F10 menu's choice too.
+                let signed = if WHEEL_INVERT.load(Ordering::Relaxed) || super::mnk::live::invert_wheel() {
                     -i32::from(delta)
                 } else {
                     i32::from(delta)
@@ -666,8 +676,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
-    let (mut rx, mut ry) = smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed));
+    // M-K1: the F10 menu's sensitivity and up-and-down, once it set them.
+    let sens = if super::mnk::live::sensitivity_set() {
+        super::mnk::live::sensitivity()
+    } else {
+        f32::from_bits(SENS_BITS.load(Ordering::Relaxed))
+    }
+    .max(0.01);
+    let invert_y = super::mnk::live::invert_y().unwrap_or_else(|| INVERT_Y.load(Ordering::Relaxed));
+    let (mut rx, mut ry) = smooth_mouse_stick(dx, dy, sens, invert_y);
 
     // If vehicle auto-center is disabled, keep tiny deadzone-breaking nudge only when moving
     if !VEHICLE_AUTO_CENTER.load(Ordering::Relaxed) && rx.abs() < 0.02 && ry.abs() < 0.02 {

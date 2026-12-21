@@ -264,6 +264,13 @@ pub fn runs() -> u64 {
     RUNS.load(Ordering::Relaxed)
 }
 
+/// Since the queue was last empty: the outermost `script_call`s seen, their
+/// returns, and the returns left alone (for a run's result: what the
+/// executor saw while its jobs waited).
+pub fn counters() -> (u64, u64, u64) {
+    (SEEN.load(Ordering::Relaxed), RETURNS.load(Ordering::Relaxed), BUSY.load(Ordering::Relaxed))
+}
+
 /// The places this executor uses, all where build 1.0.2.1 has them.
 fn all_there(base: usize) -> Result<(), &'static str> {
     for site in [&SCRIPT_CALL, &PROGRAM_LINK, &PIN, &UNPIN, &HEAP_ENTER, &HEAP_LEAVE, &OWNER] {

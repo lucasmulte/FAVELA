@@ -522,6 +522,31 @@ const OVER: &[&str] = &[
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
+/// FAVELA (2026-12-20): the programs that a diagnostics build saw ask more than [`PART`] groups at
+/// global illumination ultra only (up to 174,132, `split_report`), or whose record can by its size
+/// there: executed in parts too with `LARP_GI_ULTRA_SPLIT=1`. By hash, in order.
+const OVER_AT_ULTRA: &[&str] = &[
+    "6d7fe7745ab9c6d8", // the reflections' trace: 93,600 groups of 32 rays at most (the title's list)
+    "cfd83392ec9ae408", // Primary_GatherCopy: seen
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH: seen
+];
+
+/// `LARP_GI_ULTRA_SPLIT=1` (off unless set): [`OVER_AT_ULTRA`].
+fn split_at_ultra() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_GI_ULTRA_SPLIT").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "gi ultra: LARP_GI_ULTRA_SPLIT: the rays' indirect dispatches that can pass 65,535 groups \
+                 (6d7fe774, cfd83392, f22a76fc) go in parts"
+            );
+        }
+        on
+    })
+}
+
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
 const BOUNDED: &[(&str, Bound)] = &[
@@ -611,12 +636,36 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] (and, asked for, [`OVER_AT_ULTRA`]).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+    bounded_with(hash, split_at_ultra())
+}
+
+fn bounded_with(hash: &str, ultra: bool) -> Option<Bound> {
+    if OVER.binary_search(&hash).is_ok() || ultra && OVER_AT_ULTRA.binary_search(&hash).is_ok() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+}
+
+#[cfg(test)]
+mod ultra_tests {
+    use super::{OVER, OVER_AT_ULTRA, PART, SPLIT, bounded_with};
+
+    #[test]
+    fn the_ultra_programs_go_in_parts_only_when_asked() {
+        assert!(OVER_AT_ULTRA.is_sorted());
+        for hash in OVER_AT_ULTRA {
+            assert!(!OVER.contains(hash));
+            assert!(bounded_with(hash, false).is_some(), "{hash}: as before");
+            assert!(bounded_with(hash, true).is_none(), "{hash}");
+        }
+        for ultra in [false, true] {
+            assert!(bounded_with("63381c3250b287fa", ultra).is_some());
+            assert!(OVER.iter().all(|h| bounded_with(h, ultra).is_none()));
+        }
+        assert!(174_132 <= SPLIT * PART, "the most seen");
+    }
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a

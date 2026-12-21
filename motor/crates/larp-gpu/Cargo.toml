@@ -48,9 +48,15 @@ larp-gpu = { path = ".", features = ["test-shim"] }
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
+# DLSS 5's proof (stages 1 and 2, the saved pairs, every `LARP_DLSS5*` variable): it goes past
+# the hold on the setting (`nr.rs`). NEVER in a release, a package or a default build.
+dlss5-experimento = []
 # Test support only: compiles `d3d12ma/test_shim.cpp` (heaps on virtual blocks for
 # `texheap`'s tests). Turned on by the dev-dependency above; not for a build.
 test-shim = []
+# Test support only: pictures of the menu drawn on the CPU (`menu/retrato.rs`), for
+# `larp-hle`'s tests. Turned on by its dev-dependency; not for a build.
+render-check = []
 
 [lints]
 workspace = true

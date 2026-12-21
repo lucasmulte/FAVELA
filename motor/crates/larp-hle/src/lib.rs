@@ -28,7 +28,10 @@ macro_rules! assert_layout {
     }};
 }
 
+/// FAVELA (14/12): the benchmark's camera route (`LARP_BENCH_ROUTE`).
+pub mod bench;
 mod audio_class;
+pub mod audio_watch;
 mod quiet_audio;
 pub mod exit_item;
 pub mod firstperson;
@@ -54,6 +57,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod voz;
 pub mod wanted;
 
 pub use host::HostPolicy;
@@ -64,6 +68,7 @@ pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::rr;
+pub use larp_gpu::nr;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::xess;

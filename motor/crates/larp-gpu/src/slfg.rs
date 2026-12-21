@@ -398,7 +398,7 @@ static WHY_NOT: OnceLock<String> = OnceLock::new();
 static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 
 struct Proxies {
-    _device: ID3D12Device,
+    device: ID3D12Device,
     queue: ID3D12CommandQueue,
 }
 
@@ -509,8 +509,33 @@ pub(crate) fn hudless_on() -> bool {
 /// for, and [`hudless_on`].
 #[inline]
 pub(crate) fn wants_hudless() -> bool {
-    live() && crate::dlssfg::asked_any() && hudless_on()
+    // FAVELA: or while something of ours is on screen and the UI layer is
+    // delivered with it (`crate::uilayer`), which needs it.
+    live() && crate::dlssfg::asked_any() && (hudless_on() || crate::uilayer::engaged())
 }
+
+/// FAVELA: the UI layer of this present (`LARP_SL_UI_LAYER`, `crate::uilayer`):
+/// whether it is asked for (the title's inputs are then tagged on the
+/// present's list and the colour without the interface goes with it, as
+/// `LARP_SL_TAG_NOW=1` and `LARP_SL_HUDLESS=1` do, without setting them), and
+/// its texture where it was recorded.
+#[derive(Clone, Copy)]
+pub(crate) struct Ui<'a> {
+    pub asked: bool,
+    pub texture: Option<&'a ID3D12Resource>,
+}
+
+impl Ui<'_> {
+    pub(crate) const NONE: Ui<'static> = Ui { asked: false, texture: None };
+}
+
+/// The UI layer was tagged at the frame being presented ([`tag_frame`]).
+static LAYER_NOW: AtomicBool = AtomicBool::new(false);
+/// A layer was tagged before and not taken back since: the frame that has
+/// none says so (a null tag) once.
+static LAYER_TOLD: AtomicBool = AtomicBool::new(false);
+/// Frames with the layer in the run that is on now, for the proof lines.
+static LAYER_RUN: AtomicU64 = AtomicU64::new(0);
 
 /// FAVELA (halo test, 12/12): `LARP_SL_NEED_CAMERA=1`: a frame whose camera
 /// was not read is not generated to (null tags, DLSS-G off for it, as vodka
@@ -716,7 +741,16 @@ fn load_and_init() -> Result<(), String> {
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
     let dlss_dir = model_folder().filter(|d| d.is_dir());
-    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    // Streamline starts NGX ahead of `crate::dlss`, with this list; the
+    // folders of our own init, which comes second, seem not to be taken (the
+    // model was refused with 0xBAD0000B in every run with Streamline and made
+    // without it). So DLSS 5's goes in this list too, last, and only where it
+    // runs: not asked for, the list is what it was.
+    let model = crate::nr_final::folder();
+    if let Some(model) = model {
+        tracing::info!(target: "larp_gpu::host", "Streamline: NGX is given DLSS 5's folder too, last: {}", model.display());
+    }
+    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref(), model);
     log_dlssg_folder(&dir, dlss_dir.as_deref());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
@@ -969,13 +1003,12 @@ fn wide(path: &Path) -> Vec<u16> {
 /// omitting the DLSS folder makes the layer's later NGX DLSS Super Resolution
 /// init fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
 /// is duplicated into `<exe>\streamline` (larpcity/larp #1080).
-fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
-    let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
-    let mut dirs = vec![primary.clone()];
-    if let Some(dlss) = dlss_dir {
-        let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
-        if !same_path(&primary, &secondary) {
-            dirs.push(secondary);
+fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>, model: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in [Some(streamline_dir), dlss_dir, model].into_iter().flatten() {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !dirs.iter().any(|d| same_path(d, &dir)) {
+            dirs.push(dir);
         }
     }
     dirs
@@ -1223,7 +1256,16 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     // SAFETY: the proxy's one reference, now ours.
     let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
-    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+    let (proxy_queue, native) = queue_pair(sl, &proxy_device, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL)?;
+    tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
+    let _ = PROXIES.set(Proxies { device: proxy_device, queue: proxy_queue });
+    Some(native)
+}
+
+/// A direct queue made through Streamline's device proxy, and the native one
+/// behind it.
+fn queue_pair(sl: &Sl, proxy_device: &ID3D12Device, priority: D3D12_COMMAND_QUEUE_PRIORITY) -> Option<(ID3D12CommandQueue, ID3D12CommandQueue)> {
+    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: priority.0, ..Default::default() };
     // SAFETY: plain queue creation through the proxy.
     let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
         Ok(q) => q,
@@ -1241,9 +1283,23 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     // SAFETY: the reference slGetNativeInterface added.
     let native = unsafe { ID3D12CommandQueue::from_raw(native) };
-    tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
-    Some(native)
+    Some((proxy_queue, native))
+}
+
+/// FAVELA (19/12, `LARP_SL_PRESENT_QUEUE=1`, `crate::presentqueue`): the proxy
+/// of a second direct queue, for the swap chain to present on in place of the
+/// graphics queue's proxy, with [`crate::presentqueue::make_streamline`] made
+/// around the native one. Of high priority: all it runs is one copy and the
+/// present, which the next frame's lists are not to stand before. `None`
+/// where not asked for or not made (the graphics queue's proxy, as before).
+pub(crate) fn present_queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    static PAIR: OnceLock<Option<(ID3D12CommandQueue, ID3D12CommandQueue)>> = OnceLock::new();
+    if !crate::presentqueue::streamline_wanted() || !wants_proxy() {
+        return None;
+    }
+    let made = PAIR.get_or_init(|| queue_pair(SL.get()?, &PROXIES.get()?.device, D3D12_COMMAND_QUEUE_PRIORITY_HIGH));
+    let (proxy, native) = made.as_ref()?;
+    crate::presentqueue::make_streamline(device, native).map(|_| proxy.clone())
 }
 
 /// Streamline's proxy of `factory` and its proxy of the direct queue, for
@@ -1306,7 +1362,8 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
         // NVIDIA's dynamic is made for (the guide's 6.3): the launcher's
         // limit (`LARP_REFLEX_LIMIT_US`), 0 for none.
         frame_limit_us: crate::reflex::frame_limit_us(),
-        use_markers_to_optimize: false,
+        // FAVELA (20/12): off, unless `LARP_REFLEX_MARKERS_OPTIMIZE=1`.
+        use_markers_to_optimize: crate::reflex::markers_optimize(),
         virtual_key: 0,
         id_thread: 0,
     };
@@ -1393,6 +1450,9 @@ fn held_at(want: Want, given: Choice) -> Option<u32> {
 struct State {
     /// What DLSS-G was last given (mode off: not generating).
     given: Option<Choice>,
+    /// FAVELA: whether user interface recomposition was on in it (only while
+    /// the UI layer is delivered).
+    recomposed: bool,
     /// The most the card generates natively, as DLSS-G reported (0 not asked yet).
     native_most: u32,
     /// The most to ask for (lower after a step down).
@@ -1462,6 +1522,7 @@ fn tag_frame(
     size: [u32; 2],
     list: Option<&ID3D12GraphicsCommandList>,
     hudless: Option<&ID3D12Resource>,
+    ui: Ui<'_>,
 ) -> bool {
     if f.camera_missing() {
         let n = NO_CAMERA_FRAMES.fetch_add(1, Relaxed) + 1;
@@ -1503,6 +1564,10 @@ fn tag_frame(
     let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
     let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
     let mut hud = hudless.map(|t| abi::Resource::texture(t.as_raw(), HUDLESS_STATE));
+    // FAVELA: our interface alone, premultiplied colour and alpha, only with
+    // the colour without the interface (the guide's 5.1: they are blended
+    // back together); in the state the colour without the interface rests in.
+    let mut layer = ui.texture.filter(|_| hud.is_some()).map(|t| abi::Resource::texture(t.as_raw(), HUDLESS_STATE));
     let (depth_extent, vectors_extent) = match &crop {
         Some(c) => (extent(c.depth), extent(c.vectors)),
         None => (abi::Extent::sized(f.render), abi::Extent::sized(f.vectors_size)),
@@ -1518,9 +1583,21 @@ fn tag_frame(
     match hud.as_mut() {
         Some(hud) => tags.push(abi::ResourceTag::new(hud, abi::BUFFER_HUDLESS_COLOR, lifecycle, hud_extent)),
         // A frame without it: none, not an earlier frame's.
-        None if hudless_on() => tags.push(abi::ResourceTag::new(
+        None if hudless_on() || ui.asked => tags.push(abi::ResourceTag::new(
             std::ptr::null_mut(),
             abi::BUFFER_HUDLESS_COLOR,
+            abi::VALID_UNTIL_PRESENT,
+            abi::Extent::sized(size),
+        )),
+        None => {}
+    }
+    let layer_tagged = layer.is_some();
+    match layer.as_mut() {
+        Some(layer) => tags.push(abi::ResourceTag::new(layer, abi::BUFFER_UI_COLOR_AND_ALPHA, lifecycle, hud_extent)),
+        // The frame after the last with a layer: none, not that one.
+        None if LAYER_TOLD.load(Relaxed) => tags.push(abi::ResourceTag::new(
+            std::ptr::null_mut(),
+            abi::BUFFER_UI_COLOR_AND_ALPHA,
             abi::VALID_UNTIL_PRESENT,
             abi::Extent::sized(size),
         )),
@@ -1541,6 +1618,9 @@ fn tag_frame(
         once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
         return false;
     }
+    LAYER_NOW.store(layer_tagged, Relaxed);
+    LAYER_TOLD.store(layer_tagged, Relaxed);
+    say_layer(layer_tagged, size);
     if let Some(back) = back {
         BACK_TAGGED.store(true, Relaxed);
         if back_changed {
@@ -1562,6 +1642,7 @@ fn tag_frame(
         mvec_invalid = constants.motion_vectors_invalid_value,
         lifecycle = if list.is_some() { "eOnlyValidNow on the present's list" } else { "eValidUntilPresent" },
         hudless = hudless.is_some(),
+        ui_layer = layer_tagged,
         back_buffer_subrect = ?back,
         "Streamline: the first frame with depth and motion vectors tagged"
     );
@@ -1631,6 +1712,27 @@ fn say_back(back: crate::bars::Rect, size: [u32; 2], crop: Option<&crate::bars::
     }
 }
 
+/// FAVELA: the proof lines of the UI layer: when a run of frames with it
+/// starts, and when it ends with how many frames it had.
+fn say_layer(delivered: bool, size: [u32; 2]) {
+    if delivered {
+        if LAYER_RUN.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "Streamline: UI layer delivered to DLSS-G (kBufferTypeUIColorAndAlpha, premultiplied colour and alpha, \
+                 {}x{}, with the colour without the interface; user interface recomposition on, LARP_SL_UI_LAYER=0 turns it off)",
+                size[0],
+                size[1]
+            );
+        }
+    } else {
+        let frames = LAYER_RUN.swap(0, Relaxed);
+        if frames > 0 {
+            tracing::info!(target: "larp_gpu::host", frames, "Streamline: UI layer no longer delivered to DLSS-G (nothing of ours on screen, or no colour without the interface)");
+        }
+    }
+}
+
 /// FAVELA (halo test, 12/12), with [`tag_now`]: on `list`, the present's
 /// own list (open, its last commands, run before the present of frame
 /// `frame` of a back buffer of `size`), the frame's constants are set and
@@ -1644,10 +1746,12 @@ pub(crate) fn tag_on_list(
     list: &ID3D12GraphicsCommandList,
     size: [u32; 2],
     hudless: Option<crate::hudless::HudlessCopy>,
+    ui: Ui<'_>,
 ) -> Option<Box<dyn std::any::Any + Send>> {
-    if !live() || !tag_now() {
+    if !live() || !(tag_now() || ui.asked) {
         return None;
     }
+    LAYER_NOW.store(false, Relaxed);
     let sl = SL.get()?;
     let want = crate::dlssfg::sl_want();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1663,7 +1767,7 @@ pub(crate) fn tag_on_list(
             let desc = unsafe { t.GetDesc() };
             desc.Width == u64::from(size[0]) && desc.Height == size[1]
         });
-        let tagged = tag_frame(sl, token, &viewport, f, state.previous_sizes != sizes, size, Some(list), hud);
+        let tagged = tag_frame(sl, token, &viewport, f, state.previous_sizes != sizes, size, Some(list), hud, ui);
         state.pending = Some(Pending { frame, tagged, sizes });
     }
     Some(Box::new((inputs.map(|f| f.keep), hudless)))
@@ -1687,7 +1791,7 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], ui_asked: bool) {
     if !live() {
         return;
     }
@@ -1698,7 +1802,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let state = state.get_or_insert_with(State::default);
     // FAVELA: with `LARP_SL_TAG_NOW=1` the frame's inputs were taken and
     // tagged on the present's list already ([`tag_on_list`]).
-    let now = tag_now();
+    let now = tag_now() || ui_asked;
     let pending = state.pending.take();
     let inputs = if now { None } else { crate::dlssfg::for_streamline(want != Want::Off && frame != 0) };
     let previous_sizes = state.previous_sizes.take();
@@ -1707,12 +1811,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if want != Want::Off {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, want, size);
+        switch(functions, state, false, want, size, false);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, want, size);
+        switch(functions, state, false, want, size, false);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1720,7 +1824,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         pending_for(pending, frame)
     } else {
         let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-        let tagged = inputs.as_ref().is_some_and(|f| tag_frame(sl, token, &viewport, f, previous_sizes != sizes, size, None, None));
+        let tagged = inputs.as_ref().is_some_and(|f| tag_frame(sl, token, &viewport, f, previous_sizes != sizes, size, None, None, Ui::NONE));
         (tagged, sizes)
     };
     if !tagged && state.on() {
@@ -1730,7 +1834,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         let tags: Vec<abi::ResourceTag> = [
             Some(abi::BUFFER_DEPTH),
             Some(abi::BUFFER_MOTION_VECTORS),
-            hudless_on().then_some(abi::BUFFER_HUDLESS_COLOR),
+            (hudless_on() || ui_asked).then_some(abi::BUFFER_HUDLESS_COLOR),
+            LAYER_TOLD.swap(false, Relaxed).then_some(abi::BUFFER_UI_COLOR_AND_ALPHA),
             BACK_TAGGED.load(Relaxed).then_some(abi::BUFFER_BACKBUFFER),
         ]
         .into_iter()
@@ -1759,13 +1864,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             }
         }
     }
-    switch(functions, state, tagged, want, size);
+    // The layer of this frame: user interface recomposition goes with it.
+    let layer_now = LAYER_NOW.swap(false, Relaxed) && tagged;
+    if !tagged {
+        say_layer(false, size);
+    }
+    // (FAVELA: with LARP_NOTICE_PAUSE=1 alone, not while a notice of ours
+    // slides; by default a notice fades in its place instead, `crate::menu::slide`.)
+    let waits = crate::menu::notice_moving();
+    switch(functions, state, tagged && !waits, want, size, layer_now);
     if tagged && state.on() {
         state.previous_sizes = sizes;
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: [u32; 2]) {
+fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: [u32; 2], recompose: bool) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // FAVELA: a status that is not ok holds DLSS-G off until it is tried
@@ -1824,12 +1937,16 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
     } else {
         Choice::OFF
     };
+    // FAVELA: user interface recomposition (the guide's 6.6) while the UI
+    // layer is delivered with the colour without the interface, else off as
+    // always.
+    let recompose = recompose && wanted.mode != abi::DLSSG_OFF;
     let given = state.given.unwrap_or(Choice::OFF);
     // FAVELA: the player's off (want Off) lets DLSS-G's resources go (the
     // guide's 6.4); an off of a moment (no inputs, a menu, a load, a status
     // not ok) keeps them for the next on.
     let release = want == Want::Off;
-    if wanted == given && !(release && state.retained && given.mode == abi::DLSSG_OFF) {
+    if wanted == given && recompose == state.recomposed && !(release && state.retained && given.mode == abi::DLSSG_OFF) {
         return;
     }
     let try_set = |choice: Choice| -> i32 {
@@ -1841,6 +1958,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
         options.color_width = size[0];
         options.color_height = size[1];
         options.on_error_callback = Some(present_error);
+        options.enable_user_interface_recomposition = if recompose { abi::TRUE } else { abi::FALSE };
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
@@ -1856,6 +1974,10 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
     );
     if ok(code) {
         state.given = Some(wanted);
+        if state.recomposed != recompose {
+            tracing::info!(recomposition = recompose, "Streamline: DLSS-G's user interface recomposition {}", if recompose { "on (the UI layer is delivered)" } else { "off" });
+        }
+        state.recomposed = recompose;
         if wanted.mode == abi::DLSSG_OFF {
             FG_PER.store(1, Relaxed);
             state.retained = !release;
@@ -1899,6 +2021,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
             );
             if ok(code) {
                 state.given = Some(choice);
+                state.recomposed = recompose;
                 state.most = state.most.min(fallback);
                 return;
             }
@@ -1939,6 +2062,7 @@ pub(crate) fn after_present() {
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    crate::overlay::perf::reported_shown(state.num_frames_actually_presented);
     // FAVELA: bIsDynamicMFGSupported was read once, before the first on;
     // where it says so only once DLSS-G is on, eDynamic from the next present.
     if late_dynamic(ours, state.is_dynamic_mfg_supported == abi::TRUE) {
@@ -2386,7 +2510,7 @@ mod tests {
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
         let sl = Path::new(r"C:\Larp\bin\streamline");
         let dlss = Path::new(r"C:\Larp\bin\dlss");
-        let paths = plugin_search_paths(sl, Some(dlss));
+        let paths = plugin_search_paths(sl, Some(dlss), None);
         assert_eq!(paths.len(), 2);
         assert!(same_path(&paths[0], sl));
         assert!(same_path(&paths[1], dlss));
@@ -2396,8 +2520,18 @@ mod tests {
     fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
         let sl = Path::new(r"C:\Larp\bin\streamline");
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
-        assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
-        assert_eq!(plugin_search_paths(sl, None).len(), 1);
+        assert_eq!(plugin_search_paths(sl, Some(sl_variant), None).len(), 1);
+        assert_eq!(plugin_search_paths(sl, None, None).len(), 1);
+    }
+
+    /// FAVELA: DLSS 5's model folder goes last, behind Streamline's own, and
+    /// once; not asked for, the list is what it was.
+    #[test]
+    fn the_models_folder_goes_last_and_only_where_it_is_asked() {
+        let [sl, dlss, nr] = [r"C:\F\streamline", r"C:\L\montada", r"C:\L\nr"].map(Path::new);
+        assert_eq!(plugin_search_paths(sl, Some(dlss), Some(nr)), [sl, dlss, nr]);
+        assert_eq!(plugin_search_paths(sl, Some(dlss), Some(Path::new("c:/l/montada/"))), [sl, dlss]);
+        assert_eq!(plugin_search_paths(sl, Some(dlss), None), [sl, dlss]);
     }
 
     /// FAVELA: the launcher's DLSS folder before the package's Streamline.

@@ -275,6 +275,22 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
+    with_recording_quiet(this, |host, state| {
+        // The layer's work in the middle of the list goes after a title wait
+        // held back (`LARP_WAIT_MERGE=1`).
+        if crate::barriers::merge::active() {
+            crate::barriers::merge::flush(host);
+        }
+        f(host, state)
+    })
+}
+
+/// [`with_recording`] for what records no work: what is held back on the
+/// host list stays held.
+pub(crate) fn with_recording_quiet<R>(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
+) -> Option<R> {
     if this.is_null() {
         return None;
     }
@@ -287,11 +303,6 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table; single-threaded recording access.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    // The layer's work in the middle of the list goes after a title wait
-    // held back (`LARP_WAIT_MERGE=1`).
-    if crate::barriers::merge::active() {
-        crate::barriers::merge::flush(host);
-    }
     let state = unsafe { &mut *list.state.get() };
     Some(f(host, state))
 }
@@ -1412,7 +1423,18 @@ const UAV_BARRIER: Barrier = Barrier {
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LBarrier);
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    if let Some(list) = host_list(this)
+    // (`LARP_RT_BUILD_MERGE=1`: waits for shader writes to buffers leave the
+    // structure builds held; the wait behind those is of the same kind.)
+    let passes = crate::rt::hold::on() && !barriers.is_null() && {
+        // SAFETY: the title passes `count` barriers.
+        let all = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        all.iter().all(|b| b.kind == 2 && (b.first.is_null() || crate::resource::buffer_bytes(b.first).is_some()))
+    };
+    // (Any other barrier records them, counted as a texture's: `host_list` would do it uncounted.)
+    if !passes && crate::rt::hold::on() && let Some(list) = host_list_quiet(this) {
+        crate::rt::hold::before_textures(list);
+    }
+    if let Some(list) = (if passes { host_list_quiet(this) } else { host_list(this) })
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
@@ -1461,7 +1483,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if !host_slice.is_empty() {
             // Title transitions of this call held (`LARP_BARRIER_COALESCE`): recorded first, in
             // the call's order.
-            crate::barriers::flush_held(list);
+            if passes && crate::rt::hold::holding(list) {
+                crate::rt::hold::passed(list, &[]);
+            } else {
+                crate::barriers::flush_held(list);
+            }
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);

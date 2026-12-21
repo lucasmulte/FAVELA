@@ -931,6 +931,23 @@ fn ring_most() -> usize {
     crate::slfg::input_pairs_most()
 }
 
+/// Whether Streamline's copies come from the ring: wherever the next frame's
+/// copy does not stand behind the queue DLSS-G holds while it reads.
+fn streamline_rings(compute: bool, all: bool, own_present_queue: bool) -> bool {
+    compute || all || own_present_queue
+}
+
+/// One pair would be written again by the next frame's copy while DLSS-G,
+/// holding only the present's own queue, still reads it.
+#[cfg(test)]
+#[test]
+fn a_present_queue_of_its_own_takes_the_ring_on_every_list() {
+    assert!(!streamline_rings(false, false, false), "as before without the switches");
+    assert!(streamline_rings(false, false, true));
+    assert!(streamline_rings(true, false, false));
+    assert!(streamline_rings(false, true, false));
+}
+
 fn ring_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
@@ -1022,6 +1039,7 @@ fn xefg_count_follows_the_setting() {
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    crate::ambient::camera(d.planes, d.fov);
     // Streamline's frame generation (`crate::slfg`) tags the same copies;
     // FAVELA: Frame Warp reads the depth and the camera (`crate::framewarp`),
     // and XeSS-FG tags them too (`crate::xefg`).
@@ -1054,8 +1072,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // read after the present that tagged it (halo test, 12/12). And with the
     // evaluations on frame generation's own queue (`LARP_FG_COMPUTE`: the
     // next frame's copy may run on the graphics queue while the last
-    // frame's evaluations still read its pair there).
-    let copies = if (crate::slfg::live() && (list.kind() == crate::allocators::COMPUTE || crate::slfg::ring_all()))
+    // frame's evaluations still read its pair there). And with Streamline's
+    // swap chain on a queue of its own (`LARP_SL_PRESENT_QUEUE`): DLSS-G then
+    // holds that queue, no longer the graphics one this copy may run on.
+    let own_queue = crate::presentqueue::staged().is_some();
+    let copies = if (crate::slfg::live() && streamline_rings(list.kind() == crate::allocators::COMPUTE, crate::slfg::ring_all(), own_queue))
         || crate::xefg::live()
         || fg_compute_live() != FgCompute::Off
     {

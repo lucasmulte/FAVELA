@@ -383,6 +383,141 @@ pub fn kept_is(file_text: Option<&str>, text: &str) -> bool {
     same(file_text.unwrap_or(KEPT_NONE), text)
 }
 
+// ---- the graphics preset (FAVELA, 20/12/2026) ----
+//
+// The owner's order (plan `muse/relatorios/s20-preset-2026-12-20.md`; the launcher's
+// `Core/Predefinicao.cs` is the other side and the two agree line by line): FIVE steps, Low,
+// Medium, High, Ultra and Maximum, and a switch for the host's rays. ONE source of values:
+// the data above; there is no second list. A step is quality only (the data's keys): it never
+// touches the console, the output, the upscaler, frame generation, Reflex, HDR, a limit, the
+// controls or the voice. What the preset is NOW is what the file agrees with (one state, no
+// flag): an option changed by hand is Custom by itself.
+
+/// A step of the graphics preset, from the least to the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Low,
+    Medium,
+    High,
+    Ultra,
+    Maximum,
+}
+
+impl Step {
+    pub const ALL: [Step; 5] = [Step::Low, Step::Medium, Step::High, Step::Ultra, Step::Maximum];
+
+    /// Its name in the locales (`menu.preset.<name>`) and the launcher's.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Step::Low => "low",
+            Step::Medium => "medium",
+            Step::High => "high",
+            Step::Ultra => "ultra",
+            Step::Maximum => "maximo",
+        }
+    }
+
+    /// The data's section it is: Low is the Series S's low, the others the Series X's (Maximum:
+    /// the extreme, each option taken to its most, see [`step_set`]).
+    pub const fn source(self) -> (Profile, bool) {
+        match self {
+            Step::Low => (Profile::Low, true),
+            Step::Medium => (Profile::Medium, false),
+            Step::High => (Profile::High, false),
+            Step::Ultra => (Profile::Ultra, false),
+            Step::Maximum => (Profile::Extreme, false),
+        }
+    }
+}
+
+/// The options whose `default` of the data IS the ceiling: the title's own value on the Series X is
+/// 4, above the table's ultra (3), so taking them to ultra would lower them.
+const DEFAULT_AT_CEILING: [&str; 2] = ["volumetrics_quality", "water_quality"];
+/// The options where a LOWER number is more quality (the texture levels taken down; no small object
+/// culled at 0).
+const LESS_IS_MORE: [&str; 2] = ["texture_detail", "small_cull_threshold"];
+
+/// `value` of option `key` at the most the engine takes, or as it is (the host's rays and options
+/// with no choices stay).
+pub fn ceiling(key: &str, value: &'static str) -> String {
+    let Some(setting) = SETTINGS.iter().find(|s| s.key == key).filter(|s| key != HOST_RT_KEY && !s.choices.is_empty()) else {
+        return value.to_owned();
+    };
+    let default = same(value, "default");
+    if default && DEFAULT_AT_CEILING.contains(&key) {
+        return value.to_owned();
+    }
+    let best = if LESS_IS_MORE.contains(&key) {
+        setting.choices.iter().min_by(|a, b| a.value.total_cmp(&b.value))
+    } else {
+        setting.choices.iter().max_by(|a, b| a.value.total_cmp(&b.value))
+    };
+    match best {
+        Some(best) if default || canonical(key, value) != best.text => best.text.to_owned(),
+        _ => value.to_owned(),
+    }
+}
+
+/// EXACTLY the lines of a step: every quality option, in the data's order; Maximum is the extreme
+/// with each option not yet at its most taken to it; the host's rays are the switch's.
+pub fn step_set(step: Step, rt: bool) -> Vec<(&'static str, String)> {
+    let (profile, series_s) = step.source();
+    values(profile, series_s)
+        .iter()
+        .map(|&(key, value)| {
+            let text = if key == HOST_RT_KEY {
+                (if rt { "on" } else { "off" }).to_owned()
+            } else if step == Step::Maximum {
+                ceiling(key, value)
+            } else {
+                value.to_owned()
+            };
+            (key, text)
+        })
+        .collect()
+}
+
+/// What a settings file's preset is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// Every quality option agrees with the step, the host's rays as the switch says.
+    Step(Step, bool),
+    /// The video-game profiles below Low (Xbox 360, Xbox One): the ladder shows none.
+    Below,
+    /// None of them.
+    Custom,
+}
+
+/// The preset a file is: `value_of` gives a key's text in the settings file (`None`: not there,
+/// which is `default`); `series_s` is the file's console (for the profiles below Low only). Values
+/// compare as [`canonical`] has them; the extreme counts here whatever [`extreme_shown`] says.
+pub fn preset_of(series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> Preset {
+    let canon = |key: &str| canonical(key, value_of(key).as_deref().unwrap_or("default"));
+    let rt = canon(HOST_RT_KEY);
+    if rt == "on" || rt == "off" {
+        for step in Step::ALL {
+            let set = step_set(step, rt == "on");
+            if !set.is_empty() && set.iter().all(|(key, want)| *key == HOST_RT_KEY || canon(key) == canonical(key, want)) {
+                return Preset::Step(step, rt == "on");
+            }
+        }
+    }
+    let below = matching_in(sections(), &[Profile::Xbox360, Profile::Minimo], series_s, &value_of).is_some();
+    if below { Preset::Below } else { Preset::Custom }
+}
+
+/// The level the engine runs an option at in this version when it is not the one asked (`None`: as
+/// asked): global illumination in ultra runs as high, the local lights' ray shadows run as low
+/// (`HELD_WITH_RAYS_TOO`). Said on the option and on the preset that asks for it.
+pub fn held_level(key: &str, value: &str) -> Option<&'static str> {
+    let v = canonical(key, value);
+    match key {
+        "global_illumination_quality" if v == "ultra" => Some("high"),
+        "rt_local_shadows" if matches!(v.as_str(), "medium" | "high" | "ultra") => Some("low"),
+        _ => None,
+    }
+}
+
 /// What the data says wrongly, if anything: a section missing, a key that is
 /// no option, a value that is none of its option's, sections that do not
 /// have the same keys. (A test asserts there is none.)
@@ -922,5 +1057,112 @@ mod tests {
         assert_eq!(sections[0].values, [("a", "1")]);
         assert_eq!(sections[1].values, [("c", "3")]);
         assert!(sections[1].series_s && sections[1].profile == Profile::High);
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    /// The lines of the data for a step's own section, as the launcher's table reads them.
+    fn embedded(step: Step) -> Vec<(&'static str, &'static str)> {
+        let (profile, series_s) = step.source();
+        values(profile, series_s).to_vec()
+    }
+
+    #[test]
+    fn a_step_is_exactly_its_profile_s_lines_with_the_rays_as_the_switch_says() {
+        for step in [Step::Low, Step::Medium, Step::High, Step::Ultra] {
+            for rt in [false, true] {
+                let set = step_set(step, rt);
+                let data = embedded(step);
+                assert_eq!(set.len(), data.len(), "{step:?}: every quality option, none more");
+                assert_eq!(set.len(), quality_keys().len());
+                for ((key, text), (dkey, dtext)) in set.iter().zip(&data) {
+                    assert_eq!(key, dkey, "{step:?}: the data's order");
+                    let want = if *key == HOST_RT_KEY { if rt { "on" } else { "off" } } else { *dtext };
+                    assert_eq!(text, want, "{step:?} {key}");
+                }
+            }
+        }
+        // The steps' sources: Low is the Series S's low; the rest the Series X's.
+        assert_eq!(Step::Low.source(), (Profile::Low, true));
+        assert_eq!(Step::Maximum.source(), (Profile::Extreme, false));
+    }
+
+    #[test]
+    fn maximum_is_the_extreme_with_each_option_at_its_most_the_two_defaults_apart() {
+        let data = embedded(Step::Maximum);
+        let set = step_set(Step::Maximum, true);
+        let mut moved = Vec::new();
+        for ((key, text), (_, dtext)) in set.iter().zip(&data) {
+            if *key == HOST_RT_KEY {
+                continue;
+            }
+            if text != dtext {
+                moved.push(format!("{key}: {dtext} -> {text}"));
+            }
+            let setting = SETTINGS.iter().find(|s| s.key == *key).expect("an option");
+            if DEFAULT_AT_CEILING.contains(key) {
+                assert_eq!(text, "default", "{key} stays the title's own (4 on the Series X, above ultra)");
+                continue;
+            }
+            let best = if LESS_IS_MORE.contains(key) {
+                setting.choices.iter().map(|c| c.value).fold(f64::INFINITY, f64::min)
+            } else {
+                setting.choices.iter().map(|c| c.value).fold(f64::NEG_INFINITY, f64::max)
+            };
+            let at = setting.choices.iter().find(|c| same(c.text, text)).unwrap_or_else(|| panic!("{key} = {text} is none of its values"));
+            assert!((at.value - best).abs() < 1e-9, "{key} = {text} is not at the most ({best})");
+        }
+        // The launcher's note (20/12): the extreme is at the ceiling already but for the two defaults.
+        println!("maximum moves from the extreme: {moved:?}");
+        assert!(moved.is_empty(), "{moved:?}");
+        assert_eq!(set.len(), data.len());
+    }
+
+    #[test]
+    fn a_file_is_the_step_and_the_switch_it_agrees_with_and_one_line_off_is_custom() {
+        for series_s in [false, true] {
+            for step in Step::ALL {
+                for rt in [false, true] {
+                    let set = step_set(step, rt);
+                    let of = |key: &str| set.iter().find(|(k, _)| *k == key).filter(|(_, v)| !same(v, "default")).map(|(_, v)| v.to_uppercase());
+                    assert_eq!(preset_of(series_s, of), Preset::Step(step, rt), "{step:?} rt={rt} series_s={series_s}");
+                    // One quality option changed by hand: Custom.
+                    let (changed, was) = set.iter().find(|(k, _)| *k == "lighting_quality").expect("lighting_quality");
+                    let other = if same(was, "low") { "high" } else { "low" };
+                    let off = |key: &str| if key == *changed { Some(other.to_owned()) } else { of(key) };
+                    assert_eq!(preset_of(series_s, off), Preset::Custom, "{step:?} rt={rt}: lighting_quality = {other}");
+                }
+            }
+        }
+        // The video-game profiles below Low: the ladder shows none.
+        for profile in [Profile::Xbox360, Profile::Minimo] {
+            let lines = values(profile, true);
+            let of = |key: &str| lines.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned());
+            assert_eq!(preset_of(true, of), Preset::Below, "{profile:?}");
+        }
+        // The steps are all different files (the rays aside): none is read as another.
+        let mut seen = Vec::new();
+        for step in Step::ALL {
+            let set = step_set(step, true);
+            let mut text = set.iter().filter(|(k, _)| *k != HOST_RT_KEY).map(|(k, v)| format!("{k}={}", canonical(k, v))).collect::<Vec<_>>().join(";");
+            text.push('.');
+            assert!(!seen.contains(&text), "{step:?} repeats an earlier step");
+            seen.push(text);
+        }
+    }
+
+    #[test]
+    fn the_engine_holds_two_options_below_what_the_steps_ask() {
+        assert_eq!(held_level("global_illumination_quality", "ultra"), Some("high"));
+        assert_eq!(held_level("global_illumination_quality", "high"), None);
+        assert_eq!(held_level("rt_local_shadows", "ultra"), Some("low"));
+        assert_eq!(held_level("rt_local_shadows", "low"), None);
+        assert_eq!(held_level("lighting_quality", "ultra"), None);
+        // Which steps ask for them: the Ultra and the Maximum for the first.
+        let asks = |step: Step| step_set(step, true).iter().filter(|(k, v)| held_level(k, v).is_some()).map(|(k, _)| *k).collect::<Vec<_>>();
+        assert!(asks(Step::Ultra).contains(&"global_illumination_quality") || asks(Step::Maximum).contains(&"global_illumination_quality"));
     }
 }

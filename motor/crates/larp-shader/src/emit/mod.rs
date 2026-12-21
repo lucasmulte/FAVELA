@@ -120,6 +120,9 @@ mod fp16_forms_tests;
 mod lote_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for, shadow_pairs};
+//~ ray tracing
+pub use by_hash::{classifier_uint, compare_reduction, shadow_loops_open, shadow_wavewide};
+//~ end
 pub mod sites;
 mod container;
 mod counted;
@@ -777,6 +780,39 @@ pub fn water_resolve() -> bool {
     by_hash::water_resolve()
 }
 
+//~ ray tracing
+/// Whether `LARP_GI_ULTRA_CACHE` is on: the reflections' temporal resolves with a cache of texels
+/// that fits a trace at the screen's resolution (`by_hash/gi_ultra_cache.rs`).
+pub fn gi_ultra_cache() -> bool {
+    by_hash::gi_ultra_cache()
+}
+
+/// Whether `LARP_GI_ULTRA_FILTER` is on: the reflections' spatial filters write each pixel from
+/// its own texel also at the screen's resolution (`by_hash/gi_ultra_filter.rs`).
+pub fn gi_ultra_filter() -> bool {
+    by_hash::gi_ultra_filter()
+}
+
+pub use by_hash::UltraTiles;
+
+/// What `LARP_GI_ULTRA_TILES` has on: the reflections' spatial filters run over every tile, each at
+/// its own place, also at the screen's resolution (`by_hash/gi_ultra_filter.rs`).
+pub fn gi_ultra_tiles() -> UltraTiles {
+    by_hash::gi_ultra_tiles()
+}
+
+/// What `LARP_GI_ULTRA_TILES` was set to, where it asks for something and nothing of it is on.
+pub fn gi_ultra_tiles_refused() -> Option<String> {
+    by_hash::gi_ultra_tiles_refused()
+}
+
+/// Whether `LARP_LIGHT_ATLAS_GROUPS` is on: the particle light atlas' dispatches in rows of at
+/// most 32,768 groups (`by_hash/light_atlas_groups.rs`).
+pub fn light_atlas_groups() -> bool {
+    by_hash::light_atlas_groups()
+}
+
+//~ end
 pub fn f16_nearest() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2780,13 +2816,17 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+//~ ray tracing
+            .map(|(n, &w)| StaticSampler::immediate(w, l.cmp_samplers >> n & 1 != 0))
+//~ was
+//            .map(|(n, &w)| {
+//                let mut s = StaticSampler::from_words(w);
+//                if l.cmp_samplers >> n & 1 != 0 {
+//                    s.filter |= 0x80;
+//                }
+//                s
+//            })
+//~ end
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,

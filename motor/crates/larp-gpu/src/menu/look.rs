@@ -22,9 +22,11 @@ use egui::{
     TextureId, Vec2, pos2, vec2,
 };
 
-use super::layout::{CompactLayout, DropRects, Fig, Laid, Layout, RowRects, ScrollRects, TabRects};
+use super::slide::{self, Card, Clock};
+use super::layout::{CompactLayout, DropRects, Fig, LadderRects, Laid, Layout, RowRects, ScrollRects, TabRects};
+use super::teclado::{self, CellKind, KeyPage, Keyboard};
 use super::{
-    Compact, CompactHit, CompactLine, Dropdown, Hint, HintPart, Hit, ICON_STAND_IN, ICONS, Icon, Line, Pic, Place, Screen,
+    Badge, Compact, CompactHit, CompactLine, Dropdown, Hint, HintPart, Hit, ICON_STAND_IN, ICONS, Icon, Line, Pic, Place, Screen,
     ScrollPart, Shown, Toast,
 };
 use crate::overlay::Tone;
@@ -157,6 +159,57 @@ pub(super) const KEYS: [&str; 7] = [
 /// The kit's type; behind it the system's, for what it lacks.
 const KIT_TYPE: &str = "Manrope-Variable.ttf";
 const SYSTEM_TYPES: [&str; 2] = ["segoeui.ttf", "seguisym.ttf"];
+
+/// B09 (F10 input plan, 16/12): the system's Chinese types, last in the
+/// family and only while the language is Chinese (else the menu's letters
+/// came out as boxes): Microsoft YaHei for zh-CN, JhengHei for zh-TW (the
+/// other where one is missing). Windows 10 and 11 have both.
+const CJK_TYPES: [[&str; 2]; 2] = [["msyh.ttc", "msyh.ttf"], ["msjh.ttc", "msjh.ttf"]];
+/// The largest Chinese type read (msyh.ttc is about 20 MB).
+const MOST_CJK_FILE: u64 = 64 << 20;
+
+/// B09: the Chinese type language `tag` asks for: 0 simplified, 1
+/// traditional (Taiwan, Hong Kong, Macau, Hant); None for any other.
+pub(super) fn cjk_for(tag: &str) -> Option<usize> {
+    let tag = tag.trim().to_ascii_lowercase().replace('_', "-");
+    if tag != "zh" && !tag.starts_with("zh-") {
+        return None;
+    }
+    let traditional = ["-tw", "-hk", "-mo", "-hant"].iter().any(|t| tag.contains(t));
+    Some(usize::from(traditional))
+}
+
+/// B09: the bytes of Chinese type `which` (or of the other, where it is
+/// missing), read once a run and shared by every set of fonts made after.
+fn cjk_type(which: usize) -> Option<Arc<Vec<u8>>> {
+    static READ: [std::sync::OnceLock<Option<Arc<Vec<u8>>>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    let read = |k: usize| {
+        READ[k]
+            .get_or_init(|| {
+                let fonts = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+                CJK_TYPES[k].iter().find_map(|name| {
+                    let path = fonts.join(name);
+                    let size = std::fs::metadata(&path).ok()?.len();
+                    (size <= MOST_CJK_FILE).then(|| std::fs::read(&path).ok()).flatten().map(Arc::new)
+                })
+            })
+            .clone()
+    };
+    read(which).or_else(|| read(1 - which))
+}
+
+/// `base` with Chinese type `cjk` last in both families (its first face,
+/// index 0 of the collection), if there is one to read.
+fn with_cjk(mut base: FontDefinitions, cjk: Option<usize>) -> FontDefinitions {
+    if let Some(bytes) = cjk.and_then(cjk_type) {
+        let name = "menu-cjk".to_owned();
+        base.font_data.insert(name.clone(), Arc::new(FontData::from_blob(bytes, 0)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            base.families.entry(family).or_default().push(name.clone());
+        }
+    }
+    base
+}
 
 /// The largest side of a picture and the largest file read.
 const MOST_SIDE: u32 = 4096;
@@ -403,6 +456,16 @@ pub(super) struct Frame {
     pub(super) scale: f32,
     /// Where each thing of the menu or the small window went.
     pub(super) laid: Option<Laid>,
+    /// The notice, if one is shown: drawn under the rest, moved.
+    pub(super) notice: Option<Notice>,
+}
+
+/// A notice's triangles, laid out in its place at rest, and what says where
+/// they are drawn at a moment ([`super::slide`]).
+pub(super) struct Notice {
+    pub(super) primitives: Vec<egui::ClippedPrimitive>,
+    pub(super) card: Card,
+    pub(super) clock: Clock,
 }
 
 /// What of a screen changes with a transition: where the focus is, what
@@ -459,13 +522,31 @@ pub(super) struct Look {
     before: Marks,
     changed: f64,
     busy: bool,
+    /// B09: the fonts without a Chinese type, and the Chinese type in them now.
+    fonts: FontDefinitions,
+    cjk: Option<usize>,
+    /// M-F9 and B40: where each tab's list and the column of tabs rolled to.
+    rolls: Rolls,
+    /// The notice's picture: its texture (always of the same size, so that
+    /// another picture goes into the same one) and which is in it.
+    notice: Option<(egui::TextureHandle, super::notice_art::Art)>,
+}
+
+/// M-F9 (F10 input plan, 16/12): the first line shown of each tab's list
+/// (each keeps its own), and B40: the first tab shown of the column.
+#[derive(Debug, Default)]
+pub(super) struct Rolls {
+    lines: std::collections::HashMap<usize, usize>,
+    tabs: usize,
 }
 
 impl Look {
     /// None without a type to write with.
     pub(super) fn new(art: &Art) -> Option<Look> {
         let ctx = egui::Context::default();
-        ctx.set_fonts(art.fonts()?);
+        let fonts = art.fonts()?;
+        let cjk = cjk_for(larp_core::i18n::language());
+        ctx.set_fonts(with_cjk(fonts.clone(), cjk));
         Some(Look {
             ctx,
             has: std::array::from_fn(|at| art.pictures[at].as_ref().map(|p| p.size)),
@@ -474,7 +555,21 @@ impl Look {
             before: Marks::default(),
             changed: f64::MIN,
             busy: false,
+            fonts,
+            cjk,
+            rolls: Rolls::default(),
+            notice: None,
         })
+    }
+
+    /// B09: the Chinese type follows the language (chosen in the menu
+    /// itself: the next screen is laid out with it).
+    fn follow_language(&mut self, tag: &str) {
+        let cjk = cjk_for(tag);
+        if cjk != self.cjk {
+            self.cjk = cjk;
+            self.ctx.set_fonts(with_cjk(self.fonts.clone(), cjk));
+        }
     }
 
     /// Whether the last frame was in a transition: the next must be laid
@@ -483,8 +578,37 @@ impl Look {
         self.busy
     }
 
+    /// The texture with the picture of `toast`'s notice, sent if it is not
+    /// the one there.
+    fn notice_texture(&mut self, toast: &Toast) -> TextureId {
+        let side = super::notice_art::SHEET;
+        let image = || egui::ColorImage::from_rgba_premultiplied([side.0 as usize, side.1 as usize], toast.art.rgba());
+        match &mut self.notice {
+            Some((texture, art)) => {
+                if *art != toast.art {
+                    texture.set(image(), egui::TextureOptions::LINEAR);
+                    *art = toast.art.clone();
+                }
+                texture.id()
+            }
+            None => {
+                let texture = self.ctx.load_texture("favela-notice", image(), egui::TextureOptions::LINEAR);
+                let id = texture.id();
+                self.notice = Some((texture, toast.art.clone()));
+                id
+            }
+        }
+    }
+
     /// `shown` for a picture of `size` pixels, at `time` seconds.
     pub(super) fn frame(&mut self, shown: &Shown, size: (u32, u32), time: f64) -> Frame {
+        self.frame_over(shown, None, size, time)
+    }
+
+    /// As [`Look::frame`], with B37's notice of an achievement `over` the
+    /// small window (drawn clear of it, at its own size; over anything else, not).
+    pub(super) fn frame_over(&mut self, shown: &Shown, over: Option<&Toast>, size: (u32, u32), time: f64) -> Frame {
+        self.follow_language(larp_core::i18n::language());
         // The menu's and the small window's own size (contract C8) is egui's
         // pixels a point: every measure below stays in points and is scaled
         // once, by the rasterising (Codex's second F10 delivery, items 4-5).
@@ -518,7 +642,12 @@ impl Look {
             viewport.native_pixels_per_point = Some(scale);
         }
         let (has, entries) = (self.has, self.entries);
-        let mut laid = None;
+        let picture = match (shown, over) {
+            (Shown::Toast(toast), _) | (Shown::Compact(_), Some(toast)) if toast.badge.is_none() => self.notice_texture(toast),
+            _ => TextureId::default(),
+        };
+        let (mut laid, mut card) = (None, None);
+        let rolls = &mut self.rolls;
         let output = self.ctx.run_pass(input, |ctx| {
             let p = ctx.layer_painter(egui::LayerId::background());
             let glass = match shown {
@@ -528,24 +657,76 @@ impl Look {
             };
             let mut ink = Ink { p, has: &has, entries: &entries, ppp: scale, glass, texts: Vec::new() };
             laid = match shown {
-                Shown::Menu(screen) => Some(Laid::Menu(paint(&mut ink, screen, points, &fade, own))),
-                Shown::Compact(compact) => Some(Laid::Compact(paint_compact(&mut ink, compact, points, &fade, own))),
+                Shown::Menu(screen) => Some(Laid::Menu(paint(&mut ink, screen, points, &fade, own, &mut *rolls))),
+                Shown::Compact(compact) => {
+                    let laid = paint_compact(&mut ink, compact, points, &fade, own);
+                    // B37: the notice with it, at the size it has alone (the
+                    // small window's own size is undone on its layer).
+                    if let Some(toast) = over {
+                        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("favela-toast-over"));
+                        ctx.set_transform_layer(layer, egui::emath::TSTransform::from_scaling(1.0 / own));
+                        let mut p = ctx.layer_painter(layer);
+                        p.set_clip_rect(NOTICE_CLIP);
+                        card = Some(paint_toast_on(p, toast, picture, points * own, scale / own));
+                    }
+                    Some(Laid::Compact(laid))
+                }
                 Shown::Hint(hint) => {
                     paint_hint(ctx, hint, points);
                     None
                 }
                 Shown::Toast(toast) => {
-                    paint_toast(ctx, toast, points);
+                    let mut p = ctx.layer_painter(egui::LayerId::background());
+                    p.set_clip_rect(NOTICE_CLIP);
+                    card = Some(paint_toast_on(p, toast, picture, points, scale));
                     None
                 }
             };
         });
-        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        // The notice's triangles apart: they are moved without the others.
+        let (its, others): (Vec<_>, Vec<_>) = output.shapes.into_iter().partition(|s| s.clip_rect.min.x < FAR_OUT);
+        let primitives = self.ctx.tessellate(others, output.pixels_per_point);
+        let toast = match shown {
+            Shown::Toast(toast) => Some(toast),
+            _ => over,
+        };
+        let notice = card.zip(toast).map(|(rect, toast)| {
+            let window = match &laid {
+                Some(Laid::Compact(c)) => Some(pixels(c.panel, scale)),
+                _ => None,
+            };
+            let scale = scale / own;
+            let screen = vec2(size.0 as f32, size.1 as f32);
+            Notice {
+                primitives: self.ctx.tessellate(its, output.pixels_per_point),
+                card: Card { rect: pixels(rect, scale), screen, scale, window },
+                clock: toast.clock.clone(),
+            }
+        });
         let mut delta = output.textures_delta;
         let set = delta.set.drain().map(|(id, deltas)| (id, deltas.into_iter().collect())).collect();
         let free = delta.free.drain().collect();
-        Frame { primitives, set, free, scale: output.pixels_per_point, laid }
+        Frame { primitives, set, free, scale: output.pixels_per_point, laid, notice }
     }
+}
+
+/// The clip of the notice's shapes, by which they are told from the rest: past
+/// every edge (it is moved over all the output).
+const NOTICE_CLIP: Rect = Rect { min: pos2(-1.0e5, -1.0e5), max: pos2(1.0e5, 1.0e5) };
+/// Farther left than any other clip.
+const FAR_OUT: f32 = -1.0e4;
+
+/// `r`, in points, in pixels.
+fn pixels(r: Rect, scale: f32) -> Rect {
+    Rect::from_min_max((r.min.to_vec2() * scale).to_pos2(), (r.max.to_vec2() * scale).to_pos2())
+}
+
+/// The card of a notice of `size` at rest in a screen of `points`, on whole
+/// pixels.
+fn notice_card(points: Vec2, size: Vec2, scale: f32) -> Rect {
+    let whole = |v: f32| (v * scale).round() / scale;
+    let r = slide::laid_at(points, size);
+    Rect::from_min_max(pos2(whole(r.min.x), whole(r.min.y)), pos2(whole(r.max.x), whole(r.max.y)))
 }
 
 fn scale(height: u32) -> f32 {
@@ -594,6 +775,64 @@ fn first_shown(heights: &[f32], gap: f32, at: usize, room: f32) -> usize {
     }
     let takes = |from: usize| heights[from..=at].iter().sum::<f32>() + gap * (at - from) as f32;
     (0..=at).find(|&from| takes(from) <= room).unwrap_or(at)
+}
+
+/// M-F9 (F10 input plan, 16/12): the first of rows of `heights` (with `gap`
+/// between them) to draw in `room` so that row `at` shows with `margin`
+/// rows of context above and below it where there are any, moving as
+/// little as it can from `before` (the first shown last time): the list
+/// rolls only at its edges, not by jumps. Where the room is too small for
+/// the margin, a smaller one; a row taller than the room shows all the same.
+fn rolled(heights: &[f32], gap: f32, at: usize, room: f32, margin: usize, before: usize) -> usize {
+    let n = heights.len();
+    if at >= n {
+        return 0;
+    }
+    let takes = |from: usize, to: usize| heights[from..=to].iter().sum::<f32>() + gap * (to - from) as f32;
+    // (Never past where the last row ends at the bottom: no empty room under the list.)
+    let last_top = (0..n).find(|&f| takes(f, n - 1) <= room).unwrap_or(n - 1);
+    for m in (0..=margin).rev() {
+        let end = (at + m).min(n - 1);
+        let high = at.saturating_sub(m);
+        if let Some(low) = (0..=at).find(|&f| takes(f, end) <= room)
+            && low <= high
+        {
+            return before.clamp(low, high.min(last_top).max(low));
+        }
+    }
+    at
+}
+
+/// M-F5: "FAVELA 0.6.19" from the first line of the engine's `VERSAO.txt`
+/// (`favela-0.6.19-37`: the build's number after the version is left out).
+pub(super) fn version_line(first: &str) -> Option<String> {
+    let rest = first.trim().strip_prefix("favela-").or_else(|| first.trim().strip_prefix("FAVELA-"))?;
+    let version = rest.split(['-', ' ']).next()?;
+    let ok = !version.is_empty() && version.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    ok.then(|| format!("FAVELA {version}"))
+}
+
+/// M-F5: the engine's version, from `VERSAO.txt` beside the program (read
+/// once a run); None without it (a build run from its target folder).
+fn engine_version() -> Option<&'static str> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let path = std::env::current_exe().ok()?.parent()?.join("VERSAO.txt");
+            let bytes = file(&path)?;
+            version_line(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').lines().next()?)
+        })
+        .as_deref()
+}
+
+/// M-F9: the lines of context kept around the chosen one.
+const MARGIN_LINES: usize = 2;
+
+/// B40: the first of `n` tabs `step` apart (each `tall`) to draw in `room`
+/// so that tab `at` shows with one of context on each side, from `before`.
+fn tabs_from(n: usize, step: f32, tall: f32, at: usize, room: f32, before: usize) -> usize {
+    let heights = vec![tall; n];
+    rolled(&heights, step - tall, at, room, 1, before)
 }
 
 /// A picture cut in nine, so that its corners keep their shape: each
@@ -717,9 +956,24 @@ fn ring(p: &egui::Painter, row: Rect, radius: f32, ppp: f32, alpha: f32) -> Rect
     row.expand(2.0 * t)
 }
 
+/// B42: the most of a line's width its value takes (cut with "…" past it).
+const VALUE_SHARE: f32 = 0.45;
+
+/// B36 (F10 input plan, 16/12): a value's colour. "Being chosen, not set
+/// yet" is the warning's only on the chosen line (a line the sender always
+/// marks so, as a mod's Pick was, is no longer yellow all over the list);
+/// the chosen line's value is amber, the others' quiet.
+pub(super) fn value_tone(here: bool, choosing: bool) -> Color32 {
+    match (here, choosing) {
+        (true, true) => colour::WARNING,
+        (true, false) => colour::AMBER,
+        _ => colour::TEXT_2,
+    }
+}
+
 /// A value without the ‹ › a sender may still write around it (they are drawn now).
-fn bare(value: &str) -> &str {
-    value.trim().trim_start_matches(['\u{2039}', '\u{ab}']).trim_end_matches(['\u{203a}', '\u{bb}']).trim()
+pub(super) fn bare(value: &str) -> &str {
+    value.trim_start_matches(['\u{2039}', '\u{ab}', ' ']).trim_end_matches(['\u{203a}', '\u{bb}', ' ']).trim()
 }
 
 /// A ‹ or a › as it stands.
@@ -779,6 +1033,70 @@ fn paint_step(p: &egui::Painter, area: Rect, ground: Rect, right: bool, now: Ste
     }
 }
 
+/// FAVELA (20/12, the owner's order): the steps under a value: how wide and
+/// high they are, how far down the line, and how much higher the value's
+/// words are for them.
+const LADDER: Vec2 = vec2(112.0, 4.0);
+const LADDER_TOP: f32 = 31.0;
+const LADDER_LIFT: f32 = 4.0;
+/// Between two steps, and the most steps drawn one by one: more are a bar.
+const LADDER_GAP: f32 = 3.0;
+const LADDER_MOST: usize = 12;
+
+/// Where the steps of `l` are in `to`, in whole pixels (each as wide as the
+/// next, together at its right end), or the whole bar; and the part of it
+/// the value's own step is.
+fn ladder_rects(l: super::Ladder, to: Rect, ppp: f32) -> LadderRects {
+    let px = |v: f32| (v * ppp).round();
+    let (right, top) = (px(to.max.x), px(to.min.y));
+    let high = px(to.height()).max(2.0);
+    let rect = |x: f32, wide: f32| Rect::from_min_size(pos2(x / ppp, top / ppp), vec2(wide / ppp, high / ppp));
+    let n = l.steps.max(1) as f32;
+    let at = l.at.map(|at| at.min(l.steps.max(1) - 1));
+    if l.steps > LADDER_MOST {
+        let wide = px(to.width());
+        let end = |k: usize| (wide * k as f32 / n).round();
+        // (The game's own point is never thinner than it is high, to be seen.)
+        let point = at.map(|at| {
+            let w = (end(at + 1) - end(at)).max(high * 1.5);
+            rect(right - wide + (end(at + 1) - w).max(0.0), w)
+        });
+        let full = at.filter(|_| !l.outlined).map(|at| rect(right - wide, end(at + 1)));
+        return LadderRects { steps: vec![rect(right - wide, wide)], full: full.into_iter().collect(), own: point.filter(|_| l.outlined) };
+    }
+    let gap = px(LADDER_GAP).max(1.0);
+    let wide = ((to.width() * ppp - gap * (n - 1.0)) / n).floor().max(1.0);
+    let from = right - (wide * n + gap * (n - 1.0));
+    let steps: Vec<Rect> = (0..l.steps).map(|k| rect(from + k as f32 * (wide + gap), wide)).collect();
+    let full = at.filter(|_| !l.outlined).map_or_else(Vec::new, |at| steps[..=at].to_vec());
+    LadderRects { own: at.filter(|_| l.outlined).map(|at| steps[at]), full, steps }
+}
+
+/// The steps of a value: those up to it full, in the house's amber; the game's
+/// own (with none chosen) in outline; the others empty.
+fn paint_ladder(ink: &Ink, l: super::Ladder, to: Rect, here: bool) -> LadderRects {
+    let r = ladder_rects(l, to, ink.ppp);
+    let (p, pixel) = (&ink.p, 1.0 / ink.ppp);
+    let round = cr(if ink.ppp >= 1.0 { 1.5 } else { 0.0 });
+    let amber = colour::AMBER.gamma_multiply(if here { 1.0 } else { 0.8 });
+    if let (Some(a), Some(b)) = (r.steps.first(), r.steps.last()) {
+        ink.band(a.union(*b));
+    }
+    for s in &r.steps {
+        p.rect_filled(*s, round, colour::TEXT.gamma_multiply(if here { 0.24 } else { 0.18 }));
+    }
+    for s in &r.full {
+        p.rect_filled(*s, round, amber);
+    }
+    if let Some(s) = r.own {
+        // (A pixel higher and lower than the others, so that it is seen hollow at 720 lines too.)
+        let out = s.expand2(vec2(0.0, pixel));
+        p.rect_filled(out, round, colour::GROUND);
+        p.rect_stroke(out, round, Stroke::new((ink.ppp * 0.75).round().max(1.0) * pixel, amber), StrokeKind::Inside);
+    }
+    r
+}
+
 /// A scroll bar at `area` for a list `total` long of which `visible`
 /// shows from `offset` (§4.4).
 pub(super) fn scroll_rects(area: Rect, offset: f32, visible: f32, total: f32) -> ScrollRects {
@@ -814,7 +1132,8 @@ impl Ink<'_> {
     fn galley(&mut self, at: Pos2, g: Arc<Galley>, colour: Color32) -> Rect {
         let rect = Rect::from_min_size(at, g.size());
         if !g.is_empty() {
-            self.texts.push((rect, g.text().to_owned()));
+            // (One cut to fit says so, for the checks: the galley keeps it whole.)
+            self.texts.push((rect, if g.elided { format!("{}\u{2026}", g.text()) } else { g.text().to_owned() }));
         }
         self.p.galley(at, g, colour);
         rect
@@ -1195,41 +1514,117 @@ fn paint_hint(ctx: &egui::Context, hint: &Hint, points: Vec2) {
     p.galley(pos2(x, y + below), about, colour::TEXT_2);
 }
 
-/// The notice of an achievement: a pill low in the middle, a round badge
-/// with a cup drawn in it, "achievement unlocked" and the name; it rises a
-/// little as it comes. Our own drawing (FAVELA, 09/12/2026).
-fn paint_toast(ctx: &egui::Context, toast: &Toast, points: Vec2) {
-    let mut p = ctx.layer_painter(egui::LayerId::background());
-    let opacity = toast.opacity.clamp(0.0, 1.0);
-    p.set_opacity(opacity);
+/// The notice of an achievement with painter `p`, in a screen of `points`: a
+/// panel at the right side with the achievement's picture (`art`, at `scale`
+/// pixels a point), the cup on it, "achievement unlocked", the name and what
+/// it was for: the panel's place, at rest. Our own drawing (FAVELA,
+/// 09/12/2026; the picture, 20/12/2026).
+fn paint_toast_on(p: egui::Painter, toast: &Toast, art: TextureId, points: Vec2, scale: f32) -> Rect {
+    if let Some(badge) = toast.badge {
+        return paint_other(&p, toast, badge, points, scale);
+    }
+    const PAD: f32 = 12.0;
+    const GAP: f32 = 18.0;
+    let picture = vec2(super::notice_art::POINTS.0 as f32, super::notice_art::POINTS.1 as f32);
+    let most = (points.x - picture.x - GAP - 2.0 * PAD - 32.0).clamp(1.0, 420.0);
+    let lines = |words: &str, size: f32, colour: Color32, rows: usize| {
+        let mut job = LayoutJob::simple(words.to_owned(), text(size), colour, most);
+        job.wrap.max_rows = rows;
+        p.layout_job(job)
+    };
+    let says = lines(&toast.says, 13.5, colour::AMBER, 1);
+    let title = lines(&toast.title, 20.0, colour::TEXT, 2);
+    let about = (!toast.about.trim().is_empty()).then(|| lines(toast.about.trim(), 13.5, colour::TEXT_2, 2));
+    let mut words = vec2(says.size().x.max(title.size().x), says.size().y + 3.0 + title.size().y);
+    if let Some(about) = &about {
+        words = vec2(words.x.max(about.size().x), words.y + 3.0 + about.size().y);
+    }
+    let size = vec2(picture.x + GAP + words.x + 2.0 * PAD + 10.0, picture.y.max(words.y) + 2.0 * PAD);
+    let panel = notice_card(points, size, scale);
+    p.rect_filled(panel, cr(18.0), colour::GROUND.gamma_multiply(0.93));
+    p.rect_stroke(panel, cr(18.0), Stroke::new(1.5, colour::AMBER.gamma_multiply(0.7)), StrokeKind::Inside);
+    let frame = Rect::from_min_size(pos2(panel.min.x + PAD, panel.center().y - picture.y / 2.0), picture);
+    let part = super::notice_art::Art::part(scale);
+    p.add(egui::epaint::RectShape::filled(frame, cr(9.0), Color32::WHITE).with_texture(art, part));
+    p.rect_stroke(frame, cr(9.0), Stroke::new(1.0, colour::AMBER.gamma_multiply(0.45)), StrokeKind::Inside);
+    // The cup: on the picture's corner, large in the middle of ours.
+    if toast.own {
+        cup(&p, frame.max - vec2(10.0, 10.0), 34.0);
+    } else {
+        cup(&p, frame.center(), 52.0);
+    }
+    let (x, mut y) = (frame.max.x + GAP, panel.center().y - words.y / 2.0);
+    for (galley, colour) in [(Some(says), colour::AMBER), (Some(title), colour::TEXT), (about, colour::TEXT_2)] {
+        let Some(galley) = galley else { continue };
+        let below = galley.size().y + 3.0;
+        p.galley(pos2(x, y), galley, colour);
+        y += below;
+    }
+    panel
+}
+
+/// A notice that is no achievement's, with painter `p`, in a screen of
+/// `points`: a pill where the other is, a round badge, its small line and what
+/// it says: the pill's place, at rest.
+fn paint_other(p: &egui::Painter, toast: &Toast, badge: Badge, points: Vec2, scale: f32) -> Rect {
     let most = (points.x * 0.5).max(1.0);
     let says = p.layout_no_wrap(toast.says.clone(), text(14.0), colour::TEXT_2);
     let title = p.layout(toast.title.clone(), text(19.0), colour::TEXT, most);
-    let badge = 52.0;
+    let across = 52.0;
     let words = vec2(says.size().x.max(title.size().x), says.size().y + 2.0 + title.size().y);
-    let inner = vec2(badge + 16.0 + words.x, badge.max(words.y));
+    let inner = vec2(across + 16.0 + words.x, across.max(words.y));
     let size = inner + vec2(28.0, 20.0);
-    let rise = (1.0 - opacity) * 18.0;
-    let pill = Rect::from_center_size(pos2(points.x / 2.0, points.y - 120.0 - size.y / 2.0 + rise), size);
+    let pill = notice_card(points, size, scale);
     let round = CornerRadius::same((size.y / 2.0).min(255.0) as u8);
     p.rect_filled(pill, round, colour::GROUND.gamma_multiply(0.9));
     p.rect_stroke(pill, round, Stroke::new(1.5, colour::AMBER.gamma_multiply(0.7)), StrokeKind::Inside);
-    let centre = pos2(pill.min.x + 10.0 + badge / 2.0, pill.center().y);
-    p.circle_filled(centre, badge / 2.0, colour::AMBER);
-    p.circle_stroke(centre, badge / 2.0 - 3.0, Stroke::new(1.5, colour::GROUND.gamma_multiply(0.5)));
-    // The cup: a bowl, two handles, a stem and a foot.
-    let ink = colour::GROUND;
-    let bowl = Rect::from_center_size(centre + vec2(0.0, -5.0), vec2(18.0, 14.0));
-    p.rect_filled(bowl, CornerRadius { nw: 2, ne: 2, sw: 9, se: 9 }, ink);
-    for side in [-1.0f32, 1.0] {
-        p.circle_stroke(centre + vec2(side * 10.0, -6.0), 4.0, Stroke::new(2.0, ink));
-    }
-    p.rect_filled(Rect::from_center_size(centre + vec2(0.0, 5.0), vec2(4.0, 7.0)), CornerRadius::ZERO, ink);
-    p.rect_filled(Rect::from_center_size(centre + vec2(0.0, 10.0), vec2(14.0, 3.5)), CornerRadius::same(1), ink);
-    let (x, y) = (centre.x + badge / 2.0 + 16.0, pill.center().y - words.y / 2.0);
+    let centre = pos2(pill.min.x + 10.0 + across / 2.0, pill.center().y);
+    p.circle_filled(centre, across / 2.0, colour::AMBER);
+    p.circle_stroke(centre, across / 2.0 - 3.0, Stroke::new(1.5, colour::GROUND.gamma_multiply(0.5)));
+    paint_badge(p, badge, centre);
+    let (x, y) = (centre.x + across / 2.0 + 16.0, pill.center().y - words.y / 2.0);
     let below = says.size().y + 2.0;
     p.galley(pos2(x, y), says, colour::TEXT_2);
     p.galley(pos2(x, y + below), title, colour::TEXT);
+    pill
+}
+
+/// The notice's cup on its amber disc, `across` points, about `centre`: a
+/// bowl, two handles, a stem and a foot.
+fn cup(p: &egui::Painter, centre: Pos2, across: f32) {
+    let k = across / 52.0;
+    let ink = colour::GROUND;
+    p.circle_filled(centre, across / 2.0 + 2.5 * k, ink);
+    p.circle_filled(centre, across / 2.0, colour::AMBER);
+    p.circle_stroke(centre, across / 2.0 - 3.0 * k, Stroke::new(1.5 * k, ink.gamma_multiply(0.5)));
+    let bowl = Rect::from_center_size(centre + vec2(0.0, -5.0) * k, vec2(18.0, 14.0) * k);
+    let (rim, round) = ((2.0 * k).round() as u8, (9.0 * k).round() as u8);
+    p.rect_filled(bowl, CornerRadius { nw: rim, ne: rim, sw: round, se: round }, ink);
+    for side in [-1.0f32, 1.0] {
+        p.circle_stroke(centre + vec2(side * 10.0, -6.0) * k, 4.0 * k, Stroke::new(2.0 * k, ink));
+    }
+    p.rect_filled(Rect::from_center_size(centre + vec2(0.0, 5.0) * k, vec2(4.0, 7.0) * k), CornerRadius::ZERO, ink);
+    p.rect_filled(Rect::from_center_size(centre + vec2(0.0, 10.0) * k, vec2(14.0, 3.5) * k), CornerRadius::same(1), ink);
+}
+
+/// What is drawn in the round badge of [`paint_other`], around `centre`.
+fn paint_badge(p: &egui::Painter, badge: Badge, centre: Pos2) {
+    let ink = colour::GROUND;
+    match badge {
+        // A flag on its pole.
+        Badge::Flag => {
+            p.rect_filled(Rect::from_min_size(centre + vec2(-9.0, -13.0), vec2(3.0, 26.0)), CornerRadius::same(1), ink);
+            let cloth = [vec2(-6.0, -12.0), vec2(11.0, -6.0), vec2(-6.0, 1.0)].map(|v| centre + v);
+            p.add(egui::Shape::convex_polygon(cloth.to_vec(), ink, Stroke::NONE));
+        }
+        // A battery with little in it.
+        Badge::Battery => {
+            let body = Rect::from_center_size(centre + vec2(-1.5, 0.0), vec2(25.0, 15.0));
+            p.rect_stroke(body, CornerRadius::same(3), Stroke::new(2.0, ink), StrokeKind::Inside);
+            p.rect_filled(Rect::from_min_size(pos2(body.max.x + 1.0, centre.y - 3.0), vec2(3.0, 6.0)), CornerRadius::same(1), ink);
+            p.rect_filled(Rect::from_min_size(body.min + vec2(4.0, 4.0), vec2(5.0, 7.0)), CornerRadius::same(1), ink);
+        }
+    }
 }
 
 /// The sizes of a dropdown (§4.4): the menu's 464 wide (or what there is
@@ -1385,7 +1780,7 @@ fn compact_line(ink: &mut Ink, c: &Compact, n: usize, line: &CompactLine, row: R
         }
         let g = ink.line(&line.label, 12.0, colour::TEXT_2, row.max.x - x);
         let label = ink.galley(pos2(x, cy + 2.0 - g.size().y / 2.0), g, colour::TEXT_2);
-        return RowRects { at: n, header: true, row, label, value: None, left: None, right: None, lead, badges: Vec::new(), ring: None };
+        return RowRects { at: n, header: true, row, label, value: None, ladder: None, left: None, right: None, lead, badges: Vec::new(), ring: None };
     }
     let focus = c.focused && n == c.at;
     let hovered = |h: Option<CompactHit>| matches!(h, Some(CompactHit::Row(k) | CompactHit::StepLeft(k) | CompactHit::StepRight(k)) if k == n);
@@ -1395,7 +1790,8 @@ fn compact_line(ink: &mut Ink, c: &Compact, n: usize, line: &CompactLine, row: R
     }
     let value = bare(&line.value);
     let right_area = Rect::from_center_size(pos2(row.max.x - side / 2.0, cy), vec2(side, side));
-    let g = (!value.is_empty()).then(|| p.layout_no_wrap(value.to_owned(), text(13.0), of(line.tone)));
+    // B42: the value on one line too, at most 45% of the line, cut with "…".
+    let g = (!value.is_empty()).then(|| ink.line(value, 13.0, of(line.tone), row.width() * VALUE_SHARE));
     let (value_at, left_area) = match &g {
         Some(g) => {
             let v = Rect::from_min_size(pos2(right_area.min.x - 2.0 - g.size().x, cy - g.size().y / 2.0), g.size());
@@ -1450,6 +1846,7 @@ fn compact_line(ink: &mut Ink, c: &Compact, n: usize, line: &CompactLine, row: R
         row,
         label,
         value: value_at,
+        ladder: None,
         left,
         right,
         lead,
@@ -1609,12 +2006,20 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
         }
         let g = ink.line(&line.label, 15.0, colour::AMBER, row.max.x - x);
         let label = ink.galley(pos2(x, cy - g.size().y / 2.0), g, colour::AMBER);
-        return RowRects { at, header: true, row, label, value: None, left: None, right: None, lead, badges: Vec::new(), ring: None };
+        return RowRects { at, header: true, row, label, value: None, ladder: None, left: None, right: None, lead, badges: Vec::new(), ring: None };
     }
-    let cy = row.min.y + 20.0;
     let here = at == s.at;
+    // (With its steps under it, the value is a little higher, in a line as high as the others.)
+    let scale = line.ladder.filter(|l| l.steps > 1 && !bare(&line.value).is_empty());
+    let cy = row.min.y + 20.0;
+    let value_cy = if scale.is_some() { cy - LADDER_LIFT } else { cy };
     let hovered = |h: Option<Hit>| matches!(h, Some(Hit::Row(n) | Hit::StepLeft(n) | Hit::StepRight(n)) if n == at);
     p.rect_filled(row, ROUND, if here { colour::SURFACE } else { colour::SURFACE.gamma_multiply(0.45) });
+    if line.field.is_some() {
+        let around = if here { colour::AMBER } else { colour::OUTLINE };
+        p.rect_filled(row, ROUND, colour::GROUND.gamma_multiply(0.85));
+        p.rect_stroke(row, ROUND, Stroke::new(1.5, around), StrokeKind::Inside);
+    }
     let over = mix(fade.t, hovered(fade.was.hover), hovered(s.hover));
     if over > 0.0 {
         p.rect_filled(row, cr(HOVER_ROUND), colour::TEXT.gamma_multiply(HOVER * over));
@@ -1627,18 +2032,17 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
     }
     // The value, centred between its ‹ › (their room kept on every line, so
     // that it does not move when they show).
-    let tone = match (here, line.choosing) {
-        (_, true) => colour::WARNING,
-        (true, _) => colour::AMBER,
-        _ => colour::TEXT_2,
-    };
+    let tone = value_tone(here, line.choosing);
     let value = bare(&line.value);
     let right_area = Rect::from_center_size(pos2(row.max.x - 8.0 - STEP.x / 2.0, cy), STEP);
-    let g = (!value.is_empty()).then(|| p.layout_no_wrap(value.to_owned(), text(17.0), tone));
+    // (B36/B42: on one line, at most 45% of the line, cut with "…".)
+    let g = (!value.is_empty()).then(|| ink.line(value, 17.0, tone, row.width() * VALUE_SHARE));
     let (value_at, left_area) = match &g {
         Some(g) => {
-            let v = Rect::from_min_size(pos2(right_area.min.x - 4.0 - g.size().x, cy - g.size().y / 2.0), g.size());
-            (Some(v), Some(Rect::from_center_size(pos2(v.min.x - 4.0 - STEP.x / 2.0, cy), STEP)))
+            let v = Rect::from_min_size(pos2(right_area.min.x - 4.0 - g.size().x, value_cy - g.size().y / 2.0), g.size());
+            // (The steps stay where they are as the value's words change, and the ‹ with them.)
+            let from = if scale.is_some() { v.min.x.min(right_area.min.x - 4.0 - LADDER.x) } else { v.min.x };
+            (Some(v), Some(Rect::from_center_size(pos2(from - 4.0 - STEP.x / 2.0, cy), STEP)))
         }
         None => (None, None),
     };
@@ -1659,10 +2063,22 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
     // The label, cut before them and its mark (never under them).
     let marked = line.mark.filter(|m| ink.has[mark(*m)].is_some());
     let room = end - x - if marked.is_some() { MARK_LINE + 8.0 } else { 0.0 };
-    let lg = ink.line(&line.label, 17.0, colour::TEXT, room);
+    // (A field with nothing written: its example, quiet.)
+    let label_ink = if line.field == Some(false) { colour::TEXT_2.gamma_multiply(0.75) } else { colour::TEXT };
+    let lg = ink.line(&line.label, 17.0, label_ink, room);
     let label_at = pos2(x, cy - lg.size().y / 2.0);
     ink.band(Rect::from_min_size(label_at, lg.size()));
-    let label = ink.galley(label_at, lg, colour::TEXT);
+    let label = ink.galley(label_at, lg, label_ink);
+    if let (Some(written), true) = (line.field, here) {
+        let at = if written { label.max.x + 2.0 } else { label.min.x - 3.0 };
+        p.rect_filled(Rect::from_center_size(pos2(at, cy), vec2(2.0, 22.0)), CornerRadius::ZERO, colour::FOCUS);
+    }
+    // Where the option is kept, small, in what is left before the value.
+    let after = label.max.x + if marked.is_some() { MARK_LINE + 20.0 } else { 14.0 };
+    if !line.place.is_empty() && end - after >= 56.0 {
+        let g = ink.line(&line.place, 13.0, colour::TEXT_2, end - after);
+        ink.galley(pos2(after, cy - g.size().y / 2.0), g, colour::TEXT_2);
+    }
     // FAVELA (13/12): whose the option is, after its label (the labels stay in line).
     if let Some(m) = marked
         && let Some(to) = mark_at(ink.has, m, label.max.x + 8.0, cy, MARK_LINE)
@@ -1673,6 +2089,10 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
         ink.band(v);
         ink.galley(v.min, g, tone);
     }
+    let ladder = scale.map(|l| {
+        let to = Rect::from_min_size(pos2(right_area.min.x - 4.0 - LADDER.x, row.min.y + LADDER_TOP), LADDER);
+        paint_ladder(ink, l, to, here)
+    });
     let (mut left, mut right) = (None, None);
     // (Final review, 17/12: only where the value is chosen with them, on the
     // chosen line: a click on a line under the pointer only chooses it, and
@@ -1699,6 +2119,7 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
         row,
         label,
         value: value_at,
+        ladder,
         left,
         right,
         lead,
@@ -1707,8 +2128,122 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
     }
 }
 
+/// The group the chosen tab is in, if the tabs are in groups.
+fn current_group(screen: &Screen) -> Option<usize> {
+    screen.groups.iter().position(|g| g.tabs.contains(&screen.tab))
+}
+
+/// The groups' bar: how high it is, and the room round a name.
+const GROUP_HIGH: f32 = 38.0;
+const GROUP_PAD: f32 = 18.0;
+
+/// FAVELA (20/12): the bar of the groups, from `at`, `wide` points wide: the
+/// pad's buttons that go through them at its ends, then each one's name, the
+/// chosen one's in the text's colour over an amber line. Each one's place.
+fn paint_groups(ink: &mut Ink, screen: &Screen, at: Pos2, wide: f32, fade: &Fade) -> Vec<Rect> {
+    if screen.groups.is_empty() {
+        return Vec::new();
+    }
+    let now = current_group(screen);
+    let bar = Rect::from_min_size(at, vec2(wide, GROUP_HIGH));
+    let end = if screen.group_keys.is_some() { 48.0 } else { 0.0 };
+    if let Some((before, after)) = &screen.group_keys {
+        for (key, x) in [(before, bar.min.x), (after, bar.max.x - 40.0)] {
+            let laid = parts(ink, std::slice::from_ref(key), 40.0, &PartSize { button: 24.0, words: 13.0, cap_words: 12.0 });
+            let high = laid.height;
+            paint_parts(ink, laid, pos2(x, bar.center().y - high / 2.0));
+        }
+    }
+    let room = bar.width() - 2.0 * end;
+    // (Where a language's names do not fit at their size: smaller, closer, then cut.)
+    let measure = |ink: &Ink, size: f32| -> Vec<f32> { screen.groups.iter().map(|g| ink.line(&g.name, size, colour::TEXT, f32::INFINITY).size().x).collect() };
+    let (mut size, mut pad) = (17.0, GROUP_PAD);
+    let mut widths = measure(ink, size);
+    let total = |widths: &[f32], pad: f32| widths.iter().map(|w| w + 2.0 * pad).sum::<f32>();
+    if total(&widths, pad) > room {
+        (size, pad) = (14.0, 10.0);
+        widths = measure(ink, size);
+    }
+    let most = room / screen.groups.len() as f32;
+    let cut = total(&widths, pad) > room;
+    let mut x = bar.min.x + end;
+    let mut out = Vec::with_capacity(screen.groups.len());
+    for (n, group) in screen.groups.iter().enumerate() {
+        let w = if cut { most } else { widths[n] + 2.0 * pad };
+        let r = Rect::from_min_size(pos2(x, bar.min.y), vec2(w, GROUP_HIGH));
+        let here = now == Some(n);
+        let over = mix(fade.t, fade.was.hover == Some(Hit::Group(n)), screen.hover == Some(Hit::Group(n)));
+        if over > 0.0 {
+            ink.p.rect_filled(r, cr(HOVER_ROUND), colour::TEXT.gamma_multiply(HOVER * over));
+        }
+        let tone = if here { colour::TEXT } else { colour::TEXT_2 };
+        let g = ink.line(&group.name, size, tone, w - 2.0 * pad + 1.0);
+        ink.galley(pos2(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0 - 1.0), g, tone);
+        if here {
+            let line = Rect::from_min_max(pos2(r.min.x + pad * 0.5, r.max.y - 4.0), pos2(r.max.x - pad * 0.5, r.max.y - 1.0));
+            ink.p.rect_filled(line, cr(1.5), colour::AMBER);
+        }
+        out.push(r);
+        x += w;
+    }
+    ink.p.line_segment([pos2(bar.min.x, bar.max.y), pos2(bar.max.x, bar.max.y)], Stroke::new(1.0, colour::OUTLINE.gamma_multiply(0.7)));
+    out
+}
+
+/// The virtual keyboard's own colours (Codex's design, 4.2.2).
+const KEY_GROUND: Color32 = Color32::from_rgb(0x2b, 0x28, 0x2f);
+const KEY_OVER: Color32 = Color32::from_rgb(0x42, 0x34, 0x37);
+const KEY_OFF: Color32 = Color32::from_rgb(0x20, 0x1f, 0x24);
+
+/// The virtual keyboard in `panel`: its panel and each key's place.
+fn paint_keyboard(ink: &mut Ink, k: &Keyboard, panel: Rect, screen: &Screen, fade: &Fade) -> (Rect, Vec<Rect>) {
+    use larp_core::i18n::text as said;
+    ink.p.rect_filled(panel, cr(12.0), colour::SURFACE.gamma_multiply(0.97));
+    ink.p.rect_stroke(panel, cr(12.0), Stroke::new(1.5, colour::OUTLINE), StrokeKind::Inside);
+    let cells = teclado::cells(k.page);
+    let rects: Vec<Rect> = cells.iter().map(|c| teclado::rect(c, panel.min)).collect();
+    for (n, (cell, &r)) in cells.iter().zip(&rects).enumerate() {
+        let off = cell.kind == CellKind::Erase && !k.can_erase;
+        let held = !off && screen.pressed == Some(Hit::Key(n));
+        let over = mix(fade.t, fade.was.hover == Some(Hit::Key(n)), screen.hover == Some(Hit::Key(n)));
+        let (ground, tone) = if off {
+            (KEY_OFF, colour::TEXT_2.gamma_multiply(0.6))
+        } else if held {
+            (colour::AMBER, colour::DARK)
+        } else {
+            (KEY_GROUND.lerp_to_gamma(KEY_OVER, over), colour::TEXT)
+        };
+        ink.p.rect_filled(r, cr(7.0), ground);
+        let edge = if !off && over > 0.5 { colour::AMBER } else { colour::OUTLINE };
+        ink.p.rect_stroke(r, cr(7.0), Stroke::new(1.0, edge), StrokeKind::Inside);
+        let down = vec2(0.0, if held { 1.0 } else { 0.0 });
+        let (words, picture) = match cell.kind {
+            CellKind::Char(c) => (c.to_string(), None),
+            CellKind::Page if k.page == KeyPage::Accents => ("ABC".to_owned(), None),
+            CellKind::Page => (said("keyboard.accents").to_owned(), Some(Pic::TecladoAcentos)),
+            CellKind::Space => (said("keyboard.space").to_owned(), Some(Pic::TecladoEspaco)),
+            CellKind::Erase => (said("keyboard.erase").to_owned(), Some(Pic::TecladoApagar)),
+            CellKind::Done => (said("keyboard.done").to_owned(), None),
+        };
+        let size = if matches!(cell.kind, CellKind::Char(_)) { 22.0 } else { 15.0 };
+        let figure = picture.filter(|&p| ink.fig(pic_entry(p), 22.0).is_some());
+        let side = if figure.is_some() { 22.0 + 8.0 } else { 0.0 };
+        let g = ink.line(&words, size, tone, r.width() - 12.0 - side);
+        let left = r.center().x - (side + g.size().x) / 2.0;
+        if let Some(pic) = figure {
+            let to = Rect::from_min_size(pos2(left, r.center().y - 11.0) + down, Vec2::splat(22.0));
+            ink.picture(pic_entry(pic), to, if off { 0.4 } else { 1.0 });
+        }
+        ink.galley(pos2(left + side, r.center().y - g.size().y / 2.0) + down, g, tone);
+    }
+    if let Some(r) = rects.get(k.at) {
+        ring(&ink.p, *r, 7.0, ink.ppp, 1.0);
+    }
+    (panel, rects)
+}
+
 /// The F10 menu.
-fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32) -> Layout {
+fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, rolls: &mut Rolls) -> Layout {
     let p = ink.p.clone();
     let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     // A light veil over the game, then the panel: its glass at the level
@@ -1739,17 +2274,23 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32) ->
 
     // The head: the logo (or its name written) and what this is.
     let head = Rect::from_min_size(inner.min, vec2(inner.width(), 40.0));
-    match ink.has[LOGO] {
+    let logo_end = match ink.has[LOGO] {
         Some((w, h)) => {
             let height = 36.0;
             let to = Rect::from_min_size(pos2(head.min.x, head.center().y - height / 2.0), vec2(height * w as f32 / h as f32, height));
             p.image(tex(LOGO), to, whole, Color32::WHITE);
+            to.max.x
         }
-        None => {
-            ink.text(head.left_center(), Align2::LEFT_CENTER, "FAVELA", text(28.0), colour::AMBER);
-        }
+        None => ink.text(head.left_center(), Align2::LEFT_CENTER, "FAVELA", text(28.0), colour::AMBER).max.x,
+    };
+    // M-F5 (F10 input plan, 16/12): the engine's version after the logo.
+    if let Some(version) = engine_version() {
+        ink.text(pos2(logo_end + 12.0, head.center().y), Align2::LEFT_CENTER, version, text(13.0), colour::TEXT_2);
     }
-    ink.text(head.right_center(), Align2::RIGHT_CENTER, &screen.title, text(17.0), colour::TEXT_2);
+    let title = ink.text(head.right_center(), Align2::RIGHT_CENTER, &screen.title, text(17.0), colour::TEXT_2);
+    if !screen.live.is_empty() {
+        ink.text(pos2(title.min.x - 16.0, title.center().y), Align2::RIGHT_CENTER, &screen.live, text(15.0), colour::OK);
+    }
 
     // The foot, laid out first to know its height: the hints in pieces
     // (the pad's buttons and the keys drawn), else with the kit's keys in
@@ -1786,15 +2327,31 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32) ->
         Foot::Words(words) => vec![(ink.galley(hints_at, words, colour::TEXT_2), None)],
     };
 
-    let body = Rect::from_min_max(pos2(inner.min.x, head.max.y + 16.0), pos2(inner.max.x, foot - 22.0));
+    // FAVELA (20/12): the groups of tabs, a bar under the head.
+    let groups = paint_groups(ink, screen, pos2(inner.min.x, head.max.y + 10.0), inner.width(), fade);
+    let top = groups.first().map_or(head.max.y + 16.0, |g| g.max.y + 14.0);
+    let body = Rect::from_min_max(pos2(inner.min.x, top), pos2(inner.max.x, foot - 22.0));
 
     // The tabs, down the left side: closer together where all do not fit at their size (FAVELA:
     // twelve since the Mecânicas tab, more than a short picture's panel holds at 50 points each).
     let side = 216.0f32.min(body.width() * 0.35);
-    let (step, tall) = tab_rows(body.height(), screen.tabs.len());
-    let mut tabs = Vec::with_capacity(screen.tabs.len());
-    for (at, tab) in screen.tabs.iter().enumerate() {
-        let row = Rect::from_min_size(pos2(body.min.x, body.min.y + at as f32 * step), vec2(side, tall));
+    // (With groups, the chosen one's alone.)
+    let listed: Vec<usize> = match current_group(screen) {
+        Some(g) => screen.groups[g].tabs.iter().copied().filter(|&t| t < screen.tabs.len()).collect(),
+        None => (0..screen.tabs.len()).collect(),
+    };
+    let chosen = listed.iter().position(|&t| t == screen.tab).unwrap_or(0);
+    let (step, tall) = tab_rows(body.height(), listed.len());
+    // B40: the column rolls where they do not fit even so, the chosen one
+    // always in sight (a tab rolled out keeps its place in the layout, with
+    // no rectangle: `hit` answers tabs by their place).
+    let first_tab = tabs_from(listed.len(), step, tall, chosen, body.height() + 0.5, rolls.tabs);
+    rolls.tabs = first_tab;
+    let gone = || TabRects { row: Rect::NOTHING, icon: None, name: Rect::NOTHING, marks: Vec::new() };
+    let mut tabs: Vec<TabRects> = screen.tabs.iter().map(|_| gone()).collect();
+    for (slot, &at) in listed.iter().enumerate().skip(first_tab) {
+        let tab = &screen.tabs[at];
+        let row = Rect::from_min_size(pos2(body.min.x, body.min.y + (slot - first_tab) as f32 * step), vec2(side, tall));
         if row.max.y > body.max.y + 0.5 {
             break;
         }
@@ -1835,7 +2392,7 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32) ->
                 _ => break,
             }
         }
-        tabs.push(TabRects { row, icon, name, marks });
+        tabs[at] = TabRects { row, icon, name, marks };
     }
 
     // The tab's options, rolling with the chosen one, which shows what it
@@ -1843,7 +2400,14 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32) ->
     const GAP: f32 = 6.0;
     // (A group's name over its lines: lower than a line.)
     const HEADER: f32 = 28.0;
-    let list = Rect::from_min_max(pos2(body.min.x + side + 18.0, body.min.y), body.max);
+    let mut list = Rect::from_min_max(pos2(body.min.x + side + 18.0, body.min.y), body.max);
+    // The virtual keyboard at the foot of the list, which is what is left over it.
+    let keyboard = screen.keyboard.as_ref().map(|k| {
+        let size = teclado::size();
+        let at = pos2(list.center().x - size.x / 2.0, list.max.y - size.y);
+        list.max.y = (at.y - 12.0).max(list.min.y + 46.0);
+        paint_keyboard(ink, k, Rect::from_min_size(at, size), screen, fade)
+    });
     let about_wide = list.width() - SCROLL_AREA - 6.0 - 32.0;
     let about: Vec<Arc<Galley>> = screen.lines.get(screen.at).map_or_else(Vec::new, |line| {
         let part = |t: &str, size: f32, tone: Color32| (!t.is_empty()).then(|| wrapped(&p, t.to_owned(), size, tone, about_wide));
@@ -1871,7 +2435,11 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32) ->
     // (Not all of it fits: fewer lines, and the bar in its 24 points to the right.)
     let scrolls = total > list.height() + 0.5;
     let wide = if scrolls { list.width() - SCROLL_AREA - 6.0 } else { list.width() - 12.0 };
-    let first = first_shown(&heights, GAP, screen.at, list.height());
+    // M-F9: two lines of context above and below the chosen one, each tab's
+    // list where it was left.
+    let before = rolls.lines.get(&screen.tab).copied().unwrap_or(0);
+    let first = rolled(&heights, GAP, screen.at, list.height() + 0.5, MARGIN_LINES, before);
+    rolls.lines.insert(screen.tab, first);
     let mut y = list.min.y;
     let mut rows = Vec::new();
     for (at, line) in screen.lines.iter().enumerate().skip(first) {
@@ -1884,7 +2452,8 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32) ->
         y += heights[at] + GAP;
     }
     // The focus, last, outside its line with its gap (2 pixels at the least).
-    for r in rows.iter().filter(|r| !r.header) {
+    // (With the keyboard up the focus is on its keys.)
+    for r in rows.iter().filter(|r| !r.header && screen.keyboard.is_none()) {
         let alpha = mix(fade.t, fade.was.at == Some(r.at), r.at == screen.at);
         if alpha > 0.0 {
             ring(&p, r.row, 10.0, ink.ppp, alpha);
@@ -1929,6 +2498,8 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32) ->
         panel,
         nine: nine_at,
         tabs,
+        groups,
+        keyboard,
         rows,
         scroll,
         dropdown,
@@ -2031,8 +2602,8 @@ pub(super) mod tests {
             }
         }
         assert!(all.min.y > 80.0 && all.max.y < 220.0 && all.min.x > 640.0 && all.max.x < 1280.0, "{all:?}");
-        // An achievement's notice: low in the middle.
-        let toast = Toast { says: "Conquista desbloqueada".into(), title: "Primeira partida".into(), opacity: 1.0 };
+        // An achievement's notice: at the right side, in the upper part.
+        let toast = super::super::tests::toast_of("Primeira partida");
         // The small window at either side: triangles, and never over the middle.
         for right in [false, true] {
             let small = look.frame(&Shown::Compact(super::super::tests::compact(right)), (3840, 2160), 0.4);
@@ -2044,13 +2615,9 @@ pub(super) mod tests {
             }
         }
         let toast = look.frame(&Shown::Toast(toast), (3840, 2160), 0.3);
-        let mut all = egui::Rect::NOTHING;
-        for part in &toast.primitives {
-            if let egui::epaint::Primitive::Mesh(mesh) = &part.primitive {
-                mesh.vertices.iter().for_each(|v| all.extend_with(v.pos));
-            }
-        }
-        assert!(all.min.y > 800.0 && all.max.y < 980.0 && all.min.x > 500.0 && all.max.x < 1420.0, "{all:?}");
+        assert!(toast.primitives.is_empty(), "all of it is the notice's, moved as one");
+        let all = notice_bounds(&toast);
+        assert!(all.min.y > 100.0 && all.max.y < 300.0 && all.min.x > 1100.0 && all.max.x < 1896.0, "{all:?}");
     }
 
     /// A PNG of `side` by `side` pixels of one colour at `path`.
@@ -2308,6 +2875,16 @@ pub(super) mod tests {
 
     /// The vertices of a frame's meshes (of the texture `only`, if given),
     /// with their colours and places in the picture.
+    fn notice_bounds(frame: &Frame) -> Rect {
+        let mut all = Rect::NOTHING;
+        for part in &frame.notice.as_ref().expect("a notice").primitives {
+            if let egui::epaint::Primitive::Mesh(mesh) = &part.primitive {
+                mesh.vertices.iter().for_each(|v| all.extend_with(v.pos));
+            }
+        }
+        all
+    }
+
     fn vertices(frame: &Frame, only: Option<TextureId>) -> Vec<egui::epaint::Vertex> {
         let mut all = Vec::new();
         for part in &frame.primitives {
@@ -2495,5 +3072,278 @@ pub(super) mod tests {
             let letter = letter.expect("the letter");
             assert!((letter.center() - pos2(132.0, 131.0)).length() < 1.0 && letter.width() <= 38.0 + 0.5, "{letter:?}");
         }
+    }
+
+    /// B09 `fonte_cjk_entra_para_zh`: Chinese takes the system's Chinese
+    /// type, last in the family (simplified or traditional by the tag);
+    /// any other language, none. The look follows a change of language.
+    #[test]
+    fn fonte_cjk_entra_para_zh() {
+        assert_eq!((cjk_for("zh-CN"), cjk_for("zh"), cjk_for("zh_Hans_CN")), (Some(0), Some(0), Some(0)));
+        assert_eq!((cjk_for("zh-TW"), cjk_for("zh-HK"), cjk_for("zh-Hant")), (Some(1), Some(1), Some(1)));
+        assert_eq!((cjk_for("pt-BR"), cjk_for("en"), cjk_for("zu"), cjk_for("")), (None, None, None, None));
+        let mut base = FontDefinitions::empty();
+        base.families.insert(FontFamily::Proportional, vec!["menu-0".into()]);
+        assert_eq!(with_cjk(base.clone(), None).families[&FontFamily::Proportional], vec!["menu-0".to_owned()]);
+        let Some(bytes) = cjk_type(0) else {
+            eprintln!("no Chinese type on this machine (msyh/msjh): only the choice is tried");
+            return;
+        };
+        assert!(bytes.len() > 1 << 20);
+        let with = with_cjk(base, Some(0));
+        assert_eq!(with.families[&FontFamily::Proportional].last().map(String::as_str), Some("menu-cjk"));
+        assert_eq!(with.families[&FontFamily::Monospace].last().map(String::as_str), Some("menu-cjk"));
+        assert_eq!(with.font_data["menu-cjk"].index, 0);
+        let Some(mut look) = bare_look() else { return };
+        look.follow_language("zh-TW");
+        assert_eq!(look.cjk, Some(1));
+        // A Chinese label is laid out with the type's letters (not the boxes of a missing glyph).
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))), ..Default::default() };
+        let mut has_glyphs = false;
+        let mut output = look.ctx.run_pass(input, |ctx| {
+            let g = ctx.fonts_mut(|f| f.layout_no_wrap("画面".into(), text(17.0), colour::TEXT));
+            has_glyphs = ctx.fonts_mut(|f| f.has_glyphs(&text(17.0), "画面"));
+            assert!(g.size().x > 0.0);
+        });
+        output.textures_delta.clear();
+        assert!(has_glyphs, "the Chinese type has the letters");
+        look.follow_language("pt-BR");
+        assert_eq!(look.cjk, None);
+    }
+
+    /// B36 `sem_setas_duplas`: the value is drawn without the arrows a
+    /// sender wrote, once; "being chosen" is yellow only on the chosen line.
+    #[test]
+    fn sem_setas_duplas() {
+        assert_eq!(bare("\u{2039}  \u{2039} banshee \u{203a}  \u{203a}"), "banshee");
+        assert_eq!(bare("\u{ab} 2x \u{bb}"), "2x");
+        assert_eq!(bare("banshee"), "banshee");
+        assert_eq!(value_tone(true, true), colour::WARNING);
+        assert_eq!(value_tone(false, true), colour::TEXT_2, "a Pick away from the focus is not yellow");
+        assert_eq!(value_tone(true, false), colour::AMBER);
+        let Some(mut look) = bare_look() else { return };
+        let mut screen = super::super::tests::screen(4, 1);
+        screen.lines[1].value = "\u{2039}  \u{2039} banshee \u{203a}  \u{203a}".into();
+        let frame = look.frame(&Shown::Menu(screen), (1920, 1080), 0.0);
+        let texts = &laid_menu(&frame).texts;
+        assert_eq!(texts.iter().filter(|(_, t)| t == "banshee").count(), 1, "{texts:?}");
+    }
+
+    /// M-F9 `rolagem_mantem_margem`: two lines of context around the
+    /// chosen one; the list rolls by one at its edges, never by jumps (back
+    /// up from the bottom too), and never past its end.
+    #[test]
+    fn rolagem_mantem_margem() {
+        let rows = [40.0; 10];
+        // Room for five.
+        assert_eq!(rolled(&rows, 0.0, 0, 200.0, 2, 0), 0);
+        assert_eq!(rolled(&rows, 0.0, 2, 200.0, 2, 0), 0);
+        assert_eq!(rolled(&rows, 0.0, 3, 200.0, 2, 0), 1, "two below the chosen one");
+        assert_eq!(rolled(&rows, 0.0, 4, 200.0, 2, 1), 2);
+        assert_eq!(rolled(&rows, 0.0, 9, 200.0, 2, 2), 5, "never past the end");
+        assert_eq!(rolled(&rows, 0.0, 7, 200.0, 2, 5), 5, "back up: it stays");
+        assert_eq!(rolled(&rows, 0.0, 6, 200.0, 2, 5), 4, "one at a time");
+        assert_eq!(rolled(&rows, 0.0, 2, 200.0, 2, 4), 0);
+        // Too little room for the margin: a smaller one, the chosen row always in.
+        assert_eq!(rolled(&rows, 0.0, 5, 100.0, 2, 0), 4);
+        assert_eq!(rolled(&rows, 0.0, 5, 30.0, 2, 0), 5);
+        // All of it fits: the top; no row: the top.
+        assert_eq!(rolled(&rows, 6.0, 8, 1000.0, 2, 3), 0);
+        assert_eq!(rolled(&[], 6.0, 0, 50.0, 2, 3), 0);
+        // In the menu: each tab keeps where its list was left.
+        let Some(mut look) = bare_look() else { return };
+        let mut screen = super::super::tests::screen(40, 30);
+        let frame = look.frame(&Shown::Menu(screen.clone()), (1920, 1080), 0.0);
+        let shown: Vec<usize> = laid_menu(&frame).rows.iter().map(|r| r.at).collect();
+        assert!(shown.contains(&28) && shown.contains(&32), "{shown:?}");
+        screen.at = 29;
+        let frame = look.frame(&Shown::Menu(screen.clone()), (1920, 1080), 1.0);
+        let again: Vec<usize> = laid_menu(&frame).rows.iter().map(|r| r.at).collect();
+        assert_eq!(again.first(), shown.first(), "a line up within the margin: the list stays");
+    }
+
+    /// B40 `coluna_de_abas_rola_ate_a_escolhida`: in a small window the
+    /// column of tabs rolls so that the chosen one shows, and answers the
+    /// pointer by its own number.
+    #[test]
+    fn coluna_de_abas_rola_ate_a_escolhida() {
+        assert_eq!(tabs_from(12, 30.0, 24.0, 0, 200.0, 0), 0);
+        assert_eq!(tabs_from(12, 30.0, 24.0, 11, 200.0, 0), 6);
+        assert_eq!(tabs_from(12, 50.0, 44.0, 11, 640.0, 0), 0, "all fit");
+        let Some(mut look) = bare_look() else { return };
+        let mut screen = super::super::tests::screen(6, 1);
+        screen.tab = 11;
+        let frame = look.frame(&Shown::Menu(screen), (1280, 500), 0.0);
+        let l = laid_menu(&frame);
+        let chosen = &l.tabs[11];
+        assert!(chosen.row.is_positive() && l.panel.contains_rect(chosen.row), "{:?} in {:?}", chosen.row, l.panel);
+        assert_eq!(l.hit(chosen.row.center()), Some(Hit::Tab(11)));
+        assert!(!l.tabs[0].row.is_positive(), "the first rolled out");
+        assert!(l.tabs.iter().filter(|t| t.row.is_positive()).all(|t| t.row.max.y <= l.panel.max.y));
+    }
+
+    /// B37 `aviso_e_janelinha_juntos` (the drawing): the notice comes with
+    /// the small window, at the size it has alone whatever the small window's
+    /// size, and at rest it covers none of it, at either side of the screen
+    /// and at each of its places; the small window stays as it was.
+    #[test]
+    fn aviso_e_janelinha_juntos() {
+        let Some(mut look) = bare_look() else { return };
+        let toast = super::super::tests::toast_of("Primeira partida");
+        let mut time = 0.0;
+        let mut sizes = Vec::new();
+        let mut moved = 0;
+        for (right, place, own) in [(true, Place::Side, 1.0), (true, Place::Top, 1.5), (true, Place::Middle, 0.85), (false, Place::Side, 1.0)] {
+            let small = Compact { scale: own, place, ..super::super::tests::compact(right) };
+            let mut draw = |over: Option<&Toast>| {
+                time += 1.0;
+                look.frame_over(&Shown::Compact(small.clone()), over, (1920, 1080), time)
+            };
+            let alone = draw(None);
+            let with = draw(Some(&toast));
+            assert!(alone.notice.is_none() && matches!(with.laid, Some(Laid::Compact(_))) && with.laid == alone.laid, "the small window as it was");
+            let n = with.notice.as_ref().unwrap();
+            let window = n.card.window.unwrap();
+            let rest = n.card.rest(None, None);
+            let in_the_way = window.expand(15.0).intersects(n.card.rect);
+            assert_eq!(rest != n.card.rect.min, in_the_way, "{place:?}: moved only where it would cover {window:?}");
+            assert!(right || !in_the_way, "at the other side it never is");
+            moved += u32::from(in_the_way);
+            let drawn = notice_bounds(&with);
+            let drawn = pixels(drawn, with.scale).translate(rest - n.card.rect.min);
+            assert!(!drawn.intersects(window) && drawn.max.x < 1920.0 && drawn.max.y < 1080.0, "{place:?}: {drawn:?} over {window:?}");
+            sizes.push(drawn.size());
+        }
+        assert!(moved >= 2, "{moved}");
+        assert!(sizes.iter().all(|s| (*s - sizes[0]).length() < 3.0), "{sizes:?}");
+    }
+
+    /// B42 `rotulo_da_janelinha_numa_linha_so`: a long name and a long value
+    /// each stay on one line, cut with "…", the value in 45% of the line.
+    #[test]
+    fn rotulo_da_janelinha_numa_linha_so() {
+        let Some(mut look) = bare_look() else { return };
+        let mut small = super::super::tests::compact(true);
+        small.lines[2].label = "Gerar pessoa com um nome muito comprido que não cabe de jeito nenhum".into();
+        small.lines[3].value = "um valor comprido demais para a janelinha".into();
+        small.at = 2;
+        let frame = look.frame(&Shown::Compact(small), (1920, 1080), 0.0);
+        let Some(Laid::Compact(c)) = frame.laid.as_ref() else { panic!("the small window's layout") };
+        for at in [2, 3] {
+            let row = c.rows.iter().find(|r| r.at == at).unwrap();
+            assert!(row.label.height() <= row.row.height() + 0.5, "{at}: one line ({:?} in {:?})", row.label, row.row);
+            assert!(row.label.max.x <= row.value.map_or(row.row.max.x, |v| v.min.x), "{at}: no overlap");
+            if let Some(v) = row.value {
+                assert!(v.width() <= row.row.width() * VALUE_SHARE + 0.5, "{at}: {v:?}");
+            }
+        }
+    }
+
+    /// C5 `hit_devolve_aba_linha_seta`: a tab, a line and its two arrows,
+    /// each by its number.
+    #[test]
+    fn hit_devolve_aba_linha_seta() {
+        let Some(mut look) = bare_look() else { return };
+        let frame = look.frame(&Shown::Menu(super::super::tests::screen(8, 2)), (2560, 1440), 0.0);
+        let l = laid_menu(&frame);
+        assert_eq!(l.hit(l.tabs[5].row.center()), Some(Hit::Tab(5)));
+        let line = l.rows.iter().find(|r| r.at == 4).unwrap();
+        assert_eq!(l.hit(line.row.center()), Some(Hit::Row(4)));
+        let chosen = l.rows.iter().find(|r| r.at == 2).unwrap();
+        assert_eq!(l.hit(chosen.left.unwrap().center()), Some(Hit::StepLeft(2)));
+        assert_eq!(l.hit(chosen.right.unwrap().center()), Some(Hit::StepRight(2)));
+        assert_eq!(l.hit(pos2(1.0, 1.0)), None, "the veil is nothing");
+    }
+
+    /// FAVELA (20/12, the owner's order): the steps under a value: full up to
+    /// its own, in order, in the line and between its arrows; they follow the
+    /// value and nothing else moves: the lines shown and their places are
+    /// those without them, at every size.
+    #[test]
+    fn the_steps_follow_the_value_and_no_line_grows() {
+        use super::super::Ladder;
+        let Some(mut look) = bare_look() else { return };
+        let with = |ladder: Option<Ladder>, value: &str| {
+            let mut s = super::super::tests::screen(40, 5);
+            for line in &mut s.lines {
+                (line.ladder, line.value) = (ladder, value.to_owned());
+            }
+            Shown::Menu(s)
+        };
+        for size in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            let none = laid_menu(&look.frame(&with(None, "medium"), size, 0.0)).clone();
+            let mut arrows = Vec::new();
+            for steps in [3usize, 4, 12, 31] {
+                for at in [0, 1, steps - 1] {
+                    let l = laid_menu(&look.frame(&with(Some(Ladder { steps, at: Some(at), outlined: false }), if at == 0 { "low" } else { "medium" }), size, 0.0)).clone();
+                    assert!(l.rows.iter().map(|r| r.row).eq(none.rows.iter().map(|r| r.row)), "{size:?}: a line moved");
+                    for r in &l.rows {
+                        let d = r.ladder.as_ref().unwrap();
+                        assert_eq!(d.steps.len(), if steps > LADDER_MOST { 1 } else { steps });
+                        assert!(d.steps.iter().chain(&d.full).all(|s| r.row.contains_rect(*s) && s.width() * l.scale >= 2.0 && s.min.y >= r.row.center().y.min(r.row.min.y + 20.0)));
+                        assert!(d.steps.windows(2).all(|w| (w[1].min.x - w[0].max.x) * l.scale >= 0.99), "{size:?}: steps touch");
+                        if steps <= LADDER_MOST {
+                            assert_eq!(d.full, d.steps[..=at], "full up to the value's own");
+                        } else {
+                            let part = d.full[0].width() / d.steps[0].width();
+                            assert!((part - (at + 1) as f32 / steps as f32).abs() < 0.02, "{part}");
+                        }
+                        assert!(d.own.is_none());
+                    }
+                    let chosen = l.rows.iter().find(|r| r.at == 5).unwrap();
+                    arrows.push((chosen.left.unwrap(), chosen.right.unwrap()));
+                }
+            }
+            assert!(arrows.windows(2).all(|w| w[0] == w[1]), "{size:?}: the arrows move with the words");
+            // The game's own: only its step, in outline; not known: none.
+            let l = laid_menu(&look.frame(&with(Some(Ladder { steps: 4, at: Some(2), outlined: true }), "default"), size, 0.0)).clone();
+            assert!(l.rows.iter().filter_map(|r| r.ladder.as_ref()).all(|d| d.full.is_empty() && d.own == Some(d.steps[2])));
+            let l = laid_menu(&look.frame(&with(Some(Ladder { steps: 31, at: Some(30), outlined: true }), "default"), size, 0.0)).clone();
+            let d = l.rows[0].ladder.clone().unwrap();
+            assert!((d.own.unwrap().max.x - d.steps[0].max.x).abs() < 0.01 && d.full.is_empty());
+            let l = laid_menu(&look.frame(&with(Some(Ladder { steps: 4, at: None, outlined: true }), "default"), size, 0.0)).clone();
+            assert!(l.rows.iter().filter_map(|r| r.ladder.as_ref()).all(|d| d.full.is_empty() && d.own.is_none()));
+            println!("{size:?}: {} lines shown, with the steps and without", none.rows.len());
+        }
+    }
+
+    /// C5 `compact_hit_linha_busca_fora`: a line, the search, and outside.
+    #[test]
+    fn compact_hit_linha_busca_fora() {
+        let Some(mut look) = bare_look() else { return };
+        let frame = look.frame(&Shown::Compact(super::super::tests::compact(true)), (1920, 1080), 0.0);
+        let Some(Laid::Compact(c)) = frame.laid.as_ref() else { panic!("the small window's layout") };
+        let line = c.rows.iter().find(|r| r.at == 5).unwrap();
+        assert_eq!(c.hit(line.label.center()), Some(CompactHit::Row(5)));
+        assert_eq!(c.hit(c.search.center()), Some(CompactHit::Search));
+        assert_eq!(c.hit(pos2(5.0, 5.0)), Some(CompactHit::Outside));
+        let header = c.rows.iter().find(|r| r.header).unwrap();
+        assert_ne!(c.hit(header.row.center()), Some(CompactHit::Row(header.at)), "a group's name is not a line");
+    }
+
+    /// M-F4 `lista_suspensa_8_itens`: an open list shows eight items at
+    /// most, from its first, and they answer the pointer by their number.
+    #[test]
+    fn lista_suspensa_8_itens() {
+        let Some(mut look) = bare_look() else { return };
+        let mut screen = super::super::tests::screen(4, 1);
+        screen.dropdown = Some(Dropdown { items: (0..20).map(|i| format!("carro {i}")).collect(), chosen: 12, first: 10, ..Default::default() });
+        let frame = look.frame(&Shown::Menu(screen), (1920, 1080), 0.0);
+        let drop = laid_menu(&frame).dropdown.as_ref().expect("the open list");
+        let numbers: Vec<usize> = drop.items.iter().map(|(n, _)| *n).collect();
+        assert_eq!(numbers, (10..18).collect::<Vec<_>>());
+        assert!(drop.scroll.is_some(), "twenty do not fit: a bar");
+        assert_eq!(laid_menu(&frame).hit(drop.items[3].1.center()), Some(Hit::List(13)));
+    }
+
+    /// M-F5: the version after the logo, from the first line of `VERSAO.txt`.
+    #[test]
+    fn versao_no_cabecalho() {
+        assert_eq!(version_line("favela-0.6.19-37").as_deref(), Some("FAVELA 0.6.19"));
+        assert_eq!(version_line("\u{20}favela-0.6.20\r").as_deref(), Some("FAVELA 0.6.20"));
+        assert_eq!(version_line("favela-0.6.15-bench1").as_deref(), Some("FAVELA 0.6.15"));
+        assert_eq!(version_line("motor=FAVELA-37"), None);
+        assert_eq!(version_line("favela-"), None);
+        assert_eq!(version_line("favela-x.y"), None);
     }
 }

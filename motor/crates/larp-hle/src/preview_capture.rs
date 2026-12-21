@@ -324,7 +324,8 @@ pub fn nudge() -> f32 {
     f32::from_bits(NUDGE.load(Ordering::Relaxed))
 }
 
-fn nudge_once() {
+/// (FAVELA 20/12: the benchmark's too, `crate::bench`: between its scenes, never in one.)
+pub(crate) fn nudge_once() {
     for x in [0.35f32, -0.35, 0.0] {
         NUDGE.store(x.to_bits(), Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(70));

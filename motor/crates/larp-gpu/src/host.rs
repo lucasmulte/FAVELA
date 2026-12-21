@@ -2004,6 +2004,28 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// ("single-flush CopyBatch & CardClock (G2)"), GPL-3.0, credit skuzadev.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// FAVELA (20/12): the first of [`CARD_CLOCK_US`] since the start, which no
+/// line takes: the card with nothing of ours to run, in microseconds
+/// (`crate::reflex`'s automatic limit reads it at each game tick).
+static CARD_IDLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// FAVELA: [`CARD_IDLE_US`]; it stands still while the card's clock does not
+/// run ([`card_clock_enabled`]).
+pub(crate) fn card_idle_us() -> u64 {
+    CARD_IDLE_US.load(Ordering::Relaxed)
+}
+
+/// FAVELA (20/12): submissions sent and not run by the card's clock, both
+/// queues together, as [`card_idle_us`] 0 while it does not run
+/// (`crate::reflex`'s own pace says it in its line).
+pub(crate) fn card_queued() -> u64 {
+    host().and_then(Host::card_clock).map_or(0, |clock| {
+        let sent = clock.state.lock().unwrap_or_else(|e| e.into_inner()).sent;
+        // SAFETY: plain queries.
+        (0..2).map(|q| sent[q].saturating_sub(unsafe { clock.fences[q].GetCompletedValue() })).sum()
+    })
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -2179,8 +2201,8 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
 #[derive(Default)]
 struct PresentsAhead {
     /// Presents in the air by the submission they flew as, and when their
-    /// `Present` returned.
-    flying: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// `Present` returned; FAVELA (20/12): and Reflex's number of the frame.
+    flying: std::collections::VecDeque<(u64, std::time::Instant, u64)>,
     presents: u64,
     /// Earlier presents in the air at a present: summed, the most.
     air: (u64, u64),
@@ -2206,18 +2228,19 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, std::time::Instant::now()));
+    p.flying.push_back((flown, std::time::Instant::now(), crate::reflex::presenting()));
 }
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
-    while let Some(&(flown, since)) = p.flying.front() {
+    while let Some(&(flown, since, reflex)) = p.flying.front() {
         if flown > last {
             break;
         }
         p.flying.pop_front();
+        crate::reflex::landed(reflex);
         let us = since.elapsed().as_micros() as u64;
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
     }
@@ -2273,9 +2296,10 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
 /// Whether the card's clock runs (FAVELA, 17/12, vodka-async G2; port of
 /// skuza-oss/vodka 294efd7e `card_clock_enabled`, GPL-3.0): with the
 /// diagnostics feature, `LARP_CARD_CLOCK=1`, `LARP_CARD_TIMES` (the play.log
-/// line the measurements read) or while the overlay's WHOLE panel (F9) is
-/// drawn (its Limit row reads the busy share; the small fps counter, shown
-/// by default, does not). `LARP_CARD_CLOCK=0` turns it off even then.
+/// line the measurements read) or while the overlay's detailed or full view
+/// (F9) is drawn (they show the busy share; the simple one does not), and
+/// FAVELA (20/12) while Reflex's sleep has its automatic limit or our own
+/// pace (`crate::reflex`). `LARP_CARD_CLOCK=0` turns it off even then.
 /// Off otherwise: the default play pays nothing for a figure nobody reads.
 pub(crate) fn card_clock_enabled() -> bool {
     static FORCE: OnceLock<Option<bool>> = OnceLock::new();
@@ -2283,7 +2307,7 @@ pub(crate) fn card_clock_enabled() -> bool {
     if let Some(on) = force {
         return on;
     }
-    cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::overlay::perf::whole_shown()
+    cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::overlay::perf::whole_shown() || crate::reflex::sleep_limit_auto() || crate::reflex::pacing() || crate::bench::product()
 }
 
 fn card_clock_force(value: Option<&str>) -> Option<bool> {
@@ -10376,7 +10400,9 @@ impl Host {
         let _ = unsafe { crate::submitzones::queue_call!(Signal, self.queues[queue].Signal(&clock.fences[queue], state.sent[queue])) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_IDLE_US.fetch_add(idle, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);
@@ -12236,6 +12262,12 @@ impl Host {
         Ok(())
     }
 
+    /// The graphics queue's timestamps in a second (0: not known).
+    pub(crate) fn graphics_ticks(&self) -> u64 {
+        // SAFETY: a plain query of a live queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.unwrap_or(0)
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -14036,6 +14068,13 @@ impl HostList {
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
+        self.pass_state.store(true, Ordering::Relaxed);
+    }
+
+    /// A pass of the layer's left its own state on the list, as
+    /// [`HostList::twin_out`]'s does: the next draw or dispatch sets the
+    /// title's again (`crate::rt::hold`).
+    pub(crate) fn leave_pass_state(&self) {
         self.pass_state.store(true, Ordering::Relaxed);
     }
 
@@ -16480,10 +16519,12 @@ pub(crate) fn proxy_exit(who: &str, off: impl FnOnce() -> bool, then: impl FnOnc
         return;
     };
     if let Some(p) = presenter.as_ref() {
+        crate::presentqueue::idle_if_in_use();
         settle_now(WHY_SYNC);
         if off() {
             // SAFETY: the swap chain's own back buffer, presented again.
             let _ = unsafe { p.swap_chain.Present(0, present_flags()) };
+            crate::presentqueue::idle_if_in_use();
             settle_now(WHY_SYNC);
         }
     }
@@ -16681,9 +16722,12 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        let interval = self.presented.replace(now).map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        if let Some(interval) = interval {
+            self.intervals.push(interval);
         }
+        // FAVELA (14/12): the benchmark's record of this real frame (nothing outside a scene).
+        crate::bench::frame(now, interval);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
@@ -16878,6 +16922,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::reflex::line();
+            crate::framechain::line();
             crate::antilag::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -17106,6 +17151,7 @@ impl Host {
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
+                crate::hudless::plane_over_seen();
                 tracing::debug!(
                     first = ?own,
                     over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
@@ -17142,6 +17188,7 @@ impl Host {
             {
                 // SAFETY: the swap chain's own back buffer, presented again.
                 let _ = unsafe { p.swap_chain.Present(0, present_flags()) };
+                crate::presentqueue::idle_if_in_use();
                 settle_now(WHY_SYNC);
             }
             // Not the window shown in any more: until a swap chain is made
@@ -17176,6 +17223,7 @@ impl Host {
             if crate::slfg::leaving() {
                 // SAFETY: the swap chain's own back buffer, presented again.
                 let _ = unsafe { p.swap_chain.Present(0, present_flags()) };
+                crate::presentqueue::idle_if_in_use();
             }
             settle_now(WHY_SYNC);
             *presenter = None;
@@ -17209,6 +17257,7 @@ impl Host {
             if crate::slfg::resizing() {
                 // SAFETY: the swap chain's own back buffer, presented again.
                 let _ = unsafe { p.swap_chain.Present(0, present_flags()) };
+                crate::presentqueue::idle_if_in_use();
                 settle_now(WHY_SYNC);
             }
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -17242,6 +17291,35 @@ impl Host {
         let photo = crate::photo::wanted();
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || photo;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // DLSS 5 (`crate::nr_final`), where the interface is a plane of its own
+        // and no composite is drawn into the picture: here, ahead of what shows
+        // the picture and of what generates from it.
+        if crate::nr::on_final_frame() {
+            crate::hudless::note_shown(texture.as_raw() as usize);
+            if let Some(interface) = crate::nr_final::at_present(texture, over.len())
+                && let [(_, layout)] = shown.layouts()[..]
+            {
+                let slot = if late() {
+                    let finished = FINISHED.load(Ordering::Acquire);
+                    p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                        let list = self.new_list().ok()?;
+                        list.close();
+                        p.ahead.push((list, 0));
+                        Some(p.ahead.len() - 1)
+                    })
+                } else {
+                    None
+                };
+                let own = slot.map_or(&p.copy, |i| &p.ahead[i].0);
+                own.reset();
+                crate::nr_final::record(own, texture, layout, interface);
+                own.close();
+                match slot {
+                    Some(i) => p.ahead[i].1 = self.execute_own(&p.ahead[i].0),
+                    None => self.execute(&[&p.copy]),
+                }
+            }
+        }
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
@@ -17266,8 +17344,16 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+            let Ok(buffer) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
+            };
+            // FAVELA (19/12): with Streamline's swap chain on a queue of its
+            // own, a picture of ours that queue copies into the buffer
+            // (`crate::presentqueue`); else the buffer itself.
+            let staged = crate::presentqueue::staged();
+            let back = match staged {
+                Some(q) => q.stage(&self.device, &buffer)?,
+                None => buffer.clone(),
             };
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -17358,6 +17444,16 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // FAVELA: our interface alone as a layer of its own for DLSS-G
+            // (`LARP_SL_UI_LAYER`, `crate::uilayer`): only while something of
+            // ours is on screen and Streamline generates, where the colour
+            // without the interface can go with it (the picture is the back
+            // buffer's whole); nothing is made or changed otherwise.
+            let ui_on = streamline && whole && over.is_empty() && crate::uilayer::engaged();
+            let ui_layer = if ui_on { crate::uilayer::record(self, list, format, [width, height]) } else { None };
+            if !ui_on {
+                crate::uilayer::idle();
+            }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -17371,15 +17467,16 @@ impl Host {
             // `LARP_SL_HUDLESS=1` the colour without the interface too,
             // where the picture is the back buffer's whole. What it names is
             // held until the list has run (below).
-            let sl_tagged = if streamline && crate::slfg::tag_now() {
-                let hudless = if crate::slfg::hudless_on() {
+            let sl_tagged = if streamline && (crate::slfg::tag_now() || ui_on) {
+                let hudless = if crate::slfg::hudless_on() || ui_on {
                     // Taken at every present while captured, used where whole.
                     // (None under the preparation's card: the frame is the card's.)
                     crate::hudless::presented(&shown.texture).filter(|_| whole && over.is_empty() && !crate::splash::card_up())
                 } else {
                     None
                 };
-                crate::slfg::tag_on_list(crate::reflex::presenting(), list, [width, height], hudless)
+                let ui = crate::slfg::Ui { asked: ui_on, texture: ui_layer.as_ref().map(|l| &l.texture) };
+                crate::slfg::tag_on_list(crate::reflex::presenting(), list, [width, height], hudless, ui)
             } else {
                 None
             };
@@ -17423,6 +17520,10 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
+            if let Some(layer) = ui_layer {
+                // Until the list Streamline copied the layer on has run.
+                retire_submitted(layer.kept);
+            }
             if let Some((buffer, footprint)) = capture {
                 if saved {
                     crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -17435,7 +17536,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], ui_on);
                 }
                 if xefg {
                     crate::xefg::before_present();
@@ -17445,12 +17546,18 @@ impl Host {
                 if let Some(q) = own_queue {
                     q.behind_graphics(&self.queues[crate::queues::GRAPHICS]);
                 }
+                if let Some(q) = staged {
+                    q.carry(&buffer);
+                }
                 // (FAVELA 14/12: XeSS-FG's swap chain may present at interval 1,
                 // `LARP_XEFG_VSYNC=1`, `crate::xefg::present_args`.)
                 // (FAVELA 15/12: our own chain may wait for the screen,
                 // `LARP_PRESENT_SYNC`, `crate::present::present_args`.)
                 let (interval, flags) = if xefg { crate::xefg::present_args(present_flags()) } else { crate::present::present_args(present_flags()) };
-                presented(p.swap_chain.Present(interval, flags));
+                crate::reflex::call_begin();
+                let called_it = p.swap_chain.Present(interval, flags);
+                crate::reflex::call_end();
+                presented(called_it);
                 if let Some(q) = own_queue {
                     q.presented();
                 } else {
@@ -17528,10 +17635,24 @@ impl Host {
             }
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
             crate::presentqueue::set_in_use(false);
+            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                let on = |queue: &ID3D12CommandQueue| {
+                    proxy.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                };
+                // FAVELA (19/12): on a queue of its own (`LARP_SL_PRESENT_QUEUE=1`,
+                // `crate::presentqueue`), else the graphics queue's proxy.
+                if let Some(own) = crate::slfg::present_queue(&self.device) {
+                    match on(&own) {
+                        Ok(made) => {
+                            crate::presentqueue::set_streamline_in_use();
+                            return Ok(made);
+                        }
+                        Err(e) => tracing::warn!(error = %e, "LARP_SL_PRESENT_QUEUE=1: no swap chain on that queue; made on the graphics queue"),
+                    }
+                }
+                on(&queue)
+            });
             // (FAVELA 13/12: kept with the presenter, `crate::slfg::swap_due`.)
             let made_proxied = matches!(proxied, Some(Ok(_)));
             let swap_chain = match proxied {
@@ -17863,6 +17984,14 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// FAVELA (20/12): the adapter's name, its vendor and device numbers and its own memory.
+    pub(crate) fn card(&self) -> Option<(String, [u32; 2], u64)> {
+        // SAFETY: a plain query that fills our structure.
+        let d = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let end = d.Description.iter().position(|&u| u == 0).unwrap_or(d.Description.len());
+        Some((String::from_utf16_lossy(&d.Description[..end]).trim().to_owned(), [d.VendorId, d.DeviceId], d.DedicatedVideoMemory as u64))
     }
 
     /// The host adapter's PCI vendor id (`0x10de` NVIDIA, `0x1002` AMD),

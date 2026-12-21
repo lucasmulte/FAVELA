@@ -107,12 +107,14 @@ pub type Wanted = fn() -> Option<Style>;
 /// Set once with the hook; key caps until then.
 static WANTED: OnceLock<Wanted> = OnceLock::new();
 
+/// The look wanted now: the device in use's ([`Wanted`]), under the F10
+/// menu's choice and the seat (M-K8, B13: `super::look_now`).
 fn wanted() -> Option<Style> {
-    WANTED.get().map_or(Some(Style::KeyCaps), |wanted| wanted())
+    super::look_now(WANTED.get().map_or(Some(Style::KeyCaps), |wanted| wanted()))
 }
 
 /// The styles a movie is redrawn in, in the order [`Copies`] keeps them.
-const STYLES: [Style; 2] = [Style::KeyCaps, Style::PlayStation];
+const STYLES: [Style; 4] = [Style::KeyCaps, Style::PlayStation, Style::KeyCapsDriving, Style::KeyCapsFlying];
 
 /// An icon movie's redrawn copies, one per style of [`STYLES`]; a style it
 /// could not be drawn in has none.
@@ -676,13 +678,15 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; LOOKS.len()] = [const { AtomicU64::new(0) }; LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::KeyCapsDriving) => 3,
+        Some(Style::KeyCapsFlying) => 4,
     }
 }
 
@@ -733,6 +737,8 @@ fn look_name(index: usize) -> &'static str {
         Some(None) => "Xbox (the title's own)",
         Some(Some(Style::KeyCaps)) => "keyboard key caps",
         Some(Some(Style::PlayStation)) => "PlayStation",
+        Some(Some(Style::KeyCapsDriving)) => "keyboard key caps, driving",
+        Some(Some(Style::KeyCapsFlying)) => "keyboard key caps, flying",
         _ => "?",
     }
 }
@@ -1025,6 +1031,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::KeyCapsDriving | Style::KeyCapsFlying) => 1,
         };
         WANTED_NOW.store(code, Ordering::Relaxed);
     }
@@ -1204,7 +1211,7 @@ mod look_tests {
 
     #[test]
     fn each_look_has_a_name_and_the_change_is_kept() {
-        assert_eq!(LOOKS.len(), 3);
+        assert_eq!(LOOKS.len(), 5);
         assert!(look_name(look_index(None)).starts_with("Xbox"));
         assert_eq!(look_name(look_index(Some(Style::KeyCaps))), "keyboard key caps");
         assert_eq!(look_name(look_index(Some(Style::PlayStation))), "PlayStation");

@@ -1370,7 +1370,7 @@ pub(crate) fn flush_held(list: &HostList) {
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+pub(crate) fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1466,6 +1466,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if (merging && !globals_only && !coalescing) || (coalescing && at_once) {
             merge::flush(list);
         }
+        // `LARP_RT_BUILD_MERGE=1`: structure builds held are recorded before a
+        // call with a texture; global barriers go ahead of them, and again
+        // behind them.
+        if crate::rt::hold::holding(list) {
+            if globals_only {
+                crate::rt::hold::passed(list, &read.kept);
+            } else {
+                crate::rt::hold::before_textures(list);
+            }
+        }
         if !is_compute {
             for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
                 list.twin_out(&read.copies[*at], twin, *sub);
@@ -1539,8 +1549,14 @@ pub(crate) fn sync_wait(list: &HostList) {
         merge::hold(list, &[FULL]);
         return;
     }
-    // After the barrier calls held (`LARP_BARRIER_COALESCE`), in order.
-    flush_held(list);
+    // (`LARP_RT_BUILD_MERGE=1`: structure builds held stay held, with the
+    // wait once more behind them.)
+    if crate::rt::hold::holding(list) {
+        crate::rt::hold::passed(list, &[FULL]);
+    } else {
+        // After the barrier calls held (`LARP_BARRIER_COALESCE`), in order.
+        flush_held(list);
+    }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);

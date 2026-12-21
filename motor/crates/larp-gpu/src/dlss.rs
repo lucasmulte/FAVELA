@@ -99,6 +99,8 @@ const DEFAULT: u32 = u32::MAX;
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+/// The most lines the title's last upscaler context renders ([`context_lines`]).
+static CONTEXT_LINES: AtomicU32 = AtomicU32::new(0);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -440,39 +442,10 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
-/// FAVELA: whether NVIDIA's plugin of DLSS 5 (`sl.dlss_nr`, the feature 1004 of
-/// Streamline's headers) lies in the model folder `LARP_DLSS_PATH`. Looked for
-/// only: the plugin and the model ([`neural_rendering_runtime`]) do ship with
-/// games that run DLSS 5 (Streamline 2.14.16, DLSS 310.9.16, NVIDIA-signed),
-/// and the header of the plugin's options (`sl_dlss_nr.h`), which is
-/// in no SDK, was recovered from the plugin itself on 2026-12-15
-/// (`crate::slfg::abi::DlssNrOptions`). The call this engine makes is
-/// NGX's, on its own path: [`neural_render`], behind `LARP_DLSS5`
-/// ([`crate::nr`]; `docs/dlss5-design.md`).
-pub fn neural_rendering() -> bool {
-    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| {
-        std::env::var_os("LARP_DLSS_PATH").is_some_and(|p| std::path::Path::new(&p).join("sl.dlss_nr.dll").is_file())
-    })
-}
-/// FAVELA: whether the model of DLSS 5 (`nvngx_dlssnr.dll`, the NGX feature
-/// 18 the plugin runs) lies where the core looks for it: in the model folder
-/// `LARP_DLSS_PATH`, beside the plugin [`neural_rendering`] looks for, or
-/// beside the engine's own executable -- the place the proof of 2026-12-15
-/// found it at (the core refused the feature until the model stood beside
-/// the executable that runs; the package puts it there). Looked for only,
-/// like it.
-pub fn neural_rendering_runtime() -> bool {
-    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| {
-        let in_path = std::env::var_os("LARP_DLSS_PATH")
-            .is_some_and(|p| std::path::Path::new(&p).join("nvngx_dlssnr.dll").is_file());
-        let beside = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("nvngx_dlssnr.dll").is_file()))
-            .unwrap_or(false);
-        in_path || beside
-    })
+/// FAVELA: whether DLSS is the upscaler asked for, as it can answer (DLSS 5
+/// takes its depth and motion vectors from DLSS's dispatches).
+pub(crate) fn dlss_asked_for() -> bool {
+    NOT_USED.get().is_none() && asked_upscaler() == DLSS
 }
 
 /// For the settings menu: how the upscaler stands against what was asked
@@ -578,6 +551,20 @@ pub(crate) fn upscaler() -> u32 {
     })
 }
 
+/// FAVELA (20/12), for F9's panel: the upscaler the title was last told of,
+/// and the part of the output's side it draws; none before its first question.
+pub(crate) fn mode_now() -> Option<(u32, f32)> {
+    let taken = TAKEN.load(Relaxed);
+    if taken == NOT_TAKEN {
+        return None;
+    }
+    Some(match upscaler_of(taken) {
+        OWN if OWN_HOOKED.load(Relaxed) => (OWN, f32::from_bits(OWN_SCALE.load(Relaxed))),
+        OWN => (OWN, TITLE_OWN_SCALE),
+        which => (which, f32::from_bits(taken as u32)),
+    })
+}
+
 /// DLSS or FSR answers as the title was last told, or as asked before it
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {
@@ -588,6 +575,12 @@ pub(crate) fn on() -> bool {
 /// ready to answer instead of the title's built-in temporal upscaler.
 pub fn external_active() -> bool {
     NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
+}
+
+/// The most lines the title's upscaler context renders (its maximum render size, not a frame's,
+/// which a dynamic resolution moves), kept while the title makes the next; 0 before the first.
+pub fn context_lines() -> u32 {
+    CONTEXT_LINES.load(Relaxed)
 }
 
 /// The title's frame reset is about to set its output and render size, the
@@ -662,6 +655,42 @@ fn lit_scale(width: i32, height: i32, scale: f32) -> f32 {
         return scale;
     }
     scale.min((f64::from(MAX_TILES * GRID) / f64::from(longest)) as f32)
+}
+
+/// FAVELA (20/12): the size the title draws at for an output of `output`, for the benchmark's
+/// result: its last upscaler dispatch's, else what it is answered with; with the title's own
+/// temporal filter, its own scale.
+pub(crate) fn render_now(output: (u32, u32)) -> Option<(u32, u32)> {
+    if output.0 == 0 || output.1 == 0 {
+        return None;
+    }
+    // (Read only: what the title is answered with is fixed by its own first question.)
+    let taken = TAKEN.load(Relaxed);
+    if taken == NOT_TAKEN {
+        return None;
+    }
+    if upscaler_of(taken) != OWN {
+        let seen = [0, 1].map(|i| SIZES[i].load(Relaxed));
+        if seen[0] != 0 && seen[1] != 0 {
+            return Some((seen[0], seen[1]));
+        }
+        let (w, h) = render_size(output.0 as i32, output.1 as i32);
+        return Some((w as u32, h as u32));
+    }
+    let scale = if OWN_HOOKED.load(Relaxed) { f32::from_bits(OWN_SCALE.load(Relaxed)) } else { TITLE_OWN_SCALE };
+    let (w, h) = scaled_size(output.0 as i32, output.1 as i32, scale, OWN);
+    Some((w as u32, h as u32))
+}
+
+/// FAVELA (20/12): what upscales now, in a word.
+pub(crate) fn word_now() -> &'static str {
+    let taken = TAKEN.load(Relaxed);
+    match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
+        DLSS => "dlss",
+        FSR => "fsr",
+        XESS => "xess",
+        _ => "game",
+    }
 }
 
 /// Each side the scale of the output's, to the nearest line of the title's
@@ -1123,11 +1152,14 @@ pub fn prepare() -> Result<String, String> {
     // FAVELA: and the folder of Frame Warp's component, where it is checked
     // NVIDIA's and in a folder NGX would not search (`crate::framewarp`).
     let latewarp = crate::framewarp::ngx_folder().map(|f| f.to_string_lossy().into_owned());
+    // DLSS 5: the folder its model lies in, only where it runs (`crate::nr_final`).
+    let neural = crate::nr_final::folder().map(|f| f.to_string_lossy().into_owned());
     // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model
             .iter()
             .chain(latewarp.iter())
+            .chain(neural.iter())
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect(),
     );
@@ -1311,6 +1343,7 @@ struct Context {
     /// FAVELA: DLSS 5's neural rendering feature ([`neural_render`]),
     /// apart from Super Resolution's: none until `LARP_DLSS5` asks
     /// for its evaluation and a frame has been upscaled.
+    #[cfg(feature = "dlss5-experimento")]
     nr: Mutex<Option<Arc<Feature>>>,
     /// FAVELA (16/12): a frame NGX could not evaluate (or whose feature
     /// could not be made) was recovered ([`recover`]): the next evaluation
@@ -1612,9 +1645,11 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         history: History::default(),
         rr: Mutex::new(RrSlot::default()),
         rr_made: AtomicBool::new(false),
+        #[cfg(feature = "dlss5-experimento")]
         nr: Mutex::new(None),
         restart: AtomicBool::new(false),
     };
+    CONTEXT_LINES.store(ctx.max_render[1], Relaxed);
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
@@ -2387,14 +2422,14 @@ fn ray_reconstruct(
 /// `output`, with the parameters the plugin's own backend sets at the
 /// making: the output's size and its preset hint, under the generic
 /// masks Super Resolution's making sets too. `None`: the core refused
-/// (or no map could be had) -- [`crate::nr`] has ended the experiment
-/// for the run by the time this returns.
+/// (or no map could be had) -- [`crate::nr`] has ended it for the run
+/// by the time this returns.
 fn make_nr_feature(ngx: &Ngx, list: *mut c_void, output: [u32; 2]) -> Option<Feature> {
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
-        crate::nr::create_refused(result);
+        crate::nr::end(crate::nr::End::Refused(result));
         return None;
     }
     let map = Map { params, layout: ngx.layout };
@@ -2402,7 +2437,7 @@ fn make_nr_feature(ngx: &Ngx, list: *mut c_void, output: [u32; 2]) -> Option<Fea
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"DLSSNR.Width", output[0]);
     map.set_u32(c"DLSSNR.Height", output[1]);
-    map.set_u32(c"DLSSNR.Hint.Render.Preset", 0);
+    map.set_u32(c"DLSSNR.Hint.Render.Preset", crate::nr::knobs().preset);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open host list, a map of the core's and its out pointer.
@@ -2410,7 +2445,7 @@ fn make_nr_feature(ngx: &Ngx, list: *mut c_void, output: [u32; 2]) -> Option<Fea
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
-        crate::nr::create_refused(result);
+        crate::nr::end(crate::nr::End::Refused(result));
         return None;
     }
     crate::nr::feature_made(output);
@@ -2420,12 +2455,8 @@ fn make_nr_feature(ngx: &Ngx, list: *mut c_void, output: [u32; 2]) -> Option<Fea
 /// The parameters of a neural rendering evaluation, the plugin's own
 /// set (`DLSSNR.*`): the finished colour read and written in place
 /// (the uplift's output may be its input's own resource), the frame's
-/// depth and motion vectors with their subrects, and the tuning at
-/// neutral values -- an intensity of 1.0 (the one default the
-/// recovered options themselves carry), the strengths at 1.0, no
-/// automatic mask, the first style and preset. The experiment's
-/// knobs ([`crate::nr::knobs`]) may scale the tuning and ask for the
-/// automatic mask; a run that names neither sees the values above.
+/// depth and motion vectors with their subrects, and the strengths of
+/// [`crate::nr::knobs`].
 fn set_nr_evaluation(map: &Map, e: &Evaluated, output: [u32; 2], vectors: [u32; 2], depth_inverted: bool, reset: bool) {
     map.set_resource(c"DLSSNR.Color", e.out);
     map.set_resource(c"DLSSNR.Output", e.out);
@@ -2454,24 +2485,25 @@ fn set_nr_evaluation(map: &Map, e: &Evaluated, output: [u32; 2], vectors: [u32; 
     map.set_f32(c"DLSSNR.MVecScaleY", scale[1]);
     map.set_u32(c"DLSSNR.DepthInverted", u32::from(depth_inverted));
     map.set_u32(c"DLSSNR.Reset", u32::from(reset));
-    map.set_u32(c"DLSSNR.Hint.Render.Preset", 0);
+    map.set_u32(c"DLSSNR.Hint.Render.Preset", crate::nr::knobs().preset);
     let knobs = crate::nr::knobs();
-    map.set_f32(c"DLSSNR.Intensity", knobs.tune);
-    map.set_f32(c"DLSSNR.LocalToneStrength", knobs.tune);
-    map.set_f32(c"DLSSNR.LocalStructureStrength", knobs.tune);
-    map.set_f32(c"DLSSNR.SkinStructureStrength", knobs.tune);
+    map.set_f32(c"DLSSNR.Intensity", knobs.intensity);
+    map.set_f32(c"DLSSNR.LocalToneStrength", knobs.tone);
+    map.set_f32(c"DLSSNR.LocalStructureStrength", knobs.structure);
+    map.set_f32(c"DLSSNR.SkinStructureStrength", knobs.skin);
     map.set_u32(c"DLSSNR.UseAutoMask", u32::from(knobs.auto_mask));
-    map.set_u32(c"DLSSNR.MaskBlendMode", 0);
-    map.set_u32(c"DLSSNR.Style", 0);
+    map.set_u32(c"DLSSNR.MaskBlendMode", knobs.mask_blend);
+    map.set_u32(c"DLSSNR.Style", knobs.style);
 }
 
-/// FAVELA: DLSS 5's neural rendering on the finished frame
-/// ([`crate::nr`]), behind `LARP_DLSS5` alone, called where a dispatch
+/// FAVELA: DLSS 5's stages 1 and 2 ([`crate::nr`]), in the experiment's
+/// build alone, behind `LARP_DLSS5`, called where a dispatch
 /// has been evaluated: stage 1 makes a feature once, on this list, and
 /// lets it go again with the list's run; stage 2 keeps a feature of
 /// the output's size in the context and evaluates it in place on the
 /// upscaler's output. A refusal at either step ends it for the run,
 /// and the frame goes out as it would have without it.
+#[cfg(feature = "dlss5-experimento")]
 fn neural_render(
     ngx: &Ngx,
     ctx: &Context,
@@ -2481,13 +2513,14 @@ fn neural_render(
     output: [u32; 2],
     reset: bool,
 ) {
-    if !crate::nr::wanted() || crate::nr::stopped() {
+    if !crate::nr::on_upscaler() {
         return;
     }
     let raw = list.list.as_raw();
-    if !crate::nr::evaluates() {
+    if crate::nr::stage() == 1 {
         // Stage 1: the making alone, once in the run.
-        if !crate::nr::probe_once() {
+        static TRIED: AtomicBool = AtomicBool::new(false);
+        if TRIED.swap(true, Relaxed) {
             return;
         }
         let made = {
@@ -2497,7 +2530,6 @@ fn neural_render(
         // The making records into the list, made or refused.
         state.after_foreign(list);
         if let Some(feature) = made {
-            crate::nr::create_made();
             // The list's run holds it until it has run; its drop then
             // releases it, as an evaluated feature's does.
             list.hold(Box::new(Arc::new(feature)));
@@ -2541,14 +2573,91 @@ fn neural_render(
     state.after_foreign(list);
     // The list's run needs the feature: released only after it.
     list.hold(Box::new(feature));
-    if succeeded(result) {
-        crate::nr::eval_ran();
-    } else {
+    if !succeeded(result) {
         // The feature goes, and the experiment with it.
         let gone = ctx.nr.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(gone);
-        crate::nr::eval_failed(result);
+        crate::nr::end(crate::nr::End::Failed(result));
     }
+}
+
+/// What an evaluation on the finished frame takes (`crate::nr_final`).
+pub(crate) struct NrFinal {
+    /// The picture read, for shaders to read, and the one written, for
+    /// unordered access: apart, unlike stage 2's.
+    pub(crate) color: *mut c_void,
+    pub(crate) output: *mut c_void,
+    pub(crate) depth: *mut c_void,
+    pub(crate) vectors: *mut c_void,
+    pub(crate) size: [u32; 2],
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) scale: [f32; 2],
+    pub(crate) depth_inverted: bool,
+    pub(crate) reset: bool,
+}
+
+/// Stage 3's feature, for the picture's size.
+static NR_FINAL: Mutex<Option<Arc<Feature>>> = Mutex::new(None);
+
+/// Stage 3's feature for a picture of `size`, the one there is or one made
+/// on `list` (a resize lets the old one go; the lists that evaluated it
+/// hold it until they have run). False: the core refused, said with its
+/// own code, and the experiment has ended.
+pub(crate) fn make_nr_final(list: &crate::host::HostList, size: [u32; 2]) -> bool {
+    let Some(ngx) = NGX.get() else {
+        crate::nr::end(crate::nr::End::Unfit("NGX is not ready".to_owned()));
+        return false;
+    };
+    let mut slot = NR_FINAL.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|f| f.output == size) {
+        return true;
+    }
+    drop(slot.take());
+    let made = {
+        let _held = lock();
+        make_nr_feature(ngx, list.list.as_raw(), size)
+    };
+    *slot = made.map(Arc::new);
+    slot.is_some()
+}
+
+/// Evaluates stage 3's feature ([`make_nr_final`]) on `list`, with stage
+/// 2's own parameters but for the two pictures. False: it failed, and the
+/// experiment has ended. NGX leaves the list in a state of its own.
+pub(crate) fn evaluate_nr_final(list: &crate::host::HostList, q: &NrFinal) -> bool {
+    let (Some(ngx), Some(feature)) = (NGX.get(), NR_FINAL.lock().unwrap_or_else(|e| e.into_inner()).clone()) else {
+        return false;
+    };
+    let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+    let e = Evaluated {
+        color: q.color,
+        out: q.output,
+        depth: q.depth,
+        vectors: q.vectors,
+        exposure: None,
+        jitter: [0.0; 2],
+        scale: q.scale,
+        render: q.render,
+        frame_ms: 0.0,
+        pre_exposure: 1.0,
+    };
+    let result = {
+        let _held = lock();
+        set_nr_evaluation(&map, &e, q.size, q.vectors_size, q.depth_inverted, q.reset);
+        map.set_resource(c"DLSSNR.Color", q.color);
+        // SAFETY: an open host list, a live feature and its map; the
+        // textures are the caller's, kept by the list.
+        unsafe { (ngx.evaluate)(list.list.as_raw(), feature.handle as *const c_void, map.params, std::ptr::null()) }
+    };
+    list.hold(Box::new(feature));
+    if succeeded(result) {
+        return true;
+    }
+    let gone = NR_FINAL.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(gone);
+    crate::nr::end(crate::nr::End::Failed(result));
+    false
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -2729,7 +2838,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let evaluated = Evaluated { color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure };
         // FAVELA: Ray Reconstruction in Super Resolution's place, where it is
         // asked for and this frame has its guides ([`ray_reconstruct`]).
-        let reconstructed = if rr_asked {
+        // (And where the rules let it, `LARP_RR_NEEDS_RT`, `LARP_RR_LEAST_LINES`:
+        // by the most lines the context renders, not this frame's, or a
+        // resolution that moves across the bound would make and drop the
+        // feature again and again.)
+        let rr_let = rr_asked && crate::rr::lets(wanted_render[1]);
+        let reconstructed = if rr_let {
             let reactive = input(list, resource(0xD8));
             // FAVELA (16/12): only a mask NGX can read reaches it; one in
             // unordered access is taken out of it until this goes, after
@@ -2757,7 +2871,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // Its feature and guides go once it is no longer to run (turned
         // off, given up, or paused for want of room).
-        if reconstructed.is_none() && ctx.rr_made.load(Relaxed) && !crate::rr::ready() {
+        if reconstructed.is_none() && ctx.rr_made.load(Relaxed) && !(crate::rr::ready() && rr_let) {
             let idle = ctx.rr.lock().unwrap_or_else(|e| e.into_inner()).feature.take();
             if idle.is_some() {
                 crate::rr::release_guides();
@@ -2848,10 +2962,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
             ctx.history.evaluated(frame);
-            // FAVELA: DLSS 5's neural rendering on the finished frame,
-            // where `LARP_DLSS5` asks for it ([`crate::nr`]); with it
-            // off, nothing here is called and the frame is as it was.
+            // FAVELA: DLSS 5's stages 1 and 2, the experiment's alone.
+            #[cfg(feature = "dlss5-experimento")]
             neural_render(ngx, ctx, list, state, &evaluated, upscale, reset);
+            // DLSS 5 takes this frame's depth and motion vectors to the
+            // finished picture (it returns at once where it is not on).
+            crate::nr_final::dispatched(
+                list,
+                title_depth,
+                title_vectors,
+                render,
+                if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render },
+                scale,
+                ctx.flags & FFX_DEPTH_INVERTED != 0,
+                reset,
+            );
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);

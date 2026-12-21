@@ -476,7 +476,7 @@ fn signature(path: &Path) -> (u32, Option<String>) {
 }
 
 /// A file's version, `a.b.c.d`.
-fn version(path: &Path) -> Option<String> {
+pub(crate) fn version(path: &Path) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
     };
@@ -511,6 +511,25 @@ fn version(path: &Path) -> Option<String> {
         info.dwFileVersionLS >> 16,
         info.dwFileVersionLS & 0xFFFF
     ))
+}
+
+/// Whether `folder` may be given to NGX for its `file` (DLSS 5's model,
+/// `crate::nr_final`): the file is there, and every NGX component of the
+/// folder, Frame Warp's too, has NVIDIA's valid signature. Only read.
+pub(crate) fn nvidia_folder(folder: &Path, file: &str) -> Result<(), String> {
+    if !folder.join(file).is_file() {
+        return Err(format!("no {file} in {}", folder.display()));
+    }
+    let found: Vec<Found> = ngx_neighbours(folder)
+        .into_iter()
+        .chain(Some(folder.join(FILE)).filter(|f| f.is_file()))
+        .map(|path| Found { trust: check(&path), path, source: Source::Pointed })
+        .collect();
+    match decide(&found) {
+        Component::Ready { .. } => Ok(()),
+        Component::Refused { path, why } => Err(format!("{}: {why}", path.display())),
+        Component::Missing => Err(format!("no {file} in {}", folder.display())),
+    }
 }
 
 fn check(path: &Path) -> Trust {

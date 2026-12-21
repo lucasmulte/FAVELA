@@ -369,6 +369,35 @@ pub fn set_text(key: &str, text: &str) -> Result<Changed, Refused> {
     set(key, to)
 }
 
+/// FAVELA (20/12): F9: the FPS counter goes on to the view after the one that
+/// shows (none, simple, detailed, full), and the choice is kept as the F10
+/// menu keeps one: in the file a moment later, with whatever else changed
+/// then, every other line as the disk has it (`menu::save_later`). The word
+/// shown now.
+pub fn next_fps_view() -> &'static str {
+    use larp_gpu::overlay::perf;
+    let next = perf::after(perf::view());
+    let mut guard = super::state();
+    let found = guard.as_mut().and_then(|s| {
+        let o = s.opts.iter().position(|o| o.def.target == Target::FpsCounter)?;
+        let i = s.opts[o].def.choices.iter().position(|c| c.value == f64::from(next))?;
+        Some((s, o, i))
+    });
+    let Some((s, o, i)) = found else {
+        // (The settings not read: for this run alone.)
+        perf::set(Some(next));
+        return "";
+    };
+    if change_in(s, o, Some(i)) == Changed::Same {
+        // (The file had it already, and the start was told to show none.)
+        super::ours(Target::FpsCounter, Some(f64::from(next)));
+    } else {
+        super::menu::save_later(s, std::time::Instant::now());
+        super::menu::show_if_open(s);
+    }
+    s.opts[o].def.choices[i].text
+}
+
 /// Whether the console is the Series S: the one the environment fixes, if
 /// it does (`LARP_CONSOLE`: the launcher's and the shortcuts' way), else the
 /// file's, which the next start is. (A console given on the command line is
@@ -384,8 +413,55 @@ pub(super) fn series_s(s: &State) -> bool {
     }
 }
 
+/// FAVELA (20/12): an option as this run has it, for the benchmark's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchValue {
+    pub key: &'static str,
+    /// The choice that runs, as the file writes it; `default`: the title's own, or the layer's.
+    pub text: String,
+    /// Of a `default` of the title's: the value its own settings have.
+    pub title: Option<String>,
+}
+
+/// Whether the option says nothing of the picture nor of its time: the language, what is written
+/// over the game, how the preparation runs, how the game is played.
+fn not_of_the_picture(target: Target) -> bool {
+    matches!(
+        target,
+        Target::Language | Target::FpsCounter | Target::Overlay(_) | Target::PrepCpuLimit | Target::Mechanic(_) | Target::FirstPerson
+    )
+}
+
+fn bench_value(opt: &super::Opt) -> BenchValue {
+    let key = opt.def.key;
+    // (What an option is held at runs, whatever the file says of it.)
+    let rays = larp_gpu::host_ray_tracing();
+    if let Some(held) = super::held_gi_option(opt.def).or_else(|| super::held_ray_option(opt.def, rays)) {
+        return BenchValue { key, text: opt.number(held), title: None };
+    }
+    let text = match (&opt.env, opt.running) {
+        (Some((_, v)), _) => Some(opt.number(*v)),
+        (None, Some(i)) => Some(opt.def.choices[i].text.to_owned()),
+        (None, None) => None,
+    };
+    // (The layer's default written out is the default.)
+    match text.filter(|t| !opt.def.target.layer_default().is_some_and(|d| d.eq_ignore_ascii_case(t))) {
+        Some(text) => BenchValue { key, text, title: None },
+        None => BenchValue { key, text: "default".into(), title: opt.def.target.in_block().then_some(opt.title).flatten().map(|v| opt.number(v)) },
+    }
+}
+
+/// Every option of the picture and of its time as this run has it, by its key's order.
+pub fn bench_values() -> Vec<BenchValue> {
+    let guard = super::state();
+    let Some(s) = guard.as_ref() else { return Vec::new() };
+    let mut all: Vec<BenchValue> = s.opts.iter().filter(|o| !not_of_the_picture(o.def.target)).map(bench_value).collect();
+    all.sort_by_key(|v| v.key);
+    all
+}
+
 /// The file's text of a key (`default` for its default).
-fn file_text(s: &State, key: &str) -> Option<String> {
+pub(super) fn file_text(s: &State, key: &str) -> Option<String> {
     let opt = s.opts.iter().find(|o| o.def.key == key)?;
     Some(opt.wanted.map_or("default", |i| opt.def.choices[i].text).to_owned())
 }
@@ -447,6 +523,146 @@ pub fn apply_profile(profile: Profile) -> Result<(usize, usize), Refused> {
     Ok((changed, left))
 }
 
+// ---- the graphics preset (FAVELA, 20/12/2026; the launcher's `Core/Predefinicao.cs` is the other side) ----
+
+/// The file beside the settings file that keeps "my Personalizado": the quality lines as they were when
+/// a step was chosen from Custom. The launcher reads and writes the same file in the same format.
+pub(super) const MINE_FILE: &str = "meu-personalizado.ini";
+/// Its one section.
+const MINE_SECTION: &str = "personalizado";
+
+/// How many times the settings file was written by a preset (a test counts: one choice, one writing).
+pub(super) static PRESET_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What the file's preset is: a step and the switch, below Low, or Custom.
+pub(super) fn preset_in(s: &State) -> profiles::Preset {
+    profiles::preset_of(series_s(s), |key| file_text(s, key))
+}
+
+/// Whether the file has the host's rays on (a `default` is off).
+pub(super) fn rt_on(s: &State) -> bool {
+    file_text(s, larp_game::settings::HOST_RT_KEY).is_some_and(|t| profiles::canonical(larp_game::settings::HOST_RT_KEY, &t) == "on")
+}
+
+/// Where "my Personalizado" is kept.
+pub(super) fn mine_path(s: &State) -> std::path::PathBuf {
+    s.path.with_file_name(MINE_FILE)
+}
+
+/// The quality lines the file has now, in the data's order, `default` for one it does not have.
+fn quality_lines(s: &State) -> Vec<(&'static str, String)> {
+    profiles::quality_keys().into_iter().map(|key| (key, file_text(s, key).unwrap_or_else(|| "default".to_owned()))).collect()
+}
+
+/// The text of the kept Personalizado for these lines.
+fn mine_text(lines: &[(&'static str, String)]) -> String {
+    let mut text = String::from(
+        "; Meu Personalizado: as opcoes de qualidade como estavam quando escolhi uma pre-definicao (20/12/2026).\n\
+         ; O lancador e o menu F10 leem este arquivo em \"Voltar ao meu Personalizado\". Mesmas chaves e valores do settings.ini.\n",
+    );
+    text.push_str(&format!("[{MINE_SECTION}]\n"));
+    for (key, value) in lines {
+        text.push_str(&format!("{key} = {value}\n"));
+    }
+    text
+}
+
+/// Keeps the quality lines the file has now, whole, through a new file put in its place.
+fn save_mine(s: &State) -> std::io::Result<()> {
+    let path = mine_path(s);
+    let new = path.with_extension("ini.menu");
+    std::fs::write(&new, mine_text(&quality_lines(s)))?;
+    std::fs::rename(&new, &path)
+}
+
+/// The kept Personalizado, or nothing when there is none or it is not whole (every quality key in the
+/// data's order, nothing else).
+pub(super) fn read_mine(s: &State) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(mine_path(s)) else { return Vec::new() };
+    let mut open = false;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            open = header.trim().eq_ignore_ascii_case(MINE_SECTION);
+        } else if open && let Some((key, value)) = line.split_once('=') {
+            lines.push((key.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    let keys = profiles::quality_keys();
+    if lines.len() == keys.len() && lines.iter().map(|(k, _)| k.as_str()).eq(keys.iter().copied()) { lines } else { Vec::new() }
+}
+
+/// Every line given becomes the file's, in the state; how many changed and how many it had to leave
+/// (fixed by the environment, or a value that is none of the option's). Nothing is written here.
+fn apply_lines_in<'a>(s: &mut State, lines: impl IntoIterator<Item = (&'a str, &'a str)>) -> (usize, usize) {
+    let (mut changed, mut left) = (0, 0);
+    for (key, text) in lines {
+        let pick = s.opts.iter().find(|o| o.def.key == key).and_then(|o| super::parse(o.def, text));
+        match pick.ok_or(Refused::NoSuchChoice).and_then(|pick| changeable(s, key, pick).map(|o| (o, pick))) {
+            Ok((o, pick)) => changed += usize::from(change_in(s, o, pick) != Changed::Same),
+            Err(_) => left += 1,
+        }
+    }
+    (changed, left)
+}
+
+/// One writing of the file, counted.
+fn write_preset(s: &mut State, what: &str) {
+    PRESET_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    write(s, what);
+}
+
+/// Step `step` with the rays as `rt` says, whole and in ONE writing (the options that remake the
+/// picture are queued together: one restart of the frame). From Custom the lines it replaces are kept
+/// first in [`MINE_FILE`] (from a step to a step the older ones stay). Only the quality lines: no
+/// console, output, upscaler, frame generation, Reflex, HDR, limit, control or voice. Returns what
+/// changed and what was left.
+pub(super) fn apply_step_with_note(s: &mut State, step: profiles::Step, rt: bool) -> (usize, usize) {
+    if preset_in(s) == profiles::Preset::Custom
+        && let Err(e) = save_mine(s)
+    {
+        println!("settings       menu: my Personalizado NOT kept in {} ({e})", mine_path(s).display());
+    }
+    let set = profiles::step_set(step, rt);
+    let (changed, left) = apply_lines_in(s, set.iter().map(|(k, v)| (*k, v.as_str())));
+    let forgot = forget_kept(s);
+    if changed > 0 || forgot {
+        write_preset(s, &format!("graphics preset {} rays {} (F10): {changed} options changed, {left} left as they are", step.name(), if rt { "on" } else { "off" }));
+    }
+    (changed, left)
+}
+
+/// The kept Personalizado written back, only its lines, in ONE writing. `None`: none kept.
+pub(super) fn restore_mine_with_note(s: &mut State) -> Option<(usize, usize)> {
+    let lines = read_mine(s);
+    if lines.is_empty() {
+        return None;
+    }
+    let (changed, left) = apply_lines_in(s, lines.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let forgot = forget_kept(s);
+    if changed > 0 || forgot {
+        write_preset(s, &format!("graphics preset: my Personalizado back (F10): {changed} options changed, {left} left as they are"));
+    }
+    Some((changed, left))
+}
+
+/// The quality options that wait for the next opening of the game (their file's value is not what
+/// this run has and they only start with it): their places in the state's.
+pub(super) fn waits_for_next_open(s: &State) -> Vec<usize> {
+    let keys = profiles::quality_keys();
+    s.opts
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| keys.contains(&o.def.key))
+        .filter(|(_, o)| o.env.is_none() && effective(o, o.wanted) != effective(o, o.running) && matches!(o.when(s.live), When::Start(_)))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// The choice a pick is when it runs: its own, or for `default` of one of
 /// the layer's options whose default is one of its choices, that choice
 /// (the host's rays: off; the console: Series X). `None`: the title's own.
@@ -485,10 +701,12 @@ pub const RESTART_CODE: u32 = 75;
 /// own exit code.
 pub fn restart_now() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    if super::UNWRITTEN.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some(s) = super::state().as_mut()
-    {
-        write(s, "changes not written before");
+    // (M-F6: the menu's changes of the last moments too.)
+    if let Some(s) = super::state().as_mut() {
+        super::menu::save_now(s);
+        if super::UNWRITTEN.load(std::sync::atomic::Ordering::Relaxed) {
+            write(s, "changes not written before");
+        }
     }
     println!("settings       the game is to be started again (exit code {RESTART_CODE}), after the title's saves");
     crate::modules::lifecycle::end_title(
@@ -503,6 +721,12 @@ pub fn restart_now() {
     );
 }
 
+/// The state a settings file of `text` makes, put in place ([`bench_values`] reads it).
+#[cfg(test)]
+pub(crate) fn put_in_place(text: &str) {
+    *super::state() = Some(tests::state_of(text));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,7 +735,7 @@ mod tests {
 
     /// A state as the start makes it from `text`, with no title behind it
     /// (nothing is live: the title's options wait for a start).
-    fn state_of(text: &str) -> State {
+    pub(super) fn state_of(text: &str) -> State {
         let file = file::File::parse(text);
         let mut opts: Vec<Opt> = SETTINGS.iter().map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect();
         for e in file.entries() {

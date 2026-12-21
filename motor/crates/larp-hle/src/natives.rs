@@ -73,11 +73,84 @@ pub const NATIVES: &[Native] = &[
     // (A guide name: a scale per bone of the person, kept in one of its
     // components; bone 0 is its root. Vector3: two cells.)
     Native { name: "_SET_PED_RAGDOLL_BONE_SCALE", hash: 0x703C_39E5_3E85_6B33, args: 5, results: 0 },
+    // P5 (F10 input plan, 16/12; B46, M-M2 to M-M11): from the same database,
+    // the cells of each as its `vi.cells` and `vi.retc` give them.
+    Native { name: "SET_PED_AS_NO_LONGER_NEEDED", hash: 0xC9AB_631C_DA6A_22BD, args: 1, results: 0 },
+    Native { name: "DELETE_PED", hash: 0x066C_9A3A_33F1_0EBF, args: 1, results: 0 },
+    Native { name: "SET_MAX_WANTED_LEVEL", hash: 0x11DC_91E6_D75B_42D3, args: 1, results: 0 },
+    Native { name: "GET_MAX_WANTED_LEVEL", hash: 0x1D48_67B5_2FB3_052E, args: 0, results: 1 },
+    Native { name: "CANCEL_ALL_POLICE_REPORTS", hash: 0x898F_4E90_4B06_F050, args: 0, results: 0 },
+    Native { name: "SET_CREATE_RANDOM_COPS", hash: 0xFDB2_AC92_EFD1_974D, args: 1, results: 0 },
+    Native { name: "SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER", hash: 0x1430_8F21_7766_3DBB, args: 2, results: 0 },
+    Native { name: "STOP_GAMEPLAY_CAM_SHAKING", hash: 0x6F04_9A06_1F21_BC2D, args: 1, results: 0 },
+    Native { name: "SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE", hash: 0x3B5B_B7C7_A8F1_CA0A, args: 1, results: 0 },
+    Native { name: "IS_VEHICLE_SEAT_FREE", hash: 0x355B_131B_1FAD_3E4E, args: 3, results: 1 },
+    Native { name: "GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", hash: 0xEA19_D1F9_563A_A0E3, args: 2, results: 1 },
+    Native { name: "PAUSE_CLOCK", hash: 0x6D40_C881_B2E5_A6F3, args: 2, results: 0 },
+    Native { name: "ADD_TO_CLOCK_TIME", hash: 0x88FE_2CC9_5483_DAE3, args: 3, results: 0 },
+    Native { name: "SET_PED_DENSITY_MULTIPLIER_THIS_FRAME", hash: 0x20E1_0293_D13A_DD21, args: 1, results: 0 },
+    Native { name: "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME", hash: 0x5E3F_C767_85AA_9EBC, args: 1, results: 0 },
+    Native { name: "SET_RANDOM_TRAINS", hash: 0x817D_5675_EEA9_3911, args: 1, results: 0 },
+    Native { name: "SET_RAIN", hash: 0xD97C_F029_E6C2_03FA, args: 1, results: 0 },
+    Native { name: "SET_WIND_SPEED", hash: 0x23FB_5660_2FF3_D27D, args: 1, results: 0 },
+    Native { name: "FORCE_LIGHTNING_FLASH", hash: 0xAEF0_5F7F_C962_4A4D, args: 0, results: 0 },
+    Native { name: "CLEAR_OVERRIDE_WEATHER", hash: 0x9001_C33C_7F5C_670E, args: 0, results: 0 },
+    Native { name: "SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", hash: 0x22BE_8DAB_99B9_F212, args: 1, results: 0 },
+    Native { name: "RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", hash: 0x2E29_C3C0_B91A_9583, args: 0, results: 0 },
 ];
 
-/// The command named `name`.
+/// The commands only the benchmark's camera route calls (FAVELA 14/12,
+/// `crate::bench`): looked for only when a route runs ([`bench_handlers`]),
+/// so a game without `LARP_BENCH_ROUTE` searches for [`NATIVES`] alone, as
+/// before. Same source and licence (ScriptHook VI's NativeDB, CC BY 4.0;
+/// each entry's cells as its `vi` record gives them for build 1.0.2.1). Two
+/// names are not the database's: 0x63C1863CA574FEE6 is listed there as
+/// `NEW_LOAD_SCENE_STOP` and is the load scene's real stop by VISE's
+/// reading (letilav0/VISE, MIT, `docs/re-deep/cam-hud-streaming-1.0.2.1.md`
+/// §3); 0xA1EA197B49682366 has no name there and is VISE's
+/// `_SET_SHOW_MINIMAP_OVERRIDE` (the same handler address).
+pub const BENCH_NATIVES: &[Native] = &[
+    Native { name: "CREATE_CAMERA", hash: 0x15B9_93B9_A832_0786, args: 2, results: 1 },
+    Native { name: "SET_CAM_COORD", hash: 0x611B_6219_0611_82BE, args: 4, results: 0 },
+    Native { name: "SET_CAM_ROT", hash: 0xF528_78E6_9C20_597E, args: 5, results: 0 },
+    Native { name: "SET_CAM_FOV", hash: 0x7726_2BD6_D899_91A6, args: 2, results: 0 },
+    Native { name: "SET_CAM_ACTIVE", hash: 0x9EC7_FF37_78D6_A435, args: 2, results: 0 },
+    Native { name: "RENDER_SCRIPT_CAMS", hash: 0x1B6B_D1B0_CCD7_EE98, args: 6, results: 0 },
+    Native { name: "DESTROY_CAM", hash: 0x2802_AEBA_B198_1F49, args: 2, results: 0 },
+    Native { name: "DOES_CAM_EXIST", hash: 0x89B0_28FB_EAC5_2BA8, args: 1, results: 1 },
+    Native { name: "IS_CAM_RENDERING", hash: 0x3AC9_2C60_BBEA_0759, args: 1, results: 1 },
+    Native { name: "GET_CAM_COORD", hash: 0xD560_FCBB_94ED_0EE3, args: 1, results: 2 },
+    Native { name: "GET_CAM_ROT", hash: 0xDAB1_8776_6406_94A8, args: 2, results: 2 },
+    Native { name: "GET_FINAL_RENDERED_CAM_COORD", hash: 0x13D4_BE90_ACAD_1FDA, args: 0, results: 2 },
+    Native { name: "GET_FINAL_RENDERED_CAM_ROT", hash: 0x7A22_D935_9FD9_7A42, args: 1, results: 2 },
+    Native { name: "GET_FINAL_RENDERED_CAM_FOV", hash: 0xE1AF_7095_FB50_8868, args: 0, results: 1 },
+    Native { name: "GET_GAMEPLAY_CAM_COORD", hash: 0xF467_A691_A6AC_DFDF, args: 0, results: 2 },
+    Native { name: "GET_GAMEPLAY_CAM_ROT", hash: 0xA7D6_A859_FDAD_2D4A, args: 1, results: 2 },
+    Native { name: "IS_GAMEPLAY_CAM_RENDERING", hash: 0xB7CB_1BED_799F_158E, args: 0, results: 1 },
+    Native { name: "SET_FOCUS_POS_AND_VEL", hash: 0x99BA_BF1D_DA09_1077, args: 4, results: 0 },
+    Native { name: "CLEAR_FOCUS", hash: 0x1B6C_1041_7933_5083, args: 0, results: 0 },
+    Native { name: "REQUEST_COLLISION_AT_COORD", hash: 0x9D5F_CC36_F5C8_DF0E, args: 2, results: 0 },
+    Native { name: "NEW_LOAD_SCENE_START_SPHERE", hash: 0x40D0_E830_AEC0_755A, args: 4, results: 1 },
+    Native { name: "LOAD_SCENE_STOP", hash: 0x63C1_863C_A574_FEE6, args: 0, results: 0 },
+    Native { name: "IS_LOAD_SCENE_LOADED", hash: 0xA3F8_F868_F6F6_08E4, args: 0, results: 1 },
+    Native { name: "IS_PLAYER_SWITCH_IN_PROGRESS", hash: 0xAD68_86E2_12DF_34E0, args: 0, results: 1 },
+    Native { name: "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", hash: 0x03D8_4ECC_9F9C_8B14, args: 1, results: 0 },
+    Native { name: "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", hash: 0x6F1E_15F3_E06E_2BBB, args: 1, results: 0 },
+    Native { name: "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", hash: 0xC729_E2B5_0120_5689, args: 1, results: 0 },
+    // (A scene's anchor, `crate::bench::anchor`: the heading in radians, as NATIVEDB.md read it
+    // in game; the others only read.)
+    Native { name: "SET_ENTITY_HEADING", hash: 0xBA3B_9AE4_30D4_63F9, args: 3, results: 0 },
+    Native { name: "GET_ENTITY_HEADING", hash: 0x91D0_AAF8_3DCF_226A, args: 2, results: 1 },
+    Native { name: "GET_INTERIOR_FROM_ENTITY", hash: 0xA89B_909E_4BE8_9767, args: 2, results: 1 },
+    Native { name: "IS_VALID_INTERIOR", hash: 0xA608_6093_FE83_E4CE, args: 1, results: 1 },
+    Native { name: "IS_INTERIOR_READY", hash: 0x2BA2_4037_6BEA_9F2D, args: 1, results: 1 },
+    Native { name: "GET_ROOM_KEY_FROM_ENTITY", hash: 0x14AD_5039_F891_B91F, args: 2, results: 1 },
+    Native { name: "_SET_SHOW_MINIMAP_OVERRIDE", hash: 0xA1EA_197B_4968_2366, args: 1, results: 0 },
+];
+
+/// The command named `name` ([`NATIVES`], then [`BENCH_NATIVES`]).
 pub fn native(name: &str) -> Option<&'static Native> {
-    NATIVES.iter().find(|n| n.name == name)
+    NATIVES.iter().chain(BENCH_NATIVES).find(|n| n.name == name)
 }
 
 /// How a handler begins: `cmp dword [rcx+10h], 0` (its count of arguments).
@@ -254,9 +327,31 @@ pub fn handlers(base: usize) -> &'static HashMap<&'static str, usize> {
     })
 }
 
-/// The handler of `name`, if [`handlers`] has looked and found it.
+static BENCH_FOUND: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+
+/// The handlers of [`BENCH_NATIVES`], looked for once, by the benchmark's
+/// route only (said in the log as [`handlers`] says its own).
+pub fn bench_handlers(base: usize) -> &'static HashMap<&'static str, usize> {
+    BENCH_FOUND.get_or_init(|| {
+        let started = std::time::Instant::now();
+        let found = find(&crate::mods::here, base, BENCH_NATIVES);
+        let missing: Vec<&str> = BENCH_NATIVES.iter().filter(|n| !found.contains_key(n.name)).map(|n| n.name).collect();
+        tracing::info!(
+            target: "larp_gpu::host",
+            "bench: natives: {} of {} camera route handlers found by their own hash ({} ms){}",
+            found.len(),
+            BENCH_NATIVES.len(),
+            started.elapsed().as_millis(),
+            if missing.is_empty() { String::new() } else { format!("; not found: {}", missing.join(", ")) }
+        );
+        found
+    })
+}
+
+/// The handler of `name`, if [`handlers`] (or [`bench_handlers`]) has looked
+/// and found it.
 pub fn handler(name: &str) -> Option<usize> {
-    FOUND.get().and_then(|f| f.get(name).copied())
+    FOUND.get().and_then(|f| f.get(name).copied()).or_else(|| BENCH_FOUND.get().and_then(|f| f.get(name).copied()))
 }
 
 /// Whether [`handlers`] has looked yet.
@@ -406,11 +501,50 @@ mod tests {
     fn every_native_is_there_once_with_its_cells() {
         let mut names = std::collections::HashSet::new();
         let mut hashes = std::collections::HashSet::new();
-        for n in NATIVES {
+        for n in NATIVES.iter().chain(BENCH_NATIVES) {
             assert!(names.insert(n.name), "{} twice", n.name);
             assert!(hashes.insert(n.hash), "{} hash twice", n.name);
             assert!(n.args <= 32 && n.results <= 8, "{}", n.name);
         }
         assert_eq!(native("PLAYER_PED_ID").map(|n| n.results), Some(2));
+        // (The camera's trailing flag cells, build 1.0.2.1's: VISE §1.2.)
+        assert_eq!(native("SET_CAM_COORD").map(|n| n.args), Some(4));
+        assert_eq!(native("SET_CAM_ROT").map(|n| n.args), Some(5));
+        assert_eq!(native("GET_FINAL_RENDERED_CAM_COORD").map(|n| n.results), Some(2));
+    }
+
+    /// P5: the commands the new mods call, each with the hash and cells of
+    /// the local NativeDB (`integ/mods-1213/shvi/natives.json`, build
+    /// 1.0.2.1: `argc` as the sum of `vi.cells`, `retc`).
+    #[test]
+    fn natives_novas_com_celulas_do_nativedb() {
+        const DB: [(&str, u64, u32, u32); 22] = [
+            ("SET_PED_AS_NO_LONGER_NEEDED", 0xC9AB_631C_DA6A_22BD, 1, 0),
+            ("DELETE_PED", 0x066C_9A3A_33F1_0EBF, 1, 0),
+            ("SET_MAX_WANTED_LEVEL", 0x11DC_91E6_D75B_42D3, 1, 0),
+            ("GET_MAX_WANTED_LEVEL", 0x1D48_67B5_2FB3_052E, 0, 1),
+            ("CANCEL_ALL_POLICE_REPORTS", 0x898F_4E90_4B06_F050, 0, 0),
+            ("SET_CREATE_RANDOM_COPS", 0xFDB2_AC92_EFD1_974D, 1, 0),
+            ("SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER", 0x1430_8F21_7766_3DBB, 2, 0),
+            ("STOP_GAMEPLAY_CAM_SHAKING", 0x6F04_9A06_1F21_BC2D, 1, 0),
+            ("SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE", 0x3B5B_B7C7_A8F1_CA0A, 1, 0),
+            ("IS_VEHICLE_SEAT_FREE", 0x355B_131B_1FAD_3E4E, 3, 1),
+            ("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", 0xEA19_D1F9_563A_A0E3, 2, 1),
+            ("PAUSE_CLOCK", 0x6D40_C881_B2E5_A6F3, 2, 0),
+            ("ADD_TO_CLOCK_TIME", 0x88FE_2CC9_5483_DAE3, 3, 0),
+            ("SET_PED_DENSITY_MULTIPLIER_THIS_FRAME", 0x20E1_0293_D13A_DD21, 1, 0),
+            ("SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME", 0x5E3F_C767_85AA_9EBC, 1, 0),
+            ("SET_RANDOM_TRAINS", 0x817D_5675_EEA9_3911, 1, 0),
+            ("SET_RAIN", 0xD97C_F029_E6C2_03FA, 1, 0),
+            ("SET_WIND_SPEED", 0x23FB_5660_2FF3_D27D, 1, 0),
+            ("FORCE_LIGHTNING_FLASH", 0xAEF0_5F7F_C962_4A4D, 0, 0),
+            ("CLEAR_OVERRIDE_WEATHER", 0x9001_C33C_7F5C_670E, 0, 0),
+            ("SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", 0x22BE_8DAB_99B9_F212, 1, 0),
+            ("RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", 0x2E29_C3C0_B91A_9583, 0, 0),
+        ];
+        for (name, hash, args, results) in DB {
+            let n = native(name).unwrap_or_else(|| panic!("{name} is not in the table"));
+            assert_eq!((n.hash, n.args, n.results), (hash, args, results), "{name}");
+        }
     }
 }

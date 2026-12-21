@@ -144,6 +144,33 @@ pub(super) fn encode(effect: Trigger) -> [u8; 11] {
     out
 }
 
+/// FAVELA (M-C2): `effect` at `pct` percent of its strength (25 to 100, the
+/// F10 menu's "trigger strength"): each force or amplitude scaled and
+/// rounded, never below 1 where it was not 0 (an effect stays an effect),
+/// frequencies and positions as they were. 100 changes nothing.
+pub(super) fn scaled(effect: Trigger, pct: u8) -> Trigger {
+    let pct = u32::from(pct.clamp(25, 100));
+    if pct == 100 {
+        return effect;
+    }
+    let s = |v: u8| if v == 0 { 0 } else { ((u32::from(v) * pct + 50) / 100).max(1) as u8 };
+    match effect {
+        Trigger::Off => Trigger::Off,
+        Trigger::Feedback { position, strength } => Trigger::Feedback { position, strength: s(strength) },
+        Trigger::Weapon { start, end, strength } => Trigger::Weapon { start, end, strength: s(strength) },
+        Trigger::Vibration { position, amplitude, frequency } => {
+            Trigger::Vibration { position, amplitude: s(amplitude), frequency }
+        }
+        Trigger::MultiFeedback(z) => Trigger::MultiFeedback(z.map(s)),
+        Trigger::MultiVibration { frequency, amplitudes } => {
+            Trigger::MultiVibration { frequency, amplitudes: amplitudes.map(s) }
+        }
+        Trigger::Slope { start, end, start_strength, end_strength } => {
+            Trigger::Slope { start, end, start_strength: s(start_strength), end_strength: s(end_strength) }
+        }
+    }
+}
+
 /// The trigger effect of `kind` with the values `v` (the object from +0x10),
 /// `None` for a kind that is not a trigger's.
 pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
@@ -324,5 +351,22 @@ mod tests {
         assert_eq!(encode(decode(4, &values(&[2, 6, 0])).unwrap())[0], 0x05);
         assert_eq!(encode(decode(5, &values(&[0, 8, 0])).unwrap())[0], 0x05);
         assert_eq!(encode(decode(5, &values(&[0, 0, 40])).unwrap())[0], 0x05);
+    }
+
+    /// M-C2: the strength scales forces and amplitudes, keeps an effect an
+    /// effect, and leaves 100 % alone.
+    #[test]
+    fn forca_dos_gatilhos_escala_sem_apagar() {
+        let full = Trigger::Feedback { position: 2, strength: 8 };
+        assert_eq!(scaled(full, 100), full);
+        assert_eq!(scaled(full, 50), Trigger::Feedback { position: 2, strength: 4 });
+        assert_eq!(scaled(Trigger::Feedback { position: 0, strength: 1 }, 25), Trigger::Feedback { position: 0, strength: 1 });
+        assert_eq!(scaled(full, 0), Trigger::Feedback { position: 2, strength: 2 }, "below 25 is 25");
+        assert_eq!(
+            scaled(Trigger::MultiVibration { frequency: 40, amplitudes: [0, 8, 4, 0, 0, 0, 0, 0, 0, 2] }, 50),
+            Trigger::MultiVibration { frequency: 40, amplitudes: [0, 4, 2, 0, 0, 0, 0, 0, 0, 1] }
+        );
+        assert_eq!(scaled(Trigger::Off, 30), Trigger::Off);
+        assert_eq!(scaled(Trigger::Weapon { start: 2, end: 6, strength: 8 }, 75), Trigger::Weapon { start: 2, end: 6, strength: 6 });
     }
 }

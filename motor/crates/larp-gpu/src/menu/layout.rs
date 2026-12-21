@@ -35,6 +35,10 @@ pub(crate) struct Layout {
     /// The panel's picture in nine, where it is drawn.
     pub nine: Option<[Rect; 9]>,
     pub tabs: Vec<TabRects>,
+    /// FAVELA (20/12): the bar of the groups, each at its place.
+    pub groups: Vec<Rect>,
+    /// The virtual keyboard: its panel and its keys, each at its place.
+    pub keyboard: Option<(Rect, Vec<Rect>)>,
     pub rows: Vec<RowRects>,
     pub scroll: Option<ScrollRects>,
     pub dropdown: Option<DropRects>,
@@ -53,6 +57,15 @@ pub(crate) struct TabRects {
     pub marks: Vec<Rect>,
 }
 
+/// The steps under a value as laid out: every one (or the one bar, of a long
+/// scale), those full, and the game's own, in outline.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LadderRects {
+    pub steps: Vec<Rect>,
+    pub full: Vec<Rect>,
+    pub own: Option<Rect>,
+}
+
 /// A line as laid out (the menu's and the small window's).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RowRects {
@@ -65,6 +78,8 @@ pub(crate) struct RowRects {
     pub row: Rect,
     pub label: Rect,
     pub value: Option<Rect>,
+    /// FAVELA (20/12): the steps under the value, where it is on a scale.
+    pub ladder: Option<LadderRects>,
     /// The ‹ and the ›, where they are drawn: what answers the pointer.
     pub left: Option<Rect>,
     pub right: Option<Rect>,
@@ -141,6 +156,11 @@ impl Layout {
             // (Its head and its margins are nothing to act on.)
             return drop.items.iter().find(|(_, r)| r.contains(at)).map(|(n, _)| Hit::List(*n));
         }
+        if let Some((panel, keys)) = &self.keyboard
+            && panel.contains(at)
+        {
+            return keys.iter().position(|k| k.contains(at)).map(Hit::Key);
+        }
         for row in &self.rows {
             if row.left.is_some_and(|r| r.contains(at)) {
                 return Some(Hit::StepLeft(row.at));
@@ -154,6 +174,9 @@ impl Layout {
         }
         if let Some(row) = self.rows.iter().find(|r| r.row.contains(at)) {
             return Some(Hit::Row(row.at));
+        }
+        if let Some(g) = self.groups.iter().position(|g| g.contains(at)) {
+            return Some(Hit::Group(g));
         }
         self.tabs.iter().position(|t| t.row.contains(at)).map(Hit::Tab)
     }
@@ -206,6 +229,7 @@ mod tests {
             row: r,
             label: r,
             value: None,
+            ladder: None,
             left: (!header).then(|| Rect::from_min_size(pos2(380.0, y + 2.0), vec2(40.0, 36.0))),
             right: (!header).then(|| Rect::from_min_size(pos2(452.0, y + 2.0), vec2(40.0, 36.0))),
             lead: None,
@@ -229,6 +253,8 @@ mod tests {
             panel: Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 600.0)),
             nine: None,
             tabs: vec![TabRects { row: Rect::from_min_size(pos2(0.0, 0.0), vec2(90.0, 44.0)), icon: None, name: Rect::NOTHING, marks: Vec::new() }],
+            groups: Vec::new(),
+            keyboard: None,
             rows: vec![row(0, 0.0, true), row(1, 46.0, false)],
             scroll: Some(scroll),
             dropdown: None,

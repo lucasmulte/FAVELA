@@ -41,16 +41,27 @@ pub const MOST_BUTTONS: u32 = 3;
 /// A pad's B, which cancels a recording (the keyboard's Escape does too).
 pub const PAD_B: u32 = B;
 /// Contract C12 (F10 input plan, 16/12; M-C1): the pad's PS or Guide
-/// button, above [`ALL`]: never one of the title's bits, taken out before a
-/// pad reaches it. No pad sets it yet.
+/// button, above [`ALL`]: never one of the title's bits. SDL's guide button
+/// and the HID readers' PS button set it; [`filter`] takes it out of every
+/// pad before the title (or the menu's own buttons) see it, so nothing past
+/// the chord ever gets it. Alone it is a chord of its own ([`PRESETS`]'s
+/// last, held at least [`GUIDE_HOLD_MS`]); [`guide_hold_enabled`] makes it
+/// open the menu besides another chord. The Xbox Game Bar may take the
+/// Xbox pad's Guide for itself (Windows' settings turn that off).
 pub const GUIDE: u32 = 0x1_0000;
+/// How long the Guide/PS button is held before it opens or closes the menu
+/// (M-C1: half a second; a longer hold of the player's stays).
+pub const GUIDE_HOLD_MS: u64 = 500;
+/// The bits a chord may have: the buttons and triggers, and [`GUIDE`].
+const CHORD_BITS: u32 = ALL | GUIDE;
 
 /// The chord until the player chooses another: View + Menu (Create +
 /// Options), as before.
 pub const DEFAULT: u32 = VIEW | MENU;
 /// The chords the menu offers, in its order (the player's own and "off"
 /// come after them).
-pub const PRESETS: [u32; 4] = [VIEW | MENU, Y | UP, LEFT_SHOULDER | RIGHT_SHOULDER | VIEW, LEFT_STICK | RIGHT_STICK];
+/// FAVELA (M-C1): the last is the Guide/PS button held alone.
+pub const PRESETS: [u32; 5] = [VIEW | MENU, Y | UP, LEFT_SHOULDER | RIGHT_SHOULDER | VIEW, LEFT_STICK | RIGHT_STICK, GUIDE];
 
 /// How long a chord is held before the menu opens, by default; the menu's
 /// choices (0: as soon as all of it is down).
@@ -68,7 +79,7 @@ pub const SWALLOW_MAX_MS: u64 = 2000;
 
 /// Each button: its bit, its name in the settings file, and what an Xbox
 /// pad and a PlayStation pad have written on it.
-const NAMES: [(u32, &str, &str, &str); 16] = [
+const NAMES: [(u32, &str, &str, &str); 17] = [
     (MENU, "menu", "Menu", "Options"),
     (VIEW, "view", "View", "Create"),
     (A, "a", "A", "✕"),
@@ -85,11 +96,12 @@ const NAMES: [(u32, &str, &str, &str); 16] = [
     (RIGHT_STICK, "rs", "RS", "R3"),
     (LT, "lt", "LT", "L2"),
     (RT, "rt", "RT", "R2"),
+    (GUIDE, "guide", "Guide", "PS"),
 ];
 
 /// Other names the settings file takes for a button: the PlayStation's, and
 /// older ones.
-const ALIASES: [(&str, u32); 18] = [
+const ALIASES: [(&str, u32); 20] = [
     ("start", MENU),
     ("options", MENU),
     ("back", VIEW),
@@ -108,6 +120,8 @@ const ALIASES: [(&str, u32); 18] = [
     ("r2", RT),
     ("dpad_up", UP),
     ("dpad_down", DOWN),
+    ("ps", GUIDE),
+    ("home", GUIDE),
 ];
 
 /// A chord as the settings file has it: `default`, `off` (or `none`), or
@@ -136,7 +150,7 @@ pub fn parse(text: &str) -> Option<u32> {
 
 /// A chord as the settings file writes it (`off` for none).
 pub fn text(chord: u32) -> String {
-    if chord & ALL == 0 {
+    if chord & CHORD_BITS == 0 {
         return "off".to_owned();
     }
     NAMES.iter().filter(|n| chord & n.0 != 0).map(|n| n.1).collect::<Vec<_>>().join("+")
@@ -156,9 +170,10 @@ pub fn label(chord: u32, playstation: bool) -> String {
 /// Whether `chord` may open the menu: two to [`MOST_BUTTONS`] buttons. One
 /// alone never: it would be the menu's and no more the title's (RT would
 /// no longer shoot, Menu no longer pause), and A, B or an arrow alone drive
-/// the menu itself.
+/// the menu itself. The Guide/PS button alone is (it is never the title's);
+/// with others it is not.
 pub fn usable(chord: u32) -> bool {
-    chord & !ALL == 0 && (2..=MOST_BUTTONS).contains(&chord.count_ones())
+    chord == GUIDE || (chord & !ALL == 0 && (2..=MOST_BUTTONS).contains(&chord.count_ones()))
 }
 
 static CHORD: AtomicU32 = AtomicU32::new(DEFAULT);
@@ -166,18 +181,31 @@ static HOLD_MS: AtomicU32 = AtomicU32::new(DEFAULT_HOLD_MS);
 /// The menu records a chord: no chord is made meanwhile, and every button
 /// held then is held back after it until let go.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
-/// Contract C9 (M-C1): the Guide/PS button held opens the menu. Kept, read
-/// by nothing yet.
+/// Contract C9 (M-C1): the Guide/PS button held [`GUIDE_HOLD_MS`] opens and
+/// closes the menu too, whatever the chord ([`filter`]).
 static GUIDE_HOLD: AtomicBool = AtomicBool::new(false);
+/// The Guide/PS button was down on a pad at the last [`filter`] (for P5's
+/// "hold PS" of the small window; the title never sees it).
+static GUIDE_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Contract C9: whether holding [`GUIDE`] opens and closes the menu.
 pub fn guide_hold_enabled(on: bool) {
     GUIDE_HOLD.store(on, Ordering::Relaxed);
 }
 
+/// Whether holding [`GUIDE`] opens and closes the menu besides the chord.
+pub fn guide_hold() -> bool {
+    GUIDE_HOLD.load(Ordering::Relaxed)
+}
+
+/// Whether a pad held the Guide/PS button at the last poll (C12).
+pub fn guide_down() -> bool {
+    GUIDE_DOWN.load(Ordering::Relaxed)
+}
+
 /// The chord that opens the menu (0: none), and how long it is held.
 pub fn set(chord: u32, hold_ms: u32) {
-    CHORD.store(chord & ALL, Ordering::Relaxed);
+    CHORD.store(chord & CHORD_BITS, Ordering::Relaxed);
     HOLD_MS.store(hold_ms.min(5000), Ordering::Relaxed);
 }
 
@@ -379,13 +407,14 @@ fn whole(phase: &mut Phase, now: u64, hold: u64, hidden: Out) -> Out {
 pub(super) fn bits_of(pad: &PadState) -> u32 {
     let lt = if pad.left_trigger > 0.5 { LT } else { 0 };
     let rt = if pad.right_trigger > 0.5 { RT } else { 0 };
-    (pad.buttons & ALL & !(LT | RT)) | lt | rt
+    (pad.buttons & CHORD_BITS & !(LT | RT)) | lt | rt
 }
 
 /// What `pass` says of a pad whose buttons were `bits`: its bits, and a
 /// trigger held back let rest (or a trigger's tap given whole).
+/// [`GUIDE`] is never given (C12: not one of the title's bits).
 fn give(pad: &mut PadState, bits: u32, pass: u32) {
-    pad.buttons = (pad.buttons & !ALL) | (pass & ALL & !(LT | RT));
+    pad.buttons = (pad.buttons & !CHORD_BITS) | (pass & ALL & !(LT | RT));
     for (bit, trigger) in [(LT, &mut pad.left_trigger), (RT, &mut pad.right_trigger)] {
         if pass & bit == 0 && bits & bit != 0 {
             *trigger = 0.0;
@@ -395,34 +424,62 @@ fn give(pad: &mut PadState, bits: u32, pass: u32) {
     }
 }
 
-/// Each host slot's phase.
+/// Each host slot's phase, and its Guide/PS button's ([`guide_hold`]).
 static PHASES: Mutex<[Phase; PADS]> = Mutex::new([Phase::Idle; PADS]);
+static GUIDE_PHASES: Mutex<[Phase; PADS]> = Mutex::new([Phase::Idle; PADS]);
+
+/// How long `chord` is held before it is made: the Guide/PS button alone at
+/// least [`GUIDE_HOLD_MS`] (a tap of PS opens nothing).
+pub fn chord_hold(chord: u32, hold: u64) -> u64 {
+    if chord == GUIDE { hold.max(GUIDE_HOLD_MS) } else { hold }
+}
+
+/// One reading of a pad's Guide/PS button for [`guide_hold`] (the chord
+/// being another): made once at [`GUIDE_HOLD_MS`], again only after it was
+/// let go.
+pub fn guide_step(phase: &mut Phase, bits: u32, now: u64, open: bool) -> bool {
+    step(phase, bits & GUIDE, now, GUIDE, GUIDE_HOLD_MS, open).fire
+}
 
 /// The host's pads at a poll, the menu `open` or not: the chord's buttons
 /// held back as [`step`] says. True if the chord was made on one of them (the
 /// menu opens or closes). While the menu records a chord, nothing is held
 /// back and none is made.
 pub(super) fn filter(pads: &mut [Option<PadState>; PADS], open: bool) -> bool {
-    let (chord, hold) = (chord(), u64::from(hold_ms()));
+    let chord = chord();
+    let hold = chord_hold(chord, u64::from(hold_ms()));
     let capturing = CAPTURING.load(Ordering::Relaxed);
+    let guide_too = guide_hold() && chord != GUIDE;
     let now = now_ms();
     let mut phases = PHASES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guide_phases = GUIDE_PHASES.lock().unwrap_or_else(|e| e.into_inner());
     let mut fired = false;
-    for (slot, phase) in pads.iter_mut().zip(phases.iter_mut()) {
+    let mut guide_down = false;
+    for ((slot, phase), guide_phase) in pads.iter_mut().zip(phases.iter_mut()).zip(guide_phases.iter_mut()) {
         let Some(pad) = slot.as_mut() else {
             *phase = Phase::Idle;
+            *guide_phase = Phase::Idle;
             continue;
         };
+        guide_down |= pad.buttons & GUIDE != 0;
         if capturing {
             // (What is held when the recording ends is held back until let go.)
             *phase = Phase::Swallow { since: now };
+            *guide_phase = Phase::Swallow { since: now };
+            pad.buttons &= !GUIDE;
             continue;
         }
         let bits = bits_of(pad);
         let out = step(phase, bits, now, chord, hold, open);
         fired |= out.fire;
+        if guide_too {
+            fired |= guide_step(guide_phase, bits, now, open);
+        } else {
+            *guide_phase = Phase::Idle;
+        }
         give(pad, bits, out.pass);
     }
+    GUIDE_DOWN.store(guide_down, Ordering::Relaxed);
     fired
 }
 
@@ -552,7 +609,7 @@ mod tests {
         assert!(PRESETS.iter().all(|&c| usable(c)));
         assert!(PRESETS.contains(&DEFAULT));
         // One button alone never (it would be the title's no more), nor four.
-        for refused in [A, B, UP, DOWN, LEFT, RIGHT, Y, MENU, RIGHT_STICK, RT, 0, A | B | X | Y, 0x1_0000, Y | 0x1_0000] {
+        for refused in [A, B, UP, DOWN, LEFT, RIGHT, Y, MENU, RIGHT_STICK, RT, 0, A | B | X | Y, Y | GUIDE, 0x2_0000] {
             assert!(!usable(refused), "{refused:#x}");
         }
         for fine in [A | UP, LT | RT, B | DOWN, Y | UP | RT, LEFT_STICK | RIGHT_STICK] {
@@ -751,5 +808,48 @@ mod tests {
         // Nothing for too long.
         let mut c = Capture::new(0);
         assert_eq!(c.step(0, CAPTURE_MOST_MS), Heard::Late);
+    }
+    /// M-C1, C12: the Guide/PS button held half a second opens the menu,
+    /// alone as a preset or besides the chord, and never reaches the title.
+    #[test]
+    fn preset_segurar_guide() {
+        assert!(PRESETS.contains(&GUIDE) && usable(GUIDE));
+        assert_eq!(parse("ps"), Some(GUIDE));
+        assert_eq!(parse(&text(GUIDE)), Some(GUIDE));
+        assert_eq!(label(GUIDE, true), "PS");
+        assert_eq!(label(GUIDE, false), "Guide");
+        // As the chord: at least half a second, whatever the hold.
+        assert_eq!(chord_hold(GUIDE, 0), GUIDE_HOLD_MS);
+        assert_eq!(chord_hold(GUIDE, 1000), 1000);
+        assert_eq!(chord_hold(VIEW | MENU, 0), 0);
+        let mut phase = Phase::Idle;
+        let mut fired_at = None;
+        let mut t = 0;
+        while t <= 800 {
+            let out = step(&mut phase, GUIDE, t, GUIDE, chord_hold(GUIDE, 300), false);
+            assert_eq!(out.pass & GUIDE, 0, "the chord's own bit is held back");
+            if out.fire {
+                assert!(fired_at.is_none(), "once a hold");
+                fired_at = Some(t);
+            }
+            t += 8;
+        }
+        assert!(fired_at.is_some_and(|at| (GUIDE_HOLD_MS..GUIDE_HOLD_MS + 8).contains(&at)), "{fired_at:?}");
+        // A tap opens nothing.
+        let mut phase = Phase::Idle;
+        assert!(!(0..=200).step_by(8).any(|t| guide_step(&mut phase, GUIDE, t, false)));
+        assert!(!guide_step(&mut phase, 0, 208, false));
+        // Besides another chord: made at the half second, once until let go.
+        let mut phase = Phase::Idle;
+        let fired: Vec<u64> = (0..=1600).step_by(8).filter(|&t| guide_step(&mut phase, GUIDE | A, t, false)).collect();
+        assert_eq!(fired.len(), 1);
+        assert!(!guide_step(&mut phase, 0, 1608, false));
+        assert!((1616..=1616 + GUIDE_HOLD_MS + 8).step_by(8).any(|t| guide_step(&mut phase, GUIDE, t, false)));
+        // Given on, the pad never has the bit.
+        let mut pad = PadState { buttons: GUIDE | A, ..Default::default() };
+        let bits = bits_of(&pad);
+        assert_eq!(bits, GUIDE | A);
+        give(&mut pad, bits, bits);
+        assert_eq!(pad.buttons, A);
     }
 }

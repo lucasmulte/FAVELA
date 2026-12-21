@@ -24,6 +24,7 @@
 
 pub mod autocenter;
 pub mod fov;
+pub mod aimvignette;
 pub mod letterbox;
 pub mod player;
 
@@ -91,6 +92,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         fov::refuse("not build 1.0.2.1");
         autocenter::refuse("not build 1.0.2.1");
         letterbox::refuse("not build 1.0.2.1");
+        aimvignette::refuse("not build 1.0.2.1");
         tracing::warn!("mechanics: the game is not build 1.0.2.1: the FOV, auto-center and cinema bars options do nothing");
         return;
     }
@@ -103,6 +105,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         fov::install(base);
         autocenter::install(base);
         letterbox::install(base);
+        aimvignette::install(base);
     }
 }
 

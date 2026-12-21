@@ -203,13 +203,18 @@ fn should_report_audio_change(last: &AtomicBool, no_output: bool, ending: bool) 
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
-    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let (engine, on) = unsafe { ((*regs).rcx as usize, (*regs).rdx & 0xFF != 0) };
+    if on {
+        larp_hle::audio_watch::title_gave_up(engine);
+    } else {
+        larp_hle::audio_watch::title_recovered();
+    }
     if !should_report_audio_change(&AUDIO_NO_OUTPUT, on, larp_hle::modules::lifecycle::title_ending()) {
         return;
     }
     if on {
         tracing::warn!(
-            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
+            "audio: the title found no audio output it could use and runs without sound until it has one (LARP_AUDIO_RECOVER; with it off, it may stay silent until the game restarts)"
         );
     } else {
         tracing::info!("audio: the title has an output again");
@@ -238,6 +243,7 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     if let Err(e) = unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
         tracing::warn!("hook: audio output mode not watched: {e}");
     }
+    larp_hle::audio_watch::install(base, &p.output);
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; a read of its code.
     let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
@@ -401,15 +407,18 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     patch_ui_pool(base, series_s, rva, pool, (w, h)) && mode
 }
 
-/// FAVELA: `LARP_UI_PLANE_4K=1` (a switch word; off by default). Read once.
+/// FAVELA: `LARP_UI_PLANE_4K=1` (a switch word; off by default). Read once, after the settings file.
 pub fn ui_plane_4k_asked() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| larp_core::switch::on("LARP_UI_PLANE_4K"))
+    // (DLSS 5 asks for it too, where it runs: the interface on a plane of its
+    // own never goes through its model, `larp_gpu` nr_final.)
+    *ASKED.get_or_init(|| larp_core::switch::on("LARP_UI_PLANE_4K") || larp_hle::nr::on_final_frame())
 }
 
 /// Why the title's 4K UI plane is not given this run (`None`: it is): a
 /// Series X run whose output the layer sets to 3840x2160, with frame
-/// generation asked at startup (the title makes its back buffers once).
+/// generation or DLSS 5 asked at startup (`fg`: the title makes its back
+/// buffers once).
 fn ui_plane_4k_refused(series_s: bool, size: Option<(u32, u32)>, fg: bool) -> Option<&'static str> {
     if series_s {
         return Some("a Series S run (its UI pool is sized for its own plane)");
@@ -417,7 +426,7 @@ fn ui_plane_4k_refused(series_s: bool, size: Option<(u32, u32)>, fg: bool) -> Op
     match size {
         None => Some("the output size is the title's saved one; set resolution = 3840x2160 (settings.ini or LARP_RESOLUTION)"),
         Some(size) if size != (3840, 2160) => Some("the output is not 3840x2160 (below 4K the plane is on already)"),
-        Some(_) if !fg => Some("frame generation is off at startup (the title sizes its back buffers once)"),
+        Some(_) if !fg => Some("frame generation and DLSS 5 are off at startup (the title sizes its back buffers once)"),
         Some(_) => None,
     }
 }
@@ -433,7 +442,7 @@ fn ui_plane_4k_refused(series_s: bool, size: Option<(u32, u32)>, fg: bool) -> Op
 /// 4K (`larp_hle::settings::ui_plane_4k`). Said under
 /// `larp_gpu::host`, and the present says whether the copy is taken.
 pub fn ui_plane_4k(base: usize, series_s: bool, size: Option<(u32, u32)>, pool_rva: usize) {
-    if let Some(why) = ui_plane_4k_refused(series_s, size, larp_hle::dlssfg::requested()) {
+    if let Some(why) = ui_plane_4k_refused(series_s, size, larp_hle::dlssfg::requested() || larp_hle::nr::on_final_frame()) {
         larp_hle::settings::ui_plane_4k(false);
         tracing::info!(target: "larp_gpu::host", "LARP_UI_PLANE_4K=1: the 4K UI plane stays off: {why}");
         return;
@@ -3035,6 +3044,40 @@ pub fn video_planes(blake3_hex: &str, base: usize) {
     }
 }
 
+/// `aud_speech_line_play_q` as it was, for the voice by AI and its probe.
+static VOZ_LINE_PLAY: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `aud_speech_line_play_q(line, params)`: what `larp_hle::voz`
+/// notes before and after it, and the function with its arguments and
+/// result as they are.
+extern "system" fn voz_line_play(line: usize, params: usize) -> u64 {
+    let nomes = larp_hle::voz::antes(line);
+    // SAFETY: the function as it was; it takes these two arguments.
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(VOZ_LINE_PLAY.load(Ordering::Acquire)) };
+    let result = original(line, params);
+    larp_hle::voz::depois(nomes, params, result as u8 != 0);
+    result
+}
+
+/// FAVELA: the voice by AI in Portuguese (`LARP_VOZ_IA=1`) and its probe
+/// (`LARP_VOZ_SONDA=1`), both off: detours the title's play of a spoken line
+/// (`larp_hle::voz`). Call before the title runs.
+pub fn voz(blake3_hex: &str, base: usize) {
+    if !larp_hle::voz::ligada() {
+        return;
+    }
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.speech).map(|s| s.line_play) else {
+        tracing::warn!(target: "larp_gpu::host", "voz: sem gancho das falas para esta versao do jogo: falas em ingles");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, voz_line_play as *const () as usize, &VOZ_LINE_PLAY) } {
+        Ok(()) => larp_hle::voz::comeca(blake3_hex),
+        Err(e) => tracing::warn!(target: "larp_gpu::host", "voz: gancho em title+{:#x} nao posto: {e}: falas em ingles", f.rva),
+    }
+}
+
 /// TEMPORARY (phone audio): `aud_speech_line_play_q` and the two speech
 /// prepares as they were.
 #[cfg(feature = "diagnostics")]
@@ -3148,6 +3191,10 @@ pub fn speech(blake3_hex: &str, base: usize) {
         ("aud_speech_prepare_with_dsp_q", s.prepare_with_dsp, speech_prepare_with_dsp as *const () as usize, &PREPARE_WITH_DSP),
     ];
     for (name, f, hook, original) in hooks {
+        // (The voice's own hook is there already, `voz`.)
+        if f.rva == s.line_play.rva && larp_hle::voz::ligada() {
+            continue;
+        }
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {

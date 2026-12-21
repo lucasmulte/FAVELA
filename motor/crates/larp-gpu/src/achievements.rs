@@ -23,28 +23,54 @@
 //!   temporary file beside it and renamed over it, by one writer, only when
 //!   it changed. Each entry may carry `progresso` (0 to 100), which the
 //!   launcher's reader ignores until it shows it.
-//! - The engine's own counters in `favela-motor-conquistas.json` beside it.
+//!   An unlocked one says whether its notice was shown here (`avisada`): the
+//!   launcher tells the others once the game is closed.
+//! - The engine's own counters in `favela-motor-conquistas.json` beside it
+//!   ([`keep`]), and the launcher's history there (`historico.json`), read
+//!   only: what it unlocked itself or brought back from a cloud copy.
+//! - A loaded save ([`Coming`], 20/12). Once in the world the title reports
+//!   again, one a second, every achievement that save has. Those not known
+//!   here (a save from another engine, a new PC) are written at once with
+//!   `importada`, and told by one notice at the end, not by one each. The
+//!   time they were unlocked is not in the save: `desbloqueadaEm` is when
+//!   they came in, and a real time known later takes its place.
 //! - Names. No official name, icon or text is part of the engine: an
 //!   achievement with none is "Conquista #N" (its id). A local file the
 //!   launcher may fill from the player's own account
 //!   (`LARP_ACHIEVEMENT_NAMES`, id to title and description) is read if
-//!   there.
+//!   there; beside it the points (`pontos.json`) and the pictures
+//!   (`icones/<id>.png`) the notice shows.
+//! - Examples. `FAVELA_ACHIEVEMENT_NOTICE_TEST=3,favela.uma-hora` shows those
+//!   notices when the game starts, marked as examples; with the game open,
+//!   writing the ids to `aviso-teste.txt` beside the contract's file does it
+//!   at once. Nothing is unlocked or written.
 //!
 //! All of it runs on a thread of its own: the title's threads only copy the
-//! request (at most 64 KB) and send it.
+//! request (at most 1 MB) and send it.
 
 pub mod json;
+mod keep;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use json::{Value, quote};
+use keep::{Keeper, Mark, write_atomically};
 
-/// The most of a request's body or of a game event copied.
+use crate::menu::toast::Notice;
+
+/// The most of a game event copied.
 pub const MOST_COPIED: usize = 64 << 10;
+/// The most of a request's body copied: cut, none of its achievements would
+/// count (it was 64 KB; every achievement at once is about 8 KB).
+pub const MOST_REQUEST: usize = 1 << 20;
+/// Examples shown at most at once.
+const MOST_EXAMPLES: usize = 10;
 /// Distinct contents logged at most; past it they are only counted.
 const MOST_LOGGED: usize = 4096;
 /// The launcher reads at most 500 entries.
@@ -62,8 +88,20 @@ pub const FILE_VARIABLE: &str = "FAVELA_ACHIEVEMENTS_FILE";
 pub const NAMES_VARIABLE: &str = "LARP_ACHIEVEMENT_NAMES";
 /// The engine's counters, beside the contract's file.
 const ENGINE_FILE: &str = "favela-motor-conquistas.json";
+/// The launcher's history, beside it too.
+const HISTORY_FILE: &str = "historico.json";
+/// The title's points (id to number) and the folder of its pictures, beside
+/// the names file.
+const POINTS_FILE: &str = "pontos.json";
+const PICTURES_FOLDER: &str = "icones";
+/// The examples' variable and file (see the module's text).
+pub const EXAMPLE_VARIABLE: &str = "FAVELA_ACHIEVEMENT_NOTICE_TEST";
+const EXAMPLE_FILE: &str = "aviso-teste.txt";
 /// The prefix of the title's achievements in the contract.
 const GAME: &str = "jogo.";
+/// The prefix of a notice's id that tells what a save brought: not an
+/// achievement's, never in the contract.
+const FROM_SAVE: &str = "importadas:";
 
 /// FAVELA's achievements: id, the i18n key's stem, the launcher's category.
 pub(crate) const FAVELA: [(&str, &str, &str); 11] = [
@@ -135,6 +173,64 @@ pub(crate) struct Game {
     pub(crate) percent: u8,
     /// When it was first reported done (UTC, RFC 3339).
     pub(crate) unlocked: Option<String>,
+    /// It came with a save: `unlocked` is when it came in, not when it was
+    /// earned.
+    pub(crate) imported: bool,
+}
+
+impl Game {
+    /// `self` and `other`, the same achievement known by two: the further; a
+    /// time it was earned before one it came in, then the first.
+    fn and(&self, other: &Game) -> Game {
+        let (unlocked, imported) = match (&self.unlocked, &other.unlocked) {
+            (Some(a), Some(b)) => {
+                let of = if (other.imported, b) < (self.imported, a) { other } else { self };
+                (of.unlocked.clone(), of.imported)
+            }
+            (Some(a), None) => (Some(a.clone()), self.imported),
+            (None, b) => (b.clone(), b.is_some() && other.imported),
+        };
+        Game { percent: self.percent.max(other.percent), unlocked, imported }
+    }
+}
+
+/// An unlocked one of the launcher's history.
+#[derive(Clone, Debug, PartialEq)]
+struct Known {
+    /// The contract's id.
+    id: String,
+    when: String,
+    imported: bool,
+}
+
+/// Whether `when`, as the history writes it, is surely before `ours` (RFC
+/// 3339, `Z`): only one in UTC is compared.
+fn before(when: &str, ours: &str) -> bool {
+    let utc = when.ends_with('Z') || when.ends_with("+00:00");
+    utc && when.get(..19).zip(ours.get(..19)).is_some_and(|(a, b)| a < b)
+}
+
+/// From a save being read to the title telling how far that save is.
+const READ_TO_TOLD: Duration = Duration::from_secs(120);
+/// From that to its first achievement: 8 to 37 s in 218 runs' logs.
+const TOLD_TO_FIRST: Duration = Duration::from_secs(90);
+/// From one to the next: 14.2 s at most in those logs. Longer, it is over.
+const BETWEEN_TWO: Duration = Duration::from_secs(20);
+/// The event by which the title tells how far the loaded save is.
+const HOW_FAR: &[u8] = b"HERO_STAT_1 ";
+
+/// The achievements a loaded save brings, from when the title tells how far
+/// it is until no more come.
+#[derive(Debug)]
+struct Coming {
+    /// Over when nothing came until then.
+    until: Instant,
+    /// Reported not done yet in this: done later in it, it was earned now.
+    partial: BTreeSet<String>,
+    /// One that was already known came too: this save is not new here.
+    known: bool,
+    /// Those that came done and were not known.
+    new: Vec<String>,
 }
 
 /// What a second of play saw.
@@ -158,6 +254,8 @@ pub(crate) struct State {
     /// The local dates played on (YYYY-MM-DD).
     pub(crate) days: BTreeSet<String>,
     pub(crate) saves: u64,
+    /// The contract's ids of those unlocked whose notice was shown.
+    pub(crate) told: BTreeSet<String>,
     /// Seconds of 30 frames or more running (not kept).
     pub(crate) streak: u64,
 }
@@ -185,6 +283,52 @@ impl State {
             self.favela.insert(known.to_owned(), now.to_owned());
             new.push(known);
         }
+    }
+
+    /// Takes in what `kept` has (the same achievements, kept by another run):
+    /// of each the further, unlocked when it was first. The seconds and the
+    /// saves are the caller's.
+    fn take_in(&mut self, kept: &State) {
+        for (id, k) in &kept.game {
+            let entry = self.game.entry(id.clone()).or_default();
+            *entry = entry.and(k);
+        }
+        for (id, when) in &kept.favela {
+            let entry = self.favela.entry(id.clone()).or_insert_with(|| when.clone());
+            if when < entry {
+                entry.clone_from(when);
+            }
+        }
+        self.days.extend(kept.days.iter().cloned());
+        self.told.extend(kept.told.iter().cloned());
+    }
+
+    /// Takes in one the launcher's history has unlocked; `told`: with nothing
+    /// to show. Whether it was not known (or its real time was not: one that
+    /// came with a save takes an earlier time from there).
+    fn adopt(&mut self, Known { id, when, imported }: &Known, told: bool) -> bool {
+        let imported = *imported;
+        let new = match id.strip_prefix(GAME) {
+            Some(raw) if !raw.is_empty() && raw.len() <= 100 => {
+                let entry = self.game.entry(raw.to_owned()).or_default();
+                let new = match &entry.unlocked {
+                    None => true,
+                    Some(ours) => entry.imported && !imported && before(when, ours),
+                };
+                if new {
+                    *entry = Game { percent: 100, unlocked: Some(when.clone()), imported };
+                }
+                new
+            }
+            _ => FAVELA.iter().any(|f| f.0 == id) && !self.favela.contains_key(id) && {
+                self.favela.insert(id.clone(), when.clone());
+                true
+            },
+        };
+        if new && told {
+            self.told.insert(id.to_owned());
+        }
+        new
     }
 
     /// Takes one second in, on `today` at `now`: FAVELA's achievements it
@@ -243,32 +387,34 @@ impl State {
             .iter()
             .map(|(id, g)| {
                 let when = g.unlocked.as_deref().map_or("null".to_owned(), quote);
-                format!("{}: {{\"progresso\": {}, \"desbloqueadaEm\": {when}}}", quote(id), g.percent)
+                let imported = if g.imported { ", \"importada\": true" } else { "" };
+                format!("{}: {{\"progresso\": {}, \"desbloqueadaEm\": {when}{imported}}}", quote(id), g.percent)
             })
             .collect();
         let favela: Vec<String> = self.favela.iter().map(|(id, when)| format!("{}: {}", quote(id), quote(when))).collect();
         let days: Vec<String> = self.days.iter().map(|d| quote(d)).collect();
+        let told: Vec<String> = self.told.iter().map(|id| quote(id)).collect();
         format!(
-            "{{\"versao\": 1, \"jogo\": {{{}}}, \"favela\": {{{}}}, \"segundos\": {}, \"dias\": [{}], \"saves\": {}}}\n",
+            "{{\"versao\": 1, \"jogo\": {{{}}}, \"favela\": {{{}}}, \"segundos\": {}, \"dias\": [{}], \"saves\": {}, \"avisadas\": [{}]}}\n",
             game.join(", "),
             favela.join(", "),
             self.seconds,
             days.join(", "),
-            self.saves
+            self.saves,
+            told.join(", ")
         )
     }
 
-    /// The engine's file read back; the default if it is not one.
-    pub(crate) fn from_engine(text: &str) -> State {
-        let Some(v) = json::parse(text).filter(|v| v.get("versao").and_then(Value::as_f64) == Some(1.0)) else {
-            return State::default();
-        };
+    /// The engine's file read back; none if it is not one.
+    pub(crate) fn from_engine(text: &str) -> Option<State> {
+        let v = json::parse(text).filter(|v| v.get("versao").and_then(Value::as_f64) == Some(1.0))?;
         let mut s = State::default();
         if let Some(Value::Obj(game)) = v.get("jogo") {
             for (id, g) in game {
                 let percent = g.get("progresso").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0) as u8;
                 let unlocked = g.get("desbloqueadaEm").and_then(Value::as_str).map(str::to_owned);
-                s.game.insert(id.clone(), Game { percent, unlocked });
+                let imported = unlocked.is_some() && g.get("importada").and_then(Value::as_bool) == Some(true);
+                s.game.insert(id.clone(), Game { percent, unlocked, imported });
             }
         }
         if let Some(Value::Obj(favela)) = v.get("favela") {
@@ -283,7 +429,15 @@ impl State {
             s.days = days.iter().filter_map(Value::as_str).map(str::to_owned).collect();
         }
         s.saves = v.get("saves").and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as u64;
-        s
+        s.told = match v.get("avisadas") {
+            Some(Value::Arr(ids)) => ids.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            // A file from before the list: all in it were told.
+            _ => {
+                let game = s.game.iter().filter(|(_, g)| g.unlocked.is_some()).map(|(id, _)| format!("{GAME}{id}"));
+                game.chain(s.favela.keys().cloned()).collect()
+            }
+        };
+        Some(s)
     }
 
     /// The launcher's file: FAVELA's achievements, then the title's seen or
@@ -294,7 +448,7 @@ impl State {
             let title = text(&format!("achievement.{stem}.title"));
             let about = text(&format!("achievement.{stem}.about"));
             let when = self.favela.get(id).map(String::as_str);
-            entries.push(entry(id, Some(title.as_str()), Some(about.as_str()), Some(category), false, when, None));
+            entries.push(entry(id, Some(title.as_str()), Some(about.as_str()), Some(category), false, when, None, self.told.contains(id), false));
         }
         let mut ids: BTreeSet<&str> = self.game.keys().map(String::as_str).collect();
         ids.extend(names.0.keys().map(String::as_str));
@@ -312,7 +466,10 @@ impl State {
             // A secret one not unlocked shows no name.
             let (title, about) = if secret && when.is_none() { (None, None) } else { (Some(title), about) };
             let percent = game.map(|g| g.percent);
-            entries.push(entry(&format!("{GAME}{raw}"), title.as_deref(), about.as_deref(), None, secret, when, percent));
+            let id = format!("{GAME}{raw}");
+            let told = self.told.contains(&id);
+            let imported = game.is_some_and(|g| g.imported);
+            entries.push(entry(&id, title.as_deref(), about.as_deref(), None, secret, when, percent, told, imported));
         }
         format!("{{\n  \"versao\": 1,\n  \"conquistas\": [\n    {}\n  ]\n}}\n", entries.join(",\n    "))
     }
@@ -337,6 +494,7 @@ fn cut(text: &str, most: usize) -> String {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn entry(
     id: &str,
     title: Option<&str>,
@@ -345,6 +503,8 @@ fn entry(
     secret: bool,
     when: Option<&str>,
     percent: Option<u8>,
+    told: bool,
+    imported: bool,
 ) -> String {
     let opt = |s: Option<String>| s.map_or("null".to_owned(), |s| quote(&s));
     let mut out = format!(
@@ -360,6 +520,12 @@ fn entry(
     if let Some(percent) = percent {
         out.push_str(&format!(", \"progresso\": {percent}"));
     }
+    if when.is_some() {
+        out.push_str(&format!(", \"avisada\": {told}"));
+        if imported {
+            out.push_str(", \"importada\": true");
+        }
+    }
     out.push('}');
     out
 }
@@ -370,6 +536,19 @@ pub(crate) struct Name {
     pub(crate) title: Option<String>,
     pub(crate) about: Option<String>,
     pub(crate) secret: bool,
+    /// The official points, from the file beside.
+    pub(crate) points: Option<u32>,
+}
+
+/// The unlocked of the launcher's history.
+fn unlocked_in(text: &str) -> Vec<Known> {
+    let v = json::parse(text);
+    let Some(Value::Arr(items)) = v.as_ref().and_then(|v| v.get("conquistas")) else { return Vec::new() };
+    let one = |item: &Value| {
+        let imported = item.get("importada").and_then(Value::as_bool) == Some(true);
+        Some(Known { id: item.get("id")?.as_text()?, when: item.get("desbloqueadaEm")?.as_str()?.to_owned(), imported })
+    };
+    items.iter().filter_map(one).filter(|k| k.id.len() <= 128).collect()
 }
 
 /// The names file: the title's raw id to its name.
@@ -386,6 +565,7 @@ impl Names {
             title: v.any(&["titulo", "title", "name"]).and_then(Value::as_str).map(str::to_owned),
             about: v.any(&["descricao", "description"]).and_then(Value::as_str).map(str::to_owned),
             secret: v.any(&["secreta", "secret"]).and_then(Value::as_bool).unwrap_or(false),
+            points: None,
         };
         let raw = |id: &str| id.strip_prefix(GAME).unwrap_or(id).trim().to_owned();
         let mut names = BTreeMap::new();
@@ -411,9 +591,14 @@ impl Names {
         Names(names)
     }
 
-    /// The title an unlocked `raw` id is told by.
-    fn title_of(&self, raw: &str, text: &dyn Fn(&str) -> String) -> String {
-        self.0.get(raw).and_then(|n| n.title.clone()).unwrap_or_else(|| format!("{} #{raw}", text("achievement.game.title")))
+    /// Takes in the points file, `{"<id>": number}`.
+    fn with_points(&mut self, text: &str) {
+        let Some(Value::Obj(members)) = json::parse(text) else { return };
+        for (id, points) in &members {
+            if let (Some(name), Some(points)) = (self.0.get_mut(id.as_str()), points.as_f64().filter(|p| (1.0..=10_000.0).contains(p))) {
+                name.points = Some(points as u32);
+            }
+        }
     }
 }
 
@@ -422,8 +607,7 @@ impl Names {
 pub enum Note {
     /// The engine's menu was opened.
     MenuOpened,
-    /// The player saved by hand (no caller yet: the saves' module is not
-    /// this change's).
+    /// The player saved by hand (the saves' module tells it).
     ManualSave,
 }
 
@@ -468,33 +652,28 @@ fn today() -> String {
     now()[..10].to_owned()
 }
 
-/// Writes `text` to a file beside `path`, then renames it over `path`.
-pub(crate) fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(name);
-    let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
 /// What the worker is sent.
 enum Msg {
     Request(Vec<u8>),
     Event(Vec<u8>),
     Note(Note),
+    /// The title read a save (`true`) or wrote one (`false`).
+    Save(bool),
     Second(Second),
+    /// The notice of this id of the contract's was shown.
+    Told(String),
+    /// Examples to show ([`EXAMPLE_VARIABLE`]).
+    Example(String),
 }
 
 static SENDER: OnceLock<Mutex<Sender<Msg>>> = OnceLock::new();
 
 /// The worker's sender, started on first use.
 fn send(msg: Msg) {
+    // FAVELA (20/12): nothing the player's benchmark does counts, and its file is never written.
+    if crate::bench::product() {
+        return;
+    }
     let sender = SENDER.get_or_init(|| {
         let (tx, rx) = channel();
         let _ = std::thread::Builder::new().name("favela-achievements".into()).spawn(move || work(rx));
@@ -504,10 +683,10 @@ fn send(msg: Msg) {
 }
 
 /// The title asked for a token for `url` with `body`: an achievements
-/// request is copied (at most [`MOST_COPIED`]) and read on the worker.
+/// request is copied (at most [`MOST_REQUEST`]) and read on the worker.
 pub fn title_request(url: &str, body: &[u8]) {
     if is_achievements(url) {
-        send(Msg::Request(body[..body.len().min(MOST_COPIED)].to_vec()));
+        send(Msg::Request(body[..body.len().min(MOST_REQUEST)].to_vec()));
     }
 }
 
@@ -530,11 +709,35 @@ pub fn note(note: Note) {
     send(Msg::Note(note));
 }
 
+/// The title read one of the player's saves: what it loads next is that save.
+pub fn save_read() {
+    send(Msg::Save(true));
+}
+
+/// The title wrote one of the player's saves: what it tells next is of the
+/// game being played.
+pub fn save_written() {
+    send(Msg::Save(false));
+}
+
+/// Whether the notice of `id` tells what a save brought.
+pub(crate) fn from_save(id: &str) -> bool {
+    id.starts_with(FROM_SAVE)
+}
+
+/// The notice of `id` (the contract's) was shown whole.
+pub(crate) fn told(id: &str) {
+    send(Msg::Told(id.to_owned()));
+}
+
 /// Starts the seconds of play, once: from when the title has its input.
 pub(crate) fn start() {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.set(()).is_err() {
         return;
+    }
+    if let Some(ids) = std::env::var(EXAMPLE_VARIABLE).ok().filter(|v| !v.trim().is_empty()) {
+        send(Msg::Example(ids));
     }
     let _ = std::thread::Builder::new().name("favela-achievements-clock".into()).spawn(|| {
         let mut frames = crate::frame::current();
@@ -545,7 +748,7 @@ pub(crate) fn start() {
             frames = now;
             let playing = made > 0 && !crate::splash::up();
             let upscaled = crate::dlss::on() || crate::dlssfg::running().is_some();
-            send(Msg::Second(Second { playing, frames: made, rt_cores: crate::rt::asked(), upscaled }));
+            send(Msg::Second(Second { playing, frames: made, rt_cores: crate::rt::tracing_on_cores(), upscaled }));
         }
     });
 }
@@ -554,108 +757,390 @@ fn text_of(key: &str) -> String {
     larp_core::i18n::text(key).to_owned()
 }
 
-/// The worker: reads, logs, keeps the state and writes the files.
+/// The worker: reads, logs, keeps the state, writes the files and has the
+/// notices shown.
 fn work(rx: Receiver<Msg>) {
-    let contract = std::env::var_os(FILE_VARIABLE).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
-    let engine = contract.as_ref().map(|c| c.with_file_name(ENGINE_FILE));
-    let names_path = std::env::var_os(NAMES_VARIABLE).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
-    let mut state = engine.as_deref().and_then(|e| std::fs::read_to_string(e).ok()).map_or_else(State::default, |t| State::from_engine(&t));
-    let mut names = Names::default();
-    let mut names_seen: Option<SystemTime> = None;
-    let mut logged: HashSet<[u8; 32]> = HashSet::new();
-    let mut unlogged = 0u64;
-    let mut told_unlogged = 0u64;
-    let mut written_contract = String::new();
-    let mut written_seconds = state.seconds;
-    tracing::info!(
-        file = contract.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-        names = names_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-        unlocked = state.favela.len() + state.game.values().filter(|g| g.unlocked.is_some()).count(),
-        "achievements: kept here ({FILE_VARIABLE}; {NAMES_VARIABLE}: names, optional)"
-    );
+    let of = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+    let mut worker = Worker::new(of(FILE_VARIABLE), of(NAMES_VARIABLE));
     while let Ok(first) = rx.recv() {
+        for notice in worker.round(std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok()))) {
+            crate::menu::toast::push(notice);
+        }
+    }
+}
+
+struct Worker {
+    /// The launcher's file.
+    contract: Option<PathBuf>,
+    keeper: Option<Keeper>,
+    names_path: Option<PathBuf>,
+    /// The launcher's history: what it unlocked itself, and what a cloud
+    /// copy brought back.
+    history_path: Option<PathBuf>,
+    example_path: Option<PathBuf>,
+    /// The folder of the pictures, beside the names.
+    pictures: Option<PathBuf>,
+    state: State,
+    names: Names,
+    /// The names file and the points' beside it, as last read.
+    names_seen: (Mark, Mark),
+    history_seen: Mark,
+    example_seen: Mark,
+    logged: HashSet<[u8; 32]>,
+    unlogged: u64,
+    told_unlogged: u64,
+    written_contract: String,
+    written_seconds: u64,
+    /// Something in the state is not yet in the engine's file.
+    dirty: bool,
+    /// When a save was last read, if nothing was written since.
+    save_read: Option<Instant>,
+    coming: Option<Coming>,
+    /// The notices that tell more than their own id: that, and the contract's
+    /// ids they tell.
+    summaries: Vec<(String, Vec<String>)>,
+    summaries_made: u32,
+}
+
+impl Worker {
+    fn new(contract: Option<PathBuf>, names_path: Option<PathBuf>) -> Worker {
+        let beside = |name: &str| contract.as_ref().map(|c| c.with_file_name(name));
+        let (keeper, state) = match beside(ENGINE_FILE).map(Keeper::open) {
+            Some((keeper, state)) => (Some(keeper), state),
+            None => (None, State::default()),
+        };
+        let example_path = beside(EXAMPLE_FILE);
+        let pictures = names_path.as_ref().map(|n| n.with_file_name(PICTURES_FOLDER)).or_else(|| beside(PICTURES_FOLDER));
+        let mut worker = Worker {
+            keeper,
+            history_path: beside(HISTORY_FILE),
+            // (One left from before is not an order to show it.)
+            example_seen: example_path.as_deref().and_then(keep::mark),
+            example_path,
+            pictures,
+            written_seconds: state.seconds,
+            state,
+            contract,
+            names_path,
+            names: Names::default(),
+            names_seen: (None, None),
+            history_seen: None,
+            logged: HashSet::new(),
+            unlogged: 0,
+            told_unlogged: 0,
+            written_contract: String::new(),
+            dirty: false,
+            save_read: None,
+            coming: None,
+            summaries: Vec::new(),
+            summaries_made: 0,
+        };
+        worker.read_names();
+        // What the launcher has and the engine did not know (another PC's, a
+        // cloud copy's, the launcher's own): known, and told already.
+        worker.dirty = worker.read_history() > 0;
+        tracing::info!(
+            file = worker.contract.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            names = worker.names_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            pictures = worker.pictures.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            unlocked = worker.state.favela.len() + worker.state.game.values().filter(|g| g.unlocked.is_some()).count(),
+            "achievements: kept here ({FILE_VARIABLE}; {NAMES_VARIABLE}: names, optional)"
+        );
+        worker
+    }
+
+    /// The names file and the points, read again when either changes (the
+    /// launcher writes the points after the names). What cannot be read now
+    /// (busy, half way) keeps the names there were and is tried again.
+    fn read_names(&mut self) {
+        let Some(path) = &self.names_path else { return };
+        let points_path = path.with_file_name(POINTS_FILE);
+        let seen = (keep::mark(path), keep::mark(&points_path));
+        if seen == self.names_seen {
+            return;
+        }
+        let text = |path: &std::path::Path| match std::fs::read_to_string(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => None,
+            read => Some(read.unwrap_or_default()),
+        };
+        let (Some(names), Some(points)) = (text(path), text(&points_path)) else { return };
+        self.names = Names::parse(&names);
+        self.names.with_points(&points);
+        self.names_seen = seen;
+        tracing::info!(named = self.names.0.len(), "achievements: names read");
+    }
+
+    /// The launcher's history, read again when it changes: how many it had
+    /// that were not known here. The launcher's own are never marked as told:
+    /// their notice is shown here if they come with the game open, else by
+    /// the launcher, which may still have it waiting.
+    fn read_history(&mut self) -> usize {
+        let Some(path) = &self.history_path else { return 0 };
+        let seen = keep::mark(path);
+        if seen == self.history_seen {
+            return 0;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { return 0 };
+        self.history_seen = seen;
+        let mut new = 0;
+        for known in unlocked_in(&text) {
+            let own = known.id == COMMUNITY_BUILD || known.id == REPORT;
+            new += usize::from(self.state.adopt(&known, !own));
+        }
+        new
+    }
+
+    /// Takes `msgs` in and writes what changed; the notices to show.
+    fn round(&mut self, msgs: impl Iterator<Item = Msg>) -> Vec<Notice> {
+        self.round_at(msgs, Instant::now())
+    }
+
+    fn round_at(&mut self, msgs: impl Iterator<Item = Msg>, at: Instant) -> Vec<Notice> {
+        // First what others wrote: a name, a picture's place or an unlock
+        // known only after the messages would come too late for them.
+        self.read_names();
+        // (What another game wrote goes to the launcher's file; the engine's
+        // has it already, and writing it back would have the two answer each
+        // other every second.)
+        let taken_in = self.keeper.as_mut().is_some_and(|k| k.refresh(&mut self.state));
         let mut unlocked: Vec<String> = Vec::new();
-        let mut changed = false;
-        for msg in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+        let waiting = |s: &State| [COMMUNITY_BUILD, REPORT].into_iter().filter(|id| s.favela.contains_key(*id) && !s.told.contains(*id)).collect::<Vec<_>>();
+        let before = waiting(&self.state);
+        self.dirty |= self.read_history() > 0;
+        unlocked.extend(waiting(&self.state).into_iter().filter(|id| !before.contains(id)).map(str::to_owned));
+        let mut examples: Vec<String> = Vec::new();
+        // (A round comes every second at least: the clock's.)
+        let mut notices: Vec<Notice> = Vec::new();
+        if self.coming.as_ref().is_some_and(|c| at > c.until) {
+            self.came(&mut unlocked, &mut notices);
+        }
+        for msg in msgs {
             match msg {
                 Msg::Request(body) => {
-                    log_once(&mut logged, &mut unlogged, &body, "achievements: the title's request (offline: the token stays refused)");
+                    self.log_once(&body, "achievements: the title's request (offline: the token stays refused)");
                     let text = String::from_utf8_lossy(&body);
+                    if body.len() >= MOST_REQUEST || json::parse(&text).is_none() {
+                        tracing::warn!(bytes = body.len(), "achievements: a request of the title's does not read: what it reports is not counted");
+                    }
                     let now = now();
                     for u in updates(&text) {
-                        let before = state.game.get(&u.id).cloned();
-                        if let Some(id) = state.apply(&u, &now) {
-                            unlocked.push(names.title_of(&id, &text_of));
-                            tracing::info!(id, at = now, "achievements: the title's unlocked");
+                        let before = self.state.game.get(&u.id).cloned();
+                        let new = self.state.apply(&u, &now);
+                        let mut with_save = false;
+                        if let Some(coming) = &mut self.coming {
+                            coming.until = at + BETWEEN_TWO;
+                            if u.percent < 100 {
+                                coming.partial.insert(u.id.clone());
+                            } else if new.is_none() {
+                                // (Not one that came in it before: said twice, it is not known.)
+                                coming.known |= !coming.new.contains(&u.id) && !coming.partial.contains(&u.id);
+                            } else if !coming.partial.contains(&u.id) {
+                                coming.new.push(u.id.clone());
+                                with_save = true;
+                            }
                         }
-                        changed |= before.as_ref() != state.game.get(&u.id);
+                        if let Some(id) = new {
+                            tracing::info!(id, at = now, with_save, "achievements: the title's unlocked");
+                            if with_save {
+                                self.state.game.entry(id).or_default().imported = true;
+                            } else {
+                                unlocked.push(format!("{GAME}{id}"));
+                            }
+                        }
+                        self.dirty |= before.as_ref() != self.state.game.get(&u.id);
                     }
                 }
                 Msg::Event(event) => {
-                    log_once(&mut logged, &mut unlogged, &event, "achievements: a game event (dropped, as before)");
+                    if event.starts_with(HOW_FAR) && self.save_read.take().is_some_and(|read| at.saturating_duration_since(read) <= READ_TO_TOLD) {
+                        self.came(&mut unlocked, &mut notices);
+                        self.coming = Some(Coming { until: at + TOLD_TO_FIRST, partial: BTreeSet::new(), known: false, new: Vec::new() });
+                        tracing::info!("achievements: a save was loaded: those it brings are told together");
+                    }
+                    self.log_once(&event, "achievements: a game event (dropped, as before)");
                 }
+                Msg::Save(read) => self.save_read = read.then_some(at),
                 Msg::Note(note) => {
-                    let new = state.note(note, &now());
-                    changed |= !new.is_empty() || note == Note::ManualSave;
-                    unlocked.extend(new.into_iter().map(|id| favela_title(id)));
+                    let new = self.state.note(note, &now());
+                    self.dirty |= !new.is_empty() || note == Note::ManualSave;
+                    unlocked.extend(new.into_iter().map(str::to_owned));
                 }
                 Msg::Second(second) => {
-                    let new = state.tick(second, &today(), &now());
-                    changed |= !new.is_empty();
-                    unlocked.extend(new.into_iter().map(|id| favela_title(id)));
+                    let new = self.state.tick(second, &today(), &now());
+                    self.dirty |= !new.is_empty();
+                    unlocked.extend(new.into_iter().map(str::to_owned));
+                }
+                Msg::Told(id) => match self.summaries.iter().position(|s| s.0 == id) {
+                    Some(i) => {
+                        self.state.told.extend(self.summaries.swap_remove(i).1);
+                        self.dirty = true;
+                    }
+                    None => self.dirty |= self.state.told.insert(id),
+                },
+                Msg::Example(ids) => examples.push(ids),
+            }
+        }
+        if let Some(path) = &self.example_path {
+            let seen = keep::mark(path);
+            if seen != self.example_seen {
+                self.example_seen = seen;
+                examples.extend(std::fs::read_to_string(path));
+            }
+        }
+        if self.unlogged > 0 && self.unlogged.is_power_of_two() && std::mem::replace(&mut self.told_unlogged, self.unlogged) != self.unlogged {
+            tracing::info!(unlogged = self.unlogged, "achievements: more distinct contents than logged");
+        }
+        self.write(taken_in);
+        notices.extend(unlocked.iter().map(|id| self.notice(id, false)));
+        for ids in examples {
+            let ids = ids.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).map(|id| id.trim_start_matches('\u{feff}')).filter(|id| !id.is_empty());
+            notices.extend(ids.take(MOST_EXAMPLES).map(|id| {
+                let id = if id.starts_with("favela.") || id.starts_with(GAME) { id.to_owned() } else { format!("{GAME}{id}") };
+                self.notice(&id, true)
+            }));
+        }
+        notices
+    }
+
+    /// The save's achievements have all come: one notice for those not known.
+    /// A single one where others were known already is no save new here but an
+    /// achievement just earned: told as any other (in `unlocked`).
+    fn came(&mut self, unlocked: &mut Vec<String>, notices: &mut Vec<Notice>) {
+        let Some(Coming { known, new, .. }) = self.coming.take() else { return };
+        // (One whose real time was found meanwhile is told all the same.)
+        let ids: Vec<String> = new.iter().map(|raw| format!("{GAME}{raw}")).filter(|id| !self.state.told.contains(id)).collect();
+        match ids.as_slice() {
+            [] => return,
+            [one] if known => {
+                if let Some(game) = one.strip_prefix(GAME).and_then(|raw| self.state.game.get_mut(raw)) {
+                    game.imported = false;
+                }
+                self.dirty = true;
+                unlocked.push(one.clone());
+                return;
+            }
+            _ => {}
+        }
+        tracing::info!(count = ids.len(), "achievements: came with the save, told by one notice");
+        self.summaries_made += 1;
+        let id = format!("{FROM_SAVE}{}", self.summaries_made);
+        notices.push(match ids.as_slice() {
+            [one] => Notice { id: id.clone(), ..self.notice(one, false) },
+            _ => Notice {
+                id: id.clone(),
+                title: larp_core::i18n::format("achievement.from_save.title", &[&ids.len()]),
+                about: text_of("achievement.from_save.about"),
+                points: None,
+                folder: None,
+                picture: String::new(),
+                example: false,
+            },
+        });
+        self.summaries.push((id, ids));
+    }
+
+    /// Writes the launcher's file and the engine's, each if it changed; what
+    /// was not written is tried again at the next round. `taken_in`: the state
+    /// has something new that the engine's file has too.
+    fn write(&mut self, taken_in: bool) {
+        let counters_due = self.state.seconds >= self.written_seconds + COUNTERS_EVERY;
+        if !(self.dirty || taken_in || counters_due || self.written_contract.is_empty()) {
+            return;
+        }
+        let (Some(contract), Some(keeper)) = (&self.contract, &mut self.keeper) else { return };
+        if self.dirty || counters_due {
+            // (First: what another game wrote is in the state after it.)
+            match keeper.save(&mut self.state) {
+                Ok(()) => (self.written_seconds, self.dirty) = (self.state.seconds, false),
+                Err(e) => {
+                    self.dirty = true;
+                    say_failed(&e, "achievements: the engine's counters not written; tried again");
                 }
             }
         }
-        // The names file, read again when it changes.
-        if let Some(path) = &names_path {
-            let seen = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-            if seen != names_seen {
-                names_seen = seen;
-                names = std::fs::read_to_string(path).map_or_else(|_| Names::default(), |t| Names::parse(&t));
-                tracing::info!(named = names.0.len(), "achievements: names read");
-            }
-        }
-        for title in &unlocked {
-            crate::menu::toast::push(title.clone());
-        }
-        if unlogged > 0 && unlogged.is_power_of_two() && std::mem::replace(&mut told_unlogged, unlogged) != unlogged {
-            tracing::info!(unlogged, "achievements: more distinct contents than logged");
-        }
-        let counters_due = state.seconds >= written_seconds + COUNTERS_EVERY;
-        if let (Some(contract), Some(engine)) = (&contract, &engine)
-            && (changed || counters_due || written_contract.is_empty())
-        {
-            let rendered = state.contract(&names, &text_of);
-            if rendered != written_contract {
-                match write_atomically(contract, &rendered) {
-                    Ok(()) => written_contract = rendered,
-                    Err(e) => tracing::warn!(error = %e, "achievements: the launcher's file not written"),
+        let rendered = self.state.contract(&self.names, &text_of);
+        if rendered != self.written_contract {
+            match write_atomically(contract, &rendered) {
+                Ok(()) => self.written_contract = rendered,
+                Err(e) => {
+                    self.dirty = true;
+                    say_failed(&e, "achievements: the launcher's file not written; tried again");
                 }
             }
-            if changed || counters_due {
-                match write_atomically(engine, &state.to_engine()) {
-                    Ok(()) => written_seconds = state.seconds,
-                    Err(e) => tracing::warn!(error = %e, "achievements: the engine's counters not written"),
-                }
+        }
+    }
+
+    /// The notice of `id` (the contract's).
+    fn notice(&self, id: &str, example: bool) -> Notice {
+        let (title, about, points, picture) = match id.strip_prefix(GAME) {
+            Some(raw) => {
+                // (An example never gives a secret one's name or picture away.)
+                let unlocked = self.state.game.get(raw).is_some_and(|g| g.unlocked.is_some());
+                let name = self.names.0.get(raw).filter(|n| !example || !n.secret || unlocked);
+                let title = name.and_then(|n| n.title.clone()).unwrap_or_else(|| format!("{} #{raw}", text_of("achievement.game.title")));
+                let hidden = example && name.is_none();
+                (title, name.and_then(|n| n.about.clone()).unwrap_or_default(), name.and_then(|n| n.points), if hidden { String::new() } else { raw.to_owned() })
             }
+            None => match FAVELA.iter().find(|f| f.0 == id) {
+                Some((_, stem, _)) => (
+                    text_of(&format!("achievement.{stem}.title")),
+                    text_of(&format!("achievement.{stem}.about")),
+                    None,
+                    id.to_owned(),
+                ),
+                None => (id.to_owned(), String::new(), None, String::new()),
+            },
+        };
+        Notice { id: id.to_owned(), title: cut(&title, MOST_TITLE), about: cut(&about, MOST_ABOUT), points, folder: self.pictures.clone(), picture, example }
+    }
+
+    /// Logs `bytes` once a run, at INFO (as text, whose account it is left
+    /// out), the first [`MOST_LOGGED`] distinct ones; past them only counted.
+    fn log_once(&mut self, bytes: &[u8], what: &str) {
+        if self.logged.len() >= MOST_LOGGED {
+            self.unlogged += 1;
+            return;
+        }
+        if self.logged.insert(*blake3::hash(bytes).as_bytes()) {
+            tracing::info!(content = %masked(&String::from_utf8_lossy(bytes)), "{what}");
         }
     }
 }
 
-/// Logs `bytes` once a run, at INFO (as text), the first [`MOST_LOGGED`]
-/// distinct ones; past them only counted.
-fn log_once(logged: &mut HashSet<[u8; 32]>, unlogged: &mut u64, bytes: &[u8], what: &str) {
-    if logged.len() >= MOST_LOGGED {
-        *unlogged += 1;
-        return;
-    }
-    if logged.insert(*blake3::hash(bytes).as_bytes()) {
-        tracing::info!(content = %String::from_utf8_lossy(bytes), "{what}");
+/// Says `e` with `what`, each once a minute at most (a disk that fails would
+/// say it every second).
+fn say_failed(e: &std::io::Error, what: &'static str) {
+    static LAST: Mutex<BTreeMap<&'static str, std::time::Instant>> = Mutex::new(BTreeMap::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.get(what).is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        last.insert(what, std::time::Instant::now());
+        tracing::warn!(error = %e, "{what}");
     }
 }
 
-fn favela_title(id: &str) -> String {
-    FAVELA.iter().find(|f| f.0 == id).map_or_else(|| id.to_owned(), |(_, stem, _)| text_of(&format!("achievement.{stem}.title")))
+/// `text` with the values of the members that say whose account it is (the
+/// title's user id, gamertag) as "***": the log may go in a report.
+fn masked(text: &str) -> String {
+    const WHOSE: [&str; 4] = ["\"userid\"", "\"xuid\"", "\"gamertag\"", "\"modernGamertag\""];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some((from, key)) =
+        WHOSE.iter().filter_map(|k| lower[at..].find(&k.to_ascii_lowercase()).map(|f| (at + f, k.len()))).min_by_key(|f| f.0)
+    {
+        let after = from + key;
+        let rest = &text[after..];
+        let value = rest.trim_start_matches([' ', '\t', '\r', '\n', ':']);
+        let begins = after + (rest.len() - value.len());
+        let size = match value.strip_prefix('"') {
+            Some(words) => words.find('"').map_or(value.len(), |end| end + 2),
+            None => value.find([',', '}', ']']).unwrap_or(value.len()),
+        };
+        out.push_str(&text[at..begins]);
+        out.push_str("\"***\"");
+        at = begins + size;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 #[cfg(test)]
@@ -684,7 +1169,7 @@ mod tests {
     fn a_hundred_unlocks_once_and_keeps_the_first_time() {
         let mut s = State::default();
         assert_eq!(s.apply(&Update { id: "1".into(), percent: 40 }, NOW), None);
-        assert_eq!(s.game["1"], Game { percent: 40, unlocked: None });
+        assert_eq!(s.game["1"], Game { percent: 40, ..Game::default() });
         // Progress never goes back.
         assert_eq!(s.apply(&Update { id: "1".into(), percent: 10 }, NOW), None);
         assert_eq!(s.game["1"].percent, 40);
@@ -693,7 +1178,7 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(s.apply(&Update { id: "1".into(), percent: 100 }, LATER), None);
         }
-        assert_eq!(s.game["1"], Game { percent: 100, unlocked: Some(NOW.into()) });
+        assert_eq!(s.game["1"], Game { percent: 100, unlocked: Some(NOW.into()), imported: false });
     }
 
     fn second(frames: u64) -> Second {
@@ -751,10 +1236,10 @@ mod tests {
         s.apply(&Update { id: "x\"y".into(), percent: 20 }, NOW);
         s.tick(second(60), "2026-12-09", NOW);
         s.note(Note::ManualSave, NOW);
-        let back = State::from_engine(&s.to_engine());
+        let back = State::from_engine(&s.to_engine()).unwrap();
         assert_eq!(back, State { streak: 0, ..s });
-        assert_eq!(State::from_engine("{\"versao\": 2}"), State::default());
-        assert_eq!(State::from_engine("lixo"), State::default());
+        assert_eq!(State::from_engine("{\"versao\": 2}"), None);
+        assert_eq!(State::from_engine("lixo"), None);
     }
 
     #[test]
@@ -799,10 +1284,10 @@ mod tests {
     #[test]
     fn the_names_file_takes_both_shapes() {
         let a = Names::parse(r#"{"jogo.5": {"title": "Five", "description": "d"}, "favela.menu-do-motor": {"titulo": "x"}}"#);
-        assert_eq!(a.0.get("5"), Some(&Name { title: Some("Five".into()), about: Some("d".into()), secret: false }));
+        assert_eq!(a.0.get("5"), Some(&Name { title: Some("Five".into()), about: Some("d".into()), secret: false, points: None }));
         assert_eq!(a.0.len(), 1, "FAVELA's own are not renamed");
         let b = Names::parse(r#"{"versao": 1, "conquistas": [{"id": 9, "titulo": "Nove", "secreta": true}]}"#);
-        assert_eq!(b.0.get("9"), Some(&Name { title: Some("Nove".into()), about: None, secret: true }));
+        assert_eq!(b.0.get("9"), Some(&Name { title: Some("Nove".into()), about: None, secret: true, points: None }));
         assert_eq!(Names::parse("lixo"), Names::default());
     }
 
@@ -822,5 +1307,378 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "dois");
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "no temporary file left");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder of its own, empty.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("favela-conquistas-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(id: &str, percent: u32) -> Msg {
+        Msg::Request(format!(r#"{{"userId":"2533","achievements":[{{"id":"{id}","percentComplete":{percent}}}]}}"#).into_bytes())
+    }
+
+    fn worker(dir: &Path) -> Worker {
+        Worker::new(Some(dir.join("estado-jogo.json")), Some(dir.join("nomes.json")))
+    }
+
+    fn kept(dir: &Path) -> State {
+        State::from_engine(&std::fs::read_to_string(dir.join(ENGINE_FILE)).unwrap()).unwrap()
+    }
+
+    /// The cause of the picture missing in the game: the notice was a title
+    /// alone. It has the id, the picture's place, what it was for and the
+    /// points; and the very first message has its name (the names used to be
+    /// read after it).
+    #[test]
+    fn o_aviso_leva_a_arte_e_o_nome_desde_a_primeira_mensagem() {
+        let dir = folder("aviso");
+        std::fs::write(dir.join("nomes.json"), r#"{"3": {"titulo": "Nome três", "descricao": "Fez três.", "secreta": true}}"#).unwrap();
+        std::fs::write(dir.join(POINTS_FILE), r#"{"3": 20, "4": 5}"#).unwrap();
+        let mut w = worker(&dir);
+        let got = w.round(vec![request("3", 100), Msg::Note(Note::MenuOpened)].into_iter());
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].id.as_str(), got[0].title.as_str(), got[0].about.as_str()), ("jogo.3", "Nome três", "Fez três."));
+        assert_eq!((got[0].points, got[0].picture.as_str(), got[0].example), (Some(20), "3", false));
+        assert_eq!(got[0].folder.as_deref(), Some(dir.join(PICTURES_FOLDER).as_path()));
+        assert_eq!((got[1].id.as_str(), got[1].picture.as_str()), (MENU, MENU));
+        // Told once, and told again by nobody: the same, later and in another run.
+        assert!(w.round(vec![request("3", 100)].into_iter()).is_empty());
+        assert!(worker(&dir).round(vec![request("3", 100)].into_iter()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The launcher knows which were told in the game.
+    #[test]
+    fn o_lancador_sabe_o_que_ja_foi_avisado() {
+        let dir = folder("avisada");
+        let mut w = worker(&dir);
+        w.round(vec![request("3", 100)].into_iter());
+        let told = || {
+            let v = json::parse(&std::fs::read_to_string(dir.join("estado-jogo.json")).unwrap()).unwrap();
+            let Some(Value::Arr(items)) = v.get("conquistas") else { panic!() };
+            items.iter().find(|i| i.get("id").and_then(Value::as_str) == Some("jogo.3")).unwrap().get("avisada").and_then(Value::as_bool)
+        };
+        assert_eq!(told(), Some(false));
+        w.round(vec![Msg::Told("jogo.3".into())].into_iter());
+        assert_eq!(told(), Some(true));
+        drop(w);
+        assert!(kept(&dir).told.contains("jogo.3"));
+        // A file of before has no such list: all in it were told.
+        let old = State::from_engine(r#"{"versao": 1, "jogo": {"7": {"progresso": 100, "desbloqueadaEm": "x"}}, "favela": {"favela.uma-hora": "y"}}"#).unwrap();
+        assert!(old.told.contains("jogo.7") && old.told.contains(ONE_HOUR));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The examples: no unlock, nothing written, a secret one not given away.
+    #[test]
+    fn o_exemplo_nao_desbloqueia_nem_grava() {
+        let dir = folder("exemplo");
+        std::fs::write(dir.join("nomes.json"), r#"{"3": {"titulo": "Três"}, "9": {"titulo": "Segredo", "secreta": true}}"#).unwrap();
+        let mut w = worker(&dir);
+        w.round(std::iter::empty());
+        let files = || {
+            let mut all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
+            all.sort();
+            all
+        };
+        let (before, state) = (files(), w.state.clone());
+        let got = w.round(vec![Msg::Example("3, favela.uma-hora 9;999".into())].into_iter());
+        let seen: Vec<_> = got.iter().map(|n| (n.id.as_str(), n.picture.as_str(), n.example)).collect();
+        assert_eq!(seen, vec![("jogo.3", "3", true), (ONE_HOUR, ONE_HOUR, true), ("jogo.9", "", true), ("jogo.999", "", true)]);
+        assert!(!got[2].title.contains("Segredo"));
+        assert_eq!((files(), &w.state), (before, &state));
+        // The file beside, while the game is open; one left from before, no.
+        std::fs::write(dir.join(EXAMPLE_FILE), "3").unwrap();
+        assert_eq!(w.round(std::iter::empty()).len(), 1);
+        assert!(w.round(std::iter::empty()).is_empty(), "once");
+        assert!(worker(&dir).round(std::iter::empty()).is_empty());
+        assert_eq!(w.state, state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged file is put aside and the copy of before it used; without
+    /// either, what is there is never written over as if it were nothing.
+    #[test]
+    fn arquivo_estragado_nao_apaga_o_progresso() {
+        let dir = folder("estragado");
+        let mut w = worker(&dir);
+        w.round(vec![request("3", 100)].into_iter());
+        w.round(vec![request("4", 60)].into_iter());
+        drop(w);
+        std::fs::write(dir.join(ENGINE_FILE), "{\"versao\": 1, \"jogo").unwrap();
+        let mut w = worker(&dir);
+        assert!(w.state.game["3"].unlocked.is_some(), "from the copy");
+        assert!(w.round(vec![request("3", 100)].into_iter()).is_empty(), "not told again");
+        w.round(vec![request("5", 10)].into_iter());
+        assert!(kept(&dir).game["3"].unlocked.is_some());
+        let aside = std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains(".corrompido-")).count();
+        assert_eq!(aside, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that cannot be read now (locked by another program) is not
+    /// written over: once it can, both are in it.
+    #[cfg(windows)]
+    #[test]
+    fn arquivo_preso_nao_e_gravado_por_cima() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("preso");
+        let mut w = worker(&dir);
+        w.round(vec![request("3", 100)].into_iter());
+        drop(w);
+        let held = std::fs::File::options().read(true).share_mode(0).open(dir.join(ENGINE_FILE)).unwrap();
+        let mut w = worker(&dir);
+        assert!(w.state.game.is_empty());
+        w.round(vec![request("8", 100)].into_iter());
+        assert!(w.dirty, "to be tried again");
+        drop(held);
+        w.round(std::iter::empty());
+        assert!(!w.dirty);
+        let s = kept(&dir);
+        assert!(s.game["3"].unlocked.is_some() && s.game["8"].unlocked.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two games at once: what each unlocked, its hours and its saves are all
+    /// in the file (the last to write used to win).
+    #[test]
+    fn dois_jogos_ao_mesmo_tempo_somam() {
+        let dir = folder("dois");
+        let (mut a, mut b) = (worker(&dir), worker(&dir));
+        let play = |n: usize| (0..n).map(|_| Msg::Second(second(60))).collect::<Vec<_>>();
+        a.round(play(100).into_iter().chain([request("3", 100), Msg::Note(Note::ManualSave)]));
+        b.round(play(70).into_iter().chain([request("4", 100), Msg::Note(Note::ManualSave)]));
+        // What the other unlocked is not told again here.
+        assert!(a.round(vec![request("4", 100)].into_iter()).is_empty());
+        a.round(play(30).into_iter().chain([Msg::Note(Note::ManualSave)]));
+        let s = kept(&dir);
+        assert!(s.game["3"].unlocked.is_some() && s.game["4"].unlocked.is_some());
+        assert_eq!((s.seconds, s.saves), (200, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The launcher's history: what it had at the start is known and quiet
+    /// (a new PC with a cloud copy); one of the launcher's own unlocked with
+    /// the game open is told here, once.
+    #[test]
+    fn o_historico_do_lancador_e_conhecido() {
+        let dir = folder("historico");
+        let history = |items: &str| std::fs::write(dir.join(HISTORY_FILE), format!(r#"{{"versao":1,"conquistas":[{items}]}}"#)).unwrap();
+        let three = r#"{"id":"jogo.3","titulo":"x","desbloqueadaEm":"2026-12-01T10:00:00+00:00"},{"id":"jogo.4","desbloqueadaEm":null}"#;
+        history(three);
+        let mut w = worker(&dir);
+        assert!(w.round(vec![request("3", 100), request("4", 100)].into_iter()).iter().map(|n| n.id.as_str()).eq(["jogo.4"]));
+        history(&format!(r#"{three},{{"id":"{REPORT}","desbloqueadaEm":"2026-12-20T10:00:00+00:00"}},{{"id":"jogo.5","desbloqueadaEm":"2026-12-20T10:00:00Z"}}"#));
+        assert!(w.round(std::iter::empty()).iter().map(|n| n.id.as_str()).eq([REPORT]));
+        assert!(w.round(std::iter::empty()).is_empty());
+        let s = kept(&dir);
+        assert!(s.told.contains("jogo.5") && !s.told.contains(REPORT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One of the launcher's own unlocked just before the game started, its
+    /// notice still waiting in the launcher: known and quiet here, and never
+    /// marked as shown (the launcher would drop it and nobody would tell it).
+    #[test]
+    fn a_do_lancador_de_antes_do_jogo_fica_para_ele_avisar() {
+        let dir = folder("antes-do-jogo");
+        std::fs::write(dir.join(HISTORY_FILE), format!(r#"{{"versao":1,"conquistas":[{{"id":"{REPORT}","desbloqueadaEm":"2026-12-20T10:00:00Z"}}]}}"#)).unwrap();
+        let mut w = worker(&dir);
+        assert!(w.round(std::iter::empty()).is_empty());
+        assert!(!kept(&dir).told.contains(REPORT));
+        let contract = std::fs::read_to_string(dir.join("estado-jogo.json")).unwrap();
+        let line = contract.lines().find(|l| l.contains(REPORT)).unwrap();
+        assert!(line.contains("\"avisada\": false"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save loaded at `at`: the title read it and told how far it is.
+    fn loads(w: &mut Worker, at: Instant) -> Vec<Notice> {
+        w.round_at(vec![Msg::Save(true), Msg::Event(b"HERO_STAT_1 dimensions={} measurements={\"CompletionPercent\":34.65}".to_vec())].into_iter(), at)
+    }
+
+    fn said(dir: &Path, id: &str, member: &str) -> Option<bool> {
+        let v = json::parse(&std::fs::read_to_string(dir.join("estado-jogo.json")).unwrap()).unwrap();
+        let Some(Value::Arr(items)) = v.get("conquistas") else { panic!() };
+        items.iter().find(|i| i.get("id").and_then(Value::as_str) == Some(id)).unwrap().get(member).and_then(Value::as_bool)
+    }
+
+    /// A save of another engine's: its 20 done and 12 going come one a second,
+    /// with one wait of 14 s: all in the file at once, one notice at the end.
+    #[test]
+    fn as_do_save_importado_dao_um_aviso_so() {
+        let dir = folder("importadas");
+        let mut w = worker(&dir);
+        let start = Instant::now();
+        let after = |s: u64| start + Duration::from_secs(s);
+        assert!(loads(&mut w, start).is_empty());
+        let mut at = 37;
+        for id in 1..=32 {
+            let percent = if id <= 20 { 100 } else { 30 };
+            assert!(w.round_at(vec![request(&id.to_string(), percent), Msg::Second(Second::default())].into_iter(), after(at)).is_empty(), "{id}");
+            if id <= 20 {
+                assert_eq!((said(&dir, &format!("jogo.{id}"), "importada"), said(&dir, &format!("jogo.{id}"), "avisada")), (Some(true), Some(false)), "written at once");
+            }
+            at += if id == 10 { 14 } else { 1 };
+        }
+        assert!(w.round_at(std::iter::empty(), after(at + 18)).is_empty());
+        let got = w.round_at(std::iter::empty(), after(at + 20));
+        assert_eq!(got.len(), 1);
+        assert!(from_save(&got[0].id) && got[0].title.contains("20") && !got[0].example, "{:?}", got[0]);
+        assert_eq!(kept(&dir).game.values().filter(|g| g.imported && g.unlocked.is_some()).count(), 20);
+        // Shown: all of them told, and nothing that is no achievement kept.
+        w.round_at(vec![Msg::Told(got[0].id.clone())].into_iter(), after(at + 30));
+        let s = kept(&dir);
+        assert_eq!(s.told.len(), 20);
+        assert!(s.told.contains("jogo.20") && s.told.iter().all(|id| !from_save(id)));
+        // One earned afterwards: at once, by itself.
+        let got = w.round_at(vec![request("40", 100)].into_iter(), after(at + 40));
+        assert_eq!(got.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["jogo.40"]);
+        assert_eq!(said(&dir, "jogo.40", "importada"), None);
+        // The next run, the same save: nothing to say.
+        drop(w);
+        let mut w = worker(&dir);
+        loads(&mut w, start);
+        assert!((1..=20).all(|id| w.round_at(vec![request(&id.to_string(), 100)].into_iter(), after(10)).is_empty()));
+        assert!(w.round_at(std::iter::empty(), after(60)).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The game closed before the notice: they are in the file, not told, for
+    /// the launcher.
+    #[test]
+    fn fechar_no_meio_nao_perde_nenhuma() {
+        let dir = folder("importadas-meio");
+        let mut w = worker(&dir);
+        let start = Instant::now();
+        loads(&mut w, start);
+        w.round_at(vec![request("1", 100), request("2", 100)].into_iter(), start);
+        drop(w);
+        let s = kept(&dir);
+        assert!(["1", "2"].iter().all(|id| s.game[*id].imported && s.game[*id].unlocked.is_some()) && s.told.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is earned is told at once and is no import: in a new game, after
+    /// a save of one's own, done while its going was just told, too late.
+    #[test]
+    fn a_ganha_jogando_continua_avisando_sozinha() {
+        let dir = folder("ganhas");
+        let mut w = worker(&dir);
+        let start = Instant::now();
+        let after = |s: u64| start + Duration::from_secs(s);
+        let far = || Msg::Event(b"HERO_STAT_1 dimensions={}".to_vec());
+        let ids = |got: Vec<Notice>| got.into_iter().map(|n| n.id).collect::<Vec<_>>();
+        // A new game: no save read.
+        assert_eq!(ids(w.round_at(vec![far(), request("1", 100)].into_iter(), start)), ["jogo.1"]);
+        // The game saved by itself after it read: what it tells is of now.
+        assert_eq!(ids(w.round_at(vec![Msg::Save(true), Msg::Save(false), far(), request("2", 100)].into_iter(), start)), ["jogo.2"]);
+        // A save loaded; one in it at 60 %, then done.
+        loads(&mut w, start);
+        assert_eq!(ids(w.round_at(vec![request("3", 60), request("3", 100)].into_iter(), after(10))), ["jogo.3"]);
+        // Nothing within the time: over.
+        loads(&mut w, after(100));
+        assert_eq!(ids(w.round_at(vec![request("4", 100)].into_iter(), after(191))), ["jogo.4"]);
+        // One's own save, all known but one: that was earned now.
+        loads(&mut w, after(200));
+        assert!(w.round_at(vec![request("1", 100), request("2", 100), request("5", 100)].into_iter(), after(210)).is_empty());
+        assert_eq!(ids(w.round_at(std::iter::empty(), after(231))), ["jogo.5"]);
+        assert!(w.state.game.values().all(|g| !g.imported));
+        assert_eq!(said(&dir, "jogo.5", "importada"), None);
+        assert!(!kept(&dir).game["5"].imported);
+        // A save with a single one, nothing known: from the save, by its name.
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nomes.json"), r#"{"1": {"titulo": "Nome um"}}"#).unwrap();
+        let mut w = worker(&dir);
+        loads(&mut w, start);
+        w.round_at(vec![request("1", 100)].into_iter(), after(10));
+        let got = w.round_at(std::iter::empty(), after(31));
+        assert!(got.len() == 1 && from_save(&got[0].id) && got[0].title == "Nome um" && got[0].picture == "1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list the launcher brought from the other engine: quiet, its times
+    /// kept; a real time found later takes the place of the import's.
+    #[test]
+    fn a_data_de_verdade_vence_a_da_importacao() {
+        let dir = folder("data-importada");
+        let history = |items: &str| std::fs::write(dir.join(HISTORY_FILE), format!(r#"{{"versao":1,"conquistas":[{items}]}}"#)).unwrap();
+        history(r#"{"id":"jogo.1","desbloqueadaEm":"2026-11-20T10:00:00+00:00"},{"id":"jogo.2","desbloqueadaEm":"2026-12-20T10:00:00Z","importada":true}"#);
+        let mut w = worker(&dir);
+        let start = Instant::now();
+        loads(&mut w, start);
+        w.round_at(["1", "2", "3", "4"].map(|id| request(id, 100)).into_iter(), start);
+        let got = w.round_at(std::iter::empty(), start + Duration::from_secs(21));
+        assert!(got.len() == 1 && got[0].title.contains('2'), "only 3 and 4");
+        assert_eq!(w.state.game["1"], Game { percent: 100, unlocked: Some("2026-11-20T10:00:00+00:00".into()), imported: false });
+        assert!(w.state.game["2"].imported && w.state.game["3"].imported);
+        // The launcher's copy of ours, without the member, changes nothing.
+        let ours = w.state.game["3"].unlocked.clone().unwrap();
+        history(&format!(r#"{{"id":"jogo.3","desbloqueadaEm":"{ours}"}},{{"id":"jogo.4","desbloqueadaEm":"2026-12-01T00:00:00Z"}}"#));
+        w.round(std::iter::empty());
+        assert!(w.state.game["3"].imported);
+        assert_eq!(w.state.game["4"], Game { percent: 100, unlocked: Some("2026-12-01T00:00:00Z".into()), imported: false });
+        assert_eq!(kept(&dir).game["4"], w.state.game["4"], "and it stays");
+        assert!(before("2026-12-01T00:00:00Z", NOW) && !before("2026-12-01T00:00:00-03:00", NOW) && !before(NOW, NOW));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The names file busy for a moment (the launcher writing it, an
+    /// antivirus) does not leave the rest of the run with "Conquista #N"; the
+    /// points, written after the names, are taken in too.
+    #[cfg(windows)]
+    #[test]
+    fn nomes_ocupados_nao_se_perdem_e_os_pontos_chegam_depois() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("nomes-ocupados");
+        let names = dir.join("nomes.json");
+        std::fs::write(&names, r#"{"3": {"titulo": "Nome"}}"#).unwrap();
+        let mut w = worker(&dir);
+        std::fs::write(&names, r#"{"3": {"titulo": "Nome novo"}}"#).unwrap();
+        let held = std::fs::File::options().read(true).share_mode(0).open(&names).unwrap();
+        w.round(std::iter::empty());
+        assert_eq!(w.notice("jogo.3", false).title, "Nome", "kept while the file is busy");
+        drop(held);
+        w.round(std::iter::empty());
+        assert_eq!(w.notice("jogo.3", false).title, "Nome novo");
+        std::fs::write(dir.join(POINTS_FILE), r#"{"3": 20}"#).unwrap();
+        w.round(std::iter::empty());
+        assert_eq!(w.notice("jogo.3", false).points, Some(20));
+        // Removed by the player: they go.
+        std::fs::remove_file(&names).unwrap();
+        w.round(std::iter::empty());
+        assert!(w.names.0.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What another game wrote is taken in and passed to the launcher's file,
+    /// not written back to the engine's (two open games would answer each
+    /// other's writing every second).
+    #[test]
+    fn o_que_o_outro_jogo_gravou_nao_e_regravado() {
+        let dir = folder("eco");
+        let (mut a, mut b) = (worker(&dir), worker(&dir));
+        a.round(std::iter::empty());
+        b.round(std::iter::empty());
+        a.round(vec![request("3", 100), Msg::Second(second(60))].into_iter());
+        let wrote = std::fs::read(dir.join(ENGINE_FILE)).unwrap();
+        b.round(vec![Msg::Second(second(60))].into_iter());
+        assert!(b.state.game["3"].unlocked.is_some() && b.written_contract.contains("jogo.3"));
+        assert!(std::fs::read(dir.join(ENGINE_FILE)).unwrap() == wrote, "nothing of its own to write yet");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_conta_nao_vai_para_o_log() {
+        let text = r#"{"userId" : "2533274","titleId":20,"xuid":123,"achievements":[{"id":"3"}],"Gamertag":"Fulano"} ação"#;
+        assert_eq!(masked(text), r#"{"userId" : "***","titleId":20,"xuid":"***","achievements":[{"id":"3"}],"Gamertag":"***"} ação"#);
+        assert_eq!(masked("sem nada"), "sem nada");
+        assert_eq!(masked(r#"{"userId":"cortado"#), r#"{"userId":"***""#);
     }
 }

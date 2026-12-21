@@ -20,8 +20,10 @@
 //!   write's length: the report's own, or the device's longest output
 //!   report, 547; exact turns padded by itself if Windows refuses it before
 //!   any write went out), `LARP_DS_BT_BUFFER` (16..255, default 48, the
-//!   session header's buffer byte), `LARP_DS_SPEAKER_VOLUME` (0..100 onto
-//!   the pad's 0x3D..0x64, default 100), `LARP_DS_BT_NC=1` (the speaker
+//!   session header's buffer byte), `LARP_DS_SPEAKER_VOLUME` (1..100 onto
+//!   the pad's 0x3D..0x64, default 100; FAVELA, B33: 0 is the speaker off,
+//!   no stream for it and no route; Bluetooth only, the USB speaker takes
+//!   the F10 menu's volume as a gain), `LARP_DS_BT_NC=1` (the speaker
 //!   route with the 0x08 bit, which one project needs against a quiet
 //!   speaker and another leaves out). `LARP_HAPTICS_GAIN_DB`,
 //!   `LARP_SPEAKER_GAIN_DB` and `LARP_HAPTICS_LOG` as on USB.
@@ -118,6 +120,8 @@ pub(super) struct BtConfig {
     pub(super) buffer: u8,
     /// The speaker volume byte (0x3D..=0x64).
     pub(super) volume: u8,
+    /// FAVELA (B33): `LARP_DS_SPEAKER_VOLUME=0`: the speaker stays off.
+    pub(super) muted: bool,
     pub(super) noise_cancel: bool,
 }
 
@@ -144,6 +148,7 @@ impl BtConfig {
             len,
             buffer: number("LARP_DS_BT_BUFFER").map_or(DEFAULT_BUFFER, |b| b.clamp(16, 255) as u8),
             volume: speaker_volume(number("LARP_DS_SPEAKER_VOLUME").unwrap_or(100)),
+            muted: number("LARP_DS_SPEAKER_VOLUME") == Some(0),
             noise_cancel: on(var("LARP_DS_BT_NC").as_deref()),
         }
     }
@@ -154,11 +159,32 @@ impl BtConfig {
     }
 
     /// The speaker's volume in percent, back from its byte (C13, final
-    /// review 17/12: the F10 menu says "muted" at 0; the byte's 40 steps
-    /// make 1 and 2 % the same as 0).
+    /// review 17/12: the F10 menu says "muted" at 0). FAVELA (B33): 0 only
+    /// when it is off; the byte's lowest step (1 and 2 %) says 1.
     pub(super) fn volume_percent(&self) -> u8 {
+        if self.muted {
+            return 0;
+        }
         let step = u32::from(self.volume.clamp(VOLUME_LOW, VOLUME_HIGH) - VOLUME_LOW);
-        (step * 100 / u32::from(VOLUME_HIGH - VOLUME_LOW)) as u8
+        ((step * 100 / u32::from(VOLUME_HIGH - VOLUME_LOW)) as u8).max(1)
+    }
+}
+
+/// FAVELA (B33, M-S1): the speaker's volume byte over Bluetooth, `None`
+/// when the speaker is off: by the player's `route` (none chosen: its
+/// variable) or at 0 %. The player's `volume` wins over
+/// `LARP_DS_SPEAKER_VOLUME`.
+pub(super) fn speaker_byte(b: &BtConfig, route: Option<super::live::Route>, volume: Option<u8>) -> Option<u8> {
+    if !super::live::pad_plays(route, b.speaker) || volume.map_or(b.muted, |v| v == 0) {
+        return None;
+    }
+    Some(volume.map_or(b.volume, |v| speaker_volume(u32::from(v))))
+}
+
+impl BtConfig {
+    /// FAVELA: the speaker as the stream finds it now ([`speaker_byte`]).
+    pub(super) fn speaker_now(&self) -> Option<u8> {
+        speaker_byte(self, super::live::route(), super::live::volume_set())
     }
 }
 
@@ -175,8 +201,10 @@ pub(super) fn bt_config() -> &'static BtConfig {
 
 /// FAVELA: whether a Bluetooth variable asks for anything: then a DualSense
 /// SDL owns on Bluetooth gets a stream too (`super::super::sdl`).
+/// FAVELA (M-S1): or the player chose a route (any: it changes while the
+/// game runs, and the stream starts only as the pad connects).
 pub(in super::super) fn wanted() -> bool {
-    bt_config().any()
+    bt_config().any() || super::live::route().is_some()
 }
 
 /// `LARP_DS_BT_HAPTICS=1`: a DualSense on Bluetooth gets the title's
@@ -625,7 +653,7 @@ impl Pacer {
 /// With another pad's stream running it waits, and takes over when that
 /// one ends.
 pub(in super::super) fn start(path: Vec<u16>, id: u64, output: usize) {
-    if !bt_config().any() {
+    if !wanted() {
         return;
     }
     if let Err(e) = std::thread::Builder::new().name("larp-ds-bt-audio".into()).spawn(move || stream::run(path, id, output)) {
@@ -837,7 +865,10 @@ mod stream {
         let c = config();
         let rumble = bt.haptics == Haptics::Rumble;
         let mut writer = None;
-        if bt.haptics == Haptics::Hd || bt.speaker {
+        // FAVELA (B33, M-S1): the speaker's byte, `None` while it is off.
+        let mut speaker_volume_now = bt.speaker_now();
+        let speaker_asked = bt.speaker || super::super::live::route().is_some();
+        if bt.haptics == Haptics::Hd || speaker_asked {
             writer = Writer::open(path, output, bt.len);
             if writer.is_none() {
                 tracing::warn!("DualSense Bluetooth audio: could not open the pad for writing; no HD haptics or speaker");
@@ -848,14 +879,16 @@ mod stream {
         }
         let hd = bt.haptics == Haptics::Hd && writer.is_some();
         let mut speaker = None;
-        if bt.speaker && writer.is_some() {
+        if speaker_asked && writer.is_some() {
             speaker = BtSpeaker::new();
             if speaker.is_none() {
                 tracing::warn!("DualSense Bluetooth audio: no Opus encoder; no speaker");
             }
         }
-        if speaker.is_some() {
-            set_speaker_route(id, SpeakerRoute::Speaker { volume: bt.volume, noise_cancel: bt.noise_cancel });
+        if speaker.is_some()
+            && let Some(volume) = speaker_volume_now
+        {
+            set_speaker_route(id, SpeakerRoute::Speaker { volume, noise_cancel: bt.noise_cancel });
         }
         tracing::info!(
             hd_haptics = hd,
@@ -865,7 +898,7 @@ mod stream {
             length = ?bt.len,
             output,
             buffer = bt.buffer,
-            volume = format_args!("{:#04x}", bt.volume),
+            volume = ?speaker_volume_now.map(|v| format!("{v:#04x}")),
             noise_cancel = bt.noise_cancel,
             "DualSense Bluetooth audio: streaming (LARP_DS_BT_HAPTICS, LARP_DS_BT_SPEAKER)"
         );
@@ -898,12 +931,27 @@ mod stream {
                 break "the pad went away";
             }
             cycle += 1;
+            // FAVELA (M-S1): the F10 menu's volume, or the speaker off, now.
+            if speaker.is_some() {
+                let now = bt.speaker_now();
+                if now != speaker_volume_now {
+                    speaker_volume_now = now;
+                    set_speaker_route(id, match now {
+                        Some(volume) => SpeakerRoute::Speaker { volume, noise_cancel: bt.noise_cancel },
+                        None => SpeakerRoute::Headphones,
+                    });
+                }
+            }
             // A pad reader is writing (motors, light, triggers): it goes
             // first. This cycle takes nothing, so no sound is lost; the
             // drift correction takes the backlog in again.
             if writer.is_some() && reader_writing() {
                 stats.reader_yield += 1;
                 continue;
+            }
+            // (M-S3: the pad is there for the speaker's sound.)
+            if speaker.is_some() && speaker_volume_now.is_some() && failures == 0 {
+                super::super::speaker_ready();
             }
             let mut haptics_len = BLOCK;
             let (got_h, got_s) = match rings().as_mut() {
@@ -914,7 +962,7 @@ mod stream {
                     } else {
                         0
                     };
-                    let got_s = if speaker.is_some() {
+                    let got_s = if speaker.is_some() && speaker_volume_now.is_some() {
                         speaker_len = speaker_feed.drift_len(&r.speaker);
                         speaker_feed.take(&mut r.speaker, &mut speaker_block[..speaker_len])
                     } else {
@@ -951,7 +999,12 @@ mod stream {
                         tracing::warn!(output, "DualSense Bluetooth audio: writes of the report's own length failed; writing them padded from now on");
                     }
                 }
-                let out = pick(hd, haptics_activity.active(cycle), speaker.is_some(), speaker_activity.active(cycle));
+                let out = pick(
+                    hd,
+                    haptics_activity.active(cycle),
+                    speaker.is_some() && speaker_volume_now.is_some(),
+                    speaker_activity.active(cycle),
+                );
                 if out != Out::Nothing && !w.room() {
                     stats.full += 1;
                 } else if out != Out::Nothing {
@@ -962,7 +1015,7 @@ mod stream {
                             Some(bt_haptics_report(sequence, counter, bt.buffer, &haptics))
                         }
                         _ => {
-                            let frames = speaker_frames(&speaker_block[..speaker_len], c.speaker_gain);
+                            let frames = speaker_frames(&speaker_block[..speaker_len], super::super::speaker_gain_now(c));
                             speaker.as_mut().and_then(|e| e.encode(&frames)).and_then(|opus| {
                                 let (sequence, counter) = session.next();
                                 bt_audio_report(bt.report, sequence, counter, bt.buffer, &opus, &haptics, false)
@@ -1038,6 +1091,7 @@ mod tests {
                 len: WriteLen::Exact,
                 buffer: 48,
                 volume: 0x64,
+                muted: false,
                 noise_cancel: false,
             }
         );
@@ -1070,7 +1124,7 @@ mod tests {
         assert_eq!(none.volume_percent(), 100);
         assert_eq!(c.volume_percent(), 48, "50 % is byte 0x50, 19 of 39 steps");
         assert_eq!(vars(&[("LARP_DS_SPEAKER_VOLUME", "0")]).volume_percent(), 0);
-        assert_eq!(vars(&[("LARP_DS_SPEAKER_VOLUME", "2")]).volume_percent(), 0, "the same byte as 0");
+        assert_eq!(vars(&[("LARP_DS_SPEAKER_VOLUME", "2")]).volume_percent(), 1, "the byte's lowest step, not off (B33)");
     }
 
     #[test]
@@ -1425,5 +1479,34 @@ mod tests {
         assert_eq!(e.update(&[[1.0, 1.0]; BLOCK], 4.0), (65535, 65535));
         let mut e = Envelope::default();
         assert_eq!(e.update(&[[f32::NAN, f32::INFINITY]; 4], 1.0), (0, 0));
+    }
+
+    /// B33: 0 % is the speaker off (no stream speaker, no route), not the
+    /// pad's lowest volume; the F10 menu's volume lowers the byte, 0 turns
+    /// it off too.
+    #[test]
+    fn volume_zero_desliga() {
+        use super::super::live::Route;
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            BtConfig::from_vars(move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned()))
+        };
+        let zero = vars(&[("LARP_DS_BT_SPEAKER", "1"), ("LARP_DS_SPEAKER_VOLUME", "0")]);
+        assert!(zero.muted);
+        assert_eq!(zero.volume_percent(), 0);
+        assert_eq!(speaker_byte(&zero, None, None), None);
+        assert_eq!(speaker_byte(&zero, None, Some(100)), Some(0x64), "the player's volume wins over the variable");
+        let on = vars(&[("LARP_DS_BT_SPEAKER", "1")]);
+        assert!(!on.muted);
+        assert_eq!(speaker_byte(&on, None, None), Some(0x64));
+        assert_eq!(speaker_byte(&on, None, Some(0)), None, "the player's 0");
+        assert_eq!(speaker_byte(&on, None, Some(50)), Some(speaker_volume(50)));
+        assert_eq!(speaker_byte(&on, Some(Route::Pc), Some(50)), None, "the PC alone");
+        let one = vars(&[("LARP_DS_BT_SPEAKER", "1"), ("LARP_DS_SPEAKER_VOLUME", "1")]);
+        assert_eq!(speaker_byte(&one, None, None), Some(0x3d), "1 % is the lowest step, still on");
+        // No switch: only the player's route turns it on.
+        let none = BtConfig::from_vars(|_| None);
+        assert_eq!(speaker_byte(&none, None, None), None);
+        assert_eq!(speaker_byte(&none, Some(Route::Pad), None), Some(0x64));
+        assert_eq!(speaker_byte(&none, Some(Route::Both), Some(25)), Some(speaker_volume(25)));
     }
 }

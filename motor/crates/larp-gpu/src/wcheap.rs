@@ -767,6 +767,11 @@ pub fn unlocking(lock: Lock) {
         crate::bufobj::closed(&object, how);
         return;
     }
+    // A read lock was never noted open ([`locked`]): its close must not take away a write lock
+    // still open at the same pointer (seen in larpcity/larp #5466, GPL-3.0-or-later).
+    if lock.mode == 1 {
+        return;
+    }
     let Some(resource) = lock.resource else { return };
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
@@ -1561,5 +1566,25 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// A read lock opened and closed at the pointer of an open write lock leaves it open.
+    #[test]
+    fn the_close_of_a_read_lock_leaves_the_write_lock_open() {
+        let base = 0x5a5a_0000_0000usize;
+        crate::regions::add_wc_heap(base, 0x1000);
+        let resource = Resource { mem_flags: 4, bind: 0, memory: base, len: 0x1000 };
+        let lock = |mode| Lock { ptr: base, size: 0x100, mode, resource: Some(resource) };
+        locked(lock(2));
+        locked(lock(1));
+        unlocking(lock(1));
+        assert_eq!(open().get(&base).map(|o| o.openers), Some(1));
+        unlocking(lock(2));
+        assert!(!open().contains_key(&base));
     }
 }

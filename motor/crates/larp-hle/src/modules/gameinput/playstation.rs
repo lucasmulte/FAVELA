@@ -8,7 +8,8 @@
 //! has priority over HID, since a remapper can present the same pad twice.
 //!
 //! `LARP_DS_TRIGGERS=1` also forwards the title's adaptive-trigger effects
-//! to a DualSense (off by default).
+//! to a DualSense (off by default; FAVELA: or the F10 menu's switch,
+//! [`live`], when the variable is not set).
 //!
 //! The DualShock 4 reading and the rumble reports (both pads, with the CRC
 //! that Bluetooth output reports carry) are ported from
@@ -111,14 +112,13 @@ pub(super) mod title_presets {
 /// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects & trigger rumble.
 /// `LARP_DS_TRIGGERS=2`: fixed strong feedback test on both triggers.
 /// `LARP_DS_TRIGGERS=3`: the title's PlayStation preset demo (left = brake curve, right = rifle break).
+/// FAVELA (M-C2): the player's choice first ([`live::set_triggers`]), then
+/// the variable, else off.
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        matches!(
-            std::env::var("LARP_DS_TRIGGERS").as_deref(),
-            Ok("1" | "2" | "3")
-        )
+        matches!(std::env::var("LARP_DS_TRIGGERS").as_deref().map(str::trim), Ok("1" | "2" | "3"))
     });
-    *ENABLED
+    live::triggers().unwrap_or_else(|| *ENABLED)
 }
 
 fn trigger_mode_override() -> Option<&'static str> {
@@ -149,11 +149,11 @@ const POLICE_RED: [u8; 3] = [0xFF, 0x00, 0x00];
 const POLICE_BLUE: [u8; 3] = [0x00, 0x00, 0xFF];
 
 /// `LARP_DS_POLICE=0`: the light bar does not flash with the police.
+/// FAVELA (M-C2): the player's choice first, then the variable, else on.
 fn police_flash() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        !std::env::var("LARP_DS_POLICE").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
-    });
-    *ON
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !std::env::var("LARP_DS_POLICE").is_ok_and(|v| matches!(v.trim(), "0" | "off")));
+    live::police().unwrap_or_else(|| *ON)
 }
 
 /// The police flash `ms` after its start at wanted level `level`: red and blue
@@ -169,14 +169,50 @@ fn police_light(level: u32, ms: u128) -> Option<[u8; 3]> {
 }
 
 /// The colour the light bar should have now, `None` to leave it as it is.
+/// FAVELA: once the game is ending ([`stop_rumble`]), the colour it is
+/// given back ([`exit_light`], B19); else the player's light (M-C2, and the
+/// owner's order of 19/12): its mode, colour and brightness, the variable
+/// `LARP_DS_LIGHTBAR` where none was chosen.
 pub(super) fn lightbar_now() -> Option<[u8; 3]> {
     static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
-    let police = if police_flash() {
-        police_light(crate::wanted::level(), START.elapsed().as_millis())
-    } else {
-        None
-    };
-    pick_lightbar(configured_lightbar(), police_flash(), police, title_lightbar())
+    if EXITING.load(std::sync::atomic::Ordering::Acquire) {
+        return Some(exit_light());
+    }
+    let light = live::light();
+    let shown = light.fixed(configured_lightbar()).or_else(|| {
+        let flash = police_flash();
+        let police = if flash { police_light(crate::wanted::level(), START.elapsed().as_millis()) } else { None };
+        pick_lightbar(None, flash, police, title_lightbar())
+    });
+    // (A light the player touched is always sent: "the game's" with nothing
+    // from the game must take a fixed colour off, and the brightness apply.)
+    let shown = shown.or_else(|| live::light_touched().then_some(LIGHTBAR_DEFAULT));
+    shown.map(|colour| at_brightness(colour, light.brightness))
+}
+
+/// FAVELA (19/12): `colour` at `pct` percent.
+fn at_brightness(colour: [u8; 3], pct: u8) -> [u8; 3] {
+    colour.map(|c| (u32::from(c) * u32::from(pct.min(100)) / 100) as u8)
+}
+
+/// FAVELA (19/12): the colour of `ds_lightbar = fixed` when none was chosen.
+const LIGHT_FIXED_DEFAULT: [u8; 3] = [0x00, 0x40, 0xFF];
+
+/// FAVELA (B19): the game is ending: the light bar gets [`exit_light`].
+static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// FAVELA (B19): the colour a pad's light bar is given back as the game
+/// ends, so it does not stay on the police's or the game's last colour:
+/// the player's own fixed colour, else the PS5 build's default blue.
+pub(super) fn exit_light() -> [u8; 3] {
+    exit_light_of(configured_lightbar(), live::light())
+}
+
+fn exit_light_of(configured: Option<[u8; 3]>, light: live::Light) -> [u8; 3] {
+    if light.mode == Some(live::LightMode::Off) {
+        return LIGHTBAR_DEFAULT;
+    }
+    light.fixed(configured).map_or(LIGHTBAR_DEFAULT, |colour| at_brightness(colour, light.brightness))
 }
 
 /// The light bar's colour by priority: the user's fixed `LARP_DS_LIGHTBAR`,
@@ -218,7 +254,7 @@ fn lightbar_setup_report(bluetooth: bool, length: usize) -> Vec<u8> {
     r
 }
 
-fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
+pub(crate) fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("red") {
         return Some(title_presets::LIGHTBAR_RED);
@@ -325,11 +361,16 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
 /// The effects to send: on each trigger the title's own effect (from the
 /// hook) while it keeps one there, otherwise the trigger level GameInput's
 /// `SetRumble` carries.
+/// FAVELA (M-C2): none while the triggers are off (the F10 menu's switch
+/// turned off after the hook went in).
 pub(super) fn triggers() -> Triggers {
     match trigger_mode_override() {
         Some("2") => return test_effect(),
         Some("3") => return title_demo_effect(),
         _ => {}
+    }
+    if !enabled() {
+        return Triggers::default();
     }
     per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
 }
@@ -445,7 +486,9 @@ fn vibration(level: f32) -> Trigger {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
-    let force = (clamped * 7.0).round() as u8;
+    // FAVELA (M-C2): the force at the F10 menu's trigger strength (the
+    // frequency stays the level's).
+    let force = (clamped * f32::from(live::trigger_strength()) / 100.0 * 7.0).round() as u8;
     if std::env::var("DARNER_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
         zone_effect(0x21, force, 0)
     } else {
@@ -455,32 +498,126 @@ fn vibration(level: f32) -> Trigger {
 }
 
 /// Contract C9 (F10 input plan, 16/12; M-C2): the DualSense's options set
-/// live by the F10 menu. Each is kept here, read by nothing yet: P2 moves
-/// the `LazyLock`s of the variables onto these.
+/// live by the F10 menu and by the settings file. What the player chose wins
+/// over the variables (`LARP_DS_TRIGGERS`, `LARP_DS_LIGHTBAR`,
+/// `LARP_DS_POLICE`), which say what its default is.
 pub mod live {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-    /// What the light bar shows.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub enum Lightbar {
-        /// The colour the title asks for (as before).
-        #[default]
+    /// A switch the player may have left alone: 0 none, 1 off, 2 on.
+    fn switch(of: &AtomicU8) -> Option<bool> {
+        match of.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n == 2),
+        }
+    }
+
+    fn set_switch(of: &AtomicU8, to: Option<bool>) {
+        of.store(to.map_or(0, |on| 1 + u8::from(on)), Ordering::Relaxed);
+    }
+
+    /// The adaptive triggers as the player set them.
+    pub(in super::super) fn triggers() -> Option<bool> {
+        switch(&TRIGGERS)
+    }
+
+    /// The triggers' strength, 25 to 100 %.
+    pub(in super::super) fn trigger_strength() -> u8 {
+        TRIGGER_STRENGTH.load(Ordering::Relaxed).clamp(25, 100) as u8
+    }
+
+    /// How the light bar is lit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum LightMode {
+        /// The colour the title asks for, and the police's flash.
         Game,
         /// One colour of the player's.
-        Fixed([u8; 3]),
+        Fixed,
         Off,
     }
 
-    static TRIGGERS: AtomicBool = AtomicBool::new(true);
+    /// The light bar as the player set it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Light {
+        pub mode: Option<LightMode>,
+        pub colour: Option<[u8; 3]>,
+        /// In percent, whatever the mode.
+        pub brightness: u8,
+    }
+
+    impl Light {
+        /// The one colour it shows (black: off), `None` for the game's;
+        /// `configured`: `LARP_DS_LIGHTBAR`'s.
+        pub(in super::super) fn fixed(&self, configured: Option<[u8; 3]>) -> Option<[u8; 3]> {
+            match self.mode {
+                Some(LightMode::Off) => Some([0; 3]),
+                Some(LightMode::Fixed) => Some(self.colour.or(configured).unwrap_or(super::LIGHT_FIXED_DEFAULT)),
+                Some(LightMode::Game) => None,
+                None => configured.map(|c| self.colour.unwrap_or(c)),
+            }
+        }
+    }
+
+    pub fn light() -> Light {
+        Light {
+            mode: match LIGHT_MODE.load(Ordering::Relaxed) {
+                1 => Some(LightMode::Game),
+                2 => Some(LightMode::Fixed),
+                3 => Some(LightMode::Off),
+                _ => None,
+            },
+            colour: match LIGHT_COLOUR.load(Ordering::Relaxed) {
+                0 => None,
+                packed => Some([(packed >> 16) as u8, (packed >> 8) as u8, packed as u8]),
+            },
+            brightness: LIGHT_BRIGHTNESS.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The player changed the light at least once in this run.
+    pub(in super::super) fn light_touched() -> bool {
+        LIGHT_TOUCHED.load(Ordering::Relaxed)
+    }
+
+    /// The police flash as the player set it.
+    pub(in super::super) fn police() -> Option<bool> {
+        switch(&POLICE)
+    }
+
+    /// The motors' strength, 0 to 100 %.
+    pub fn rumble_pct() -> u8 {
+        RUMBLE_PCT.load(Ordering::Relaxed).min(100) as u8
+    }
+
+    /// Motor speeds at the menu's strength (100 %: as asked).
+    pub(in super::super) fn scale_rumble((low, high): (u16, u16)) -> (u16, u16) {
+        scale_rumble_at((low, high), rumble_pct())
+    }
+
+    pub(in super::super) fn scale_rumble_at((low, high): (u16, u16), pct: u8) -> (u16, u16) {
+        let pct = u32::from(pct.min(100));
+        let s = |v: u16| (u32::from(v) * pct / 100) as u16;
+        (s(low), s(high))
+    }
+
+    static TRIGGERS: AtomicU8 = AtomicU8::new(0);
     static TRIGGER_STRENGTH: AtomicU32 = AtomicU32::new(100);
-    /// [`Lightbar`] packed: 0 the game's, 1 off, `0x100_0000 | rgb` fixed.
-    static LIGHTBAR: AtomicU32 = AtomicU32::new(0);
-    static POLICE: AtomicBool = AtomicBool::new(true);
+    static LIGHT_MODE: AtomicU8 = AtomicU8::new(0);
+    /// 0 none chosen, else `0x100_0000 | rgb`.
+    static LIGHT_COLOUR: AtomicU32 = AtomicU32::new(0);
+    static LIGHT_BRIGHTNESS: AtomicU8 = AtomicU8::new(100);
+    static LIGHT_TOUCHED: AtomicBool = AtomicBool::new(false);
+    static POLICE: AtomicU8 = AtomicU8::new(0);
     static RUMBLE_PCT: AtomicU32 = AtomicU32::new(100);
 
-    /// The adaptive triggers on or off.
-    pub fn set_triggers(on: bool) {
-        TRIGGERS.store(on, Ordering::Relaxed);
+    /// The adaptive triggers on or off. On, the title's effects are taken
+    /// from then on (the hook goes in now if it was not in yet).
+    pub fn set_triggers(on: Option<bool>) {
+        set_switch(&TRIGGERS, on);
+        #[cfg(windows)]
+        if on == Some(true) {
+            super::install_hook();
+        }
     }
 
     /// The triggers' strength, in percent (25 to 100).
@@ -488,18 +625,29 @@ pub mod live {
         TRIGGER_STRENGTH.store(u32::from(pct), Ordering::Relaxed);
     }
 
-    pub fn set_lightbar(light: Lightbar) {
-        let packed = match light {
-            Lightbar::Game => 0,
-            Lightbar::Off => 1,
-            Lightbar::Fixed([r, g, b]) => 0x100_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
-        };
-        LIGHTBAR.store(packed, Ordering::Relaxed);
+    pub fn set_light_mode(mode: Option<LightMode>) {
+        LIGHT_MODE.store(mode.map_or(0, |m| m as u8 + 1), Ordering::Relaxed);
+        if mode.is_some() {
+            LIGHT_TOUCHED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_light_colour(colour: Option<[u8; 3]>) {
+        let packed = colour.map_or(0, |[r, g, b]| 0x100_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b));
+        LIGHT_COLOUR.store(packed, Ordering::Relaxed);
+    }
+
+    /// In percent, whatever the mode.
+    pub fn set_light_brightness(pct: u8) {
+        let pct = pct.min(100);
+        if LIGHT_BRIGHTNESS.swap(pct, Ordering::Relaxed) != pct {
+            LIGHT_TOUCHED.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The light bar flashes with the police after the player.
-    pub fn set_police(on: bool) {
-        POLICE.store(on, Ordering::Relaxed);
+    pub fn set_police(on: Option<bool>) {
+        set_switch(&POLICE, on);
     }
 
     /// The motors' strength, in percent (0 to 100).
@@ -554,6 +702,8 @@ fn apply_effect(
     let Some(effect) = ps5_trigger::decode(ty, values) else {
         return;
     };
+    // FAVELA (M-C2): at the F10 menu's strength.
+    let effect = ps5_trigger::scaled(effect, live::trigger_strength());
     // A release is no effect: the pad loop sends the pad its release.
     let bytes = ps5_trigger::encode(effect);
     *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
@@ -578,10 +728,9 @@ pub(super) fn install_hook() {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if INSTALLED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if !enabled() {
+    // FAVELA (M-C2): not in while the triggers are off; the menu's switch
+    // turned on later puts it in then.
+    if !enabled() || INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
     let Some(base) = crate::runtime::main_image() else {
@@ -739,10 +888,10 @@ fn hat(value: u8) -> u32 {
 }
 
 /// Face buttons in the first button byte, the rest in the second and third
-/// (the PS button and the mute button have no console pad button). Both pads
-/// lay the three bytes out alike; the DualShock 4's Share is the
-/// DualSense's Create.
-const BUTTONS: [(usize, u8, u32); 11] = [
+/// (the mute button has no console pad button; FAVELA: the PS button is
+/// [`super::chord::GUIDE`], never the title's). Both pads lay the three
+/// bytes out alike; the DualShock 4's Share is the DualSense's Create.
+const BUTTONS: [(usize, u8, u32); 12] = [
     (0, 0x10, X), // square
     (0, 0x20, A), // cross
     (0, 0x40, B), // circle
@@ -754,6 +903,7 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (1, 0x40, LEFT_STICK),
     (1, 0x80, RIGHT_STICK),
     (2, 0x02, VIEW), // touchpad click
+    (2, 0x01, super::chord::GUIDE), // PS
 ];
 
 /// The pad in one input report, `None` for a report of another kind.
@@ -779,8 +929,12 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
         return None;
     }
     let bytes = &report[buttons..buttons + 3];
-    // 0 to 255 with 128 centred; down is positive on the pad, up here.
-    let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
+    // 0 to 255 with 128 centred (FAVELA, 20/12: exactly 0, where it read as 0.004); down is
+    // positive on the pad, up here.
+    let axis = |v: u8| {
+        let off = f32::from(v) - 128.0;
+        if off > 0.0 { off / 127.0 } else { off / 128.0 }
+    };
     Some(PadState {
         buttons: BUTTONS
             .iter()
@@ -789,9 +943,9 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
         left_trigger: f32::from(report[triggers]) / 255.0,
         right_trigger: f32::from(report[triggers + 1]) / 255.0,
         left_x: axis(report[sticks]),
-        left_y: -axis(report[sticks + 1]),
+        left_y: 0.0 - axis(report[sticks + 1]),
         right_x: axis(report[sticks + 2]),
-        right_y: -axis(report[sticks + 3]),
+        right_y: 0.0 - axis(report[sticks + 3]),
     })
 }
 
@@ -944,9 +1098,50 @@ pub(super) fn output_report(
     audio_haptics: bool,
     route: Option<SpeakerRoute>,
 ) -> Vec<u8> {
+    output_report_with(pad, bluetooth, length, low, high, triggers, lightbar, audio_haptics, route, false)
+}
+
+/// FAVELA (B30): the DualSense's firmware feature report (0x20) and where
+/// its update version lies in it (little endian).
+pub(super) const FIRMWARE_FEATURE: u8 = 0x20;
+const FIRMWARE_VERSION_AT: usize = 44;
+/// The firmware from which the DualSense has the improved rumble
+/// emulation (SDL's `hidapi_ps5`: 2.24).
+const IMPROVED_RUMBLE_FIRMWARE: u16 = 0x0224;
+
+/// FAVELA (B30): the update version in a firmware feature report, `None`
+/// when it is too short.
+pub(super) fn firmware_version(feature: &[u8]) -> Option<u16> {
+    let bytes = feature.get(FIRMWARE_VERSION_AT..FIRMWARE_VERSION_AT + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// FAVELA (B30): whether a DualSense takes the improved rumble emulation:
+/// the Edge, or firmware 2.24 and later.
+pub(super) fn improved_rumble(edge: bool, firmware: Option<u16>) -> bool {
+    edge || firmware.is_some_and(|v| v >= IMPROVED_RUMBLE_FIRMWARE)
+}
+
+/// [`output_report`]; `improved`: a DualSense with the improved rumble
+/// emulation ([`improved_rumble`]) gets it (valid_flag0 0x02 alone in place
+/// of 0x03, and valid_flag2's 0x04, as SDL sends it), smoother motors.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn output_report_with(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    audio_haptics: bool,
+    route: Option<SpeakerRoute>,
+    improved: bool,
+) -> Vec<u8> {
     let emulate = low >> 8 != 0 || high >> 8 != 0 || !audio_haptics;
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
+    let improved = improved && pad == Sony::DualSense;
+    let min_usb = if pad == Sony::DualSense && (lightbar.is_some() || improved) {
         48
     } else {
         32
@@ -978,10 +1173,14 @@ pub(super) fn output_report(
     // motors still while the audio haptics play), plus the triggers that
     // carry an effect. DualShock 4: the motors only (not the light bar).
     r[common] = match pad {
+        Sony::DualSense if emulate && improved => 0x02,
         Sony::DualSense if emulate => 0x03,
         Sony::DualSense => 0x00,
         Sony::DualShock4 => 0x01,
     };
+    if improved && emulate && r.len() > common + 38 {
+        r[common + 38] |= 0x04;
+    }
     let motors = match pad {
         Sony::DualSense => common + 2,
         Sony::DualShock4 => common + 3,
@@ -1159,7 +1358,7 @@ mod host {
     use super::{
         DONGLE, PadState, SONY, Sony, SpeakerRoute, Triggers, dongle_empty, effect_off, lightbar_now,
         OutputRetry, lightbar_setup_report, mac, merge_rumble, output_report, parse, resolve_trigger_transition,
-        route_at_exit, serial_mac, triggers,
+        route_at_exit, serial_mac, triggers, FIRMWARE_FEATURE, firmware_version, improved_rumble, output_report_with,
     };
     use super::super::haptics::{bt_hd_haptics, bt_start, haptics_on};
 
@@ -1297,8 +1496,10 @@ mod host {
     /// these speeds; its reader sends them with the next report. A pad that
     /// went away is ignored.
     pub(in super::super) fn rumble(id: u64, low: u16, high: u16) {
+        // FAVELA (M-C2): at the F10 menu's strength.
+        let speeds = super::live::scale_rumble((low, high));
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
-            pad.rumble = (low, high);
+            pad.rumble = speeds;
         }
     }
 
@@ -1356,6 +1557,9 @@ mod host {
     /// same report.
     pub(in super::super) fn stop_rumble() -> bool {
         ENDING.store(true, Ordering::Release);
+        // FAVELA (B19): the light bar goes back to the player's colour or
+        // the default blue with the readers' next report.
+        super::EXITING.store(true, Ordering::Release);
         *super::HOOKED
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
@@ -1534,6 +1738,7 @@ mod host {
                 pad,
                 dongle,
                 bluetooth,
+                edge: lower.contains("pid_0df2") || lower.contains("pid&0df2"),
             };
             let name = pad.name();
             // A paired pad that is switched off can still be listed over
@@ -1601,6 +1806,8 @@ mod host {
         /// The DualShock 4 adapter, which reports while no pad is paired.
         dongle: bool,
         bluetooth: bool,
+        /// FAVELA (B30): a DualSense Edge.
+        edge: bool,
     }
 
     /// Reads reports until the pad goes away, then forgets it. Between
@@ -1612,7 +1819,20 @@ mod host {
             pad: kind,
             dongle,
             bluetooth,
+            edge,
         } = link;
+        // FAVELA (B30): the improved rumble emulation, on the Edge and from
+        // firmware 2.24 (its feature report 0x20).
+        let improved = kind == Sony::DualSense && {
+            let firmware = if feature(handle, FIRMWARE_FEATURE, &mut reports.feature) {
+                firmware_version(&reports.feature)
+            } else {
+                None
+            };
+            let improved = improved_rumble(edge, firmware);
+            tracing::info!(edge, firmware = ?firmware.map(|v| format!("{v:#06x}")), improved, "DualSense: rumble emulation");
+            improved
+        };
         // Sets the state, and tells the motor speeds the title (and the
         // haptics, over Bluetooth) want and the audio route wanted.
         let set = |state: Option<PadState>| {
@@ -1684,7 +1904,7 @@ mod host {
                 // Stopping the motors: this report still has the emulation
                 // bits (motors at 0), so the emulated rumble surely stops.
                 let stopping = audio_haptics && wanted == (0, 0) && sent != (0, 0);
-                let report = output_report(
+                let report = output_report_with(
                     kind,
                     bluetooth,
                     reports.output,
@@ -1694,6 +1914,7 @@ mod host {
                     lightbar_out,
                     audio_haptics && !stopping,
                     route_out,
+                    improved,
                 );
                 let effect_sent = write(handle, wrote, &report);
                 if effect_sent {
@@ -2116,7 +2337,32 @@ mod tests {
     }
 
     // Ported from VIscosity's hid.rs tests (commit d8db7a0), adapted to
-    // this reader: sticks centre at 127.5 here, so 128 reads as nearly 0.
+    // this reader.
+
+    /// FAVELA (20/12): 128 is the middle of every stick, exactly; both ends reach 1.
+    #[test]
+    fn the_middle_of_every_stick_is_zero() {
+        for kind in [Sony::DualSense, Sony::DualShock4] {
+            let read = |sticks: [u8; 4]| {
+                let mut r = dualsense_usb(sticks, [0, 0], [8, 0, 0]);
+                if kind == Sony::DualShock4 {
+                    r[5] = 8;
+                }
+                let p = parse(kind, &r, false).unwrap();
+                [p.left_x, p.left_y, p.right_x, p.right_y]
+            };
+            assert_eq!(read([128; 4]).map(f32::to_bits), [0; 4], "{kind:?}");
+            for i in 0..4 {
+                let mut low = [128; 4];
+                low[i] = 0;
+                let mut high = [128; 4];
+                high[i] = 255;
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                assert_eq!(read(low)[i], -sign, "{kind:?} axis {i}");
+                assert_eq!(read(high)[i], sign, "{kind:?} axis {i}");
+            }
+        }
+    }
 
     /// A DualSense USB report: sticks, triggers, counter, three button
     /// bytes, the rest zero.
@@ -2680,5 +2926,89 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(8));
         }
+    }
+
+    /// B19: as the game ends the light goes back to the player's colour
+    /// (the variable's, else the menu's fixed one), else the default blue,
+    /// whatever it showed.
+    #[test]
+    fn fim_devolve_luz_padrao() {
+        use live::{Light, LightMode};
+        let light = |mode, colour, brightness| Light { mode, colour, brightness };
+        assert_eq!(exit_light_of(None, light(Some(LightMode::Game), None, 100)), LIGHTBAR_DEFAULT);
+        assert_eq!(exit_light_of(None, light(Some(LightMode::Off), None, 100)), LIGHTBAR_DEFAULT);
+        assert_eq!(exit_light_of(None, light(Some(LightMode::Fixed), Some([1, 2, 3]), 100)), [1, 2, 3]);
+        assert_eq!(exit_light_of(Some([9, 9, 9]), light(None, None, 100)), [9, 9, 9]);
+        assert_eq!(exit_light_of(Some([9, 9, 9]), light(Some(LightMode::Fixed), Some([100, 50, 0]), 50)), [50, 25, 0], "the player's wins");
+        assert_eq!(LIGHTBAR_DEFAULT, [0, 0, 0x40], "blue");
+        // The HID reader's report carries it with the light bar bit.
+        let r = output_report(Sony::DualSense, false, 48, 0, 0, Triggers::default(), Some(LIGHTBAR_DEFAULT), false, None);
+        assert_eq!(r[2] & 0x04, 0x04);
+        assert_eq!(&r[45..48], &LIGHTBAR_DEFAULT);
+    }
+
+    /// 19/12: the light's mode, colour and brightness, over the variable.
+    #[test]
+    fn luz_modo_cor_e_brilho() {
+        use live::{Light, LightMode};
+        let light = |mode, colour| Light { mode, colour, brightness: 100 };
+        assert_eq!(light(None, None).fixed(None), None, "untouched: the game's");
+        assert_eq!(light(None, None).fixed(Some([1; 3])), Some([1; 3]), "the variable's");
+        assert_eq!(light(Some(LightMode::Game), None).fixed(Some([1; 3])), None, "the game's over the variable");
+        assert_eq!(light(Some(LightMode::Off), Some([5; 3])).fixed(None), Some([0; 3]));
+        assert_eq!(light(Some(LightMode::Fixed), Some([5; 3])).fixed(Some([1; 3])), Some([5; 3]));
+        assert_eq!(light(Some(LightMode::Fixed), None).fixed(None), Some(LIGHT_FIXED_DEFAULT));
+        assert_eq!(at_brightness([200, 100, 3], 50), [100, 50, 1]);
+        assert_eq!(at_brightness([200, 100, 3], 0), [0; 3]);
+        // Black is a colour, not "none chosen".
+        live::set_light_colour(Some([0; 3]));
+        assert_eq!(live::light().colour, Some([0; 3]));
+        live::set_light_colour(None);
+        assert_eq!(live::light().colour, None);
+    }
+
+    /// B30: the Edge and firmware 2.24 get the improved rumble emulation:
+    /// valid_flag0 0x02 alone and valid_flag2's 0x04 while the motors run.
+    #[test]
+    fn vibracao_melhorada_edge_e_fw_0224() {
+        let mut feature = vec![0u8; 64];
+        feature[0] = FIRMWARE_FEATURE;
+        feature[44..46].copy_from_slice(&0x0224u16.to_le_bytes());
+        assert_eq!(firmware_version(&feature), Some(0x0224));
+        assert_eq!(firmware_version(&feature[..45]), None);
+        assert!(improved_rumble(false, Some(0x0224)));
+        assert!(improved_rumble(false, Some(0x0300)));
+        assert!(!improved_rumble(false, Some(0x0223)));
+        assert!(!improved_rumble(false, None));
+        assert!(improved_rumble(true, None), "the Edge");
+        for bluetooth in [false, true] {
+            let common = if bluetooth { 3 } else { 1 };
+            let r = output_report_with(Sony::DualSense, bluetooth, 48, 0x8000, 0x4000, Triggers::default(), None, false, None, true);
+            assert_eq!(r[common], 0x02, "bluetooth {bluetooth}");
+            assert_eq!(r[common + 38] & 0x04, 0x04);
+            assert_eq!((r[common + 2], r[common + 3]), (0x40, 0x80), "the motors where they were");
+            let old = output_report(Sony::DualSense, bluetooth, 48, 0x8000, 0x4000, Triggers::default(), None, false, None);
+            assert_eq!(old[common], 0x03);
+            assert_eq!(old[common + 38], 0);
+        }
+        // Still motors with the audio haptics: neither emulation.
+        let r = output_report_with(Sony::DualSense, false, 48, 0, 0, Triggers::default(), None, true, None, true);
+        assert_eq!((r[1], r[39]), (0, 0));
+        // The DualShock 4 is left as it was.
+        let ds4 = output_report_with(Sony::DualShock4, false, 32, 0x8000, 0, Triggers::default(), None, false, None, true);
+        assert_eq!(ds4, output_report(Sony::DualShock4, false, 32, 0x8000, 0, Triggers::default(), None, false, None));
+    }
+
+    /// M-C2, M-C1: the motors at the menu's strength; the PS button reads as
+    /// the Guide bit (never the title's: `chord::filter` takes it out).
+    #[test]
+    fn vibracao_pela_forca_e_botao_ps() {
+        assert_eq!(live::scale_rumble_at((0xFFFF, 0x8000), 100), (0xFFFF, 0x8000));
+        assert_eq!(live::scale_rumble_at((0xFFFF, 0x8000), 50), (0x7FFF, 0x4000));
+        assert_eq!(live::scale_rumble_at((0xFFFF, 0x8000), 0), (0, 0));
+        let ps = parse(Sony::DualSense, &dualsense_usb([128; 4], [0, 0], [0x08, 0, 0x01]), false).unwrap();
+        assert_eq!(ps.buttons & super::super::chord::GUIDE, super::super::chord::GUIDE);
+        let touch = parse(Sony::DualSense, &dualsense_usb([128; 4], [0, 0], [0x08, 0, 0x02]), false).unwrap();
+        assert_eq!(touch.buttons, VIEW);
     }
 }

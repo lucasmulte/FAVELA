@@ -500,17 +500,23 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         wm::WM_MOVE | wm::WM_SIZE | wm::WM_ACTIVATE | wm::WM_DISPLAYCHANGE | wm::WM_DPICHANGED => {
             mnk::refresh_cursor_clip(hwnd);
         }
-        wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
+        // B16: F6 and the sensitivity keys are not the player's while the F10
+        // menu or the small window has the input; the sensitivity keys by the
+        // character they print (on ABNT2 the acute is no step).
+        wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 && mnk::own_keys_act() => match wparam as u32 {
             mnk::VK_TOGGLE => {
                 mnk::toggle_capture();
                 return Some(0);
             }
-            mnk::VK_SENS_DOWN if mnk::native_mouse_enabled() => {
-                mnk::adjust_mouse_sensitivity(1.0 / 1.15);
-            }
-            mnk::VK_SENS_UP if mnk::native_mouse_enabled() => {
-                mnk::adjust_mouse_sensitivity(1.15);
-            }
+            vk if mnk::native_mouse_enabled() => match mnk::sensitivity_step(vk) {
+                Some(false) => {
+                    mnk::adjust_mouse_sensitivity(1.0 / 1.15);
+                }
+                Some(true) => {
+                    mnk::adjust_mouse_sensitivity(1.15);
+                }
+                None => {}
+            },
             _ => {}
         },
         _ => {}
@@ -543,6 +549,11 @@ extern "system" fn window_proc(
             // SAFETY: the system's WINDOWPOS for this message, ours to change before it is used.
             unsafe { (*(lparam as *mut wm::WINDOWPOS)).flags |= wm::SWP_NOACTIVATE };
         }
+    }
+    // FAVELA (20/12): in the player's benchmark the keys and the mouse go no further, and
+    // Alt+F4 cancels it.
+    if let Some(answer) = crate::bench::product::window_message(hwnd, message, wparam, lparam) {
+        return answer;
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
@@ -578,6 +589,11 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // C3 (B01): what is typed, for our own menus' search; C4 (M-K2): the
+    // pointer over them. Both with or without `LARP_MNK`, and the title still
+    // gets the message.
+    typed_message(message, wparam, lparam);
+    super::gameinput::mnk::overlay_message(hwnd, message, wparam);
     // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages
     // in place of the built-in mouse and keyboard, which then sees none of them.
     if let Some(answer) = mouse_and_keyboard(hwnd, message, wparam, lparam) {
@@ -597,14 +613,88 @@ extern "system" fn window_proc(
     }
 }
 
-/// Contract C3 (F10 input plan, 16/12): the characters typed into our own
-/// menus (`WM_CHAR`), in order, while the small window takes the input or
-/// the F10 menu captures text. Nothing pushes them yet: P1 does.
+/// Contract C3 (F10 input plan, 16/12; B01): the characters typed into our
+/// own menus (`WM_CHAR`), in order, while the small window takes the input.
 static TYPED: Mutex<Vec<char>> = Mutex::new(Vec::new());
+/// The same from the keys going down (`ToUnicodeEx`), for a title whose
+/// message loop never calls `TranslateMessage` (no `WM_CHAR` then): used
+/// until the first `WM_CHAR` is seen, then dropped for good.
+static TYPED_BY_KEY: Mutex<Vec<char>> = Mutex::new(Vec::new());
+static WM_CHAR_SEEN: AtomicBool = AtomicBool::new(false);
+/// At most this many characters wait (a key held repeats).
+const MOST_TYPED: usize = 64;
 
-/// Contract C3: the characters typed since the last call, taken.
+/// Adds `c` to `queue` unless it is a control character (Backspace, Enter
+/// and Escape are read as keys) or the queue is full. Pure.
+fn typed_push(queue: &mut Vec<char>, c: char) {
+    if !c.is_control() && queue.len() < MOST_TYPED {
+        queue.push(c);
+    }
+}
+
+/// [`typed_push`] for the hub's tests.
+#[cfg(test)]
+pub(crate) fn typed_push_for_test(queue: &mut Vec<char>, c: char) {
+    typed_push(queue, c);
+}
+
+/// Whether what is typed is one of our menus' (C3): the small window's
+/// search, or an open list of values of the F10 menu (M-F4). Pure.
+pub(crate) fn typing_wanted(window_takes: bool, list_open: bool) -> bool {
+    window_takes || list_open
+}
+
+/// The window's typing (the title's thread), while one of our menus takes
+/// it; nothing is taken from the title.
+fn typed_message(message: u32, wparam: WPARAM, lparam: LPARAM) {
+    if !typing_wanted(crate::mods_janela::takes_input(), crate::settings::text_capture()) {
+        return;
+    }
+    let lock = |m: &'static Mutex<Vec<char>>| m.lock().unwrap_or_else(|e| e.into_inner());
+    match message {
+        wm::WM_CHAR => {
+            if !WM_CHAR_SEEN.swap(true, Ordering::Relaxed) {
+                lock(&TYPED_BY_KEY).clear();
+            }
+            if let Some(c) = char::from_u32(wparam as u32) {
+                typed_push(&mut lock(&TYPED), c);
+            }
+        }
+        wm::WM_KEYDOWN if !WM_CHAR_SEEN.load(Ordering::Relaxed) => {
+            if let Some(c) = char_of_key(wparam as u32, ((lparam >> 16) & 0x1FF) as u32) {
+                typed_push(&mut lock(&TYPED_BY_KEY), c);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The character key `vk` (scan code `scan`) gives on the window thread's
+/// layout, by `ToUnicodeEx` with flag 0x4: the keyboard's state is left as
+/// it is, so a dead key (ABNT2's accents) the title's own translation
+/// waits on is not spent. An accent is then lost (`á` is `a`), which the
+/// search does not mind (it looks without accents).
+fn char_of_key(vk: u32, scan: u32) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardState, ToUnicodeEx};
+    let mut state = [0u8; 256];
+    let mut out = [0u16; 8];
+    // SAFETY: buffers of the sizes given, on the window's own thread.
+    let n = unsafe {
+        if GetKeyboardState(state.as_mut_ptr()) == 0 {
+            return None;
+        }
+        ToUnicodeEx(vk, scan, state.as_ptr(), out.as_mut_ptr(), out.len() as i32, 0x4, GetKeyboardLayout(0))
+    };
+    (n >= 1).then(|| char::decode_utf16(out[..n as usize].iter().copied()).next()?.ok()).flatten()
+}
+
+/// Contract C3: the characters typed since the last call, taken; none kept
+/// while the small window does not take the input.
 pub fn typed_take() -> Vec<char> {
-    std::mem::take(&mut *TYPED.lock().unwrap_or_else(|e| e.into_inner()))
+    let lock = |m: &'static Mutex<Vec<char>>| m.lock().unwrap_or_else(|e| e.into_inner());
+    let by_key = std::mem::take(&mut *lock(&TYPED_BY_KEY));
+    let typed = std::mem::take(&mut *lock(&TYPED));
+    if WM_CHAR_SEEN.load(Ordering::Relaxed) { typed } else { by_key }
 }
 
 static ENDING: AtomicBool = AtomicBool::new(false);
@@ -621,6 +711,11 @@ pub fn title_ending() -> bool {
 /// the player asks for comes here: the window's close button and Alt+F4,
 /// and the title's own exit item in the pause menu (`crate::exit_item`).
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+    // FAVELA (20/12): in the player's benchmark an end asked for is a cancel: the runner writes
+    // what it has and ends the title itself.
+    if crate::bench::product::close_asked(why) {
+        return;
+    }
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -723,9 +818,18 @@ pub fn wait_for_previous() {
     }
 }
 
+/// The code [`end`] ends the process with (0 unless [`set_exit_code`]).
+static EXIT_CODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// FAVELA (14/12): the process ends with `code` instead of 0 (the
+/// benchmark's route says how it ended, `crate::bench`).
+pub(crate) fn set_exit_code(code: u32) {
+    EXIT_CODE.store(code, Ordering::SeqCst);
+}
+
 fn end() {
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), EXIT_CODE.load(Ordering::SeqCst)) };
 }
 
 pub(crate) fn module() -> HleModule {

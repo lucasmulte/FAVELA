@@ -355,6 +355,11 @@ fn look() {
     if s.unread && super::write_file(s).is_err() {
         return;
     }
+    // (The F10 menu's change of the last moments goes first: what is read
+    // below takes the place of the state's file.)
+    if super::menu::save_pending(s) {
+        return;
+    }
     // (Not UTF-8 is read as Windows-1252, as the start reads it.)
     let disk = match super::read_text(&s.path) {
         Ok(text) => Some(text),
@@ -436,6 +441,7 @@ fn look() {
         }
     }
     s.file = file::File::parse(&text);
+    s.menu.synced = Some(s.file.text());
     // (The disk's text, read now: what was not read at the start is.)
     s.unread = false;
     if let Some(a) = adopt().as_mut() {

@@ -15,7 +15,7 @@
 //! pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -44,6 +44,13 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// B13 (F10 input plan, 16/12): the key caps of the driver's seat (W
+    /// on the throttle, the clicks on the shoulders). The hook picks it in
+    /// place of [`Style::KeyCaps`] by the seat ([`set_seat`]); no
+    /// `LARP_PROMPTS` names it.
+    KeyCapsDriving,
+    /// B13: the key caps of a pilot's seat (a plane, a helicopter).
+    KeyCapsFlying,
 }
 
 impl Style {
@@ -60,6 +67,8 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::KeyCapsDriving => key_caps_for(movie, glyph, SEAT_DRIVER),
+            Self::KeyCapsFlying => key_caps_for(movie, glyph, SEAT_PILOT),
         }
     }
 }
@@ -418,15 +427,21 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+static BOUND_KEYS: Mutex<Option<&'static [(PadControl, Vec<u8>)]>> = Mutex::new(None);
+
+/// What `of` holds (a panic elsewhere leaves it whole: one pointer).
+fn held<T: Copy>(of: &Mutex<Option<T>>) -> Option<T> {
+    *of.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
+/// instead of the stand-in pad's. Called before the hook is placed, and
+/// again when the player changes `bindings.ini` (what is drawn from then on
+/// shows them; kept for the run, as few as the player's changes). A control that none of its keys can name
 /// (bound to the mouse wheel, or not at all: the right stick is the mouse)
 /// keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) {
+    *BOUND_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::leak(keys));
 }
 
 /// Contract C9 (F10 input plan, 16/12; M-K8): the prompts' style the F10
@@ -441,17 +456,81 @@ pub enum StyleChoice {
     Keyboard,
 }
 
-/// The [`StyleChoice`] set last, as its `u8`. Kept, read by nothing yet:
-/// P1 has the hook follow it.
+/// The [`StyleChoice`] set last, as its `u8`: the hook follows it
+/// ([`look_for`]), over `LARP_PROMPTS` and the device in use (M-K8).
 static STYLE_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Contract C9: the prompts' style, set live.
+/// Contract C9: the prompts' style, set live (M-K8). The icons already on
+/// screen follow it at the next frame.
 pub fn set_style(choice: StyleChoice) {
     STYLE_CHOICE.store(choice as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// B13: the player's seat, for the key caps of that seat: on foot, driving,
+/// flying, a passenger (`gameinput::mnk` sets it every poll).
+pub const SEAT_ON_FOOT: u8 = 0;
+pub const SEAT_DRIVER: u8 = 1;
+pub const SEAT_PILOT: u8 = 2;
+pub const SEAT_PASSENGER: u8 = 3;
+const SEATS: usize = 4;
+
+static SEAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SEAT_ON_FOOT);
+
+/// B13: the player sits in `seat` now ([`SEAT_ON_FOOT`] and the others).
+pub fn set_seat(seat: u8) {
+    SEAT.store(seat.min(SEATS as u8 - 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// B13: the keys of each seat, by the seat's number: drawn into a look of
+/// their own each, so the prompts change with the seat.
+static SEAT_KEYS: Mutex<Option<&'static [Vec<(PadControl, Vec<u8>)>; SEATS]>> = Mutex::new(None);
+
+/// B13: has each seat's key caps show its own keys (`gameinput::mnk::seat_prompt_keys`).
+/// Called as [`use_bound_keys`].
+pub fn use_seat_keys(tables: [Vec<(PadControl, Vec<u8>)>; SEATS]) {
+    *SEAT_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::leak(Box::new(tables)));
+}
+
+/// The look the prompts show from what the device in use wants
+/// (`wanted`), the menu's choice ([`StyleChoice`] as its `u8`) and the
+/// seat (only when the seats have keys of their own, `by_seat`). Pure.
+pub(crate) fn look_for(wanted: Option<Style>, choice: u8, seat: u8, by_seat: bool) -> Option<Style> {
+    let style = match choice {
+        1 => None,
+        2 => Some(Style::PlayStation),
+        3 => Some(Style::KeyCaps),
+        _ => wanted,
+    };
+    match (style, seat) {
+        (Some(Style::KeyCaps), SEAT_DRIVER) if by_seat => Some(Style::KeyCapsDriving),
+        (Some(Style::KeyCaps), SEAT_PILOT) if by_seat => Some(Style::KeyCapsFlying),
+        _ => style,
+    }
+}
+
+/// [`look_for`] with the menu's choice and the seat now.
+pub(crate) fn look_now(wanted: Option<Style>) -> Option<Style> {
+    use std::sync::atomic::Ordering::Relaxed;
+    look_for(wanted, STYLE_CHOICE.load(Relaxed), SEAT.load(Relaxed), held(&SEAT_KEYS).is_some())
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<KeyArt>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    input_labels_for(SEAT_ON_FOOT, controls)
+}
+
+/// The labels of `controls` in `seat`'s key caps: its own keys when the
+/// seats have them, else the bound keys, else the stand-in pad's.
+fn input_labels_for(seat: u8, controls: &[PadControl]) -> Option<Vec<KeyArt>> {
+    labels_for(seat_table(held(&SEAT_KEYS), held(&BOUND_KEYS), seat), controls)
+}
+
+/// The keys of `seat` from the seats' tables, else `bound`. Pure.
+fn seat_table<'a>(
+    seats: Option<&'a [Vec<(PadControl, Vec<u8>)>; SEATS]>,
+    bound: Option<&'a [(PadControl, Vec<u8>)]>,
+    seat: u8,
+) -> Option<&'a [(PadControl, Vec<u8>)]> {
+    seats.and_then(|t| t.get(usize::from(seat))).map(Vec::as_slice).or(bound)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -803,6 +882,20 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    key_caps_for(movie, glyph, SEAT_ON_FOOT)
+}
+
+/// [`key_caps`] with the keys of `seat` (B13).
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+pub(crate) fn key_caps_for(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    seat: u8,
+) -> Result<Vec<u8>, Refusal> {
+    let input_labels = |controls: &[PadControl]| input_labels_for(seat, controls);
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
@@ -826,7 +919,7 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(keys) = controls(*number).and_then(|c| input_labels(c)) else {
             continue;
         };
         let Some(label) =
@@ -861,11 +954,20 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
+        Some(Style::KeyCapsDriving) => b"platform_kdrv",
+        Some(Style::KeyCapsFlying) => b"platform_kfly",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(Style::PlayStation)];
+/// B13: the seats' key caps after the first three, so these keep their places.
+pub(crate) const LOOKS: [Option<Style>; 5] = [
+    None,
+    Some(Style::KeyCaps),
+    Some(Style::PlayStation),
+    Some(Style::KeyCapsDriving),
+    Some(Style::KeyCapsFlying),
+];
 
 /// The package prefix of the live icon classes, which show every look and
 /// keep showing the one picked now.
@@ -876,7 +978,8 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
-pub(crate) const LOOK_MARKERS: [&[u8]; 3] = [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2"];
+pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] =
+    [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2", b"larp_look.L3", b"larp_look.L4"];
 
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
@@ -902,7 +1005,7 @@ pub(crate) struct Exported {
 /// of that icon in each look (`classes`: the class of each look of
 /// [`LOOKS`]) and show the one whose marker the probe answers with, frame
 /// by frame.
-fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
+fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; LOOKS.len()])]) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
     let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
     let markers: Vec<u32> = LOOK_MARKERS
@@ -919,7 +1022,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
     let base = abc.class_name(LIVE_BASE)?;
-    let slots = [abc.qname(b"", b"larpLook0"), abc.qname(b"", b"larpLook1"), abc.qname(b"", b"larpLook2")];
+    let slots: Vec<u32> = (0..LOOKS.len()).map(|look| abc.qname(b"", format!("larpLook{look}").as_bytes())).collect();
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let add_listener = abc.qname(b"", b"addEventListener");
@@ -930,7 +1033,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation): an instance of each, added as
+    // constructor(xbox, keys, playstation, keys driving, keys flying): an instance of each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new().getlocal(0).pushscope().getlocal(0).constructsuper(0);
@@ -954,9 +1057,9 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         .callpropvoid(frame, 1)
         .returnvoid();
     let constructor = Body {
-        parameters: 3,
+        parameters: LOOKS.len() as u32,
         max_stack: 8,
-        locals: 4,
+        locals: LOOKS.len() as u32 + 1,
         code,
     };
     // larpFrame(event): the look picked now is the marker the probe gives;
@@ -970,7 +1073,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         .pushstring(probe)
         .callproperty(get_definition, 1)
         .setlocal(2);
-    for look in 1..3 {
+    for look in 1..LOOKS.len() {
         code = code
             .getlocal(0)
             .getproperty(slots[look])
@@ -979,21 +1082,15 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
             .strictequals()
             .setproperty(visible);
     }
-    code = code
-        .getlocal(0)
-        .getproperty(slots[0])
-        .getlocal(2)
-        .getlex(markers[1])
-        .strictequals()
-        .not()
-        .getlocal(2)
-        .getlex(markers[2])
-        .strictequals()
-        .not()
-        .bitand()
-        .convert_b()
-        .setproperty(visible)
-        .returnvoid();
+    // The Xbox one: none of the others' markers.
+    code = code.getlocal(0).getproperty(slots[0]);
+    for look in 1..LOOKS.len() {
+        code = code.getlocal(2).getlex(markers[look]).strictequals().not();
+        if look > 1 {
+            code = code.bitand();
+        }
+    }
+    code = code.convert_b().setproperty(visible).returnvoid();
     let on_frame = Body {
         parameters: 1,
         max_stack: 6,
@@ -1011,10 +1108,10 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
             let class = abc.class_name(class)?;
             code = code.getlex(class);
         }
-        code = code.constructsuper(3).returnvoid();
+        code = code.constructsuper(LOOKS.len() as u32).returnvoid();
         let constructor = Body {
             parameters: 0,
-            max_stack: 4,
+            max_stack: LOOKS.len() as u32 + 1,
             locals: 1,
             code,
         };
@@ -1075,7 +1172,7 @@ pub(crate) fn with_alternates(
     // A live class for each icon some look has; a look without it shows the
     // first look that has it.
     let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let live: Vec<(u32, [Vec<u8>; 3])> = (0..u64::BITS)
+    let live: Vec<(u32, [Vec<u8>; LOOKS.len()])> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
             let first = exported
@@ -1785,5 +1882,59 @@ mod tests {
             assert!(classes.contains(&(id, class)));
         }
         assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
+    }
+}
+
+/// The F10 input plan's tests (P1, 16/12): the key caps of each seat (B13)
+/// and the menu's style (M-K8).
+#[cfg(test)]
+mod seat_tests {
+    use larp_core::pad::PadControl as C;
+
+    use super::{
+        KeyArt, SEAT_DRIVER, SEAT_ON_FOOT, SEAT_PASSENGER, SEAT_PILOT, Style, labels_for, look_for, seat_table,
+    };
+
+    fn tables() -> [Vec<(C, Vec<u8>)>; 4] {
+        let foot = vec![(C::RightTrigger, vec![1]), (C::LeftStickUp, vec![b'W'])];
+        let driver = vec![(C::RightTrigger, vec![b'W']), (C::RightShoulder, vec![1])];
+        let pilot = vec![(C::RightTrigger, vec![b'W']), (C::X, vec![b'A'])];
+        [foot.clone(), driver, pilot, foot]
+    }
+
+    #[test]
+    fn tabela_motorista_mostra_w_no_rt() {
+        let t = tables();
+        let driver = seat_table(Some(&t), None, SEAT_DRIVER);
+        assert_eq!(labels_for(driver, &[C::RightTrigger]), Some(vec![KeyArt::Text("W")]));
+        let foot = seat_table(Some(&t), None, SEAT_ON_FOOT);
+        assert_ne!(labels_for(foot, &[C::RightTrigger]), Some(vec![KeyArt::Text("W")]), "on foot: the click");
+    }
+
+    #[test]
+    fn troca_de_assento_troca_tabela() {
+        let t = tables();
+        assert_eq!(seat_table(Some(&t), None, SEAT_PILOT).map(<[_]>::len), Some(2));
+        assert_eq!(seat_table(Some(&t), None, SEAT_PASSENGER), Some(t[0].as_slice()));
+        // Without the seats' keys, the bound keys, whatever the seat.
+        let bound = vec![(C::A, vec![0x20])];
+        assert_eq!(seat_table(None, Some(&bound), SEAT_DRIVER), Some(bound.as_slice()));
+        // The look follows the seat, only for the key caps and with the seats' keys.
+        assert_eq!(look_for(Some(Style::KeyCaps), 0, SEAT_DRIVER, true), Some(Style::KeyCapsDriving));
+        assert_eq!(look_for(Some(Style::KeyCaps), 0, SEAT_PILOT, true), Some(Style::KeyCapsFlying));
+        assert_eq!(look_for(Some(Style::KeyCaps), 0, SEAT_PASSENGER, true), Some(Style::KeyCaps));
+        assert_eq!(look_for(Some(Style::KeyCaps), 0, SEAT_DRIVER, false), Some(Style::KeyCaps));
+        assert_eq!(look_for(Some(Style::PlayStation), 0, SEAT_DRIVER, true), Some(Style::PlayStation));
+        assert_eq!(look_for(None, 0, SEAT_DRIVER, true), None);
+    }
+
+    #[test]
+    fn estilo_do_menu_por_cima() {
+        // Auto (0): as the device in use; Xbox (1), PlayStation (2), keyboard (3).
+        assert_eq!(look_for(Some(Style::PlayStation), 0, SEAT_ON_FOOT, true), Some(Style::PlayStation));
+        assert_eq!(look_for(Some(Style::PlayStation), 1, SEAT_ON_FOOT, true), None);
+        assert_eq!(look_for(None, 2, SEAT_ON_FOOT, true), Some(Style::PlayStation));
+        assert_eq!(look_for(None, 3, SEAT_DRIVER, true), Some(Style::KeyCapsDriving));
+        assert_eq!(super::StyleChoice::Keyboard as u8, 3);
     }
 }

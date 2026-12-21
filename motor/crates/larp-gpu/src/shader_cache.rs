@@ -213,6 +213,12 @@ fn build() -> &'static [u8; 32] {
             fog_tile_bounds = larp_shader::emit::fog_tile_bounds(),
             water_resolve = larp_shader::emit::water_resolve(),
             shadow_pairs = larp_shader::emit::shadow_pairs(),
+//~ ray tracing
+            shadow_wavewide = larp_shader::emit::shadow_wavewide(),
+            shadow_loops_open = larp_shader::emit::shadow_loops_open(),
+            classifier_uint = larp_shader::emit::classifier_uint(),
+            compare_reduction = larp_shader::emit::compare_reduction(),
+//~ end
             decal_cb = larp_shader::emit::decal_cb(),
             legacy_z = larp_shader::emit::legacy_z(),
             legacy_kpos = ?larp_shader::emit::legacy_kpos(),
@@ -230,6 +236,44 @@ fn build() -> &'static [u8; 32] {
              rounded min/max mips, SSR pre-passes wave-wide, f16 to nearest even without the bit path, \
              mesh groups folded to one wave of 32"
         );
+//~ ray tracing
+        if larp_shader::emit::gi_ultra_cache() {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "shader translator: LARP_GI_ULTRA_CACHE: the reflections' temporal resolves (71883e40, 34992f2b) \
+                 with 4,608 bytes of group memory, 16 entries a column"
+            );
+        }
+        if larp_shader::emit::gi_ultra_filter() {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "shader translator: LARP_GI_ULTRA_FILTER: the reflections' spatial filters (63381c32, ff6fdf23) \
+                 write each pixel from its own texel when the trace is as wide as the screen"
+            );
+        }
+        if larp_shader::emit::gi_ultra_tiles().corner {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "shader translator: LARP_GI_ULTRA_TILES: the same filters take a tile's corner in pixels, not in \
+                 pixels over two, when the trace is as wide as the screen"
+            );
+        }
+        if let Some(asked) = larp_shader::emit::gi_ultra_tiles_refused() {
+            tracing::warn!(
+                target: "larp_gpu::host",
+                asked,
+                filter = larp_shader::emit::gi_ultra_filter(),
+                "LARP_GI_ULTRA_TILES does nothing: it takes 1, corner or record, and needs LARP_GI_ULTRA_FILTER on"
+            );
+        }
+        if larp_shader::emit::light_atlas_groups() {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "shader translator: LARP_LIGHT_ATLAS_GROUPS: the particle light atlas' arguments (dc20f390) \
+                 in rows of 32,768 groups at most, not 65,536"
+            );
+        }
+//~ end
         let mut hash = blake3::Hasher::new();
 //~ ray tracing
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {

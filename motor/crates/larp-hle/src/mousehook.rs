@@ -148,7 +148,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     crate::mechanics::autocenter::note_camera_turned();
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = mnk::mouse_sensitivity();
+        // M-K1: the F10 menu's multiplier while aiming on foot.
+        let sens = mnk::mouse_sensitivity() * mnk::aim_factor();
         let invert_y = mnk::mouse_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
@@ -667,6 +668,17 @@ pub fn camera_in_play() -> bool {
     let base = camera_base();
     // SAFETY: `camera_base` is set only for the known build.
     base != 0 && unsafe { menu_or_paused_cause_in(base) }.is_none()
+}
+
+/// FAVELA (14/12): the first check that holds the game out of play (as [`camera_in_play`] reads
+/// it), for the benchmark's invalidation; `Some("no_image")` before [`know_image`] or [`install`].
+pub fn pause_cause() -> Option<&'static str> {
+    let base = camera_base();
+    if base == 0 {
+        return Some("no_image");
+    }
+    // SAFETY: `camera_base` is set only for the known build.
+    unsafe { menu_or_paused_cause_in(base) }
 }
 
 /// FAVELA: [`vehicle_seat`] for the gameplay mechanics: none out of play or before

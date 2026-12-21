@@ -80,7 +80,13 @@ impl HostPolicy {
         }
         let found = imp::resolve(dll, symbol)?;
         // FAVELA: the launcher's preparation of the shaders has no sound (`crate::quiet_audio`).
-        Some(crate::quiet_audio::instead(dll, symbol, found).unwrap_or(found))
+        // Otherwise its errors and gaps are told (`crate::audio_watch`).
+        let instead = if larp_gpu::prep_only::on() {
+            crate::quiet_audio::instead(dll, symbol, found)
+        } else {
+            crate::quiet_audio::creation(dll, symbol).and_then(|kind| crate::audio_watch::xaudio::instead(kind, found))
+        };
+        Some(instead.unwrap_or(found))
     }
 }
 

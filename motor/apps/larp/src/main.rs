@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod alloc16;
 mod census;
 mod copyback;
 #[cfg(windows)]
@@ -288,6 +289,8 @@ fn main() -> Result<()> {
 /// (`LARP_DATA_DIR`; code 7: the player's saves are never used); the start screen answered
 /// (`LARP_AUTO_START=1`); and nothing of the player's runs ([`stripped_in_prep_only`]).
 fn prep_only_env() {
+    // (And the player's benchmark's, `LARP_BENCH_PRODUTO=1`: refused unless on a copy.)
+    larp_hle::bench::product::begin();
     if !larp_hle::prep_only::on() {
         return;
     }

@@ -36,6 +36,10 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// FAVELA (20/12): the longest the driver's sleep holds a game tick back
+    /// (`larp_gpu::reflex::set_sleep_limit`): 0 as long as it says, -1 chosen
+    /// by what the card does, else milliseconds.
+    ReflexSleepLimit,
     /// FAVELA: NVIDIA Reflex 2 Frame Warp (`larp_gpu::framewarp`), experimental:
     /// 0 off, 1 on. Never with frame generation; needs Reflex and NVIDIA's
     /// component.
@@ -95,8 +99,8 @@ pub enum Target {
     /// Generation with XeLL, Intel's swap chain (`larp_gpu::xefg`). Taken once,
     /// before the device (Streamline) or the swap chain (XeSS-FG) is made.
     FrameGenerationBackend,
-    /// FAVELA: DLSS 5, NVIDIA's neural rendering (`larp_gpu::dlss::neural_rendering`):
-    /// 0 off, the only value until NVIDIA publishes its plugin.
+    /// FAVELA: DLSS 5, NVIDIA's neural rendering (`larp_gpu::nr`): 0 off, 1 on
+    /// (held off there until its picture is proven).
     NeuralRendering,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
@@ -130,7 +134,8 @@ pub enum Target {
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
     /// The performance panel in the corner (`larp_gpu::overlay::perf`): 0
-    /// none, 1 the small one. The whole one is F9's alone, for the session.
+    /// none, 1 simple, 2 detailed, 3 full. F9 goes round them and writes the
+    /// choice here; none from the factory (the owner's order of 20/12).
     FpsCounter,
     /// FAVELA (13/12): how much of the processor the preparation of the
     /// shaders may take (`larp_gpu::prep::set_cpu_limit`), in percent: 50, 80,
@@ -154,6 +159,15 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// FAVELA (19/12): a screen effect of the title's camera kept (1, the
+    /// title's own) or left out (0), by [`CameraEffect`].
+    Camera(CameraEffect),
+    /// FAVELA (19/12): how the frame counter and F9's panel are drawn
+    /// (`larp_gpu::overlay`), by [`OverlayPart`].
+    Overlay(OverlayPart),
+    /// FAVELA (19/12): the layer's caches given up when the card's use passes
+    /// the system's budget (`larp_gpu::cardmem::ask_trim`): 0 off, 1 on.
+    VramTrim,
     /// FAVELA (16/12, build de teste do dono): an experiment in measurement: the variable `.0`
     /// (a `LARP_*` switch) given the value `.1` at the next start when the line is on
     /// (`larp_hle::settings::apply_experiments`, before the title and any translation read it),
@@ -175,6 +189,7 @@ impl Target {
             Target::Ambient => Some("1.3"),
             Target::DisplayMode => Some("the launcher's, else fullscreen"),
             Target::Reflex => Some("on"),
+            Target::ReflexSleepLimit => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::Xell => Some("on"),
             Target::AntiLag => Some("off"),
@@ -192,7 +207,7 @@ impl Target {
             Target::Mechanic(Mechanic::VehicleAutoCenter) => Some("on"),
             Target::Mechanic(Mechanic::NoLetterbox) => Some("off"),
             Target::Language => Some("English"),
-            Target::FpsCounter => Some("small"),
+            Target::FpsCounter => Some("off"),
             Target::PrepCpuLimit => Some("100%"),
             Target::Console => Some("series-x"),
             Target::HostRt => Some("off"),
@@ -200,6 +215,11 @@ impl Target {
             Target::Hdr(HdrPart::MaxNits) => Some("auto"),
             Target::Hdr(HdrPart::PaperWhite) => Some("150"),
             Target::Experiment(..) => Some("off"),
+            Target::Camera(_) => Some("on"),
+            Target::Overlay(OverlayPart::Position) => Some("top_left"),
+            Target::Overlay(OverlayPart::Opacity | OverlayPart::Size) => Some("100%"),
+            Target::Overlay(OverlayPart::Graph) => Some("12s"),
+            Target::VramTrim => Some("off"),
         }
     }
 
@@ -211,6 +231,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::ReflexSleepLimit
             | Target::FrameWarp
             | Target::Xell
             | Target::AntiLag
@@ -237,9 +258,39 @@ impl Target {
             | Target::HostRt
             | Target::Hdr(_)
             | Target::Experiment(..)
+            | Target::Camera(_)
+            | Target::Overlay(_)
+            | Target::VramTrim
             | Target::Language => false,
         }
     }
+}
+
+/// FAVELA (19/12): the screen effects of the title's camera the player may
+/// leave out ([`Target::Camera`]): the aiming and speed vignette is the
+/// title's own code's (`larp_hle::mechanics::aimvignette`), the others its
+/// programs' (`larp_gpu::camera`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraEffect {
+    Vignette,
+    AimVignette,
+    DarkEdges,
+    HeatHaze,
+    DepthOfField,
+}
+
+/// FAVELA (19/12): what of the frame counter's and F9's panel an option
+/// sets ([`Target::Overlay`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayPart {
+    /// The corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+    Position,
+    /// How opaque the panel's ground is, percent.
+    Opacity,
+    /// Its size, percent.
+    Size,
+    /// The graph: 0 none, 1 the last twelve seconds, 2 the last 120 frames.
+    Graph,
 }
 
 /// FAVELA (13/12): the three values of HDR10 presentation ([`Target::Hdr`]).
@@ -521,6 +572,39 @@ const fn fov(key: &'static str, label: &'static str, about: &'static str, view: 
     }
 }
 
+/// FAVELA (19/12): why the camera's effects wait for the next start: the
+/// title's programs are taken in with or without them once.
+pub const CAMERA_WHEN: &str = "the game's programs are taken in with or without it once, at start";
+
+/// FAVELA (19/12): one screen effect of the title's camera ([`Target::Camera`]).
+const fn camera(key: &'static str, label: &'static str, about: &'static str, effect: CameraEffect, env: &'static str) -> Setting {
+    Setting {
+        key,
+        page: Page::Picture,
+        label,
+        about,
+        target: Target::Camera(effect),
+        choices: SWITCH,
+        when: match effect {
+            CameraEffect::AimVignette => NO_LETTERBOX_WHEN,
+            _ => When::Start(CAMERA_WHEN),
+        },
+        env: Some(env),
+    }
+}
+
+/// FAVELA (19/12): one option of the frame counter's panel ([`Target::Overlay`]).
+const fn overlay(
+    key: &'static str,
+    label: &'static str,
+    about: &'static str,
+    part: OverlayPart,
+    choices: &'static [Choice],
+    env: &'static str,
+) -> Setting {
+    Setting { key, page: Page::Picture, label, about, target: Target::Overlay(part), choices, when: When::Now, env: Some(env) }
+}
+
 /// FAVELA: the key of Frame Warp (`frame_warp = off|on`).
 pub const FRAME_WARP_KEY: &str = "frame_warp";
 
@@ -639,6 +723,17 @@ pub const HELD_WITHOUT_RAYS: &[(&str, &str)] = &[
 /// descriptor read only as data"). To be emptied when they translate.
 pub const HELD_WITH_RAYS_TOO: &[&str] = &["rt_local_shadows"];
 
+/// FAVELA (18/12): the global illumination's key, the value it is held at while its
+/// ultra shows blue artifacts on the owner's PC (speckles and bands of blue/purple on
+/// ceilings, wooden walls and glass; "high" is clean - report
+/// `noite-1712-gi-ultra-codigo-2026-12-18.md`), and the variable that releases the
+/// hold for the A/B captures that prove a fix. The hold itself is the settings
+/// layer's (`held_gi_option` in larp-hle): the file keeps what it says, the title
+/// is given [`GI_HELD_VALUE`]. To be dropped when ultra is clean.
+pub const GI_QUALITY_KEY: &str = "global_illumination_quality";
+pub const GI_HELD_VALUE: &str = "high";
+pub const GI_ULTRA_HELD_ENV: &str = "LARP_GI_ULTRA_HELD";
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
@@ -650,7 +745,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "language",
         page: Page::Picture,
         label: "Language",
-        about: "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
+        about: "Display language for the menu, performance overlay and advisor: these change at once; the game's own texts and subtitles change at the next start.",
         target: Target::Language,
         choices: &[
             c("en", 0.0),
@@ -691,14 +786,46 @@ pub const SETTINGS: &[Setting] = &[
         key: "fps_counter",
         page: Page::Picture,
         label: "FPS counter",
-        about: "The small counter in the corner (the rate and the frame time): on or off. F9 shows the whole panel (memory and graph) for this session only; it never opens by itself at start.",
+        about: "What the corner of the screen shows: off, simple (the frame rate and, with frame generation, the game's own in green), detailed (also the frame time, the 1% low and the card's and processor's use) or full (also frame generation, the resolutions, the upscaler, the memory and the graph). F9 changes it while you play, and the choice is kept for the next start.",
         target: Target::FpsCounter,
-        // (the whole panel is F9's alone, for the session: no choice keeps
-        // it; an old `full` in the file is read as `small`, `parse`)
-        choices: &[c("off", 0.0), c("small", 1.0)],
+        // (the `small` of before is read as `simple`, `parse`)
+        choices: &[c("off", 0.0), c("simple", 1.0), c("detailed", 2.0), c("full", 3.0)],
         when: When::Now,
         env: None,
     },
+    // FAVELA (19/12): the counter's and F9's panel.
+    overlay(
+        "overlay_position",
+        "Counter position",
+        "The corner of the screen the frame counter and the F9 panel are in.",
+        OverlayPart::Position,
+        &[c("top_left", 0.0), c("top_right", 1.0), c("bottom_left", 2.0), c("bottom_right", 3.0)],
+        "LARP_OVERLAY_POSITION",
+    ),
+    overlay(
+        "overlay_opacity",
+        "Panel opacity",
+        "How opaque the ground of the F9 panel is. The text, the graph and the bars are always whole; the simple counter has no ground.",
+        OverlayPart::Opacity,
+        &[c("40%", 40.0), c("50%", 50.0), c("60%", 60.0), c("70%", 70.0), c("80%", 80.0), c("90%", 90.0), c("100%", 100.0)],
+        "LARP_OVERLAY_OPACITY",
+    ),
+    overlay(
+        "overlay_size",
+        "Panel size",
+        "The size of the frame counter and of the F9 panel. A panel that would not fit the screen is made smaller.",
+        OverlayPart::Size,
+        &[c("75%", 75.0), c("85%", 85.0), c("100%", 100.0), c("115%", 115.0), c("130%", 130.0), c("150%", 150.0)],
+        "LARP_OVERLAY_SIZE",
+    ),
+    overlay(
+        "overlay_graph",
+        "F9 graph",
+        "The frame-time graph of the F9 panel's full view: the last 12 seconds (the longest frame of each tenth of a second), the last 120 frames, or none. The lines across are 60 and 30 frames a second.",
+        OverlayPart::Graph,
+        &[c("off", 0.0), c("frames", 2.0), c("12s", 1.0)],
+        "LARP_OVERLAY_GRAPH",
+    ),
     // FAVELA (13/12): the user's limit on the processor while the shaders are prepared; also
     // the splash screen's button, which writes it here, and the launcher's.
     Setting {
@@ -1093,7 +1220,7 @@ pub const SETTINGS: &[Setting] = &[
         key: DLSS5_KEY,
         page: Page::Picture,
         label: "DLSS 5",
-        about: "NVIDIA's neural rendering: a model that adds light and material detail to the finished frame, beside upscaling and frame generation. A quality mode, not a speed one: the pass costs frames of its own (measured +9.4 ms at 4K on the project's card). It goes with the DLSS upscaler and NVIDIA's own components (sl.dlss_nr.dll and the model nvngx_dlssnr.dll, both signed by NVIDIA) in the package; without them the status line says they are not there. Taken at the next start.",
+        about: "NVIDIA's neural rendering: a model that adds light and material detail to the finished frame, beside upscaling and frame generation. A quality mode, not a speed one: the pass takes time of its own on every frame. It needs a GeForce RTX 50, DLSS as the upscaler and NVIDIA's own model (nvngx_dlssnr.dll, signed by NVIDIA), which does not come with this program; the status line says what is missing. Taken at the next start.",
         target: Target::NeuralRendering,
         choices: SWITCH,
         when: When::Start(DLSS5_WHEN),
@@ -1108,6 +1235,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "reflex_sleep_limit",
+        page: Page::Picture,
+        label: "Reflex wait limit",
+        about: "More frames a second in heavy scenes (up to 10 ms less a frame at 4K, measured) for 9 to 17 ms more delay on the pad. Reflex can hold the game back while the card stands empty: 15ms never lets it hold longer than that; auto does so only where the frame gets shorter. Needs NVIDIA Reflex on.",
+        target: Target::ReflexSleepLimit,
+        choices: &[c("off", 0.0), c("15ms", 15.0), c("auto", -1.0)],
+        when: When::Now,
+        env: Some("LARP_REFLEX_SLEEP_LIMIT"),
     },
     Setting {
         key: FRAME_WARP_KEY,
@@ -1171,6 +1308,17 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
     },
+    // FAVELA (19/12)
+    Setting {
+        key: "vram_trim",
+        page: Page::Picture,
+        label: "Trim the card's memory",
+        about: "When the game uses more of the card's memory than Windows gives it, the engine lets go of what it only keeps to save work (textures no longer on screen). No texture you see changes. Off by default: without it the same cache is given up little by little.",
+        target: Target::VramTrim,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_VRAM_TRIM"),
+    },
     Setting {
         key: "scaling_mode",
         page: Page::Picture,
@@ -1198,7 +1346,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default; automatically 0 when DLSS, FSR, or DittoSR is active unless overridden here or by LARP_KEEP_GAME_TAA=1).",
+        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default; automatically 0 when DLSS, FSR, or DittoSR is active unless overridden here or by LARP_KEEP_GAME_TAA=1 or LARP_KEEP_GAME_TAA_BELOW).",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
@@ -1238,6 +1386,42 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    // FAVELA (19/12): the camera's screen effects, each the game's own unless left out.
+    camera(
+        "vignette",
+        "Vignette",
+        "The darker corners of the picture. Off: the corners keep their brightness.",
+        CameraEffect::Vignette,
+        "LARP_VIGNETTE",
+    ),
+    camera(
+        "aim_vignette",
+        "Aiming and speed vignette",
+        "The darker border while aiming or moving very fast. Off: it does not come, and the brightness does not follow the aim either. Game build 1.0.2.1 only.",
+        CameraEffect::AimVignette,
+        "LARP_AIM_VIGNETTE",
+    ),
+    camera(
+        "dark_edges",
+        "Dark screen edges",
+        "The shade at the top, the bottom and the sides of the picture, strongest at night. Off: the picture is even. If square blocks show, turn it back on.",
+        CameraEffect::DarkEdges,
+        "LARP_DARK_EDGES",
+    ),
+    camera(
+        "heat_haze",
+        "Heat haze",
+        "The shimmer of hot air over the asphalt, engines and fire. Off: the air is still; fog and sky stay.",
+        CameraEffect::HeatHaze,
+        "LARP_HEAT_HAZE",
+    ),
+    camera(
+        "depth_of_field",
+        "Depth of field",
+        "The blur of what is out of focus (far scenery, cutscenes, the phone's camera). Off: everything is sharp.",
+        CameraEffect::DepthOfField,
+        "LARP_DEPTH_OF_FIELD",
+    ),
     Setting {
         key: "gamma",
         page: Page::Picture,
@@ -1572,5 +1756,36 @@ mod xess_tests {
         let at = |k: &str| SETTINGS.iter().position(|s| s.key == k).expect("the row");
         assert_eq!(at(XELL_KEY), at("frame_warp") + 1);
         assert!(at(XELL_KEY) < at("anti_lag"));
+    }
+}
+
+/// FAVELA (19/12): the camera's effects and the frame counter's panel.
+#[cfg(test)]
+mod camera_and_overlay_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn every_camera_effect_is_the_games_own_unless_left_out() {
+        let rows: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::Camera(_))).collect();
+        assert_eq!(rows.iter().map(|s| s.key).collect::<Vec<_>>(), ["vignette", "aim_vignette", "dark_edges", "heat_haze", "depth_of_field"]);
+        for s in rows {
+            assert_eq!(s.target.layer_default(), Some("on"), "{}", s.key);
+            assert!(matches!(s.when, When::Start(_)) && s.env.is_some() && !s.target.in_block(), "{}", s.key);
+            assert_eq!(s.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "on"], "{}", s.key);
+        }
+    }
+
+    #[test]
+    fn the_panels_options_take_hold_at_once_and_their_defaults_are_choices() {
+        let rows: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::Overlay(_) | Target::VramTrim)).collect();
+        assert_eq!(
+            rows.iter().map(|s| s.key).collect::<Vec<_>>(),
+            ["overlay_position", "overlay_opacity", "overlay_size", "overlay_graph", "vram_trim"]
+        );
+        for s in rows {
+            assert_eq!(s.when, When::Now, "{}", s.key);
+            let default = s.target.layer_default().expect("a default");
+            assert!(s.choices.iter().any(|c| c.text == default), "{}: {default}", s.key);
+        }
     }
 }

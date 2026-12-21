@@ -20,8 +20,13 @@
 pub(crate) mod draw;
 mod layout;
 mod look;
+pub(crate) mod notice_art;
 #[cfg(test)]
 mod render_check;
+#[cfg(any(test, feature = "render-check"))]
+pub mod retrato;
+mod slide;
+pub mod teclado;
 
 use std::sync::Mutex;
 
@@ -56,13 +61,18 @@ pub enum Icon {
     KeyboardMouse,
     Som,
     Teclas,
+    /// FAVELA (20/12): the pages made of the others' options: what the
+    /// player changed, the search, and the options still being measured.
+    Home,
+    Search,
+    Experiments,
 }
 
 /// The icons' files without their size, in [`Icon`]'s order: the kit has
 /// each at 32 and 64 pixels (`ic-mods-32.png`, `ic-mods-64.png`; F10 art,
 /// item A: the one drawn is chosen by its size in pixels). One the folder
 /// does not have is looked for under its stand-in's name ([`ICON_STAND_IN`]).
-pub(crate) const ICONS: [&str; 18] = [
+pub(crate) const ICONS: [&str; 21] = [
     "ic-upscaling",
     "ic-imagem",
     "ic-motores",
@@ -84,6 +94,9 @@ pub(crate) const ICONS: [&str; 18] = [
     "ic-teclado-mouse",
     "ic-som",
     "ic-teclas",
+    "ic-config",
+    "ic-busca",
+    "ic-aviso",
 ];
 
 /// The kit's file drawn for an icon whose own file is not there (a
@@ -92,7 +105,7 @@ pub(crate) const ICONS: [&str; 18] = [
 /// the second; until then the pictures drawn before. C13's tabs fall back
 /// to the mods' (Mods extremos, Online), the speed's (Rede) and the gauges'
 /// (the keyboard and mouse, sound and keys pages), all in the oldest folder.
-pub(crate) const ICON_STAND_IN: [(Icon, &str); 9] = [
+pub(crate) const ICON_STAND_IN: [(Icon, &str); 12] = [
     (Icon::Controle, "ic-medidores"),
     (Icon::Mechanics, "ic-motores"),
     (Icon::Water, "ic-mods"),
@@ -102,6 +115,9 @@ pub(crate) const ICON_STAND_IN: [(Icon, &str); 9] = [
     (Icon::KeyboardMouse, "ic-medidores"),
     (Icon::Som, "ic-medidores"),
     (Icon::Teclas, "ic-medidores"),
+    (Icon::Home, "ic-medidores"),
+    (Icon::Search, "ic-medidores"),
+    (Icon::Experiments, "ic-desempenho"),
 ];
 
 /// Contract C13 (F10 art, 17/12): a picture of the launcher's kit other
@@ -205,11 +221,16 @@ pub enum Pic {
     PsCreate,
     PsTouchpad,
     PsBotaoPs,
+    // The virtual keyboard's own keys (folder `teclado`).
+    TecladoAcentos,
+    TecladoApagar,
+    TecladoEspaco,
+    TecladoPronto,
 }
 
 impl Pic {
     /// Every picture, in its order (`Pic::ALL[p as usize] == p`).
-    pub const ALL: [Pic; 83] = {
+    pub const ALL: [Pic; 87] = {
         use Pic::*;
         [
             GrupoJogador, GrupoPolicia, GrupoVeiculo, GrupoGerar, GrupoArmas, GrupoMundo, GrupoTempo, GrupoLugares,
@@ -221,6 +242,7 @@ impl Pic {
             PadB, PadX, PadY, PadLb, PadRb, PadLt, PadRt, PadMenu, PadView, PadDpad, PadDpadCima, PadDpadBaixo,
             PadDpadEsq, PadDpadDir, PadAnalogicoEsq, PadAnalogicoDir, PadAnalogicoClique, PadAnalogicoL3, PadAnalogicoR3,
             PsCruz, PsCirculo, PsQuadrado, PsTriangulo, PsL1, PsR1, PsL2, PsR2, PsOptions, PsCreate, PsTouchpad, PsBotaoPs,
+            TecladoAcentos, TecladoApagar, TecladoEspaco, TecladoPronto,
         ]
     };
 
@@ -313,6 +335,10 @@ impl Pic {
             PsCreate => ("botoes", "ps-create"),
             PsTouchpad => ("botoes", "ps-touchpad"),
             PsBotaoPs => ("botoes", "ps-botao-ps"),
+            TecladoAcentos => ("teclado", "acentos"),
+            TecladoApagar => ("teclado", "apagar"),
+            TecladoEspaco => ("teclado", "espaco"),
+            TecladoPronto => ("teclado", "pronto"),
         }
     }
 }
@@ -343,15 +369,25 @@ pub enum BatteryNotice {
     Empty,
 }
 
-/// Contract C13: tells once that pad `pad`'s battery is low. Nothing yet
-/// (A7, §1.3): the screen's one slot (`SCREEN`) holds the menu, the small
-/// window or one notice, so a card of its own waits for that slot to be
-/// made two; the sender's call stays. `pad` is SDL's slot, from 0: the
-/// Controle tab says "Controle {slot + 1}", and so must the notice
-/// (`battery.notice`); [`BatteryNotice::Empty`] has no text of its own yet
-/// (`battery.notice_empty`, asked of P6).
+/// Contract C13: tells once that pad `pad`'s battery is low, as a notice
+/// among the achievements' (20/12: [`toast::tell_so`]; over the small window
+/// too, after the menu closes if it is open). `pad` is SDL's slot, from 0:
+/// the Controle tab says "Controle {slot + 1}", and so does the notice.
 pub fn battery_notice(pad: usize, power: BatteryNotice) {
-    let _ = (pad, power);
+    // (Over the player's benchmark nothing of ours is drawn but its panel.)
+    if crate::bench::product() {
+        return;
+    }
+    toast::tell_so(larp_core::i18n::text("battery.notice_title"), battery_words(pad, power), Badge::Battery);
+}
+
+/// What that notice says.
+fn battery_words(pad: usize, power: BatteryNotice) -> String {
+    use larp_core::i18n::format;
+    match power {
+        BatteryNotice::Low(percent) => format("battery.notice", &[&(pad + 1), &percent]),
+        BatteryNotice::Empty => format("battery.notice_empty", &[&(pad + 1)]),
+    }
 }
 
 /// FAVELA (13/12/2026): whose an option or a tab is, by a small mark beside
@@ -397,6 +433,19 @@ pub struct Tab {
     pub marks: Vec<Mark>,
 }
 
+/// FAVELA (20/12): the steps of an option that is a scale (low to ultra, a
+/// number), from the least to the most, and where its value stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ladder {
+    pub steps: usize,
+    /// The step of the value, from 0; `None`: not known, or a choice that is
+    /// no step of the scale (automatic).
+    pub at: Option<usize>,
+    /// The value is the game's own, not one the player chose: its step is
+    /// drawn in outline, the others empty.
+    pub outlined: bool,
+}
+
 /// One option of the chosen tab.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Line {
@@ -432,6 +481,23 @@ pub struct Line {
     /// False (an action, a switch, a reading, a group's name): no ‹ ›, and
     /// a click only chooses the line.
     pub steps: bool,
+    /// FAVELA (20/12, the owner's order): where the value stands on its
+    /// scale, drawn under it; `None`: no scale (a name, a switch, a reading).
+    pub ladder: Option<Ladder>,
+    /// FAVELA (20/12): a field to write in, not an option: `Some(true)` with
+    /// the player's words in `label`, `Some(false)` with an example there.
+    pub field: Option<bool>,
+    /// Where the option is kept, small after its label (a search's results).
+    pub place: String,
+}
+
+/// FAVELA (20/12): a group of tabs: the bar over the menu has one name for
+/// each, and the column beside the options only the chosen one's tabs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Group {
+    pub name: String,
+    /// The places in [`Screen::tabs`] of its tabs.
+    pub tabs: Vec<usize>,
 }
 
 /// What the menu shows.
@@ -467,6 +533,15 @@ pub struct Screen {
     pub hint_parts: Vec<HintPart>,
     /// Contract C13 (B7): reduced motion: no 90 ms transitions.
     pub calm: bool,
+    /// FAVELA (20/12): the groups of the tabs; empty: one column of them all,
+    /// as before. [`Screen::group_keys`]: what goes to the group before and
+    /// after, drawn at the bar's ends (none: nothing there).
+    pub groups: Vec<Group>,
+    pub group_keys: Option<(HintPart, HintPart)>,
+    /// The frame rate now, beside the menu's name; empty: none.
+    pub live: String,
+    /// The keyboard under the search, for a pad ([`teclado`]).
+    pub keyboard: Option<teclado::Keyboard>,
 }
 
 impl Default for Screen {
@@ -486,6 +561,10 @@ impl Default for Screen {
             pressed: None,
             hint_parts: Vec::new(),
             calm: false,
+            groups: Vec::new(),
+            group_keys: None,
+            live: String::new(),
+            keyboard: None,
         }
     }
 }
@@ -606,6 +685,10 @@ pub enum Hit {
     /// Contract C13: the list's scroll bar, and the open dropdown's.
     Scroll(ScrollPart),
     ListScroll(ScrollPart),
+    /// FAVELA (20/12): a group of tabs, by its place in [`Screen::groups`].
+    Group(usize),
+    /// A key of the virtual keyboard, by its place in [`teclado::cells`].
+    Key(usize),
 }
 
 /// Contract C5: what of the small window is under the pointer.
@@ -646,10 +729,20 @@ pub(crate) fn remember(laid: Option<layout::Laid>, size: (u32, u32), number: u64
     }
 }
 
-/// Whether `a` and `b` show the same, but for the pointer's light and press.
+/// Whether `a` and `b` show the same, but for the pointer's light and press
+/// (and the frame rate in the head, and the key the virtual keyboard is on:
+/// neither moves a thing the pointer answers).
 fn same_content(a: &Shown, b: &Shown) -> bool {
     match (a, b) {
-        (Shown::Menu(a), Shown::Menu(b)) => *a == Screen { hover: a.hover, pressed: a.pressed, ..b.clone() },
+        (Shown::Menu(a), Shown::Menu(b)) => {
+            let (hover, pressed) = (a.hover, a.pressed);
+            // (A keyboard that came, went or changed page is another thing under the pointer.)
+            let keyboard = match (&a.keyboard, &b.keyboard) {
+                (Some(x), Some(y)) if x.page == y.page => a.keyboard.clone(),
+                _ => b.keyboard.clone(),
+            };
+            *a == Screen { hover, pressed, live: a.live.clone(), keyboard, ..b.clone() }
+        }
         (Shown::Compact(a), Shown::Compact(b)) => *a == Compact { hover: a.hover, pressed: a.pressed, ..b.clone() },
         _ => a == b,
     }
@@ -692,6 +785,16 @@ pub fn hit(x: f32, y: f32) -> Option<Hit> {
     l.hit(point_of(x, y, *size, l.scale)?)
 }
 
+/// FAVELA (20/12): how far down the list's scroll bar `y` is (a fraction of
+/// the client area, as [`hit`]'s): 0 at its top, 1 at its foot.
+pub fn scroll_part(y: f32) -> Option<f32> {
+    let laid = LAID.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((layout::Laid::Menu(l), size, _)) = laid.as_ref() else { return None };
+    let track = l.scroll?.track;
+    let at = point_of(0.0, y, *size, l.scale)?;
+    Some(((at.y - track.min.y) / track.height().max(1.0)).clamp(0.0, 1.0))
+}
+
 /// Contract C5: what of the small window shown last is at `x`, `y`
 /// (fractions of the client area); `Outside` past it.
 pub fn compact_hit(x: f32, y: f32) -> Option<CompactHit> {
@@ -729,20 +832,59 @@ pub(crate) enum Shown {
     Compact(Compact),
 }
 
-/// The notice of an achievement unlocked ([`toast`]): a round badge, a line
-/// that says so and the achievement's name, low in the middle.
+/// The notice of an achievement unlocked ([`toast`]): its picture with a cup
+/// on it, a line that says so (and the points), the achievement's name and
+/// what it was for, at the right side, where it slides in and out
+/// ([`slide`]); or a small one of something else (`badge`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Toast {
     says: String,
     title: String,
-    /// 0 to 1, its coming and its going.
-    opacity: f32,
+    /// What it was for; empty for none.
+    about: String,
+    /// The achievement's own picture, or ours (`own` says which).
+    art: notice_art::Art,
+    own: bool,
+    /// When it came and when it goes: where it is drawn.
+    clock: slide::Clock,
+    /// What is no achievement: a small pill with this badge and the two
+    /// lines, no picture ([`toast::tell_so`]).
+    badge: Option<Badge>,
+}
+
+/// The drawing in the round badge of a notice that is no achievement's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Badge {
+    /// A flag: a moment marked in the log ([`crate::overlay::marca`]).
+    Flag,
+    /// A pad's battery.
+    Battery,
 }
 
 /// What is shown and its number, one more at each change. Held while the
 /// overlay is told, which never takes it with a lock of its own.
 static SCREEN: Mutex<Option<(u64, Shown)>> = Mutex::new(None);
 static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// B37 (F10 input plan, 16/12): the second slot, only for a notice of an
+/// achievement with the small window (drawn clear of it; the small window stays
+/// in `SCREEN`, never replaced by the notice). Its number is `NUMBER`'s too.
+/// Taken in `SCREEN`'s lock, never the other way round.
+static OVER: Mutex<Option<(u64, Toast)>> = Mutex::new(None);
+
+/// The notice over the small window, if the small window is what is shown.
+/// Called with `SCREEN`'s lock held (`slot`).
+pub(crate) fn over(slot: &Option<(u64, Shown)>) -> Option<Toast> {
+    if !matches!(slot, Some((_, Shown::Compact(_)))) {
+        return None;
+    }
+    OVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, t)| t.clone())
+}
+
+/// The second slot emptied (the menu came, or nothing is shown).
+fn clear_over() {
+    *OVER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// Shows the small window `compact` from the next present on, unless the
 /// menu is shown (it is never covered).
@@ -761,6 +903,7 @@ pub fn hide_compact() {
     if matches!(slot.as_ref(), Some((_, Shown::Compact(_)))) {
         crate::overlay::hide();
         *slot = None;
+        clear_over();
     }
 }
 
@@ -776,7 +919,7 @@ fn plain_compact(c: &Compact) -> Panel {
             if line.header {
                 return vec![span(1, &line.label, Tone::Heading)];
             }
-            vec![span(2, &line.label, Tone::Text), span(30, &line.value, line.tone)]
+            vec![span(2, &line.label, Tone::Text), span(30, look::bare(&line.value), line.tone)]
         });
         rows.push(row(if c.focused && top + slot == c.at { Band::Selected } else { Band::Plain }, spans));
     }
@@ -796,7 +939,10 @@ pub fn show(screen: Screen) {
         crate::achievements::note(crate::achievements::Note::MenuOpened);
     }
     let panel = plain(&screen);
-    put(&mut SCREEN.lock().unwrap_or_else(|e| e.into_inner()), Shown::Menu(screen), panel);
+    let mut slot = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+    // (B37: the menu is never covered: a notice over the small window goes.)
+    clear_over();
+    put(&mut slot, Shown::Menu(screen), panel);
 }
 
 fn put(slot: &mut Option<(u64, Shown)>, shown: Shown, panel: Panel) -> u64 {
@@ -815,11 +961,41 @@ pub(crate) fn picture(path: &std::path::Path) -> Option<((u32, u32), Vec<u8>)> {
     look::file(path).and_then(look::png).map(|p| (p.size, p.rgba))
 }
 
+/// As [`picture`], of the PNG in `bytes` (one that comes with the program).
+pub(crate) fn picture_of(bytes: &[u8]) -> Option<((u32, u32), Vec<u8>)> {
+    look::png(bytes.to_vec()).map(|p| (p.size, p.rgba))
+}
+
+/// Reduced motion (the settings' `menu_reduce_motion`): a notice is there and
+/// then is not, without sliding.
+pub fn set_calm(on: bool) {
+    slide::set_calm(on);
+}
+
+/// Whether generation waits for the picture about to be presented: a notice
+/// slides in it and `LARP_NOTICE_PAUSE=1` ([`slide::moving`]).
+pub(crate) fn notice_moving() -> bool {
+    slide::moving()
+}
+
+/// Whether what is shown is a notice alone: its plain panel, where the look
+/// cannot be drawn, goes to the right side too (`crate::overlay`).
+pub(crate) fn notice_alone() -> bool {
+    matches!(SCREEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), Some((_, Shown::Toast(_))))
+}
+
+/// FAVELA (20/12): whether the menu, or a window of ours that takes the keys,
+/// is open (the small window pinned over the game is not one).
+pub(crate) fn opened() -> bool {
+    matches!(SCREEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), Some((_, shown)) if !matches!(shown, Shown::Compact(_)))
+}
+
 /// Shows no menu from the next present on.
 pub fn hide() {
     let mut slot = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
     crate::overlay::hide();
     *slot = None;
+    clear_over();
 }
 
 /// The notice, once a run, that F10 opens the menu: when the game is first seen
@@ -891,40 +1067,100 @@ pub(crate) mod hint {
 }
 
 /// The notices of achievements unlocked, one after another, drawn by the
-/// engine as the menu's key notice is: in after the menu is closed and the
-/// game is shown, never over the menu (one shown when the menu opens goes
-/// back to the queue's front and comes again). Our own look: no picture or
-/// sound of the platform's. `LARP_ACHIEVEMENT_NOTICE=0` leaves them out.
+/// engine at the right side of the screen: each slides in from the edge,
+/// stays and slides out ([`slide`]), after the menu is closed and the game is
+/// shown, never over the menu (one cut short by the menu comes again when it
+/// closes). The achievement's picture is read and made ready before
+/// the notice comes in ([`notice_art`]), on this module's threads, never the
+/// title's. `LARP_ACHIEVEMENT_NOTICE=0` leaves them out. What is no
+/// achievement (a moment marked in the log, a pad's battery) is told among
+/// them, smaller and for less time ([`toast::tell_so`]).
 pub mod toast {
     use std::collections::VecDeque;
+    use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::{Panel, Row, SCREEN, Shown, Span, Toast, Tone, put};
+    use super::notice_art::{self, Had};
+    use super::slide::Clock;
+    use super::{Badge, NUMBER, OVER, Panel, Row, SCREEN, Shown, Span, Toast, Tone, put};
 
     const STAYS: Duration = Duration::from_secs(5);
+    /// What is not an achievement stays less: it answers the player's press.
+    const STAYS_SHORT: Duration = Duration::from_millis(2500);
+    /// Whole for at least this long, it was seen: cut short after it, it is
+    /// not shown again.
+    const SEEN: Duration = Duration::from_millis(3500);
+    /// How often it is looked at while it stays.
+    const LOOK: Duration = Duration::from_millis(50);
     const BETWEEN: Duration = Duration::from_millis(600);
-    const STEPS: u32 = 12;
-    const STEP: Duration = Duration::from_millis(30);
-    /// The most waiting: past it the oldest is dropped.
-    const MOST: usize = 32;
+    /// The most it waits to be drawn the first time (the look's files are
+    /// read then) before its time runs all the same.
+    const FIRST: Duration = Duration::from_secs(2);
+    /// The most waiting: past it the oldest is dropped (the launcher tells
+    /// it: it is never marked as told).
+    const MOST: usize = 128;
 
-    static QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    /// An achievement to tell.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Notice {
+        /// The contract's id (`jogo.3`, `favela.menu-do-motor`).
+        pub(crate) id: String,
+        pub(crate) title: String,
+        pub(crate) about: String,
+        pub(crate) points: Option<u32>,
+        /// The folder of the pictures, and the file's name there without its
+        /// ending.
+        pub(crate) folder: Option<PathBuf>,
+        pub(crate) picture: String,
+        /// An example (the test key): nothing was unlocked, nothing is kept.
+        pub(crate) example: bool,
+    }
+
+    /// What waits to be told.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Waiting {
+        Achievement(Notice),
+        /// Something else: its small line, the line under it and its badge.
+        Other { says: String, title: String, badge: Badge },
+    }
+
+    static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
     static RUNNING: AtomicBool = AtomicBool::new(false);
 
-    /// Tells `title` as unlocked, after those before it.
-    pub fn push(title: String) {
+    /// Tells `notice`, after those before it.
+    pub(crate) fn push(notice: Notice) {
         if std::env::var_os("LARP_ACHIEVEMENT_NOTICE").is_some_and(|v| v == "0") {
             return;
         }
-        {
-            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            if queue.len() >= MOST {
-                queue.pop_front();
-            }
-            queue.push_back(title);
+        enqueue(Waiting::Achievement(notice));
+    }
+
+    /// Tells `title` under `says` (its small line), with `badge`: what is no
+    /// achievement (a moment marked, a pad's battery), so
+    /// `LARP_ACHIEVEMENT_NOTICE` does not leave it out.
+    pub fn tell_so(says: &str, title: String, badge: Badge) {
+        enqueue(Waiting::Other { says: says.to_owned(), title, badge });
+    }
+
+    /// `next` put last of those that wait. A moment marked takes the place of
+    /// the one before it, if that still waits: only the last is news.
+    pub(crate) fn wait_in(queue: &mut VecDeque<Waiting>, next: Waiting) {
+        let mark = |w: &Waiting| matches!(w, Waiting::Other { badge: Badge::Flag, .. });
+        if mark(&next) {
+            queue.retain(|w| !mark(w));
         }
+        if queue.len() >= MOST
+            && let Some(Waiting::Achievement(old)) = queue.pop_front()
+        {
+            tracing::warn!(target: "larp_gpu::achievements", id = old.id, "achievements: too many notices waiting, the oldest dropped (the launcher tells it)");
+        }
+        queue.push_back(next);
+    }
+
+    fn enqueue(next: Waiting) {
+        wait_in(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()), next);
         if !RUNNING.swap(true, Ordering::AcqRel) {
             let spawned = std::thread::Builder::new().name("favela-achievement-notice".into()).spawn(run);
             if spawned.is_err() {
@@ -933,20 +1169,37 @@ pub mod toast {
         }
     }
 
-    /// The notice of `title` at `opacity`, in place of `before` (its number;
-    /// `None`: of nothing). None if something else is shown.
-    pub(crate) fn step(before: Option<u64>, title: &str, opacity: f32) -> Option<u64> {
-        use larp_core::i18n::text;
+    impl Toast {
+        /// What is shown of `n`, with its picture (`own`: the achievement's).
+        pub(crate) fn of(n: &Notice, art: notice_art::Art, own: bool) -> Toast {
+            use larp_core::i18n::text;
+            let mut says = text(if crate::achievements::from_save(&n.id) { "achievement.from_save" } else { "achievement.unlocked" }).to_owned();
+            if let Some(points) = n.points {
+                says = format!("{says}  \u{b7}  {points} {}", text("achievement.points"));
+            }
+            if n.example {
+                says = format!("{}  \u{b7}  {says}", text("achievement.example"));
+            }
+            Toast { says, title: n.title.clone(), about: n.about.clone(), art, own, clock: Clock::new(), badge: None }
+        }
+
+        /// What is shown of something that is no achievement.
+        pub(crate) fn other(says: String, title: String, badge: Badge) -> Toast {
+            Toast { says, title, about: String::new(), art: notice_art::Art::none(), own: false, clock: Clock::new(), badge: Some(badge) }
+        }
+    }
+
+    /// `toast` in place of `before` (its number; `None`: of nothing). None if
+    /// something else is shown.
+    pub(crate) fn step(before: Option<u64>, toast: &Toast) -> Option<u64> {
         let mut slot = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().map(|s| s.0) != before {
             return None;
         }
-        let says = text("achievement.unlocked").to_owned();
-        let line = format!("{says}: {title}");
+        let line = format!("{}: {}", toast.says, toast.title);
         let columns = larp_core::i18n::display_width(&line) as u16 + 2;
         let row = Row { band: super::Band::Plain, spans: vec![Span { column: 1, text: line, tone: Tone::Text }] };
-        let toast = Toast { says, title: title.to_owned(), opacity };
-        Some(put(&mut slot, Shown::Toast(toast), Panel { columns, rows: vec![row] }))
+        Some(put(&mut slot, Shown::Toast(toast.clone()), Panel { columns, rows: vec![row] }))
     }
 
     fn end(number: u64) {
@@ -957,39 +1210,109 @@ pub mod toast {
         }
     }
 
-    /// Whether a notice may come in: the game shown and nothing else on it.
-    fn free() -> bool {
-        !crate::splash::seen() && !crate::splash::up() && SCREEN.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    /// B37: `toast` with the small window, in place of `before`
+    /// (its number in the second slot; `None`: of nothing). None unless the
+    /// small window is shown and the slot is as left. The small window's
+    /// number moves on too: it is drawn again, with the notice (its layout
+    /// stays fresh: its content is the same).
+    pub(crate) fn step_over(before: Option<u64>, toast: &Toast) -> Option<u64> {
+        let mut slot = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((number, Shown::Compact(_))) = slot.as_mut() else { return None };
+        let mut over = OVER.lock().unwrap_or_else(|e| e.into_inner());
+        if over.as_ref().map(|o| o.0) != before {
+            return None;
+        }
+        let n = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        *number = n;
+        *over = Some((n, toast.clone()));
+        Some(n)
     }
 
-    /// Shows `title` whole; false if something else came in its way.
-    fn tell(title: &str) -> bool {
-        let mut number = None;
-        for i in 1..=STEPS {
-            match step(number, title, i as f32 / STEPS as f32) {
-                Some(n) => number = Some(n),
-                None => return false,
+    /// B37: the notice taken off the small window, if it is still the one there.
+    pub(crate) fn end_over(n: u64) {
+        let mut slot = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut over = OVER.lock().unwrap_or_else(|e| e.into_inner());
+        if over.as_ref().is_some_and(|o| o.0 == n) {
+            *over = None;
+            if let Some((number, Shown::Compact(_))) = slot.as_mut() {
+                *number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
             }
-            std::thread::sleep(STEP);
         }
-        std::thread::sleep(STAYS);
-        for i in (1..STEPS).rev() {
-            match step(number, title, i as f32 / STEPS as f32) {
-                Some(n) => number = Some(n),
-                None => return true,
+    }
+
+    /// Whether notice `n` is still what is shown (alone, or over the small
+    /// window).
+    fn still(n: u64, over_small: bool) -> bool {
+        if over_small {
+            OVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|o| o.0 == n)
+        } else {
+            SCREEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.0 == n)
+        }
+    }
+
+    /// Where a notice may come in: alone, with the game shown and nothing
+    /// else on it (`Some(false)`), or over the small window (`Some(true)`,
+    /// B37: no longer held back while it is open). Never over the menu.
+    fn free() -> Option<bool> {
+        if crate::splash::seen() || crate::splash::up() {
+            return None;
+        }
+        match SCREEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            None => Some(false),
+            Some((_, Shown::Compact(_))) => Some(true),
+            Some(_) => None,
+        }
+    }
+
+    /// Shows `toast`, alone or with the small window, for `stays`; false if
+    /// something else came in its way before it was in its place for `seen`
+    /// (it is to come again). It is put there once: each picture presented
+    /// moves it by its clock, which starts at the first that draws it.
+    pub(super) fn tell(toast: &Toast, over_small: bool, stays: Duration, seen: Duration) -> bool {
+        let toast = Toast { clock: Clock::new(), ..toast.clone() };
+        let number = if over_small { step_over(None, &toast) } else { step(None, &toast) };
+        let Some(number) = number else { return false };
+        let asked = Instant::now();
+        while toast.clock.drawn().is_none() && asked.elapsed() < FIRST {
+            if !still(number, over_small) {
+                return false;
             }
-            std::thread::sleep(STEP);
+            std::thread::sleep(Duration::from_millis(10));
         }
-        if let Some(n) = number {
-            end(n);
+        let (comes, goes) = toast.clock.takes();
+        let whole = toast.clock.came(Instant::now()) + comes;
+        let until = whole + stays;
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            if !still(number, over_small) {
+                return now.checked_duration_since(whole).is_some_and(|d| d >= seen);
+            }
+            std::thread::sleep(LOOK.min(until - now));
         }
+        toast.clock.goes(Instant::now());
+        // (A little more, so that the last picture drawn is without it.)
+        std::thread::sleep(goes + LOOK);
+        if over_small { end_over(number) } else { end(number) }
         true
+    }
+
+    /// Waits until a notice may come in ([`free`]); says where.
+    fn wait_free() -> bool {
+        loop {
+            match free() {
+                Some(over_small) => return over_small,
+                None => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
     }
 
     fn run() {
         loop {
             let next = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-            let Some(title) = next else {
+            let Some(next) = next else {
                 RUNNING.store(false, Ordering::Release);
                 // One pushed in between starts no runner of its own: take it.
                 if QUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || RUNNING.swap(true, Ordering::AcqRel) {
@@ -997,14 +1320,53 @@ pub mod toast {
                 }
                 continue;
             };
-            while !free() {
-                std::thread::sleep(Duration::from_millis(200));
+            let notice = match next {
+                Waiting::Achievement(notice) => notice,
+                Waiting::Other { says, title, badge } => {
+                    let toast = Toast::other(says, title, badge);
+                    // (Whole for a moment, it was seen; cut short before, again.)
+                    while !tell(&toast, wait_free(), STAYS_SHORT, Duration::ZERO) {
+                        std::thread::sleep(BETWEEN);
+                    }
+                    std::thread::sleep(BETWEEN);
+                    continue;
+                }
+            };
+            // The picture first: the notice never comes in without one.
+            let from = std::time::Instant::now();
+            let mut reading = notice_art::Reading::default();
+            let mut ready = || reading.ready(notice.folder.clone(), &notice.picture, notice_art::MOST_WAIT);
+            let (art, mut had) = ready();
+            let ms = from.elapsed().as_millis() as u64;
+            let mut toast = Toast::of(&notice, art, had == Had::Own);
+            let mut times = 0u32;
+            loop {
+                let over_small = wait_free();
+                times += 1;
+                // Late, or busy a moment ago (a burst of unlocks while the
+                // title loads, the launcher fetching it): once more.
+                if matches!(had, Had::Late | Had::Unreadable) || (had == Had::Missing && times > 1) {
+                    let (art, now) = ready();
+                    toast = Toast::of(&notice, art, now == Had::Own);
+                    had = now;
+                }
+                // (Cut short by the menu: again, before the others.)
+                let whole = tell(&toast, over_small, STAYS, SEEN);
+                std::thread::sleep(BETWEEN);
+                if whole {
+                    break;
+                }
             }
-            if !tell(&title) {
-                // The menu came in its way: again, first, once it is closed.
-                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_front(title);
+            let picture = match had {
+                Had::Own => "its own",
+                Had::Missing => "ours (no file)",
+                Had::Unreadable => "ours (its file does not read)",
+                Had::Late => "ours (its file took too long)",
+            };
+            tracing::info!(target: "larp_gpu::achievements", id = notice.id, picture, ms, times, example = notice.example, "achievements: the notice was shown");
+            if !notice.example {
+                crate::achievements::told(&notice.id);
             }
-            std::thread::sleep(BETWEEN);
         }
     }
 }
@@ -1025,7 +1387,8 @@ fn plain(screen: &Screen) -> Panel {
             if line.header {
                 return vec![span(1, &line.label, Tone::Heading)];
             }
-            let value = if line.choosing { format!("< {} >", line.value) } else { line.value.clone() };
+            // B36: one pair of arrows, whatever the sender wrote around the value.
+            let value = if line.choosing { format!("< {} >", look::bare(&line.value)) } else { line.value.clone() };
             vec![span(2, &line.label, Tone::Text), span(42, &value, Tone::Value), span(68, &line.seal, line.tone)]
         });
         rows.push(row(if top + slot == screen.at { Band::Selected } else { Band::Plain }, spans));
@@ -1091,6 +1454,133 @@ pub(crate) mod tests {
         assert!(matches!(&*SCREEN.lock().unwrap(), Some((_, Shown::Menu(_)))));
         hide();
         assert!(hint::step(Some(second), 0.5).is_none());
+    }
+
+    /// A notice of `title` with our own picture.
+    pub(super) fn toast_of(title: &str) -> Toast {
+        Toast {
+            says: "Conquista desbloqueada".into(),
+            title: title.into(),
+            about: "Jogou pela primeira vez no motor FAVELA.".into(),
+            art: notice_art::scene(),
+            own: false,
+            clock: slide::Clock::of(false),
+            badge: None,
+        }
+    }
+
+    /// A notice the menu cuts short is told to come again; one seen for long
+    /// enough, or whole, is not. (Before 20/12 the menu opened half a second
+    /// after it was in and the notice counted as shown.)
+    #[test]
+    fn aviso_cortado_pelo_menu_volta() {
+        use std::time::Duration;
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        hide();
+        let toast = toast_of("Cortada");
+        let cut = |seen: Duration| {
+            std::thread::scope(|s| {
+                let told = s.spawn(|| toast::tell(&toast, false, Duration::from_secs(60), seen));
+                // The menu opens once the notice is whole.
+                // (Nothing draws here: this stands for the first picture.)
+                loop {
+                    if let Some((_, Shown::Toast(t))) = SCREEN.lock().unwrap().as_ref() {
+                        t.clock.came(std::time::Instant::now());
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(slide::COMES + Duration::from_millis(150));
+                show(screen(3, 1));
+                told.join().unwrap()
+            })
+        };
+        assert!(!cut(Duration::from_secs(50)), "cut short: it comes again");
+        hide();
+        assert!(cut(Duration::ZERO), "seen for long enough: it does not");
+        hide();
+        assert!(toast::tell(&toast, false, Duration::from_millis(10), Duration::from_secs(50)), "whole");
+        assert!(SCREEN.lock().unwrap().is_none(), "and gone");
+    }
+
+    /// A notice cut short while it still slides in comes again, even one that
+    /// counts as seen at once; and put once, it is not put again as it moves.
+    #[test]
+    fn aviso_cortado_na_entrada_volta() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        hide();
+        let toast = toast_of("Na entrada");
+        let told = std::thread::scope(|s| {
+            let told = s.spawn(|| toast::tell(&toast, false, Duration::from_secs(60), Duration::ZERO));
+            let number = loop {
+                if let Some((n, Shown::Toast(t))) = SCREEN.lock().unwrap().as_ref() {
+                    t.clock.came(std::time::Instant::now());
+                    break *n;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            std::thread::sleep(slide::COMES / 4);
+            assert_eq!(NUMBER.load(Relaxed), number, "laid out once");
+            show(screen(3, 1));
+            told.join().unwrap()
+        });
+        assert!(!told, "it comes again");
+        hide();
+    }
+
+    /// B37 `aviso_e_janelinha_juntos`: a notice comes over the small window
+    /// (in the second slot, the small window kept and drawn again with it),
+    /// goes when the menu opens, and never covers the menu.
+    #[test]
+    fn aviso_e_janelinha_juntos_nos_dois_lugares() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        hide();
+        let one = toast_of("Primeira partida");
+        assert!(toast::step_over(None, &one).is_none(), "nothing shown: not over anything");
+        show_compact(compact(true));
+        let before = SCREEN.lock().unwrap().as_ref().map(|s| s.0).unwrap();
+        let first = toast::step_over(None, &one).expect("over the small window");
+        {
+            let slot = SCREEN.lock().unwrap();
+            assert!(matches!(slot.as_ref(), Some((n, Shown::Compact(_))) if *n == first && first > before), "drawn again");
+            assert_eq!(over(&slot).map(|t| t.title), Some("Primeira partida".to_owned()));
+        }
+        assert!(fresh(first), "the small window's layout still answers the pointer");
+        assert!(toast::step_over(None, &toast_of("Outra")).is_none(), "one notice at a time");
+        let second = toast::step_over(Some(first), &one).unwrap();
+        // The small window changes under it (a line chosen): the notice stays.
+        let mut small = compact(true);
+        small.at = 4;
+        show_compact(small);
+        assert!(over(&SCREEN.lock().unwrap()).is_some());
+        let third = toast::step_over(Some(second), &one).unwrap();
+        toast::end_over(third);
+        assert!(over(&SCREEN.lock().unwrap()).is_none());
+        assert!(matches!(SCREEN.lock().unwrap().as_ref(), Some((_, Shown::Compact(_)))), "the small window stays");
+        // The menu opens: the notice goes, and does not come back over it.
+        let fourth = toast::step_over(None, &one).unwrap();
+        show(screen(3, 1));
+        assert!(over(&SCREEN.lock().unwrap()).is_none());
+        assert!(toast::step_over(Some(fourth), &one).is_none());
+        assert!(toast::step_over(None, &one).is_none());
+        hide();
+    }
+
+    /// B36 `sem_setas_duplas` in the plain panel: one pair of arrows.
+    #[test]
+    fn sem_setas_duplas_no_painel_simples() {
+        let mut s = screen(3, 1);
+        s.lines[1].value = "\u{2039}  banshee  \u{203a}".into();
+        let panel = plain(&s);
+        let texts: Vec<&str> = panel.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.as_str())).collect();
+        assert!(texts.contains(&"< banshee >"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains('\u{2039}')));
+        let mut c = compact(true);
+        c.lines[3].value = "\u{2039} banshee \u{203a}".into();
+        let panel = plain_compact(&c);
+        assert!(panel.rows.iter().flat_map(|r| &r.spans).any(|s| s.text == "banshee"));
     }
 
     /// A screen of `n` lines with the cursor at `at`.
@@ -1333,7 +1823,7 @@ pub(crate) mod tests {
         for (at, pic) in Pic::ALL.into_iter().enumerate() {
             assert_eq!(pic as usize, at, "{pic:?}");
             let (folder, name) = pic.file();
-            assert!(["", "selos", "botoes"].contains(&folder), "{pic:?}");
+            assert!(["", "selos", "botoes", "teclado"].contains(&folder), "{pic:?}");
             assert!(!name.is_empty() && !name.ends_with("-32") && !name.ends_with("-64") && !name.contains('.'), "{pic:?}");
             assert!(seen.insert((folder, name)), "{pic:?} twice");
         }
@@ -1355,8 +1845,53 @@ pub(crate) mod tests {
         assert!(l.lead.is_none() && l.badges.is_empty() && !l.at_first && !l.at_last && l.tone == Tone::Text);
         assert!(cl.lead.is_none() && cl.badges.is_empty() && !cl.at_first && !cl.at_last);
         assert!(Dropdown::default().prefix.is_empty());
-        battery_notice(0, BatteryNotice::Low(25));
-        battery_notice(1, BatteryNotice::Empty);
+    }
+
+    /// (The words alone: telling them starts the notices' thread, which
+    /// would show them in the one screen the other tests look at.)
+    #[test]
+    fn a_pads_battery_is_told_by_its_number() {
+        let low = battery_words(0, BatteryNotice::Low(25));
+        assert!(low.contains('1') && low.contains("25"), "{low}");
+        assert!(battery_words(1, BatteryNotice::Empty).contains('2'));
+    }
+
+    /// The virtual keyboard's focus and the head's frame rate move nothing
+    /// under the pointer; the keyboard coming, going or turning its page does.
+    #[test]
+    fn the_layout_stays_fresh_only_while_nothing_moves() {
+        let with = |keyboard: Option<teclado::Keyboard>, live: &str| Shown::Menu(Screen { keyboard, live: live.into(), ..Screen::default() });
+        let on = |page: teclado::KeyPage, at: usize| Some(teclado::Keyboard { page, at, can_erase: true });
+        use teclado::KeyPage::{Abc, Accents};
+        assert!(same_content(&with(on(Abc, 1), "30 fps"), &with(on(Abc, 9), "31 fps")));
+        assert!(!same_content(&with(None, ""), &with(on(Abc, 0), "")), "it came");
+        assert!(!same_content(&with(on(Abc, 0), ""), &with(None, "")), "it went");
+        assert!(!same_content(&with(on(Abc, 0), ""), &with(on(Accents, 0), "")), "its page");
+    }
+
+    /// Moments marked one after another: the last one's notice is told, not
+    /// a row of old ones for half a minute; no achievement is left out.
+    #[test]
+    fn a_new_mark_takes_the_place_of_the_one_waiting() {
+        use toast::Waiting::{Achievement, Other};
+        let other = |title: &str, badge: Badge| Other { says: "x".into(), title: title.into(), badge };
+        let won = |title: &str| {
+            Achievement(toast::Notice {
+                id: title.into(),
+                title: title.into(),
+                about: String::new(),
+                points: None,
+                folder: None,
+                picture: String::new(),
+                example: false,
+            })
+        };
+        let mut queue = std::collections::VecDeque::new();
+        for n in [other("1", Badge::Flag), won("a"), won("b"), other("2", Badge::Flag), other("p", Badge::Battery), other("3", Badge::Flag)] {
+            toast::wait_in(&mut queue, n);
+        }
+        let titles: Vec<&str> = queue.iter().map(|w| match w { Achievement(n) => n.title.as_str(), Other { title, .. } => title }).collect();
+        assert_eq!(titles, ["a", "b", "p", "3"]);
     }
 
     #[test]

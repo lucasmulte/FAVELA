@@ -635,6 +635,12 @@ fn start() -> DisplayMode {
     })
 }
 
+/// Whether the game's window starts over its whole monitor (full screen or
+/// borderless): the splash screen's, which fills the monitor then.
+pub(crate) fn starts_covering() -> bool {
+    start().covers()
+}
+
 /// The settings option `display_mode` (`None`: its default, the start's
 /// mode) from `from` ([`DisplayFrom`]).
 pub fn ask_display_mode(mode: Option<DisplayMode>, from: DisplayFrom) {
@@ -651,6 +657,13 @@ pub fn ask_display_mode(mode: Option<DisplayMode>, from: DisplayFrom) {
     let said = if from == DisplayFrom::Menu { "menu" } else { "settings.ini changed" };
     tracing::info!("display mode: asked={} from={said}", to.word());
     post(crate::host::shown_in(), When::Menu);
+}
+
+/// FAVELA (20/12): the mode the window is in, in a word; the one asked for while it could not be
+/// put in any ([`apply`]: a window whose place the system does not say), so that the benchmark's
+/// result always has one (without it the launcher would not let the result go).
+pub fn mode_word() -> &'static str {
+    load(&CURRENT).or_else(|| load(&WANTED)).unwrap_or_else(start).word()
 }
 
 /// The menu's line for the option: the mode the window is in.

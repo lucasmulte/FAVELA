@@ -51,6 +51,11 @@ vehicle_power:3,engine:1,engine:0,vehicle_boost,espera:3,flip_vehicle,\
 go_place:1,espera:6,obs,\
 enter_last_vehicle,\
 clear_area,espera:3,obs,\
+wanted_cap:3,wanted_cap:0,police_radio_off=on,police_radio_off=off,no_random_cops=on,no_random_cops=off,\
+health_recharge:2,health_recharge:0,no_cam_shake=on,no_cam_shake=off,advance_hours:0,\
+traffic_density:1,ped_density:1,espera:10,obs,traffic_density:0,ped_density:0,no_trains=on,no_trains=off,\
+rain_level:2,wind:2,lightning_now,espera:5,obs,foto,rain_level:0,wind:0,\
+enter_nearest,espera:6,obs,delete_spawned,espera:3,obs,enemy_damage:1,enemy_damage:0,\
 tudo-off,espera:3,obs";
 
 /// The extreme tab's run: last, as becoming someone else may end the title.

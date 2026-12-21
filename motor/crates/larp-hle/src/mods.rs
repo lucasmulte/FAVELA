@@ -169,7 +169,12 @@ pub enum Group {
     Spawn,
     Weapons,
     World,
+    /// P5 (F10 input plan, M-M4/M-M10/M-M11): the weather, the camera and
+    /// the enemies' damage, each its own group (pictures in the kit).
+    Weather,
     Time,
+    Camera,
+    Difficulty,
     Places,
     /// The "extreme" tab's (FAVELA 2026-12-13): becoming someone else,
     /// the player's size, vehicles swapped, the rest.
@@ -182,14 +187,17 @@ pub enum Group {
 }
 
 /// The groups in the tabs' order: the mods' tab's, then the extreme tab's.
-pub const GROUPS: [Group; 13] = [
+pub const GROUPS: [Group; 16] = [
     Group::Player,
     Group::Police,
     Group::Vehicle,
     Group::Spawn,
     Group::Weapons,
     Group::World,
+    Group::Weather,
     Group::Time,
+    Group::Camera,
+    Group::Difficulty,
     Group::Places,
     Group::Character,
     Group::Size,
@@ -208,7 +216,10 @@ impl Group {
             Group::Spawn => "mods.group.spawn",
             Group::Weapons => "mods.group.weapons",
             Group::World => "mods.group.world",
+            Group::Weather => "mods.group.weather",
             Group::Time => "mods.group.time",
+            Group::Camera => "mods.group.camera",
+            Group::Difficulty => "mods.group.difficulty",
             Group::Places => "mods.group.places",
             Group::Character => "mods.group.character",
             Group::Size => "mods.group.size",
@@ -375,6 +386,9 @@ const SWAP_SITES: &[Site] = &[
     VEHICLE_FROM_ID,
     VEHICLE_DELETE,
     ENTITY_SCRIPT_OWNER,
+    // (B18: the old vehicle is taken away only with nobody in it but the
+    // street's, as "clear the area" asks.)
+    VEHICLE_NONRANDOM_OCCUPANT,
 ];
 
 /// The mods: what the orders name by their place here ([`Order`]). The menu
@@ -391,8 +405,8 @@ pub const MODS: &[Mod] = &[
     plain("slow_motion", Group::Time, Kind::Switch, &[TIME_SCALE_SET]),
     plain("repair_vehicle", Group::Vehicle, Kind::Once, &[VEHICLE_REQUEST_FIX]),
     // (the last is what lets the weather go again at "all off")
-    plain("next_weather", Group::World, Kind::Once, WEATHER_SITES),
-    plain("natural_weather", Group::World, Kind::Once, &[WEATHER_CLEAR_PERSIST]),
+    plain("next_weather", Group::Weather, Kind::Once, WEATHER_SITES),
+    plain("natural_weather", Group::Weather, Kind::Once, &[WEATHER_CLEAR_PERSIST]),
     plain(
         "no_traffic",
         Group::World,
@@ -445,7 +459,7 @@ pub const MODS: &[Mod] = &[
         natives: &[],
         choices: Choices::Numbers(0, 6),
     },
-    Mod { key: "weather_pick", group: Group::World, kind: Kind::Pick, needs: WEATHER_SITES, natives: &[], choices: Choices::Texts(WEATHER_TEXTS) },
+    Mod { key: "weather_pick", group: Group::Weather, kind: Kind::Pick, needs: WEATHER_SITES, natives: &[], choices: Choices::Texts(WEATHER_TEXTS) },
     Mod { key: "hour_pick", group: Group::Time, kind: Kind::Pick, needs: &[CLOCK_SET_TIME], natives: &[], choices: Choices::Numbers(0, 23) },
     plain("freeze_time", Group::Time, Kind::Switch, &[CLOCK_SET_TIME]),
     Mod {
@@ -563,31 +577,166 @@ pub const MODS: &[Mod] = &[
     },
     Mod { key: "window_pad", group: Group::Window, kind: Kind::Pick, needs: &[], natives: &[], choices: Choices::Texts(&WINDOW_PADS) },
     Mod { key: "window_hold", group: Group::Window, kind: Kind::Pick, needs: &[], natives: &[], choices: Choices::Plain(&WINDOW_HOLDS) },
+    // P5 (F10 input plan, 16/12; M-J3, idea from Kelvaroq (GPL-3)
+    // `overlay/panel/scale.rs`, reimplemented): the window's size, how much
+    // of the game shows through it, and where on its side it stands.
+    Mod { key: "window_scale", group: Group::Window, kind: Kind::Pick, needs: &[], natives: &[], choices: Choices::Plain(&WINDOW_SCALES) },
+    Mod {
+        key: "window_opacity",
+        group: Group::Window,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &[],
+        choices: Choices::Plain(&WINDOW_OPACITIES),
+    },
+    Mod { key: "window_place", group: Group::Window, kind: Kind::Pick, needs: &[], natives: &[], choices: Choices::Texts(&WINDOW_PLACES) },
+    // P5 (M-M2 to M-M11): the title's script commands, found by their own
+    // hash ([`crate::natives`]); a command this build has not leaves its
+    // mod unavailable, as every other.
+    Mod {
+        key: "wanted_cap",
+        group: Group::Police,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["SET_MAX_WANTED_LEVEL"],
+        choices: Choices::Plain(&["—", "0", "1", "2", "3", "4", "5", "6"]),
+    },
+    by_natives("police_radio_off", Group::Police, Kind::Switch, &["CANCEL_ALL_POLICE_REPORTS"]),
+    by_natives("no_random_cops", Group::Police, Kind::Switch, &["SET_CREATE_RANDOM_COPS"]),
+    Mod {
+        key: "health_recharge",
+        group: Group::Player,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["GET_PLAYER_INDEX", "SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER"],
+        choices: Choices::Plain(&["1×", "2×", "5×", "10×"]),
+    },
+    by_natives("no_cam_shake", Group::Camera, Kind::Switch, &["STOP_GAMEPLAY_CAM_SHAKING", "SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE"]),
+    by_natives("delete_spawned", Group::Spawn, Kind::Once, &["DOES_ENTITY_EXIST", "DELETE_PED"]),
+    by_natives(
+        "enter_nearest",
+        Group::Vehicle,
+        Kind::Once,
+        &["PLAYER_PED_ID", "GET_CLOSEST_VEHICLE", "IS_VEHICLE_SEAT_FREE", "GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", "SET_PED_INTO_VEHICLE"],
+    ),
+    Mod {
+        key: "advance_hours",
+        group: Group::Time,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["ADD_TO_CLOCK_TIME"],
+        choices: Choices::Plain(&["+1 h", "+2 h", "+3 h", "+6 h", "+12 h"]),
+    },
+    Mod {
+        key: "traffic_density",
+        group: Group::World,
+        kind: Kind::Pick,
+        needs: &[CMD_SET_TRAFFIC, CMD_SET_TRAFFIC_ID, CMD_SET_PARKED, CMD_SET_PARKED_ID],
+        natives: &[],
+        choices: Choices::Plain(&DENSITY_TEXTS),
+    },
+    Mod {
+        key: "ped_density",
+        group: Group::World,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["SET_PED_DENSITY_MULTIPLIER_THIS_FRAME", "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME"],
+        choices: Choices::Plain(&DENSITY_TEXTS),
+    },
+    by_natives("no_trains", Group::World, Kind::Switch, &["SET_RANDOM_TRAINS"]),
+    Mod {
+        key: "rain_level",
+        group: Group::Weather,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["SET_RAIN", "CLEAR_OVERRIDE_WEATHER"],
+        choices: Choices::Plain(&["—", "0%", "25%", "50%", "75%", "100%"]),
+    },
+    Mod {
+        key: "wind",
+        group: Group::Weather,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["SET_WIND_SPEED", "CLEAR_OVERRIDE_WEATHER"],
+        choices: Choices::Plain(&["—", "0", "25%", "50%", "100%"]),
+    },
+    by_natives("lightning_now", Group::Weather, Kind::Once, &["FORCE_LIGHTNING_FLASH"]),
+    Mod {
+        key: "enemy_damage",
+        group: Group::Difficulty,
+        kind: Kind::Pick,
+        needs: &[],
+        natives: &["SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER", "RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER"],
+        choices: Choices::Plain(&["100%", "25%", "50%", "75%", "150%", "200%"]),
+    },
 ];
+
+/// P5 (M-J3): the window's sizes, in [`WINDOW_SCALES`]' order (the first
+/// is the default), how much of it is opaque, and where on its side it is.
+pub const WINDOW_SCALES: [&str; 4] = ["100%", "85%", "125%", "150%"];
+pub const WINDOW_SCALE_OF: [f32; 4] = [1.0, 0.85, 1.25, 1.5];
+pub const WINDOW_SCALE_FILE: [&str; 4] = ["100", "85", "125", "150"];
+pub const WINDOW_OPACITIES: [&str; 3] = ["100%", "85%", "70%"];
+pub const WINDOW_OPACITY_OF: [f32; 3] = [1.0, 0.85, 0.7];
+pub const WINDOW_OPACITY_FILE: [&str; 3] = ["100", "85", "70"];
+pub const WINDOW_PLACES: [&str; 3] = ["mods.place.side", "mods.place.top", "mods.place.middle"];
+pub const WINDOW_PLACE_FILE: [&str; 3] = ["side", "top", "middle"];
+
+/// P5 (M-M9): the densities `traffic_density` and `ped_density` offer.
+pub const DENSITY_TEXTS: [&str; 5] = ["100%", "75%", "50%", "25%", "0%"];
+pub const DENSITIES: [f32; 5] = [1.0, 0.75, 0.5, 0.25, 0.0];
+/// P5 (M-M3): the multipliers `health_recharge` offers.
+pub const RECHARGES: [f32; 4] = [1.0, 2.0, 5.0, 10.0];
+/// P5 (M-M8): the hours `advance_hours` adds.
+pub const ADVANCE_HOURS: [i32; 5] = [1, 2, 3, 6, 12];
+/// P5 (M-M10): the rain `rain_level` sets (its first: the title's own again).
+pub const RAIN_LEVELS: [f32; 6] = [-1.0, 0.0, 0.25, 0.5, 0.75, 1.0];
+/// P5 (M-M10): the wind `wind` sets, in m/s (its first: the title's own again).
+pub const WIND_SPEEDS: [f32; 5] = [-1.0, 0.0, 3.0, 6.0, 12.0];
+/// P5 (M-M11): the enemies' damage `enemy_damage` sets (its first: as the title has it).
+pub const ENEMY_DAMAGE: [f32; 6] = [1.0, 0.25, 0.5, 0.75, 1.5, 2.0];
+
+/// The texts' keys without words in the locales yet: none (the words of the
+/// F10 input plan are in since 19/12).
+#[cfg(test)]
+pub const TEXTS_PENDING: &[&str] = &[];
+
+/// Whether `key` has words in the locales, or comes with P6 ([`TEXTS_PENDING`]).
+#[cfg(test)]
+pub(crate) fn has_text_or_pending(key: &str) -> bool {
+    larp_core::i18n::lookup(key).is_some() || TEXTS_PENDING.contains(&key)
+}
 
 /// The keys the small window can open with (none at first): F1 to F12 but
 /// F10 (the menu's), Insert, Home, End, Page Up, Page Down and the number
 /// pad's. ⚠: the key does something else too ([`window_key_warning`]).
-pub const WINDOW_KEYS: [&str; 31] = [
-    "—", "F1", "F2", "F3", "F4", "F5", "F6 ⚠", "F7", "F8 ⚠", "F9 ⚠", "F11", "F12 ⚠", "Insert", "Home", "End", "Page Up",
+///
+/// P5 (B10): F9 is not offered any more: the counter's key is taken before
+/// the window sees it, so it never opened it. A file that names it reads
+/// as none ([`retired_window_key`] says why). In a diagnostics build F7
+/// captures a frame: it is marked there.
+pub const WINDOW_KEYS: [&str; 30] = [
+    "—", "F1", "F2", "F3", "F4", "F5", "F6 ⚠", F7_NAME, "F8 ⚠", "F11", "F12 ⚠", "Insert", "Home", "End", "Page Up",
     "Page Down", "Num 0", "Num 1", "Num 2", "Num 3", "Num 4", "Num 5", "Num 6", "Num 7", "Num 8", "Num 9", "Num /", "Num *",
     "Num -", "Num +",
 ];
 /// Their virtual keys, in [`WINDOW_KEYS`]' order (0: none).
-pub const WINDOW_VKS: [u8; 31] = [
-    0, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x7A, 0x7B, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x60, 0x61, 0x62, 0x63,
+pub const WINDOW_VKS: [u8; 30] = [
+    0, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x7A, 0x7B, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x60, 0x61, 0x62, 0x63,
     0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6F, 0x6A, 0x6D, 0x6B,
 ];
 /// As the settings file writes them, in the same order.
-pub const WINDOW_KEY_FILE: [&str; 31] = [
-    "off", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Insert", "Home", "End", "PageUp", "PageDown",
+pub const WINDOW_KEY_FILE: [&str; 30] = [
+    "off", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F11", "F12", "Insert", "Home", "End", "PageUp", "PageDown",
     "Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9", "NumDivide", "NumMultiply", "NumMinus",
     "NumPlus",
 ];
 /// The pad's buttons that open it (none at first): a shoulder held, then
-/// down; or View/Select, or Menu/Start, held alone ([`WINDOW_HOLDS`]).
-pub const WINDOW_PADS: [&str; 5] = ["mods.pad.off", "mods.pad.rb_down", "mods.pad.lb_down", "mods.pad.hold_view", "mods.pad.hold_menu"];
-pub const WINDOW_PAD_FILE: [&str; 5] = ["off", "rb+down", "lb+down", "hold-view", "hold-menu"];
+/// down; or View/Select, or Menu/Start, held alone ([`WINDOW_HOLDS`]);
+/// or (P5, C12) the PS or Guide button held alone.
+pub const WINDOW_PADS: [&str; 6] =
+    ["mods.pad.off", "mods.pad.rb_down", "mods.pad.lb_down", "mods.pad.hold_view", "mods.pad.hold_menu", "mods.pad.hold_ps"];
+pub const WINDOW_PAD_FILE: [&str; 6] = ["off", "rb+down", "lb+down", "hold-view", "hold-menu", "hold-ps"];
 /// How long View or Menu is held alone to open it.
 pub const WINDOW_HOLDS: [&str; 3] = ["0,5 s", "1 s", "1,5 s"];
 pub const WINDOW_HOLD_MS: [u32; 3] = [500, 1000, 1500];
@@ -595,6 +744,21 @@ pub const WINDOW_HOLD_FILE: [&str; 3] = ["500", "1000", "1500"];
 /// Where the window's pad setting holds a button alone: View, Menu.
 pub const PAD_HOLD_VIEW: usize = 3;
 pub const PAD_HOLD_MENU: usize = 4;
+pub const PAD_HOLD_GUIDE: usize = 5;
+
+/// F7's name among [`WINDOW_KEYS`]: marked in a diagnostics build, where it
+/// captures the next frame.
+const F7_NAME: &str = if cfg!(feature = "diagnostics") { "F7 ⚠" } else { "F7" };
+
+/// P5 (B10): whether `text`, a small window's key as a settings file has
+/// it, is one no longer offered (F9, the counter's): it reads as none, and
+/// the menu says why ([`RETIRED_KEY_NOTE`]).
+pub fn retired_window_key(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("f9")
+}
+
+/// What the menu says of a retired key read from the file.
+pub const RETIRED_KEY_NOTE: &str = "mods.window.warn.f9_retired";
 
 /// What else key `vk` does, as a text of the locales (none: nothing we know
 /// of): F6 lets the mouse go (keyboard and mouse), F8 is sixm's, F9 the
@@ -603,14 +767,14 @@ pub fn window_key_warning(vk: u8) -> Option<&'static str> {
     match vk {
         0x75 => Some("mods.window.warn.f6"),
         0x77 => Some("mods.window.warn.f8"),
-        0x78 => Some("mods.window.warn.f9"),
+        0x76 if cfg!(feature = "diagnostics") => Some("mods.window.warn.f7"),
         0x7B => Some("mods.window.warn.f12"),
         _ => None,
     }
 }
 
 /// The mods only the menu sets (the small window's own): no order, nothing of the title's.
-pub const MENU_ONLY: &[&str] = &["window_key", "window_side", "window_pad", "window_hold"];
+pub const MENU_ONLY: &[&str] = &["window_key", "window_side", "window_pad", "window_hold", "window_scale", "window_opacity", "window_place"];
 
 /// FAVELA 0.6.15: the mods the menus show as unavailable, and do not let the
 /// player press: becoming someone else posts SET_PLAYER_MODEL to the title's
@@ -618,7 +782,10 @@ pub const MENU_ONLY: &[&str] = &["window_key", "window_side", "window_pad", "win
 /// (tested in the game, 14/12: a person or an animal spawned, the player did
 /// not change). The code stays, and the test run ([`crate::mods_prova`])
 /// still presses them; the F10 menu and the small window do not.
-pub const NOT_YET: &[&str] = &["become", "become_original"];
+///
+/// P5 (M-M11): the enemies' damage too, until the test run proves what its
+/// command takes (the database is not sure of its arguments).
+pub const NOT_YET: &[&str] = &["become", "become_original", "enemy_damage"];
 
 /// Whether mod `i` is one of [`NOT_YET`].
 pub fn not_yet(i: usize) -> bool {
@@ -664,7 +831,8 @@ pub const BECOME: &[&str] = &[
 
 /// The mods that need neither a function by place nor a script command:
 /// they write the player's own data (its size).
-pub const MEMORY_ONLY: &[&str] = &["player_size", "window_key", "window_side", "window_pad", "window_hold"];
+pub const MEMORY_ONLY: &[&str] =
+    &["player_size", "window_key", "window_side", "window_pad", "window_hold", "window_scale", "window_opacity", "window_place"];
 
 /// The player's sizes `player_size` offers, as a scale.
 pub const SIZES: [f32; 7] = [1.0, 0.75, 0.5, 0.25, 0.1, 1.5, 2.0];
@@ -907,6 +1075,10 @@ pub enum Order {
     /// vehicle still loading, a teleport waiting for its ground): the menu's
     /// "all off".
     LetGo,
+    /// P5 (B06, C7): what the deeds of one tab only left held is let go
+    /// (`true`: the extreme tab's, its size and its person; `false`: the
+    /// mods' tab's, the rest): the menu's "all off" of that tab.
+    LetGoTab(bool),
     /// How the player, the world and the mods stand, said in the log (the
     /// test run's, [`crate::mods_prova`]); with the title's script commands
     /// too, if `0`.
@@ -1261,18 +1433,62 @@ pub fn all_off() -> usize {
     n
 }
 
-/// Contract C7 (F10 input plan, 16/12): every mod of one tab (the extreme
-/// one or the other) turned off, and the places of those that were on, for
-/// [`restore_on`] to undo. Nothing is turned off yet: P5 fills it in.
+/// Contract C7 (F10 input plan, 16/12; P5, B06): every switch of one tab
+/// (the extreme one or the other) turned off, each with its order, and
+/// what that tab's deeds left held let go ([`Order::LetGoTab`]): the places
+/// of those that were on, for [`restore_on`] to undo. The other tab's mods
+/// stay as they are.
 pub fn all_off_in_tab(extreme: bool) -> Vec<usize> {
-    let _ = extreme;
-    Vec::new()
+    let mut guard = mods();
+    let m = looked(&mut guard);
+    let off = all_off_tab_in(m, extreme, WIRED.load(Ordering::Acquire));
+    tell(m);
+    off
 }
 
-/// Contract C7: the mods at these places turned on again (the undo of
-/// [`all_off_in_tab`]). Nothing yet.
+/// Contract C7: the switches at these places turned on again (the undo of
+/// [`all_off_in_tab`]), each that is off and can be used, with its order.
 pub fn restore_on(places: &[usize]) {
-    let _ = places;
+    let mut guard = mods();
+    let m = looked(&mut guard);
+    restore_on_in(m, places, enabled(), WIRED.load(Ordering::Acquire));
+    tell(m);
+}
+
+fn restore_on_in(m: &mut Mods, places: &[usize], on: bool, wired: bool) {
+    for &i in places {
+        if MODS.get(i).is_some_and(|d| d.kind == Kind::Switch) && !m.on[i] && state_of(m, i, on, wired) == State::Ready {
+            m.on[i] = true;
+            m.orders.push(Order::Set(i, true));
+        }
+    }
+}
+
+/// The values of the mods' tab that hold something of the title's while
+/// they are not at their first (B45: the game's speed, the car's power;
+/// P5: the cap of stars, the recharge, the densities, the rain, the wind,
+/// the enemies' damage): back to their first at "all off". Their deeds
+/// are undone by [`Order::LetGo`] and [`Order::LetGoTab`].
+pub const HELD_PICKS: &[&str] =
+    &["game_speed", "vehicle_power", "wanted_cap", "health_recharge", "traffic_density", "ped_density", "rain_level", "wind", "enemy_damage"];
+
+/// [`all_off_in_tab`] on `m`.
+fn all_off_tab_in(m: &mut Mods, extreme: bool, wired: bool) -> Vec<usize> {
+    let mut off = Vec::new();
+    for (i, d) in MODS.iter().enumerate() {
+        if d.group.extreme() == extreme && std::mem::take(&mut m.on[i]) {
+            m.orders.push(Order::Set(i, false));
+            off.push(i);
+        }
+        if d.group.extreme() == extreme && HELD_PICKS.contains(&d.key) {
+            m.picked[i] = 0;
+        }
+    }
+    let let_go = Order::LetGoTab(extreme);
+    if wired && !m.orders.contains(&let_go) && !m.orders.contains(&Order::LetGo) {
+        m.orders.push(let_go);
+    }
+    off
 }
 
 /// Contract C7 (M-M1): how risky a mod is to keep on.
@@ -1287,11 +1503,67 @@ pub enum Risk {
     Extreme,
 }
 
-/// Contract C7: the risk of the mod at `i` in [`MODS`]. Every mod is
-/// [`Risk::Safe`] until P5 gives each its own.
+/// P5 (M-M1): the mods of the mods' tab that may spoil a story mission:
+/// the police and the stars, the clock and the game's speed, the world's
+/// people and traffic, moving the player, what is made or taken away.
+/// Every mod of the extreme tab but the window's settings is
+/// [`Risk::Extreme`]; every other is safe in a mission too.
+pub const RISK_MISSION: &[&str] = &[
+    "clear_wanted",
+    "never_wanted",
+    "wanted_up",
+    "wanted_down",
+    "wanted_level",
+    "wanted_cap",
+    "police_ignore",
+    "everyone_ignore",
+    "no_random_cops",
+    "invisible",
+    "next_time",
+    "hour_pick",
+    "freeze_time",
+    "advance_hours",
+    "slow_motion",
+    "game_speed",
+    "no_traffic",
+    "traffic_density",
+    "ped_density",
+    "no_trains",
+    "clear_area",
+    "skip_cutscene",
+    "teleport_waypoint",
+    "go_place",
+    "spawn_vehicle",
+    "spawn_model",
+    "delete_spawned",
+    "enter_nearest",
+    "enter_last_vehicle",
+    "engine",
+    "enemy_damage",
+];
+
+/// Contract C7: the risk of the mod at `i` in [`MODS`] (feeds the F10 art's
+/// risk seals and the texts that say it).
 pub fn risk_of(i: usize) -> Risk {
-    let _ = i;
-    Risk::Safe
+    let Some(m) = MODS.get(i) else { return Risk::Safe };
+    if m.group.extreme() {
+        return if m.group == Group::Window { Risk::Safe } else { Risk::Extreme };
+    }
+    if RISK_MISSION.contains(&m.key) { Risk::Mission } else { Risk::Safe }
+}
+
+/// Tests of other modules: the mods' state as a title of build 1.0.2.1 has
+/// it (`ready`: with something that takes the orders), or none again.
+#[cfg(test)]
+pub(crate) fn test_install(ready: Option<bool>) {
+    *mods() = ready.map(|_| Mods::new(Some(vec![true; MODS.len()])));
+    WIRED.store(ready == Some(true), Ordering::Release);
+}
+
+/// Tests: the orders given, taken.
+#[cfg(test)]
+pub(crate) fn test_orders() -> Vec<Order> {
+    mods().as_mut().map(|m| std::mem::take(&mut m.orders)).unwrap_or_default()
 }
 
 /// (`wired`: something takes the orders; with nothing to take it, the order
@@ -1302,6 +1574,10 @@ fn all_off_in(m: &mut Mods, wired: bool) -> usize {
         if std::mem::take(&mut m.on[i]) {
             m.orders.push(Order::Set(i, false));
             n += 1;
+        }
+        // (B45: the values that hold something of the title's go back to their first.)
+        if HELD_PICKS.contains(&MODS[i].key) {
+            m.picked[i] = 0;
         }
     }
     if wired && !m.orders.contains(&Order::LetGo) {
@@ -1390,13 +1666,13 @@ mod tests {
             }
             for part in ["label", "about"] {
                 let key = format!("mods.{}.{part}", m.key);
-                assert!(larp_core::i18n::lookup(&key).is_some(), "{key} has no text");
+                assert!(has_text_or_pending(&key), "{key} has no text");
             }
             // A value is chosen only on a mod that chooses, and each it offers has a text.
             assert_eq!(m.kind == Kind::Pick, m.choices != Choices::None, "{}", m.key);
             if let Choices::Texts(t) = m.choices {
                 for k in t {
-                    assert!(larp_core::i18n::lookup(k).is_some(), "{k} of {} has no text", m.key);
+                    assert!(has_text_or_pending(k), "{k} of {} has no text", m.key);
                 }
             }
         }
@@ -1652,12 +1928,12 @@ mod tests {
         for (at, row) in rows.iter().enumerate() {
             if let Row::Header(key) = row {
                 assert!(matches!(rows.get(at + 1), Some(Row::Mod(_))), "{key} is empty");
-                assert!(larp_core::i18n::lookup(key).is_some(), "{key} has no text");
+                assert!(has_text_or_pending(key), "{key} has no text");
                 assert!(group_size(&favorites, key) > 0, "{key}");
             }
         }
         for g in GROUPS {
-            assert!(larp_core::i18n::lookup(g.key()).is_some(), "{} has no text", g.key());
+            assert!(has_text_or_pending(g.key()), "{} has no text", g.key());
         }
         // No favourites: no such name either.
         assert!(!rows_have_header(&super::rows(&[], &[]), "mods.group.favorites"));
@@ -1737,7 +2013,7 @@ mod tests {
         for (name, vk) in WINDOW_KEYS.iter().zip(WINDOW_VKS) {
             assert_eq!(name.contains('⚠'), window_key_warning(vk).is_some(), "{name}");
         }
-        for vk in [0x75, 0x77, 0x78, 0x7B] {
+        for vk in [0x75, 0x77, 0x7B] {
             assert!(window_key_warning(vk).is_some());
         }
         // The old file values still read (F3 to F7 kept their names).
@@ -1746,7 +2022,142 @@ mod tests {
         }
         assert_eq!(WINDOW_PAD_FILE[PAD_HOLD_VIEW], "hold-view");
         assert_eq!(WINDOW_PAD_FILE[PAD_HOLD_MENU], "hold-menu");
+        assert_eq!(WINDOW_PAD_FILE[PAD_HOLD_GUIDE], "hold-ps");
+        assert_eq!(WINDOW_SCALES.len(), WINDOW_SCALE_OF.len());
+        assert_eq!(WINDOW_SCALES.len(), WINDOW_SCALE_FILE.len());
+        assert_eq!(WINDOW_OPACITIES.len(), WINDOW_OPACITY_OF.len());
+        assert_eq!(WINDOW_OPACITIES.len(), WINDOW_OPACITY_FILE.len());
+        assert_eq!(WINDOW_PLACES.len(), WINDOW_PLACE_FILE.len());
+        assert_eq!((WINDOW_SCALE_OF[0], WINDOW_OPACITY_OF[0]), (1.0, 1.0), "the first is as before");
         assert_eq!(choice_count(index_of("window_key").unwrap(), &[0; 64]), WINDOW_KEYS.len());
         assert_eq!(choice_count(index_of("window_hold").unwrap(), &[0; 64]), WINDOW_HOLDS.len());
+    }
+
+    /// P5 (B10): F9 is no window key any more (the counter takes it first);
+    /// a file that names it reads as none and the menu can say why.
+    #[test]
+    fn f9_fora_e_migrado_para_off() {
+        assert!(!WINDOW_VKS.contains(&0x78), "F9 is the counter's");
+        assert!(!WINDOW_KEY_FILE.iter().any(|k| k.eq_ignore_ascii_case("f9")));
+        assert!(!WINDOW_KEYS.iter().any(|k| k.starts_with("F9")));
+        for text in ["F9", " f9 ", "F9"] {
+            assert!(retired_window_key(text), "{text}");
+        }
+        for text in ["F7", "F11", "off", "F19"] {
+            assert!(!retired_window_key(text), "{text}");
+        }
+        // Read by its name, never by its old place: F11 and on moved up one.
+        let f11 = WINDOW_KEY_FILE.iter().position(|k| *k == "F11").unwrap();
+        assert_eq!(WINDOW_VKS[f11], 0x7A);
+        assert_eq!(WINDOW_KEY_FILE[0], "off", "a retired key reads as the first, none");
+        assert!(has_text_or_pending("mods.pad.hold_ps"));
+    }
+
+    /// P5 (B06, C7): "all off" of one tab turns off that tab's switches
+    /// only, gives back which, and the undo turns them on again.
+    #[test]
+    fn all_off_in_tab() {
+        let mut m = Mods::new(Some(vec![true; MODS.len()]));
+        let invincible = index_of("invincible").unwrap();
+        let ghost = index_of("ghost").unwrap();
+        let speed = index_of("game_speed").unwrap();
+        let power = index_of("vehicle_power").unwrap();
+        assert_eq!(press_in(&mut m, invincible, true, true), Ok(Pressed::Order(Order::Set(invincible, true))));
+        assert_eq!(press_in(&mut m, ghost, true, true), Ok(Pressed::Order(Order::Set(ghost, true))));
+        m.picked[speed] = 2;
+        m.picked[power] = 3;
+        m.orders.clear();
+        let off = all_off_tab_in(&mut m, false, true);
+        assert_eq!(off, [invincible]);
+        assert!(!m.on[invincible] && m.on[ghost], "the extreme tab's ghost stays on");
+        assert_eq!(m.orders, [Order::Set(invincible, false), Order::LetGoTab(false)]);
+        assert_eq!((m.picked[speed], m.picked[power]), (0, 0), "B45: the speed and the power back to their first");
+        // The undo: on again, with its order; one on already or unknown is left.
+        m.orders.clear();
+        restore_on_in(&mut m, &[invincible, ghost, MODS.len()], true, true);
+        assert!(m.on[invincible]);
+        assert_eq!(m.orders, [Order::Set(invincible, true)]);
+        // The extreme tab: its own only.
+        m.orders.clear();
+        assert_eq!(all_off_tab_in(&mut m, true, true), [ghost]);
+        assert!(m.on[invincible] && !m.on[ghost]);
+        assert_eq!(m.orders, [Order::Set(ghost, false), Order::LetGoTab(true)]);
+        // Nothing to take the orders: no letting go either.
+        m.orders.clear();
+        assert!(all_off_tab_in(&mut m, false, false) == [invincible] && m.orders == [Order::Set(invincible, false)]);
+    }
+
+    /// P5 (B45): every "all off" puts back the values that hold something.
+    #[test]
+    fn let_go_volta_escala_e_pick() {
+        let mut m = Mods::new(Some(vec![true; MODS.len()]));
+        for key in HELD_PICKS {
+            let i = index_of(key).unwrap_or_else(|| panic!("{key} is no mod"));
+            assert_eq!(MODS[i].kind, Kind::Pick, "{key}");
+            m.picked[i] = 1;
+        }
+        all_off_in(&mut m, true);
+        for key in HELD_PICKS {
+            assert_eq!(m.picked[index_of(key).unwrap()], 0, "{key}");
+        }
+        assert_eq!(m.orders, [Order::LetGo]);
+        assert_eq!(SPEEDS[0], 1.0);
+        assert_eq!(POWERS[0], 0.0);
+    }
+
+    /// P5 (M-M1): each risk list names mods there are; the extreme tab is
+    /// extreme but its window settings; the plain ones are safe.
+    #[test]
+    fn every_mod_has_a_risk() {
+        for key in RISK_MISSION {
+            let i = index_of(key).unwrap_or_else(|| panic!("{key} is no mod"));
+            assert!(!MODS[i].group.extreme(), "{key}");
+            assert_eq!(risk_of(i), Risk::Mission, "{key}");
+        }
+        for (i, m) in MODS.iter().enumerate() {
+            match m.group {
+                Group::Window => assert_eq!(risk_of(i), Risk::Safe, "{}", m.key),
+                g if g.extreme() => assert_eq!(risk_of(i), Risk::Extreme, "{}", m.key),
+                _ => assert_ne!(risk_of(i), Risk::Extreme, "{}", m.key),
+            }
+        }
+        for key in ["heal", "invincible", "no_cam_shake", "police_radio_off", "health_recharge", "rain_level"] {
+            assert_eq!(risk_of(index_of(key).unwrap()), Risk::Safe, "{key}");
+        }
+        assert_eq!(risk_of(MODS.len()), Risk::Safe);
+    }
+
+    /// P5: every new mod names commands of the table, and the texts still
+    /// to come are only keys of mods, groups and choices there are.
+    #[test]
+    fn the_new_mods_and_their_pending_texts_line_up() {
+        for key in TEXTS_PENDING {
+            let known = MODS.iter().any(|m| *key == format!("mods.{}.label", m.key) || *key == format!("mods.{}.about", m.key))
+                || GROUPS.iter().any(|g| g.key() == *key)
+                || *key == "mods.group.recent"
+                || WINDOW_PLACES.contains(key)
+                || WINDOW_PADS.contains(key);
+            assert!(known, "{key} is nothing's");
+        }
+        for (key, n) in [
+            ("wanted_cap", 8),
+            ("health_recharge", RECHARGES.len()),
+            ("advance_hours", ADVANCE_HOURS.len()),
+            ("traffic_density", DENSITIES.len()),
+            ("ped_density", DENSITIES.len()),
+            ("rain_level", RAIN_LEVELS.len()),
+            ("wind", WIND_SPEEDS.len()),
+            ("enemy_damage", ENEMY_DAMAGE.len()),
+            ("window_scale", WINDOW_SCALE_OF.len()),
+            ("window_opacity", WINDOW_OPACITY_OF.len()),
+            ("window_place", WINDOW_PLACE_FILE.len()),
+        ] {
+            assert_eq!(choice_count(index_of(key).unwrap(), &[0; 128]), n, "{key}");
+        }
+        assert!(not_yet(index_of("enemy_damage").unwrap()), "M-M11 waits for the test run");
+        // A mod whose command is missing is unavailable, never a panic.
+        let none = usable(&vec![true; MODS.len()], &|n| n != "CANCEL_ALL_POLICE_REPORTS");
+        assert!(!none[index_of("police_radio_off").unwrap()]);
+        assert!(none[index_of("no_cam_shake").unwrap()]);
     }
 }

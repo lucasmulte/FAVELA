@@ -7,7 +7,8 @@
 //! - normals with the roughness packed (`RGBA16F`; the 24-bit octahedral
 //!   code decoded and normalized, the roughness `1 - gloss`);
 //! - where the title's reflection filter was seen, the specular hit
-//!   distance (`R16F`, resampled from the half-size texture);
+//!   distance (`R16F`, resampled from the traced size; what it is read from
+//!   and how it is cleaned: `super::hit`);
 //! - where the colour is given, a reactive mask for very bright (emissive)
 //!   pixels (`R8_UNORM`).
 //!
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::hit::{FAR, Source};
 use super::{Map, Normals, Roughness, Specular};
 use crate::barriers::{Texture, record_textures, srv_to_uav_around};
 use crate::host::HostList;
@@ -47,6 +49,9 @@ pub(super) struct Kinds {
     pub rough_channel: u32,
     pub gloss: bool,
     pub specular: u32,
+    /// What the hit distance is read from; any but the surface's is cleaned
+    /// ([`Kinds::source`]).
+    pub hit: Source,
 }
 
 impl Kinds {
@@ -60,7 +65,26 @@ impl Kinds {
                 Specular::F0 => 1,
                 Specular::F0Squared => 2,
             },
+            hit: Source::Surface,
         }
+    }
+
+    /// The program: without `LARP_RR_HIT_SOURCE` what it was before that
+    /// switch, to the letter. With it the distance read is cleaned: a texel
+    /// with no hit (negative for the rays; a NaN) is [`FAR`], as the title's
+    /// filter takes it, and no distance is more than that. The filter's own
+    /// output carries a flag in its sign: its modulus.
+    fn source(&self) -> String {
+        let plain = format!("{}{SOURCE}", self.defines());
+        let length = match self.hit {
+            Source::Surface => return plain,
+            Source::Rays => "d",
+            Source::Resolve => "abs(d)",
+        };
+        let clean = format!(
+            "float cleaned(float d) {{\n    d = {length};\n    return d >= 0.0 ? min(d, {FAR:?}) : {FAR:?};\n}}\n\n{ENTRY}"
+        );
+        plain.replacen(ENTRY, &clean, 1).replacen(HIT_READ, &format!("cleaned({HIT_READ})"), 1)
     }
 
     fn defines(&self) -> String {
@@ -78,6 +102,10 @@ impl Kinds {
         )
     }
 }
+
+/// The shader's entry, and its read of the hit distance ([`Kinds::source`]).
+const ENTRY: &str = "[RootSignature(RS)]";
+const HIT_READ: &str = "hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)]";
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
@@ -206,7 +234,7 @@ unsafe impl Sync for Made {}
 
 impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
-        let source = format!("{}{SOURCE}", kinds.defines());
+        let source = kinds.source();
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
         // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
@@ -468,7 +496,7 @@ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 };
 
 /// A guide texture, counted in the memory account until it is destroyed.
-fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
     unsafe {
@@ -679,7 +707,7 @@ mod tests {
     }
 
     fn compiles(kinds: Kinds) {
-        let source = format!("{}{SOURCE}", kinds.defines());
+        let source = kinds.source();
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .unwrap_or_else(|e| panic!("the conversion shader must compile under FXC cs_5_1 for {kinds:?}: {e}"));
         assert!(!code.is_empty());
@@ -696,7 +724,7 @@ mod tests {
         for oct24 in [false, true] {
             for (rough_channel, gloss) in [(0, false), (0, true), (3, false)] {
                 for specular in 0..3 {
-                    compiles(Kinds { oct24, rough_channel, gloss, specular });
+                    compiles(Kinds { oct24, rough_channel, gloss, specular, hit: Source::Surface });
                 }
             }
         }
@@ -705,16 +733,16 @@ mod tests {
     #[test]
     fn kinds_follow_the_map() {
         let built_in = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
-        assert_eq!(built_in, Kinds { oct24: true, rough_channel: 0, gloss: true, specular: 2 });
+        assert_eq!(built_in, Kinds { oct24: true, rough_channel: 0, gloss: true, specular: 2, hit: Source::Surface });
         let defines = built_in.defines();
         for line in ["#define OCT24 1\n", "#define ROUGH_CHANNEL 0\n", "#define GLOSS 1\n", "#define SPECULAR 2\n", "#define UNWRITTEN 0.5\n"] {
             assert!(defines.contains(line), "{line:?} in {defines:?}");
         }
         assert!(defines.contains("#define REACTIVE_FROM 4.0\n") && defines.contains("#define REACTIVE_MOST 0.85\n"));
         let packed = Kinds::of(&Map::parse("pass:10/28/28,albedo:1,specular:2f0,normals:0,roughness:0a").unwrap());
-        assert_eq!(packed, Kinds { oct24: false, rough_channel: 3, gloss: false, specular: 1 });
+        assert_eq!(packed, Kinds { oct24: false, rough_channel: 3, gloss: false, specular: 1, hit: Source::Surface });
         let apart = Kinds::of(&Map::parse("pass:10/28/61,albedo:1,specular:1,normals:0,roughness:2").unwrap());
-        assert_eq!(apart, Kinds { oct24: false, rough_channel: 0, gloss: false, specular: 0 });
+        assert_eq!(apart, Kinds { oct24: false, rough_channel: 0, gloss: false, specular: 0, hit: Source::Surface });
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.
@@ -755,6 +783,173 @@ mod tests {
         }
         assert!(SOURCE.contains("[numthreads(8, 8, 1)]"));
         assert_eq!(GROUP, 8);
+    }
+
+    #[test]
+    fn the_program_is_the_same_to_the_letter_without_a_hit_source() {
+        let built_in = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        assert_eq!(built_in.source(), format!("{}{SOURCE}", built_in.defines()));
+        assert_eq!((SOURCE.matches(ENTRY).count(), SOURCE.matches(HIT_READ).count()), (1, 1));
+        for (hit, length) in [(Source::Rays, "d = d;"), (Source::Resolve, "d = abs(d);")] {
+            let kinds = Kinds { hit, ..built_in };
+            let source = kinds.source();
+            assert!(source.contains(length) && source.contains("hit_out[id.xy] = cleaned(hit_in[min("), "{hit:?}");
+            compiles(kinds);
+        }
+    }
+
+    /// The real pass on Windows' software device, its hit distance read from
+    /// `texels` (4x2, red of an R16G16 float texture) at 8x4.
+    fn hits(hit: Source, texels: [f32; 8]) -> Vec<f32> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        use windows::core::Interface;
+        const PITCH: u32 = 256;
+        // SAFETY: a device of the test's own with live resources, waited for.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let buffer = |kind, state| {
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(PITCH * 4),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut out: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out).unwrap();
+                out.unwrap()
+            };
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let whole = |t: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(t),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let laid = |b: &ID3D12Resource, format, width, height| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(b),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: width,
+                            Height: height,
+                            Depth: 1,
+                            RowPitch: PITCH,
+                        },
+                    },
+                },
+            };
+            let rest = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+            let turn = |t: &ID3D12Resource, from, to| list.ResourceBarrier(&[crate::host::transition(t, from, to)]);
+
+            let up = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut data = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut data)).unwrap();
+            for (i, v) in texels.into_iter().enumerate() {
+                // (Green is the title's other value, which no distance may be.)
+                let texel = data.cast::<u8>().add(i / 4 * PITCH as usize + i % 4 * 4);
+                texel.cast::<[u16; 2]>().write([half(v), half(77.0)]);
+            }
+            up.Unmap(0, None);
+            let hit_in = create_texture(&device, [4, 2], DXGI_FORMAT_R16G16_FLOAT).unwrap();
+            turn(&hit_in, rest, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.CopyTextureRegion(&whole(&hit_in), 0, 0, 0, &laid(&up, DXGI_FORMAT_R16G16_FLOAT, 4, 2), None);
+            turn(&hit_in, D3D12_RESOURCE_STATE_COPY_DEST, rest);
+
+            // (The other inputs are of no interest here: one texture for all.)
+            let other = create_texture(&device, [8, 4], DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+            let inputs: [Input<'_>; 4] = std::array::from_fn(|_| Input { texture: &other, view_format: 28 });
+            let outputs = GUIDES.map(|g| create_texture(&device, [8, 4], g.format()).unwrap());
+            let kinds = Kinds { hit, ..Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap()) };
+            let made = Made::new(&device, kinds).unwrap();
+            let heap = view_heap(&device, VIEWS).unwrap();
+            let table = make_views(&device, &heap, 0, &inputs, Some(&hit_in), None, &outputs.each_ref().map(Some));
+            for t in &outputs {
+                turn(t, rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&made.root);
+            list.SetPipelineState(&made.pso);
+            let words = constants([8, 4], None, true, false);
+            list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, table);
+            list.Dispatch(1, 1, 1);
+            turn(&outputs[3], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.CopyTextureRegion(&laid(&back, HIT_FORMAT, 8, 4), 0, 0, 0, &whole(&outputs[3]), None);
+            list.Close().unwrap();
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // (With no event the call itself waits.)
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let at = |x: usize, y: usize| {
+                unhalf(data.cast::<u8>().add(y * PITCH as usize + x * 2).cast::<u16>().read())
+            };
+            // Each traced texel is two by two of the guide's.
+            (0..8)
+                .map(|i| {
+                    let (x, y) = (i % 4 * 2, i / 4 * 2);
+                    let four = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
+                    assert!(four.iter().all(|v| v.to_bits() == four[0].to_bits()), "{i}: {four:?}");
+                    four[0]
+                })
+                .collect()
+        }
+    }
+
+    /// A half float of `v` (which one holds exactly, or is not finite).
+    fn half(v: f32) -> u16 {
+        let (bits, sign) = (v.to_bits(), (v.to_bits() >> 16 & 0x8000) as u16);
+        if v.is_nan() {
+            0x7e00
+        } else if v.is_infinite() {
+            sign | 0x7c00
+        } else if v == 0.0 {
+            sign
+        } else {
+            sign | ((((bits >> 23 & 0xff) as u16) - 112) << 10) | (bits >> 13 & 0x3ff) as u16
+        }
+    }
+
+    fn unhalf(h: u16) -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        f32::from_bits(match (h >> 10 & 0x1f, u32::from(h & 0x3ff) << 13) {
+            (0, 0) => sign,
+            (0, _) => panic!("no denormal is put in"),
+            (31, m) => sign | 0x7f80_0000 | m,
+            (e, m) => sign | (u32::from(e) + 112) << 23 | m,
+        })
+    }
+
+    #[test]
+    fn the_pass_gives_clean_distances_of_the_traced_texture() {
+        let texels = [5.0, -1.0, f32::NAN, 10_000.0, -48.0, 20_000.0, f32::INFINITY, 0.0];
+        // Without the cleaning what the title holds goes to NGX as it is.
+        let plain = hits(Source::Surface, texels);
+        assert_eq!((plain[0], plain[1], plain[4], plain[5]), (5.0, -1.0, -48.0, 20_000.0));
+        assert!(plain[2].is_nan() && plain[6].is_infinite());
+        // The rays': no hit is far, as the title's filter takes it.
+        assert_eq!(hits(Source::Rays, texels), [5.0, FAR, FAR, FAR, FAR, FAR, FAR, 0.0]);
+        // The filter's output: a flag in the sign.
+        assert_eq!(hits(Source::Resolve, texels), [5.0, 1.0, FAR, FAR, 48.0, FAR, FAR, 0.0]);
     }
 
     #[test]

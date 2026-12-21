@@ -56,7 +56,7 @@ fn asked(value: Option<&std::ffi::OsStr>) -> bool {
 /// which shares this module's flush points). The callers of [`flush`] ask it
 /// first.
 pub(crate) fn active() -> bool {
-    on() || super::coalesce::holds()
+    on() || super::coalesce::holds() || crate::rt::hold::on()
 }
 
 /// What a host list holds of the title's waits ([`on`]) and barrier calls
@@ -68,6 +68,8 @@ pub(crate) struct Waits {
     kept: AtomicBool,
     held: Mutex<Option<Global>>,
     pending: Mutex<super::coalesce::Pending>,
+    /// The title's structure updates held (`LARP_RT_BUILD_MERGE`).
+    pub(crate) builds: crate::rt::hold::Builds,
 }
 
 impl Waits {
@@ -98,6 +100,7 @@ impl Waits {
         self.kept.store(false, Relaxed);
         *self.held() = None;
         self.pending().clear();
+        self.builds.opened();
     }
 }
 
@@ -176,6 +179,12 @@ fn put(list: &HostList, g: Global) {
 pub(crate) fn flush(list: &HostList) {
     let waits = list.waits();
     if !waits.kept.load(Relaxed) {
+        return;
+    }
+    // (Neither of the others holds anything where builds are held.)
+    if crate::rt::hold::on() {
+        waits.kept.store(false, Relaxed);
+        crate::rt::hold::flush(list);
         return;
     }
     if let Some(kept) = waits.held().take() {

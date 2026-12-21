@@ -1945,6 +1945,14 @@ impl Store {
             while self.drop_oldest(frame).is_some() {}
             return;
         };
+        // FAVELA (19/12): past the system's budget, all of the cache at once
+        // where the player asks for it (`vram_trim`).
+        if crate::cardmem::trim_due(&f) {
+            let before = self.kept_bytes;
+            while self.drop_oldest(frame).is_some() {}
+            crate::cardmem::trimmed_now(before, &f);
+            return;
+        }
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'

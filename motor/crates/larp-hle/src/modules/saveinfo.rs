@@ -467,6 +467,9 @@ fn write_state(saves: &Path, listed: &[Listed], seconds: i64) {
 
 /// A point of the saves now, if there are saves and a place for it. `why` goes to the log.
 fn point_now(saves: &Path, listed: &[Listed], why: &str) {
+    if larp_gpu::bench::product() {
+        return;
+    }
     let Some(points) = points_dir() else {
         tracing::warn!("game save: no place for restore points (no FAVELA_PONTOS_DIR, no LOCALAPPDATA)");
         return;
@@ -579,6 +582,10 @@ fn photo_meta(header: Option<&Header>) -> Option<String> {
 
 /// Asks for the photo of the next frame, at `<photos>/<container>/v<number>.jpg`.
 fn ask_photo(saves: &Path, name: &str, number: u64, by_hand: bool, header: Option<&Header>) {
+    // FAVELA (20/12): no photo and no restore point of the copy the benchmark runs on.
+    if larp_gpu::bench::product() {
+        return;
+    }
     let meta = photo_meta(header);
     let Some(photos) = photos_dir() else { return };
     if is_inside(&photos, data_folder(saves)) {

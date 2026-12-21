@@ -44,6 +44,13 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// exactly as it did before this capture existed).
 #[inline]
 pub(crate) fn wanted() -> bool {
+    // DLSS 5 runs in front of the same draw.
+    copy_wanted() || crate::nr_final::wanted()
+}
+
+/// [`wanted`], for the copy itself.
+#[inline]
+fn copy_wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
@@ -79,6 +86,18 @@ pub fn ui_plane_4k(on: bool) {
     UI_PLANE_4K.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
 
+/// FAVELA: the title has presented its interface as a plane of its own over
+/// the scene's: the picture never has it, and no copy without it is needed.
+static PLANE_OVER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn plane_over_seen() {
+    PLANE_OVER.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn plane_over() -> bool {
+    PLANE_OVER.load(Ordering::Relaxed)
+}
+
 /// FAVELA: presents with the colour without the interface wanted, and
 /// those tagged with a copy, until the proof line ([`HUD_PROOF_AFTER`]).
 static HUD_PROOF: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
@@ -87,7 +106,10 @@ static HUD_PROOF: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 const HUD_PROOF_AFTER: u32 = 600;
 
 /// The words of the proof line: whether the copy is taken at 4K.
-fn hud_proof_words(size: [u32; 2], tagged: u32, plane: u32) -> &'static str {
+fn hud_proof_words(size: [u32; 2], tagged: u32, plane: u32, over: bool) -> &'static str {
+    if tagged == 0 && over {
+        return "not needed (the title presents its interface as a plane of its own, laid over the scene afterwards)";
+    }
     let at_4k = size == [3840, 2160];
     match (at_4k, tagged > 0, plane) {
         (false, true, _) => "taken (the output is not 4K)",
@@ -331,6 +353,14 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         }
         return;
     };
+    // DLSS 5 on the finished frame, in front of the copy and of the interface.
+    if crate::nr_final::wanted() {
+        crate::nr_final::before_composite(list, texture, layout);
+        list.hold(Box::new(host_texture.clone()));
+        if !copy_wanted() {
+            return;
+        }
+    }
     let Some(copy) = hudless_texture(texture, id) else { return };
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -422,6 +452,13 @@ pub(crate) fn cancel(id: u64) {
     }
 }
 
+/// The host texture at `shown` is one the title presents ([`SHOWN`]).
+pub(crate) fn note_shown(shown: usize) {
+    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
+        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown, Ordering::Relaxed);
+    }
+}
+
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface, with a lease on its
@@ -430,9 +467,7 @@ pub(crate) fn cancel(id: u64) {
 /// copy is never left for a later frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<HudlessCopy> {
     let shown_addr = shown.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
-        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
-    }
+    note_shown(shown_addr);
     let first = lock(&HUD_RING_STATE).presented(shown_addr, lease_on());
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
@@ -451,7 +486,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<HudlessCopy> {
             tracing::info!(
                 target: "larp_gpu::host",
                 "frame generation: colour without the interface {} ({}x{}, {tagged} of {HUD_PROOF_AFTER} presents tagged, ui_plane_4k={})",
-                hud_proof_words(size, tagged, plane),
+                hud_proof_words(size, tagged, plane, plane_over()),
                 size[0],
                 size[1],
                 ["not asked", "on", "off"][plane.min(2) as usize]
@@ -492,10 +527,12 @@ mod tests {
 
     #[test]
     fn the_proof_line_says_whether_the_copy_is_taken_at_4k() {
-        assert_eq!(hud_proof_words([3840, 2160], 600, 1), "taken at 4K (LARP_UI_PLANE_4K: the title's 4K interface plane is on)");
-        assert!(hud_proof_words([3840, 2160], 0, 0).starts_with("not taken at 4K"));
-        assert!(hud_proof_words([3840, 2160], 0, 2).contains("the plane is off"));
-        assert!(hud_proof_words([2560, 1440], 12, 0).starts_with("taken (the output is not 4K)"));
+        assert_eq!(hud_proof_words([3840, 2160], 600, 1, false), "taken at 4K (LARP_UI_PLANE_4K: the title's 4K interface plane is on)");
+        assert!(hud_proof_words([3840, 2160], 0, 0, false).starts_with("not taken at 4K"));
+        assert!(hud_proof_words([3840, 2160], 0, 2, false).contains("the plane is off"));
+        assert!(hud_proof_words([3840, 2160], 0, 1, true).starts_with("not needed"), "two planes: no copy is no failure");
+        assert!(hud_proof_words([3840, 2160], 5, 1, true).starts_with("taken at 4K"));
+        assert!(hud_proof_words([2560, 1440], 12, 0, false).starts_with("taken (the output is not 4K)"));
     }
 
     #[test]

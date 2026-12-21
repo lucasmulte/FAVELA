@@ -22,20 +22,24 @@ mod adopt;
 mod api;
 mod file;
 mod menu;
+mod watch;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, HdrPart, Kind, Mechanic, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, CameraEffect, HdrPart, Kind, Mechanic, OverlayPart, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use api::{Applies, Changed, RESTART_CODE, Refused, Row, apply_profile, chosen, profile, restart_now, restart_pending, row_of, rows, set, set_text};
+#[cfg(test)]
+pub(crate) use api::put_in_place;
+pub use api::{Applies, BenchValue, Changed, RESTART_CODE, Refused, Row, apply_profile, bench_values, chosen, profile, restart_now, restart_pending, row_of, rows, set, set_text};
 pub use menu::{
-    BACK, CONFIRM, DEFAULT, DOWN, FIRST, LAST, LEFT, NEXT_PAGE, PIN, PIN_ALT, PREV_PAGE, RESTART, RIGHT, TAB_JUMP_BASE, TAB_JUMPS, TOGGLE, UP, chosen_line,
-    graphics_keys, input, is_open, point_at_mod, reduce_motion,
+    BACK, CONFIRM, DEFAULT, DOWN, ERASE, FIRST, LAST, LEFT, NEXT_GROUP, NEXT_PAGE, PIN, PIN_ALT, PREV_GROUP, PREV_PAGE, RESTART, RIGHT, SEARCH, TAB_JUMP_BASE, TAB_JUMPS, TOGGLE, UP,
+    chosen_line, graphics_keys, input, is_open, mark_key_down, mark_moment, point_at_mod, reduce_motion, searching, text_capture,
 };
 pub(crate) use menu::{HintDevice, PointerHold, Press, hint_device, press_parts};
+pub use api::next_fps_view;
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -255,9 +259,87 @@ const LOD_CAP_UNDECIDED: u32 = u32::MAX;
 static LOD_NEXT_PROOF: AtomicU64 = AtomicU64::new(0);
 /// How often the hold says what it holds.
 const LOD_PROOF_EVERY_MS: u64 = 180_000;
-/// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
-/// when DLSS, FSR, or DittoSR is active instead of bypassing it.
+/// Whether the title's own TAA pass stays enabled while DLSS, FSR, or DittoSR is
+/// active: asked for (`LARP_KEEP_GAME_TAA=1`), or by the lines rendered
+/// ([`taa_kept_by_lines`]).
 fn keep_game_taa() -> bool {
+    keep_game_taa_asked() || taa_kept_by_lines()
+}
+
+/// FAVELA (20/12): `LARP_KEEP_GAME_TAA_BELOW=<lines>` ([`TAA_BELOW`] unless set; `0` or `off`:
+/// off). At 240 lines the reconstructors leave the title's dithered transparency dotted on wires
+/// and leaves, and the title's TAA dissolves it.
+const TAA_BELOW: u32 = 400;
+
+fn taa_below() -> u32 {
+    static BELOW: OnceLock<u32> = OnceLock::new();
+    *BELOW.get_or_init(|| taa_below_of(std::env::var("LARP_KEEP_GAME_TAA_BELOW").ok().as_deref()))
+}
+
+fn taa_below_of(text: Option<&str>) -> u32 {
+    match text.map(str::trim) {
+        Some("off") => 0,
+        text => text.and_then(|t| t.parse().ok()).unwrap_or(TAA_BELOW),
+    }
+}
+
+/// Whether the title's TAA stays by [`taa_below`]: its upscaler context renders at most fewer
+/// lines (the context's, so that a moving resolution does not turn it on and off; no context
+/// yet: no).
+fn taa_kept_by_lines() -> bool {
+    few_lines(larp_gpu::dlss::context_lines(), taa_below())
+}
+
+fn few_lines(lines: u32, below: u32) -> bool {
+    lines != 0 && lines < below
+}
+
+/// What [`taa_kept_by_lines`] said when the option was last given to the title.
+static TAA_KEPT: AtomicBool = AtomicBool::new(false);
+
+/// At the frame's ask: the title makes its upscaler context after the settings are applied, so
+/// where its lines change what [`taa_kept_by_lines`] says the option is queued as it stands, for
+/// [`hand_over`] to give again. Nothing with the rule off, or where the option has a value of its
+/// own, the title's upscaler runs or the TAA is kept at any size.
+fn taa_by_lines_once() {
+    if taa_below() == 0 {
+        return;
+    }
+    let kept = taa_kept_by_lines();
+    if TAA_KEPT.load(Ordering::Relaxed) == kept {
+        return;
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    TAA_KEPT.store(kept, Ordering::Relaxed);
+    if !larp_gpu::dlss::external_active() || keep_game_taa_asked() {
+        return;
+    }
+    if requeue_taa(s) {
+        tracing::info!(
+            target: "larp_gpu::host",
+            lines = larp_gpu::dlss::context_lines(),
+            below = taa_below(),
+            "the title's TAA: {} (LARP_KEEP_GAME_TAA_BELOW)",
+            if kept { "kept, few lines are rendered" } else { "off again, the upscaler stands alone" }
+        );
+    }
+}
+
+/// Queues the TAA's option as it stands, where nothing else chose its value; whether it did.
+fn requeue_taa(s: &mut State) -> bool {
+    if let Some(o) = s.opts.iter_mut().find(|o| o.def.key == "taa")
+        && o.written().is_none()
+        && o.queued.is_none()
+    {
+        o.queued = Some(o.running);
+        QUEUED.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+fn keep_game_taa_asked() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     *KEEP.get_or_init(|| {
         std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
@@ -298,6 +380,37 @@ fn held_ray_option(s: &Setting, rays: bool) -> Option<f64> {
     s.choices.iter().find(|c| c.text == held.1).map(|c| c.value)
 }
 
+/// The global illumination's hold (FAVELA, 18/12): while its ultra shows blue
+/// artifacts on this PC, the title is given "high" whatever the settings file
+/// says; what the file says stays written, for when ultra is fixed (the same
+/// shape as [`held_ray_option`]). Released by `LARP_GI_ULTRA_HELD=0`, for the
+/// A/B captures that prove the fix.
+fn held_gi_option(s: &Setting) -> Option<f64> {
+    if s.key != larp_game::settings::GI_QUALITY_KEY || !gi_ultra_held() {
+        return None;
+    }
+    let held = s.choices.iter().find(|c| c.text == larp_game::settings::GI_HELD_VALUE)?;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "gi ultra: global_illumination_quality held at {} (blue artifacts at ultra on this PC; {}=0 releases the hold)",
+            larp_game::settings::GI_HELD_VALUE,
+            larp_game::settings::GI_ULTRA_HELD_ENV
+        );
+    });
+    Some(held.value)
+}
+
+/// The GI ultra hold, read once: on unless `LARP_GI_ULTRA_HELD` is `0` or `off`
+/// (the shape of `LARP_GI_ULTRA_FIX`'s switch in `apps/larp/src/gi_ultra.rs`).
+fn gi_ultra_held() -> bool {
+    static HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HELD.get_or_init(|| {
+        !std::env::var(larp_game::settings::GI_ULTRA_HELD_ENV).is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+    })
+}
+
 /// The settings of this run, locked.
 ///
 /// For test authors: a test that installs or changes [`STATE`] (through this,
@@ -319,13 +432,24 @@ pub fn own_get(key: &str) -> Option<String> {
 }
 
 /// Contract C10: `key` set to `value` in the menu's own section of the
-/// settings file. Kept in memory only for now (nothing reaches the disk
-/// until P3 gives it the delayed write of M-F6). It takes the state's
-/// lock: for callers outside the menu only (the menu, which holds that
-/// lock, uses its own `write_own`).
+/// settings file, written with the menu's delayed writing (M-F6: 400 ms
+/// after the last change of a burst, as the menu closes, before a restart
+/// and at the title's end). It takes the state's lock: for callers outside
+/// the menu only (the menu, which holds that lock, uses its own `write_own`).
 pub fn own_set(key: &str, value: &str) {
     if let Some(s) = state().as_mut() {
         s.file.set_in(key, value, file::MENU_SECTION);
+        menu::own_set_outside(s, key, value);
+        menu::save_later(s, std::time::Instant::now());
+    }
+}
+
+/// M-F6 and C10: what the menu or [`own_set`] left to write is written if
+/// its time came. The hub's polls reach the menu's [`input`] (which does
+/// this) even with the menu closed; this is for a caller without them.
+pub fn save_due() {
+    if let Some(s) = state().as_mut() {
+        menu::save_due(s, Some(std::time::Instant::now()));
     }
 }
 
@@ -347,13 +471,13 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     }
     // (the ray-tracing cores' choice is written `on`; `rt-cores` names it too)
     let value = if s.target == Target::HostRt && value.trim().eq_ignore_ascii_case("rt-cores") { "on" } else { value };
-    // FAVELA: the FPS counter's `full` (and its 2) of before, the whole panel
-    // from the start, is the small one: the whole one is F9's alone, for the
-    // session (`larp_gpu::overlay::perf`).
-    let value = if s.target == Target::FpsCounter && matches!(value.trim().to_ascii_lowercase().as_str(), "full" | "2") {
-        "small"
-    } else {
-        value
+    // FAVELA (20/12): the FPS counter's words of before: `small` is the simple
+    // view, and 2, the whole panel's number, the full one.
+    let value = match value.trim().to_ascii_lowercase().as_str() {
+        "small" if s.target == Target::FpsCounter => "simple",
+        "2" if s.target == Target::FpsCounter => "full",
+        _ if s.target == Target::FpsCounter => value.trim(),
+        _ => value,
     };
     // FAVELA (13/12): the limit on the processor as `60` or `60%` too, taken up to the next
     // one offered (`larp_gpu::prep::cpu_limit_of`).
@@ -450,7 +574,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // `LARP_FG_BACKEND`), or 0 and 1.
         Target::FrameGenerationBackend => backend_value(&text),
         // One of the option's own values, by its text.
-        Target::Reflex | Target::FpsCounter | Target::Console | Target::NeuralRendering => {
+        Target::Reflex | Target::ReflexSleepLimit | Target::FpsCounter | Target::Console | Target::NeuralRendering => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
         // FAVELA: `50%` or `50`, taken to the nearest offered at or above it.
@@ -467,8 +591,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Hdr(_) => None,
         // FAVELA (16/12): no variable fixes an experiment's line (its own variable is what it sets).
         Target::Experiment(..) => None,
+        // FAVELA (19/12): one of the panel's choices, or its percentage without the sign.
+        Target::Overlay(OverlayPart::Opacity | OverlayPart::Size) => {
+            let t = text.trim().trim_end_matches('%').trim();
+            t.parse::<f64>().ok().and_then(|n| s.choices.iter().find(|c| c.value == n)).map(|c| c.value)
+        }
+        Target::Overlay(OverlayPart::Position | OverlayPart::Graph) => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // Off or on, by the text or as 0 and 1.
-        Target::AntiLag | Target::Xell | Target::FirstPerson | Target::RayReconstruction => match text.trim() {
+        Target::Camera(_) | Target::VramTrim | Target::AntiLag | Target::Xell | Target::FirstPerson | Target::RayReconstruction => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -602,6 +734,7 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::ReflexSleepLimit => reflex::set_sleep_limit(value.unwrap_or(0.0)),
         Target::AntiLag => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameWarp => larp_gpu::framewarp::set(value == Some(1.0)),
         // FAVELA (14/12): on unless asked off (its default, as before the option).
@@ -642,7 +775,32 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
             };
             larp_core::i18n::set_language(tag);
         }
+        // FAVELA (20/12): at the start a run being measured shows none (`LARP_PERF_OVERLAY=0`).
+        Target::FpsCounter if matches!(from, larp_gpu::DisplayFrom::Startup) => larp_gpu::overlay::perf::start(value.map(|v| v as u32)),
         Target::FpsCounter => larp_gpu::overlay::perf::set(value.map(|v| v as u32)),
+        // FAVELA (19/12): taken at the title's first program, the aiming one before the title runs
+        // (later: at the next start); kept unless asked out.
+        Target::Camera(effect) => {
+            use larp_gpu::camera::{Effect, ask};
+            let kept = value != Some(0.0);
+            match effect {
+                CameraEffect::Vignette => ask(Effect::Vignette, kept),
+                CameraEffect::DarkEdges => ask(Effect::DarkEdges, kept),
+                CameraEffect::HeatHaze => ask(Effect::HeatHaze, kept),
+                CameraEffect::DepthOfField => ask(Effect::DepthOfField, kept),
+                CameraEffect::AimVignette => crate::mechanics::aimvignette::keep(kept),
+            }
+        }
+        Target::Overlay(part) => {
+            let v = value.map(|v| v as u32);
+            match part {
+                OverlayPart::Position => larp_gpu::overlay::ask_position(v.unwrap_or(0)),
+                OverlayPart::Opacity => larp_gpu::overlay::ask_opacity(v.unwrap_or(100)),
+                OverlayPart::Size => larp_gpu::overlay::ask_size(v.unwrap_or(100)),
+                OverlayPart::Graph => larp_gpu::overlay::perf::ask_graph(v.unwrap_or(1)),
+            }
+        }
+        Target::VramTrim => larp_gpu::cardmem::ask_trim(value == Some(1.0)),
         Target::PrepCpuLimit => larp_gpu::prep::set_cpu_limit(value.map_or(100, |v| v as u32)),
         // FAVELA (13/12): taken once, when the swap chain is made (later: at the next start);
         // a variable that is set wins there (`larp_gpu::hdr`).
@@ -861,6 +1019,9 @@ fn display_choice(target: Target, text: &str) -> String {
         "performance" => Some("menu.choice.performance"),
         "ultra performance" => Some("menu.choice.ultra_performance"),
         "boost" => Some("menu.choice.boost"),
+        "simple" => Some("menu.choice.simple"),
+        "detailed" => Some("menu.choice.detailed"),
+        "full" if target == Target::FpsCounter => Some("menu.choice.super_detailed"),
         "full" => Some("menu.choice.full"),
         "small" => Some("menu.choice.small"),
         "1 level down" => Some("menu.choice.1_level_down"),
@@ -879,6 +1040,13 @@ fn display_choice(target: Target, text: &str) -> String {
         "fullscreen" => Some("menu.choice.fullscreen"),
         "borderless" => Some("menu.choice.borderless"),
         "windowed" => Some("menu.choice.windowed"),
+        // FAVELA (19/12): the panel's corner and graph.
+        "top_left" => Some("menu.choice.top_left"),
+        "top_right" => Some("menu.choice.top_right"),
+        "bottom_left" => Some("menu.choice.bottom_left"),
+        "bottom_right" => Some("menu.choice.bottom_right"),
+        "12s" => Some("menu.choice.12s"),
+        "frames" => Some("menu.choice.frames"),
         // FAVELA: the game's own (a gameplay mechanic's default).
         "game" => Some("menu.choice.game"),
         _ => None,
@@ -886,9 +1054,23 @@ fn display_choice(target: Target, text: &str) -> String {
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
 }
 
+/// [`status`] of an option of this run: the title's TAA kept by the lines rendered says so, where
+/// that is what decides it.
+fn status_of(o: &Opt) -> String {
+    if o.def.key == "taa" && o.written().is_none() && larp_gpu::dlss::external_active() && taa_kept_by_lines() {
+        return larp_core::i18n::text("status.taa_kept")
+            .replace("{lines}", &larp_gpu::dlss::context_lines().to_string())
+            .replace("{below}", &taa_below().to_string());
+    }
+    status(o.def)
+}
+
 /// How an option stands, where the layer can say: a line for the menu, empty
 /// with nothing to say.
 fn status(def: &Setting) -> String {
+    if def.key == larp_game::settings::GI_QUALITY_KEY && gi_ultra_held() {
+        return larp_core::i18n::text("status.gi_ultra_held").to_owned();
+    }
     ray_status(def, larp_gpu::host_ray_tracing())
         .map_or_else(|| ours_status(def.target), |key| larp_core::i18n::text(key).to_owned())
 }
@@ -908,6 +1090,7 @@ fn ray_status(def: &Setting, rays: bool) -> Option<&'static str> {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::ReflexSleepLimit => larp_gpu::reflex::sleep_limit_status(),
         Target::AntiLag => larp_gpu::antilag::status(),
         Target::FrameWarp => larp_gpu::framewarp::status(),
         Target::Xell => larp_gpu::xefg::xell_status(),
@@ -926,14 +1109,13 @@ fn ours_status(target: Target) -> String {
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::FrameGenerationBackend => larp_gpu::xefg::backend_status().unwrap_or_else(larp_gpu::slfg::backend_status),
-        Target::NeuralRendering => larp_core::i18n::text(if larp_gpu::dlss::neural_rendering() {
-            "status.dlss5_found"
-        } else {
-            "status.dlss5_absent"
-        })
-        .to_owned(),
+        Target::NeuralRendering => larp_gpu::nr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::Language
+        Target::Camera(CameraEffect::AimVignette) => crate::mechanics::aimvignette::status(),
+        Target::Camera(_)
+        | Target::Overlay(_)
+        | Target::VramTrim
+        | Target::Language
         | Target::FpsCounter
         | Target::PrepCpuLimit
         | Target::Console
@@ -956,7 +1138,11 @@ pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines
 /// the mods kept on top of the mods' tab, the small window of mods' keys
 /// and the ping beside the fps counter (0.6.12 wrote these four and the
 /// ping but read them back as unknown keys, with a warning each).
-pub const MENU_KEYS: &[&str] = &[
+/// FAVELA (F10 input plan, M-F3, M-F7): and the menu's own options of its
+/// "Teclado e mouse" and Controle tabs (`menu::OWN_KEYS`).
+pub const MENU_KEYS: &[&str] = &MENU_KEYS_ALL;
+
+const MENU_KEYS_BASE: [&str; 16] = [
     menu::CHORD_KEY,
     menu::HOLD_KEY,
     menu::FAVORITES_KEY,
@@ -966,7 +1152,29 @@ pub const MENU_KEYS: &[&str] = &[
     menu::WINDOW_HOLD,
     menu::PING_KEY,
     menu::CALM_KEY,
+    menu::TAB_KEY,
+    menu::GROUPS_KEY,
+    menu::WINDOW_SCALE,
+    menu::WINDOW_OPACITY,
+    menu::WINDOW_PLACE,
+    crate::mods_janela::RECENT_KEY,
+    crate::mods_engine::PLACES_KEY,
 ];
+
+const MENU_KEYS_ALL: [&str; MENU_KEYS_BASE.len() + menu::OWN_KEYS.len()] = {
+    let mut all = [""; MENU_KEYS_BASE.len() + menu::OWN_KEYS.len()];
+    let mut i = 0;
+    while i < MENU_KEYS_BASE.len() {
+        all[i] = MENU_KEYS_BASE[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < menu::OWN_KEYS.len() {
+        all[MENU_KEYS_BASE.len() + j] = menu::OWN_KEYS[j];
+        j += 1;
+    }
+    all
+};
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -989,7 +1197,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, console_of, file, held_ray_option, host_rt_of, layer_value_in, ray_status};
+    use super::{LAYER_KEYS, SETTINGS, console_of, file, gi_ultra_held, held_gi_option, held_ray_option, host_rt_of, layer_value_in, ray_status, status};
 
     #[test]
     fn the_hosts_rays_are_the_files_and_off_without_it() {
@@ -1090,6 +1298,21 @@ mod layer_tests {
         assert_eq!(ray_status(of("taa"), false), None);
     }
 
+    /// FAVELA (18/12): while ultra's blue artifacts are open, the title is given
+    /// "high" for the global illumination whatever the file says (the file keeps
+    /// "ultra"), and the menu says so. The tests run without
+    /// `LARP_GI_ULTRA_HELD` in the environment, so the hold stands.
+    #[test]
+    fn the_global_illumination_is_held_at_high_while_ultra_is_held() {
+        let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let gi = of(larp_game::settings::GI_QUALITY_KEY);
+        assert!(gi_ultra_held());
+        assert_eq!(held_gi_option(gi), Some(2.0));
+        assert_eq!(held_gi_option(of("taa")), None);
+        assert_eq!(status(gi), larp_core::i18n::text("status.gi_ultra_held"));
+        assert!(larp_core::i18n::lookup("status.gi_ultra_held").is_some_and(|t| !t.is_empty()));
+    }
+
     #[test]
     fn the_console_is_the_environments_then_the_files_then_a_series_x() {
         use larp_gpu::console::Console::{SeriesS, SeriesX};
@@ -1142,10 +1365,6 @@ mod layer_tests {
         // The menu's own keys too, and none is a layer's.
         for key in super::MENU_KEYS {
             assert!(SETTINGS.iter().all(|s| s.key != *key) && !LAYER_KEYS.contains(key), "{key}");
-            // (C13's reduced motion has no line of the default file yet: `file.rs` is not item B's.)
-            if *key == super::menu::CALM_KEY {
-                continue;
-            }
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
     }
@@ -1333,7 +1552,12 @@ fn write_file(s: &mut State) -> std::io::Result<()> {
             }
         }
     }
-    let written = save(&s.path, &s.file.text());
+    merge_outside(s);
+    let text = s.file.text();
+    let written = save(&s.path, &text);
+    if written.is_ok() {
+        s.menu.synced = Some(text);
+    }
     // FAVELA (13/12): every writer of the state's file notes a failure (before,
     // only the API's did, and the F10 menu's said it on stdout alone): tried
     // again at the title's end ([`write_unwritten`]) and before a restart.
@@ -1344,6 +1568,25 @@ fn write_file(s: &mut State) -> std::io::Result<()> {
     written
 }
 
+/// 19/12: what the disk has that we did not write (the launcher changed the
+/// file while the game runs) is kept: only the lines we changed since the
+/// file was last the same go over it. A file that lost most of its lines is
+/// not trusted (one being written): ours goes whole, as before.
+fn merge_outside(s: &mut State) {
+    let Some(synced) = &s.menu.synced else { return };
+    let Ok(disk) = read_text(&s.path) else { return };
+    let mut disk = file::File::parse(&disk);
+    if disk.text() == *synced {
+        return;
+    }
+    let base = file::File::parse(synced);
+    if disk.entries().count() * 2 < base.entries().count() {
+        return;
+    }
+    s.file.put_changes_into(&base, &mut disk);
+    s.file = disk;
+}
+
 /// A change is in the state and not in the file on the disk (a writing
 /// failed): tried again before a restart and at the title's end.
 static UNWRITTEN: AtomicBool = AtomicBool::new(false);
@@ -1352,7 +1595,7 @@ static UNWRITTEN: AtomicBool = AtomicBool::new(false);
 /// called at the title's end (`modules::lifecycle::end_title`). Waits a
 /// moment at most for the settings' state; never with it held.
 pub fn write_unwritten() {
-    if !UNWRITTEN.load(Ordering::Relaxed) {
+    if !UNWRITTEN.load(Ordering::Relaxed) && !menu::UNWRITTEN_LATER.load(Ordering::Relaxed) {
         return;
     }
     let mut tries = 0;
@@ -1371,7 +1614,9 @@ pub fn write_unwritten() {
         }
     };
     let Some(s) = guard.as_mut() else { return };
-    if write_file(s).is_ok() {
+    // (M-F6: the menu's changes of the last moments, written now.)
+    menu::save_now(s);
+    if UNWRITTEN.load(Ordering::Relaxed) && write_file(s).is_ok() {
         println!("settings       changes not written before; written to {}", s.path.display());
     }
 }
@@ -1589,7 +1834,10 @@ pub fn load(path: PathBuf) {
         );
     }
     // (The menu's own keys: the pad's chord is set from here on.)
-    let menu_state = menu::Menu::from_file(&file);
+    let mut menu_state = menu::Menu::from_file(&file);
+    // B38: the language the game starts with (its own texts change only at a start).
+    menu_state.synced = (!unread).then(|| file.text());
+    menu_state.set_language_start(opts.iter().find(|o| o.def.target == Target::Language).map(|o| o.wanted));
     *state() = Some(State {
         path,
         file,
@@ -1604,6 +1852,10 @@ pub fn load(path: PathBuf) {
     larp_gpu::prep::on_cpu_limit_chosen(save_prep_cpu_limit);
     // FAVELA (13/12): the launcher's previews, taken in the game if asked (LARP_PREVIEW_CAPTURE).
     crate::preview_capture::start();
+    // FAVELA (19/12): what the launcher changes while the game runs (not in the tests: their files are theirs).
+    if !cfg!(test) {
+        watch::start();
+    }
     // FAVELA 13/12: the preset the file is when the game starts, said in one
     // line: what the launcher chose is what the game runs (the proof of the
     // launcher-to-game way).
@@ -2072,6 +2324,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::ReflexSleepLimit
             | Target::FrameWarp
             | Target::Xell
             | Target::AntiLag
@@ -2098,6 +2351,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HostRt
             | Target::Hdr(_)
             | Target::Experiment(..)
+            | Target::Camera(_)
+            | Target::Overlay(_)
+            | Target::VramTrim
             | Target::Language
             | Target::DrawScale => None,
         }
@@ -2157,6 +2413,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::ReflexSleepLimit
             | Target::FrameWarp
             | Target::Xell
             | Target::AntiLag
@@ -2183,6 +2440,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HostRt
             | Target::Hdr(_)
             | Target::Experiment(..)
+            | Target::Camera(_)
+            | Target::Overlay(_)
+            | Target::VramTrim
             | Target::Language
             | Target::DrawScale => {}
         }
@@ -2227,7 +2487,7 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        let held = held_ray_option(o.def, rays);
+        let held = held_ray_option(o.def, rays).or_else(|| held_gi_option(o.def));
         let want = held.or_else(|| effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa));
         // (The draw scale over the title's own value, the one known, else
         // the block's: never over a value it put itself. At the first apply
@@ -2395,6 +2655,7 @@ pub unsafe fn asking(manager: usize) {
     // (`LARP_MENU_JOGO_PROBE=1`, once, log only: nothing but a flag otherwise.)
     // SAFETY: the caller's manager.
     unsafe { crate::menu_jogo::probe::manager_asked(manager) };
+    taa_by_lines_once();
     // SAFETY: the caller's.
     unsafe { hand_over(manager) };
     lod_scale_once();
@@ -2476,6 +2737,7 @@ unsafe fn hand_over(manager: usize) {
         }
         if o.def.target.in_block()
             && let Some(v) = held_ray_option(o.def, rays)
+                .or_else(|| held_gi_option(o.def))
                 .or_else(|| {
                     effective_block_value(
                         o.def.key,
@@ -2558,7 +2820,22 @@ mod ui_plane_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_block_value;
+    use super::{effective_block_value, few_lines, taa_below_of};
+
+    /// `LARP_KEEP_GAME_TAA_BELOW`: 400 unless told otherwise, strictly below, and not before
+    /// the title made its context.
+    #[test]
+    fn the_title_s_taa_stays_below_the_lines_asked_for() {
+        assert_eq!([None, Some(""), Some("x"), Some("-1"), Some(" 400 ")].map(taa_below_of), [400; 5]);
+        assert_eq!([Some("0"), Some(" off ")].map(taa_below_of), [0; 2]);
+        assert_eq!(taa_below_of(Some("300")), 300);
+        assert!(few_lines(240, 400) && few_lines(368, 400));
+        assert!(!few_lines(400, 400) && !few_lines(1248, 400));
+        assert!(!few_lines(0, 400), "no context yet");
+        assert!(!few_lines(240, 0), "off");
+        let text = larp_core::i18n::text("status.taa_kept");
+        assert!(text.contains("{lines}") && text.contains("{below}"), "{text}");
+    }
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
@@ -2639,23 +2916,35 @@ mod frame_generation_tests {
         assert_eq!(parse(target, "7"), None);
     }
 
-    /// FAVELA: the FPS counter is off or the small one; the file's `full` of
-    /// before (the whole panel at every start) is read as the small one, and
-    /// no choice is the whole panel (F9's alone, for the session).
+    /// FAVELA (20/12): the FPS counter's four views and the words of before;
+    /// off from the factory.
     #[test]
-    fn the_fps_counters_full_is_read_as_small_and_no_choice_is_the_whole_panel() {
+    fn the_fps_counter_has_four_views_takes_the_old_words_and_is_off_by_default() {
         let fps = SETTINGS.iter().find(|s| s.key == "fps_counter").expect("fps_counter");
         let text = |t: &str| parse(fps, t).map(|p| p.map(|i| fps.choices[i].text));
-        assert_eq!(fps.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "small"]);
-        assert_eq!(text("off"), Some(Some("off")));
-        assert_eq!(text("small"), Some(Some("small")));
-        assert_eq!(text("full"), Some(Some("small")), "the settings.ini of 10/12: small at start");
-        assert_eq!(text(" FULL "), Some(Some("small")));
-        assert_eq!(text("2"), Some(Some("small")));
-        assert_eq!(text("1"), Some(Some("small")));
-        assert_eq!(text("0"), Some(Some("off")));
+        assert_eq!(fps.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("simple", 1.0), ("detailed", 2.0), ("full", 3.0)]);
+        for (said, is) in [
+            ("off", "off"),
+            ("simple", "simple"),
+            ("detailed", "detailed"),
+            ("full", "full"),
+            (" FULL ", "full"),
+            ("small", "simple"),
+            (" Small ", "simple"),
+            ("0", "off"),
+            ("1", "simple"),
+            ("2", "full"),
+            ("3", "full"),
+        ] {
+            assert_eq!(text(said), Some(Some(is)), "{said}");
+        }
         assert_eq!(text("default"), Some(None));
-        assert_eq!(fps.target.layer_default(), Some("small"));
+        assert_eq!(text("huge"), None);
+        assert_eq!(fps.target.layer_default(), Some("off"));
+        larp_core::i18n::set_language(Some("pt-BR"));
+        let names: Vec<String> = fps.choices.iter().map(|c| crate::settings::display_choice(fps.target, c.text)).collect();
+        larp_core::i18n::set_language(None);
+        assert_eq!(names, ["desligado", "simples", "detalhado", "super detalhado"]);
         // The other options' `full` is theirs.
         let texture = SETTINGS.iter().find(|s| s.target == larp_game::settings::Target::TextureDetail).expect("texture detail");
         assert_eq!(parse(texture, "full").and_then(|p| p).map(|i| texture.choices[i].text), Some("full"));
@@ -2833,6 +3122,26 @@ mod lod_hold_tests {
         }
     }
 
+    /// `LARP_KEEP_GAME_TAA_BELOW`: the TAA's option is given again as it stands, and not where it
+    /// has a value of its own or a change of it waits already.
+    #[test]
+    fn the_taa_is_queued_again_only_where_nothing_chose_it() {
+        let _globals = super::test_globals();
+        let _restore = LodGlobals::save();
+        let def = SETTINGS.iter().find(|s| s.key == "taa").unwrap();
+        let opt = |pick: Pick| Opt { def, wanted: pick, running: pick, queued: None, title: Some(2.0), env: None };
+        for (pick, queued) in [(None, true), (Some(0), false)] {
+            install(vec![opt(pick)], None);
+            QUEUED.store(false, Ordering::Release);
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            assert_eq!(super::requeue_taa(s), queued);
+            assert_eq!(s.opts[0].queued, queued.then_some(pick));
+            assert_eq!(QUEUED.load(Ordering::Acquire), queued);
+            assert!(!super::requeue_taa(s), "waits already, or has its own");
+        }
+    }
+
     /// The hold follows the option by its key, so the key must name an
     /// option of the title's block that carries a scale (ours is still
     /// `lod_scale`; larpcity/larp's is `object_detail_distance`).
@@ -2873,6 +3182,8 @@ mod lod_hold_tests {
     #[test]
     fn prep_cpu_limit_is_read_set_and_written_back() {
         let _globals = test_globals();
+        // (The load sets every option of the menu's own, the pad's speaker's too.)
+        let _speaker = crate::modules::gameinput::haptics::live::test_alone();
         let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == larp_game::settings::PREP_CPU_LIMIT_KEY).unwrap();
         assert_eq!(crate::settings::parse(def, "80%"), Some(Some(1)));
         assert_eq!(crate::settings::parse(def, "90"), Some(Some(2)));

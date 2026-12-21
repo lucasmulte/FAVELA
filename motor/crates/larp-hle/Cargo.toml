@@ -28,6 +28,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
@@ -46,6 +47,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# Pictures of the F10 menu with its own options and words (`settings/menu/inicio.rs`).
+larp-gpu = { workspace = true, features = ["render-check"] }
+
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
@@ -53,6 +58,9 @@ diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 aftermath = ["larp-gpu/aftermath"]
 # No BCPack tables inside (`larp-formats`).
 external-tables = ["larp-formats/external-tables"]
+# DLSS 5's proof (stages 1 and 2, the saved pairs, every `LARP_DLSS5*` variable): it goes past
+# the hold on the setting. Never in a release (`larp-gpu` `nr.rs`).
+dlss5-experimento = ["larp-gpu/dlss5-experimento"]
 
 [lints]
 workspace = true

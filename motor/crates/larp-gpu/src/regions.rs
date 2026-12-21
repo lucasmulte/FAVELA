@@ -358,6 +358,12 @@ pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
     WC_HEAPS.meets(at, len)
 }
 
+/// Notes `[base, base + len)` as the write-combined heap's, for tests.
+#[cfg(test)]
+pub(crate) fn add_wc_heap(base: usize, len: usize) {
+    WC_HEAPS.add(base, len);
+}
+
 /// The parts of `[from, to)` in the write-combined heap, in order.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {

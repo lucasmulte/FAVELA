@@ -194,11 +194,37 @@ pub(super) fn rasterize_unicode(
     }
 }
 
+/// FAVELA (20/12): one glyph of the kit's type (Manrope, the one the menu and
+/// the notices are set in; the system's Segoe UI where the kit's file is
+/// missing), drawn by GDI at `px` pixels of height and `weight` (400 to 800).
+/// The cell is `advance` wide and `pad` pixels more on either side, the
+/// letter standing `ascent` pixels under the cell's top; `alpha` is its cover.
+pub(super) struct Glyph {
+    pub(super) advance: i32,
+    pub(super) ascent: i32,
+    pub(super) pad: i32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) alpha: Vec<u8>,
+}
+
+pub(super) fn type_glyph(c: char, px: i32, weight: i32) -> Option<std::sync::Arc<Glyph>> {
+    #[cfg(windows)]
+    {
+        windows_gdi::type_glyph(c, px, weight)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (c, px, weight);
+        None
+    }
+}
+
 #[cfg(windows)]
 mod windows_gdi {
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     #[repr(C)]
     struct BitmapInfoHeader {
@@ -264,6 +290,32 @@ mod windows_gdi {
         fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
         fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
         fn GdiFlush() -> i32;
+        fn GetTextMetricsW(hdc: *mut c_void, metrics: *mut TextMetricW) -> i32;
+        fn AddFontResourceExW(name: *const u16, flags: u32, reserved: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    struct TextMetricW {
+        height: i32,
+        ascent: i32,
+        descent: i32,
+        internal_leading: i32,
+        external_leading: i32,
+        ave_char_width: i32,
+        max_char_width: i32,
+        weight: i32,
+        overhang: i32,
+        digitized_aspect_x: i32,
+        digitized_aspect_y: i32,
+        first_char: u16,
+        last_char: u16,
+        default_char: u16,
+        break_char: u16,
+        italic: u8,
+        underlined: u8,
+        struck_out: u8,
+        pitch_and_family: u8,
+        char_set: u8,
     }
 
     const TRANSPARENT: i32 = 1;
@@ -422,5 +474,115 @@ mod windows_gdi {
         }
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
         Some(alpha)
+    }
+
+    /// The kit's type made private to this process (as `crate::splash` does
+    /// for its card), and its face's name; else the system's.
+    fn kit_face() -> &'static [u16] {
+        static FACE: OnceLock<Vec<u16>> = OnceLock::new();
+        FACE.get_or_init(|| {
+            use std::os::windows::ffi::OsStrExt;
+            let wide = |name: &str| name.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let Some(path) = crate::menu::draw::art_folder().map(|d| d.join("Manrope-Variable.ttf")).filter(|p| p.is_file()) else {
+                return wide("Segoe UI");
+            };
+            let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            const FR_PRIVATE: u32 = 0x10;
+            // SAFETY: a path ending in a zero.
+            let added = unsafe { AddFontResourceExW(file.as_ptr(), FR_PRIVATE, std::ptr::null_mut()) };
+            wide(if added > 0 { "Manrope" } else { "Segoe UI" })
+        })
+    }
+
+    pub(super) fn type_glyph(c: char, px: i32, weight: i32) -> Option<Arc<super::Glyph>> {
+        if px < 4 || c.len_utf16() != 1 {
+            return None;
+        }
+        type Key = (char, i32, i32);
+        static CACHE: OnceLock<Mutex<HashMap<Key, Option<Arc<super::Glyph>>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (c, px, weight);
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return hit.clone();
+        }
+        let made = draw_glyph(c, px, weight).map(Arc::new);
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if held.len() > 4096 {
+            held.clear();
+        }
+        held.insert(key, made.clone());
+        made
+    }
+
+    fn draw_glyph(c: char, px: i32, weight: i32) -> Option<super::Glyph> {
+        let mut unit = [0u16; 1];
+        let units = c.encode_utf16(&mut unit);
+        // SAFETY: self-owned DC, font and DIB section, released before returning.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let font = CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, kit_face().as_ptr());
+            if font.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old_font = SelectObject(dc, font);
+            let mut extent = GdiSize { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, units.as_ptr(), 1, &mut extent);
+            let mut metrics: TextMetricW = std::mem::zeroed();
+            GetTextMetricsW(dc, &mut metrics);
+            let pad = px / 4 + 1;
+            let (width, height) = ((extent.cx + 2 * pad).max(1), metrics.height.max(1));
+            let info = BitmapInfo {
+                header: BitmapInfoHeader {
+                    size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    width,
+                    height: -height,
+                    planes: 1,
+                    bit_count: 32,
+                    compression: 0,
+                    size_image: 0,
+                    x_pels_per_meter: 0,
+                    y_pels_per_meter: 0,
+                    clr_used: 0,
+                    clr_important: 0,
+                },
+                colors: [0],
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &info, 0, &mut bits, std::ptr::null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                SelectObject(dc, old_font);
+                DeleteObject(font);
+                DeleteDC(dc);
+                return None;
+            }
+            let old_bmp = SelectObject(dc, bmp);
+            let total = (width * height) as usize;
+            std::ptr::write_bytes(bits.cast::<u32>(), 0, total);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, 0x00FF_FFFF);
+            TextOutW(dc, pad, 0, units.as_ptr(), 1);
+            GdiFlush();
+            let raw = std::slice::from_raw_parts(bits.cast::<u32>(), total);
+            let alpha = raw
+                .iter()
+                .map(|&p| {
+                    let (r, g, b) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
+                    ((r + 2 * g + b) / 4) as u8
+                })
+                .collect();
+            SelectObject(dc, old_bmp);
+            DeleteObject(bmp);
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            DeleteDC(dc);
+            Some(super::Glyph { advance: extent.cx, ascent: metrics.ascent, pad, width: width as u32, height: height as u32, alpha })
+        }
     }
 }

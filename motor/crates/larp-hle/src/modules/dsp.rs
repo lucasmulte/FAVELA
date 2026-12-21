@@ -16,7 +16,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
@@ -57,6 +57,32 @@ fn dsp_gain() -> f32 {
             .filter(|g| g.is_finite())
             .map_or(1.0, |g| g.clamp(0.0, 4.0))
     })
+}
+
+/// Whether NaN and infinity are kept out of the convolutions and their outputs
+/// (`LARP_DSP_GUARD=0`: no). One such sample stays in the title's mixer for good: its
+/// filters feed their own output back.
+fn guard_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_DSP_GUARD").unwrap_or(true))
+}
+
+/// Whether every value is finite. No early end: the loop is a few hundred ns for a block.
+fn all_finite(values: &[f32]) -> bool {
+    values.iter().fold(0, |top, v| top.max(v.to_bits() & 0x7FFF_FFFF)) < 0x7F80_0000
+}
+
+/// Says, at the first and at each power of two of them, that a block was replaced by silence.
+fn blocked(what: &'static str) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let blocks = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if blocks.is_power_of_two() {
+        tracing::warn!(
+            target: "larp_gpu::host",
+            blocks,
+            "audio DSP: a block with NaN or infinity ({what}) was replaced by silence (LARP_DSP_GUARD)"
+        );
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -197,6 +223,10 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
+        if guard_on() && !all_finite(&ir_slice[..num_partitions * FFT_SIZE]) {
+            blocked("impulse response");
+            return None;
+        }
         let mut ir_partitions = Vec::with_capacity(num_partitions * HALF_BINS);
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
@@ -214,6 +244,22 @@ impl ConvolutionState {
             ring_head: 0,
             fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
         })
+    }
+
+    /// [`Self::process`], with a block of silence for an input or an output that is not finite.
+    fn process_guarded(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        if all_finite(input) && all_finite(&gains) {
+            self.process(input, output, gains);
+        } else {
+            blocked("input");
+            self.process(&[0.0; BLOCK_SIZE], output, [0.0; 2]);
+        }
+        if !all_finite(output) {
+            // Finite inputs too large for their product: the past ones are dropped too.
+            blocked("output");
+            output.fill(0.0);
+            self.ring.fill(Complex::ZERO);
+        }
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
@@ -450,7 +496,12 @@ pub extern "system" fn XDspSubmitCommand(
                 )
             };
             let gain = dsp_gain();
-            conv.process(input, output, command.gains.map(|g| g * gain));
+            let gains = command.gains.map(|g| g * gain);
+            if guard_on() {
+                conv.process_guarded(input, output, gains);
+            } else {
+                conv.process(input, output, gains);
+            }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.
@@ -533,6 +584,39 @@ mod tests {
                 "sample {i}: got {sample}, expected {expected}"
             );
         }
+    }
+
+    /// Values that are not finite give silence for their block and leave nothing behind.
+    #[test]
+    fn values_that_are_not_finite_do_not_get_out() {
+        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[FFT_SIZE + 2 * 4] = 1.0;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut conv = ConvolutionState::from_desc(&desc).expect("2-partition convolution");
+        let mut clean = ConvolutionState::from_desc(&desc).expect("2-partition convolution");
+        let mut output = vec![1.0f32; BLOCK_SIZE];
+        let input: Vec<f32> = (0..BLOCK_SIZE).map(|i| (i as f32 * 0.1).sin()).collect();
+        for bad in [f32::NAN, f32::INFINITY, f32::MAX] {
+            let mut broken = input.clone();
+            broken[..8].fill(bad);
+            conv.process_guarded(&broken, &mut output, [1.0, 1.0]);
+            assert!(output.iter().all(|&s| s == 0.0), "{bad}");
+        }
+        conv.process_guarded(&input, &mut output, [f32::NAN, 1.0]);
+        assert!(output.iter().all(|&s| s == 0.0));
+        // Afterwards it is as one that never saw them, and bit for bit the unguarded.
+        let mut expected = vec![0.0f32; BLOCK_SIZE];
+        for _ in 0..3 {
+            conv.process_guarded(&input, &mut output, [0.5, 1.0]);
+            clean.process(&input, &mut expected, [0.5, 1.0]);
+            assert_eq!(output, expected);
+            assert!(output.iter().any(|&s| s != 0.0));
+        }
+
+        ir[9] = f32::NAN;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        assert!(ConvolutionState::from_desc(&desc).is_none());
     }
 
     #[test]

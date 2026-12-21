@@ -34,7 +34,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Camera Mode / View** | `V` | View / Select |
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
 | **Larp Settings Menu** | **`F10`** | — |
-| **Larp Performance Overlay** (small, whole, none) | **`F9`** | — |
+| **Larp Performance Overlay** (each press: off, simple, detailed, full; kept in settings.ini as `fps_counter`, off from the factory) | **`F9`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
@@ -42,8 +42,28 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game.
 
+### Mouse & Keyboard with `LARP_MNK=1` (`darner_mouse = on`)
+- **Keys:** `bindings.ini` beside `options.ini` (the package ships it, commented, equal to the defaults). A wrong line is skipped alone, with a warning in the log and on screen. Names: letters and digits, `F1`-`F12`, `Numpad0`-`Numpad9`, `LShift`/`RShift`/`LCtrl`/`RCtrl`/`LAlt`/`RAlt`, `Home`, `End`, `PgUp`, `PgDn`, `Insert`, `Delete`, `Minus`, `Comma`, `Period`, `Ç`, `ABNT_C1`, `ABNT_C2`, `Mouse1`-`Mouse5`, `WheelUp`, `WheelDown`, `0x..`. `F6`, `F9`, `F10` and `F12` are the layer's and are refused. Letters go by their place on the keyboard (AZERTY's Z is `W`). `MoveUp`/`MoveDown`/`MoveLeft`/`MoveRight` and `Look*` move the sticks (a key bound to one no longer presses its old button); `LeanForward`/`LeanBack` lean while driving (default: either Shift, either Ctrl); `LTHalf`/`RTHalf` hold a trigger half way on foot (default: no key).
+- **Driving:** W/S throttle and brake, Shift/Ctrl lean, Space handbrake, E horn, Q radio, left click drive-by (RB), right click LB.
+- **Flying (plane, helicopter):** W/S throttle (RT/LT), A/D rudder, Num8/Num5 or I/K pitch, Num4/Num6 or J/L roll, Space weapon (RB); clicks RB/LB.
+- **Walk slowly:** left Alt (held, or toggled from the F10 menu), unless `bindings.ini` uses Alt.
+- **Sensitivity:** `[` and `]` by the character they print (ABNT2: the keys right of `P`; the acute is no step), shown on screen, kept by the F10 menu. Not while the F10 menu or the small window of mods has the input. `LARP_MOUSE_SENS`: 0.05 and up a multiplier (1.0 = 0.0015 rad/count), below that radians per count. What the F10 menu or the launcher sets wins over the variable.
+- **Our menus:** with the F10 menu open or the small window taking the input the mouse is let go, the pointer shows, and clicks and the wheel go to the menu (also without `LARP_MNK`). A click there does not take the mouse back after F6.
+- **The game's menus and map:** left click A, right click B, the wheel up/down, Mouse4/Mouse5 LB/RB (short presses).
+- **System shortcuts:** a key pressed with Windows held, or Enter/Tab/Esc/Space/F-keys with Alt held (Alt+Enter, Alt+Tab), reaches neither the game nor our menus until let go.
+- **Notices** (an achievement unlocked, a moment marked, a pad's low battery): they slide in from the right edge of the screen, in the upper part, stay and slide out, one after another. They keep clear of F9's panel and of the small window of mods. With `menu_reduce_motion = on` (F10 > Controle > Interface) they appear and go without sliding. `LARP_ACHIEVEMENT_NOTICE=0` leaves the achievements' out.
+- **F10 menu keys:** Home/End first/last line, Backspace back, 1-9 jump to a tab, F favourite, Shift+Tab previous tab.
+
+### Remapping Every Key and Button (`bindings.ini`)
+With mouse and keyboard on (`LARP_MNK=1`), the keys come from `bindings.ini` (the file `LARP_MNK_BINDINGS` names, once it is there, else in the package's folder). Each line is `control = key, key`; a change is in force about a second after the file is saved, without a restart. The sections:
+- `[foot]` (or before any section): the whole scheme on foot. With the header, only what it says presses something (walking and looking not named keep `WASD` and `IJKL`, and `Esc` the pause if it has no key).
+- `[car]` and `[aircraft]`: only the controls named change in that seat; a key named there presses nothing else in it.
+- `[pad]`: the pad's own buttons, with or without mouse and keyboard: `A = B` has the pad's B press the game's A. A button named on the right gives up what it pressed before. PlayStation names work too (`Cross`, `L2`...). F10 and the small window of mods keep the buttons as they are on the pad.
+
+`control = none` leaves a control without a key. `F6`, `F9`, `F10` and `F12` cannot be bound.
+
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) the prompts follow the device you touch last, the ones already on screen included: key caps after a key, a mouse click or a deliberate move of a physical mouse (in menus too; motion a remapper or Steam Input injects does not count); PlayStation symbols after a DualSense/DS4 (USB or Bluetooth); Xbox pictures after another pad. System shortcuts (Alt+Tab, Win+G) and F6, `[` and `]` do not switch, nor does mouse motion alone while a pad is connected, nor anything the mouse does under the loading screen. Before anything is pressed the prompts show the connected pad (PlayStation or Xbox), or key caps with no pad; the HUD's hints keep the pictures they got when the HUD loaded.
+With `LARP_PROMPTS=auto` (the default) the prompts follow the device you touch last, the ones already on screen included: key caps after a key, a mouse click or a deliberate move of a physical mouse (in menus too; motion a remapper or Steam Input injects does not count); PlayStation symbols after a DualSense/DS4 (USB or Bluetooth); Xbox pictures after another pad. System shortcuts (Alt+Tab, Win+G) and F6, `[` and `]` do not switch, nor does mouse motion alone while a pad is connected, nor anything the mouse does under the loading screen. Before anything is pressed the prompts show the connected pad (PlayStation or Xbox), or key caps with no pad; the HUD's hints keep the pictures they got when the HUD loaded. With `LARP_MNK=1` the key caps follow the seat too: driving they show W on the throttle and the clicks on the shoulders, flying the pilot's keys. The F10 menu can fix the style (automatic, Xbox, PlayStation, keyboard) over `LARP_PROMPTS`.
 To always show PC Keyboard key caps instead, set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'

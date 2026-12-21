@@ -229,10 +229,10 @@ extern "system" fn token_async(
 ) -> HRESULT {
     let url = text(url).unwrap_or_default();
     // FAVELA: an achievement's progress rides on its request for a token.
-    // The body is copied (at most 64 KB) and read on a thread of its own;
+    // The body is copied (at most 1 MB) and read on a thread of its own;
     // the token stays refused, so nothing goes to the network.
     if larp_gpu::achievements::is_achievements(&url) && !body.is_null() && body_size > 0 {
-        let size = body_size.min(larp_gpu::achievements::MOST_COPIED);
+        let size = body_size.min(larp_gpu::achievements::MOST_REQUEST);
         // SAFETY: the title's body, at least `body_size` bytes, read before
         // this returns.
         let body = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), size) };

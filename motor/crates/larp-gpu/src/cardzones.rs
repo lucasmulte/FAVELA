@@ -714,6 +714,37 @@ pub(crate) const WAIT_FG: u8 = 16;
 /// clears on another thread, in [`UNTIMED_SENT`].
 pub(crate) const UNTIMED: u8 = 8;
 
+/// FAVELA 20/12, measurement only, with `LARP_CARD_TIMES`
+/// (`LARP_CARD_TIMES_ALL=1`; off unless set): the report says every compute
+/// program's time, not the heaviest forty kinds alone ([`every_compute`]).
+fn all_programs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_CARD_TIMES_ALL");
+        let on = asked && times() && !lite();
+        if on {
+            tracing::info!(target: "larp_gpu::host", "LARP_CARD_TIMES_ALL=1: every compute program's time is said (measurement only)");
+        } else if asked {
+            tracing::warn!(target: "larp_gpu::host", "LARP_CARD_TIMES_ALL=1 does nothing without LARP_CARD_TIMES=1");
+        }
+        on
+    })
+}
+
+/// The line of [`all_programs`]: of `all` (ms a frame, stretches a frame, the
+/// longest stretch in ms, the name; heaviest first) the compute programs.
+fn every_compute(all: &[(f64, f64, f64, String)], frames: f64) -> String {
+    let of: Vec<_> = all.iter().filter(|(.., name)| name.starts_with("compute ") || name.contains("[compute ")).collect();
+    let sum: f64 = of.iter().map(|(ms, ..)| ms).sum();
+    let each: Vec<String> = of.iter().map(|(ms, n, longest, name)| format!("{name} {ms:.4} ({n:.1}, {longest:.3})")).collect();
+    format!(
+        "every compute program's time on the card (LARP_CARD_TIMES_ALL), per frame over {frames:.0} frames: {sum:.3} ms in {} \
+         programs, as ms a frame (stretches a frame, the longest stretch in ms): {}",
+        of.len(),
+        each.join("; ")
+    )
+}
+
 /// FAVELA (13/12, M5 of `integ/BOLHAS-PLACA-PLANO-1213.md`), measurement
 /// only, with `LARP_CARD_TIMES` (`LARP_CARD_TIMES_OWN=1`; off unless set):
 /// frame generation's lists on the graphics queue take timestamps
@@ -1142,6 +1173,68 @@ fn long_and_short(totals: &[f64]) -> (f64, Vec<usize>, Vec<usize>) {
     (median, of(&|t| t >= median + LONG_MS), of(&|t| t <= median))
 }
 
+/// The families [`every_phase`] splits a phase's work into.
+fn family(name: &str) -> &'static str {
+    if name.starts_with("draws") {
+        "draws"
+    } else if name.starts_with("compute ") || name == DISPATCHES || name.contains(" [compute ") {
+        "compute"
+    } else if name.starts_with("layer:") {
+        "layer"
+    } else {
+        "list starts"
+    }
+}
+
+/// The lines of [`all_programs`] by the title's phase: per phase the card's
+/// time of its draws, compute, layer's work and list starts, all of it; then
+/// every kind of work of [`PHASE_LEAST_MS`] or more, with its phase.
+fn every_phase(
+    frames: &[OfFrame],
+    phases: &std::collections::HashMap<usize, &'static str>,
+    names: &std::collections::HashMap<u64, String>,
+    ms: impl Fn(usize, u64) -> f64,
+) {
+    if frames.is_empty() {
+        return;
+    }
+    let mut by_family: std::collections::HashMap<(usize, &'static str), (f64, f64)> = Default::default();
+    let mut by_work: std::collections::HashMap<Work, (f64, f64)> = Default::default();
+    let count = frames.len() as f64;
+    for (&work, &(ticks, n)) in frames.iter().flatten() {
+        let add = (ms(work.0, ticks) / count, f64::from(n) / count);
+        let name = names.get(&work.2).map_or("?", String::as_str);
+        for into in [by_family.entry((work.1, family(name))).or_default(), by_work.entry(work).or_default()] {
+            into.0 += add.0;
+            into.1 += add.1;
+        }
+    }
+    let phase = |p: usize| phases.get(&p).copied().unwrap_or("no phase named");
+    let line = |mut all: Vec<(String, (f64, f64))>| {
+        all.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        all.iter().map(|(name, (ms, n))| format!("{name} {ms:.4} ({n:.1})")).collect::<Vec<_>>().join("; ")
+    };
+    tracing::info!(
+        target: "larp_gpu::host",
+        "every phase's time on the card (LARP_CARD_TIMES_ALL), per frame over {count:.0} frames, as ms a frame (stretches a frame): {}",
+        line(by_family.into_iter().map(|((p, f), v)| (format!("[{}] {f}", phase(p)), v)).collect())
+    );
+    tracing::info!(
+        target: "larp_gpu::host",
+        "every kind of work from {PHASE_LEAST_MS} ms a frame with its phase (LARP_CARD_TIMES_ALL), the same way: {}",
+        line(
+            by_work
+                .into_iter()
+                .filter(|(_, v)| v.0 >= PHASE_LEAST_MS)
+                .map(|((_, p, n), v)| (format!("[{}] {}", phase(p), names.get(&n).map_or("?", String::as_str)), v))
+                .collect()
+        )
+    );
+}
+
+/// The least a kind of work takes a frame to be said by [`every_phase`].
+const PHASE_LEAST_MS: f64 = 0.01;
+
 /// What the title's long frames have more of than its short ones, by its
 /// phases and by phase and program: the sums of [`report`] mix the frames,
 /// and one in seven to ten takes half as long again (07/12). With
@@ -1160,6 +1253,9 @@ fn long_frames(hz: [f64; 2]) {
         .iter()
         .map(|f| f.iter().filter(|(w, _)| w.0 == crate::queues::GRAPHICS).map(|(w, s)| ms(w.0, s.0)).sum())
         .collect();
+    if all_programs() {
+        every_phase(&frames, &phases, &names, ms);
+    }
     let (median, long, short) = long_and_short(&totals);
     if long.is_empty() || short.is_empty() {
         tracing::info!("long frames (LARP_CARD_TIMES): none of {} over the median of {median:.1} ms by {LONG_MS} ms", frames.len());
@@ -1556,6 +1652,9 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if all_programs() {
+        tracing::info!(target: "larp_gpu::host", "{}", every_compute(&all, frames));
+    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -1580,6 +1679,8 @@ pub(crate) fn report() {
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     crate::barriers::merge::report(frames);
+    crate::rt::hold::report(frames);
+    crate::rt::census::report(frames);
     shader_passes();
     census_line(frames);
     if let Some(line) = own_line {
@@ -1745,6 +1846,21 @@ mod tests {
         assert_eq!(gaps.all.ticks, 20 + 20);
         assert_eq!(gaps.after["layer: copies back behind the lists"].ticks, 10);
         assert_eq!(gaps.after[super::OWN_GENERATION].ticks, 20);
+    }
+
+    #[test]
+    fn every_compute_program_is_said_and_summed() {
+        let of = |ms: f64, name: &str| (ms, 1.0, ms, name.to_owned());
+        let all = [
+            of(3.0, "draws: mesh 0a + pixel 0b"),
+            of(2.0, "compute 0c"),
+            of(1.0, "Light [compute 0d]"),
+            of(0.5, "layer: upscaler (DLSS RR)"),
+            of(0.0001, "compute 0e"),
+        ];
+        let line = super::every_compute(&all, 10.0);
+        assert!(line.contains("3.000 ms in 3 programs"), "{line}");
+        assert!(line.ends_with("compute 0c 2.0000 (1.0, 2.000); Light [compute 0d] 1.0000 (1.0, 1.000); compute 0e 0.0001 (1.0, 0.000)"), "{line}");
     }
 
     #[test]

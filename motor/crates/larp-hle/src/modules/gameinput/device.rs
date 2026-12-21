@@ -107,9 +107,11 @@ impl PadWatch {
 /// Keys that are no player switching device: Windows, Print Screen, the
 /// media and volume keys, Alt (held as the window comes back with
 /// Alt+Tab), and mouse and keyboard's own keys: F6 lets the mouse go or
-/// takes it (`mnk::VK_TOGGLE`), `[` and `]` the mouse's sensitivity.
+/// takes it (`mnk::VK_TOGGLE`), and the mouse's sensitivity keys
+/// (B16: `mnk::is_sensitivity_key`, contract C11, which follows the
+/// keyboard's layout; ABNT2's are not US's `[` and `]`).
 fn players_key(virtual_key: u8) -> bool {
-    !matches!(virtual_key, 0x5B | 0x5C | 0x2C | 0xA6..=0xB7 | 0x12 | 0xA4 | 0xA5 | 0x75 | 0xDB | 0xDD)
+    !matches!(virtual_key, 0x5B | 0x5C | 0x2C | 0xA6..=0xB7 | 0x12 | 0xA4 | 0xA5 | 0x75) && !super::mnk::is_sensitivity_key(virtual_key)
 }
 
 /// Alt or Windows held: what goes down with them is a shortcut of the
@@ -374,8 +376,10 @@ mod tests {
         assert!(!keys.pressed([0x5B, 0x47]), "Win+G");
         assert!(!keys.pressed([0x47]), "G held on as Windows is let go");
         assert!(!keys.pressed([]));
-        // Mouse and keyboard's own keys: F6, [ and ].
-        for key in [0x75, 0xDB, 0xDD] {
+        // Mouse and keyboard's own keys: F6, and the sensitivity's (B16:
+        // whichever keys the layout makes them, C11).
+        let sensitivity = (0..=255u8).filter(|&k| super::super::mnk::is_sensitivity_key(k));
+        for key in std::iter::once(0x75).chain(sensitivity) {
             assert!(!keys.pressed([key]), "{key:#x}");
             assert!(!keys.pressed([]));
         }

@@ -610,3 +610,44 @@ fn operand_reads_takes_a_parked_code_in_a_renamed_valu_field() {
     let lanes = 1 + u8::from(p.wave64);
     assert!(effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs, false).is_err());
 }
+
+/// `if (t < s0) { s20 = a lane's value; do {} while (no lane has t < s0) }`: a wave with no
+/// lane left never leaves the loop.
+fn a_loop_no_empty_wave_leaves() -> Program {
+    let words = [
+        0x7D88_0000,          // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,          // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | 3,      // s_cbranch_execz past the body
+        0x7E28_0501,          // v_readfirstlane_b32 s20, v1
+        0x7D88_0000,          // v_cmp_gt_u32 vcc, s0, v0
+        0xBF86_0000 | 0xFFFE, // s_cbranch_vccz back to the compare
+        0xBEFE_040C,          // s_mov_b64 exec, s[12:13]
+    ];
+    built(&words)
+}
+
+/// FAVELA, `LARP_SHADOW_LOOPS_OPEN`: one of the six tiled shadow programs leaves out the skip
+/// kept only out of caution, and keeps the one before a loop proved endless. Off, without the
+/// marks or in another program, both stay.
+#[test]
+fn open_loops_leave_out_the_caution_and_keep_the_proof() {
+    use crate::emit::by_hash::{ShadowSwitches, as_program, with_shadow_switches};
+    const SIX: u64 = 0xf133_e35e_fed2_a48a;
+    const OTHER: u64 = 0xd7db_5773_1ada_919b;
+    let counted = a_loop_bounded_by_a_counter();
+    let endless = a_loop_no_empty_wave_leaves();
+    assert_eq!(branches_named(&endless, "s_cbranch_execz"), 1);
+    assert!(without_skips_of_loops(&endless, true).is_some(), "the guard alone keeps it");
+    let form = |p: &Program, loops_open: bool, marks: bool, h: u64, deep: bool| {
+        let set = ShadowSwitches { pairs: false, wavewide: false, loops_open, classifier_uint: 3 };
+        with_shadow_switches(set, || as_program(h, || with_gone(marks, || without_skips(p, deep))))
+    };
+    for deep in [false, true] {
+        let open = form(&counted, true, true, SIX, deep).expect("the caution is left out");
+        assert_eq!(left(&open).len(), 1, "as a mark");
+        assert!(form(&counted, false, true, SIX, deep).is_none(), "off");
+        assert!(form(&counted, true, false, SIX, deep).is_none(), "no marks");
+        assert!(form(&counted, true, true, OTHER, deep).is_none(), "another program");
+        assert!(form(&endless, true, true, SIX, deep).is_none(), "the proof still keeps it");
+    }
+}

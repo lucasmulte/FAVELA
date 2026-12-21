@@ -1582,7 +1582,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
-    if long_in_play(waited, holding_input()) {
+    if long_in_play(waited, HOLD.load(Ordering::Relaxed)) {
         crate::prep::late(crate::prep::Tardio::Espera250, None);
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -2385,8 +2385,82 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
+///
+/// FAVELA (20/12/2026): with the progress inside the game's own loading screen
+/// (`crate::splash::no_jogo`) the input is the title's as soon as the list is
+/// queued ([`solta_cedo`]): it goes by itself to its loading screen, and the
+/// wait for every pipeline is the one at its render phases
+/// ([`wait_until_all_made`]). [`HOLD`] still says that the first part is being
+/// made, for the workers, the count and the saves.
 pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
+        && !solta_cedo(
+            crate::splash::no_jogo(),
+            PHASES_HOOKED.load(Ordering::Relaxed),
+            LISTED_QUEUED.load(Ordering::Relaxed),
+            early_input(),
+        )
+}
+
+/// Whether the title has its input before its pipelines are made: only where
+/// the render phases hold its world (`hooked`), once the list is all queued
+/// (`listed`), in the new style, and not with `LARP_SPLASH_EARLY_INPUT=0`.
+fn solta_cedo(no_jogo: bool, hooked: bool, listed: bool, switch: bool) -> bool {
+    no_jogo && hooked && listed && switch
+}
+
+/// `LARP_SPLASH_EARLY_INPUT` (default on).
+fn early_input() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::splash::chave(std::env::var("LARP_SPLASH_EARLY_INPUT").ok().as_deref()))
+}
+
+/// [`crate::pipeline::hold_end`].
+pub(crate) fn hold_end() -> std::sync::MutexGuard<'static, ()> {
+    static ENDING: Mutex<()> = Mutex::new(());
+    ENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`crate::pipeline::left_to_make`].
+pub(crate) fn left_to_make() -> u64 {
+    WAITING.load(Ordering::Relaxed) + making_now()
+}
+
+/// Whether the end of the first part is left to the wait at the render phases:
+/// the title reached them with the first part still being made.
+fn hold_goes_on(in_phases: bool) -> bool {
+    in_phases && crate::splash::no_jogo()
+}
+
+/// The first part is over: once, whoever says it first (the progress thread,
+/// or the wait at the render phases). Whether it was still on.
+fn end_hold(made: u64) -> bool {
+    if !HOLD.load(Ordering::Relaxed) {
+        return false;
+    }
+    note_hold_ended();
+    if !HOLD.swap(false, Ordering::Relaxed) {
+        return false;
+    }
+    tracing::info!(
+        made,
+        resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+        worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+        "pipelines: every queued one is made, the title gets its input"
+    );
+    if quad_prewarm() == QuadPrewarm::All {
+        tracing::info!(
+            quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
+            "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
+        );
+    }
+    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| !v.is_empty() && v != "0") {
+        preload_done(made);
+    }
+    true
 }
 
 /// The title's render phases are built ([`wait_until_all_made`] returned):
@@ -2444,7 +2518,7 @@ pub fn wait_until_all_made() {
     // FAVELA: a first opening's second batch (tens of thousands) has the
     // splash screen again, with its count, as the first part had (up since
     // the detour's call when it could: `crate::prep::phases_begin`).
-    if waiting >= SECOND_BATCH_FROM || second {
+    if waiting >= crate::splash::batch_from(SECOND_BATCH_FROM) || second {
         crate::splash::second_batch(waiting);
     }
     // Held until nothing is queued or being made, of any kind, for a moment
@@ -2476,9 +2550,17 @@ pub fn wait_until_all_made() {
     let made = FINISHED.load(Ordering::Relaxed).saturating_sub(PHASES_BASE.load(Ordering::Relaxed));
     if let Some((reason, estado)) = left_early {
         say_left_with_work(2, reason, &estado);
-    } else if parts >= 2 {
+        if reason == "stall_release" {
+            crate::splash::parou();
+        }
+    } else if parts >= 2 || HOLD.load(Ordering::Relaxed) {
         let counted = crate::prep::phases_began_at().map_or(0, |t| t.elapsed().as_millis() as u64);
         say_released(2, made, &format!(" screen={} counted_ms={counted}", crate::splash::covering()));
+    }
+    // FAVELA (20/12): the first part ends here too where the title came this
+    // far with it still being made ([`hold_goes_on`]).
+    if end_hold(made) {
+        tracing::info!("prep: the first part ended with the title's render phases (one wait for both)");
     }
     crate::splash::second_batch_done();
     MISSES_AT_PLAY.store(crate::shader_cache::counts().1, Ordering::Relaxed);
@@ -2988,6 +3070,8 @@ fn progress() {
         let mut last_late: Option<Instant> = None;
         let mut entry_marked = false;
         let mut top_bars = 0u64;
+        let mut was_hold = HOLD.load(Ordering::Relaxed);
+        let mut told_early = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             // The guard of the drawn pipelines is looked at here too, every
@@ -3039,8 +3123,17 @@ fn progress() {
             };
             let of = made + waiting;
             // The time left (`crate::prep::Eta`): none while the second part counts.
-            let counting = matches!(crate::prep::stage(), crate::prep::Stage::Part2 { counting: true });
-            crate::prep::eta_tick(left_now(), counting);
+            // (FAVELA 20/12: in the game's own loading screen the second part's
+            // is foreseen from the start, and counts as left until it is known.)
+            let no_jogo = crate::splash::no_jogo();
+            let counting = !no_jogo && matches!(crate::prep::stage(), crate::prep::Stage::Part2 { counting: true });
+            let mut left = left_now();
+            left[0] += crate::splash::por_vir();
+            crate::prep::eta_tick(left, counting);
+            if hold && !told_early && !holding_input() {
+                told_early = true;
+                tracing::info!(made, waiting, "pipelines: the title has its input before its pipelines are made; its world waits for them at its render phases (LARP_SPLASH_EARLY_INPUT=0: not)");
+            }
             // The list is saved without the host's sweep (M3a.5).
             saves.look(now, hold, in_phases);
             // In play: the late ones, every 5 minutes; with
@@ -3060,7 +3153,7 @@ fn progress() {
                     }
                 }
             }
-            if hold {
+            if hold && !hold_goes_on(in_phases) {
                 let estado = estado_now(1, &mut empty_since, now, true);
                 let early = match hold_watch.look(now) {
                     crate::prep::StallDoes::Leave => Some("ending"),
@@ -3068,37 +3161,28 @@ fn progress() {
                     _ => None,
                 };
                 if early.is_some() || crate::prep::pode_liberar(&estado).is_ok() {
-                    match early {
-                        Some(reason) => say_left_with_work(1, reason, &estado),
-                        None => say_released(1, made, ""),
+                    // (The title may reach its phases at this moment: then the
+                    // end is theirs.)
+                    let _ending = hold_end();
+                    if !hold_goes_on(crate::prep::in_phases()) {
+                        match early {
+                            Some(reason) => say_left_with_work(1, reason, &estado),
+                            None => say_released(1, made, ""),
+                        }
+                        if early == Some("stall_release") {
+                            crate::splash::parou();
+                        }
+                        crate::prep::set_notice(crate::prep::Notice::BigShader, false);
+                        end_hold(made);
+                        // FAVELA: the game's window opens now (`crate::splash`).
+                        crate::splash::ready();
                     }
-                    crate::prep::set_notice(crate::prep::Notice::BigShader, false);
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
-                    tracing::info!(
-                        made,
-                        resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
-                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                        worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
-                    );
-                    if quad_prewarm() == QuadPrewarm::All {
-                        tracing::info!(
-                            quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
-                            "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
-                        );
-                    }
-                    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| !v.is_empty() && v != "0") {
-                        preload_done(made);
-                    }
-                    saves.hold_released(now);
-                    // FAVELA: the game's window opens now (`crate::splash`).
-                    crate::splash::ready();
                 }
             }
             let hold = HOLD.load(Ordering::Relaxed);
+            if std::mem::replace(&mut was_hold, hold) && !hold {
+                saves.hold_released(now);
+            }
             if waiting == 0 && !hold && !in_phases {
                 batch_from = FINISHED.load(Ordering::Relaxed);
                 if shown.take().is_some() {
@@ -5344,6 +5428,20 @@ mod tests {
         assert!(s.translated.get().is_none() && s.quad.get().is_none());
         // (no walk where rays are off, as in these tests)
         assert!(p.walking().is_empty());
+    }
+
+    /// FAVELA 20/12: the title's input before its pipelines are made: only in
+    /// the game's own loading screen, where its render phases hold its world,
+    /// with the list queued, and not with the switch off.
+    #[test]
+    fn the_input_is_the_titles_early_only_where_the_phases_hold_its_world() {
+        assert!(solta_cedo(true, true, true, true));
+        for off in 0..4 {
+            let on = |i: i32| i != off;
+            assert!(!solta_cedo(on(0), on(1), on(2), on(3)), "{off}");
+        }
+        // (A test is not in that style: the end of the first part is never left to the phases.)
+        assert!(!hold_goes_on(true) && !hold_goes_on(false));
     }
 
     #[test]

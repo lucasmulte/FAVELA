@@ -78,6 +78,8 @@ pub(super) fn on() -> bool {
             || super::lists::on()
             || super::tab::on()
             || crate::pause_sair::wants_texts()
+            // (The spoken lines' subtitles, `crate::voz`: off unless asked for.)
+            || crate::voz::ligada()
     })
 }
 
@@ -179,6 +181,10 @@ unsafe extern "system" fn lookup(table: *const u64, key: u32, empty_if_missing: 
         super::tab::name_asked(key, title);
     }
     if title {
+        if crate::voz::ligada() {
+            // SAFETY: the title's text, ending in a zero (not empty).
+            unsafe { crate::voz::texto_visto(key, found.cast()) };
+        }
         if crate::pause_sair::texts_watched() {
             // SAFETY: the title's text, ending in a zero (not empty).
             unsafe { crate::pause_sair::text_seen(table as usize, key, empty_if_missing, found.cast()) };

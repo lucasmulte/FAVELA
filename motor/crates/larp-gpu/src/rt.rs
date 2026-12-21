@@ -109,6 +109,11 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+/// `LARP_RT_BUILD_MERGE=1`: the title's structure updates held and recorded together.
+pub(crate) mod hold;
+/// `LARP_RT_BUILD_CENSUS=1`: which structures the title updates with nothing moved.
+pub(crate) mod census;
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -322,7 +327,11 @@ fn make_ready() -> Option<Ready> {
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
-    let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
+    // (`LARP_RT_BUILD_CENSUS=1`: the pass also says what moved, [`census`].)
+    let triangles = match census::on() {
+        true => pass(device, "triangle positions, compared", &census::source(), &census::ROOT)?,
+        false => pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?,
+    };
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
@@ -2498,6 +2507,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             jobs.push(job);
         }
     }
+    // (`LARP_RT_BUILD_MERGE=1`: held to the list's next work.)
+    let Some(jobs) = hold::push(list, jobs) else { return };
     record(list, jobs, false);
 }
 
@@ -2582,6 +2593,7 @@ fn post_asks(d: u64) -> Vec<u64> {
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+    hold::before(list);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
@@ -2619,6 +2631,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
+    hold::before(list);
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
         C[C_COPY_OTHER_MODE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -4528,6 +4541,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     let align = |a: u64| (a & !15, (a & 15) as u32);
     for (k, range) in writes {
         let job = &jobs[*k];
+        let said = census::note(l, job, range);
         let geometries = job.geometries.len() as u32;
         let mut first = 0u32;
         for (g, d) in job.geometries.iter().enumerate() {
@@ -4560,8 +4574,8 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 u32::from(t.Transform3x4 != 0),
                 tbias,
                 groups * 64,
-                0,
-                0,
+                said.0,
+                said.1,
                 0,
             ];
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
@@ -4999,6 +5013,9 @@ ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
 ByteAddressBuffer tf : register(t2);
 RWByteAddressBuffer outb : register(u0);
+#if CENSUS
+RWByteAddressBuffer moved : register(u1);
+#endif
 uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
 uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
 float unorm16(uint h) { return float(h) / 65535.0; }
@@ -5057,6 +5074,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
         float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
         uint at = area + 36u * (first + t);
+#if CENSUS
+        if (unused1 != 0u && (any(outb.Load3(at) != asuint(p0)) || any(outb.Load3(at + 12u) != asuint(p1)) || any(outb.Load3(at + 24u) != asuint(p2)))) moved.Store(4u * unused0, unused1);
+#endif
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
         outb.Store3(at + 24u, asuint(p2));
@@ -6304,6 +6324,12 @@ pub fn mode() -> RtMode {
 /// FAVELA: ray tracing on the host's ray-tracing cores is on ([`mode`]).
 pub fn asked() -> bool {
     mode() == RtMode::RtCores
+}
+
+/// FAVELA: the title traces rays on the cores in this run: a program with rays was bound with
+/// them there ([`ray_program`]), not only asked for (a card without the cores never does).
+pub fn tracing_on_cores() -> bool {
+    RAY_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.1)
 }
 
 fn mode_of(env: Option<&str>, file: RtMode) -> RtMode {

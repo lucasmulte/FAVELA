@@ -57,7 +57,7 @@
 
 On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **Updating to 0.6.25 repeats part of this preparation once.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
 
-**Version 0.6.25:** launcher 0.6.25 with the engine **FAVELA-40**, commit `783df3deb7b6d63df5da46a447ad73379cc08014`, GPL-3.0 ([source](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). See also the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
+**Version 0.6.25:** launcher 0.6.25 with the engine <!--motor-0.6.25-->**motor a definir**<!--/motor-->, GPL-3.0 ([source](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). See also the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
 
 ## FAVELA 0.6.25 (English)
 

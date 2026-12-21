@@ -1,6 +1,8 @@
 //! One button of a pad held alone for a while (FAVELA 2026-12-13): the
 //! small window of mods' shortcut (`crate::mods_janela`), View/Select or
-//! Menu/Start held 0.5 s to 1.5 s. The button is held back from the title
+//! Menu/Start held 0.5 s to 1.5 s; or (P5, F10 input plan: "Segurar PS")
+//! the PS or Guide button ([`super::chord::GUIDE`], above the title's bits:
+//! a tap of it is never the title's either, the hub takes the bit out). The button is held back from the title
 //! while it may become the shortcut:
 //!
 //! - let go before its time, it is given to the title as the tap it was
@@ -16,8 +18,21 @@
 
 use std::sync::Mutex;
 
-use super::chord::{ALL, REPLAY_MS, bits_of, now_ms};
-use super::{PADS, PadState};
+use super::chord::{ALL, GUIDE, REPLAY_MS, bits_of, now_ms};
+use super::{MENU, PADS, PadState, VIEW};
+
+/// P5: the pad's button of the window's choice ([`crate::mods_janela::pad_hold`]'s
+/// first: `HOLD_VIEW`, `HOLD_MENU`, `HOLD_GUIDE`), as a pad's bit; 0: none.
+/// For the hub's `window_input` (P1), before [`filter`].
+pub(super) fn window_button(alone: u32) -> u32 {
+    use crate::mods_janela::{HOLD_GUIDE, HOLD_MENU, HOLD_VIEW};
+    match alone {
+        HOLD_VIEW => VIEW,
+        HOLD_MENU => MENU,
+        HOLD_GUIDE => GUIDE,
+        _ => 0,
+    }
+}
 
 /// Where a pad stands with the button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,19 +124,23 @@ static PHASES: Mutex<[Phase; PADS]> = Mutex::new([Phase::Idle; PADS]);
 /// The host's pads at a poll: `button` (0: none) held back as [`step`]
 /// says, for `hold_ms`. True if the shortcut was made on one of them.
 pub(super) fn filter(pads: &mut [Option<PadState>; PADS], button: u32, hold_ms: u32) -> bool {
-    let mut phases = PHASES.lock().unwrap_or_else(|e| e.into_inner());
+    filter_in(&mut PHASES.lock().unwrap_or_else(|e| e.into_inner()), pads, button, hold_ms, now_ms())
+}
+
+/// [`filter`] with each pad's phase and the time given. Pure.
+fn filter_in(phases: &mut [Phase; PADS], pads: &mut [Option<PadState>; PADS], button: u32, hold_ms: u32, now: u64) -> bool {
     if button == 0 {
         *phases = [Phase::Idle; PADS];
         return false;
     }
-    let now = now_ms();
     let mut fired = false;
     for (slot, phase) in pads.iter_mut().zip(phases.iter_mut()) {
         let Some(pad) = slot.as_mut() else {
             *phase = Phase::Idle;
             continue;
         };
-        let bits = bits_of(pad);
+        // (The PS or Guide button is above the chord's bits: read beside them.)
+        let bits = bits_of(pad) | (pad.buttons & GUIDE);
         let out = step(phase, bits, now, button, u64::from(hold_ms));
         fired |= out.fire;
         pad.buttons = (pad.buttons & !button) | (out.pass & button);
@@ -201,5 +220,36 @@ mod tests {
             fired += usize::from(out.fire);
         }
         assert_eq!(fired, 1, "once per hold");
+    }
+
+    /// P5 ("Segurar PS"): the PS or Guide button held alone opens the
+    /// window as View does; with another button it is nobody's shortcut.
+    #[test]
+    fn guide_held_alone_opens_the_window() {
+        assert_eq!(window_button(crate::mods_janela::HOLD_GUIDE), GUIDE);
+        assert_eq!(window_button(crate::mods_janela::HOLD_VIEW), VIEW);
+        assert_eq!(window_button(crate::mods_janela::HOLD_MENU), MENU);
+        assert_eq!(window_button(crate::mods_janela::HOLD_NONE), 0);
+        let mut phase = Phase::Idle;
+        let mut fired = 0;
+        for n in 0..100u64 {
+            let out = step(&mut phase, GUIDE, n * 8, GUIDE, 500);
+            assert_eq!(out.pass & GUIDE, 0, "held back while held");
+            fired += usize::from(out.fire);
+        }
+        assert_eq!(fired, 1);
+        let mut phase = Phase::Idle;
+        for n in 0..100u64 {
+            assert!(!step(&mut phase, GUIDE | A, n * 8, GUIDE, 500).fire);
+        }
+        // Through the hub's filter: the bit above the chord's is read.
+        let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|_| None);
+        pads[0] = Some(PadState { buttons: GUIDE, ..PadState::default() });
+        let mut phases = [Phase::Idle; PADS];
+        assert!(!filter_in(&mut phases, &mut pads, GUIDE, 0, 0), "the first reading starts the wait");
+        // (The first reading took the bit out of the pad: held on, the next has it again.)
+        pads[0] = Some(PadState { buttons: GUIDE, ..PadState::default() });
+        assert!(filter_in(&mut phases, &mut pads, GUIDE, 0, 8), "held 0 ms: made at the next");
+        assert_eq!(pads[0].as_ref().map(|p| p.buttons & GUIDE), Some(0));
     }
 }

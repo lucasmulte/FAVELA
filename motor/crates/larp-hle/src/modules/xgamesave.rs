@@ -22,6 +22,7 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -115,6 +116,30 @@ fn decode(file: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+// The old layout's reading and moving (`linked`, `legacy_name`, `legacy_contents`, `legacy_dir`,
+// `migrate`) are adapted from Vodka (skuza-oss/vodka, GPL-3.0-or-later),
+// crates/larp-hle/src/modules/xgamesave.rs and xgamesave/layout.rs, read on 20/12/2026.
+/// Whether `meta` is of a link or a junction (a reparse point): never followed into a save of the
+/// old layout, whose files are removed once moved.
+fn linked(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
+/// The name of a container or blob of the old layout: only what [`file_name`] writes, so that a
+/// folder of somebody's (`my notes`) is not taken for a save.
+fn legacy_name(file: &str) -> Option<String> {
+    let name = decode(file)?;
+    (!name.is_empty() && file_name(&name).eq_ignore_ascii_case(file)).then_some(name)
 }
 
 /// The container's folder: its name made safe, cut short, then `~` and a
@@ -588,41 +613,122 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             if let Ok(Some(v)) = current(&path) {
                 out.push((v.name, path));
             }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
-        {
-            out.push((name, dir));
+        } else if let Some(name) = legacy_name(&file) {
+            match migrate(root, &name, &path) {
+                Ok(Some(dir)) => out.push((name, dir)),
+                Ok(None) => {}
+                Err(e) => left_as_it_is(&path, &e),
+            }
         }
     }
     out.sort();
+    out.dedup(); // one moved now can be listed too
     out
 }
 
-/// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
-    let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
-    if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
-        blobs.sort();
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
-            .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+/// Says, once a run for each folder, that a save of the old layout was not moved.
+fn left_as_it_is(old: &Path, e: &std::io::Error) {
+    static SAID: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(old.to_owned()) {
+        tracing::warn!(folder = %old.display(), %e, "game save: a save of the old layout could not be read whole: left as it is, nothing removed");
     }
-    std::fs::remove_dir_all(old).ok()?;
-    tracing::debug!(container = name, "game save: moved to the versioned layout");
-    Some(dir)
+}
+
+/// A container of the old layout, read whole.
+struct Legacy {
+    display: Option<String>,
+    /// Each blob's name, its file and its bytes.
+    blobs: Vec<(String, PathBuf, Vec<u8>)>,
+}
+
+/// The container of the old layout in `old`: an error if any of its blobs, or its display name,
+/// cannot be read whole. Files with other names are not counted.
+fn legacy_contents(old: &Path) -> std::io::Result<Legacy> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let bad = |what: &str| Error::new(InvalidData, what.to_owned());
+    if linked(&std::fs::symlink_metadata(old)?) {
+        return Err(bad("the folder is a link"));
+    }
+    let mut blobs = Vec::new();
+    let mut left = QUOTA;
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        let Some(blob) = entry.file_name().to_str().and_then(legacy_name) else { continue };
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() || linked(&meta) || meta.len() > left {
+            return Err(bad("a blob that is no file of a save"));
+        }
+        left -= meta.len();
+        let data = std::fs::read(&path)?;
+        if data.len() as u64 != meta.len() {
+            return Err(bad("a blob changed while it was read"));
+        }
+        blobs.push((blob, path, data));
+    }
+    blobs.sort_by(|a, b| a.0.cmp(&b.0));
+    if blobs.windows(2).any(|two| two[0].0 == two[1].0) {
+        return Err(bad("two blobs of one name"));
+    }
+    let display = old.join(".display");
+    let display = match std::fs::symlink_metadata(&display) {
+        Ok(m) if m.is_file() && !linked(&m) => Some(std::fs::read_to_string(&display)?),
+        Ok(_) => return Err(bad("a display name that is no file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    Ok(Legacy { display, blobs })
+}
+
+/// The folder of the old layout of container `name` under `root`, if there is one. Looked for by
+/// its exact name: the file system would answer for another that differs in case.
+fn legacy_dir(root: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && entry.file_name().to_str().and_then(legacy_name).as_deref() == Some(name) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+/// Moves a container of the old layout (blob files named by encoded name,
+/// a `.display` file) into a committed version, and only then removes its
+/// files. All of it or nothing: where a part cannot be read, an error, and
+/// the folder stays as it is. `None`: it has no blob, or the container is
+/// already there in the versioned layout (which is then the one read, the
+/// old folder kept beside it). Files that are not of the save always stay.
+fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBuf>> {
+    let dir = container_dir(root, name);
+    if dir.try_exists()? && current(&dir)?.is_some() {
+        return Ok(None);
+    }
+    let Legacy { display, blobs } = legacy_contents(old)?;
+    if blobs.is_empty() {
+        return Ok(None);
+    }
+    let saved = blobs.iter().filter_map(|(_, path, _)| std::fs::metadata(path).ok()?.modified().ok()).max();
+    let sources: Vec<_> = blobs.iter().map(|(n, _, d)| (n.as_str(), Source::Data(d))).collect();
+    commit(&dir, 1, name, display.as_deref().unwrap_or(""), &sources)?;
+    // The title shows the manifest's time: the save's own, not the move's.
+    if let Some(saved) = saved {
+        let _ = std::fs::File::options().write(true).open(dir.join("v1").join(MANIFEST)).and_then(|f| f.set_modified(saved));
+    }
+    for (_, path, data) in &blobs {
+        if std::fs::read(path).is_ok_and(|now| now == *data) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if display.is_some() {
+        let _ = std::fs::remove_file(old.join(".display"));
+    }
+    let _ = std::fs::remove_dir(old); // only if nothing is left in it
+    tracing::info!(container = name, blobs = blobs.len(), "game save: a save of the old layout moved to the versioned one");
+    Ok(Some(dir))
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -729,11 +835,26 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
-        let current = match current(&self.dir) {
+        let mut current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return io_error(&self.dir, &e),
         };
+        // A save of the old layout that was busy when the provider opened is moved now; still
+        // busy, the update is refused rather than take its place. One that does not read as a
+        // save (it never will) stops nothing: it stays on the disk, beside the new one.
+        if current.is_none() && let Some(root) = self.dir.parent() {
+            let moved = retry_transient_fs(|| match legacy_dir(root, &self.name)? {
+                Some(old) => migrate(root, &self.name, &old),
+                None => Ok(None),
+            });
+            match moved {
+                Ok(Some(dir)) => current = current_named(&dir, &self.name).ok().flatten(),
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+                Err(e) => return io_error(&self.dir, &e),
+            }
+        }
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
@@ -788,6 +909,10 @@ impl Update {
         if let Some(saves) = saves_of(&self.dir) {
             let by_hand = saveinfo::saved(saves, &snapshot(saves), &self.name, number);
             // The achievement of ten saves by hand (`larp_gpu::achievements`).
+            #[cfg(not(test))]
+            if saveinfo::is_save_slot(&self.name) {
+                larp_gpu::achievements::save_written();
+            }
             #[cfg(not(test))]
             if by_hand {
                 larp_gpu::achievements::note(larp_gpu::achievements::Note::ManualSave);
@@ -1154,10 +1279,18 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
-    match current_named(&dir, name) {
-        Ok(Some(_)) => {}
-        Ok(None) => return S_OK,
+    let committed = match current_named(&dir, name) {
+        Ok(v) => v.is_some(),
         Err(e) => return io_error(&dir, &e),
+    };
+    // What is left of the old layout would come back as the save: kept in `.apagadas` too, first.
+    match legacy_dir(root, name) {
+        Ok(Some(old)) if !keep_deleted(root, &old) => return NO_ACCESS,
+        Ok(_) => {}
+        Err(e) => return io_error(&dir, &e),
+    }
+    if !committed {
+        return S_OK;
     }
     // FAVELA (revisão): kept in `.apagadas`, out of the title's sight, not removed.
     step();
@@ -1187,12 +1320,248 @@ fn told_deleted(root: &Path, name: &str) {
     }
 }
 
+/// Saves as other engines of the family leave them, and the old layout: trees made up here, like
+/// theirs (never a real save).
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(what: &str) -> Folder {
+            let root = test_root(what);
+            std::fs::create_dir_all(&root).unwrap();
+            Folder(root)
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const DATA: &str = "Save Game Data";
+    const HEADER: &str = "Save Game Header";
+
+    /// A version as a fork writes it: `0`, `1`, `manifest` and, by some, `blobs`.
+    fn version(root: &Path, name: &str, number: u64, data: &[u8], count: bool) -> PathBuf {
+        let v = container_dir(root, name).join(format!("v{number}"));
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(v.join("0"), data).unwrap();
+        std::fs::write(v.join("1"), [7; 296]).unwrap();
+        std::fs::write(v.join(MANIFEST), manifest(name, "Invented", &[DATA, HEADER])).unwrap();
+        if count {
+            std::fs::write(v.join(BLOB_COUNT), 2_u32.to_le_bytes()).unwrap();
+        }
+        v
+    }
+
+    /// A container of the old layout: each blob a file, the display name apart.
+    fn old(root: &Path, name: &str, data: &[u8]) -> PathBuf {
+        let dir = root.join(file_name(name));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file_name(DATA)), data).unwrap();
+        std::fs::write(dir.join(file_name(HEADER)), b"header").unwrap();
+        std::fs::write(dir.join(".display"), "Invented").unwrap();
+        dir
+    }
+
+    fn data_of(root: &Path, name: &str) -> Option<Vec<u8>> {
+        let c = Container { name: name.into(), dir: container_dir(root, name) };
+        read(&c, Some(vec![DATA.into()])).ok().map(|mut b| b.remove(0).1)
+    }
+
+    fn save(root: &Path, name: &str, changes: &[(&str, &[u8])]) -> HRESULT {
+        let changes = changes.iter().map(|(n, d)| ((*n).to_owned(), Some(d.to_vec()))).collect();
+        Update { name: name.into(), dir: container_dir(root, name), display: None, changes }.submit()
+    }
+
+    fn listed(root: &Path) -> Vec<String> {
+        containers(root).into_iter().map(|c| c.0).collect()
+    }
+
+    #[test]
+    fn saves_of_every_fork_open_and_are_saved_over() {
+        // With the count (Vodka from 0.7.0, tequila, Cal), and without (before it, Darner, VIctory).
+        for count in [true, false] {
+            let root = Folder::new("fork");
+            for name in ["SARC0000", "SARC0015", "Player", "SettingsProfileSettings"] {
+                version(&root.0, name, 14, name.as_bytes(), count);
+            }
+            assert_eq!(listed(&root.0), ["Player", "SARC0000", "SARC0015", "SettingsProfileSettings"]);
+            assert_eq!(data_of(&root.0, "SARC0015").unwrap(), b"SARC0015");
+            assert_eq!(save(&root.0, "SARC0015", &[(DATA, b"ours")]), S_OK);
+            let dir = container_dir(&root.0, "SARC0015");
+            let v = current_named(&dir, "SARC0015").unwrap().unwrap();
+            assert_eq!((v.highest, v.display.as_str(), v.blobs.len()), (15, "Invented", 2));
+            assert_eq!(data_of(&root.0, "SARC0015").unwrap(), b"ours");
+            assert_eq!(std::fs::read(v.blob(1)).unwrap(), [7; 296], "the header kept");
+            assert!(v.dir.join(BLOB_COUNT).is_file(), "what Vodka reads from 0.7.0 on");
+        }
+    }
+
+    #[test]
+    fn a_torn_newest_version_of_a_fork_gives_way_to_the_one_before() {
+        for count in [true, false] {
+            let root = Folder::new("torn");
+            version(&root.0, "SARC0015", 3, b"whole", count);
+            let torn = version(&root.0, "SARC0015", 4, b"torn", count);
+            std::fs::remove_file(torn.join("1")).unwrap();
+            let cut = version(&root.0, "SARC0015", 5, b"cut", count);
+            let bytes = std::fs::read(cut.join(MANIFEST)).unwrap();
+            std::fs::write(cut.join(MANIFEST), &bytes[..bytes.len() - 3]).unwrap();
+            assert_eq!(data_of(&root.0, "SARC0015").unwrap(), b"whole");
+            assert_eq!(save(&root.0, "SARC0015", &[(DATA, b"next")]), S_OK);
+            assert!(container_dir(&root.0, "SARC0015").join("v6").is_dir());
+            assert_eq!(data_of(&root.0, "SARC0015").unwrap(), b"next");
+        }
+    }
+
+    #[test]
+    fn an_old_layout_is_moved_whole_and_what_is_not_of_it_stays() {
+        let root = Folder::new("old-layout");
+        let dir = old(&root.0, "SARC0003", b"legacy");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
+        for file in [DATA, HEADER] {
+            std::fs::File::options().write(true).open(dir.join(file_name(file))).unwrap().set_modified(when).unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+        let clean = old(&root.0, "SARC0004", b"clean");
+        assert_eq!(listed(&root.0), ["SARC0003", "SARC0004"]);
+        assert_eq!(data_of(&root.0, "SARC0003").unwrap(), b"legacy");
+        let v = current_named(&container_dir(&root.0, "SARC0003"), "SARC0003").unwrap().unwrap();
+        assert_eq!(v.display, "Invented");
+        assert_eq!(std::fs::metadata(v.dir.join(MANIFEST)).unwrap().modified().unwrap(), when);
+        assert!(!clean.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "mine");
+        // The folder left has no blob: no save of its own, now or after a delete.
+        assert_eq!(delete(&root.0, "SARC0003"), S_OK);
+        assert_eq!(listed(&root.0), ["SARC0004"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_no_save_is_left_alone() {
+        let root = Folder::new("alien");
+        for (folder, file) in [("my notes", "page"), ("backup", "save.bak")] {
+            std::fs::create_dir_all(root.0.join(folder)).unwrap();
+            std::fs::write(root.0.join(folder).join(file), "x").unwrap();
+        }
+        assert!(listed(&root.0).is_empty());
+        assert!(root.0.join("my notes").join("page").is_file() && root.0.join("backup").join("save.bak").is_file());
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 2);
+    }
+
+    /// A blob that is no file: before 20/12 the rest was moved without it and the folder removed.
+    #[test]
+    fn an_old_layout_with_a_bad_blob_loses_nothing() {
+        let root = Folder::new("bad-blob");
+        let dir = old(&root.0, "SARC0003", b"legacy");
+        let header = dir.join(file_name(HEADER));
+        std::fs::remove_file(&header).unwrap();
+        std::fs::create_dir(&header).unwrap();
+        assert!(listed(&root.0).is_empty());
+        assert_eq!(std::fs::read(dir.join(file_name(DATA))).unwrap(), b"legacy");
+        assert!(!container_dir(&root.0, "SARC0003").exists());
+        // It stops no new save in its slot, and stays.
+        assert_eq!(save(&root.0, "SARC0003", &[(DATA, b"new")]), S_OK);
+        assert_eq!(data_of(&root.0, "SARC0003").unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join(file_name(DATA))).unwrap(), b"legacy");
+        // Deleted by the title: neither comes back, both are kept.
+        assert_eq!(delete(&root.0, "SARC0003"), S_OK);
+        assert!(listed(&root.0).is_empty() && !dir.exists());
+        assert_eq!(std::fs::read_dir(root.0.join(DELETED)).unwrap().count(), 2);
+    }
+
+    /// A blob another program holds: nothing is moved until all of it can be read, and a save
+    /// meanwhile is refused, not put in its place.
+    #[cfg(windows)]
+    #[test]
+    fn an_old_layout_held_open_waits_for_all_of_it() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = Folder::new("held");
+        let dir = old(&root.0, "SARC0003", b"legacy");
+        let held = std::fs::File::options().read(true).share_mode(0).open(dir.join(file_name(HEADER))).unwrap();
+        assert!(listed(&root.0).is_empty());
+        assert_eq!(save(&root.0, "SARC0003", &[(DATA, b"new")]), NO_ACCESS);
+        assert_eq!(std::fs::read(dir.join(file_name(DATA))).unwrap(), b"legacy");
+        drop(held);
+        // Moved first, then saved over: the blob not written is the old one's.
+        assert_eq!(save(&root.0, "SARC0003", &[(DATA, b"new")]), S_OK);
+        let c = Container { name: "SARC0003".into(), dir: container_dir(&root.0, "SARC0003") };
+        assert_eq!(read(&c, None).unwrap(), [(DATA.to_owned(), b"new".to_vec()), (HEADER.to_owned(), b"header".to_vec())]);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn both_layouts_of_one_save_the_versioned_one_is_read_and_the_old_kept() {
+        let root = Folder::new("both");
+        let dir = old(&root.0, "SARC0003", b"legacy");
+        version(&root.0, "SARC0003", 2, b"versioned", false);
+        assert_eq!(listed(&root.0), ["SARC0003"], "once");
+        assert_eq!(data_of(&root.0, "SARC0003").unwrap(), b"versioned");
+        assert_eq!(std::fs::read(dir.join(file_name(DATA))).unwrap(), b"legacy");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_not_moved_nor_emptied() {
+        let root = Folder::new("junction");
+        let elsewhere = Folder::new("junction-target");
+        let dir = old(&elsewhere.0, "SARC0003", b"theirs");
+        let link = root.0.join("SARC0003");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&dir).output().unwrap();
+        assert!(made.status.success());
+        assert!(listed(&root.0).is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        let _ = std::fs::remove_dir(&link);
+    }
+
+    /// By hand, on copies of real saves (a provider's folders, one for each fork, in
+    /// `XGAMESAVE_TEST_REAL`): each container is read whole and saved over, on a copy of the copy.
+    #[test]
+    #[ignore = "needs copies of real saves in XGAMESAVE_TEST_REAL"]
+    fn copies_of_real_saves_open_and_are_saved_over() {
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for e in std::fs::read_dir(from).unwrap().flatten() {
+                let to = to.join(e.file_name());
+                if e.path().is_dir() { copy(&e.path(), &to) } else { drop(std::fs::copy(e.path(), to).unwrap()) }
+            }
+        }
+        let real = PathBuf::from(std::env::var_os("XGAMESAVE_TEST_REAL").expect("XGAMESAVE_TEST_REAL"));
+        for fork in std::fs::read_dir(real).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("fork-")) {
+            let root = Folder::new("real");
+            copy(&fork.path(), &root.0);
+            let found = containers(&root.0);
+            let folders = std::fs::read_dir(&root.0).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains('~')).count();
+            assert!(!found.is_empty() && found.len() == folders, "{:?}", fork.file_name());
+            for (name, dir) in found {
+                let before = current_named(&dir, &name).unwrap().unwrap();
+                let c = Container { name: name.clone(), dir: dir.clone() };
+                let blobs = read(&c, None).unwrap();
+                let (first, data) = &blobs[0];
+                assert_eq!(save(&root.0, &name, &[(first, data)]), S_OK);
+                let after = current_named(&dir, &name).unwrap().unwrap();
+                assert_eq!((after.highest, &after.display), (before.highest + 1, &before.display));
+                assert_eq!(read(&c, None).unwrap(), blobs);
+                println!("{:?} {name} v{} -> v{}, {} blobs the same", fork.file_name(), before.highest, after.highest, blobs.len());
+            }
+        }
+    }
+}
+
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
+    // The achievements a loaded save brings are told together (`larp_gpu::achievements`).
+    #[cfg(not(test))]
+    if saveinfo::is_save_slot(&c.name) {
+        larp_gpu::achievements::save_read();
+    }
     let names = names.unwrap_or_else(|| version.blobs.clone());
     names
         .into_iter()

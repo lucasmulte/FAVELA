@@ -223,8 +223,8 @@ pub(super) const CONSOLE_NAME: &str = "console_menu";
 /// first-person view's right above it the rows shown with
 /// `LARP_MENU_JOGO_ROWS` not given.
 const ROWS: &[RowDef] = &[
-    // (On is the small counter: the whole panel is F9's alone, for the session.)
-    RowDef { does: Does::Set("fps_counter"), on: "small", off: "off", name: "fps_counter" },
+    // (On is the simple view; F9 and the F10 menu have the others.)
+    RowDef { does: Does::Set("fps_counter"), on: "simple", off: "off", name: "fps_counter" },
     RowDef { does: Does::Set("upscaler"), on: "dlss", off: "off", name: "upscaler" },
     RowDef { does: Does::Set("reflex"), on: "on", off: "off", name: "reflex" },
     RowDef { does: Does::Set("ambient_light"), on: "default", off: "off", name: "ambient_light" },
@@ -890,7 +890,7 @@ mod tests {
             assert_ne!(def.on, def.off);
         }
         assert_eq!(ROWS[0].key(), Some("fps_counter"), "step 4 is the FPS counter's row");
-        assert_eq!((ROWS[0].on, ROWS[0].off), ("small", "off"), "on: the small counter, never the whole panel");
+        assert_eq!((ROWS[0].on, ROWS[0].off), ("simple", "off"), "on: the simple view");
         assert_eq!(shown_of(Some(Mode::One), false, false), vec![0]);
         assert_eq!(shown_of(Some(Mode::All), true, true).len(), ROWS.len());
     }

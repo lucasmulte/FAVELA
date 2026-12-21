@@ -52,6 +52,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod hit;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -172,6 +173,55 @@ pub fn asked() -> bool {
     }
 }
 
+/// FAVELA (20/12): where Ray Reconstruction is left to Super Resolution though
+/// asked for: `LARP_RR_NEEDS_RT=1`, without host ray tracing (nothing traced is
+/// there to reconstruct); `LARP_RR_LEAST_LINES=<n>`, under `n` lines rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rules {
+    needs_rt: bool,
+    least_lines: u32,
+}
+
+impl Rules {
+    const WHY: [&str; 2] =
+        ["host ray tracing is off (LARP_RR_NEEDS_RT)", "too few lines are rendered (LARP_RR_LEAST_LINES)"];
+    fn of(needs_rt: Option<bool>, least_lines: Option<&str>) -> Rules {
+        Rules { needs_rt: needs_rt.unwrap_or(false), least_lines: least_lines.and_then(|t| t.trim().parse().ok()).unwrap_or(0) }
+    }
+    /// Why it does not run, if so: a place in [`Rules::WHY`].
+    fn against(self, rays: bool, lines: u32) -> Option<usize> {
+        if self.needs_rt && !rays {
+            Some(0)
+        } else if lines < self.least_lines {
+            Some(1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Why the rules kept it off the last dispatch, for the menu: 0 they did not,
+/// else its place in [`Rules::WHY`] from 1.
+static KEPT_OFF: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the rules let it run in a context of `lines` rendered at most; said
+/// once for each reason where not.
+pub(crate) fn lets(lines: u32) -> bool {
+    static RULES: OnceLock<Rules> = OnceLock::new();
+    let rules = *RULES.get_or_init(|| Rules::of(env_flag("LARP_RR_NEEDS_RT"), std::env::var("LARP_RR_LEAST_LINES").ok().as_deref()));
+    if rules == (Rules { needs_rt: false, least_lines: 0 }) {
+        return true;
+    }
+    let against = rules.against(crate::rt::asked(), lines);
+    KEPT_OFF.store(against.map_or(0, |i| i as u8 + 1), Relaxed);
+    let Some(i) = against else { return true };
+    static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    SAID[i].call_once(|| {
+        tracing::info!(target: "larp_gpu::host", lines, "Ray Reconstruction: left to DLSS Super Resolution, {}", Rules::WHY[i]);
+    });
+    false
+}
+
 /// Whether Ray Reconstruction runs where its guides are there: asked for,
 /// the model there, not given up and not paused.
 pub(crate) fn ready() -> bool {
@@ -180,6 +230,11 @@ pub(crate) fn ready() -> bool {
 
 fn cooling(until: u64, now: u64) -> bool {
     now < until
+}
+
+/// FAVELA (20/12): whether it reconstructs the frames now (for the benchmark's result).
+pub(crate) fn used_now() -> bool {
+    USED.load(Relaxed) > 0 && KEPT_OFF.load(Relaxed) == 0 && ready()
 }
 
 /// For the settings menu.
@@ -192,6 +247,9 @@ pub fn status() -> String {
     }
     if !asked() {
         return "Off (DLSS Super Resolution upscales).".to_owned();
+    }
+    if let Some(why) = usize::from(KEPT_OFF.load(Relaxed)).checked_sub(1).map(|i| Rules::WHY[i]) {
+        return format!("Left to DLSS Super Resolution: {why}.");
     }
     let (used, fell) = (USED.load(Relaxed), FELL_BACK.load(Relaxed));
     if cooling(COOL_UNTIL.load(Relaxed), now()) {
@@ -489,8 +547,9 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
-/// The texture the title's reflection filter reads its hit distance from
-/// (`crate::draw`), by its address.
+/// The texture the title's reflection filter reads at table 1 dword 56
+/// (`crate::draw`), by its address. Taken for the hit distance after vodka
+/// 779af6e4; it is the surface's linear depth ([`hit`] has the rays').
 pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, now()));
 }
@@ -509,6 +568,15 @@ fn camera_off() -> bool {
 fn translation_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     turned_off(&OFF, "LARP_RR_TRANSLATION")
+}
+
+/// A dispatch of the title's that reads the texture of the [`hit::Source`]
+/// asked for is about to be recorded into `list`: it is copied there. Nothing
+/// with `LARP_RR_HIT=0`.
+pub(crate) fn hit_read(list: &HostList, resource: usize, sized: Option<usize>) {
+    if !hit_off() {
+        hit::seen(list, resource, sized, now());
+    }
 }
 
 fn hit_off() -> bool {
@@ -553,6 +621,12 @@ pub(crate) fn switching(by_rr: bool) -> bool {
     let want = if by_rr { 2 } else { 1 };
     let last = LAST_TAKEN.load(Relaxed);
     last != 0 && last != want
+}
+
+/// FAVELA (20/12), for F9's panel: Ray Reconstruction made the last frame
+/// DLSS evaluated.
+pub(crate) fn made_the_last() -> bool {
+    LAST_TAKEN.load(Relaxed) == 2
 }
 
 /// An evaluation ran (`by_rr`: Ray Reconstruction's).
@@ -723,6 +797,7 @@ pub(crate) fn gives_up_unmade(refusals: u64) -> bool {
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    hit::reset(keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
 }
 
@@ -731,6 +806,7 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
 /// have run).
 pub(crate) fn release_guides() {
     reset_guides(None);
+    hit::release();
     convert::release_targets();
 }
 
@@ -877,6 +953,9 @@ pub(crate) fn gather(
     if !ready() {
         return None;
     }
+    // (Before any way out: a copy not taken by its own frame's dispatch would be the next one's.)
+    let source = hit::source();
+    let copied = (source != hit::Source::Surface).then(|| hit::take(now()));
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
         Some(Err(why)) => return fallback(&format!("LARP_RR_GBUFFER invalid: {why}")),
@@ -907,7 +986,12 @@ pub(crate) fn gather(
     });
     let mut held = Vec::new();
     let mut hit_tex = None;
-    if !hit_off() {
+    if let Some(copied) = copied {
+        // (Without the conversion pass nothing cleans the title's signs: none given.)
+        if !hit_off() && map.converts() {
+            hit_tex = hit::given(list, copied);
+        }
+    } else if !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
             && fresh.contains(&frame)
@@ -971,7 +1055,8 @@ pub(crate) fn gather(
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             // SAFETY: live texture.
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let kinds = convert::Kinds { hit: source, ..convert::Kinds::of(map) };
+        let made = match convert::record(list, render, kinds, &inputs, hit_tex.as_ref(), color, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -1034,6 +1119,19 @@ pub(crate) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rules_are_off_unless_asked() {
+        let none = Rules::of(None, None);
+        assert_eq!((none.against(false, 240), none.against(true, 1)), (None, None));
+        assert_eq!(Rules::of(None, Some("much")), none);
+        let rays = Rules::of(Some(true), None);
+        assert!(rays.against(false, 1248).is_some() && rays.against(true, 240).is_none());
+        let lines = Rules::of(None, Some(" 540 "));
+        assert!(lines.against(true, 240).is_some() && lines.against(false, 540).is_none());
+        assert!(Rules::WHY[rays.against(false, 1248).unwrap()].contains("LARP_RR_NEEDS_RT"));
+        assert!(Rules::WHY[lines.against(true, 240).unwrap()].contains("LARP_RR_LEAST_LINES"));
+    }
 
     #[test]
     fn fade_override_can_only_shorten_the_guide_lifetime() {

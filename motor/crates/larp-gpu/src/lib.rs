@@ -27,7 +27,13 @@ pub mod achievements;
 pub mod photo;
 pub mod preview;
 pub mod ambient;
+/// FAVELA (19/12): the camera's screen effects the player may leave out.
+pub mod camera;
 pub mod antilag;
+/// FAVELA (14/12): the benchmark's per-frame recorder (`LARP_BENCH_ROUTE`, `larp_hle::bench`).
+pub mod bench;
+/// FAVELA (20/12): the benchmark's panel and its last screen, drawn over the game.
+pub mod bench_panel;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -66,8 +72,10 @@ pub mod dlssfg;
 /// loaded before the host device on the cards they are for; from skuza-oss/vodka.
 mod extras;
 pub mod rr;
-/// FAVELA: DLSS 5's neural rendering experiment on the upscaler's NGX path (`LARP_DLSS5`; [`crate::dlss`]).
+/// FAVELA: DLSS 5's neural rendering: who asks for it and how it stands (the `dlss5` setting).
 pub mod nr;
+/// FAVELA: DLSS 5 on the finished frame; idle unless [`nr`] says it runs.
+mod nr_final;
 /// FAVELA (13/12): the title's cinema bars and the window's told to DLSS frame generation (`LARP_FG_BARS`).
 mod bars;
 /// FAVELA (10/12): the swap chain on a queue of its own (`LARP_FG_PRESENT_QUEUE=1`).
@@ -100,6 +108,8 @@ pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+/// FAVELA (19/12): the title's frame from its tick to its present (`LARP_FRAME_CHAIN`).
+mod framechain;
 mod finals;
 pub mod cardzones;
 mod fillclose;
@@ -108,6 +118,7 @@ mod halves;
 pub mod display_mode;
 pub mod hdr;
 pub(crate) mod hudless;
+pub(crate) mod uilayer;
 pub mod icon;
 mod host;
 mod indirect;
@@ -123,6 +134,8 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+mod reflexauto;
+mod reflexpace;
 /// FAVELA: NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod regions;

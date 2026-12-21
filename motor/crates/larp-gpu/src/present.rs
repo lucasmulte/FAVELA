@@ -13,8 +13,10 @@
 //! Read once: a run presents one way.
 //!
 //! XeSS frame generation's chain is Intel's and has its own switch
-//! (`LARP_XEFG_VSYNC`, `crate::xefg::present_args`); Streamline's chain is
-//! NVIDIA's and paces itself. Neither is touched here.
+//! (`LARP_XEFG_VSYNC`, `crate::xefg::present_args`) and is not touched here.
+//! With Streamline the same interval is passed to its chain (`host.rs`; not
+//! tried in the game), and our own frame generator still presents at interval 0
+//! (`crate::dlssfg`).
 
 use std::sync::OnceLock;
 

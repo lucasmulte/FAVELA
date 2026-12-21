@@ -126,6 +126,10 @@ pub(crate) fn next(s: Stage, e: Event, parts: u8) -> Stage {
             }
         }
         (Stage::Between, Event::PhasesBegin) if parts >= 2 => Stage::Part2 { counting: true },
+        // FAVELA (20/12): the title reached its phases with the first part still
+        // being made (`crate::splash::no_jogo`): one wait for both.
+        (Stage::Part1, Event::PhasesBegin) if parts >= 2 => Stage::Part2 { counting: true },
+        (Stage::Part1, Event::PhasesReleased) => Stage::Handoff,
         (Stage::Between | Stage::Part2 { .. }, Event::PhasesCounted(_)) if parts >= 2 => Stage::Part2 { counting: false },
         (Stage::Between | Stage::Part2 { .. }, Event::PhasesReleased) => Stage::Handoff,
         (Stage::Handoff, Event::GameFrame) => Stage::Playing,
@@ -371,6 +375,8 @@ struct State {
     previous: Option<Journal>,
     part_began: Option<Instant>,
     phases_began: Option<Instant>,
+    /// The phases began with the first part still being made: the two are one.
+    joined: bool,
     saved: Option<Instant>,
 }
 
@@ -383,6 +389,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     previous: None,
     part_began: None,
     phases_began: None,
+    joined: false,
     saved: None,
 });
 
@@ -508,6 +515,8 @@ pub(crate) fn on(e: Event) {
             );
             s.previous = previous;
         }
+        // (After one wait for both parts it says nothing new.)
+        Event::HoldReleased if before != Stage::Part1 => {}
         Event::HoldReleased => {
             let ms = s.part_began.map_or(0, |t| t.elapsed().as_millis() as u64);
             s.journal.last[0] = Some((part_count(), ms));
@@ -521,11 +530,22 @@ pub(crate) fn on(e: Event) {
         Event::PhasesCounted(queued) => {
             let counted_ms = s.phases_began.map_or(0, |t| t.elapsed().as_millis() as u64);
             tracing::info!("prep: phases counted queued={queued} counted_ms={counted_ms}");
-            eta_part_begins(None);
+            // (In the game's loading screen the estimate had these in it already.)
+            if !crate::splash::no_jogo() {
+                eta_part_begins(None);
+            }
         }
         Event::PhasesReleased => {
             let ms = s.phases_began.map_or(0, |t| t.elapsed().as_millis() as u64);
-            if matches!(before, Stage::Between | Stage::Part2 { .. }) {
+            if s.joined {
+                // One count for both, in the first part's place; the second's
+                // last one stays as it was.
+                let ms = s.part_began.map_or(0, |t| t.elapsed().as_millis() as u64);
+                s.joined = false;
+                s.journal.last[0] = Some((part_count(), ms));
+                MADE_THIS_RUN[0].store(part_count(), Ordering::Relaxed);
+                (s.journal.cost_ns, s.journal.par) = eta_for_journal();
+            } else if matches!(before, Stage::Between | Stage::Part2 { .. }) {
                 s.journal.last[1] = Some((part_count(), ms));
                 MADE_THIS_RUN[1].store(part_count(), Ordering::Relaxed);
                 (s.journal.cost_ns, s.journal.par) = eta_for_journal();
@@ -583,19 +603,36 @@ pub(crate) fn is_hooked() -> bool {
 /// second part comes up now, with the count to come (`LARP_PREP_P2_EARLY=0`:
 /// as before, only once the title has created them all).
 pub(crate) fn phases_begin() {
-    IN_PHASES.store(true, Ordering::Relaxed);
+    let no_jogo = crate::splash::no_jogo();
+    {
+        // (Never in the middle of the first part's end.)
+        let _ending = crate::pipeline::hold_end();
+        IN_PHASES.store(true, Ordering::Relaxed);
+    }
     // The count of the phases from here; parked workers come back, the list is saved soon.
     crate::pipeline::phases_began();
     let (parts, stage) = {
         let mut s = state();
         s.phases_began = Some(Instant::now());
-        if s.parts >= 2 && s.stage == Stage::Between {
+        s.joined = no_jogo && s.stage == Stage::Part1;
+        if s.parts >= 2 && (s.stage == Stage::Between || s.joined) {
             s.journal.in_progress = Some(2);
             save(&mut s);
         }
         (s.parts, s.stage)
     };
-    let screen = if parts < 2 || stage != Stage::Between {
+    let screen = if no_jogo && (stage == Stage::Part1 || (parts >= 2 && stage == Stage::Between)) {
+        // The progress goes on, or comes back, over the game's loading screen.
+        if stage == Stage::Between {
+            eta_part_begins(None);
+        }
+        on(Event::PhasesBegin);
+        match (crate::splash::second_batch_counting(), stage) {
+            (false, _) => "none",
+            (true, Stage::Part1) => "joined",
+            (true, _) => "counting",
+        }
+    } else if parts < 2 || stage != Stage::Between {
         "none"
     } else if crate::prep_only::on() {
         // The launcher's preparation: no screen, the second part begins all the same.
@@ -728,7 +765,8 @@ impl std::fmt::Display for Motivo {
 /// Whether the part `e.part` may let the title go on: nothing queued,
 /// nothing being made, nothing of any kind left, no walker made on a title
 /// thread, the queue empty for long enough ([`PART1_EMPTY`],
-/// [`PART2_EMPTY`]) and, in the first part, the list all queued.
+/// [`PART2_EMPTY`]) and the list all queued (in the second part too: it may
+/// end both, `crate::splash::no_jogo`).
 pub(crate) fn pode_liberar(e: &Estado) -> Result<(), Motivo> {
     if e.waiting > 0 {
         return Err(Motivo::Waiting(e.waiting));
@@ -742,7 +780,7 @@ pub(crate) fn pode_liberar(e: &Estado) -> Result<(), Motivo> {
     if e.walkers_pending > 0 {
         return Err(Motivo::Walkers(e.walkers_pending));
     }
-    if e.part == 1 && !e.listed_queued {
+    if !e.listed_queued {
         return Err(Motivo::NotListed);
     }
     let empty = if e.part == 1 { PART1_EMPTY } else { PART2_EMPTY };
@@ -1269,7 +1307,12 @@ pub(crate) fn eta_tick(left: [u64; KINDS], counting: bool) -> Option<u64> {
     let now = Instant::now();
     let totals: [(u64, u64); KINDS] =
         std::array::from_fn(|k| (MADE_N[k].load(Ordering::Relaxed), MADE_NS[k].load(Ordering::Relaxed)));
-    let preparing = matches!(stage(), Stage::Part1 | Stage::Part2 { counting: false });
+    let preparing = match stage() {
+        Stage::Part1 | Stage::Part2 { counting: false } => true,
+        // (FAVELA 20/12: foreseen while it counts, `crate::splash::por_vir`.)
+        Stage::Part2 { counting: true } => !counting && crate::splash::no_jogo(),
+        _ => false,
+    };
     let mut e = eta_state();
     if let Some((at, before)) = e.last {
         let deltas: [(u64, u64); KINDS] =
@@ -1420,6 +1463,14 @@ pub(crate) fn set_notice(n: Notice, on: bool) {
 /// Whether `n` is said now.
 pub(crate) fn notice(n: Notice) -> bool {
     NOTICES.load(Ordering::Relaxed) & n as u8 != 0
+}
+
+/// The text (an i18n key) of the most urgent notice said now, if any.
+pub(crate) fn notice_key() -> Option<&'static str> {
+    [(Notice::BigShader, "splash.big_shader"), (Notice::SlowMemory, "splash.slow_memory"), (Notice::OnBattery, "splash.on_battery")]
+        .into_iter()
+        .find(|(n, _)| notice(*n))
+        .map(|(_, key)| key)
 }
 
 /// The line the screen has above the count (an i18n key and a number for
@@ -1701,6 +1752,21 @@ mod tests {
         assert_eq!(next(Stage::Part2 { counting: true }, Event::GameFrame, 2), Stage::Part2 { counting: true });
     }
 
+    /// FAVELA 20/12: the title reaches its phases with the first part still
+    /// being made: one wait for both, and the game is shown after it.
+    #[test]
+    fn prep_next_the_phases_begin_in_the_first_part() {
+        let joined = [Event::Listed(0), Event::PhasesBegin, Event::PhasesCounted(22_850), Event::PhasesReleased, Event::HoldReleased, Event::GameFrame];
+        let after = [Stage::Handoff, Stage::Handoff, Stage::Playing];
+        let stages = walk(2, &joined);
+        assert_eq!(stages[..3], [Stage::Part1, Stage::Part2 { counting: true }, Stage::Part2 { counting: false }]);
+        assert_eq!(stages[3..], after);
+        // A warm opening with some of its list left: no second part, the same end.
+        let stages = walk(1, &joined);
+        assert_eq!(stages[..3], [Stage::Part1; 3]);
+        assert_eq!(stages[3..], after);
+    }
+
     #[test]
     fn prep_next_warm_one_part_never_opens_part2() {
         let stages = walk(
@@ -1907,10 +1973,10 @@ mod tests {
         let mut e = estado(1);
         e.listed_queued = false;
         assert_eq!(pode_liberar(&e), Err(Motivo::NotListed));
-        // The second part does not wait for the list.
+        // The second part waits for the list too (one wait may be for both).
         let mut e = estado(2);
         e.listed_queued = false;
-        assert_eq!(pode_liberar(&e), Ok(()));
+        assert_eq!(pode_liberar(&e), Err(Motivo::NotListed));
         assert_eq!(Motivo::Left(1, 4).to_string(), "left_mesh=4");
     }
 

@@ -15,302 +15,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, Rect, TextureId, Vec2};
-use windows::Win32::Foundation::RECT;
+use egui::{Color32, Rect, Vec2};
 
 use super::layout::{CompactLayout, Fig, Laid, Layout, RowRects};
-use super::look::{self, Art, Frame, Look, colour};
-use super::{Compact, CompactHit, CompactLine, Dropdown, HintPart, Hit, Icon, Line, Pic, Place, Screen, ScrollPart, Shown, Tab};
+use super::look::{self, Art, Frame, colour};
+use super::retrato::{Canvas, Cena, Pintor, Tex, cena, rasteriza, sample};
+use super::{Compact, CompactHit, CompactLine, Dropdown, HintPart, Hit, Icon, Ladder, Line, Pic, Place, Screen, ScrollPart, Shown, Tab};
 use crate::overlay::Tone;
-
-/// A picture being drawn on: opaque, RGB.
-#[derive(Clone)]
-pub(super) struct Canvas {
-    pub(super) w: u32,
-    pub(super) h: u32,
-    pub(super) px: Vec<[u8; 3]>,
-}
-
-impl Canvas {
-    fn at(&self, x: i64, y: i64) -> [u8; 3] {
-        let x = x.clamp(0, i64::from(self.w) - 1) as u32;
-        let y = y.clamp(0, i64::from(self.h) - 1) as u32;
-        self.px[(y * self.w + x) as usize]
-    }
-
-    fn save(&self, path: &Path) {
-        let file = std::fs::File::create(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), self.w, self.h);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        let bytes: Vec<u8> = self.px.iter().flatten().copied().collect();
-        encoder.write_header().unwrap().write_image_data(&bytes).unwrap();
-    }
-
-    /// The part `r` (pixels) made `k` times larger, pixel by pixel.
-    fn zoom(&self, r: (i64, i64, i64, i64), k: u32) -> Canvas {
-        let (x0, y0) = (r.0.max(0), r.1.max(0));
-        let (x1, y1) = (r.2.min(i64::from(self.w)).max(x0 + 1), r.3.min(i64::from(self.h)).max(y0 + 1));
-        let (w, h) = ((x1 - x0) as u32 * k, (y1 - y0) as u32 * k);
-        let mut px = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                px.push(self.at(x0 + i64::from(x / k), y0 + i64::from(y / k)));
-            }
-        }
-        Canvas { w, h, px }
-    }
-}
-
-/// The scenes under the menu: a light sky with white clouds, a dark
-/// street (as `overlay::tests::preview_pictures`), black and white.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Cena {
-    Clara,
-    Escura,
-    Preta,
-    Branca,
-}
-
-impl Cena {
-    fn name(self) -> &'static str {
-        match self {
-            Cena::Clara => "clara",
-            Cena::Escura => "escura",
-            Cena::Preta => "preta",
-            Cena::Branca => "branca",
-        }
-    }
-}
-
-/// A picture of the owner's (`LARP_F10_CENA_CLARA`, `LARP_F10_CENA_ESCURA`:
-/// a PNG outside the repository) made `w` by `h`, nearest pixel.
-fn owners_scene(var: &str, w: u32, h: u32) -> Option<Canvas> {
-    let path = std::env::var_os(var)?;
-    let p = look::png(look::file(Path::new(&path))?)?;
-    let mut px = Vec::with_capacity((w * h) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let (sx, sy) = (x * p.size.0 / w, y * p.size.1 / h);
-            let at = ((sy * p.size.0 + sx) * 4) as usize;
-            px.push([p.rgba[at], p.rgba[at + 1], p.rgba[at + 2]]);
-        }
-    }
-    Some(Canvas { w, h, px })
-}
-
-/// The scene `c`, `w` by `h`: drawn in points of a 1080 picture, so that
-/// 4K is the same scene twice as fine.
-pub(super) fn cena(c: Cena, w: u32, h: u32) -> Canvas {
-    let owners = match c {
-        Cena::Clara => owners_scene("LARP_F10_CENA_CLARA", w, h),
-        Cena::Escura => owners_scene("LARP_F10_CENA_ESCURA", w, h),
-        _ => None,
-    };
-    if let Some(canvas) = owners {
-        return canvas;
-    }
-    let k = 1080.0 / h as f32;
-    let mut px = Vec::with_capacity((w * h) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let (x, y) = ((x as f32 * k) as u32, (y as f32 * k) as u32);
-            px.push(match c {
-                Cena::Clara if (x / 37 + y / 23) % 5 == 0 => [250, 251, 252],
-                Cena::Clara => [(170 + y % 60) as u8, (200 + y % 40) as u8, 235],
-                Cena::Escura => [(14 + (x + y) % 18) as u8, (16 + x % 14) as u8, 22],
-                Cena::Preta => [0, 0, 0],
-                Cena::Branca => [255, 255, 255],
-            });
-        }
-    }
-    Canvas { w, h, px }
-}
-
-/// A texture as the card has it: RGBA, the alpha multiplied in.
-#[derive(Clone)]
-struct Tex {
-    w: u32,
-    h: u32,
-    rgba: Vec<u8>,
-}
-
-/// The textures of a frame, as `Renderer::prepare` keeps them.
-#[derive(Clone)]
-pub(super) struct Texturas(HashMap<TextureId, Tex>);
-
-impl Texturas {
-    /// The kit's pictures, each in its place.
-    pub(super) fn de_arte(art: &Art) -> Texturas {
-        let mut all = HashMap::new();
-        for (at, p) in art.pictures.iter().enumerate() {
-            if let Some(p) = p {
-                all.insert(TextureId::User(at as u64), Tex { w: p.size.0, h: p.size.1, rgba: p.rgba.clone() });
-            }
-        }
-        Texturas(all)
-    }
-
-    /// egui's changes of a frame: a texture whole (`pos` none: in place of
-    /// one of another size), or a part of one; then those let go.
-    pub(super) fn aplica(&mut self, f: &Frame) {
-        for (id, deltas) in &f.set {
-            for delta in deltas {
-                let egui::ImageData::Color(image) = &delta.image;
-                let (w, h) = (image.size[0] as u32, image.size[1] as u32);
-                let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
-                match delta.pos {
-                    None => {
-                        self.0.insert(*id, Tex { w, h, rgba });
-                    }
-                    Some([x, y]) => {
-                        let Some(t) = self.0.get_mut(id) else { continue };
-                        for row in 0..h {
-                            let from = (row * w * 4) as usize;
-                            let to = (((y as u32 + row) * t.w + x as u32) * 4) as usize;
-                            t.rgba[to..to + (w * 4) as usize].copy_from_slice(&rgba[from..from + (w * 4) as usize]);
-                        }
-                    }
-                }
-            }
-        }
-        for id in &f.free {
-            self.0.remove(id);
-        }
-    }
-
-    /// The same with the atlases' pictures `as_white` (their alpha, in
-    /// white) or clear (none drawn).
-    fn atlases(&self, as_white: bool) -> Texturas {
-        let mut out = self.clone();
-        for place in [look::ATLAS_32, look::ATLAS_64] {
-            if let Some(t) = out.0.get_mut(&TextureId::User(place as u64)) {
-                for p in t.rgba.chunks_exact_mut(4) {
-                    let a = if as_white { p[3] } else { 0 };
-                    p.copy_from_slice(&[a, a, a, a]);
-                }
-            }
-        }
-        out
-    }
-}
-
-fn edge(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> f64 {
-    (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
-}
-
-/// A pixel on an edge from `a` to `b` belongs to one side only (the
-/// top-left rule's role: two triangles that share it never draw it twice).
-fn inside(w: f64, a: (f64, f64), b: (f64, f64)) -> bool {
-    w > 0.0 || (w == 0.0 && (b.1 > a.1 || (b.1 == a.1 && b.0 < a.0)))
-}
-
-/// Texture `t` at `u`, `v` (0 to 1), bilinear, clamped at its edges.
-fn sample(t: &Tex, u: f32, v: f32) -> [f32; 4] {
-    let (x, y) = (u * t.w as f32 - 0.5, v * t.h as f32 - 0.5);
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    let texel = |xi: i64, yi: i64| -> [f32; 4] {
-        let xi = xi.clamp(0, i64::from(t.w) - 1) as u32;
-        let yi = yi.clamp(0, i64::from(t.h) - 1) as u32;
-        let at = ((yi * t.w + xi) * 4) as usize;
-        std::array::from_fn(|k| f32::from(t.rgba[at + k]))
-    };
-    let (x0, y0) = (x0 as i64, y0 as i64);
-    let (a, b, c, d) = (texel(x0, y0), texel(x0 + 1, y0), texel(x0, y0 + 1), texel(x0 + 1, y0 + 1));
-    std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy)
-}
-
-/// One of egui's triangles at `scale` pixels a point, cut by `clip`.
-fn triangle(c: &mut Canvas, v: [&egui::epaint::Vertex; 3], scale: f32, t: &Tex, clip: RECT) {
-    let mut p = v.map(|v| (f64::from(v.pos.x * scale), f64::from(v.pos.y * scale)));
-    let mut v = v;
-    let mut area = edge(p[0], p[1], p[2]);
-    if area == 0.0 || !area.is_finite() {
-        return;
-    }
-    if area < 0.0 {
-        p.swap(1, 2);
-        v.swap(1, 2);
-        area = -area;
-    }
-    let low = |k: fn(&(f64, f64)) -> f64| p.iter().map(k).fold(f64::MAX, f64::min);
-    let high = |k: fn(&(f64, f64)) -> f64| p.iter().map(k).fold(f64::MIN, f64::max);
-    let x0 = (low(|q| q.0).floor() as i64).max(i64::from(clip.left));
-    let x1 = (high(|q| q.0).ceil() as i64).min(i64::from(clip.right));
-    let y0 = (low(|q| q.1).floor() as i64).max(i64::from(clip.top));
-    let y1 = (high(|q| q.1).ceil() as i64).min(i64::from(clip.bottom));
-    let colours = v.map(|v| v.color.to_array().map(f32::from));
-    for y in y0..y1 {
-        let py = y as f64 + 0.5;
-        for x in x0..x1 {
-            let q = (x as f64 + 0.5, py);
-            let (w0, w1, w2) = (edge(p[1], p[2], q), edge(p[2], p[0], q), edge(p[0], p[1], q));
-            if !(inside(w0, p[1], p[2]) && inside(w1, p[2], p[0]) && inside(w2, p[0], p[1])) {
-                continue;
-            }
-            let l = [(w0 / area) as f32, (w1 / area) as f32, (w2 / area) as f32];
-            let u = l[0] * v[0].uv.x + l[1] * v[1].uv.x + l[2] * v[2].uv.x;
-            let w = l[0] * v[0].uv.y + l[1] * v[1].uv.y + l[2] * v[2].uv.y;
-            let texel = sample(t, u, w);
-            let src: [f32; 4] = std::array::from_fn(|k| (l[0] * colours[0][k] + l[1] * colours[1][k] + l[2] * colours[2][k]) * texel[k] / 255.0);
-            let keep = 1.0 - src[3] / 255.0;
-            let dst = &mut c.px[(y as u32 * c.w + x as u32) as usize];
-            for k in 0..3 {
-                dst[k] = (src[k] + f32::from(dst[k]) * keep).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-}
-
-/// `f` drawn over `c` with the textures `t`, as `draw.rs` records it.
-pub(super) fn rasteriza(c: &mut Canvas, f: &Frame, t: &Texturas) {
-    for part in &f.primitives {
-        let egui::epaint::Primitive::Mesh(mesh) = &part.primitive else { continue };
-        let Some(clip) = super::draw::clip(part.clip_rect, f.scale, (c.w, c.h)) else { continue };
-        let Some(tex) = t.0.get(&mesh.texture_id) else { continue };
-        for tri in mesh.indices.chunks_exact(3) {
-            let (Some(a), Some(b), Some(d)) =
-                (mesh.vertices.get(tri[0] as usize), mesh.vertices.get(tri[1] as usize), mesh.vertices.get(tri[2] as usize))
-            else {
-                continue;
-            };
-            triangle(c, [a, b, d], f.scale, tex, clip);
-        }
-    }
-}
-
-/// A look and its textures, drawing frame after frame; each shown twice,
-/// a second apart, so that its transition is done.
-pub(super) struct Pintor {
-    look: Look,
-    tex: Texturas,
-    time: f64,
-}
-
-impl Pintor {
-    pub(super) fn new(art: &Art) -> Option<Pintor> {
-        Some(Pintor { look: Look::new(art)?, tex: Texturas::de_arte(art), time: 0.0 })
-    }
-
-    /// `shown` on a picture `size` pixels: the frame (with its layout).
-    pub(super) fn frame(&mut self, shown: &Shown, size: (u32, u32)) -> Frame {
-        self.time += 10.0;
-        let first = self.look.frame(shown, size, self.time);
-        self.tex.aplica(&first);
-        let second = self.look.frame(shown, size, self.time + 1.0);
-        self.tex.aplica(&second);
-        second
-    }
-
-    /// `shown` drawn over the scene `scene`.
-    pub(super) fn quadro(&mut self, shown: &Shown, size: (u32, u32), scene: Cena) -> (Frame, Canvas) {
-        let frame = self.frame(shown, size);
-        let mut canvas = cena(scene, size.0, size.1);
-        rasteriza(&mut canvas, &frame, &self.tex);
-        (frame, canvas)
-    }
-}
 
 /// How a screen is driven (§7.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,7 +104,7 @@ pub(super) fn tela_f10(modo: Modo) -> Screen {
         Line { badges: vec![Pic::SeloLigado], ..linha("Carro indestrutível", "ligado") },
         Line { badges: vec![Pic::SeloIndisponivel, Pic::RiscoExtremo], ..linha("Consertar o veículo", "fazer") },
         Line { about: "Escolhe o modelo que o próximo aperto gera.".into(), steps: true, ..linha("Veículo", "banshee") },
-        Line { at_last: true, steps: true, ..linha("Gatilhos adaptativos do DualSense (força)", "100 %") },
+        Line { at_last: true, steps: true, ladder: Some(Ladder { steps: 4, at: Some(3), outlined: false }), ..linha("Gatilhos adaptativos do DualSense (força)", "100 %") },
         Line { lead: Some(Pic::CtlDualsense), badges: vec![Pic::CtlBluetooth, Pic::Bat75], ..linha("DualSense", "72 %") },
         linha("Trocar o carro", "rhino"),
     ];
@@ -693,6 +404,7 @@ fn sem_sobreposicao(rel: &mut Relatorio, caso: &str, rows: &[RowRects], panel: R
     for r in rows.iter().filter(|r| !r.header) {
         let mut parts: Vec<(&str, Rect)> = vec![("label", r.label)];
         parts.extend(r.value.map(|v| ("value", v)));
+        parts.extend(r.ladder.iter().filter_map(|d| Some(("steps", d.steps.first()?.union(*d.steps.last()?)))));
         parts.extend(r.badges.iter().map(|(b, _)| ("badge", *b)));
         parts.extend(r.lead.map(|(b, _)| ("lead", b)));
         parts.extend(r.left.map(|v| ("left", v)));
@@ -942,6 +654,269 @@ fn f10_e_mini_rapido() {
     rel.termina(out.as_deref());
 }
 
+/// The notice of an achievement (20/12): with its picture and with ours, at
+/// 1080p and 4K, over both scenes, in Portuguese and English, with long
+/// words, and over the small window. The picture is there (its own colours in
+/// its place), nothing is cut, and the next notice's takes its place in the
+/// same texture. A picture of the player's own copy may be named for a local
+/// proof (`LARP_NOTICE_ART`: a folder with `<id>.png`; `LARP_NOTICE_ID`); it
+/// is never kept in the repository.
+#[test]
+fn aviso_de_conquista_com_e_sem_arte() {
+    use super::{Badge, Toast};
+    use super::notice_art::{self, Had};
+    let art = Art::read(super::look::tests::kit().as_deref());
+    let Some(mut p) = Pintor::new(&art) else {
+        eprintln!("render check: no type to write with: skipped");
+        return;
+    };
+    let out = saida();
+    let out = out.as_deref();
+    let mut rel = Relatorio::default();
+    let dir = notice_art::tests::folder("desenho");
+    let id = std::env::var("LARP_NOTICE_ID").unwrap_or_else(|_| "3".into());
+    let own = std::env::var_os("LARP_NOTICE_ART").map_or_else(|| dir.clone(), PathBuf::from);
+    notice_art::tests::made_up(&dir.join("3.png"), 1920, 1080);
+    notice_art::tests::made_up(&dir.join("favela.menu-do-motor.png"), 250, 250);
+    let wait = std::time::Duration::from_secs(60);
+    let (with, had) = notice_art::ready(Some(own), &id, wait);
+    assert_eq!(had, Had::Own, "{id}");
+    let (square, had) = notice_art::ready(Some(dir.clone()), "favela.menu-do-motor", wait);
+    assert_eq!(had, Had::Own);
+    let (without, had) = notice_art::ready(Some(dir.clone()), "999", wait);
+    assert_eq!(had, Had::Missing);
+    let _ = std::fs::remove_dir_all(&dir);
+    let toast = |says: &str, title: &str, about: &str, art: &notice_art::Art, own: bool| Toast {
+        says: says.into(),
+        title: title.into(),
+        about: about.into(),
+        art: art.clone(),
+        own,
+        clock: super::slide::Clock::of(false),
+        badge: None,
+    };
+    let (pt, en) = ("Conquista desbloqueada  \u{b7}  20 pontos", "Achievement unlocked  \u{b7}  20 points");
+    let long = "Um nome de conquista muito comprido, desses que não cabem numa linha só do aviso de jeito nenhum";
+    let cases = [
+        ("pt-com-arte", toast(pt, "Conquista de teste", "Fez o que a conquista pedia.", &with, true)),
+        ("en-com-arte", toast(en, "Test achievement", "Did what the achievement asked for.", &with, true)),
+        ("pt-sem-arte", toast(pt, "Conquista de teste", "Fez o que a conquista pedia.", &without, false)),
+        ("en-sem-arte", toast(en, "Test achievement", "Did what the achievement asked for.", &without, false)),
+        ("pt-favela", toast("Conquista desbloqueada", "Por dentro do motor", "Abriu o menu do motor (F10).", &square, true)),
+        ("pt-longo", toast(pt, long, &format!("{long}. {long}."), &without, false)),
+        ("pt-so-nome", toast("Conquista desbloqueada", "Conquista #13", "", &without, false)),
+    ];
+    for size in [(1920u32, 1080u32), (3840, 2160)] {
+        for scene in [Cena::Clara, Cena::Escura] {
+            for (name, toast) in &cases {
+                let caso = format!("aviso-{}x{}-{}-{name}", size.0, size.1, scene.name());
+                let (frame, canvas) = p.quadro(&Shown::Toast(toast.clone()), size, scene);
+                let mut all = Rect::NOTHING;
+                let mut pictures = Vec::new();
+                for part in &frame.notice.as_ref().unwrap().primitives {
+                    let egui::epaint::Primitive::Mesh(mesh) = &part.primitive else { continue };
+                    let Some(tex) = p.tex.0.get(&mesh.texture_id) else {
+                        rel.mede(&caso, "textura no quadro", "sim", "nao", false);
+                        continue;
+                    };
+                    let mut of = Rect::NOTHING;
+                    mesh.vertices.iter().for_each(|v| of.extend_with(v.pos));
+                    all = all.union(of);
+                    if (tex.w, tex.h) == notice_art::SHEET {
+                        pictures.push(of);
+                    }
+                }
+                let points = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+                let right = all.min.x > 960.0 && all.max.x < 1896.0 && all.max.y < 400.0;
+                rel.mede(&caso, "na lateral direita, na parte de cima", "sim", format!("{all:?}"), right);
+                rel.mede(&caso, "aviso inteiro na tela", "sim", format!("{all:?}"), points.contains_rect(all));
+                rel.mede(&caso, "uma imagem no aviso", 1, pictures.len(), pictures.len() == 1);
+                let Some(at) = pictures.first().copied() else { continue };
+                // The picture's own pixels, not the panel's nor the scene's:
+                // a point in from its left edge (the cup is elsewhere).
+                let sheet = toast.art.rgba();
+                let k = size.1 / 1080;
+                let (w, h) = (128 * k, 72 * k);
+                let level = if k == 2 { (0, 216) } else { (256, 216) };
+                let (left, top) = ((at.center().x - 64.0) * frame.scale, (at.center().y - 36.0) * frame.scale);
+                let mut worst = 0.0f32;
+                for (fx, fy) in [(0.12f32, 0.5f32), (0.2, 0.2), (0.2, 0.8), (0.75, 0.15), (0.12, 0.35)] {
+                    let (mut a, mut b) = ([0.0f32; 3], [0.0f32; 3]);
+                    for dy in -2i64..=2 {
+                        for dx in -2i64..=2 {
+                            let (x, y) = ((fx * w as f32) as i64 + dx, (fy * h as f32) as i64 + dy);
+                            let drawn = canvas.at(left.round() as i64 + x, top.round() as i64 + y);
+                            let from = (((level.1 as i64 + y) * i64::from(notice_art::SHEET.0) + level.0 as i64 + x) * 4) as usize;
+                            for c in 0..3 {
+                                a[c] += f32::from(drawn[c]) / 25.0;
+                                b[c] += f32::from(sheet[from + c]) / 25.0;
+                            }
+                        }
+                    }
+                    worst = (0..3).map(|c| (a[c] - b[c]).abs()).fold(worst, f32::max);
+                }
+                rel.mede(&caso, "a imagem desenhada e a da conquista", "<=24", format!("{worst:.1}"), worst <= 24.0);
+                guarda(out, &format!("{caso}.png"), &canvas);
+                guarda(out, &format!("{caso}-recorte.png"), &canvas.zoom(px(all.expand(24.0), frame.scale), 1));
+            }
+        }
+    }
+    // What is no achievement: the small pill with its badge, whole and
+    // without a picture, smaller than an achievement's.
+    for size in [(1920u32, 1080u32), (3840, 2160)] {
+        for scene in [Cena::Clara, Cena::Escura] {
+            for (name, says, title, badge) in [
+                ("pt-bandeira", "Anotado no log", "Momento 3 marcado", Badge::Flag),
+                ("pt-bateria", "Bateria do controle", "Controle 1: bateria 25 %", Badge::Battery),
+            ] {
+                let caso = format!("aviso-{}x{}-{}-{name}", size.0, size.1, scene.name());
+                let (frame, canvas) = p.quadro(&Shown::Toast(Toast::other(says.into(), title.into(), badge)), size, scene);
+                let (mut all, mut pictures) = (Rect::NOTHING, 0);
+                for part in &frame.notice.as_ref().unwrap().primitives {
+                    let egui::epaint::Primitive::Mesh(mesh) = &part.primitive else { continue };
+                    mesh.vertices.iter().for_each(|v| all.extend_with(v.pos));
+                    pictures += usize::from(p.tex.0.get(&mesh.texture_id).is_some_and(|t| (t.w, t.h) == notice_art::SHEET));
+                }
+                let points = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+                let fits = all.is_positive() && points.contains_rect(all) && all.height() < 96.0;
+                rel.mede(&caso, "aviso inteiro, menor que o de conquista", "sim", format!("{all:?}"), fits);
+                rel.mede(&caso, "sem imagem de conquista", 0, pictures, pictures == 0);
+                guarda(out, &format!("{caso}.png"), &canvas);
+                guarda(out, &format!("{caso}-recorte.png"), &canvas.zoom(px(all.expand(24.0), frame.scale), 1));
+            }
+        }
+    }
+    // Every notice's picture went into one texture.
+    let sheets = p.tex.0.values().filter(|t| (t.w, t.h) == notice_art::SHEET).count();
+    rel.mede("aviso", "texturas da imagem do aviso", 1, sheets, sheets == 1);
+    // With the small window, each at its size.
+    let small = Shown::Compact(mini(Modo::Controle, 1.5, 0.76, Place::Side));
+    let frame = p.look.frame_over(&small, Some(&cases[0].1), (1920, 1080), p.time + 5.0);
+    p.tex.aplica(&frame);
+    let mut canvas = cena(Cena::Escura, 1920, 1080);
+    rasteriza(&mut canvas, &frame, &p.tex);
+    guarda(out, "aviso-1920x1080-sobre-a-janelinha.png", &canvas);
+    rel.termina(out);
+}
+
+/// The notice's coming and going (20/12), a sheet of moments at 1080p and 4K
+/// over both scenes: it enters from past the right edge, is in its place when
+/// the time says, is lit once and leaves by the same edge; the rest of the
+/// picture is the scene's, to the pixel, in every moment (no trail). The
+/// small one goes the same way, and at rest it is clear of F9's panel and of
+/// the small window.
+#[test]
+fn aviso_entra_e_sai_pela_lateral_direita() {
+    use super::notice_art;
+    use super::retrato::rasteriza_em;
+    use super::slide::{self, COMES, GOES, Pose};
+    use super::{Badge, Toast};
+    let art = Art::read(super::look::tests::kit().as_deref());
+    let Some(mut p) = Pintor::new(&art) else {
+        eprintln!("render check: no type to write with: skipped");
+        return;
+    };
+    let out = saida();
+    let out = out.as_deref();
+    let mut rel = Relatorio::default();
+    let dir = notice_art::tests::folder("deslize");
+    notice_art::tests::made_up(&dir.join("3.png"), 1920, 1080);
+    let (own, _) = notice_art::ready(Some(dir.clone()), "3", std::time::Duration::from_secs(60));
+    let _ = std::fs::remove_dir_all(&dir);
+    let big = Toast {
+        says: "Conquista desbloqueada  \u{b7}  20 pontos".into(),
+        title: "Conquista de teste".into(),
+        about: "Fez o que a conquista pedia.".into(),
+        art: own,
+        own: true,
+        clock: slide::Clock::of(false),
+        badge: None,
+    };
+    let small = Toast::other("Anotado no log".into(), "Momento 3 marcado".into(), Badge::Flag);
+    // (Milliseconds after it came; or, below zero, after it began to go.)
+    let moments = [0i32, 50, 100, 200, 350, 600, 750, 850, 950, 1300, 4000, -100, -200, -300, -360, -400];
+    let pose_at = |ms: i32| {
+        if ms >= 0 { slide::pose(ms as f32 / 1000.0, None, false, false) } else { slide::pose(5.6, Some(-ms as f32 / 1000.0), false, false) }
+    };
+    assert_eq!((COMES.as_millis(), GOES.as_millis()), (600, 400), "the moments above are of these times");
+    for size in [(1920u32, 1080u32), (3840, 2160)] {
+        let k = size.1 / 1080;
+        for scene in [Cena::Clara, Cena::Escura] {
+            let empty = cena(scene, size.0, size.1);
+            for (name, toast) in [("conquista", &big), ("bandeira", &small)] {
+                let caso = format!("deslize-{}x{}-{}-{name}", size.0, size.1, scene.name());
+                let frame = p.frame(&Shown::Toast(toast.clone()), size);
+                let card = frame.notice.as_ref().unwrap().card;
+                // The part of the picture on the sheet: the side, the same at both sizes.
+                let part = (i64::from(1240 * k), i64::from(90 * k), i64::from(size.0), i64::from(250 * k));
+                let (tw, th) = ((part.2 - part.0) as u32, (part.3 - part.1) as u32);
+                let (cols, gap) = (4u32, 6 * k);
+                let rows = (moments.len() as u32).div_ceil(cols);
+                let mut sheet = Canvas { w: cols * (tw + gap) - gap, h: rows * (th + gap) - gap, px: Vec::new() };
+                sheet.px = vec![[200, 40, 200]; (sheet.w * sheet.h) as usize];
+                let mut lefts = Vec::new();
+                for (i, &ms) in moments.iter().enumerate() {
+                    let pose = pose_at(ms);
+                    let mut canvas = empty.clone();
+                    rasteriza_em(&mut canvas, &frame, &p.tex, pose, None);
+                    // What changed of the scene: nothing but the card where it is now.
+                    let (mut left, mut stray) = (i64::from(size.0), 0u32);
+                    let at = pose.map(|pose| card.rect.translate(card.at(card.rest(None, None), pose).by).expand(2.0 * k as f32));
+                    for (n, (a, b)) in canvas.px.iter().zip(&empty.px).enumerate() {
+                        if a != b {
+                            let (x, y) = (n as u32 % size.0, n as u32 / size.0);
+                            left = left.min(i64::from(x));
+                            stray += u32::from(!at.is_some_and(|r| r.contains(egui::pos2(x as f32, y as f32))));
+                        }
+                    }
+                    rel.mede(&format!("{caso} {ms} ms"), "fora do cartao, so a cena", 0, stray, stray == 0);
+                    lefts.push(left);
+                    let tile = canvas.zoom(part, 1);
+                    let (ox, oy) = ((i as u32 % cols) * (tw + gap), (i as u32 / cols) * (th + gap));
+                    for y in 0..th {
+                        let to = ((oy + y) * sheet.w + ox) as usize;
+                        sheet.px[to..to + tw as usize].copy_from_slice(&tile.px[(y * tw) as usize..((y + 1) * tw) as usize]);
+                    }
+                }
+                let width = i64::from(size.0);
+                let place = lefts[5];
+                rel.mede(&caso, "antes de entrar, nada na tela", width, lefts[0], lefts[0] == width);
+                rel.mede(&caso, "entra da direita, sempre para dentro", "sim", format!("{:?}", &lefts[..6]), lefts[..6].windows(2).all(|w| w[1] < w[0]));
+                rel.mede(&caso, "parado depois de entrar", place, format!("{:?}", &lefts[5..11]), lefts[5..11].iter().all(|l| *l == place));
+                rel.mede(&caso, "sai pela direita, sempre para fora", "sim", format!("{:?}", &lefts[10..]), lefts[10..].windows(2).all(|w| w[1] > w[0]) && lefts[15] == width);
+                guarda(out, &format!("{caso}.png"), &sheet);
+            }
+        }
+        // Whole pictures, in its place: alone with F9's panel in that corner
+        // (the dark box stands for it), and with the small window.
+        let s = k as f32;
+        let f9 = Rect::from_min_size(egui::pos2(size.0 as f32 - 436.0 * s, 16.0 * s), Vec2::new(420.0, 300.0) * s);
+        let window = Shown::Compact(mini(Modo::Controle, 1.0, 0.76, Place::Side));
+        for (name, shown, over, panel) in
+            [("com-f9", Shown::Toast(big.clone()), None, Some(f9)), ("com-janela", window, Some(&big), None)]
+        {
+            let caso = format!("deslize-{}x{}-{name}", size.0, size.1);
+            p.time += 10.0;
+            let frame = p.look.frame_over(&shown, over, size, p.time);
+            p.tex.aplica(&frame);
+            let n = frame.notice.as_ref().unwrap();
+            let at = Rect::from_min_size(n.card.rest(panel, None), n.card.rect.size());
+            let covers = [panel, n.card.window].into_iter().flatten().any(|t| t.intersects(at));
+            rel.mede(&caso, "nao cobre", false, covers, !covers);
+            let mut canvas = cena(Cena::Escura, size.0, size.1);
+            rasteriza_em(&mut canvas, &frame, &p.tex, Some(Pose::REST), panel);
+            if let Some(r) = panel {
+                for y in r.min.y as u32..r.max.y as u32 {
+                    let row = (y * size.0) as usize;
+                    canvas.px[row + r.min.x as usize..row + r.max.x as usize].fill([40, 44, 60]);
+                }
+            }
+            guarda(out, &format!("{caso}.png"), &canvas);
+        }
+    }
+    rel.termina(out);
+}
+
 /// §7.1, the whole matrix: {1080p, 4K} × {light, dark} × {pad, keyboard,
 /// pointer over, pointer pressed} × {F10, small window}; the size and the
 /// opacity at 1080p in both scenes; the opacity's glass over black and
@@ -1170,4 +1145,69 @@ fn lists(rel: &mut Relatorio, p: &mut Pintor, out: Option<&Path>, size: (u32, u3
     let d = layout_mini(&frame).dropdown.clone().expect("the list");
     let ok = (d.panel.width() - 336.0).abs() < 0.01 && (d.panel.height() - 336.0).abs() < 0.01 && d.items.iter().all(|(_, r)| (r.height() - 32.0).abs() < 0.01);
     rel.mede(&caso, "lista 336x336, itens de 32", "336x336/32", format!("{:.1}x{:.1}", d.panel.width(), d.panel.height()), ok);
+}
+
+/// FAVELA (20/12, the graphics preset): the Imagem tab as the engine's F10 builds it: the preset's
+/// row first (the five steps drawn under "High com ray tracing", and what waits for the next
+/// opening), the host's rays, "my Personalizado", then options (one the engine holds, one on a
+/// scale). At 1080p and 4K, with the preset chosen and with another row chosen, with a step, with
+/// Personalizado (no step full) and with "Abaixo de Low"; each checked for overlaps and for
+/// anything cut. Pictures go to `LARP_F10_RENDER_DIR`.
+#[test]
+#[ignore = "F10 render check: imagens e medidas; roda pela fila"]
+fn f10_predefinicao() {
+    use super::Ladder;
+    let Some((art, _kit)) = arte() else { return };
+    let Some(mut p) = Pintor::new(&art) else {
+        eprintln!("render check: no type to write with: skipped");
+        return;
+    };
+    let out = saida();
+    let out = out.as_deref();
+    let mut rel = Relatorio::default();
+    let scale = |steps: usize, at: Option<usize>| Some(Ladder { steps, at, outlined: false });
+    let preset = |value: &str, at: Option<usize>, status: &str| Line {
+        steps: true,
+        about: "Cinco degraus só de qualidade, com o ray tracing ao lado. Não mexe em console, resolução, upscaler, geração de quadros, Reflex, HDR, limite, controles nem voz. Mexer em uma opção vira Personalizado.".into(),
+        status: status.into(),
+        seal: "na hora, refaz a imagem".into(),
+        ladder: scale(5, at),
+        tone: Tone::Later,
+        ..linha("Predefinição gráfica", value)
+    };
+    for size in [(1920u32, 1080u32), (3840, 2160)] {
+        for (name, value, at, status, on_row) in [
+            ("high-chosen", "High com ray tracing", Some(2), "Só vale na próxima abertura do jogo: Ray tracing.  Iluminação global roda em High nesta versão.", 0usize),
+            ("maximo", "Máximo sem ray tracing", Some(4), "Só vale na próxima abertura do jogo: Ray tracing, Volumetria (+2).  Iluminação global roda em High nesta versão.  Sombra RT de lâmpada roda em Low nesta versão.", 0),
+            ("custom", "Personalizado", None, "", 0),
+            ("below", "Abaixo de Low", None, "", 0),
+            ("high-other-row", "High com ray tracing", Some(2), "", 3),
+        ] {
+            let mut screen = tela_f10(Modo::Controle);
+            screen.tab = 8;
+            screen.lines = vec![
+                preset(value, at, status),
+                Line { steps: true, tone: Tone::Later, seal: "ao reiniciar o jogo".into(), about: "Liga os raios nos RT Cores da placa.".into(), ..linha("Ray tracing (RT Cores)", if value.contains("sem") { "desligado" } else { "ligado" }) },
+                Line { about: "As opções de qualidade como estavam antes de escolher um degrau, guardadas em meu-personalizado.ini (o lançador lê o mesmo arquivo). A, ← ou → volta a elas.".into(), ..linha("Meu Personalizado", if name == "custom" { "em uso" } else { "voltar a ele" }) },
+                Line { steps: true, ladder: scale(4, Some(3)), status: "Roda em High nesta versão.".into(), about: "Luz que rebate pelo cenário.".into(), ..linha("Iluminação global", "ultra") },
+                Line { steps: true, ladder: scale(4, Some(2)), ..linha("Qualidade das sombras direcionais", "high") },
+                Line { steps: true, ladder: scale(4, Some(1)), ..linha("Qualidade dos reflexos", "medium") },
+                Line { steps: true, ..linha("Alfa de transmissão", "alto") },
+            ];
+            screen.at = on_row;
+            let caso = format!("f10-predefinicao-{}x{}-{name}", size.0, size.1);
+            let (frame, canvas) = p.quadro(&Shown::Menu(screen), size, Cena::Escura);
+            let l = layout(&frame).clone();
+            guarda(out, &format!("{caso}.png"), &canvas);
+            sem_sobreposicao(&mut rel, &caso, &l.rows, l.panel);
+            let first = l.rows.iter().find(|r| r.at == 0).expect("the preset's row");
+            let d = first.ladder.as_ref().expect("the steps");
+            rel.mede(&caso, "cinco degraus na primeira linha", 5, d.steps.len(), d.steps.len() == 5);
+            let full = d.full.len();
+            let want = at.map_or(0, |a| a + 1);
+            rel.mede(&caso, "degraus cheios", want, full, full == want);
+            guarda_zoom(out, &format!("zoom-{caso}-primeira-linha.png"), &canvas, first.row, frame.scale);
+        }
+    }
+    rel.termina(out);
 }

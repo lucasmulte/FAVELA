@@ -30,6 +30,77 @@ pub struct StaticSampler {
     pub max_lod: f32,
 }
 
+//~ ray tracing
+/// The reduction of a `D3D12_FILTER`: one field of two bits (7 and 8), not two flags. 0 plain,
+/// `0x80` comparison, `0x100` minimum, `0x180` maximum.
+const REDUCTION: u32 = 0x180;
+const COMPARISON: u32 = 0x80;
+
+/// `filter` for the sampler of an instruction that compares. `replace` (`LARP_COMPARE_REDUCTION`):
+/// the comparison takes the place of the sampler's own reduction, as the console's instruction
+/// has it. Without it the bit is only added, which is the same for a plain sampler, but makes a
+/// minimum sampler a maximum one and leaves a maximum one as it was: neither compares.
+///
+/// Found and first fixed by VGLALALA (vodka-rdna `bee70e6`, skuza-oss/vodka PR #4573) and
+/// larp-more-better v0.6.3, GPL-3.0-or-later; written anew here.
+fn comparing(filter: u32, replace: bool) -> u32 {
+    if replace { filter & !REDUCTION | COMPARISON } else { filter | COMPARISON }
+}
+
+/// Whether [`comparing`] with and without `replace` differ for the sampler of these words.
+pub(super) fn comparison_replaces(words: [u32; 4]) -> bool {
+    let filter = StaticSampler::from_words(words).filter;
+    comparing(filter, true) != comparing(filter, false)
+}
+
+impl StaticSampler {
+    /// The static sampler of the words `w` for instructions that compare (`compares`) or not:
+    /// the one place where an immediate sampler becomes a comparison sampler.
+    pub fn immediate(w: [u32; 4], compares: bool) -> Self {
+        let mut s = Self::from_words(w);
+        if compares {
+            s.filter = comparing(s.filter, super::by_hash::compare_reduction());
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::by_hash::with_compare_reduction;
+    use super::*;
+
+    /// Less or equal, linear everywhere or anisotropic, with reduction `r` (word 0, bits 29-30).
+    fn words(r: u32, aniso: bool) -> [u32; 4] {
+        let filters = if aniso { 3 << 20 | 3 << 22 } else { 1 << 20 | 1 << 22 };
+        [3 << 12 | r << 29, 0xFFF << 12, filters | 2 << 26, 0]
+    }
+
+    #[test]
+    fn a_comparison_takes_the_place_of_the_reduction() {
+        for (aniso, kept) in [(false, 0x15), (true, 0x55)] {
+            // (reduction in the words, the plain filter, the comparing one off and on)
+            for (r, plain, off, on) in
+                [(0, 0, 0x80, 0x80), (1, 0x100, 0x180, 0x80), (2, 0x180, 0x180, 0x80), (3, 0, 0x80, 0x80)]
+            {
+                let w = words(r, aniso);
+                for switch in [false, true] {
+                    let [samples, compares] =
+                        with_compare_reduction(switch, || [false, true].map(|c| StaticSampler::immediate(w, c)));
+                    assert_eq!(samples, StaticSampler::from_words(w), "what does not compare is left alone");
+                    assert_eq!(samples.filter, kept | plain);
+                    assert_eq!(compares.filter, kept | if switch { on } else { off }, "reduction {r}, {switch}");
+                    // and nothing else of the sampler moves
+                    assert_eq!(StaticSampler { filter: samples.filter, ..compares }, samples);
+                    assert_eq!(compares.comparison, 4);
+                }
+                assert_eq!(comparison_replaces(w), matches!(r, 1 | 2));
+            }
+        }
+    }
+}
+
+//~ end
 // The floats come from fixed-point fields: never NaN.
 impl Eq for StaticSampler {}
 

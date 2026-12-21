@@ -109,6 +109,12 @@ pub(crate) fn card_generation() -> Generation {
     })
 }
 
+/// Whether that adapter is NVIDIA's, read once.
+pub(crate) fn card_is_nvidia() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| first_card().is_some_and(|(vendor, _, _)| vendor == 0x10de))
+}
+
 /// Whether `LARP_DLSS_INT8` asks one of the INT8 package's modes (its
 /// super resolution modes are M's and L's; `crate::ngxfiles`).
 pub(crate) fn int8_asked() -> bool {

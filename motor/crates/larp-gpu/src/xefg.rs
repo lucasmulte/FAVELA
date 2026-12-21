@@ -895,6 +895,7 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
+    crate::overlay::perf::reported_shown(status.frames_presented);
     if status.frames_presented > 1 {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(target: "larp_gpu::host", shown = status.frames_presented, "XeSS-FG: generating");

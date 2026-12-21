@@ -116,6 +116,10 @@ pub(crate) fn kept() -> [u64; 4] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+    // FAVELA (19/12): without the screen effects the player leaves out (`crate::camera`).
+    if let Some(new) = crate::camera::without(bytes) {
+        return shader_hashed(stage, &new, blake3::hash(&new));
+    }
     shader_hashed(stage, bytes, blake3::hash(bytes))
 }
 
@@ -1434,6 +1438,24 @@ pub fn ending_begins() {
 /// (`make::phases_began`).
 pub(crate) fn phases_began() {
     make::phases_began();
+}
+
+/// FAVELA (20/12): held while the hold at the menu ends, or the title's render
+/// phases begin: one is seen whole by the other (`make::progress`,
+/// `crate::prep::phases_begin`).
+pub(crate) fn hold_end() -> std::sync::MutexGuard<'static, ()> {
+    make::hold_end()
+}
+
+/// What is queued or being made now.
+pub(crate) fn left_to_make() -> u64 {
+    make::left_to_make()
+}
+
+/// Whether the queue still holds the title back, at its menu or in its render
+/// phases, whoever has the input (`make::HOLD`).
+pub(crate) fn title_waits() -> bool {
+    make::holding_input() || crate::prep::in_phases()
 }
 
 /// The folder the pipelines and their lists are kept in, if any

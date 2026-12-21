@@ -3954,11 +3954,14 @@ impl State {
     /// Reconstruction (`crate::rr`; nothing with it off): the camera in the
     /// constants of the opaque reflections' temporal resolve (`sr_denoising`
     /// `CS_TemporalResolve2_Opaque_FrameStatistics`, `71883e40`), and the
-    /// hit distance the reflections' spatial filter reads
-    /// (`CS_SpatialFilter_Std`, `63381c32`). The hashes, the table offsets
+    /// texture the reflections' spatial filter reads at table 1 dword 56
+    /// (`CS_SpatialFilter_Std`, `63381c32`: the surface's depth, not a hit
+    /// distance, vodka issue 4000). With `LARP_RR_HIT_SOURCE` the distances
+    /// are copied into `list` instead, ahead of the dispatch that reads them
+    /// (`crate::rr::hit`). The hashes, the table offsets
     /// and the constants' layout are skuza-oss/vodka's (779af6e4, GPL-3.0;
     /// larpcity/larp PR #930 by wh1te-rgb, Swaizhd).
-    fn rr_dispatch_seen(&self, p: &HostPipeline) {
+    fn rr_dispatch_seen(&self, list: &HostList, p: &HostPipeline) {
         if !crate::rr::ready() {
             return;
         }
@@ -3968,7 +3971,16 @@ impl State {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("63381c3250b287fa"))
+        let source = crate::rr::hit::source();
+        if source != crate::rr::hit::Source::Surface {
+            if let Some((at, sized)) = p.stages.iter().find_map(|s| source.read_by(&s.shader.hash))
+                && let Some(resource) = self.rr_table_resource(1, at)
+            {
+                // (A size asked for and not there is no texture: nothing is copied.)
+                let sized = sized.map(|at| self.rr_table_resource(1, at).unwrap_or(0));
+                crate::rr::hit_read(list, resource, sized);
+            }
+        } else if p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("63381c3250b287fa"))
             && let Some(resource) = self.rr_table_resource(1, 56)
         {
             crate::rr::note_hit_distance(resource);
@@ -5687,7 +5699,7 @@ impl State {
             return;
         }
         if crate::rr::asked() {
-            self.rr_dispatch_seen(p);
+            self.rr_dispatch_seen(list, p);
         }
         // FAVELA (16/12, port of the Kelvaroq contributors' Arc exposure wait, item I3 of the
         // vendor profile): barriers ahead of the title's exposure sums and meter on Intel cards
@@ -5752,11 +5764,21 @@ impl State {
         let Some(role) = stage.shader.ambient() else { return };
         let Some(wanted) = crate::ambient::wanted(role) else { return };
         // (Asked first: the light of a frame, and the passes themselves.)
-        if crate::ambient::ready(role)
-            && let Some(views) = self.ambient_views(list, &stage.translated().used, role)
-            && crate::ambient::after(list, role, wanted, &views)
-        {
-            self.host_compute_lost();
+        if !crate::ambient::ready(role) {
+            crate::ambient::not_followed(
+                role,
+                if crate::ambient::ready(crate::ambient::Role::Radiance) {
+                    "no light is kept yet"
+                } else {
+                    "the passes are not made yet"
+                },
+            );
+        } else if let Some(views) = self.ambient_views(list, &stage.translated().used, role, wanted.0) {
+            if crate::ambient::after(list, role, wanted, &views) {
+                self.host_compute_lost();
+            }
+        } else {
+            crate::ambient::not_followed(role, "its views are not as looked for (see the warning above)");
         }
     }
 
@@ -5770,8 +5792,9 @@ impl State {
         list: &HostList,
         used: &[UsedResource],
         role: crate::ambient::Role,
+        form: crate::ambient::Form,
     ) -> Option<crate::ambient::Views> {
-        use crate::ambient::{DEPTH, FLOATS, LIGHT, LIGHT_PACKED, MISS, PACKED, RADIANCE, Role, SIDES, SIDES_PACKED, Views};
+        use crate::ambient::{DEPTH, DepthView, FLOATS, LIGHT, LIGHT_PACKED, MISS, PACKED, RADIANCE, Role, SIDES, SIDES_PACKED, STENCIL, Views};
         type Texture = std::sync::Arc<crate::resource::HostTexture>;
         let heap = match self.heaps[0] {
             0 => return None,
@@ -5841,7 +5864,21 @@ impl State {
         let size = [of.Width as u32, of.Height];
         let depth = match role {
             Role::Resolve => {
-                let Some((view, texture, desc)) = named(ResourceType::Srv, DEPTH) else {
+                // FAVELA (20/12): the place asked for (`LARP_AMBIENT_DEPTH`);
+                // the depth's own only where its view is one of the depth, as
+                // large as the light, else the old one, said.
+                let shown = |at| named(ResourceType::Srv, at).map(|(view, _, d)| (DepthView::of(&view, d.Format), [d.Width as u32, d.Height]));
+                let asked = crate::ambient::depth_place(form);
+                let place = if asked == DEPTH && !shown(DEPTH).is_some_and(|(v, of)| v.is_depth() && of == size) {
+                    once!(
+                        found = ?shown(DEPTH), ?size,
+                        "FAVELA ambient light: no view of the scene's depth at the place asked for (LARP_AMBIENT_DEPTH), the old one is read"
+                    );
+                    STENCIL
+                } else {
+                    asked
+                };
+                let Some((view, texture, desc)) = named(ResourceType::Srv, place) else {
                     once!(?role, "FAVELA ambient light: not after this program, the scene's depth is not where it is looked for");
                     return None;
                 };
@@ -5852,6 +5889,9 @@ impl State {
                     );
                     return None;
                 }
+                crate::ambient::depth_read(form, place, DepthView::of(&view, desc.Format), || {
+                    format!("at_464 {:?}, at_688 {:?}", shown(STENCIL), shown(DEPTH))
+                });
                 Some((view, texture, desc))
             }
             Role::Radiance | Role::Miss => None,
@@ -5891,6 +5931,13 @@ impl State {
             });
         }
         let device = &crate::host::host()?.device;
+        // FAVELA (20/12, LARP_SEMRT_BOUNCE, _SKY_TRACE): what the rays' miss
+        // read of each ray; without it the passes do as they did.
+        let rays = if role == Role::Miss && crate::ambient::follows_rays(form) {
+            self.ambient_rays(list, used, host, heap_key, size)
+        } else {
+            None
+        };
         let mut write = |texture: &Texture, format: DXGI_FORMAT| {
             let index = self.single(heap_key, host)?;
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -5934,7 +5981,81 @@ impl State {
             };
             tracing::info!(width = size[0], height = size[1], format = of.Format.0, queue = if list.is_compute() { "compute" } else { "graphics" }, "FAVELA ambient light: {what}");
         });
-        Some(Views { image, depth, size, sides })
+        Some(Views { image, depth, size, sides, rays })
+    }
+
+    /// The views of what the rays' miss read of its rays
+    /// ([`crate::ambient::Rays`]), said the first time, found or not.
+    fn ambient_rays(
+        &mut self,
+        list: &HostList,
+        used: &[UsedResource],
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        size: [u32; 2],
+    ) -> Option<crate::ambient::Rays> {
+        use crate::ambient::{RAY, RAY_FAR, RAY_ROWS, Rays, ray_formats};
+        let shown = |(slot, offset): (u8, u32)| -> Option<View> {
+            used.iter().find(|u| {
+                u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            crate::descriptor::view(table + u64::from(offset) * 4)
+        };
+        let texture = |at| {
+            let view = shown(at)?;
+            let found = crate::descriptor::host::texture_use(&view)?;
+            let texture = found.side.copy.filter(|_| found.side.twin.is_none())?;
+            // SAFETY: a live texture.
+            let desc = unsafe { texture.texture.GetDesc() };
+            Some((texture, desc))
+        };
+        let (ray, far, rows) = (texture(RAY), texture(RAY_FAR), shown(RAY_ROWS));
+        let kind = |t: &Option<(std::sync::Arc<crate::resource::HostTexture>, D3D12_RESOURCE_DESC)>| {
+            t.as_ref().map(|(_, d)| (d.Format.0, d.Width as u32, d.Height, d.DepthOrArraySize, d.SampleDesc.Count))
+        };
+        let found = (kind(&ray), kind(&far));
+        let plain = |d: &D3D12_RESOURCE_DESC| {
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && [d.Width as u32, d.Height] == size
+                && (d.DepthOrArraySize, d.SampleDesc.Count) == (1, 1)
+        };
+        let all = (|| {
+            let ((ray, r), (far, f), rows) = (ray?, far?, rows.filter(View::is_buffer)?);
+            let (as_ray, floats, as_far) = ray_formats(r.Format.0, f.Format.0).filter(|_| plain(&r) && plain(&f))?;
+            let device = &crate::host::host()?.device;
+            let mut read = |texture: &std::sync::Arc<crate::resource::HostTexture>, format: DXGI_FORMAT| {
+                let index = self.single(heap_key, host)?;
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                    },
+                };
+                // SAFETY: a live texture the title's program read as this one
+                // does, which the list keeps, and a slot of the list's own.
+                unsafe { device.CreateShaderResourceView(&texture.texture, Some(&desc), host.cpu(index)) };
+                crate::shows::wrote(host.cpu(index), Some(&texture.texture), "as a view of the ambient light's passes");
+                host.set_shift(index, 0);
+                list.keep(&texture.texture);
+                Some(host.gpu_handle(index))
+            };
+            let (ray, far) = (read(&ray, as_ray)?, read(&far, as_far)?);
+            let index = self.single(heap_key, host)?;
+            let resource = host.make_held(index, &rows)?;
+            list.keep(&resource);
+            Some(Rays { ray, floats, far, rows: host.gpu_handle(index), shift: host.shift_of(index) })
+        })();
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| match &all {
+            Some(rays) => tracing::info!(ray_and_far = ?found, shift = rays.shift, "FAVELA ambient light: the missed rays are followed (LARP_SEMRT_SKY_TRACE)"),
+            None => tracing::warn!(ray_and_far = ?found, ?size, "FAVELA ambient light: what the missed rays' program reads is not as looked for, their sky is bounded as before"),
+        });
+        all
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -8334,6 +8455,10 @@ impl State {
         // FAVELA: or the title's cinema bars looked for (`crate::bars`).
         if crate::hudless::wanted() || crate::bars::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
+            // DLSS 5 left the list in a state of its own.
+            if crate::nr::on_final_frame() && crate::nr_final::took_list() {
+                self.after_foreign(list);
+            }
         }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
@@ -8606,19 +8731,7 @@ impl State {
             });
             return NONE;
         }
-        let t = stage.translated();
-        let extent = |offset: u32| -> Option<(u64, u64)> {
-            let u = t.used.iter().find(|u| u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset)?;
-            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
-                return None;
-            };
-            match crate::descriptor::view(table + u64::from(offset) * 4)? {
-                View::Shader(r, _) | View::Unordered(r, ..) => crate::resource::host_copy(r as This)
-                    .map(|t| (u64::from(t.shape()[0]), u64::from(t.shape()[1]))),
-                _ => None,
-            }
-        };
-        match (extent(104), extent(128)) {
+        match (self.table_extent(p, 104), self.table_extent(p, 128)) {
             (Some(traced), Some(written)) if traced.0 == written.0 && written.0 > 0 && written.1 > 0 => {
                 let split = water_needs_split(written);
                 static SAID: std::sync::Once = std::sync::Once::new();
@@ -8644,6 +8757,61 @@ impl State {
                 WaterBack { back: 64, split }
             }
             _ => NONE,
+        }
+    }
+
+    /// The width and height of the texture a compute program reads or writes by table 1 at
+    /// `offset` (dwords), where it uses one there.
+    fn table_extent(&self, p: &HostPipeline, offset: u32) -> Option<(u64, u64)> {
+        let t = p.stages.first()?.translated();
+        let u = t.used.iter().find(|u| u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset)?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+            return None;
+        };
+        match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Shader(r, _) | View::Unordered(r, ..) => crate::resource::host_copy(r as This)
+                .map(|t| (u64::from(t.shape()[0]), u64::from(t.shape()[1]))),
+            _ => None,
+        }
+    }
+
+    /// FAVELA (2026-12-20): the opaque reflections' two spatial filters at full resolution (global
+    /// illumination ultra), with `LARP_GI_ULTRA_TILES`. The tiling pass counts their tiles twice in
+    /// one buffer (2cc4c197, table 1 + 80): one group a tile at +0 and +32, four a tile at +64 and
+    /// +96. The programs take four groups a tile where the trace is as wide as the screen, and the
+    /// title dispatches them from the first pair at both sizes, so that only the first quarter of
+    /// the listed tiles is filtered. Where the traced colour (table 1 + 64) is as wide as what is
+    /// written (table 1 + 72): the bytes on to the other record (64), where it lies in the buffer
+    /// executed, and whether the grid needs the dispatch in parts.
+    fn sr_filter_record_on(&self, p: &HostPipeline, arguments: u64, span: (u64, u64)) -> (u64, bool) {
+        const FILTERS: [&str; 2] = ["63381c3250b287fa", "ff6fdf23ce0b9048"];
+        if !larp_shader::emit::gi_ultra_tiles().record {
+            return (0, false);
+        }
+        let Some(stage) = p.stages.first() else { return (0, false) };
+        if !FILTERS.iter().any(|f| stage.shader.hash.eq_ignore_ascii_case(f)) {
+            return (0, false);
+        }
+        match (self.table_extent(p, 64), self.table_extent(p, 72)) {
+            (Some(traced), Some(written)) if traced.0 == written.0 && written.0 > 0 && written.1 > 0 => {
+                let on = if filter_record_in_buffer(arguments, span) { 64 } else { 0 };
+                let split = on != 0 && water_needs_split(written);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        target: "larp_gpu::host",
+                        width = written.0,
+                        height = written.1,
+                        moved = on,
+                        split,
+                        "gi ultra: the reflections' spatial filters at full resolution dispatched from the record of \
+                         four groups a tile (64 bytes on, LARP_GI_ULTRA_TILES; moved=0: it lies outside the buffer, \
+                         the title's is left)"
+                    );
+                });
+                (on, split)
+            }
+            _ => (0, false),
         }
     }
 
@@ -8746,7 +8914,12 @@ impl State {
         } else {
             WaterBack { back: 0, split: false }
         };
-        let arguments = arguments.wrapping_sub(water.back);
+        let (filter_on, filter_split) = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.sr_filter_record_on(p, arguments, args.span())
+        } else {
+            (0, false)
+        };
+        let arguments = arguments.wrapping_sub(water.back).wrapping_add(filter_on);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -8761,7 +8934,7 @@ impl State {
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
             // (the full-resolution water record past the group limit: in parts, VODKA v0.7.1)
-            .filter(|_| !water.split);
+            .filter(|_| !water.split && !filter_split);
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -8823,7 +8996,7 @@ impl State {
             return false;
         }
         if kind == DISPATCH && crate::rr::asked() {
-            self.rr_dispatch_seen(&p);
+            self.rr_dispatch_seen(list, &p);
         }
         // FAVELA (16/12, port of the Kelvaroq contributors' RT gathers' ordering, items A2/I1 of
         // the vendor profile): full barriers around the RT gathers' indirect dispatches on AMD
@@ -8992,6 +9165,12 @@ fn water_record_in_buffer(arguments: u64, (start, _): (u64, u64)) -> bool {
     arguments.checked_sub(64).is_some_and(|at| at >= start && at % 4 == 0)
 }
 
+/// Whether the record 64 bytes after `arguments` lies whole in the title buffer of `span` (start,
+/// length), at a dword ([`State::sr_filter_record_on`]).
+fn filter_record_in_buffer(arguments: u64, (start, len): (u64, u64)) -> bool {
+    arguments >= start && arguments % 4 == 0 && arguments + 64 + crate::indirect::PART_BYTES <= start + len
+}
+
 /// The +0 record counts four 8x8 groups per active 16x16 tile of the output (`width`,
 /// `height`). The grid is known, not the GPU's active count: only past the host's X limit is
 /// the redirected record routed through the parts (adapted from VODKA v0.7.1 `draw/water.rs`).
@@ -9002,7 +9181,19 @@ fn water_needs_split((width, height): (u64, u64)) -> bool {
 
 #[cfg(test)]
 mod water_tests {
-    use super::{water_needs_split, water_record_in_buffer};
+    use super::{filter_record_in_buffer, water_needs_split, water_record_in_buffer};
+
+    /// The tiling pass's buffer of 128 bytes: the filters' records at +0 and +32 have theirs at
+    /// +64 and +96, those two have none after them.
+    #[test]
+    fn the_filters_records_of_four_groups_a_tile_lie_in_the_same_buffer() {
+        let span = (0x1_AFB9_FF50, 128);
+        for (at, there) in [(0, true), (32, true), (64, false), (96, false), (2, false)] {
+            assert_eq!(filter_record_in_buffer(span.0 + at, span), there, "+{at}");
+        }
+        assert!(!filter_record_in_buffer(span.0 - 4, span));
+        assert!(!water_needs_split((2224, 1248)), "DLSS balanced at 4K: 43,368 groups");
+    }
 
     /// Adapted from VODKA v0.7.1 `draw/water.rs`
     /// `full_resolve_preserves_tile_quarters_across_the_group_limit`.

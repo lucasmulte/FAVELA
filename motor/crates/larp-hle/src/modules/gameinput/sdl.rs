@@ -44,6 +44,15 @@
 //! goes through SDL as an effect. Over USB the pad's sound card serves the
 //! speaker (`haptics`' WASAPI player), whoever reads the pad.
 //!
+//! FAVELA (F10 input plan, P2): the touchpad's click is View (the map), as
+//! the HID readers have it; the guide/PS button is `chord::GUIDE`, never the
+//! title's. A DualShock 4 gets its light bar through SDL too (no triggers).
+//! A pad SDL did not open is tried again after 1, 2, 4 and 8 s. Beside
+//! `SDL3.dll`, a `gamecontrollerdb.txt` of the player's adds SDL mappings,
+//! and a joystick SDL has no mapping for is said once in the log. Steam's
+//! virtual pad is noticed ([`steam_virtual`]), and a Nintendo-labelled pad's
+//! A/B and X/Y follow their labels when the player asks ([`set_label_swap`]).
+//!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
@@ -61,6 +70,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
+use super::chord::GUIDE;
 use super::haptics::{bt_start, bt_wanted};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
@@ -109,8 +119,10 @@ const DS5_RIGHT_TRIGGER: usize = 10;
 const DS5_LEFT_TRIGGER: usize = 21;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Not given to the title: paddles, misc; the guide is
+/// `chord::GUIDE` (the menu's alone, taken out before the title). FAVELA
+/// (B20): the touchpad's click is View, as the HID readers have it.
+const BUTTONS: [(c_int, u32); 16] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -125,7 +137,25 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (5, GUIDE),
+    (20, VIEW), // touchpad click
 ];
+/// `SDL_GamepadButton`'s south, east, west and north, and the labels
+/// (`SDL_GamepadButtonLabel`) a Nintendo-style pad has on south and west.
+const SDL_GAMEPAD_BUTTON_SOUTH: c_int = 0;
+const SDL_GAMEPAD_BUTTON_WEST: c_int = 2;
+const SDL_GAMEPAD_BUTTON_LABEL_B: c_int = 2;
+const SDL_GAMEPAD_BUTTON_LABEL_Y: c_int = 4;
+/// Steam's virtual pad (Steam Input), by its USB ids.
+const VALVE_VENDOR: u16 = 0x28DE;
+const STEAM_VIRTUAL_PRODUCT: u16 = 0x11FF;
+/// The waits before a pad SDL did not open is tried again (B29), then it
+/// is left out while SDL lists it.
+const OPEN_RETRY_S: [u64; 4] = [1, 2, 4, 8];
+/// How often the joysticks are looked over for one without a mapping.
+const UNMAPPED_EVERY: Duration = Duration::from_secs(2);
+/// The mappings file a player may put beside `SDL3.dll` (M-C5; not shipped).
+const MAPPINGS_FILE: &str = "gamecontrollerdb.txt";
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -201,6 +231,24 @@ struct Optional {
     /// C13 (F10 art, B5): the pad's power and its USB product id.
     get_gamepad_power_info: Option<unsafe extern "C" fn(Gamepad, *mut c_int) -> c_int>,
     get_gamepad_product: Option<unsafe extern "C" fn(Gamepad) -> u16>,
+    /// FAVELA (M-C7): what is written on a button.
+    get_gamepad_button_label: Option<unsafe extern "C" fn(Gamepad, c_int) -> c_int>,
+    /// FAVELA (M-C5): the player's mappings file, and the joysticks SDL
+    /// has no mapping for.
+    add_gamepad_mappings_from_file: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
+    get_joysticks: Option<unsafe extern "C" fn(*mut c_int) -> *mut u32>,
+    is_gamepad: Option<unsafe extern "C" fn(u32) -> bool>,
+    get_joystick_name_for_id: Option<unsafe extern "C" fn(u32) -> *const c_char>,
+    get_joystick_vendor_for_id: Option<unsafe extern "C" fn(u32) -> u16>,
+    get_joystick_product_for_id: Option<unsafe extern "C" fn(u32) -> u16>,
+    get_joystick_guid_for_id: Option<unsafe extern "C" fn(u32) -> SdlGuid>,
+}
+
+/// `SDL_GUID`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SdlGuid {
+    data: [u8; 16],
 }
 
 impl Optional {
@@ -230,6 +278,112 @@ impl Optional {
     fn product(&self, gamepad: Gamepad) -> u16 {
         // SAFETY: an open gamepad.
         self.get_gamepad_product.map_or(0, |f| unsafe { f(gamepad) })
+    }
+
+    /// FAVELA (M-C7): whether the pad has Nintendo's labels (B on the south
+    /// button, Y on the west); not when SDL cannot say.
+    fn nintendo_labels(&self, gamepad: Gamepad) -> bool {
+        let Some(f) = self.get_gamepad_button_label else { return false };
+        // SAFETY: an open gamepad and SDL's button numbers.
+        let (south, west) = unsafe { (f(gamepad, SDL_GAMEPAD_BUTTON_SOUTH), f(gamepad, SDL_GAMEPAD_BUTTON_WEST)) };
+        nintendo_layout(south, west)
+    }
+
+    /// FAVELA (M-C5): the joysticks SDL lists that are no gamepad to it
+    /// (no mapping): id, name, vendor, product and GUID; none when SDL
+    /// cannot say.
+    fn unmapped(&self, api: &Api) -> Vec<(u32, String, u16, u16, String)> {
+        let (Some(list), Some(is_gamepad)) = (self.get_joysticks, self.is_gamepad) else {
+            return Vec::new();
+        };
+        let mut count = 0;
+        // SAFETY: room for the count.
+        let ids = unsafe { list(&mut count) };
+        if ids.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: SDL's array of `count` ids, freed with SDL_free.
+        let all = unsafe { std::slice::from_raw_parts(ids, count.max(0) as usize) }.to_vec();
+        // SAFETY: as above.
+        unsafe { (api.free)(ids.cast()) };
+        all.into_iter()
+            // SAFETY: ids SDL listed, asked on SDL's thread.
+            .filter(|&id| !unsafe { is_gamepad(id) })
+            .map(|id| {
+                // SAFETY (each): an id SDL listed, asked on SDL's thread; its
+                // name is SDL's string or null.
+                let name = self.get_joystick_name_for_id.map(|f| unsafe { text(f(id)) }).unwrap_or_default();
+                let vendor = self.get_joystick_vendor_for_id.map_or(0, |f| unsafe { f(id) });
+                let product = self.get_joystick_product_for_id.map_or(0, |f| unsafe { f(id) });
+                let guid = self
+                    .get_joystick_guid_for_id
+                    .map(|f| unsafe { f(id) }.data.iter().map(|b| format!("{b:02x}")).collect())
+                    .unwrap_or_default();
+                (id, name, vendor, product, guid)
+            })
+            .collect()
+    }
+}
+
+/// FAVELA (M-C7): a pad whose south button says B and west says Y has
+/// Nintendo's layout (A on the east, X on the north).
+pub(crate) fn nintendo_layout(south_label: c_int, west_label: c_int) -> bool {
+    south_label == SDL_GAMEPAD_BUTTON_LABEL_B && west_label == SDL_GAMEPAD_BUTTON_LABEL_Y
+}
+
+/// FAVELA (M-C7): `buttons` (by position) with A/B and X/Y swapped, so that
+/// the button labelled A acts as A, when `swap` (a Nintendo-labelled pad
+/// and the player's choice).
+pub(crate) fn by_label(buttons: u32, swap: bool) -> u32 {
+    if !swap {
+        return buttons;
+    }
+    let moved = |from: u32, to: u32| if buttons & from != 0 { to } else { 0 };
+    (buttons & !(A | B | X | Y)) | moved(A, B) | moved(B, A) | moved(X, Y) | moved(Y, X)
+}
+
+/// FAVELA (M-C4): what goes through SDL to a pad of SDL's type `kind`: its
+/// light bar, and its trigger effects (with the speaker's route). The
+/// DualSense both, the DualShock 4 the light alone, any other neither.
+pub(crate) fn effects_of(kind: c_int) -> (bool, bool) {
+    match kind {
+        SDL_GAMEPAD_TYPE_PS5 => (true, true),
+        SDL_GAMEPAD_TYPE_PS4 => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// FAVELA (M-C6): Steam's virtual pad (Steam Input between the pad and the game).
+pub(crate) fn is_steam_virtual(vendor: u16, product: u16) -> bool {
+    vendor == VALVE_VENDOR && product == STEAM_VIRTUAL_PRODUCT
+}
+
+/// FAVELA (B29): a pad SDL did not open: tried again after each of
+/// [`OPEN_RETRY_S`], then left out while SDL lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpenRetry {
+    pub(crate) failures: u32,
+    pub(crate) next_at: Option<Instant>,
+}
+
+impl OpenRetry {
+    /// It failed (again) at `now`: true while it is tried again (then at
+    /// [`OpenRetry::next_at`]), false once given up.
+    pub(crate) fn failed(&mut self, now: Instant) -> bool {
+        let wait = OPEN_RETRY_S.get(self.failures as usize).copied();
+        self.failures += 1;
+        self.next_at = wait.map(|s| now + Duration::from_secs(s));
+        wait.is_some()
+    }
+
+    /// Whether it is to be tried at `now`.
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        self.next_at.is_some_and(|at| now >= at)
+    }
+
+    /// Whether this failure is one the log says: the first and the last.
+    pub(crate) fn said(&self) -> bool {
+        self.failures == 1 || self.next_at.is_none()
     }
 }
 
@@ -276,6 +430,22 @@ impl Api {
                     .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad, *mut c_int) -> c_int>(f)),
                 get_gamepad_product: GetProcAddress(module, c"SDL_GetGamepadProduct".as_ptr().cast())
                     .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> u16>(f)),
+                get_gamepad_button_label: GetProcAddress(module, c"SDL_GetGamepadButtonLabel".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad, c_int) -> c_int>(f)),
+                add_gamepad_mappings_from_file: GetProcAddress(module, c"SDL_AddGamepadMappingsFromFile".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(*const c_char) -> c_int>(f)),
+                get_joysticks: GetProcAddress(module, c"SDL_GetJoysticks".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(*mut c_int) -> *mut u32>(f)),
+                is_gamepad: GetProcAddress(module, c"SDL_IsGamepad".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(u32) -> bool>(f)),
+                get_joystick_name_for_id: GetProcAddress(module, c"SDL_GetJoystickNameForID".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(u32) -> *const c_char>(f)),
+                get_joystick_vendor_for_id: GetProcAddress(module, c"SDL_GetJoystickVendorForID".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(u32) -> u16>(f)),
+                get_joystick_product_for_id: GetProcAddress(module, c"SDL_GetJoystickProductForID".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(u32) -> u16>(f)),
+                get_joystick_guid_for_id: GetProcAddress(module, c"SDL_GetJoystickGUIDForID".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(u32) -> SdlGuid>(f)),
             }
         };
         Ok((api, optional, path))
@@ -345,6 +515,8 @@ pub(super) struct Sdl {
     packets: Packets,
     /// Each slot's pad (SDL's id) at the last poll, for the device in use.
     watch: [Option<(u32, device::PadWatch)>; PADS],
+    /// Whether the player used each at that poll (B26: a drifting stick is no use).
+    used: [bool; PADS],
     /// When a PlayStation pad was last used (`pad_in_use`).
     playstation_used: Option<u64>,
 }
@@ -355,7 +527,8 @@ impl Sdl {
     /// pad (Steam Input, DS4Windows) that moves with it is not another.
     fn notice(&mut self, pads: &[Option<Snapshot>; PADS]) {
         let (mut playstation, mut other, mut playstation_stirred) = (false, false, false);
-        for (watch, pad) in self.watch.iter_mut().zip(pads) {
+        self.used = [false; PADS];
+        for ((watch, used), pad) in self.watch.iter_mut().zip(&mut self.used).zip(pads) {
             let Some(pad) = pad else {
                 *watch = None;
                 continue;
@@ -372,6 +545,7 @@ impl Sdl {
                 mnk::pad_used();
                 playstation_stirred |= pad.playstation;
             }
+            *used = read.used;
             if read.used {
                 *(if pad.playstation { &mut playstation } else { &mut other }) = true;
             }
@@ -399,7 +573,7 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets.read(slot, pad.changes, pad.down, self.used[slot]);
         Some(pad.state)
     }
 
@@ -410,7 +584,8 @@ impl Source for Sdl {
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        // FAVELA (M-C2): at the F10 menu's strength.
+        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some(playstation::live::scale_rumble((low, high))))
     }
 }
 
@@ -617,14 +792,18 @@ pub fn pads_info() -> Vec<PadInfo> {
     lock(&PADS_INFO).iter().flatten().cloned().collect()
 }
 
+/// FAVELA (M-C6): Steam's virtual pads SDL has open.
+static STEAM_VIRTUAL: AtomicU32 = AtomicU32::new(0);
+
 /// Contract C9 (M-C6): Steam's virtual pad (0x28DE:0x11FF) is open: Steam
-/// Input stands between the pad and the game. Not looked for yet.
+/// Input stands between the pad and the game (said once in the log).
 pub fn steam_virtual() -> bool {
-    false
+    STEAM_VIRTUAL.load(Ordering::Relaxed) != 0
 }
 
-/// Contract C9 (M-C7): A/B and X/Y swapped by what the pad has written on
-/// them (Nintendo's family). Kept, read by nothing yet.
+/// Contract C9 (M-C7): A/B and X/Y follow what a Nintendo-labelled pad
+/// (Switch Pro, 8BitDo in Switch mode) has written on them, rather than
+/// where they are (off by default, as before).
 static LABEL_SWAP: AtomicBool = AtomicBool::new(false);
 
 /// Contract C9: whether A/B and X/Y follow the pad's labels.
@@ -764,6 +943,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
                 shared,
                 packets: Packets::default(),
                 watch: [None; PADS],
+                used: [false; PADS],
                 playstation_used: None,
             }))
         }
@@ -796,6 +976,22 @@ fn sdl() -> Result<(Api, Optional, String), String> {
         (api.set_joystick_events_enabled)(false);
         (api.set_gamepad_events_enabled)(false);
     }
+    // FAVELA (M-C5): the player's own mappings, beside SDL3.dll, if any.
+    let file = path.with_file_name(MAPPINGS_FILE);
+    if file.is_file() {
+        match (optional.add_gamepad_mappings_from_file, std::ffi::CString::new(file.to_string_lossy().as_bytes())) {
+            (Some(add), Ok(name)) => {
+                // SAFETY: SDL's call on its thread, with a terminated path.
+                let added = unsafe { add(name.as_ptr()) };
+                if added < 0 {
+                    tracing::warn!(file = %file.display(), "host pads: {MAPPINGS_FILE} not read: {}", api.error());
+                } else {
+                    tracing::info!(file = %file.display(), added, "host pads: SDL mappings from {MAPPINGS_FILE}");
+                }
+            }
+            _ => tracing::warn!(file = %file.display(), "host pads: {MAPPINGS_FILE} is there but this SDL3.dll cannot read it"),
+        }
+    }
     // SAFETY: as above.
     let version = unsafe { (api.get_version)() };
     let what = format!(
@@ -818,6 +1014,12 @@ struct Pad {
     /// A DualSense (`SDL_GAMEPAD_TYPE_PS5`): its trigger effects and light
     /// bar go through SDL ([`Effects`]).
     dualsense: bool,
+    /// FAVELA (M-C4): a DualShock 4: its light bar goes through SDL.
+    ds4: bool,
+    /// FAVELA (M-C7): Nintendo's labels on its face buttons.
+    nintendo: bool,
+    /// FAVELA (M-C6): Steam's virtual pad.
+    steam_virtual: bool,
     raw: Raw,
     /// The speeds being held, as SDL was last given them, and when.
     rumble: Option<((u16, u16), Instant)>,
@@ -844,14 +1046,18 @@ struct Raw {
 }
 
 impl Raw {
-    fn read(api: &Api, gamepad: Gamepad) -> Raw {
+    /// `swap`: A/B and X/Y by their labels ([`by_label`]).
+    fn read(api: &Api, gamepad: Gamepad, swap: bool) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: BUTTONS
-                    .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                buttons: by_label(
+                    BUTTONS
+                        .iter()
+                        .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
+                        .fold(0, |all, (_, bit)| all | bit),
+                    swap,
+                ),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -868,7 +1074,8 @@ impl Raw {
             left_trigger,
             right_trigger,
         ] = self.axes.map(f32::from);
-        let stick = |v: f32| (v / 32767.0).clamp(-1.0, 1.0);
+        // (FAVELA, 20/12: SDL gives a PlayStation pad's middle, 128 of 255, as 128 of 32767; it is 0.)
+        let stick = |v: f32| if v.abs() <= 128.0 { 0.0 } else { (v / 32767.0).clamp(-1.0, 1.0) };
         let trigger = |v: f32| (v / 32767.0).clamp(0.0, 1.0);
         PadState {
             buttons: self.buttons,
@@ -899,8 +1106,13 @@ struct Thread<'a> {
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
-    /// Pads SDL did not open, not tried again while it lists them.
-    refused: Vec<u32>,
+    /// Pads SDL did not open (B29): tried again a few times, then left out
+    /// while it lists them.
+    refused: Vec<(u32, OpenRetry)>,
+    /// FAVELA (M-C5): joysticks without a mapping already said, and when
+    /// they were last looked for.
+    unmapped_said: Vec<u32>,
+    unmapped_at: Instant,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
     /// C13 (B5): when the pads' power was last asked for.
@@ -924,6 +1136,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         pads: [const { None }; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
+        unmapped_said: Vec::new(),
+        unmapped_at: Instant::now(),
         rumble_refused: false,
         power_at: Instant::now(),
     };
@@ -949,6 +1163,31 @@ impl Thread<'_> {
         self.effects();
         self.rumble();
         self.power();
+        self.unmapped();
+    }
+
+    /// FAVELA (M-C5): every [`UNMAPPED_EVERY`], a joystick SDL lists that is
+    /// no gamepad to it (no mapping: not read) said once in the log, with
+    /// what a `gamecontrollerdb.txt` line needs.
+    fn unmapped(&mut self) {
+        if self.unmapped_at.elapsed() < UNMAPPED_EVERY {
+            return;
+        }
+        self.unmapped_at = Instant::now();
+        let now = self.optional.unmapped(&self.api);
+        self.unmapped_said.retain(|id| now.iter().any(|(n, ..)| n == id));
+        for (id, name, vendor, product, guid) in now {
+            if self.unmapped_said.contains(&id) {
+                continue;
+            }
+            self.unmapped_said.push(id);
+            tracing::warn!(
+                id,
+                vid_pid = %format!("{vendor:04x}:{product:04x}"),
+                guid = %guid,
+                "host pads: a controller SDL has no mapping for is not read ({MAPPINGS_FILE} beside SDL3.dll can add one): {name}"
+            );
+        }
     }
 
     /// C13 (F10 art, B5): every [`POWER_EVERY`], the pads' power asked for
@@ -980,18 +1219,22 @@ impl Thread<'_> {
     /// The DualSense pads' trigger effects and light bar, as
     /// `super::playstation` keeps them, sent when they changed (once the
     /// game is ending: the triggers released, the light left).
+    ///
+    /// FAVELA: once the game is ending the light goes back to the player's
+    /// colour or the default blue (B19, `playstation::exit_light`); a
+    /// DualShock 4 gets the light alone (M-C4).
     fn effects(&mut self) {
-        if !self.pads.iter().flatten().any(|pad| pad.dualsense) {
+        if !self.pads.iter().flatten().any(|pad| pad.dualsense || pad.ds4) {
             return;
         }
         let ending = ENDING.load(Ordering::Acquire);
         let (triggers, light) = if ending {
-            (Triggers::default(), None)
+            (Triggers::default(), Some(playstation::exit_light()))
         } else {
             (playstation::triggers(), playstation::lightbar_now())
         };
         for (slot, pad) in self.pads.iter_mut().enumerate() {
-            let Some(pad) = pad.as_mut().filter(|pad| pad.dualsense) else {
+            let Some(pad) = pad.as_mut().filter(|pad| pad.dualsense || pad.ds4) else {
                 continue;
             };
             let effects = &mut pad.effects;
@@ -1001,7 +1244,7 @@ impl Thread<'_> {
                 continue;
             }
             let mut refused = false;
-            if effects.triggers != Some(triggers) {
+            if pad.dualsense && effects.triggers != Some(triggers) {
                 match trigger_report(effects.triggers, triggers) {
                     Some(report) => {
                         // SAFETY: an open gamepad and a whole DS5EffectsState_t.
@@ -1083,6 +1326,9 @@ impl Thread<'_> {
             if pad.playstation {
                 PLAYSTATION_LISTED.fetch_sub(1, Ordering::Relaxed);
             }
+            if pad.steam_virtual {
+                STEAM_VIRTUAL.fetch_sub(1, Ordering::Relaxed);
+            }
             if let Some((id, _)) = &pad.bt_audio {
                 playstation::forsake(*id);
             }
@@ -1092,9 +1338,11 @@ impl Thread<'_> {
             lock(&self.shared.pads)[slot] = None;
             lock(&PADS_INFO)[slot] = None;
         }
-        self.refused.retain(|id| listed.contains(id));
+        self.refused.retain(|(id, _)| listed.contains(id));
+        let now = Instant::now();
         for id in listed {
-            if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+            let refused = self.refused.iter().position(|(r, _)| *r == id);
+            if refused.is_some_and(|at| !self.refused[at].1.due(now)) || self.pads.iter().flatten().any(|p| p.id == id) {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
@@ -1103,13 +1351,26 @@ impl Thread<'_> {
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
             if gamepad.is_null() {
-                tracing::warn!(
-                    id,
-                    "host pads: SDL did not open a pad, it is left out: {}",
-                    self.api.error()
-                );
-                self.refused.push(id);
+                let at = refused.unwrap_or_else(|| {
+                    self.refused.push((id, OpenRetry { failures: 0, next_at: None }));
+                    self.refused.len() - 1
+                });
+                let retry = &mut self.refused[at].1;
+                let again = retry.failed(now);
+                if retry.said() {
+                    tracing::warn!(
+                        id,
+                        failures = retry.failures,
+                        "host pads: SDL did not open a pad{}: {}",
+                        if again { ", trying again" } else { ", it is left out" },
+                        self.api.error()
+                    );
+                }
                 continue;
+            }
+            if let Some(at) = refused {
+                tracing::info!(id, failures = self.refused[at].1.failures, "host pads: SDL opened a pad it had refused");
+                self.refused.remove(at);
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
@@ -1121,16 +1382,35 @@ impl Thread<'_> {
             if playstation {
                 PLAYSTATION_LISTED.fetch_add(1, Ordering::Relaxed);
             }
-            let dualsense = kind == SDL_GAMEPAD_TYPE_PS5;
+            let (light, trigger_effects) = effects_of(kind);
+            let dualsense = trigger_effects;
+            let ds4 = light && !trigger_effects;
+            let product = self.optional.product(gamepad);
+            let steam_virtual = is_steam_virtual(vendor, product);
+            if steam_virtual {
+                STEAM_VIRTUAL.fetch_add(1, Ordering::Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(slot, "host pads: Steam Input's virtual pad (28de:11ff) stands between the pad and the game: PlayStation pictures, light, triggers and speaker need Steam Input off for this game")
+                });
+            }
+            let nintendo = self.optional.nintendo_labels(gamepad);
+            if nintendo {
+                tracing::info!(slot, "host pads: Nintendo's labels on the face buttons (A/B and X/Y follow them when the menu asks)");
+            }
+            if ds4 {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("DualShock 4: light bar through SDL"));
+            }
             let mut bt_audio = None;
             if dualsense {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::info!("DualSense: trigger effects and light through SDL"));
                 bt_audio = self.dualsense_audio(slot, gamepad);
             }
-            let raw = Raw::read(&self.api, gamepad);
+            let raw = Raw::read(&self.api, gamepad, nintendo && LABEL_SWAP.load(Ordering::Relaxed));
             // C13 (F10 art, B5): its family, how it is joined and its power, for the F10 menu.
-            let family = family_of(kind, vendor, self.optional.product(gamepad));
+            let family = family_of(kind, vendor, product);
             let power = self.optional.power(gamepad);
             let mut info = PadInfo::new(
                 slot,
@@ -1155,6 +1435,9 @@ impl Thread<'_> {
                 name,
                 playstation,
                 dualsense,
+                ds4,
+                nintendo,
+                steam_virtual,
                 raw,
                 rumble: None,
                 rumble_due: false,
@@ -1227,7 +1510,7 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
+            let raw = Raw::read(&self.api, pad.gamepad, pad.nintendo && LABEL_SWAP.load(Ordering::Relaxed));
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -1304,6 +1587,9 @@ impl Thread<'_> {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             if pad.playstation {
                 PLAYSTATION_LISTED.fetch_sub(1, Ordering::Relaxed);
+            }
+            if pad.steam_virtual {
+                STEAM_VIRTUAL.fetch_sub(1, Ordering::Relaxed);
             }
             if let Some((id, _)) = &pad.bt_audio {
                 playstation::forsake(*id);
@@ -1540,5 +1826,86 @@ mod tests {
         assert_eq!(w.step(Power::Battery(20)), None);
         assert_eq!(w.step(Power::Wired), None);
         assert_eq!(w.step(Power::Battery(20)), Some(BatteryNotice::Low(20)));
+    }
+
+    /// B20: the touchpad's click is View (the map), as the HID readers
+    /// have it; the guide is the menu's Guide bit.
+    #[test]
+    fn touchpad_vira_view() {
+        assert!(BUTTONS.contains(&(20, VIEW)), "SDL_GAMEPAD_BUTTON_TOUCHPAD");
+        assert!(BUTTONS.contains(&(5, GUIDE)), "SDL_GAMEPAD_BUTTON_GUIDE");
+        assert!(BUTTONS.contains(&(4, VIEW)), "back stays View");
+        // Nothing else of SDL's (misc, paddles) reaches a bit.
+        assert!(BUTTONS.iter().all(|&(b, _)| (0..=14).contains(&b) || b == 20));
+        // Each SDL button once.
+        let mut seen: Vec<c_int> = BUTTONS.iter().map(|&(b, _)| b).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), BUTTONS.len());
+    }
+
+    /// M-C4: the DualShock 4 gets the light bar through SDL, not the
+    /// triggers; the DualSense both; others neither.
+    #[test]
+    fn ds4_recebe_luz() {
+        assert_eq!(effects_of(SDL_GAMEPAD_TYPE_PS4), (true, false));
+        assert_eq!(effects_of(SDL_GAMEPAD_TYPE_PS5), (true, true));
+        assert_eq!(effects_of(SDL_GAMEPAD_TYPE_XBOXONE), (false, false));
+        assert_eq!(effects_of(SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO), (false, false));
+        // The light it gets at the end: the default blue unless the player chose one.
+        assert_eq!(light_due(Some(playstation::title_presets::LIGHTBAR_RED), Some([0, 0, 0x40])), Some([0, 0, 0x40]));
+    }
+
+    /// B29: a pad SDL refused is tried again after 1, 2, 4 and 8 s, then
+    /// left out; the log says the first and the last failure.
+    #[test]
+    fn recusado_tenta_de_novo_com_espera() {
+        let t0 = Instant::now();
+        let mut r = OpenRetry { failures: 0, next_at: None };
+        assert!(!r.due(t0));
+        let mut at = t0;
+        let mut said = Vec::new();
+        for wait in OPEN_RETRY_S {
+            assert!(r.failed(at));
+            said.push(r.said());
+            let next = r.next_at.expect("tried again");
+            assert_eq!(next - at, Duration::from_secs(wait));
+            assert!(!r.due(next - Duration::from_millis(1)));
+            assert!(r.due(next));
+            at = next;
+        }
+        // The fifth failure gives it up.
+        assert!(!r.failed(at));
+        said.push(r.said());
+        assert_eq!(r.failures, 5);
+        assert!(!r.due(at + Duration::from_secs(3600)));
+        assert_eq!(said, [true, false, false, false, true], "the first and the last");
+    }
+
+    /// M-C7: a Nintendo-labelled pad's A/B and X/Y follow the labels when
+    /// asked; anything else as by position.
+    #[test]
+    fn rotulo_nintendo_troca_ab() {
+        assert!(nintendo_layout(SDL_GAMEPAD_BUTTON_LABEL_B, SDL_GAMEPAD_BUTTON_LABEL_Y));
+        assert!(!nintendo_layout(1, 3), "Xbox: A south, X west");
+        assert!(!nintendo_layout(5, 7), "PlayStation: cross, square");
+        assert_eq!(by_label(A, true), B);
+        assert_eq!(by_label(B, true), A);
+        assert_eq!(by_label(X | UP, true), Y | UP);
+        assert_eq!(by_label(Y | MENU, true), X | MENU);
+        assert_eq!(by_label(A | B | X | Y, true), A | B | X | Y);
+        assert_eq!(by_label(A | X, false), A | X);
+        set_label_swap(true);
+        assert!(LABEL_SWAP.load(Ordering::Relaxed));
+        set_label_swap(false);
+    }
+
+    /// M-C6: Steam's virtual pad is told by its USB ids.
+    #[test]
+    fn steam_virtual_detectado() {
+        assert!(is_steam_virtual(0x28DE, 0x11FF));
+        assert!(!is_steam_virtual(0x28DE, 0x1102), "the Steam Controller itself");
+        assert!(!is_steam_virtual(0x045E, 0x028E));
+        assert!(!steam_virtual(), "none open without SDL");
     }
 }

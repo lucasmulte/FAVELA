@@ -17,12 +17,23 @@
 //! - `LARP_MIX_PROBE=1` (read only): once a second, one log line per mix
 //!   group that sounded, with its index, name hash, resolved name and RMS
 //!   and peak, to find which group a phone call lights up.
-//! - FAVELA, the speaker's finder (on whenever the speaker is, USB or
-//!   Bluetooth; `LARP_DS_SPEAKER_FIND=0` turns it off; read only): a line
+//! - FAVELA, the speaker's finder (off by default since 18/12, B31:
+//!   `LARP_DS_SPEAKER_FIND=1` turns it on with a speaker, USB or
+//!   Bluetooth; read only; it stops looking once its lines are spent): a line
 //!   when a mix group outside the speaker's list starts sounding after
 //!   [`FIND_QUIET_S`] of silence, at most [`FIND_LINES_PER_GROUP`] a group,
 //!   so that a player's log tells which group a phone call lights up (the
 //!   call's time against the lines) without the probe's line a second.
+//!
+//! FAVELA (F10 input plan, P2, 18/12): the F10 menu sets the speaker live
+//! ([`live`]): off, the calls, or the calls and the police radio; its
+//! volume (0 is silent, USB and Bluetooth) and gain; and where a call is
+//! heard ([`live::Route`], `ds_audio_route`): in the pad and the PC (a copy),
+//! in the pad alone (the groups the pad plays are then silenced in the
+//! title's mix while the pad takes sound, [`only_pad_silences`]), in the PC
+//! alone, or with the speaker off. The player's choice wins over the
+//! variables, which say what its default is. Over USB the speaker plays a mono mix (L+R)/2, as over
+//! Bluetooth. The probe's lines carry each group's channel count.
 //!
 //! Ported (GPL-3.0) from larpcity-larp's
 //! `crates/larp-hle/src/modules/gameinput/haptics.rs` (076ed5d, with
@@ -237,9 +248,11 @@ struct Config {
     haptics: bool,
     speaker: bool,
     probe: bool,
-    /// The speaker's finder, unless `LARP_DS_SPEAKER_FIND` turns it off
-    /// (it runs only with a speaker on: [`finding`]).
+    /// The speaker's finder, when `LARP_DS_SPEAKER_FIND` turns it on (B31:
+    /// off by default; it runs only with a speaker on: [`finding`]).
     find: bool,
+    /// `LARP_SPEAKER_GAIN_DB` is set: it wins over the menu's gain.
+    speaker_gain_set: bool,
     log: bool,
     haptics_gain: f32,
     speaker_gain: f32,
@@ -252,7 +265,8 @@ impl Config {
             haptics: on(var("LARP_DS_HAPTICS").as_deref()),
             speaker: on(var("LARP_DS_SPEAKER").as_deref()),
             probe: on(var("LARP_MIX_PROBE").as_deref()),
-            find: !off(var("LARP_DS_SPEAKER_FIND").as_deref()),
+            find: on(var("LARP_DS_SPEAKER_FIND").as_deref()),
+            speaker_gain_set: var("LARP_SPEAKER_GAIN_DB").is_some_and(|v| !v.trim().is_empty()),
             log: on(var("LARP_HAPTICS_LOG").as_deref()),
             haptics_gain: gain(var("LARP_HAPTICS_GAIN_DB").as_deref(), DEFAULT_HAPTICS_GAIN_DB),
             speaker_gain: gain(var("LARP_SPEAKER_GAIN_DB").as_deref(), DEFAULT_SPEAKER_GAIN_DB),
@@ -278,20 +292,100 @@ pub(super) fn haptics_on() -> bool {
 }
 
 /// Whether anything here was asked for: without it the mixer is not hooked.
+/// FAVELA: a route chosen by the player counts, the PC's too (the mixer can
+/// only be hooked at the start, and the route changes while the game runs).
 pub fn wanted() -> bool {
-    wants(config(), bt::bt_config())
+    wants(config(), bt::bt_config()) || live::route().is_some() || crate::voz::ligada()
 }
 
-/// Contract C9 (F10 input plan, 16/12; M-S1, M-S3): the pad's speaker set
-/// live by the F10 menu. Each is kept here, read by nothing yet: P2 moves
-/// the variables' configuration onto these.
+/// FAVELA (M-S1): what the speaker plays now: the player's choice of sounds
+/// when the route (or, with none chosen, a variable) has the pad play.
+fn speaker_mode(c: &Config, b: &bt::BtConfig) -> live::Speaker {
+    if capture_speaker(c, b) { live::content() } else { live::Speaker::Off }
+}
+
+/// FAVELA (M-S1): whether `hash` is a group the speaker takes in `mode`:
+/// any of its list with the radio, only the calls' (`SpchDsp_*`) without.
+fn speaker_takes(mode: live::Speaker, hash: u32) -> bool {
+    match mode {
+        live::Speaker::Off => false,
+        live::Speaker::CallsRadio => true,
+        live::Speaker::Calls => is_call_group(hash),
+    }
+}
+
+/// The sixteen `SpchDsp` groups' hashes: a phone call's.
+fn is_call_group(hash: u32) -> bool {
+    static CALLS: OnceLock<Vec<u32>> = OnceLock::new();
+    CALLS.get_or_init(|| (0..SPEECH_DSP_GROUPS).map(|n| joaat(&speech_dsp_name(n))).collect()).contains(&hash)
+}
+
+/// FAVELA (20/12): which speech group `hash` is, for `crate::voz`: 0 is
+/// `Speech`, 1 to 16 the calls' `SpchDsp` groups.
+pub(crate) fn speech_group(hash: u32) -> Option<usize> {
+    static GROUPS: OnceLock<Vec<u32>> = OnceLock::new();
+    let names = || std::iter::once(joaat("Speech")).chain((0..SPEECH_DSP_GROUPS).map(|n| joaat(&speech_dsp_name(n)))).collect();
+    GROUPS.get_or_init(names).iter().position(|&h| h == hash)
+}
+
+/// FAVELA (20/12): the frame of `group` to the voice by AI and its probe
+/// (`crate::voz`), before the pad's copy is taken.
+///
+/// # Safety
+/// As [`read_group`].
+unsafe fn voice_frame(group: usize) {
+    // SAFETY: by contract; only these fields leave it, not its slices.
+    let Some((hash, channels, buffers)) = (unsafe { read_group(group) }).map(|g| (g.hash, g.channels, g.buffers)) else {
+        return;
+    };
+    if speech_group(hash).is_none() {
+        return;
+    }
+    // SAFETY: the group's channel pointers, as many as it says.
+    let at: [*mut f32; MOST_CHANNELS] =
+        std::array::from_fn(|ch| if ch < channels { unsafe { std::ptr::read_volatile(buffers.add(ch)) } } else { std::ptr::null_mut() });
+    // (Channels that share a buffer, or lack one, are not two to write to: left alone.)
+    if (0..channels).any(|a| at[a].is_null() || (0..a).any(|b| (at[a] as usize).abs_diff(at[b] as usize) < FRAME * size_of::<f32>())) {
+        return;
+    }
+    // SAFETY: distinct buffers of FRAME floats each for this step, which
+    // the title reads only after it.
+    let mut frames: [&mut [f32]; MOST_CHANNELS] =
+        std::array::from_fn(|ch| if ch < channels { unsafe { std::slice::from_raw_parts_mut(at[ch], FRAME) } } else { &mut [][..] });
+    crate::voz::bloco(hash, &mut frames[..channels]);
+}
+
+/// FAVELA (M-S1): the speaker's gain now: `LARP_SPEAKER_GAIN_DB`'s when
+/// set, else the F10 menu's (0 dB by default).
+fn speaker_gain_now(c: &Config) -> f32 {
+    if c.speaker_gain_set {
+        c.speaker_gain
+    } else {
+        10f32.powf(live::gain_db().clamp(-24.0, 24.0) / 20.0)
+    }
+}
+
+/// FAVELA (M-S1, B33): the USB speaker's gain with the menu's volume (0 is
+/// silent; Bluetooth's volume goes in the pad's route instead).
+fn usb_speaker_gain(c: &Config) -> f32 {
+    speaker_gain_now(c) * f32::from(live::volume_set().unwrap_or(100).min(100)) / 100.0
+}
+
+/// FAVELA (M-S1): the USB player plays the speaker (the player's route, else
+/// its variable).
+fn usb_speaker_on(c: &Config) -> bool {
+    live::pad_plays(live::route(), c.speaker)
+}
+
+/// Contract C9 (F10 input plan, 16/12; M-S1, M-S3), and the owner's order of
+/// 19/12: the pad's speaker set live by the F10 menu and by the settings
+/// file (`ds_audio_route`, `ds_audio_content`, `ds_speaker_volume`).
 pub mod live {
-    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
     /// What the pad's speaker plays.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Speaker {
-        #[default]
         Off,
         /// The phone's calls.
         Calls,
@@ -299,51 +393,87 @@ pub mod live {
         CallsRadio,
     }
 
-    /// Where a call is heard.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub enum CallMode {
-        /// In the pad and in the headphones or the TV (as before).
-        #[default]
-        Copy,
+    /// Where the calls (and the radio, if chosen) are heard.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Route {
         /// In the pad alone.
-        OnlyPad,
+        Pad,
+        /// In the PC alone: the pad's speaker plays nothing.
+        Pc,
+        /// In both, as a PS5 does.
+        Both,
+        /// The pad's speaker off. To the ear as [`Route::Pc`]: a call is
+        /// never taken out of the game.
+        Off,
     }
 
-    static SPEAKER: AtomicU8 = AtomicU8::new(0);
-    static CALL_MODE: AtomicU8 = AtomicU8::new(0);
-    static VOLUME: AtomicU8 = AtomicU8::new(100);
+    /// For the tests that set or read what is chosen here: one at a time.
+    #[cfg(test)]
+    pub(crate) fn test_alone() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 0 none chosen (the variables say), else [`Route`]'s place plus one.
+    static ROUTE: AtomicU8 = AtomicU8::new(0);
+    static CALLS_ALONE: AtomicBool = AtomicBool::new(false);
+    /// In percent; [`NO_VOLUME`]: none chosen.
+    static VOLUME: AtomicU8 = AtomicU8::new(NO_VOLUME);
+    const NO_VOLUME: u8 = u8::MAX;
     /// The gain in dB, as `f32` bits.
     static GAIN_DB: AtomicU32 = AtomicU32::new(0);
 
-    pub fn set_speaker(speaker: Speaker) {
-        SPEAKER.store(speaker as u8, Ordering::Relaxed);
+    /// Where the calls are heard from now on; `None`: as the variables say
+    /// (`LARP_DS_SPEAKER`, `LARP_DS_BT_SPEAKER`: both places). The USB player
+    /// starts now if it was not running.
+    pub fn set_route(route: Option<Route>) {
+        let to = route.map_or(0, |r| r as u8 + 1);
+        if ROUTE.swap(to, Ordering::Relaxed) != to {
+            tracing::info!(target: "larp_gpu::host", ?route, "DualSense audio: where the calls are heard (ds_audio_route)");
+        }
+        if matches!(route, Some(Route::Pad | Route::Both)) {
+            super::start_player();
+        }
     }
 
-    pub fn set_call_mode(mode: CallMode) {
-        CALL_MODE.store(mode as u8, Ordering::Relaxed);
+    /// The route the player chose, if any.
+    pub fn route() -> Option<Route> {
+        let at = usize::from(ROUTE.load(Ordering::Relaxed)).checked_sub(1)?;
+        [Route::Pad, Route::Pc, Route::Both, Route::Off].get(at).copied()
     }
 
-    /// The speaker's volume, in percent (0 is silent).
-    pub fn set_volume(pct: u8) {
-        VOLUME.store(pct, Ordering::Relaxed);
+    /// Whether the pad's speaker plays with `route`, `var` its variable's word.
+    pub(in super::super) fn pad_plays(route: Option<Route>, var: bool) -> bool {
+        route.map_or(var, |r| matches!(r, Route::Pad | Route::Both))
+    }
+
+    /// What the speaker plays while it is on: the police radio too, or not.
+    pub fn set_radio(on: bool) {
+        CALLS_ALONE.store(!on, Ordering::Relaxed);
+    }
+
+    pub fn content() -> Speaker {
+        if CALLS_ALONE.load(Ordering::Relaxed) { Speaker::Calls } else { Speaker::CallsRadio }
+    }
+
+    /// The gain in dB, as last set.
+    pub fn gain_db() -> f32 {
+        f32::from_bits(GAIN_DB.load(Ordering::Relaxed))
     }
 
     pub fn set_gain_db(db: f32) {
         GAIN_DB.store(db.to_bits(), Ordering::Relaxed);
     }
 
-    /// C13 (F10 art, B5): what the speaker plays, as last set.
-    pub fn speaker() -> Speaker {
-        match SPEAKER.load(Ordering::Relaxed) {
-            1 => Speaker::Calls,
-            2 => Speaker::CallsRadio,
-            _ => Speaker::Off,
-        }
+    /// The speaker's volume, in percent (0 is silent); `None`: as
+    /// `LARP_DS_SPEAKER_VOLUME` says over Bluetooth, whole over USB.
+    pub fn set_volume(pct: Option<u8>) {
+        VOLUME.store(pct.map_or(NO_VOLUME, |p| p.min(100)), Ordering::Relaxed);
     }
 
-    /// C13 (B5): the speaker's volume, in percent, as last set.
-    pub fn volume() -> u8 {
-        VOLUME.load(Ordering::Relaxed)
+    /// The volume the player chose, if any.
+    pub fn volume_set() -> Option<u8> {
+        Some(VOLUME.load(Ordering::Relaxed)).filter(|&v| v != NO_VOLUME)
     }
 }
 
@@ -378,16 +508,16 @@ fn speaker_sounded(bt: bool) {
 
 /// Contract C13: what the pad's speaker does now: playing when it is on
 /// (`LARP_DS_SPEAKER`, Bluetooth's, or the menu's choice) and sounded in
-/// the last 300 ms; muted when it is on at volume 0 (the menu's, and over
-/// Bluetooth `LARP_DS_SPEAKER_VOLUME` too) or off; the headset is phase 2
+/// the last 300 ms; muted when it is on at volume 0 (the menu's, else over
+/// Bluetooth `LARP_DS_SPEAKER_VOLUME`'s) or off; the headset is phase 2
 /// (never yet).
 pub fn speaker_now() -> SpeakerNow {
     let (c, b) = (config(), bt::bt_config());
-    let on = capture_speaker(c, b) || live::speaker() != live::Speaker::Off;
+    let on = capture_speaker(c, b);
     let written = SPEAKER_WRITTEN.load(Ordering::Relaxed).checked_sub(1);
     // (Bluetooth's volume where it sounded last, or where it is the only way on.)
     let by_bt = b.speaker && (SPEAKER_BY_BT.load(Ordering::Relaxed) || !c.speaker);
-    let volume = if by_bt { live::volume().min(b.volume_percent()) } else { live::volume() };
+    let volume = live::volume_set().unwrap_or(if by_bt { b.volume_percent() } else { 100 });
     speaker_state(on, volume, written.map(|at| super::chord::now_ms().saturating_sub(at)))
 }
 
@@ -412,15 +542,23 @@ fn capture_haptics(c: &Config, b: &bt::BtConfig) -> bool {
     c.haptics || b.haptics != bt::Haptics::Off
 }
 
-/// Whether the mixer hook copies the speaker's groups (for USB or Bluetooth).
+/// Whether the mixer hook copies the speaker's groups (for USB or Bluetooth;
+/// FAVELA: the player's route first).
 fn capture_speaker(c: &Config, b: &bt::BtConfig) -> bool {
-    c.speaker || b.speaker
+    live::pad_plays(live::route(), c.speaker || b.speaker)
 }
 
 /// Whether the speaker's finder runs: a speaker is on (USB or Bluetooth),
 /// the finder is not turned off, and the probe (which says more) is not on.
 fn finding(c: &Config, b: &bt::BtConfig) -> bool {
     capture_speaker(c, b) && c.find && !c.probe
+}
+
+/// Whether the hook tallies each group for the probe or the finder: the
+/// probe always; the finder while it runs and its lines are not `spent`
+/// (B31: then it costs the mixer nothing more).
+fn tallies(c: &Config, b: &bt::BtConfig, spent: bool) -> bool {
+    c.probe || (finding(c, b) && !spent)
 }
 
 /// The finder's memory: per group index, the last second it sounded and
@@ -609,10 +747,11 @@ pub fn speaker_push(left: &[f32], right: &[f32]) {
 }
 
 /// Writes `n` frames into `out`, an interleaved buffer of `channels`
-/// channels: the speaker's frames on channels 1 and 2, the haptics' on 3
-/// and 4, each with its gain; a ring shorter than `n` is silence past its
-/// end, and every other channel is zero. Nothing with fewer than 4
-/// channels.
+/// channels: the speaker's frames on channels 1 and 2 (FAVELA, B32: a mono
+/// mix (L+R)/2 on both, as over Bluetooth: the pad has one speaker, and a
+/// sound panned to one side stays heard), the haptics' on 3 and 4, each
+/// with its gain; a ring shorter than `n` is silence past its end, and
+/// every other channel is zero. Nothing with fewer than 4 channels.
 fn interleave(speaker: &[[f32; 2]], speaker_gain: f32, haptics: &[[f32; 2]], haptics_gain: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
     if channels < 4 {
@@ -620,8 +759,9 @@ fn interleave(speaker: &[[f32; 2]], speaker_gain: f32, haptics: &[[f32; 2]], hap
     }
     for (i, o) in out.chunks_exact_mut(channels).enumerate() {
         if let Some(s) = speaker.get(i) {
-            o[0] = (s[0] * speaker_gain).clamp(-1.0, 1.0);
-            o[1] = (s[1] * speaker_gain).clamp(-1.0, 1.0);
+            let mono = ((s[0] + s[1]) * 0.5 * speaker_gain).clamp(-1.0, 1.0);
+            o[0] = mono;
+            o[1] = mono;
         }
         if let Some(h) = haptics.get(i) {
             o[2] = (h[0] * haptics_gain).clamp(-1.0, 1.0);
@@ -644,7 +784,7 @@ fn player_take(r: &mut Rings, c: &Config, haptics: &mut [[f32; 2]], speaker: &mu
         r.haptics.clear();
         0
     };
-    let got_s = if c.speaker {
+    let got_s = if usb_speaker_on(c) {
         r.speaker.pop_into(speaker)
     } else {
         r.speaker.clear();
@@ -663,11 +803,61 @@ static PAD_HAPTICS_ID_AT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// FAVELA (B31): the finder's lines are spent: the hook stops tallying.
+static FINDER_SPENT: AtomicBool = AtomicBool::new(false);
+/// FAVELA (B31): a speaker frame is open in [`SpeakerMix`] (to close it at
+/// any group's step); otherwise a group outside the list takes no lock.
+static MIX_PENDING: AtomicBool = AtomicBool::new(false);
+/// FAVELA: the USB player's thread was started.
+static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+/// FAVELA (M-S3): when the pad was last there to take the speaker's sound
+/// (ms of `chord::now_ms` plus one; 0 never): stamped every few ms by the
+/// USB player with its endpoint open, and by the Bluetooth stream while its
+/// writes go out, whether a sound plays or not, only with the speaker on
+/// above volume 0.
+static SPEAKER_READY: AtomicU64 = AtomicU64::new(0);
+
+/// The pad is there to take the speaker's sound now.
+fn speaker_ready() {
+    SPEAKER_READY.store(super::chord::now_ms() + 1, Ordering::Relaxed);
+}
+
+/// FAVELA (M-S3): how long after the last of those stamps a sound is still
+/// left to the pad alone.
+const ONLY_PAD_READY_MS: u64 = 150;
+
+/// FAVELA (M-S3): whether a group's frame, just copied for the pad
+/// (`copied`), is silenced in the title's mix: only "in the pad alone", and
+/// only while the pad takes sound (a pad that went, is muted or failed gives
+/// the sound back to the PC within [`ONLY_PAD_READY_MS`]).
+fn only_pad_silences(route: Option<live::Route>, copied: bool, ready_ago_ms: Option<u64>) -> bool {
+    route == Some(live::Route::Pad) && copied && ready_ago_ms.is_some_and(|ms| ms <= ONLY_PAD_READY_MS)
+}
+
+/// Milliseconds since a stamp of [`speaker_sounded`]'s kind (`None`: never).
+fn ago(stamp: &AtomicU64) -> Option<u64> {
+    stamp.load(Ordering::Relaxed).checked_sub(1).map(|at| super::chord::now_ms().saturating_sub(at))
+}
+
+/// FAVELA: starts the USB player once, if the mixer is hooked.
+fn start_player() {
+    if !ACTIVE.load(Ordering::Acquire) || PLAYER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = std::thread::Builder::new().name("larp-haptics".into()).spawn(player::run) {
+        PLAYER_STARTED.store(false, Ordering::Release);
+        tracing::warn!(error = %e, "haptics: the player thread did not start");
+    }
+}
 
 /// What the hook reads of a live group.
 struct Group {
     index: usize,
     hash: u32,
+    /// FAVELA (B34): its channel count (only the first two are read).
+    channels: usize,
+    /// FAVELA (M-S3): its channel buffers, for silencing a call.
+    buffers: *const *mut f32,
     left: &'static [f32],
     right: &'static [f32],
 }
@@ -703,6 +893,8 @@ unsafe fn read_group(group: usize) -> Option<Group> {
         Some(Group {
             index: (group - groups) / GROUP_SIZE,
             hash: std::ptr::read_volatile((group + GROUP_HASH) as *const u32),
+            channels,
+            buffers: buffers.cast(),
             left: std::slice::from_raw_parts(left, FRAME),
             right: std::slice::from_raw_parts(right, FRAME),
         })
@@ -729,13 +921,17 @@ pub unsafe fn output_step(group: usize) {
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
+    if crate::voz::ligada() {
+        // SAFETY: by contract.
+        unsafe { voice_frame(group) };
+    }
     let c = config();
     // SAFETY: by contract.
     let Some(g) = (unsafe { read_group(group) }) else {
         return;
     };
     let b = bt::bt_config();
-    if c.probe || finding(c, b) {
+    if tallies(c, b, FINDER_SPENT.load(Ordering::Relaxed)) {
         probe_note(&g);
     }
     let speaker = capture_speaker(c, b);
@@ -758,8 +954,10 @@ pub unsafe fn output_step(group: usize) {
             "haptics: first PadHaptics frame"
         );
     }
-    let slot = if speaker { c.speaker_groups.iter().position(|&h| h == g.hash) } else { None };
-    if !haptics && !speaker {
+    let mode = speaker_mode(c, b);
+    let slot = if speaker && speaker_takes(mode, g.hash) { c.speaker_groups.iter().position(|&h| h == g.hash) } else { None };
+    // (B31: a group that is neither, with no speaker frame open, takes no lock.)
+    if !haptics && slot.is_none() && !(speaker && MIX_PENDING.load(Ordering::Relaxed)) {
         return;
     }
     let mut guard = rings();
@@ -774,6 +972,28 @@ pub unsafe fn output_step(group: usize) {
         r.mix.flush_if_old(now, &mut r.speaker);
         if let Some(slot) = slot {
             r.mix.add(slot, g.left, g.right, now, &mut r.speaker);
+        }
+        MIX_PENDING.store(r.mix.seen != 0, Ordering::Relaxed);
+    }
+    drop(guard);
+    // (Done with the frame's slices: the buffers are written by pointer only.)
+    let Group { hash, channels, buffers, .. } = g;
+    // M-S3: "in the pad alone": the sound copied, then silenced in the mix.
+    if only_pad_silences(live::route(), slot.is_some(), ago(&SPEAKER_READY)) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(target: "larp_gpu::host", group = %probe_label(hash), "DualSense audio: in the pad alone, silenced on the PC (ds_audio_route = pad)");
+        });
+        // SAFETY: by contract; the group's buffers (`read_group` read their
+        // pointers and count) hold FRAME floats each for this step, and the
+        // title reads them only after it.
+        unsafe {
+            for ch in 0..channels {
+                let buffer = std::ptr::read_volatile(buffers.add(ch));
+                if !buffer.is_null() {
+                    std::ptr::write_bytes(buffer, 0, FRAME);
+                }
+            }
         }
     }
 }
@@ -796,14 +1016,14 @@ pub fn hooked(base: usize, manager: usize, pad_haptics_id: usize) {
         match std::thread::Builder::new().name("larp-speaker-finder".into()).spawn(finder_run) {
             Ok(_) => tracing::info!(
                 quiet_s = FIND_QUIET_S,
-                "speaker finder: a line when a mix group outside the speaker's list starts sounding (a phone call's group shows at the call's time; LARP_DS_SPEAKER_FIND=0 turns it off)"
+                "speaker finder: a line when a mix group outside the speaker's list starts sounding (a phone call's group shows at the call's time; LARP_DS_SPEAKER_FIND=1 turned it on)"
             ),
             Err(e) => tracing::warn!(error = %e, "speaker finder: the thread did not start"),
         }
     }
-    if c.plays() {
-        if let Err(e) = std::thread::Builder::new().name("larp-haptics".into()).spawn(player::run) {
-            tracing::warn!(error = %e, "haptics: the player thread did not start");
+    if c.plays() || usb_speaker_on(c) {
+        start_player();
+        if !PLAYER_STARTED.load(Ordering::Acquire) {
             return;
         }
         let names: Vec<String> =
@@ -811,8 +1031,9 @@ pub fn hooked(base: usize, manager: usize, pad_haptics_id: usize) {
         tracing::info!(
             haptics = c.haptics,
             haptics_gain_db = format_args!("{:.1}", 20.0 * c.haptics_gain.log10()),
-            speaker = c.speaker,
-            speaker_gain_db = format_args!("{:.1}", 20.0 * c.speaker_gain.log10()),
+            speaker = usb_speaker_on(c),
+            speaker_mode = ?speaker_mode(c, bt::bt_config()),
+            speaker_gain_db = format_args!("{:.1}", 20.0 * speaker_gain_now(c).log10()),
             speaker_groups = %names.join(","),
             "DualSense audio: PadHaptics to the actuators, the chosen groups to the speaker, over USB (LARP_DS_HAPTICS, LARP_DS_SPEAKER, LARP_DS_SPEAKER_GROUPS)"
         );
@@ -841,6 +1062,8 @@ pub fn stop() {
 #[derive(Debug, Clone, Copy, Default)]
 struct ProbeStat {
     hash: u32,
+    /// FAVELA (B34): the group's channel count (only two are read).
+    channels: usize,
     frames: u32,
     sum_sq: f64,
     peak: f32,
@@ -874,6 +1097,7 @@ fn probe_note(g: &Group) {
         stats.resize(g.index + 1, ProbeStat::default());
     }
     stats[g.index].note(g.hash, g.left, g.right);
+    stats[g.index].channels = g.channels;
 }
 
 fn probe_label(hash: u32) -> String {
@@ -891,8 +1115,10 @@ fn probe_run() {
         let live: Vec<(usize, &ProbeStat)> = stats.iter().enumerate().filter(|(_, s)| s.frames > 0).collect();
         if !inventory && !live.is_empty() {
             inventory = true;
-            let list: Vec<String> =
-                live.iter().map(|(i, s)| format!("#{i}={}:{:#010x}", probe_label(s.hash), s.hash)).collect();
+            let list: Vec<String> = live
+                .iter()
+                .map(|(i, s)| format!("#{i}={}:{:#010x}:{}ch", probe_label(s.hash), s.hash, s.channels))
+                .collect();
             tracing::info!(groups = live.len(), list = %list.join(" "), "mix probe: the live mix groups");
         }
         for (index, s) in live.into_iter().filter(|(_, s)| s.peak > PROBE_FLOOR) {
@@ -904,6 +1130,7 @@ fn probe_run() {
                 rms_db = format_args!("{rms_db:.1}"),
                 peak_db = format_args!("{peak_db:.1}"),
                 frames = s.frames,
+                channels = s.channels,
                 "mix probe"
             );
         }
@@ -917,7 +1144,6 @@ fn finder_run() {
     let mut finder = Finder::default();
     let mut known = config().speaker_groups.clone();
     known.push(joaat("PadHaptics"));
-    let mut spent = false;
     while !STOPPING.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_secs(1));
         let stats = std::mem::take(&mut *PROBE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -930,6 +1156,7 @@ fn finder_run() {
         for f in finder.second(started.elapsed().as_secs(), &live, &known) {
             tracing::info!(
                 index = f.index,
+                channels = stats.get(f.index).map_or(0, |s| s.channels),
                 hash = format_args!("{:#010x}", f.hash),
                 name = %probe_label(f.hash),
                 peak_db = format_args!("{:.1}", 20.0 * f.peak.max(1e-9).log10()),
@@ -937,9 +1164,11 @@ fn finder_run() {
                 "speaker finder: a mix group starts sounding (LARP_DS_SPEAKER_GROUPS takes its name or hash)"
             );
         }
-        if !spent && finder.lines >= FIND_MOST_LINES {
-            spent = true;
+        if finder.lines >= FIND_MOST_LINES {
+            // (B31: the hook stops tallying; this thread is done.)
+            FINDER_SPENT.store(true, Ordering::Relaxed);
             tracing::info!("speaker finder: its lines for this run are spent");
+            break;
         }
     }
 }
@@ -947,7 +1176,7 @@ fn finder_run() {
 /// Plays the rings on the controller's 4-channel audio endpoint, through
 /// WASAPI by raw COM calls.
 mod player {
-    use super::{RATE, STOPPING, config, interleave, player_take, rings};
+    use super::{RATE, STOPPING, config, interleave, player_take, rings, usb_speaker_gain};
     use std::ffi::c_void;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -1251,7 +1480,7 @@ mod player {
             check(start(client.0), "Start")?;
             *started = true;
             let c = config();
-            tracing::info!(name, channels, rate, bits, buffer = size, haptics = c.haptics, speaker = c.speaker, "haptics: playing on the controller (speaker on channels 1 and 2, actuators on 3 and 4)");
+            tracing::info!(name, channels, rate, bits, buffer = size, haptics = c.haptics, speaker = super::usb_speaker_on(c), "haptics: playing on the controller (speaker on channels 1 and 2, actuators on 3 and 4)");
             let target = TARGET_FRAMES.min(size);
             let mut haptics = vec![[0f32; 2]; size as usize];
             let mut speaker = vec![[0f32; 2]; size as usize];
@@ -1266,6 +1495,10 @@ mod player {
                 let mut padding = 0;
                 if let Err(e) = check(get_padding(client.0, &mut padding), "GetCurrentPadding") {
                     break Err(e);
+                }
+                // (M-S3: the endpoint is there for the speaker's sound.)
+                if super::usb_speaker_on(c) && usb_speaker_gain(c) > 0.0 {
+                    super::speaker_ready();
                 }
                 if padding >= target {
                     continue;
@@ -1296,7 +1529,7 @@ mod player {
                         break Err(e);
                     }
                     let samples = &mut mixed[..got * channels];
-                    interleave(&speaker[..got_s], c.speaker_gain, &haptics[..got_h], c.haptics_gain, channels, samples);
+                    interleave(&speaker[..got_s], usb_speaker_gain(c), &haptics[..got_h], c.haptics_gain, channels, samples);
                     if float {
                         std::ptr::copy_nonoverlapping(samples.as_ptr(), data.cast::<f32>(), samples.len());
                     } else {
@@ -1398,13 +1631,19 @@ mod tests {
 
     #[test]
     fn speaker_finder_runs_with_a_speaker_unless_turned_off_or_probing() {
+        let _alone = live::test_alone();
         let bt_off = bt::BtConfig::from_vars(|_| None);
         let bt_speaker = bt::BtConfig::from_vars(|k| (k == "LARP_DS_BT_SPEAKER").then(|| "1".into()));
-        let none = Config::from_vars(|_| None);
+        // (B31, 18/12: off by default; LARP_DS_SPEAKER_FIND=1 turns it on.)
+        let find = |k: &str| (k == "LARP_DS_SPEAKER_FIND").then(|| "1".to_owned());
+        let none = Config::from_vars(find);
         assert!(none.find);
         assert!(!finding(&none, &bt_off), "no speaker, no finder");
         assert!(finding(&none, &bt_speaker), "the Bluetooth speaker alone");
-        let usb = Config::from_vars(|k| (k == "LARP_DS_SPEAKER").then(|| "1".into()));
+        let usb = Config::from_vars(|k| match k {
+            "LARP_DS_SPEAKER" | "LARP_DS_SPEAKER_FIND" => Some("1".into()),
+            _ => None,
+        });
         assert!(finding(&usb, &bt_off), "the USB speaker alone");
         let turned_off = Config::from_vars(|k| match k {
             "LARP_DS_SPEAKER" => Some("1".into()),
@@ -1413,7 +1652,7 @@ mod tests {
         });
         assert!(!finding(&turned_off, &bt_speaker));
         let probing = Config::from_vars(|k| match k {
-            "LARP_DS_SPEAKER" | "LARP_MIX_PROBE" => Some("1".into()),
+            "LARP_DS_SPEAKER" | "LARP_MIX_PROBE" | "LARP_DS_SPEAKER_FIND" => Some("1".into()),
             _ => None,
         });
         assert!(!finding(&probing, &bt_off), "the probe says more");
@@ -1527,6 +1766,7 @@ mod tests {
 
     #[test]
     fn haptics_bt_switches_hook_the_mixer_without_the_usb_player() {
+        let _alone = live::test_alone();
         let usb_off = Config::from_vars(|_| None);
         let bt_off = bt::BtConfig::from_vars(|_| None);
         // Nothing asked: the mixer is not hooked, nothing is copied.
@@ -1548,6 +1788,7 @@ mod tests {
 
     #[test]
     fn haptics_bt_switches_leave_the_usb_player_as_it_was() {
+        let _alone = live::test_alone();
         // USB haptics on, and the Bluetooth speaker: the hook fills both
         // rings, but the USB pad plays only its haptics (channels 3 and 4),
         // never the speaker Bluetooth asked for (channels 1 and 2).
@@ -1600,13 +1841,14 @@ mod tests {
 
     #[test]
     fn haptics_interleave_speaker_on_1_2_and_actuators_on_3_4() {
+        // (B32: the speaker's two channels carry the mono mix.)
         let mut out = [9.0f32; 12];
-        interleave(&[[0.1, 0.2]], 1.0, &[[0.1, -0.2], [0.5, 0.9], [0.0, 0.25]], 2.0, 4, &mut out);
-        assert_eq!(out, [0.1, 0.2, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.5]);
+        interleave(&[[0.25, 0.75]], 1.0, &[[0.1, -0.2], [0.5, 0.9], [0.0, 0.25]], 2.0, 4, &mut out);
+        assert_eq!(out, [0.5, 0.5, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.5]);
         // More channels: the rest stay zero.
         let mut out = [9.0f32; 6];
-        interleave(&[[0.5, -2.0]], 1.0, &[], 1.0, 6, &mut out);
-        assert_eq!(out, [0.5, -1.0, 0.0, 0.0, 0.0, 0.0]);
+        interleave(&[[0.5, -2.5]], 1.0, &[], 1.0, 6, &mut out);
+        assert_eq!(out, [-1.0, -1.0, 0.0, 0.0, 0.0, 0.0]);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
         interleave(&[[0.1, 0.2]; 2], 1.0, &[[0.3, 0.4]; 2], 1.0, 2, &mut out);
@@ -1698,5 +1940,106 @@ mod tests {
         // Another failure is news.
         assert_eq!(player::next_try(&mut last, 60, pad, "Start: 0x88890004"), (true, 3));
         assert_eq!(player::next_try(&mut last, 3, "Headset (DualSense Wireless Controller)", "Start: 0x88890004"), (true, 3));
+    }
+
+    /// B32: over USB the speaker plays (L+R)/2 on both of its channels: the
+    /// police radio panned to one side is still heard.
+    #[test]
+    fn alto_falante_usb_mono() {
+        let _alone = live::test_alone();
+        let mut out = [9.0f32; 8];
+        interleave(&[[0.8, 0.0], [0.0, -0.4]], 1.0, &[], 1.0, 4, &mut out);
+        assert_eq!(out, [0.4, 0.4, 0.0, 0.0, -0.2, -0.2, 0.0, 0.0]);
+        // With the gain, clamped.
+        interleave(&[[1.0, 1.0], [0.5, 0.5]], 4.0, &[], 1.0, 4, &mut out);
+        assert_eq!(out, [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        // The menu's volume 0 is silence on USB too (its gain, B33/M-S1).
+        let usb = Config::from_vars(|k| (k == "LARP_DS_SPEAKER").then(|| "1".into()));
+        live::set_volume(Some(0));
+        assert_eq!(usb_speaker_gain(&usb), 0.0);
+        live::set_volume(Some(50));
+        assert!((usb_speaker_gain(&usb) - 0.5).abs() < 1e-6);
+        live::set_volume(None);
+        assert!((usb_speaker_gain(&usb) - 1.0).abs() < 1e-6);
+        // The variable's gain wins over the menu's.
+        live::set_gain_db(6.0);
+        assert!((speaker_gain_now(&usb) - 10f32.powf(0.3)).abs() < 1e-4);
+        let gained = Config::from_vars(|k| (k == "LARP_SPEAKER_GAIN_DB").then(|| "0".into()));
+        assert_eq!(speaker_gain_now(&gained), 1.0);
+        live::set_gain_db(0.0);
+    }
+
+    /// B31: the finder is off unless its variable turns it on.
+    #[test]
+    fn finder_desligado_por_padrao() {
+        let _alone = live::test_alone();
+        let speaker = Config::from_vars(|k| (k == "LARP_DS_SPEAKER").then(|| "1".into()));
+        let bt_off = bt::BtConfig::from_vars(|_| None);
+        assert!(!speaker.find);
+        assert!(!finding(&speaker, &bt_off));
+        assert!(!tallies(&speaker, &bt_off, false), "the mixer's groups are not tallied");
+    }
+
+    /// B31: once its lines are spent the finder stops the tallying; the
+    /// probe never does.
+    #[test]
+    fn sonda_para_quando_esgota() {
+        let _alone = live::test_alone();
+        let find = Config::from_vars(|k| matches!(k, "LARP_DS_SPEAKER" | "LARP_DS_SPEAKER_FIND").then(|| "1".into()));
+        let bt_off = bt::BtConfig::from_vars(|_| None);
+        assert!(tallies(&find, &bt_off, false));
+        assert!(!tallies(&find, &bt_off, true));
+        let probe = Config::from_vars(|k| (k == "LARP_MIX_PROBE").then(|| "1".into()));
+        assert!(tallies(&probe, &bt_off, true));
+        // The finder's budget runs out.
+        let mut f = Finder::default();
+        let mut t = 0;
+        while f.lines < FIND_MOST_LINES && t < 1_000_000 {
+            let groups: Vec<(usize, u32, f32)> = (0..40).map(|i| (i, i as u32 + 1, 0.5)).collect();
+            f.second(t, &groups, &[]);
+            t += FIND_QUIET_S + 1;
+        }
+        assert_eq!(f.lines, FIND_MOST_LINES);
+    }
+
+    /// M-S3: "in the pad alone" silences what the pad plays, only while the
+    /// pad takes sound; the other routes silence nothing.
+    #[test]
+    fn so_no_controle_zera_o_que_o_controle_toca() {
+        use live::Route::{Both, Off, Pad, Pc};
+        assert!(only_pad_silences(Some(Pad), true, Some(10)));
+        assert!(only_pad_silences(Some(Pad), true, Some(ONLY_PAD_READY_MS)));
+        assert!(!only_pad_silences(Some(Pad), false, Some(10)), "a group the pad does not play stays");
+        for route in [None, Some(Both), Some(Pc), Some(Off)] {
+            assert!(!only_pad_silences(route, true, Some(10)), "{route:?}");
+        }
+        // The call's groups are the sixteen SpchDsp ones, not the scanner's.
+        assert!(is_call_group(joaat("SpchDsp_3")) && is_call_group(joaat("SpchDsp_15")));
+        assert!(!is_call_group(joaat("ScannerPos")) && !is_call_group(joaat("Speech")));
+        // "Calls" alone takes no radio; with the radio it takes both.
+        assert!(speaker_takes(live::Speaker::Calls, joaat("SpchDsp_6")));
+        assert!(!speaker_takes(live::Speaker::Calls, joaat("ScannerFE")));
+        assert!(speaker_takes(live::Speaker::CallsRadio, joaat("ScannerFE")));
+        assert!(!speaker_takes(live::Speaker::Off, joaat("SpchDsp_6")));
+    }
+
+    /// M-S3: with no pad taking sound (it went, is muted, or never was) a
+    /// call is never taken out of the mix: it stays on the PC.
+    #[test]
+    fn so_no_controle_nunca_zera_sem_controle() {
+        use live::Route::Pad;
+        assert!(!only_pad_silences(Some(Pad), true, None), "never there");
+        assert!(!only_pad_silences(Some(Pad), true, Some(ONLY_PAD_READY_MS + 1)), "the pad went");
+    }
+
+    /// The player's route wins over the variables; without one they say.
+    #[test]
+    fn o_roteamento_vence_a_variavel() {
+        use live::Route::{Both, Off, Pad, Pc};
+        for var in [false, true] {
+            assert!(live::pad_plays(Some(Pad), var) && live::pad_plays(Some(Both), var));
+            assert!(!live::pad_plays(Some(Pc), var) && !live::pad_plays(Some(Off), var));
+            assert_eq!(live::pad_plays(None, var), var);
+        }
     }
 }

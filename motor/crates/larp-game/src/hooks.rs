@@ -1176,7 +1176,7 @@ pub struct Speech {
 /// comes back is up to the title: its recovery thread (title+0x1DA_8740)
 /// sets the outputs up again on a device change and leaves the mode when
 /// the setup had failed at init; entered from the audio loop (no render
-/// endpoint), nothing seen leaves it until the title restarts. The mode is
+/// endpoint), nothing of the title's leaves it: see [`AudioOutput`]. The mode is
 /// also the engine's vtable +0x10, so a virtual call elsewhere would reach
 /// the hook too; none was found.
 ///
@@ -1201,6 +1201,71 @@ pub struct AudioMixUnlock {
     /// title gives up on an output, 0 when it has one again; hooked to say
     /// so, every register kept.
     pub no_output: Function,
+    pub output: AudioOutput,
+}
+
+/// The title's sound output and the state its recovery goes by (`larp_hle`
+/// `audio_watch`). Offsets in the image, then in the engine, in its stream
+/// manager (`engine+0x3CED0`) and in a ring of it.
+///
+/// The audio loop (title+0x1E9_5040) turns `asked` (set by the title's
+/// `IMMNotificationClient`, title+0x43A_D600, when `done` and not
+/// `reopening`) into a signal to the recovery thread, with `reopening` 1
+/// and `done` 0; that thread opens the output, again every 100 ms until it
+/// works, sets `done`, and leaves the mode without an output only if
+/// `boot_failed`, which it clears. The loop enters that mode whenever it
+/// finds `devices` 0, also in the middle of a reopening, without
+/// `boot_failed`: the mode then outlives the recovery, and the mix
+/// (title+0x526_7720) writes zeros. Read in this build's code.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioOutput {
+    /// Pointer to the engine.
+    pub engine: usize,
+    /// Byte: the setup failed at the title's start.
+    pub boot_failed: usize,
+    /// The title's clock (ms) at the output's last period.
+    pub last_pump_ms: usize,
+    /// `pump(manager, reset, wait_ms)`: waits for the stream's event and
+    /// gives it a period from the rings. In the audio loop at
+    /// title+0x1E9_5040, which the PCs seen so far do not run.
+    pub pump: Function,
+    /// `pump(manager, reset)` of the audio loop the PCs run
+    /// (title+0x43A_DC40, its thread made at title+0x43A_DC30): the same
+    /// period without the wait, which its `wait(manager, reset)`
+    /// (title+0x43A_DE50, 100 ms per event) did before.
+    pub pump_after_wait: Function,
+    /// `ring_read(ring, to, bytes, channel)`.
+    pub ring_read: Function,
+    /// In the engine: bytes, but for the count of active devices at the last
+    /// opening and the pointer to the open device's id (`IMMDevice::GetId`).
+    pub no_output: usize,
+    pub paused: usize,
+    pub background: usize,
+    pub asked: usize,
+    pub reopening: usize,
+    pub done: usize,
+    pub open: usize,
+    pub devices: usize,
+    pub device_id: usize,
+    /// In the manager: how many streams, the rings (one per stream,
+    /// `ring_size` apart: the samples' pointer, their length in bytes) and
+    /// the channels.
+    pub streams: usize,
+    pub rings: usize,
+    pub ring_size: usize,
+    pub channels: usize,
+    /// The title's own reopening on a stall, in both loops' waits (the
+    /// pump of title+0x43A_E310 and the wait of title+0x43A_DE50): when a
+    /// wait for the stream's event fails and more than 100 ms went by since
+    /// the last period, the miss is counted in `stalls` (a dword in the
+    /// image, zeroed by every period on time), then the check is called
+    /// (`E8`, to title+0x43A_E1A0, which calls each stream's `Reset` and
+    /// says true if one fails), and the `reset` out byte is set, so that
+    /// the audio loop reopens the output for about a second, if the check
+    /// says true or `stalls` is 4 or more. Every call of the check in the
+    /// image, one per wait.
+    pub stall_check: &'static [Site],
+    pub stalls: usize,
 }
 
 impl AudioMixUnlock {
@@ -1329,6 +1394,50 @@ pub struct FirstPerson {
     pub view_state_layout: ViewStateLayout,
 }
 
+/// Bytes of the title compared, and never written, before a hook that
+/// relies on them goes in.
+#[derive(Debug, Clone, Copy)]
+pub struct Site {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// The title's allocator of ranges with 16-bit links (`apps/larp`
+/// `alloc16.rs`, `LARP_ALLOC16_RACE_FIX`), as read in the image.
+///
+/// Its nodes (20 bytes: next and previous range +0 and +2, next and previous
+/// free range +4 and +6, offset +8, size +0xC) are in one array; a slot
+/// (48 bytes) owns two of them for good. Every function that changes a node
+/// takes the allocator's lock, but `slot_ensure` reads the slot's size before
+/// it, then frees and allocates in lock sections of their own.
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(object, size, slot) -> entry or null`.
+    pub slot_ensure: Function,
+    /// The allocator's lock (a recursive one: owner +4, count +0x10) and the
+    /// title's lock and unlock of it, each with the lock in rcx.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// The starts of both, and where the slot's free takes and gives back
+    /// that lock: they name the three offsets above.
+    pub sites: &'static [Site],
+}
+
+/// The title's record sets (`apps/larp` `alloc16.rs`,
+/// `LARP_ALLOC16_WATCH`), as read in the image: buffer +8, records +0x24,
+/// bytes used +0x26, capacity +0x28, the last three 16 bits wide. Records
+/// lie at the buffer's end: the newest at buffer + capacity - used.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSets {
+    /// `grow(set, bytes)`: room for `bytes` more, in a larger buffer when
+    /// they do not fit. The one place the sets' used bytes go up.
+    pub grow: Function,
+    /// The reads of both fields, the 16-bit store of the new capacity, and
+    /// the growth rule (twice the capacity and 0x100).
+    pub sites: &'static [Site],
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1443,6 +1552,10 @@ pub struct Hooks {
     /// The crowd's and the traffic's density getters
     /// (`larp_hle::population`).
     pub population: Option<Population>,
+    /// The title's 16-bit range allocator (`LARP_ALLOC16_RACE_FIX`).
+    pub range_allocator: Option<RangeAllocator>,
+    /// The title's 16-bit record sets (`LARP_ALLOC16_WATCH`).
+    pub record_sets: Option<RecordSets>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2130,6 +2243,35 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    range_allocator: Some(RangeAllocator {
+        // push rsi, rdi, rbp, rbx; sub rsp, 28h.
+        slot_ensure: Function { rva: 0xBC_0380, entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        sites: &[
+            // Six pushes.
+            Site { rva: 0x4B40, bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53] },
+            // mov rax, [rcx]; dec dword [rcx+10h].
+            Site { rva: 0x4D9_DAB0, bytes: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10] },
+            // lea rcx, [the lock]; call lock.
+            Site { rva: 0xBC_04D8, bytes: &[0x48, 0x8D, 0x0D, 0x91, 0x89, 0xAF, 0x06, 0xE8, 0x5C, 0x46, 0x44, 0xFF] },
+            // jmp unlock.
+            Site { rva: 0xBC_050A, bytes: &[0xE9, 0xA1, 0xD5, 0x1D, 0x04] },
+        ],
+    }),
+    record_sets: Some(RecordSets {
+        // push r14, rsi, rdi, rbp, rbx.
+        grow: Function { rva: 0x4DA_2E30, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+        sites: &[
+            // movzx ebp, word [rcx+26h]; movzx eax, word [rcx+28h].
+            Site { rva: 0x4DA_2E3A, bytes: &[0x0F, 0xB7, 0x69, 0x26, 0x0F, 0xB7, 0x41, 0x28] },
+            // mov word [r14+28h], di.
+            Site { rva: 0x4DA_2EB0, bytes: &[0x66, 0x41, 0x89, 0x7E, 0x28] },
+            // add ecx, 100h, back to add ecx, ecx.
+            Site { rva: 0x4DA_2FD6, bytes: &[0x81, 0xC1, 0x00, 0x01, 0x00, 0x00, 0xEB, 0xF5] },
+        ],
+    }),
     audio_mix_unlock: Some(AudioMixUnlock {
         // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
         rva: 0x526_7747,
@@ -2143,6 +2285,38 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        output: AudioOutput {
+            engine: 0xA92_4088,
+            boot_failed: 0x9AE_A330,
+            last_pump_ms: 0x9AE_A538,
+            // push r15, r14, r13.
+            pump: Function { rva: 0x43A_E310, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            // push r15, r14, r13.
+            pump_after_wait: Function { rva: 0x43A_DF30, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            // push r15, r14, rsi.
+            ring_read: Function { rva: 0x526_7620, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+            no_output: 0x3_CDF9,
+            paused: 0x3_CDFA,
+            background: 0x3_CEA8,
+            asked: 0x3_CEBA,
+            reopening: 0x3_CEBB,
+            done: 0x3_CEBC,
+            open: 0x3_DD84,
+            devices: 0x3_DD80,
+            device_id: 0x3_CE40,
+            streams: 0x52C,
+            rings: 0x530,
+            ring_size: 0x58,
+            channels: 0xE1C,
+            // call title+0x43A_E1A0, between `inc [stalls]` and
+            // `cmp [stalls], 4`: in the wait of the loop the PCs run, then
+            // in the pump of the other.
+            stall_check: &[
+                Site { rva: 0x43A_DF07, bytes: &[0xE8, 0x94, 0x02, 0x00, 0x00] },
+                Site { rva: 0x43A_E52A, bytes: &[0xE8, 0x71, 0xFC, 0xFF, 0xFF] },
+            ],
+            stalls: 0x9AE_A940,
+        },
     }),
     mix_output: Some(MixOutput {
         // push rsi, rdi, rbx; sub rsp, 0A0h; mov rsi, [rcx+7B0h].
@@ -2347,6 +2521,23 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// The slot's free names the lock and both functions the table has, by
+    /// the displacements in its own bytes.
+    #[test]
+    fn the_range_allocator_table_names_its_own_lock() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.range_allocator)
+            .expect("the build's entry");
+        let aim = |site: &Site, at: usize| {
+            let disp = i32::from_le_bytes(site.bytes[at..at + 4].try_into().unwrap());
+            (site.rva + at + 4).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!((p.sites[0].rva, p.sites[1].rva), (p.lock, p.unlock));
+        assert_eq!(aim(&p.sites[2], 3), p.lock_object);
+        assert_eq!(aim(&p.sites[2], 8), p.lock);
+        assert_eq!(aim(&p.sites[3], 1), p.unlock);
     }
 
     /// The density getters: five distinct functions, each entry whole

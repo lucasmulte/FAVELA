@@ -87,11 +87,225 @@
 //!
 //! Adapted from the screen of our engine before this one (its `preload.rs`, of
 //! 02/12/2026), GPL-3.0-or-later as this repository.
+//!
+//! FAVELA (19/12/2026): the preparation looks like a step of the game's own
+//! loading screen ([`Layout`], `LARP_SPLASH_STYLE=antiga`: as before): from
+//! the first moment the picture fills the whole monitor, with a small tab in
+//! the lower left corner (FAVELA, what is being done, the count, a thin bar,
+//! the times and Esc). The screen does not grow then (it has the monitor
+//! already): it fades over the game, as the card does. A window with its
+//! frame (`display_mode = windowed`) keeps the small square screen.
+//!
+//! FAVELA (20/12/2026): and it goes through several pictures, each with a
+//! tip, as a game's loading screen does (`telas`, `screen::slides`;
+//! `LARP_SPLASH_TELAS=0`: one picture, no tip). Ours come with the program.
+//!
+//! FAVELA (20/12/2026, the owner's correction; the default since): all of the
+//! above is `LARP_SPLASH_STYLE=telas` now. The loading screen is the game's
+//! own ([`Estilo::Jogo`], [`no_jogo`]), with the progress inside it: nothing
+//! of ours but a small block in the lower left corner (`linha`) and, in a
+//! long wait, a tip that comes down and goes (`dica`).
+//!
+//! * Until the game presents, a black window with the block; from its second
+//!   frame the block is over the game's frames ([`card_on`]).
+//! * The title has its input at once (`crate::pipeline::make`, `solta_cedo`)
+//!   and goes by itself to its loading screen; its world waits, whole, at its
+//!   render phases (`wait_until_all_made`), for both parts in one wait if it
+//!   comes there early. One count, one line, that never go back.
+//! * While it waits the title presents black: its own last pictures are held
+//!   over it, from the card's memory (`guardado`).
+//! * Once it has shown a picture no window of ours covers it again. If the
+//!   block cannot be drawn, the bar at the top has the count as without a
+//!   screen. Our pictures do not come back in any case.
+//! * The keys are the game's. Esc: short, the game's window minimized, only
+//!   while the title waits for its pipelines; held two seconds, the block and
+//!   the held pictures go (the title still waits).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
+
+pub(crate) mod dica;
+pub(crate) mod guardado;
+mod linha;
+mod telas;
+
+/// Reduced motion (the menu's `menu_reduce_motion`): one picture is the next
+/// at once, without giving way.
+static CALM: AtomicBool = AtomicBool::new(false);
+
+pub fn set_calm(on: bool) {
+    CALM.store(on, Ordering::Relaxed);
+}
+
+fn calm() -> bool {
+    CALM.load(Ordering::Relaxed)
+}
+
+/// `LARP_SPLASH_STYLE`: how the preparation is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Estilo {
+    /// The progress inside the game's own loading screen (the default, and
+    /// any value that is none of the others).
+    Jogo,
+    /// `telas`: our pictures with tips, as on 19 and 20/12.
+    Telas,
+    /// `antiga`: the square screen, as before 19/12.
+    Antiga,
+}
+
+fn parse_estilo(value: Option<&str>) -> Estilo {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("telas") => Estilo::Telas,
+        Some("antiga" | "old" | "classic" | "0" | "off") => Estilo::Antiga,
+        _ => Estilo::Jogo,
+    }
+}
+
+#[cfg(not(test))]
+fn estilo() -> Estilo {
+    static ESTILO: std::sync::OnceLock<Estilo> = std::sync::OnceLock::new();
+    *ESTILO.get_or_init(|| {
+        let estilo = parse_estilo(std::env::var("LARP_SPLASH_STYLE").ok().as_deref());
+        tracing::info!(target: "larp_gpu::host", ?estilo, "splash: the preparation's style (LARP_SPLASH_STYLE: jogo, telas, antiga)");
+        estilo
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The style of a test: the tests from before 20/12 are of `telas`.
+    static ESTILO: std::cell::Cell<Estilo> = const { std::cell::Cell::new(Estilo::Telas) };
+}
+
+/// Held by a test that sets the language, or whose result hangs on it: it is
+/// the whole process's.
+#[cfg(test)]
+pub(crate) fn idioma_de_teste() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+fn estilo() -> Estilo {
+    ESTILO.get()
+}
+
+/// Whether the progress is inside the game's own loading screen: the style,
+/// and something to show it in (neither `LARP_SPLASH=0` nor the launcher's
+/// preparation, where there is no game on the screen).
+#[cfg(not(test))]
+pub(crate) fn no_jogo() -> bool {
+    static NO_JOGO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_JOGO.get_or_init(|| estilo() == Estilo::Jogo && on())
+}
+
+#[cfg(test)]
+pub(crate) fn no_jogo() -> bool {
+    estilo() == Estilo::Jogo
+}
+
+/// A switch that is on unless it says `0`, `off`, `no` or `nao`.
+pub(crate) fn chave(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "no" | "nao"))
+}
+
+/// The whole opening's count ([`linha::Conta`]), and its time left ([`linha::Tempo`]).
+static CONTA: Mutex<linha::Conta> = Mutex::new(linha::Conta::nova());
+static TEMPO: Mutex<linha::Tempo> = Mutex::new(linha::Tempo::novo());
+/// The clock of [`TEMPO`].
+static RELOGIO: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// What the count was when the title's render phases began (`u64::MAX`: not yet).
+static CONTA_NAS_FASES: AtomicU64 = AtomicU64::new(u64::MAX);
+/// How the part ended ([`linha::Fim`]'s number), once [`READY`] is set; and
+/// whether it was let go with something left.
+static FIM: AtomicU8 = AtomicU8::new(0);
+static LARGADA: AtomicBool = AtomicBool::new(false);
+/// The user took the progress away (Esc held): nothing takes its place.
+static TIRADA: AtomicBool = AtomicBool::new(false);
+
+/// The preparation was let go with something left to make.
+pub(crate) fn parou() {
+    LARGADA.store(true, Ordering::Release);
+}
+
+/// What the title's render phases are still to add to the count.
+pub(crate) fn por_vir() -> u64 {
+    use crate::prep::Stage;
+    if !no_jogo() {
+        return 0;
+    }
+    let known = !matches!(crate::prep::stage(), Stage::Boot | Stage::Part1 | Stage::Between | Stage::Part2 { counting: true });
+    let from = CONTA_NAS_FASES.load(Ordering::Relaxed);
+    linha::por_vir(crate::prep::parts(), known, TOTAL.load(Ordering::Relaxed), (from != u64::MAX).then_some(from))
+}
+
+/// The share made in thousandths, if there is a total to trust.
+fn parte_feita() -> Option<u16> {
+    let (made, total) = (MADE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed));
+    let ahead = por_vir();
+    let mut conta = CONTA.lock().unwrap_or_else(|e| e.into_inner());
+    let known = crate::prep::stage() != crate::prep::Stage::Boot && (total != 0 || conta.tocada());
+    known.then(|| conta.parte(made, total, ahead))
+}
+
+/// What the taskbar's button has the share of.
+fn para_a_barra() -> (u64, u64) {
+    if no_jogo() {
+        return parte_feita().map_or((0, 0), |p| (u64::from(p), 1000));
+    }
+    (MADE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed))
+}
+
+/// What the block says now, in the part that began at `opened`.
+fn diz_agora(opened: Instant) -> linha::Diz {
+    use crate::prep::Reason;
+    let parte = parte_feita();
+    // The time left is the whole opening's count's own (`linha::Tempo`: its
+    // rate, said only once it holds); "N of M" once M is the true total.
+    let (feitos, de) = {
+        let conta = CONTA.lock().unwrap_or_else(|e| e.into_inner());
+        (conta.feitos(), conta.de())
+    };
+    let tempo = parte.and_then(|_| {
+        let at = RELOGIO.get_or_init(Instant::now).elapsed();
+        TEMPO.lock().unwrap_or_else(|e| e.into_inner()).olha(at, feitos.0, feitos.1)
+    });
+    linha::diz(linha::Agora {
+        fim: ready_at().map(|_| match FIM.load(Ordering::Relaxed) {
+            1 => linha::Fim::Segue,
+            2 => linha::Fim::Parou,
+            _ => linha::Fim::Pronto,
+        }),
+        mundo: PART.load(Ordering::Relaxed) == 2,
+        parte,
+        tempo,
+        de: parte.and(de),
+        ha: opened.elapsed(),
+        esc: ESC_HELD.load(Ordering::Relaxed).then_some(if card_now() == Card::Up && !seen() { "splash.esc_hold_card" } else { "splash.esc_hold_show" }),
+        aviso: crate::prep::notice_key(),
+        razao: match crate::prep::reason() {
+            r @ (Reason::Resume | Reason::NewBuild | Reason::NewDriver) => Some(r.key()),
+            Reason::Cold | Reason::Warm => None,
+        },
+        calmo: calm(),
+    })
+}
+
+/// How long the block stays once the title was let go, and how long it takes
+/// to fade.
+fn saida() -> (Duration, Duration) {
+    if !no_jogo() {
+        return (STAY_P2, FADE);
+    }
+    let stay = match FIM.load(Ordering::Relaxed) {
+        1 => Duration::ZERO,
+        2 => linha::PAROU,
+        _ => linha::PRONTO,
+    };
+    (stay, linha::SAI)
+}
 
 /// How long the screen takes to show, to grow over the game's window, what it
 /// stays over it for the game's picture to come, and to fade.
@@ -252,6 +466,112 @@ const CARD_WORTH_S: u64 = 8;
 /// A frame presented this long ago still counts as the game presenting,
 /// for the card to go up ([`card_eligible`]).
 const CARD_RECENT: Duration = Duration::from_millis(500);
+/// FAVELA (19/12): how the preparation is laid out on a screen or a card: its
+/// lines in units of [`screen::BASE`], scaled by `unit` from (`ox`, `oy`).
+/// `tab`: the small tab in the lower left corner of a picture that fills a
+/// wide screen; else the square in the middle, as before.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layout {
+    tab: bool,
+    unit: f32,
+    ox: f32,
+    oy: f32,
+    /// The lines' sides, then the middle of each: the note and the button of
+    /// the limit on the processor, what is being done and the count, the bar,
+    /// the times and Esc.
+    left: f32,
+    right: f32,
+    note: f32,
+    said: f32,
+    bar: f32,
+    times: f32,
+    /// The least and the most of what changes as it loads, high.
+    top: f32,
+    bottom: f32,
+    /// The button of the limit on the processor: its left side.
+    cpu: f32,
+}
+
+/// The tab's ground round its lines: the sides, the top and the foot, in units.
+const TAB_PAD: [f32; 4] = [20.0, 10.0, 20.0, 8.0];
+
+impl Layout {
+    /// For a `width` by `height` screen: the tab where it is wide, in the new style (`tabs`).
+    fn of(width: i32, height: i32, tabs: bool) -> Layout {
+        let (w, h) = (width as f32, height as f32);
+        if tabs && w >= 1.2 * h && width >= 640 {
+            // (At 1080 lines the letters are 22 pixels high, at 2160 twice that.)
+            let unit = (h / 720.0).min(w / 1120.0).max(0.6);
+            let edge = 36.0 * unit;
+            let (left, bottom) = (32.0, 450.0);
+            return Layout {
+                tab: true,
+                unit,
+                ox: edge - (left - TAB_PAD[0]) * unit,
+                oy: h - edge - (bottom + TAB_PAD[3]) * unit,
+                left,
+                right: 492.0,
+                note: 374.0,
+                said: 398.0,
+                bar: 419.0,
+                times: 438.0,
+                top: 362.0,
+                bottom,
+                cpu: 372.0,
+            };
+        }
+        let unit = width.min(height) as f32 / screen::BASE;
+        Layout {
+            tab: false,
+            unit,
+            ox: (w - screen::BASE * unit) * 0.5,
+            oy: (h - screen::BASE * unit) * 0.5,
+            left: 32.0,
+            right: 448.0,
+            note: 392.0,
+            said: 414.0,
+            bar: 436.0,
+            times: 457.0,
+            top: 380.0,
+            bottom: 467.0,
+            cpu: 300.0,
+        }
+    }
+
+    fn at(&self, x: f32, y: f32) -> (f32, f32) {
+        (self.ox + x * self.unit, self.oy + y * self.unit)
+    }
+
+    /// The tab's ground (left, top, right, bottom), in pixels.
+    fn ground(&self) -> [f32; 4] {
+        let (l, t) = self.at(self.left - TAB_PAD[0], self.top - TAB_PAD[1]);
+        let (r, b) = self.at(self.right + TAB_PAD[2], self.bottom + TAB_PAD[3]);
+        [l, t, r, b]
+    }
+}
+
+/// The layout of a `width` by `height` screen or card now.
+fn layout(width: i32, height: i32) -> Layout {
+    Layout::of(width, height, loading_style())
+}
+
+/// `LARP_SPLASH_STYLE=telas`: our pictures fill the monitor, with a tab in the
+/// corner.
+fn loading_style() -> bool {
+    estilo() == Estilo::Telas
+}
+
+/// Whether a wait of the title's phases for `queued` pipelines, on an opening
+/// with nothing of a second part, has the loading screen too: every batch of
+/// the opening does, but for one over in a moment (`from`: the least that had
+/// it before, kept in the old style).
+pub(crate) fn batch_from(from: u64) -> u64 {
+    if estilo() == Estilo::Antiga { from } else { from.min(BATCH_SEEN) }
+}
+
+/// Fewer pipelines than this are made in about a second.
+const BATCH_SEEN: u64 = 300;
+
 /// The card's band is painted again at most this often (each paint is an
 /// upload of the band to the card, a few megabytes at 4K).
 const CARD_PAINT_GAP: Duration = Duration::from_millis(50);
@@ -261,6 +581,9 @@ const CARD_PAINT_GAP: Duration = Duration::from_millis(50);
 /// new size, and the band that changes as it loads (`band`), drawn again
 /// when what it says changes. RGBA, opaque, rows top to bottom. Each is
 /// numbered: the present sends to the card only what it does not have.
+///
+/// In the game's own loading screen ([`no_jogo`]) `full` is empty: there is
+/// the band alone, the block, with its alpha multiplied in.
 #[derive(Debug)]
 pub(crate) struct CardPicture {
     pub(crate) size: (u32, u32),
@@ -295,9 +618,14 @@ pub(crate) fn output(width: u32, height: u32, format: i32) {
     OUTPUT_FORMAT.store(format, Ordering::Relaxed);
 }
 
-fn output_now() -> (u32, u32) {
+pub(crate) fn output_now() -> (u32, u32) {
     let v = OUTPUT.load(Ordering::Relaxed);
     ((v >> 32) as u32, v as u32)
+}
+
+/// FAVELA (20/12): the size and the format of the buffers last presented (zeros: none yet).
+pub(crate) fn output_and_format() -> ((u32, u32), i32) {
+    (output_now(), OUTPUT_FORMAT.load(Ordering::Relaxed))
 }
 
 /// How long ago the last frame was presented; `None` before any.
@@ -319,9 +647,11 @@ pub fn up() -> bool {
 }
 
 /// Whether the title's input is held by the loading: what the game's input
-/// asks (`larp-hle`'s `gameinput`). The same as [`up`].
+/// asks (`larp-hle`'s `gameinput`). The same as [`up`]; in the game's own
+/// loading screen, only while a window of ours covers the game (the title's
+/// input is then the hold's alone, `crate::pipeline::holding_input`).
 pub fn holds_input() -> bool {
-    up()
+    if no_jogo() { covering() } else { up() }
 }
 
 /// Why the card cannot go up now, if it cannot: `switch` is
@@ -392,8 +722,8 @@ fn card_worth_it(parts: u8, left_s: u64) -> bool {
 
 /// The card's alpha `since` it began to fade: whole while it stays over the
 /// game's first frames, then eased to nothing; `None` once faded.
-fn card_alpha(since: Duration) -> Option<f32> {
-    let t = since.saturating_sub(STAY_P2).as_secs_f32() / FADE.as_secs_f32();
+fn card_alpha(since: Duration, (stay, fade): (Duration, Duration)) -> Option<f32> {
+    let t = since.saturating_sub(stay).as_secs_f32() / fade.as_secs_f32();
     (t < 1.0).then(|| 1.0 - ease(t))
 }
 
@@ -440,11 +770,18 @@ fn card_off(why: &str) {
 pub(crate) fn card_frame() -> Option<(Arc<CardPicture>, f32)> {
     let alpha = match card_now() {
         Card::Off => return None,
+        Card::Up if no_jogo() => {
+            let since = CARD_SINCE.lock().unwrap_or_else(|e| e.into_inner()).map_or(Duration::MAX, |at| at.elapsed());
+            // (Never quite 0: that is a block that went.)
+            ease(since.as_secs_f32() / linha::ENTRA.as_secs_f32()).max(0.004)
+        }
         Card::Up => 1.0,
         Card::Fading => {
             let since = CARD_FADE_AT.lock().unwrap_or_else(|e| e.into_inner()).map_or(Duration::MAX, |at| at.elapsed());
-            match card_alpha(since) {
+            match card_alpha(since, saida()) {
                 Some(a) => a,
+                // The block went; the game's held pictures go too, in a moment.
+                None if guardado::no_ar() => 0.0,
                 None => {
                     if CARD.compare_exchange(Card::Fading as u8, Card::Off as u8, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                         tracing::info!("splash: the card faded; the game is seen");
@@ -525,6 +862,10 @@ fn card_fallback(why: &'static str) {
     if was != Card::Up || seen() || covering() || ready_at().is_some() || !on() {
         return;
     }
+    if no_jogo() {
+        // The game stays what is seen; the bar at the top has the count.
+        return;
+    }
     let made = cover_game(part);
     tracing::info!(part, shown = made, "splash: the screen in place of the card");
 }
@@ -564,8 +905,11 @@ fn card_loop() {
     let mut progress: Option<taskbar::Progress> = None;
     let mut power_looked: Option<Instant> = None;
     let mut progress_on: isize = 0;
+    let mut tips = dica::Agenda::default();
     loop {
         if !card_up() {
+            guardado::solta();
+            dica::solta(true);
             // A stretch of the card ended: what it held is let go.
             if awake {
                 awake = false;
@@ -600,12 +944,15 @@ fn card_loop() {
                     card_fallback(why);
                     continue;
                 }
+                // (Its own picture stays on the screen, the system keeps it:
+                // better than a black window over it.)
+                CardCheck::Gap if no_jogo() && guardado::viu_imagem() => {}
                 CardCheck::Gap => {
                     card_gap();
                     continue;
                 }
             }
-        } else if CARD_FADE_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() > Duration::from_secs(3)) {
+        } else if CARD_FADE_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() > saida().0 + saida().1 + Duration::from_millis(2_600)) {
             // Fading with no frame to fade over: done all the same.
             card_off("faded with no frame presented");
             continue;
@@ -613,6 +960,9 @@ fn card_loop() {
         let opened = PART_OPENED.lock().unwrap_or_else(|e| e.into_inner()).or(*CARD_SINCE.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(now);
         if let Some(picture) = painter.step(output_now(), opened) {
             set_card_picture(Some(picture));
+        }
+        if no_jogo() {
+            tip(&mut tips, now, state, painter.face());
         }
         // While a screen is up (the first part's, before it hands over), its thread does the rest.
         if seen() {
@@ -629,7 +979,7 @@ fn card_loop() {
             crate::prep::set_notice(crate::prep::Notice::OnBattery, state == Card::Up && screen::on_battery());
         }
         if game != 0 {
-            let (made, total) = (MADE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed));
+            let (made, total) = para_a_barra();
             let p = match taskbar::Progress::of(state != Card::Up || ready_at().is_some(), made, total) {
                 taskbar::Progress::Share(share) if crate::prep::notice(crate::prep::Notice::BigShader) => taskbar::Progress::Paused(share),
                 other => other,
@@ -647,9 +997,30 @@ fn card_loop() {
         }
     }
     drop(painter);
+    guardado::solta();
+    dica::solta(true);
     // Nothing more to lay: the picture's memory goes.
     set_card_picture(None);
     taskbar::end();
+}
+
+/// The tips of a long wait at the title's render phases (`dica`): shown when
+/// one is due, and taken up once the title was let go.
+fn tip(tips: &mut dica::Agenda, now: Instant, state: Card, face: &str) {
+    dica::solta(false);
+    if state != Card::Up || ready_at().is_some() {
+        dica::recolhe();
+        return;
+    }
+    if !dica::ligadas() || !crate::prep::in_phases() {
+        return;
+    }
+    let Some(since) = crate::prep::phases_began_at() else { return };
+    let left = LEFT_S.load(Ordering::Relaxed);
+    let quiet = ESC_HELD.load(Ordering::Relaxed) || crate::menu::opened() || crate::bench::product();
+    if let Some(key) = tips.vez(now, since, (left != u64::MAX).then_some(left), COLD.load(Ordering::Relaxed), quiet) {
+        dica::mostra(key, output_now(), face);
+    }
 }
 
 /// Whether the card's thread waits for the second part (between the two
@@ -673,9 +1044,40 @@ struct CardKeys {
 }
 
 impl CardKeys {
+    /// In the game's own loading screen: Esc alone, and the key is the game's
+    /// too. Held, the block and the held pictures go; a short press minimizes
+    /// the game's window only while the title waits for its pipelines (else
+    /// it is the game's alone), and nothing of it while our menu is open.
+    fn look_no_jogo(&mut self, now: Instant, game: isize) {
+        if crate::menu::opened() || crate::bench::product() {
+            self.esc = Esc::default();
+            ESC_HELD.store(false, Ordering::Relaxed);
+            return;
+        }
+        let waits = crate::pipeline::title_waits();
+        let does = self.esc.look(now, screen::front_is(game) && screen::key_down(0x1b), esc_mode());
+        ESC_HELD.store(self.esc.held(now), Ordering::Relaxed);
+        match does {
+            EscDoes::Minimize if waits => {
+                tracing::info!("splash: Esc while the game waits for its shaders: its window is minimized, they go on being prepared");
+                screen::minimize(game);
+            }
+            EscDoes::Reveal => {
+                TIRADA.store(true, Ordering::Release);
+                CARD_REFUSED.store(true, Ordering::Release);
+                card_off("Esc held: the user's choice; the title still waits for its pipelines");
+            }
+            EscDoes::Minimize | EscDoes::Nothing => {}
+        }
+    }
+
     fn look(&mut self, now: Instant, game: isize) {
+        if no_jogo() {
+            self.look_no_jogo(now, game);
+            return;
+        }
         const KEYS: [i32; 4] = [0x25, 0x27, 0x43, 0x01];
-        let front = screen::front_is(game);
+        let front = screen::front_is(game) && !crate::bench::product();
         let pressed: [bool; 4] = std::array::from_fn(|i| front && screen::key_down(KEYS[i]));
         let edges: [bool; 4] = std::array::from_fn(|i| pressed[i] && !self.down[i]);
         self.down = pressed;
@@ -979,7 +1381,9 @@ fn cloak(window: isize, on: bool) -> bool {
 pub(crate) fn count(made: u64, of: u64) -> bool {
     // (In the launcher's preparation there is no screen, but the count is its status file's.)
     // (With the card up, the card has it: the bar at the top is not drawn with it.)
-    if !covering() && !card_up() && !crate::prep_only::on() {
+    // (Taken away by the user in the game's own loading screen: nothing in its place.)
+    let taken = no_jogo() && TIRADA.load(Ordering::Acquire);
+    if !covering() && !card_up() && !crate::prep_only::on() && !no_jogo() {
         return false;
     }
     MADE.store(made, Ordering::Relaxed);
@@ -999,7 +1403,9 @@ pub(crate) fn count(made: u64, of: u64) -> bool {
         crate::prep::eta_shown()
     };
     LEFT_S.store(left.unwrap_or(u64::MAX), Ordering::Relaxed);
-    true
+    // (In the game's own loading screen the count goes on while the bar at the
+    // top shows it, for the block's return.)
+    taken || covering() || card_up() || crate::prep_only::on()
 }
 
 /// The title has its input: the game is shown at its next frame (in the
@@ -1009,6 +1415,16 @@ pub(crate) fn ready() {
         let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
         let first = ready.is_none();
         if first {
+            use crate::prep::Stage;
+            let second_comes = PART.load(Ordering::Acquire) == 1 && crate::prep::parts() >= 2 && matches!(crate::prep::stage(), Stage::Part1 | Stage::Between);
+            let fim = if LARGADA.load(Ordering::Acquire) {
+                linha::Fim::Parou
+            } else if second_comes {
+                linha::Fim::Segue
+            } else {
+                linha::Fim::Pronto
+            };
+            FIM.store(fim as u8, Ordering::Relaxed);
             FRAMES_SINCE_READY.store(0, Ordering::Relaxed);
             HANDOFF_MS.store(u64::MAX, Ordering::Relaxed);
             *ready = Some(Instant::now());
@@ -1091,8 +1507,8 @@ pub(crate) fn presented(window: usize) {
             tracing::info!(
                 "splash: card handoff ready_to_game_frame_ms={ms} frames_with_card={} stay_ms={} fade_ms={} part={}",
                 CARD_FRAMES.load(Ordering::Relaxed),
-                STAY_P2.as_millis(),
-                FADE.as_millis(),
+                saida().0.as_millis(),
+                saida().1.as_millis(),
                 PART.load(Ordering::Relaxed)
             );
             crate::prep::on(crate::prep::Event::GameFrame);
@@ -1103,7 +1519,7 @@ pub(crate) fn presented(window: usize) {
         && in_game()
         && !CARD_REFUSED.load(Ordering::Acquire)
         && on()
-        && (CARD_GAP_COVER.load(Ordering::Acquire) || (PART.load(Ordering::Acquire) == 1 && card_worth_it(crate::prep::parts(), LEFT_S.load(Ordering::Relaxed))))
+        && (CARD_GAP_COVER.load(Ordering::Acquire) || no_jogo() || (PART.load(Ordering::Acquire) == 1 && card_worth_it(crate::prep::parts(), LEFT_S.load(Ordering::Relaxed))))
     {
         // The first part (worth it: `card_worth_it`): the game presents under
         // the screen; the card goes up on its frames, and the screen hands its
@@ -1140,6 +1556,9 @@ pub(crate) fn made_now() -> u64 {
 /// game's windows now, counting (`crate::prep::phases_begin`). Whether it
 /// did.
 pub(crate) fn second_batch_counting() -> bool {
+    if no_jogo() {
+        return fases_no_jogo();
+    }
     if !on() || seen() || covering() || card_up() {
         return false;
     }
@@ -1160,6 +1579,40 @@ pub(crate) fn second_batch_counting() -> bool {
     made
 }
 
+/// The title reached its render phases, the progress inside its own loading
+/// screen: with the first part still being made the same block and the same
+/// count go on; else the block comes back over the game. Never a window.
+/// Whether the block is there.
+fn fases_no_jogo() -> bool {
+    P2_EARLY.store(true, Ordering::Release);
+    COUNTING.store(true, Ordering::Relaxed);
+    if ready_at().is_none() {
+        CONTA_NAS_FASES.store(TOTAL.load(Ordering::Relaxed), Ordering::Relaxed);
+        PART.store(2, Ordering::Release);
+        tracing::info!(card = card_up(), "splash: the title's render phases begin, the first part still being made: one progress for both");
+        return card_up() || covering();
+    }
+    CONTA_NAS_FASES.store(0, Ordering::Relaxed);
+    begin_part2(0);
+    card_on(2)
+}
+
+/// [`second_batch`] in the game's own loading screen.
+fn lote_no_jogo(queued: u64) -> bool {
+    COUNTING.store(false, Ordering::Relaxed);
+    if ready_at().is_none() {
+        // What [`fases_no_jogo`] began, or a warm opening's list that is not
+        // done yet: it goes on as it is.
+        PART.store(2, Ordering::Release);
+    } else {
+        begin_part2(queued);
+        card_on(2);
+    }
+    crate::prep::on(crate::prep::Event::PhasesCounted(queued));
+    tracing::info!(queued, card = card_up(), "splash: the pipelines of the title's render phases are counted; its world waits for them");
+    card_up() || covering()
+}
+
 /// The title's render phases queue `queued` more pipelines and wait for them
 /// (the second batch of a first opening, after the start is pressed): the
 /// screen has that part's count now, coming back over the game's windows
@@ -1177,6 +1630,9 @@ pub(crate) fn second_batch(queued: u64) -> bool {
     }
     if !on() {
         return false;
+    }
+    if no_jogo() {
+        return lote_no_jogo(queued);
     }
     if P2_EARLY.load(Ordering::Acquire) {
         if !seen() && !card_up() {
@@ -1214,6 +1670,18 @@ pub(crate) fn second_batch(queued: u64) -> bool {
 /// The second part begins, with `queued` pipelines to make (0: still being
 /// counted): its count, its time and its handover start afresh.
 fn begin_part2(queued: u64) {
+    if no_jogo() {
+        // One count for the two parts of an opening; another batch (a warm
+        // opening's) has its own.
+        let mut conta = CONTA.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::prep::parts() >= 2 {
+            conta.segue(MADE.load(Ordering::Relaxed));
+        } else {
+            *conta = linha::Conta::nova();
+            *TEMPO.lock().unwrap_or_else(|e| e.into_inner()) = linha::Tempo::novo();
+        }
+        TIRADA.store(false, Ordering::Release);
+    }
     PART.store(2, Ordering::Release);
     *READY.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *PART_OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -1282,7 +1750,8 @@ fn cover_game(part: u8) -> bool {
 pub(crate) fn second_batch_done() {
     COUNTING.store(false, Ordering::Relaxed);
     crate::prep::on(crate::prep::Event::PhasesReleased);
-    if PART.load(Ordering::Acquire) == 2 {
+    // (The second: a warm opening whose list was done during the phases.)
+    if PART.load(Ordering::Acquire) == 2 || (no_jogo() && ready_at().is_none()) {
         ready();
     } else {
         crate::prep::on(crate::prep::Event::GameFrame);
@@ -1423,6 +1892,15 @@ fn should_activate(front_none: bool, ours: bool, launcher: bool) -> bool {
     front_none || ours || launcher
 }
 
+/// Whether the screen that fills the monitor goes right under the window in
+/// front, of class `class`: a program the user went to. Not under the desktop
+/// or the taskbar (in front when the launcher minimizes itself: the screen
+/// would be behind the desktop, never seen), nor placed after a window above
+/// all others (it is under that one already, and could come above the others).
+fn goes_under(class: &str, topmost: bool) -> bool {
+    !topmost && !matches!(class, "" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
 /// What the system is told a press on the screen is (`WM_NCHITTEST`): in
 /// the first part it is dragged by any point; over the game's window in
 /// the second it is not dragged.
@@ -1504,6 +1982,9 @@ struct View {
     /// The button of the limit on the processor (`crate::prep::cpu_limit`,
     /// [`cpu_button`]); none once the title has its input.
     cpu: Option<String>,
+    /// FAVELA (20/12): in the game's own loading screen, what the block says
+    /// (the rest is empty then).
+    linha: Option<linha::Diz>,
 }
 
 /// The screen's bar.
@@ -1517,6 +1998,9 @@ enum Bar {
 
 /// What the screen shows now, in the part that began at `opened`.
 fn view(opened: Instant) -> View {
+    if no_jogo() {
+        return View { said: "", count: String::new(), bar: Bar::Share(0, 1), times: None, skip: None, note: None, cpu: None, linha: Some(diz_agora(opened)) };
+    }
     let (made, total) = (MADE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed));
     let ready = ready_at().is_some();
     let part = PART.load(Ordering::Relaxed);
@@ -1545,7 +2029,7 @@ fn view(opened: Instant) -> View {
         })
     };
     let cpu = (!ready).then(|| says_cpu(crate::prep::cpu_limit()));
-    View { said: larp_core::i18n::text(key), count, bar, times, skip, note, cpu }
+    View { said: larp_core::i18n::text(key), count, bar, times, skip, note, cpu, linha: None }
 }
 
 /// The button's text at `pct` percent: discreet, with the arrows that change it.
@@ -1555,29 +2039,30 @@ fn says_cpu(pct: u8) -> String {
 
 /// FAVELA (13/12): where the button of the limit on the processor is on a
 /// `width` by `height` screen (left, top, right, bottom): the right of the
-/// note's line, 300 to 448 wide and 382 to 402 high in its square of
-/// `screen::BASE`, inside the band painted again ([`band`]). A press there
+/// note's line ([`Layout`]), inside the band painted again ([`band`]). A press there
 /// (or the right arrow, or C) takes the next of `crate::prep::CPU_LIMITS`;
 /// the left arrow, the one before.
 fn cpu_button(width: i32, height: i32) -> [i32; 4] {
-    let unit = width.min(height) as f32 / screen::BASE;
-    let (ox, oy) = ((width as f32 - screen::BASE * unit) * 0.5, (height as f32 - screen::BASE * unit) * 0.5);
-    [
-        (ox + 300.0 * unit).floor() as i32,
-        (oy + 382.0 * unit).floor() as i32,
-        (ox + 448.0 * unit).ceil() as i32,
-        (oy + 402.0 * unit).ceil() as i32,
-    ]
+    let lay = layout(width, height);
+    let ((l, t), (r, b)) = (lay.at(lay.cpu, lay.note - 10.0), lay.at(lay.right, lay.note + 10.0));
+    [l.floor() as i32, t.floor() as i32, r.ceil() as i32, b.ceil() as i32]
 }
 
 /// Whether the point (`x`, `y`) of a `width` by `height` screen is on the button.
 fn on_cpu_button(x: i32, y: i32, width: i32, height: i32) -> bool {
+    if no_jogo() {
+        return false;
+    }
     let [l, t, r, b] = cpu_button(width, height);
     x >= l && x < r && y >= t && y < b
 }
 
 /// The user changes the limit from the screen: `up`, the next; else the one before.
 fn cpu_press(up: bool) {
+    // (In the game's own loading screen there is no such button: F10 has it.)
+    if crate::bench::product() || no_jogo() {
+        return;
+    }
     let next = crate::prep::cpu_limit_next(crate::prep::cpu_limit(), up);
     tracing::info!(target: "larp_gpu::host", "splash: the user chose a cpu limit of {next}% for the preparation");
     crate::prep::choose_cpu_limit(next);
@@ -1621,19 +2106,16 @@ fn repaint_due(last: Option<&View>, now: &View, since: Duration) -> bool {
 
 /// The part of a `width` by `height` screen that changes as it loads (left,
 /// top, right, bottom), inside it: the text's line, the bar and the line
-/// of the times and Esc, and the note above (`screen::draw`: 382 to 467 high, 32 to 448 wide
-/// in its square of `BASE`), with two pixels more round it for the bar's
+/// of the times and Esc, and the note above (`screen::draw`, [`Layout`]), with two pixels more round it for the bar's
 /// soft edge. Only that is painted again; the rest is the background.
 fn band(width: i32, height: i32) -> [i32; 4] {
     const MARGIN: i32 = 2;
-    let unit = width.min(height) as f32 / screen::BASE;
-    let (ox, oy) = ((width as f32 - screen::BASE * unit) * 0.5, (height as f32 - screen::BASE * unit) * 0.5);
-    let r = [
-        (ox + 32.0 * unit).floor() as i32 - MARGIN,
-        (oy + 380.0 * unit).floor() as i32 - MARGIN,
-        (ox + 448.0 * unit).ceil() as i32 + MARGIN,
-        (oy + 467.0 * unit).ceil() as i32 + MARGIN,
-    ];
+    if no_jogo() {
+        return linha::regiao(width, height);
+    }
+    let lay = layout(width, height);
+    let ((l, t), (r, b)) = (lay.at(lay.left, lay.top), lay.at(lay.right, lay.bottom));
+    let r = [l.floor() as i32 - MARGIN, t.floor() as i32 - MARGIN, r.ceil() as i32 + MARGIN, b.ceil() as i32 + MARGIN];
     inside(r, width, height)
 }
 
@@ -1827,6 +2309,8 @@ fn fitted(pw: f32, ph: f32, w: f32, h: f32, cover: bool) -> (f32, f32, f32, f32)
 
 /// The screen's window, on its own thread (GDI: nothing of the host's).
 mod screen {
+    mod slides;
+
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
@@ -1874,6 +2358,20 @@ mod screen {
     /// neutral backdrop ([`background`]). Where the picture came from, and why
     /// there is none, is always in the log.
     fn picture_of_the_screen() -> Option<Picture> {
+        // None of ours, nor of the launcher's, in the game's own loading screen.
+        if super::no_jogo() {
+            return None;
+        }
+        // FAVELA (19/12): a wide picture of the user's, for the whole screen, where there is one.
+        if super::loading_style()
+            && let Some(wide) = wide_picture()
+        {
+            let (picture, source) = pick_picture(Some(wide.into_os_string()));
+            if let (Some(p), Source::Variable(path)) = (&picture, &source) {
+                tracing::info!(source = "wide", path = %path.display(), width = p.width, height = p.height, "splash: the picture is the user's for the whole screen");
+                return picture;
+            }
+        }
         let (picture, source) = pick_picture(std::env::var_os("LARP_SPLASH_IMAGE"));
         match (&picture, &source) {
             (Some(p), Source::Variable(path)) => {
@@ -1885,6 +2383,17 @@ mod screen {
             _ => {}
         }
         picture
+    }
+
+    /// The user's picture for the whole screen, if there is one:
+    /// `LARP_SPLASH_IMAGE_WIDE`, else `tela-de-carga.png` in the menu's
+    /// folder of art (none of it comes with the program).
+    fn wide_picture() -> Option<PathBuf> {
+        let named = std::env::var_os("LARP_SPLASH_IMAGE_WIDE").filter(|v| !v.is_empty()).map(PathBuf::from);
+        named
+            .into_iter()
+            .chain(crate::menu::draw::art_folder().map(|d| d.join("tela-de-carga.png")))
+            .find(|p| p.is_file())
     }
 
     /// Where the screen's picture is from.
@@ -2071,9 +2580,15 @@ mod screen {
         title: HFONT,
         count: HFONT,
         small: HFONT,
+        /// The tip's.
+        tip: HFONT,
     }
 
     fn font(height: f32, weight: i32, face: &str) -> HFONT {
+        font_with(height, weight, face, CLEARTYPE_QUALITY)
+    }
+
+    fn font_with(height: f32, weight: i32, face: &str, quality: FONT_QUALITY) -> HFONT {
         let face = face.encode_wide_nul();
         // SAFETY: a description of plain values and a name ending in a zero.
         unsafe {
@@ -2089,29 +2604,30 @@ mod screen {
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
+                quality,
                 0,
                 PCWSTR(face.as_ptr()),
             )
         }
     }
 
-    /// What the screen is drawn into: a memory device of its size over our
-    /// pixels (top-down, blue green red and a byte unused), and its
-    /// background (the picture and the shade under the text), made once.
-    struct Frame {
+    /// A memory device of ours with letters on black, white: how much of each
+    /// pixel they cover (`super::linha::Letras`).
+    pub(super) struct Memoria {
         dc: HDC,
         bitmap: HBITMAP,
         old: HGDIOBJ,
         bits: *mut u32,
-        width: i32,
-        height: i32,
-        fonts: Fonts,
-        back: Vec<u32>,
+        size: (i32, i32),
+        /// The fonts used, by size (in quarters of a pixel) and weight.
+        fonts: Vec<((i32, i32), HFONT)>,
     }
 
-    impl Frame {
-        fn new(width: i32, height: i32, face: &str, picture: Option<&Picture>) -> Option<Frame> {
+    impl Memoria {
+        pub(super) fn new(width: i32, height: i32) -> Option<Memoria> {
+            if width <= 0 || height <= 0 {
+                return None;
+            }
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -2138,11 +2654,116 @@ mod screen {
                 };
                 let old = SelectObject(dc, bitmap.into());
                 SetBkMode(dc, TRANSPARENT);
-                let unit = width.min(height) as f32 / BASE;
+                SetTextColor(dc, COLORREF(0x00ff_ffff));
+                Some(Memoria { dc, bitmap, old, bits: bits.cast(), size: (width, height), fonts: Vec::new() })
+            }
+        }
+
+        pub(super) fn pixels(&mut self) -> &mut [u32] {
+            // SAFETY: GDI's work is done first; the bitmap's pixels, its size, alive with it.
+            unsafe {
+                let _ = GdiFlush();
+                std::slice::from_raw_parts_mut(self.bits, (self.size.0 * self.size.1) as usize)
+            }
+        }
+
+        /// `s` in `face` at `size` pixels: how wide it is, and, with `at` (its
+        /// left, its row's top and height), written there, in its row's middle.
+        pub(super) fn escreve(&mut self, s: &str, size: f32, weight: i32, face: &str, at: Option<(i32, i32, i32)>) -> i32 {
+            let key = ((size * 4.0).round() as i32, weight);
+            let font = match self.fonts.iter().find(|f| f.0 == key) {
+                Some(f) => f.1,
+                None => {
+                    let made = font_with(size, weight, face, ANTIALIASED_QUALITY);
+                    self.fonts.push((key, made));
+                    made
+                }
+            };
+            let width = measure(self.dc, font, s);
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            if let Some((x, y, row)) = at.filter(|_| !wide.is_empty()) {
+                // SAFETY: our memory device and font, a text of its length.
+                unsafe {
+                    let old = SelectObject(self.dc, font.into());
+                    let mut metrics = TEXTMETRICW::default();
+                    let _ = GetTextMetricsW(self.dc, &mut metrics);
+                    let _ = TextOutW(self.dc, x, y + (row - metrics.tmHeight) / 2, &wide);
+                    SelectObject(self.dc, old);
+                }
+            }
+            width
+        }
+    }
+
+    impl Drop for Memoria {
+        fn drop(&mut self) {
+            // SAFETY: ours, made in `new`.
+            unsafe {
+                SelectObject(self.dc, self.old);
+                let _ = DeleteObject(self.bitmap.into());
+                let _ = DeleteDC(self.dc);
+                for (_, f) in &self.fonts {
+                    let _ = DeleteObject((*f).into());
+                }
+            }
+        }
+    }
+
+    /// What the screen is drawn into: a memory device of its size over our
+    /// pixels (top-down, blue green red and a byte unused), and its
+    /// background (the picture and the shade under the text), made once.
+    struct Frame {
+        dc: HDC,
+        bitmap: HBITMAP,
+        old: HGDIOBJ,
+        bits: *mut u32,
+        width: i32,
+        height: i32,
+        fonts: Fonts,
+        back: Vec<u32>,
+        /// The block of the game's own loading screen.
+        linha: Option<super::linha::Pintor>,
+    }
+
+    impl Frame {
+        fn new(width: i32, height: i32, face: &str, picture: Option<&Picture>) -> Option<Frame> {
+            Frame::with(width, height, face, background(width, height, picture))
+        }
+
+        /// A frame whose background is `back`, made already.
+        fn with(width: i32, height: i32, face: &str, back: Vec<u32>) -> Option<Frame> {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            // SAFETY: a description of plain values; the bitmap's pixels are
+            // ours while it lives.
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                if dc.is_invalid() {
+                    return None;
+                }
+                let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                    let _ = DeleteDC(dc);
+                    return None;
+                };
+                let old = SelectObject(dc, bitmap.into());
+                SetBkMode(dc, TRANSPARENT);
+                let unit = super::layout(width, height).unit;
                 let fonts = Fonts {
                     title: font(15.0 * unit, 700, face),
                     count: font(13.0 * unit, 600, face),
                     small: font(11.0 * unit, 500, face),
+                    tip: font(14.0 * unit, 500, face),
                 };
                 Some(Frame {
                     dc,
@@ -2152,7 +2773,8 @@ mod screen {
                     width,
                     height,
                     fonts,
-                    back: background(width, height, picture),
+                    back,
+                    linha: if super::no_jogo() { super::linha::Pintor::new(width, height, face) } else { None },
                 })
             }
         }
@@ -2170,7 +2792,7 @@ mod screen {
                 SelectObject(self.dc, self.old);
                 let _ = DeleteObject(self.bitmap.into());
                 let _ = DeleteDC(self.dc);
-                for f in [self.fonts.title, self.fonts.count, self.fonts.small] {
+                for f in [self.fonts.title, self.fonts.count, self.fonts.small, self.fonts.tip] {
                     let _ = DeleteObject(f.into());
                 }
             }
@@ -2190,6 +2812,8 @@ mod screen {
 
     struct Screen {
         picture: Option<Picture>,
+        /// The loading screen's pictures, one after another (none: `picture`).
+        slides: Option<slides::Slides>,
         font_file: Option<Vec<u16>>,
         face: &'static str,
         frame: Option<Frame>,
@@ -2200,6 +2824,9 @@ mod screen {
         /// The screen is over the game's own window (the second part): it
         /// fades where it is, it does not grow.
         over_game: bool,
+        /// The screen has the whole monitor (over the game, or the loading
+        /// screen of the first part): it fades where it is, nor is it dragged.
+        whole: bool,
         /// What the last paint showed: the next is only for a change
         /// (`super::repaint_due`).
         shown: Option<super::View>,
@@ -2429,6 +3056,15 @@ mod screen {
                 _ => (x, y, side, side),
             };
             let over_game = over.is_some();
+            // FAVELA (19/12): the loading screen fills the monitor from the
+            // start, where the game's window will (a window with its frame
+            // keeps the small screen).
+            let full = if !over_game && super::estilo() != super::Estilo::Antiga && crate::display_mode::starts_covering() { first_monitor() } else { None };
+            let (x, y, wide, high) = full.map_or((x, y, wide, high), |[l, t, r, b]| (l, t, r - l, b - t));
+            if full.is_some() {
+                tracing::info!(covering_rect = ?full, "splash: the loading screen fills the monitor from the first part (LARP_SPLASH_STYLE=antiga: the small screen)");
+            }
+            let whole = over_game || full.is_some();
             if over_game {
                 tracing::info!(covering_rect = ?covered, "splash: the screen covers the game's monitor (or its frame), in its own pixels");
             }
@@ -2437,6 +3073,7 @@ mod screen {
             STATE.with(|s| {
                 *s.borrow_mut() = Some(Screen {
                     picture: picture_of_the_screen(),
+                    slides: if whole { slides::Slides::new(face, super::telas::STEPS_SCREEN) } else { None },
                     font_file,
                     face,
                     frame: None,
@@ -2446,6 +3083,7 @@ mod screen {
                     painted: now,
                     leaving: None,
                     over_game,
+                    whole,
                     shown: None,
                     cost: super::PaintCost::default(),
                     layered: true,
@@ -2491,12 +3129,24 @@ mod screen {
             if activate {
                 let _ = SetForegroundWindow(hwnd);
             } else {
+                if full.is_some() && super::goes_under(&class_of(front), GetWindowLongPtrW(front, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0) {
+                    // Never over what the user is doing: under that window.
+                    let _ = SetWindowPos(hwnd, Some(front), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
                 flash(hwnd);
                 tracing::info!("splash: another program is in front: the screen opens behind it, its taskbar button flashes");
             }
             let _ = SetTimer(Some(hwnd), TIMER, 16, None);
             true
         }
+    }
+
+    /// The class of `window` (empty for none).
+    fn class_of(window: HWND) -> String {
+        let mut name = [0u16; 64];
+        // SAFETY: a plain read into our buffer.
+        let n = unsafe { GetClassNameW(window, &mut name) };
+        String::from_utf16_lossy(&name[..(n.max(0) as usize).min(name.len())])
     }
 
     /// Lets the screen's state and its type go.
@@ -2547,6 +3197,20 @@ mod screen {
     /// Whether the screen is over the game's own window (the second part).
     fn over_game() -> bool {
         STATE.with(|s| s.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|s| s.over_game)))
+    }
+
+    /// Whether the screen has the whole monitor.
+    fn whole() -> bool {
+        STATE.with(|s| s.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|s| s.whole)))
+    }
+
+    /// The rectangle of the monitor the game's window opens on (the first).
+    fn first_monitor() -> Option<[i32; 4]> {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: plain queries into our structure.
+        unsafe { GetMonitorInfoW(MonitorFromPoint(windows::Win32::Foundation::POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut info) }.as_bool().then_some(())?;
+        let r = info.rcMonitor;
+        (r.right - r.left >= 640 && r.bottom - r.top >= 400).then_some([r.left, r.top, r.right, r.bottom])
     }
 
     /// Which window is in front, for the log and the workers' headroom.
@@ -2646,13 +3310,14 @@ mod screen {
             super::EscMode::Show => in_front(),
         };
         // SAFETY: a plain query of a key.
-        let down = ready.is_none() && ours && unsafe { GetAsyncKeyState(ESCAPE) } < 0;
+        // (FAVELA 20/12: not in the player's benchmark, where no key does anything.)
+        let down = !crate::bench::product() && ready.is_none() && ours && unsafe { GetAsyncKeyState(ESCAPE) } < 0;
         let esc = s.esc.look(now, down, mode);
         super::ESC_HELD.store(s.esc.held(now), Ordering::Relaxed);
         let why = match (leave, esc) {
             (super::Leave::Game, _) => {
                 let ms = super::HANDOFF_MS.load(Ordering::Relaxed);
-                let (stay, fade) = (if s.over_game { super::STAY_P2 } else { super::STAY }, super::FADE);
+                let (stay, fade) = (if s.whole { super::STAY_P2 } else { super::STAY }, super::FADE);
                 tracing::info!(
                     "splash: handoff ready_to_game_frame_ms={} second_frame={} stay_ms={} fade_ms={} part={part}",
                     if ms == u64::MAX { 0 } else { ms },
@@ -2687,6 +3352,9 @@ mod screen {
         tracing::info!("splash: the game is shown before its first ready frame ({why})");
         // The game as it is: no card over it either (Esc held, or nothing came).
         super::CARD_REFUSED.store(true, Ordering::Release);
+        if esc == super::EscDoes::Reveal {
+            super::TIRADA.store(true, Ordering::Release);
+        }
         super::card_off(why);
         Some(any())
     }
@@ -2732,12 +3400,47 @@ mod screen {
         full: Option<std::sync::Arc<Vec<u8>>>,
         /// The numbers of the whole picture and of the band last drawn.
         numbers: (u64, u64),
+        slides: Option<slides::Slides>,
+        /// The block's, for buffers of this size.
+        linha: Option<((u32, u32), super::linha::Pintor)>,
     }
 
     impl Painter {
         pub(super) fn new() -> Painter {
             let (font_file, face) = face();
-            Painter { picture: picture_of_the_screen(), font_file, face, frame: None, shown: None, painted: Instant::now(), full: None, numbers: (0, 0) }
+            Painter { picture: picture_of_the_screen(), font_file, face, frame: None, shown: None, painted: Instant::now(), full: None, numbers: (0, 0), slides: slides::Slides::new(face, super::telas::STEPS_CARD), linha: None }
+        }
+
+        pub(super) fn face(&self) -> &'static str {
+            self.face
+        }
+
+        /// The block alone, with its alpha, if what it says changed.
+        fn step_no_jogo(&mut self, size: (u32, u32), opened: Instant) -> Option<std::sync::Arc<super::CardPicture>> {
+            let (w, h) = (size.0 as i32, size.1 as i32);
+            let view = super::view(opened);
+            if self.linha.as_ref().is_none_or(|(of, _)| *of != size) {
+                self.linha = Some((size, super::linha::Pintor::new(w, h, self.face)?));
+                self.shown = None;
+                tracing::info!(width = size.0, height = size.1, face = self.face, "splash: the progress is drawn for the size of the game's picture");
+            }
+            if self.shown.is_some() && (self.painted.elapsed() < super::CARD_PAINT_GAP || self.shown.as_ref() == Some(&view)) {
+                return None;
+            }
+            let band = self.linha.as_mut()?.1.pinta(view.linha.as_ref()?);
+            self.painted = Instant::now();
+            self.shown = Some(view);
+            self.numbers.1 += 1;
+            let [l, t, r, b] = super::band(w, h);
+            Some(std::sync::Arc::new(super::CardPicture {
+                size,
+                full_number: 0,
+                full: std::sync::Arc::default(),
+                band_number: self.numbers.1,
+                band_at: (l as u32, t as u32),
+                band_size: ((r - l) as u32, (b - t) as u32),
+                band,
+            }))
         }
 
         /// The card for buffers of `width` by `height`, in the part that
@@ -2746,12 +3449,20 @@ mod screen {
             if !(64..=16384).contains(&width) || !(64..=16384).contains(&height) {
                 return None;
             }
+            if super::no_jogo() {
+                return self.step_no_jogo((width, height), opened);
+            }
             let (w, h) = (width as i32, height as i32);
             let view = super::view(opened);
             if self.frame.as_ref().is_none_or(|f| f.width != w || f.height != h) {
                 self.frame = None;
                 let began = Instant::now();
-                let mut frame = Frame::new(w, h, self.face, self.picture.as_ref())?;
+                let mut back = Vec::new();
+                let mut frame = if self.slides.as_mut().is_some_and(|slides| slides.begin((w, h), &mut back)) {
+                    Frame::with(w, h, self.face, back)?
+                } else {
+                    Frame::new(w, h, self.face, self.picture.as_ref())?
+                };
                 draw(&mut frame, &view, [0, 0, w, h]);
                 self.full = Some(std::sync::Arc::new(rgba_of(frame.pixels(), w, [0, 0, w, h])));
                 self.numbers.0 += 1;
@@ -2759,10 +3470,20 @@ mod screen {
                 tracing::info!(width, height, ms = began.elapsed().as_millis() as u64, "splash: the card is drawn at the size of the game's picture");
             } else {
                 let since = self.painted.elapsed();
-                if since < super::CARD_PAINT_GAP || !super::repaint_due(self.shown.as_ref(), &view, since) {
+                if since < super::CARD_PAINT_GAP {
                     return None;
                 }
-                draw(self.frame.as_mut()?, &view, super::band(w, h));
+                let frame = self.frame.as_mut()?;
+                if self.slides.as_mut().is_some_and(|slides| slides.go_on(Instant::now(), &mut frame.back)) {
+                    // One picture giving way to the next: all of it, sent whole.
+                    draw(frame, &view, [0, 0, w, h]);
+                    self.full = Some(std::sync::Arc::new(rgba_of(frame.pixels(), w, [0, 0, w, h])));
+                    self.numbers.0 += 1;
+                } else if super::repaint_due(self.shown.as_ref(), &view, since) {
+                    draw(frame, &view, super::band(w, h));
+                } else {
+                    return None;
+                }
             }
             self.painted = Instant::now();
             let [l, t, r, b] = super::band(w, h);
@@ -2811,10 +3532,10 @@ mod screen {
     pub(super) fn layout_at(width: i32, height: i32, said: &str, count: &str) -> Option<([i32; 2], [i32; 2], [i32; 2], bool, i32)> {
         let (font_file, face) = face();
         let frame = Frame::new(width, height, face, None)?;
-        let unit = width.min(height) as f32 / BASE;
-        let (ox, oy) = ((width as f32 - BASE * unit) * 0.5, (height as f32 - BASE * unit) * 0.5);
-        let row = RECT { left: (ox + 32.0 * unit) as i32, top: (oy + 402.0 * unit) as i32, right: (ox + 448.0 * unit) as i32, bottom: (oy + 426.0 * unit) as i32 };
-        let (label, count_at, small) = line_layout(frame.dc, &frame.fonts, said, count, row, unit);
+        let lay = super::layout(width, height);
+        let ((left, top), (right, bottom)) = (lay.at(lay.left, lay.said - 12.0), lay.at(lay.right, lay.said + 12.0));
+        let row = RECT { left: left as i32, top: top as i32, right: right as i32, bottom: bottom as i32 };
+        let (label, count_at, small) = line_layout(frame.dc, &frame.fonts, said, count, row, lay.unit);
         let count_w = measure(frame.dc, frame.fonts.count, count);
         drop(frame);
         if let Some(file) = font_file {
@@ -2885,11 +3606,12 @@ mod screen {
                 && let Some(game) = leaves(hwnd, s, now, &mut asked.minimize)
             {
                 let from = rect(hwnd)?;
-                let to = (game != 0 && in_front() && !s.over_game)
+                let to = (game != 0 && in_front() && !s.whole)
                     .then(|| rect(HWND(game as *mut _)).filter(|r| r[2] > r[0] && r[3] > r[1]).or_else(|| monitor(hwnd)))
                     .flatten();
                 tracing::info!(after_s = s.opened.elapsed().as_secs(), grows = to.is_some(), "splash: the game's window opens");
-                asked.above = to.is_some();
+                // (The whole screen of the first part stays over the game's window as it is shown under it.)
+                asked.above = to.is_some() || (s.whole && !s.over_game && in_front());
                 let over = to.is_none().then_some(now);
                 asked.reveal = over.is_some();
                 s.leaving = Some(Leaving { from, to, game, began: now, over });
@@ -2904,7 +3626,7 @@ mod screen {
                         asked.reveal = true;
                     }
                 } else if let Some(over) = l.over {
-                    let stay = if s.over_game { super::STAY_P2 } else { super::STAY };
+                    let stay = if s.whole { super::STAY_P2 } else { super::STAY };
                     let t = now.duration_since(over).saturating_sub(stay).as_secs_f32() / super::FADE.as_secs_f32();
                     if t >= 1.0 {
                         asked.close = Some(l.game);
@@ -2916,7 +3638,13 @@ mod screen {
                 // Only when what it shows changed, or its bar moves, and only
                 // the part that changes (before: all of it, 33 times a second).
                 let since = now.duration_since(s.painted);
-                if since >= super::PAINT_GAP && super::repaint_due(s.shown.as_ref(), &super::view(s.opened), since) {
+                // (One picture giving way to the next: all of it.)
+                if let (Some(slides), Some(frame)) = (s.slides.as_mut(), s.frame.as_mut())
+                    && slides.go_on(now, &mut frame.back)
+                {
+                    s.painted = now;
+                    asked.paint = true;
+                } else if since >= super::PAINT_GAP && super::repaint_due(s.shown.as_ref(), &super::view(s.opened), since) {
                     s.painted = now;
                     asked.band = true;
                 }
@@ -2949,7 +3677,7 @@ mod screen {
                 asked.awake = Some(awake);
             }
             // The taskbar's button has the progress of the part.
-            let (made, total) = (super::MADE.load(Ordering::Relaxed), super::TOTAL.load(Ordering::Relaxed));
+            let (made, total) = super::para_a_barra();
             let progress = match super::taskbar::Progress::of(s.leaving.is_some() || super::ready_at().is_some(), made, total) {
                 super::taskbar::Progress::Share(share) if crate::prep::notice(crate::prep::Notice::BigShader) => {
                     super::taskbar::Progress::Paused(share)
@@ -3084,7 +3812,7 @@ mod screen {
                         LRESULT(HTCLIENT as isize)
                     } else {
                         // (Over the game's window it is never dragged, in either part.)
-                        let part = if over_game() { 2 } else { super::PART.load(Ordering::Relaxed) };
+                        let part = if whole() { 2 } else { super::PART.load(Ordering::Relaxed) };
                         LRESULT(super::hit_test(part) as isize)
                     }
                 }
@@ -3113,6 +3841,7 @@ mod screen {
                     if crate::host::close_requested() {
                         tracing::info!("splash: closed by the user: the game ends");
                     } else {
+                        crate::bench::note_closed_early();
                         super::reveal();
                         let _ = DestroyWindow(hwnd);
                     }
@@ -3124,6 +3853,12 @@ mod screen {
                         .into_iter()
                         .find(|&w| w != 0 && exists(w));
                     if let Some([l, t, r, b]) = game.and_then(cover_of) {
+                        let _ = SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    LRESULT(0)
+                }
+                WM_DISPLAYCHANGE | WM_DPICHANGED if whole() => {
+                    if let Some([l, t, r, b]) = monitor(hwnd) {
                         let _ = SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE);
                     }
                     LRESULT(0)
@@ -3216,7 +3951,12 @@ mod screen {
                 let fresh = s.frame.as_ref().is_none_or(|f| f.width != width || f.height != height);
                 if fresh {
                     s.frame = None;
-                    s.frame = Frame::new(width, height, s.face, s.picture.as_ref());
+                    let mut back = Vec::new();
+                    s.frame = if s.slides.as_mut().is_some_and(|slides| slides.begin((width, height), &mut back)) {
+                        Frame::with(width, height, s.face, back)
+                    } else {
+                        Frame::new(width, height, s.face, s.picture.as_ref())
+                    };
                 }
                 let Some(frame) = s.frame.as_mut() else { return };
                 // What the system asks for and what changes as it loads (a
@@ -3262,13 +4002,20 @@ mod screen {
     /// going darker to the foot with a soft amber glow high up (nothing of the
     /// game's, and never a flat blue).
     pub(super) fn background(width: i32, height: i32, picture: Option<&Picture>) -> Vec<u32> {
+        if super::no_jogo() {
+            return vec![0; (width.max(0) * height.max(0)) as usize];
+        }
         let mut px = neutral(width, height);
         if let Some(p) = picture.filter(|p| p.width != 0 && p.height != 0) {
             let (x0, y0, w, h) = super::fitted(p.width as f32, p.height as f32, width as f32, height as f32, true);
             draw_picture(&mut px, width, height, p, x0, y0, w, h);
         }
-        let unit = width.min(height) as f32 / BASE;
-        let (from, to) = (318.0 * unit, height as f32);
+        let lay = super::layout(width, height);
+        if lay.tab {
+            tab_ground(&mut px, width, height, &lay);
+            return px;
+        }
+        let (from, to) = (318.0 * lay.unit, height as f32);
         for y in (from as i32).max(0)..height {
             let t = ((y as f32 - from) / (to - from)).clamp(0.0, 1.0);
             let shade = 0.88 * t * t * (3.0 - 2.0 * t);
@@ -3277,6 +4024,32 @@ mod screen {
             }
         }
         px
+    }
+
+    /// FAVELA (19/12): what the picture that fills the screen gets under the
+    /// tab: a light shade at its foot, the tab's dark ground (the picture
+    /// seen through it), and its amber edge at the left.
+    fn tab_ground(px: &mut [u32], width: i32, height: i32, lay: &super::Layout) {
+        let h = height as f32;
+        let from = h * 0.62;
+        for y in (from as i32).max(0)..height {
+            let t = ((y as f32 - from) / (h - from)).clamp(0.0, 1.0);
+            for q in &mut px[(y * width) as usize..((y + 1) * width) as usize] {
+                *q = pack(mix(channels(*q), tint::GROUND, 0.45 * t * t));
+            }
+        }
+        let [l, t, r, b] = lay.ground();
+        let amber = l + (3.0 * lay.unit).max(2.0);
+        // How much of the pixel at `v` is between `from` and `to`.
+        let cover = |v: i32, from: f32, to: f32| ((v as f32 + 1.0).min(to) - (v as f32).max(from)).clamp(0.0, 1.0);
+        for y in (t.floor() as i32).max(0)..(b.ceil() as i32).min(height) {
+            let down = cover(y, t, b);
+            for x in (l.floor() as i32).max(0)..(r.ceil() as i32).min(width) {
+                let i = (y * width + x) as usize;
+                let dark = mix(channels(px[i]), tint::GROUND, 0.80 * down * cover(x, l, r));
+                px[i] = pack(mix(dark, tint::AMBER, down * cover(x, l, amber)));
+            }
+        }
     }
 
     /// The neutral backdrop: the launcher's graphite (`#17181B` at the top to
@@ -3432,17 +4205,17 @@ mod screen {
         }
     }
 
-    /// The screen, laid out in a square of [`BASE`] scaled to the window's
-    /// shorter side: the text over the shade at its foot, the bar, the time
+    /// The screen, laid out as `super::Layout` has it (a square of [`BASE`]
+    /// scaled to the window's shorter side, or the tab of a whole screen): the text over the shade at its foot, the bar, the time
     /// left and Esc, as `view` has them. Only `area` (left, top, right,
     /// bottom) is put back from the background first, and it holds all that
     /// changes (`super::band`, `super::repainted`): the rest of the frame is
     /// as the last draw left it, the same.
     fn draw(frame: &mut Frame, view: &super::View, area: [i32; 4]) {
         let (w, h) = (frame.width, frame.height);
-        let unit = w.min(h) as f32 / BASE;
-        let (ox, oy) = ((w as f32 - BASE * unit) * 0.5, (h as f32 - BASE * unit) * 0.5);
-        let at = |x: f32, y: f32| (ox + x * unit, oy + y * unit);
+        let lay = super::layout(w, h);
+        let unit = lay.unit;
+        let at = |x: f32, y: f32| lay.at(x, y);
         let area = super::inside(area, w, h);
         // SAFETY: GDI's work on the bitmap is done before ours.
         let _ = unsafe { GdiFlush() };
@@ -3459,11 +4232,19 @@ mod screen {
             }
         }
         frame.back = back;
+        if let Some(diz) = &view.linha {
+            // Black, and the block alone.
+            let [l, t, r, _] = super::linha::regiao(w, h);
+            if let Some(block) = frame.linha.as_mut().map(|p| p.pinta(diz)) {
+                super::linha::por_cima(frame.pixels(), w, (l, t), r - l, &block);
+            }
+            return;
+        }
         let px = frame.pixels();
         // The bar: the share made, or (before there is a count) a piece
         // that moves.
-        let ((x0, cy), (x1, _)) = (at(32.0, 436.0), at(448.0, 436.0));
-        let r = (3.0 * unit).max(1.5);
+        let ((x0, cy), (x1, _)) = (at(lay.left, lay.bar), at(lay.right, lay.bar));
+        let r = (if lay.tab { 2.0 } else { 3.0 } * unit).max(1.5);
         let (a, b) = (x0 + r, x1 - r);
         let paint = (tint::AMBER, tint::ROSE, a, b);
         capsule(px, w, h, a, b, cy, r, (tint::TRACK, tint::TRACK, a, b), 1.0);
@@ -3477,14 +4258,23 @@ mod screen {
                 capsule(px, w, h, a + (b - a) * s0, a + (b - a) * s1, cy, r, paint, 0.9);
             }
         }
-        edge(px, w, h, area);
+        if !lay.tab {
+            edge(px, w, h, area);
+        }
         let dc = frame.dc;
         let line = |y: f32, half: f32| {
-            let ((l, t), (rr, bb)) = (at(32.0, y - half), at(448.0, y + half));
+            let ((l, t), (rr, bb)) = (at(lay.left, y - half), at(lay.right, y + half));
             RECT { left: l as i32, top: t as i32, right: rr as i32, bottom: bb as i32 }
         };
+        let mut name_w = 0;
+        if lay.tab {
+            let name = line(lay.note, 10.0);
+            text(dc, frame.fonts.title, tint::TEXT, "FAVELA", name, DT_LEFT);
+            name_w = measure(dc, frame.fonts.title, "FAVELA") + (12.0 * unit) as i32;
+        }
         if let Some(note) = &view.note {
-            let mut room = line(392.0, 10.0);
+            let mut room = line(lay.note, 10.0);
+            room.left += name_w;
             if view.cpu.is_some() {
                 room.right = super::cpu_button(w, h)[0] - (6.0 * unit) as i32;
             }
@@ -3492,16 +4282,16 @@ mod screen {
         }
         if let Some(cpu) = &view.cpu {
             let at_100 = crate::prep::cpu_limit() >= 100;
-            text(dc, frame.fonts.small, if at_100 { tint::DIM } else { tint::COUNT }, cpu, line(392.0, 10.0), DT_RIGHT);
+            text(dc, frame.fonts.small, if at_100 { tint::DIM } else { tint::COUNT }, cpu, line(lay.note, 10.0), DT_RIGHT);
         }
         // What is being done and the count on one line, never over each other
         // (FAVELA 16/12: the count was drawn over a long label, "2.295 / 21.489"
         // over "Parte 2 de 2: o jogo está pedindo os shaders do mundo…").
-        let (label, count, small) = line_layout(dc, &frame.fonts, view.said, &view.count, line(414.0, 12.0), unit);
+        let (label, count, small) = line_layout(dc, &frame.fonts, view.said, &view.count, line(lay.said, 12.0), unit);
         text(dc, if small { frame.fonts.small } else { frame.fonts.title }, tint::TEXT, view.said, label, DT_LEFT | DT_END_ELLIPSIS);
         text(dc, frame.fonts.count, tint::COUNT, &view.count, count, DT_RIGHT);
         // The times at the left and Esc at the right, the same way (Esc never more than half).
-        let times_line = line(457.0, 10.0);
+        let times_line = line(lay.times, 10.0);
         let skip_w = view.skip.map_or(0, |skip| measure(dc, frame.fonts.small, skip).min((times_line.right - times_line.left) * 11 / 20));
         let (times_at, skip_at) = super::split_line(skip_w, times_line.left, times_line.right, (8.0 * unit).round() as i32);
         if let Some(times) = &view.times {
@@ -3935,6 +4725,15 @@ mod tests {
     }
 
     #[test]
+    fn the_whole_screen_is_never_put_behind_the_desktop() {
+        assert!(goes_under("Chrome_WidgetWin_1", false));
+        assert!(!goes_under("Chrome_WidgetWin_1", true), "under a topmost one already");
+        for shell in ["Progman", "WorkerW", "Shell_TrayWnd", ""] {
+            assert!(!goes_under(shell, false), "{shell}");
+        }
+    }
+
+    #[test]
     fn should_activate_cases() {
         // Nothing in front, ours, or the launcher's: the screen takes the focus.
         assert!(should_activate(true, false, false));
@@ -3966,8 +4765,8 @@ mod tests {
         let pt = include_str!("../../../locales/pt-BR.json");
         let en = include_str!("../../../locales/en.json");
         for text in [
-            "\"splash.part1\": \"Parte 1 de 2: preparando shaders\"",
-            "\"splash.part2\": \"Parte 2 de 2: montando pipelines\"",
+            "\"splash.part1\": \"Parte 1 de 2: carregando pipelines\"",
+            "\"splash.part2\": \"Parte 2 de 2: carregando pipelines\"",
             "\"splash.loading\": \"Carregando pipelines\"",
             "\"splash.elapsed\": \"decorrido {0}\"",
             "\"overlay.compiling_hint\"",
@@ -4012,6 +4811,7 @@ mod tests {
             skip: Some("Esc: seguir sem esperar"),
             note: None,
             cpu: None,
+            linha: None,
         }
     }
 
@@ -4046,14 +4846,13 @@ mod tests {
             let [l, t, r, b] = band(w, h);
             assert!(0 <= l && l < r && r <= w && 0 <= t && t < b && b <= h, "{w}x{h}: {l} {t} {r} {b}");
             // As `screen::draw` lays it out: the text's lines and the bar with its soft edge.
-            let unit = w.min(h) as f32 / screen::BASE;
-            let (ox, oy) = ((w as f32 - screen::BASE * unit) * 0.5, (h as f32 - screen::BASE * unit) * 0.5);
-            let at = |x: f32, y: f32| (ox + x * unit, oy + y * unit);
-            for (y, half) in [(392.0, 10.0), (414.0, 12.0), (457.0, 10.0)] {
-                let ((tl, tt), (tr, tb)) = (at(32.0, y - half), at(448.0, y + half));
+            let lay = layout(w, h);
+            let (unit, at) = (lay.unit, |x: f32, y: f32| lay.at(x, y));
+            for (y, half) in [(lay.note, 10.0), (lay.said, 12.0), (lay.times, 10.0)] {
+                let ((tl, tt), (tr, tb)) = (at(lay.left, y - half), at(lay.right, y + half));
                 assert!(l <= tl as i32 && t <= tt as i32 && tr as i32 <= r && tb as i32 <= b, "{w}x{h}: line {y}");
             }
-            let ((x0, cy), (x1, _)) = (at(32.0, 436.0), at(448.0, 436.0));
+            let ((x0, cy), (x1, _)) = (at(lay.left, lay.bar), at(lay.right, lay.bar));
             let rad = (3.0 * unit).max(1.5);
             let (ya, yb) = (((cy - rad - 1.0).floor() as i32).max(0), ((cy + rad + 1.0).ceil() as i32).min(h));
             let (xa, xb) = (((x0 - 1.0).floor() as i32).max(0), ((x1 + 1.0).ceil() as i32).min(w));
@@ -4064,6 +4863,27 @@ mod tests {
                 assert!(share < 0.2, "{w}x{h}: {share}");
             }
         }
+    }
+
+    /// FAVELA 19/12: the tab of a whole screen is in its lower left corner,
+    /// small, its ground round every line; a square or tall window, and the old
+    /// style, keep the square layout.
+    #[test]
+    fn the_tab_is_small_in_the_corner_of_a_wide_screen_alone() {
+        for (w, h) in [(1280, 720), (1280, 800), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (5120, 1440)] {
+            let lay = Layout::of(w, h, true);
+            assert!(lay.tab, "{w}x{h}");
+            let [l, t, r, b] = lay.ground();
+            assert!(l > 0.0 && b < h as f32 && r < w as f32 * 0.55 && t > h as f32 * 0.6, "{w}x{h}: {l} {t} {r} {b}");
+            assert!((r - l) * (b - t) < (w * h) as f32 * 0.09, "{w}x{h}: small");
+            let [bl, bt, br, bb] = band(w, h).map(|v| v as f32);
+            assert!(l <= bl && t <= bt && br <= r && bb <= b, "{w}x{h}: the band inside the ground");
+            assert!(!Layout::of(w, h, false).tab);
+        }
+        for (w, h) in [(480, 480), (720, 720), (1080, 1920), (40, 40), (1024, 900)] {
+            assert_eq!(Layout::of(w, h, true), Layout::of(w, h, false), "{w}x{h}");
+        }
+        assert!(batch_from(2_000) <= 2_000 && batch_from(100) == 100);
     }
 
     #[test]
@@ -4282,6 +5102,15 @@ mod tests {
         save("6-sem-imagem-parte1.png", 720, 720, None, 95);
         set(false, 2, true, 9_800, 22_900, Some(131));
         save("7-sem-imagem-parte2-tela-cheia.png", 1920, 1080, None, 150);
+        // FAVELA 19/12: every part on the whole monitor, at the sizes players have.
+        set(false, 1, true, 0, 0, None);
+        save("8-tela-cheia-comecando.png", 1920, 1080, p, 2);
+        set(false, 1, true, 21_108, 60_621, Some(212));
+        save("9-tela-cheia-parte1-4k.png", 3840, 2160, p, 95);
+        set(false, 1, false, 40_000, 88_593, Some(6));
+        save("10-tela-cheia-ultrawide.png", 3440, 1440, p, 5);
+        set(false, 1, false, 40_000, 88_593, Some(6));
+        save("11-tela-cheia-720p.png", 1280, 720, p, 5);
         set(false, 1, false, 0, 0, None);
     }
 
@@ -4388,7 +5217,7 @@ mod tests {
                 let Some((label, at, line, _small, count_w)) = screen::layout_at(w, h, said, count) else {
                     panic!("drawn at {w}x{h}");
                 };
-                let unit = w.min(h) as f32 / screen::BASE;
+                let unit = layout(w, h).unit;
                 assert!(label[0] == line[0] && at[1] == line[1], "{w}x{h} {count:?}: {label:?} {at:?} {line:?}");
                 assert!(at[1] - at[0] >= count_w, "{w}x{h} {count:?}: the count whole");
                 if !count.is_empty() {
@@ -4479,12 +5308,14 @@ mod tests {
     fn the_card_fades_after_it_stays_and_hands_the_first_parts_window_over() {
         let ms = Duration::from_millis;
         // Whole while it stays over the game's first frames, then down to nothing.
-        assert_eq!(card_alpha(Duration::ZERO), Some(1.0));
-        assert_eq!(card_alpha(STAY_P2), Some(1.0));
-        let mid = card_alpha(STAY_P2 + FADE / 2).unwrap();
+        let old = (STAY_P2, FADE);
+        assert_eq!(saida(), old, "the old styles' times");
+        assert_eq!(card_alpha(Duration::ZERO, old), Some(1.0));
+        assert_eq!(card_alpha(STAY_P2, old), Some(1.0));
+        let mid = card_alpha(STAY_P2 + FADE / 2, old).unwrap();
         assert!(mid > 0.2 && mid < 0.8, "{mid}");
-        assert!(card_alpha(STAY_P2 + FADE - ms(1)).unwrap() < 0.05);
-        assert_eq!(card_alpha(STAY_P2 + FADE), None);
+        assert!(card_alpha(STAY_P2 + FADE - ms(1), old).unwrap() < 0.05);
+        assert_eq!(card_alpha(STAY_P2 + FADE, old), None);
         // The first part's screen hands the game over once the card was on two frames...
         let s = Duration::from_secs;
         assert_eq!(leave_reason(1, None, false, 60_000, s(20), 1), Leave::Stay);
@@ -4528,5 +5359,287 @@ mod tests {
 
     fn band_of(w: i32, h: i32) -> [i32; 4] {
         band(w, h)
+    }
+
+    /// This thread's tests are of the game's own loading screen.
+    struct NoJogo;
+
+    impl NoJogo {
+        fn liga() -> NoJogo {
+            ESTILO.set(Estilo::Jogo);
+            NoJogo
+        }
+    }
+
+    impl Drop for NoJogo {
+        fn drop(&mut self) {
+            ESTILO.set(Estilo::Telas);
+        }
+    }
+
+    /// FAVELA 20/12: the owner refused our pictures: nothing but their own
+    /// names brings them, or the square screen, back.
+    #[test]
+    fn the_games_own_loading_screen_is_the_default() {
+        for v in [None, Some(""), Some("jogo"), Some("nova"), Some("1"), Some("qualquer")] {
+            assert_eq!(parse_estilo(v), Estilo::Jogo, "{v:?}");
+        }
+        assert_eq!(parse_estilo(Some(" Telas ")), Estilo::Telas);
+        assert_eq!((parse_estilo(Some("antiga")), parse_estilo(Some("0"))), (Estilo::Antiga, Estilo::Antiga));
+        assert!(chave(None) && chave(Some("1")) && !chave(Some(" 0 ")) && !chave(Some("OFF")));
+    }
+
+    #[test]
+    fn nothing_of_ours_but_the_block_in_the_games_loading_screen() {
+        let _idioma = idioma_de_teste();
+        let _style = NoJogo::liga();
+        for (w, h) in [(480, 480), (1280, 720), (1920, 1080), (3440, 1440), (3840, 2160)] {
+            // A picture of ours, or the launcher's, is never drawn, whatever is passed.
+            assert!(screen::background(w, h, None).iter().all(|&p| p == 0), "{w}x{h}: black");
+            assert!(!layout(w, h).tab);
+            assert_eq!(band(w, h), linha::regiao(w, h));
+            let [l, t, r, b] = cpu_button(w, h);
+            assert!(!on_cpu_button((l + r) / 2, (t + b) / 2, w, h), "no button");
+        }
+        assert_eq!(batch_from(2_000), 300);
+        // The keys are the game's while the block is over it.
+        assert!(!holds_input() || covering());
+        // Drawn with nothing but black outside the block, and the block there.
+        let (w, h) = (1280, 720);
+        let diz = linha::Diz { rotulo: "Preparando".into(), direita: "62%".into(), barra: linha::Barra::Parte(620), abaixo: "3 min".into() };
+        let view = View { linha: Some(diz.clone()), ..view(Instant::now()) };
+        let px = screen::render_steps(w, h, None, &[(view.clone(), None)]).expect("drawn");
+        let [l, t, r, b] = linha::regiao(w, h);
+        let inside = |i: usize| ((l..r).contains(&(i as i32 % w))) && (t..b).contains(&(i as i32 / w));
+        assert!(px.iter().enumerate().all(|(i, &p)| inside(i) || p == 0));
+        assert!(px.iter().filter(|&&p| p & 0xff > 200).count() > 100);
+        // The block again alone is the same as all of it again.
+        let other = View { linha: Some(linha::Diz { direita: "7%".into(), barra: linha::Barra::Parte(70), ..diz }), ..view.clone() };
+        let steps = screen::render_steps(w, h, None, &[(other, None), (view, Some(band(w, h)))]).unwrap();
+        assert!(px == steps);
+    }
+
+    fn salva_png(path: &std::path::Path, (w, h): (u32, u32), rgb: &[u8]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(rgb).unwrap();
+    }
+
+    /// `rgba` (the alpha multiplied in) over `rgb` at (`x0`, `y0`), as the card blends it.
+    fn por_cima(rgb: &mut [u8], w: u32, (x0, y0): (i32, i32), size: (u32, u32), rgba: &[u8]) {
+        for y in 0..size.1 as i32 {
+            for x in 0..size.0 as i32 {
+                let (px, py) = (x0 + x, y0 + y);
+                let at = (py * w as i32 + px) as usize * 3;
+                if px < 0 || py < 0 || px >= w as i32 || at + 3 > rgb.len() {
+                    continue;
+                }
+                let p = &rgba[(y as u32 * size.0 + x as u32) as usize * 4..][..4];
+                for k in 0..3 {
+                    rgb[at + k] = (f32::from(p[k]) + f32::from(rgb[at + k]) * (1.0 - f32::from(p[3]) / 255.0)).round().min(255.0) as u8;
+                }
+            }
+        }
+    }
+
+    /// FAVELA 20/12: the block and the tip over made-up grounds (ours: a dark
+    /// one, a light one and plain white, none of any game's), at each size, for
+    /// the eye: `LARP_SPLASH_PNG_DIR`. The type is the menu's if
+    /// `LARP_MENU_ART` names its folder.
+    #[test]
+    #[ignore = "writes PNGs for a person to look at; no title"]
+    fn the_progress_over_a_picture_for_the_eye() {
+        let _style = NoJogo::liga();
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_SPLASH_PNG_DIR").expect("LARP_SPLASH_PNG_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let face = screen::Painter::new();
+        let ground = |kind: &str, w: u32, h: u32| -> Vec<u8> {
+            (0..w * h)
+                .flat_map(|i| {
+                    let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+                    let c: [f32; 3] = match kind {
+                        "branco" => [255.0; 3],
+                        "claro" => [235.0 - 60.0 * y + 20.0 * (x * 9.0).sin(), 225.0 - 45.0 * y, 205.0 - 20.0 * y + 25.0 * (x * 5.0).cos()],
+                        _ => [44.0 + 50.0 * (1.0 - y) * x, 40.0 + 26.0 * (1.0 - y), 58.0 + 30.0 * (x * 4.0).cos().abs()],
+                    };
+                    c.map(|v| v.clamp(0.0, 255.0) as u8)
+                })
+                .collect()
+        };
+        let agora = linha::Agora { fim: None, mundo: false, parte: Some(620), tempo: Some(linha::Rotulo::Minutos(3)), de: Some((51_234, 82_665)), ha: Duration::from_secs(60), esc: None, aviso: None, razao: None, calmo: false };
+        for (name, w, h) in [("720p", 1280u32, 720u32), ("1080p", 1920, 1080), ("4k", 3840, 2160), ("21x9", 3440, 1440)] {
+            for kind in ["escuro", "claro", "branco"] {
+                larp_core::i18n::set_language(Some("pt-BR"));
+                let mut rgb = ground(kind, w, h);
+                let [l, t, r, b] = linha::regiao(w as i32, h as i32);
+                let block = linha::Pintor::new(w as i32, h as i32, face.face()).unwrap().pinta(&linha::diz(agora));
+                por_cima(&mut rgb, w, (l, t), ((r - l) as u32, (b - t) as u32), &block);
+                let (size, tip) = dica::desenha(larp_core::i18n::text("splash.tip.once"), (w, h), face.face()).unwrap();
+                let u = linha::escala(w as i32, h as i32);
+                por_cima(&mut rgb, w, ((w as i32 - size.0 as i32) / 2, (40.0 * u) as i32), size, &tip);
+                salva_png(&dir.join(format!("progresso-{name}-{kind}.png")), (w, h), &rgb);
+            }
+        }
+        // Every state, and the long languages, one under another.
+        let base = agora;
+        let estados = [
+            ("pt-BR", linha::Agora { parte: None, ..base }),
+            ("pt-BR", base),
+            ("pt-BR", linha::Agora { mundo: true, parte: Some(810), tempo: Some(linha::Rotulo::Minutos(1)), ..base }),
+            ("pt-BR", linha::Agora { parte: Some(985), tempo: Some(linha::Rotulo::Menos), de: None, ..base }),
+            ("pt-BR", linha::Agora { fim: Some(linha::Fim::Pronto), ..base }),
+            ("pt-BR", linha::Agora { fim: Some(linha::Fim::Parou), ..base }),
+            ("pt-BR", linha::Agora { esc: Some("splash.esc_hold_card"), ..base }),
+            ("pt-BR", linha::Agora { aviso: Some("splash.slow_memory"), ..base }),
+            ("de", linha::Agora { mundo: true, ..base }),
+            ("pl", linha::Agora { mundo: true, ..base }),
+            ("fr", linha::Agora { mundo: true, ..base }),
+            ("tr", linha::Agora { mundo: true, ..base }),
+            ("zh-CN", linha::Agora { mundo: true, ..base }),
+            ("zh-TW", base),
+        ];
+        let [l, t, r, b] = linha::regiao(1920, 1080);
+        let (bw, bh) = ((r - l) as u32, (b - t) as u32);
+        let (w, h) = (2 * bw, bh * estados.len() as u32 / 2);
+        let mut rgb = ground("escuro", w, h);
+        for (i, (lang, a)) in estados.into_iter().enumerate() {
+            larp_core::i18n::set_language(Some(lang));
+            let block = linha::Pintor::new(1920, 1080, face.face()).unwrap().pinta(&linha::diz(a));
+            por_cima(&mut rgb, w, ((i as u32 % 2 * bw) as i32, (i as u32 / 2 * bh) as i32), (bw, bh), &block);
+        }
+        salva_png(&dir.join("estados.png"), (w, h), &rgb);
+        larp_core::i18n::set_language(Some("pt-BR"));
+    }
+
+    /// FAVELA 20/12, on this machine's card, the overlay as the present calls
+    /// it: the block over the game's picture, the menu's panel over both; then
+    /// a first opening's whole way, the second part reached with the first
+    /// still being made, until the block is gone.
+    #[test]
+    #[ignore = "requires a D3D12 card; moves this process's one preparation: run alone, with LARP_CACHE_DIR an empty folder; no title"]
+    fn the_whole_way_of_a_first_opening_in_the_games_loading_screen() {
+        use crate::prep::{Event, Stage};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert!(std::env::var_os("LARP_CACHE_DIR").is_some(), "never the real cache");
+        let _style = NoJogo::liga();
+        larp_core::i18n::set_language(Some("pt-BR"));
+        let host = crate::host::host().expect("the host's device");
+        let size = (1920u32, 1080u32);
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size.0),
+            Height: size.1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut back: Option<ID3D12Resource> = None;
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back) }.unwrap();
+        let back = back.unwrap();
+        let mut kept = VecDeque::new();
+        // A frame of the game's (grey), what the overlay leaves of it, presented.
+        let mut present = || -> Vec<u8> {
+            let list = host.new_list().unwrap();
+            let to = |a, b| unsafe { list.list.ResourceBarrier(&[crate::host::transition(&back, a, b)]) };
+            to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            unsafe { list.list.ClearRenderTargetView(host.rtv(0, Some(&back), None), &[0.5, 0.5, 0.5, 1.0], None) };
+            to(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+            let keep = if crate::overlay::shown() { crate::overlay::record(host, &list.list, &back, format, size.0, size.1) } else { None };
+            to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            let (buffer, footprint) = crate::capture::read_back(&host.device, &list.list, &back).unwrap();
+            to(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.close();
+            host.execute(&[&list]);
+            kept.push_back(keep);
+            if kept.len() > 8 {
+                kept.pop_front();
+            }
+            presented(7);
+            let f = footprint.Footprint;
+            std::thread::sleep(Duration::from_millis(16));
+            let mut data = std::ptr::null_mut();
+            let rows = unsafe {
+                buffer.Map(0, None, Some(&mut data)).unwrap();
+                std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize)
+            };
+            rows.chunks(f.RowPitch as usize).flat_map(|r| r[..size.0 as usize * 4].to_vec()).collect()
+        };
+        let at = |px: &[u8], x: u32, y: u32| px[((y * size.0 + x) * 4) as usize];
+        let written = |px: &[u8]| (950..1030).flat_map(|y| (96..440).map(move |x| (x, y))).filter(|&(x, y)| at(px, x, y) > 200).count();
+        output(size.0, size.1, format.0);
+        crate::prep::hooked();
+        // Without anything: the game's frame as it is.
+        assert_eq!(written(&present()), 0);
+        listed(0);
+        assert_eq!((crate::prep::parts(), crate::prep::stage()), (2, Stage::Part1));
+        let painter = std::cell::RefCell::new(screen::Painter::new());
+        let paint = || {
+            std::thread::sleep(CARD_PAINT_GAP);
+            if let Some(p) = painter.borrow_mut().step(size, Instant::now() - Duration::from_secs(60)) {
+                set_card_picture(Some(p));
+            }
+        };
+        // (`card_on` asks for the swap chain's window: here it is up by hand.)
+        let up = || {
+            *CARD_SINCE.lock().unwrap() = Some(Instant::now() - Duration::from_secs(5));
+            CARD.store(Card::Up as u8, Ordering::Release);
+        };
+        up();
+        assert!(count(30_000, 60_000), "the block has the count, not the bar at the top");
+        paint();
+        let px = present();
+        assert!(written(&px) > 200, "the block is there: {}", written(&px));
+        let grey = at(&px, 1800, 500);
+        assert!((127..=128).contains(&grey));
+        assert_eq!((at(&px, 960, 540), at(&px, 1800, 1000)), (grey, grey), "the rest is the game's");
+        assert!(!holds_input(), "and the keys are the game's");
+        let first = parte_feita().unwrap();
+        assert!(first < 400, "what the phases are to add is foreseen: {first}");
+        // Our menu opens over it.
+        crate::overlay::show(crate::overlay::Panel { columns: 40, rows: vec![crate::overlay::Row { band: crate::overlay::Band::Title, spans: Vec::new() }; 5] });
+        assert!(at(&present(), 960, 540) < 100, "the menu is seen while the block is up");
+        crate::overlay::hide();
+        // The phases begin with the first part still being made.
+        crate::prep::phases_begin();
+        assert_eq!(crate::prep::stage(), Stage::Part2 { counting: true });
+        assert_eq!((card_now(), ready_at().is_none()), (Card::Up, true));
+        count(40_000, 75_000);
+        assert!(second_batch(40_000));
+        assert_eq!(crate::prep::stage(), Stage::Part2 { counting: false });
+        count(80_000, 82_000);
+        let late = parte_feita().unwrap();
+        assert!(late > 950 && late >= first, "{first} {late}");
+        paint();
+        present();
+        // Everything is made: ready, once, and the block goes over the game's frames.
+        second_batch_done();
+        assert_eq!(crate::prep::stage(), Stage::Handoff);
+        paint();
+        for _ in 0..3 {
+            present();
+        }
+        assert_eq!((card_now(), crate::prep::stage()), (Card::Fading, Stage::Playing));
+        assert!(written(&present()) > 200, "ready is read for a moment");
+        let until = Instant::now() + Duration::from_secs(3);
+        while card_up() && Instant::now() < until {
+            present();
+        }
+        assert!(!card_up() && written(&present()) == 0, "nothing of it is left");
+        assert!(!count(10, 20), "from here a batch has the bar at the top");
+        // The user's choice: taken away, with nothing in its place.
+        up();
+        TIRADA.store(true, Ordering::Release);
+        card_off("a test");
+        assert!(count(10, 20));
+        crate::prep::on(Event::Ending);
+        larp_core::i18n::set_language(Some("pt-BR"));
     }
 }

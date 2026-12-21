@@ -25,38 +25,59 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
 use super::look::{Art, Frame, Look, Picture};
+use super::slide::{Card, Clock, Moved};
 use crate::host::{Host, transition};
 use crate::hostmem::Pool;
 
 /// `mode`: 0 the colours as they are (display values, with the alpha
 /// multiplied in); 1 linear, for a half-float back buffer; 2 the PQ curve
-/// of BT.2020 with white at `white` nits (HDR10).
+/// of BT.2020 with white at `white` nits (HDR10); 3 the picture's own values
+/// as they are, opaque whatever its alpha, covering as much as the vertices'
+/// alpha says (the game's own pictures held, `crate::splash::guardado`).
+/// `shift`: how far all is moved, in points; `sheen`: the light over a notice,
+/// its middle in pixels and one over half its width, 0 for none
+/// ([`super::slide`]; `LEAN` and `SHEEN` are its numbers). FAVELA (20/12):
+/// `mode`'s second byte is how much of what is drawn is hidden, of 255 (0:
+/// all shown, as every caller but the notice's gives): a notice fading in its
+/// place ([`faded`]).
 const SOURCE: &str = r#"
-#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, visibility=SHADER_VISIBILITY_PIXEL)"
-cbuffer Frame : register(b0) { float2 per_point; uint mode; float white; };
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, visibility=SHADER_VISIBILITY_PIXEL)"
+cbuffer Frame : register(b0) { float2 per_point; uint mode; float white; float2 shift; float2 sheen; };
 Texture2D<float4> picture : register(t0);
 SamplerState smooth : register(s0);
+static const float LEAN = 0.35;
+static const float3 SHEEN = float3(0.20, 0.186, 0.16);
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; float4 colour : COLOR0; };
 [RootSignature(RS)]
 V vs(float2 pos : POSITION, float2 uv : TEXCOORD0, float4 colour : COLOR0) {
     V v;
+    pos += shift;
     v.at = float4(pos.x * per_point.x * 2.0 - 1.0, 1.0 - pos.y * per_point.y * 2.0, 0.0, 1.0);
     v.uv = uv;
     v.colour = colour;
     return v;
 }
-float4 ps(V v) : SV_Target {
+float4 shade(V v, uint kind) {
+    if (kind == 3) return float4(picture.Sample(smooth, v.uv).rgb * v.colour.a, v.colour.a);
     float4 c = v.colour * picture.Sample(smooth, v.uv);
-    if (mode == 0) return c;
+    if (sheen.y > 0.0) {
+        float off = (v.at.x + LEAN * v.at.y - sheen.x) * sheen.y;
+        c.rgb += c.a * exp(-off * off) * SHEEN;
+    }
+    if (kind == 0) return c;
     float3 plain = c.a > 0.0 ? saturate(c.rgb / c.a) : float3(0.0, 0.0, 0.0);
     float3 light = lerp(plain / 12.92, pow(max((plain + 0.055) / 1.055, 0.0), 2.4), step(0.04045, plain));
-    if (mode == 2) {
+    if (kind == 2) {
         // BT.709 to BT.2020 primaries (ITU-R BT.2087), then PQ.
         float3x3 wide = float3x3(0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956);
         float3 y = pow(max(mul(wide, light) * white / 10000.0, 0.0), 0.1593017578125);
         light = pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
     }
     return float4(light * c.a, c.a);
+}
+float4 ps(V v) : SV_Target {
+    // (The alpha multiplied in: all four times what is shown.)
+    return shade(v, mode & 0xFF) * (1.0 - float((mode >> 8) & 0xFF) / 255.0);
 }
 "#;
 
@@ -69,7 +90,7 @@ float4 ps(V v) : SV_Target {
 /// 32 bytes or so of the card's memory.
 const PLACES: u32 = 256;
 /// A vertex of egui's: two floats, two floats, four bytes.
-const VERTEX: usize = 20;
+pub(crate) const VERTEX: usize = 20;
 
 type Failed = String;
 
@@ -77,14 +98,16 @@ fn failed(e: windows::core::Error) -> Failed {
     e.to_string()
 }
 
-struct Pipeline {
+pub(crate) struct Pipeline {
     format: DXGI_FORMAT,
-    root: ID3D12RootSignature,
-    state: ID3D12PipelineState,
+    /// Made for the UI layer's pass (`crate::uilayer`): it writes the alpha too.
+    layer: bool,
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) state: ID3D12PipelineState,
 }
 
 impl Pipeline {
-    fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Pipeline> {
+    pub(crate) fn new(device: &ID3D12Device, format: DXGI_FORMAT, layer: bool) -> windows::core::Result<Pipeline> {
         let vs = crate::host::compile(SOURCE, s!("vs"), s!("vs_5_1"))?;
         let ps = crate::host::compile(SOURCE, s!("ps"), s!("ps_5_1"))?;
         let element = |name, format, at| D3D12_INPUT_ELEMENT_DESC {
@@ -130,17 +153,35 @@ impl Pipeline {
                 DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
                 BlendOp: D3D12_BLEND_OP_ADD,
                 SrcBlendAlpha: D3D12_BLEND_ONE,
-                DestBlendAlpha: D3D12_BLEND_ZERO,
+                // The UI layer keeps what it covers: the alpha over the alpha.
+                DestBlendAlpha: if layer { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
                 BlendOpAlpha: D3D12_BLEND_OP_ADD,
                 LogicOp: D3D12_LOGIC_OP_NOOP,
-                // Red, green and blue: the alpha stays the picture's.
-                RenderTargetWriteMask: 7,
+                // Red, green and blue: the alpha stays the picture's (the
+                // layer's own alpha is written, `crate::uilayer`).
+                RenderTargetWriteMask: if layer { 15 } else { 7 },
                 ..Default::default()
             };
             let state = device.CreateGraphicsPipelineState(&desc)?;
-            Ok(Pipeline { format, root, state })
+            Ok(Pipeline { format, layer, root, state })
         }
     }
+}
+
+/// The pipeline for `format` is made if it is not yet: for the UI layer's
+/// pass (`crate::uilayer::in_pass`) or for the back buffer's.
+fn have(pipelines: &mut Vec<Pipeline>, device: &ID3D12Device, format: DXGI_FORMAT) -> Result<(), Failed> {
+    let layer = crate::uilayer::in_pass();
+    if !pipelines.iter().any(|p| p.format == format && p.layer == layer) {
+        pipelines.push(Pipeline::new(device, format, layer).map_err(failed)?);
+    }
+    Ok(())
+}
+
+/// The pipeline for the pass being recorded and `format`.
+fn find(pipelines: &[Pipeline], format: DXGI_FORMAT) -> Option<&Pipeline> {
+    let layer = crate::uilayer::in_pass();
+    pipelines.iter().find(|p| p.format == format && p.layer == layer)
 }
 
 struct Texture {
@@ -174,6 +215,18 @@ struct Geometry {
     indices: (ID3D12Resource, u32),
     draws: Vec<Draw>,
     per_point: [f32; 2],
+    notice: Option<Sliding>,
+}
+
+/// A notice on the card: its triangles where it was laid out, drawn moved.
+struct Sliding {
+    draws: Vec<Draw>,
+    card: Card,
+    clock: Clock,
+    /// Its place at rest, once it has one.
+    rest: Option<egui::Pos2>,
+    /// How this present draws it; none: it is gone.
+    now: Option<Moved>,
 }
 
 /// A clip in points as pixels of the picture; none if nothing of it is on it.
@@ -188,8 +241,25 @@ pub(super) fn clip(rect: egui::Rect, scale: f32, (width, height): (u32, u32)) ->
     (cut.right > cut.left && cut.bottom > cut.top).then_some(cut)
 }
 
+/// The shader's constants: `per_point` for the output, the back buffer's
+/// `colours`, and how far all is moved (in points) and lit.
+fn constants(per_point: [f32; 2], (mode, white): (u32, f32), shift: [f32; 2], sheen: [f32; 2]) -> [u32; 8] {
+    let [x, y, dx, dy, at, wide] = [per_point[0], per_point[1], shift[0], shift[1], sheen[0], sheen[1]].map(f32::to_bits);
+    [x, y, mode, white.to_bits(), dx, dy, at, wide]
+}
+
+/// `colours` ([`colours`]) with `fade` of what is drawn shown (1 all, 0
+/// none), in `mode`'s second byte.
+fn faded((mode, white): (u32, f32), fade: f32) -> (u32, f32) {
+    let hidden = ((1.0 - fade.clamp(0.0, 1.0)) * 255.0).round() as u32;
+    ((mode & 0xFF) | (hidden << 8), white)
+}
+
 /// The shader's `mode` and `white` for a back buffer of `format`.
 fn colours(format: DXGI_FORMAT) -> (u32, f32) {
+    // The UI layer's pass is drawn in the colours of the back buffer it goes
+    // over, into a texture of its own.
+    let format = crate::uilayer::pass_back_format().unwrap_or(format);
     match format {
         DXGI_FORMAT_R16G16B16A16_FLOAT => (1, 0.0),
         DXGI_FORMAT_R10G10B10A2_UNORM if crate::hdr::hdr_active() => (2, crate::hdr::paper_white()),
@@ -293,17 +363,19 @@ impl Renderer {
     /// Returns the copies to record first, and what earlier lists may read
     /// that is let go.
     fn prepare(&mut self, host: &Host, format: DXGI_FORMAT, size: (u32, u32)) -> Result<(Vec<Copy>, Vec<ID3D12Resource>), Failed> {
-        if !self.pipelines.iter().any(|p| p.format == format) {
-            self.pipelines.push(Pipeline::new(&host.device, format).map_err(failed)?);
-        }
+        have(&mut self.pipelines, &host.device, format)?;
         let (mut copies, mut let_go) = (Vec::new(), Vec::new());
         let drawn = self.geometry.as_ref().map(|g| g.of);
         // (A screen in a transition, 90 ms, is laid out again at each present.)
         let busy = self.look.busy();
-        let (number, screen) = {
-            let screen = super::SCREEN.lock().unwrap_or_else(|e| e.into_inner());
-            match screen.as_ref() {
-                Some((number, screen)) if busy || drawn != Some((*number, size.0, size.1)) => (*number, screen.clone()),
+        // (B37: with the notice over the small window, if there is one; its
+        // changes move the small window's number on.)
+        let (number, screen, over) = {
+            let slot = super::SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some((number, screen)) if busy || drawn != Some((*number, size.0, size.1)) => {
+                    (*number, screen.clone(), super::over(&slot))
+                }
                 _ => return Ok((copies, let_go)),
             }
         };
@@ -312,7 +384,8 @@ impl Renderer {
             copies.push(copy(host, &texture.resource, (0, 0), picture.size, &picture.rgba)?);
             self.textures.insert(TextureId::User(at as u64), texture);
         }
-        let Frame { primitives, set, free, scale, laid } = self.look.frame(&screen, size, self.began.elapsed().as_secs_f64());
+        let Frame { primitives, set, free, scale, laid, notice } =
+            self.look.frame_over(&screen, over.as_ref(), size, self.began.elapsed().as_secs_f64());
         super::remember(laid, size, number);
         for (id, delta) in set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |d| (id, d))) {
             let egui::ImageData::Color(image) = &delta.image;
@@ -333,34 +406,61 @@ impl Renderer {
         let_go.extend(free.iter().filter_map(|id| self.textures.remove(id)).map(|old| old.resource));
 
         let (mut vertices, mut indices): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
-        let mut draws = Vec::new();
-        for primitive in &primitives {
-            let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else { continue };
-            let Some(clip) = clip(primitive.clip_rect, scale, size) else { continue };
-            let Some(texture) = self.textures.get(&mesh.texture_id) else { continue };
-            if mesh.indices.is_empty() {
-                continue;
-            }
-            draws.push(Draw {
-                first: (indices.len() / 4) as u32,
-                count: mesh.indices.len() as u32,
-                base: (vertices.len() / VERTEX) as i32,
-                place: texture.place,
-                clip,
-            });
-            for v in &mesh.vertices {
-                for f in [v.pos.x, v.pos.y, v.uv.x, v.uv.y] {
-                    vertices.extend_from_slice(&f.to_le_bytes());
+        // (`moved`: drawn anywhere on the output, so not cut where it lies.)
+        let mut lay = |primitives: &[egui::ClippedPrimitive], moved: bool| {
+            let mut draws = Vec::new();
+            for primitive in primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else { continue };
+                let whole = RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
+                let Some(clip) = (if moved { Some(whole) } else { clip(primitive.clip_rect, scale, size) }) else { continue };
+                let Some(texture) = self.textures.get(&mesh.texture_id) else { continue };
+                if mesh.indices.is_empty() {
+                    continue;
                 }
-                vertices.extend_from_slice(&v.color.to_array());
+                draws.push(Draw {
+                    first: (indices.len() / 4) as u32,
+                    count: mesh.indices.len() as u32,
+                    base: (vertices.len() / VERTEX) as i32,
+                    place: texture.place,
+                    clip,
+                });
+                for v in &mesh.vertices {
+                    for f in [v.pos.x, v.pos.y, v.uv.x, v.uv.y] {
+                        vertices.extend_from_slice(&f.to_le_bytes());
+                    }
+                    vertices.extend_from_slice(&v.color.to_array());
+                }
+                indices.extend(mesh.indices.iter().flat_map(|i| i.to_le_bytes()));
             }
-            indices.extend(mesh.indices.iter().flat_map(|i| i.to_le_bytes()));
-        }
+            draws
+        };
+        let draws = lay(&primitives, false);
+        // (Laid out again while it is shown, as the small window changes: it
+        // keeps its place if it still may.)
+        let before = self.geometry.as_ref().and_then(|g| g.notice.as_ref());
+        let notice = notice.map(|n| Sliding {
+            draws: lay(&n.primitives, true),
+            rest: before.filter(|b| b.clock == n.clock && b.card.rect == n.card.rect).and_then(|b| b.rest),
+            card: n.card,
+            clock: n.clock,
+            now: None,
+        });
         let vertices = upload(host, &vertices)?;
         let indices = upload(host, &indices)?;
         let per_point = [scale / size.0 as f32, scale / size.1 as f32];
-        self.geometry = Some(Geometry { of: (number, size.0, size.1), vertices, indices, draws, per_point });
+        self.geometry = Some(Geometry { of: (number, size.0, size.1), vertices, indices, draws, per_point, notice });
         Ok((copies, let_go))
+    }
+
+    /// Where the notice is in the picture being presented, `now`: the title's
+    /// own or a generated one, each at its own moment.
+    fn slide(&mut self, size: (u32, u32), now: std::time::Instant) {
+        let Some(n) = self.geometry.as_mut().and_then(|g| g.notice.as_mut()) else { return };
+        n.now = n.clock.pose(now).map(|pose| {
+            let rest = n.card.rest(crate::overlay::corner_rect(size), n.rest);
+            n.rest = Some(rest);
+            n.card.at(rest, pose)
+        });
     }
 
     /// The recording. `back` is a copy destination, and is left one.
@@ -396,16 +496,13 @@ impl Renderer {
                 list.CopyTextureRegion(&to, c.at.0, c.at.1, 0, &from, None);
                 list.ResourceBarrier(&[transition(&c.to, D3D12_RESOURCE_STATE_COPY_DEST, SHOWN)]);
             }
-            let (Some(g), Some(pipeline)) = (&self.geometry, self.pipelines.iter().find(|p| p.format == format)) else { return };
+            let (Some(g), Some(pipeline)) = (&self.geometry, find(&self.pipelines, format)) else { return };
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             let target = host.rtv(0, Some(back), None);
             list.OMSetRenderTargets(1, Some(&target), false, None);
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
             list.SetGraphicsRootSignature(&pipeline.root);
             list.SetPipelineState(&pipeline.state);
-            let (mode, white) = colours(format);
-            let constants = [g.per_point[0].to_bits(), g.per_point[1].to_bits(), mode, white.to_bits()];
-            list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.IASetVertexBuffers(
                 0,
@@ -422,19 +519,33 @@ impl Renderer {
             }));
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: size.0 as f32, Height: size.1 as f32, MaxDepth: 1.0, ..Default::default() }]);
             let start = self.heap.GetGPUDescriptorHandleForHeapStart();
-            for draw in &g.draws {
-                list.RSSetScissorRects(&[draw.clip]);
-                let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start.ptr + u64::from(draw.place * self.step) };
-                list.SetGraphicsRootDescriptorTable(1, table);
-                list.DrawIndexedInstanced(draw.count, 1, draw.first, draw.base, 0);
+            let colours = colours(format);
+            let part = |draws: &[Draw], moved: Moved| {
+                // (Points, as the triangles are.)
+                let shift = [moved.by.x / size.0 as f32 / g.per_point[0], moved.by.y / size.1 as f32 / g.per_point[1]];
+                let constants = constants(g.per_point, faded(colours, moved.fade), shift, moved.sheen);
+                list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                for draw in draws {
+                    list.RSSetScissorRects(&[draw.clip]);
+                    let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start.ptr + u64::from(draw.place * self.step) };
+                    list.SetGraphicsRootDescriptorTable(1, table);
+                    list.DrawIndexedInstanced(draw.count, 1, draw.first, draw.base, 0);
+                }
+            };
+            // The notice first: it passes under the small window, never over it.
+            if let Some(n) = &g.notice
+                && let Some(now) = n.now
+            {
+                part(&n.draws, now);
             }
+            part(&g.draws, Moved::STILL);
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
     }
 }
 
 /// `bytes` in an upload buffer of their own, and its size.
-fn upload(host: &Host, bytes: &[u8]) -> Result<(ID3D12Resource, u32), Failed> {
+pub(crate) fn upload(host: &Host, bytes: &[u8]) -> Result<(ID3D12Resource, u32), Failed> {
     let size = bytes.len().max(VERTEX);
     let (buffer, to) = host.upload_buffer(Pool::Upload, size as u64).ok_or_else(|| "no upload buffer".to_owned())?;
     // SAFETY: a new, mapped buffer of at least that many bytes.
@@ -519,9 +630,19 @@ pub(crate) fn record(
         State::Reading => return Some(Vec::new()),
         _ => return None,
     };
+    // FAVELA: the UI layer's pass (`crate::uilayer`) draws what the pass over
+    // the back buffer just laid out, the notice at the same pose: nothing is
+    // laid out or slid again, and no copy is recorded twice.
+    if crate::uilayer::in_pass() {
+        renderer.geometry.as_ref()?;
+        have(&mut renderer.pipelines, &host.device, format).ok()?;
+        renderer.record(host, list, back, format, size, &[]);
+        return Some(renderer.geometry.iter().flat_map(|g| [g.vertices.0.clone(), g.indices.0.clone()]).collect());
+    }
     let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| renderer.prepare(host, format, size)));
     match prepared {
         Ok(Ok((copies, mut keep))) => {
+            renderer.slide(size, std::time::Instant::now());
             renderer.record(host, list, back, format, size, &copies);
             keep.extend(copies.into_iter().map(|c| c.from));
             keep.extend(renderer.geometry.iter().flat_map(|g| [g.vertices.0.clone(), g.indices.0.clone()]));
@@ -554,14 +675,27 @@ struct Sprite {
     texture: Option<Texture>,
     /// The number of the picture in the texture.
     uploaded: u64,
-    /// The quad: where (x, y, width, height) on an output of what size.
-    quad: Option<((u32, u32, u32, u32, u32, u32), (ID3D12Resource, u32), (ID3D12Resource, u32))>,
+    /// The quad: where (x, y, width, height), on an output of what size, with
+    /// what alpha.
+    quad: Option<(([i32; 2], (u32, u32), (u32, u32), u8), (ID3D12Resource, u32), (ID3D12Resource, u32))>,
 }
 
 /// Places of the sprite's ring.
 const SPRITE_PLACES: u32 = 16;
 
-static SPRITE: Mutex<Option<Sprite>> = Mutex::new(None);
+/// Who draws a picture over the frame ([`record_picture`]): each has a
+/// texture of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layer {
+    /// The frame counter's text.
+    Counter = 0,
+    /// FAVELA (20/12): the preparation's progress and its tip, over the game's
+    /// own loading screen (`crate::splash`).
+    Progress = 1,
+    Tip = 2,
+}
+
+static SPRITES: [Mutex<Option<Sprite>>; 3] = [const { Mutex::new(None) }; 3];
 
 impl Sprite {
     fn new(host: &Host) -> Result<Sprite, Failed> {
@@ -639,11 +773,9 @@ impl Sprite {
         number: u64,
         size: (u32, u32),
         rgba: &[u8],
-        at: (u32, u32),
+        (at, alpha): ([i32; 2], u8),
     ) -> Result<(Option<Copy>, Vec<ID3D12Resource>), Failed> {
-        if !self.pipelines.iter().any(|p| p.format == format) {
-            self.pipelines.push(Pipeline::new(&host.device, format).map_err(failed)?);
-        }
+        have(&mut self.pipelines, &host.device, format)?;
         let mut let_go = Vec::new();
         if self.texture.as_ref().is_none_or(|t| t.size != size) {
             let texture = self.texture(host, size)?;
@@ -658,16 +790,16 @@ impl Sprite {
         } else {
             None
         };
-        let key = (at.0, at.1, size.0, size.1, output.0, output.1);
+        let key = (at, size, output, alpha);
         if self.quad.as_ref().is_none_or(|q| q.0 != key) {
-            let (x0, y0) = (at.0 as f32, at.1 as f32);
+            let (x0, y0) = (at[0] as f32, at[1] as f32);
             let (x1, y1) = (x0 + size.0 as f32, y0 + size.1 as f32);
             let mut vertices = Vec::with_capacity(4 * VERTEX);
             for (x, y, u, v) in [(x0, y0, 0.0f32, 0.0f32), (x1, y0, 1.0, 0.0), (x1, y1, 1.0, 1.0), (x0, y1, 0.0, 1.0)] {
                 for f in [x, y, u, v] {
                     vertices.extend_from_slice(&f.to_le_bytes());
                 }
-                vertices.extend_from_slice(&[255, 255, 255, 255]);
+                vertices.extend_from_slice(&[alpha; 4]);
             }
             let indices: Vec<u8> = [0u32, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
             let vertices = upload(host, &vertices)?;
@@ -683,7 +815,7 @@ impl Sprite {
     fn record(&self, host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, format: DXGI_FORMAT, output: (u32, u32), pending: Option<&Copy>) {
         const SHOWN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let (Some(texture), Some(quad), Some(pipeline)) =
-            (&self.texture, &self.quad, self.pipelines.iter().find(|p| p.format == format))
+            (&self.texture, &self.quad, find(&self.pipelines, format))
         else {
             return;
         };
@@ -717,17 +849,16 @@ impl Sprite {
                 list.CopyTextureRegion(&to, c.at.0, c.at.1, 0, &from, None);
                 list.ResourceBarrier(&[transition(&c.to, D3D12_RESOURCE_STATE_COPY_DEST, SHOWN)]);
             }
-            let ((x, y, w, h, _, _), vertices, indices) = quad;
+            let (_, vertices, indices) = quad;
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             let target = host.rtv(0, Some(back), None);
             list.OMSetRenderTargets(1, Some(&target), false, None);
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
             list.SetGraphicsRootSignature(&pipeline.root);
             list.SetPipelineState(&pipeline.state);
-            let (mode, white) = colours(format);
             let per_point = [1.0 / output.0 as f32, 1.0 / output.1 as f32];
-            let constants = [per_point[0].to_bits(), per_point[1].to_bits(), mode, white.to_bits()];
-            list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            let constants = constants(per_point, colours(format), [0.0; 2], [0.0; 2]);
+            list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.IASetVertexBuffers(
                 0,
@@ -743,8 +874,7 @@ impl Sprite {
                 Format: DXGI_FORMAT_R32_UINT,
             }));
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: output.0 as f32, Height: output.1 as f32, MaxDepth: 1.0, ..Default::default() }]);
-            let cut = RECT { left: *x as i32, top: *y as i32, right: (*x + *w) as i32, bottom: (*y + *h) as i32 };
-            list.RSSetScissorRects(&[cut]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: output.0 as i32, bottom: output.1 as i32 }]);
             let start = self.heap.GetGPUDescriptorHandleForHeapStart();
             let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start.ptr + u64::from(texture.place * self.step) };
             list.SetGraphicsRootDescriptorTable(1, table);
@@ -774,18 +904,41 @@ pub(crate) fn record_picture(
     if size.0 == 0 || size.1 == 0 || at.0 + size.0 > output.0 || at.1 + size.1 > output.1 {
         return None;
     }
-    let mut sprite = SPRITE.lock().unwrap_or_else(|e| e.into_inner());
+    record_layer(Layer::Counter, host, list, back, format, output, number, size, rgba, [at.0 as i32, at.1 as i32], 1.0)
+}
+
+/// [`record_picture`] for any [`Layer`], at a place that may be partly (or
+/// all) outside the output, and with `alpha` (0 to 1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_layer(
+    layer: Layer,
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    output: (u32, u32),
+    number: u64,
+    size: (u32, u32),
+    rgba: &[u8],
+    at: [i32; 2],
+    alpha: f32,
+) -> Option<Vec<ID3D12Resource>> {
+    if size.0 == 0 || size.1 == 0 || output.0 == 0 || output.1 == 0 {
+        return None;
+    }
+    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut sprite = SPRITES[layer as usize].lock().unwrap_or_else(|e| e.into_inner());
     if sprite.is_none() {
         match Sprite::new(host) {
             Ok(made) => *sprite = Some(made),
             Err(why) => {
-                tracing::warn!("overlay: the frame counter cannot be drawn without its ground ({why}); it keeps it");
+                tracing::warn!(?layer, "overlay: a picture cannot be drawn over the frame ({why})");
                 return None;
             }
         }
     }
     let s = sprite.as_mut()?;
-    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.prepare(host, format, output, number, size, rgba, at)));
+    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.prepare(host, format, output, number, size, rgba, (at, alpha))));
     match prepared {
         Ok(Ok((pending, mut keep))) => {
             s.record(host, list, back, format, output, pending.as_ref());
@@ -795,7 +948,8 @@ pub(crate) fn record_picture(
             Some(keep)
         }
         Ok(Err(why)) => {
-            tracing::warn!("overlay: the frame counter cannot be drawn without its ground ({why}); it keeps it");
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(?layer, "overlay: a picture cannot be drawn over the frame ({why})"));
             None
         }
         Err(_) => None,
@@ -922,9 +1076,7 @@ impl CardSprite {
         card: &crate::splash::CardPicture,
         alpha: u8,
     ) -> Result<(Vec<Copy>, Vec<ID3D12Resource>), Failed> {
-        if !self.pipelines.iter().any(|p| p.format == format) {
-            self.pipelines.push(Pipeline::new(&host.device, format).map_err(failed)?);
-        }
+        have(&mut self.pipelines, &host.device, format)?;
         let mut let_go = Vec::new();
         if self.texture.as_ref().is_none_or(|t| t.size != card.size) {
             let texture = self.texture(host, card.size)?;
@@ -958,7 +1110,7 @@ impl CardSprite {
     fn record(&self, host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, format: DXGI_FORMAT, output: (u32, u32), copies: &[Copy]) {
         const SHOWN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let (Some(texture), Some(quad), Some(pipeline)) =
-            (&self.texture, &self.quad, self.pipelines.iter().find(|p| p.format == format))
+            (&self.texture, &self.quad, find(&self.pipelines, format))
         else {
             return;
         };
@@ -999,10 +1151,9 @@ impl CardSprite {
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
             list.SetGraphicsRootSignature(&pipeline.root);
             list.SetPipelineState(&pipeline.state);
-            let (mode, white) = colours(format);
             let per_point = [1.0 / output.0 as f32, 1.0 / output.1 as f32];
-            let constants = [per_point[0].to_bits(), per_point[1].to_bits(), mode, white.to_bits()];
-            list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            let constants = constants(per_point, colours(format), [0.0; 2], [0.0; 2]);
+            list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.IASetVertexBuffers(
                 0,
@@ -1088,6 +1239,19 @@ pub(crate) fn record_card(
 mod tests {
     use super::*;
     use egui::{Rect, pos2};
+
+    /// A fade goes in `mode`'s second byte, the mode and white kept; all
+    /// shown is the mode alone, as every other caller gives it.
+    #[test]
+    fn the_fade_goes_beside_the_mode() {
+        for mode in [(0, 0.0), (1, 0.0), (2, 1000.0), (3, 0.0)] {
+            assert_eq!(faded(mode, 1.0), mode);
+            assert_eq!(faded(mode, 0.0), (mode.0 | 0xFF00, mode.1));
+            assert_eq!(faded(mode, 0.5).0 & 0xFF, mode.0);
+            assert_eq!(faded(mode, 0.5).0 >> 8, 128);
+            assert_eq!(faded(mode, 7.0), mode, "past whole: whole");
+        }
+    }
 
     #[test]
     fn the_card_covers_the_whole_output_with_its_alpha() {
@@ -1235,6 +1399,42 @@ mod tests {
         }
     }
 
+    /// Two notices of achievements, one after the other, on this machine's
+    /// card, over a plain picture: the second's own picture is drawn, in the
+    /// texture the first's was in; saved to `LARP_NOTICE_PNG` if it names a
+    /// file.
+    #[test]
+    #[ignore = "requires a D3D12 card; no title"]
+    fn the_notice_is_drawn_on_the_card_with_its_own_picture() {
+        use super::super::notice_art::{self, Had, tests};
+        let dir = tests::folder("placa");
+        tests::made_up(&dir.join("3.png"), 1920, 1080);
+        let (own, had) = notice_art::ready(Some(dir.clone()), "3", std::time::Duration::from_secs(60));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(had, Had::Own);
+        // (Reduced motion: in its place at once.)
+        let first = super::super::Toast { clock: Clock::of(true), ..super::super::tests::toast_of("Conquista de teste") };
+        let second = super::super::Toast { art: own.clone(), own: true, ..first.clone() };
+        crate::menu::hide();
+        let before = std::cell::Cell::new(None);
+        let pixels = on_the_card(&|n| before.set(crate::menu::toast::step(before.get(), if n == 0 { &first } else { &second })));
+        save_png("LARP_NOTICE_PNG", &pixels);
+        // The picture is in the frame, whole, at its level for 4K (two pixels
+        // a point): looked for by a patch of it at the right side, in the upper part.
+        let sheet = own.rgba();
+        let (w, h) = (2 * notice_art::POINTS.0, 2 * notice_art::POINTS.1);
+        let from = |x: u32, y: u32| &sheet[(((3 * notice_art::POINTS.1 + y) * notice_art::SHEET.0 + x) * 4) as usize..][..3];
+        let at = |x: u32, y: u32| &pixels[((y * SIZE.0 + x) * 4) as usize..][..3];
+        let near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 12);
+        let spots = [(30, 70), (60, 30), (100, 72), (128, 72), (150, 40), (60, 110)];
+        let found = (200..600)
+            .flat_map(|y| (2200..SIZE.0 - w).map(move |x| (x, y)))
+            .filter(|&(x, y)| spots.iter().all(|&(sx, sy)| near(at(x + sx, y + sy), from(sx, sy))))
+            .count();
+        crate::menu::hide();
+        assert!(found > 0, "the second notice's picture ({w} by {h}) is not in the frame");
+    }
+
     /// The small window of mods on this machine's card, at the right, over a
     /// plain picture; saved to `LARP_COMPACT_PNG` if it names a file.
     #[test]
@@ -1251,5 +1451,199 @@ mod tests {
         assert!(window[2] < middle[2], "{window:?}");
         save_png("LARP_COMPACT_PNG", &pixels);
         crate::menu::hide();
+    }
+}
+
+/// The UI layer's pipeline (`crate::uilayer`) on WARP: translucent quads of
+/// premultiplied colour into a cleared texture leave premultiplied colour and
+/// an alpha that adds up as the blend formula of the guide's 5.1 asks
+/// (`final = ui.rgb + (1 - ui.alpha) * hudless.rgb`), and nothing where
+/// nothing was drawn. The back buffer's pipeline keeps its alpha as before.
+#[cfg(test)]
+mod layer_check {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    use windows::core::Interface;
+
+    const W: u32 = 64;
+
+    /// A quad of the pixels `x0..x1` over the whole height, of `colour`
+    /// (premultiplied), as the triangles of two vertices lists.
+    fn quad(x0: f32, x1: f32, colour: [u8; 4]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (x, y) in [(x0, 0.0), (x1, 0.0), (x1, W as f32), (x0, 0.0), (x1, W as f32), (x0, W as f32)] {
+            for f in [x, y, 0.5, 0.5] {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            bytes.extend_from_slice(&colour);
+        }
+        bytes
+    }
+
+    /// Draws `quads` in order over a cleared `W` x `W` texture with the
+    /// pipeline of the back buffer (`layer` false) or the layer's, and gives
+    /// its pixels (rows of `W`).
+    fn draw(quads: &[Vec<u8>], layer: bool) -> Vec<[u8; 4]> {
+        // SAFETY: a device of the test's own with live resources, waited for.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let made = |kind, desc: &D3D12_RESOURCE_DESC, state, clear: Option<&D3D12_CLEAR_VALUE>| {
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let mut out: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, clear.map(std::ptr::from_ref), &mut out).unwrap();
+                out.unwrap()
+            };
+            let bytes = |size: u64| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let texture = |w: u32, h: u32, flags| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let clear = D3D12_CLEAR_VALUE { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] } };
+            let target = made(D3D12_HEAP_TYPE_DEFAULT, &texture(W, W, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_COPY_DEST, Some(&clear));
+            let white = made(D3D12_HEAP_TYPE_DEFAULT, &texture(1, 1, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST, None);
+            let pixel = made(D3D12_HEAP_TYPE_UPLOAD, &bytes(256), D3D12_RESOURCE_STATE_GENERIC_READ, None);
+            let mut at = std::ptr::null_mut();
+            pixel.Map(0, None, Some(&mut at)).unwrap();
+            std::ptr::write_bytes(at.cast::<u8>(), 255, 4);
+            let vertices: Vec<u8> = quads.concat();
+            let vbuf = made(D3D12_HEAP_TYPE_UPLOAD, &bytes(vertices.len() as u64), D3D12_RESOURCE_STATE_GENERIC_READ, None);
+            vbuf.Map(0, None, Some(&mut at)).unwrap();
+            std::ptr::copy_nonoverlapping(vertices.as_ptr(), at.cast::<u8>(), vertices.len());
+            let back = made(D3D12_HEAP_TYPE_READBACK, &bytes(u64::from(W * 4 * W)), D3D12_RESOURCE_STATE_COPY_DEST, None);
+
+            let pipeline = Pipeline::new(&device, DXGI_FORMAT_R8G8B8A8_UNORM, layer).unwrap();
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            device.CreateShaderResourceView(&white, Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
+            let rtv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .unwrap();
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, rtv);
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let place = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let laid = |resource: &ID3D12Resource, w: u32, h: u32| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: if w == 1 { 256 } else { w * 4 },
+                        },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&place(&white), 0, 0, 0, &laid(&pixel, 1, 1), None);
+            list.ResourceBarrier(&[transition(&white, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            // As the layer's texture rests: clear, then draws out of and back into copy-destination.
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetGraphicsRootSignature(&pipeline.root);
+            list.SetPipelineState(&pipeline.state);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.IASetVertexBuffers(
+                0,
+                Some(&[D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: vbuf.GetGPUVirtualAddress(),
+                    SizeInBytes: vertices.len() as u32,
+                    StrideInBytes: VERTEX as u32,
+                }]),
+            );
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: W as f32, Height: W as f32, MaxDepth: 1.0, ..Default::default() }]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: W as i32, bottom: W as i32 }]);
+            let constants = constants([1.0 / W as f32, 1.0 / W as f32], (0, 0.0), [0.0; 2], [0.0; 2]);
+            list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            list.DrawInstanced(vertices.len() as u32 / VERTEX as u32, 1, 0, 0);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyTextureRegion(&laid(&back, W, W), 0, 0, 0, &place(&target), None);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // (With no event the call itself waits.)
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            std::slice::from_raw_parts(data.cast::<[u8; 4]>(), (W * W) as usize).to_vec()
+        }
+    }
+
+    fn near(a: [u8; 4], b: [u8; 4]) -> bool {
+        a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 2)
+    }
+
+    #[test]
+    fn the_layers_pipeline_keeps_premultiplied_colour_and_adds_the_alpha_up() {
+        // A half-red notice over x 0..32, a half-blue one over x 16..48.
+        let red = quad(0.0, 32.0, [128, 0, 0, 128]);
+        let blue = quad(16.0, 48.0, [0, 0, 128, 128]);
+        let pixels = draw(&[red, blue], true);
+        let at = |x: u32| pixels[(32 * W + x) as usize];
+        // Where nothing was drawn: nothing (alpha 0, the guide's 5.1).
+        assert!(near(at(60), [0, 0, 0, 0]), "empty: {:?}", at(60));
+        // Red alone: its premultiplied colour and its alpha as they are.
+        assert!(near(at(5), [128, 0, 0, 128]), "red: {:?}", at(5));
+        // Blue alone.
+        assert!(near(at(40), [0, 0, 128, 128]), "blue: {:?}", at(40));
+        // Blue over red: ui.rgb + (1 - a) * what was there, alpha a + (1 - a) * before.
+        assert!(near(at(24), [64, 0, 128, 191]), "both: {:?}", at(24));
+    }
+
+    #[test]
+    fn the_back_buffers_pipeline_keeps_the_alpha_it_had() {
+        let pixels = draw(&[quad(0.0, 32.0, [128, 0, 0, 128])], false);
+        let at = pixels[(32 * W + 5) as usize];
+        assert!(near(at, [128, 0, 0, 0]), "the back buffer's alpha stays: {at:?}");
     }
 }

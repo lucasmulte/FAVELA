@@ -74,6 +74,349 @@ pub(super) fn water_resolve() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_WATER_RESOLVE").is_none_or(|v| v != "0"))
 }
 
+//~ ray tracing
+/// `LARP_LIGHT_ATLAS_GROUPS=1` (FAVELA, off unless set): the particle light atlas asks for rows of
+/// 32,768 groups at most, not 65,536. Data in `by_hash/light_atlas_groups.rs`, which says why.
+const LIGHT_ATLAS_GROUPS: &[Code] = include!("by_hash/light_atlas_groups.rs");
+
+pub(super) fn light_atlas_groups() -> bool {
+    #[cfg(test)]
+    if let Some(set) = TEST_LIGHT_ATLAS_GROUPS.get() {
+        return set;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| light_atlas_groups_from(std::env::var("LARP_LIGHT_ATLAS_GROUPS").ok().as_deref()))
+}
+
+fn light_atlas_groups_from(v: Option<&str>) -> bool {
+    v.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIGHT_ATLAS_GROUPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// FAVELA: one field of one instruction of a [`WideCache`] program, by the instruction's offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheEdit {
+    /// The fill's column, `index & 7`, to `& 15`.
+    FillColumn(usize),
+    /// The fill's row, `index >> 3`, to `>> 4`.
+    FillRow(usize),
+    /// The shift by 3 that makes an entry of a column, to 4.
+    Entry(usize),
+    /// An access to a position, at byte 4 of group memory, to [`WIDE_POSITIONS`].
+    Position(usize),
+    /// The fill's last pass: every thread after the first (`index + 64` does not wrap), to the
+    /// pass whose index is 128 or more.
+    LastPass(usize),
+}
+
+/// FAVELA: a program whose cache of texels in group memory is made wider
+/// (`by_hash/gi_ultra_cache.rs` says why and how).
+pub(crate) struct WideCache {
+    /// As [`Code`]'s key.
+    pub len: usize,
+    pub fnv: u64,
+    /// The group memory the program's header asks for, and what the wider cache takes: bytes.
+    pub console_lds: u32,
+    pub lds: u32,
+    pub edits: &'static [CacheEdit],
+}
+
+const GI_ULTRA_CACHE: &[WideCache] = include!("by_hash/gi_ultra_cache.rs");
+
+/// Where the positions lie in the wider cache: behind 256 colours of 12 bytes from byte 260.
+const WIDE_POSITIONS: u32 = 260 + 12 * 256;
+
+/// `LARP_GI_ULTRA_CACHE` (on unless `0` or `off`; the owner's word of 20/12, after the pictures): [`GI_ULTRA_CACHE`].
+pub(super) fn gi_ultra_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_ultra_cache_said(std::env::var("LARP_GI_ULTRA_CACHE").ok().as_deref()))
+}
+
+/// What `LARP_GI_ULTRA_CACHE`'s value says, and `LARP_GI_ULTRA_FILTER`'s: on, but for `0` and `off`.
+fn gi_ultra_cache_said(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off"))
+}
+
+impl CacheEdit {
+    /// (the kind's number, the offset): what [`rules_for`] digests.
+    fn key(self) -> (u64, usize) {
+        match self {
+            CacheEdit::FillColumn(at) => (0, at),
+            CacheEdit::FillRow(at) => (1, at),
+            CacheEdit::Entry(at) => (2, at),
+            CacheEdit::Position(at) => (3, at),
+            CacheEdit::LastPass(at) => (4, at),
+        }
+    }
+
+    /// Changes the field in `code`; `None`, with nothing written, where the instruction there
+    /// is not the one the edit is for.
+    fn apply(self, code: &mut [u8]) -> Option<()> {
+        /// An inline integer constant as a source operand.
+        const fn int(n: u32) -> u32 {
+            128 + n
+        }
+        let word = |code: &[u8], at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?))
+        };
+        // a field of `bits` bits at `shift` that must hold `old`
+        let swap = |w: u32, shift: u32, bits: u32, old: u32, new: u32| {
+            let mask = ((1u32 << bits) - 1) << shift;
+            (w & mask == old << shift).then_some(w & !mask | new << shift)
+        };
+        let (_, at) = self.key();
+        let first = word(code, at)?;
+        // VOP2 (bit 31 clear): the opcode in bits 25..31, the first source in bits 0..9
+        let vop2 = |op: u32| first >> 25 == op;
+        const V_LSHRREV_B32: u32 = 0x16;
+        const V_LSHLREV_B32: u32 = 0x1A;
+        const V_AND_B32: u32 = 0x1B;
+        let (place, new) = match self {
+            CacheEdit::FillColumn(_) if vop2(V_AND_B32) => (at, swap(first, 0, 9, int(7), int(15))?),
+            CacheEdit::FillRow(_) if vop2(V_LSHRREV_B32) => (at, swap(first, 0, 9, int(3), int(4))?),
+            CacheEdit::Entry(_) if vop2(V_LSHLREV_B32) => (at, swap(first, 0, 9, int(3), int(4))?),
+            // VOP3: the opcode in bits 16..26, the sources in the second dword, 9 bits each
+            CacheEdit::Entry(_) if first >> 26 == 0x35 => {
+                let shift = match first >> 16 & 0x3FF {
+                    0x346 => 9,  // v_lshl_add_u32: (src0 << src1) + src2
+                    0x347 => 18, // v_add_lshl_u32: (src0 + src1) << src2
+                    _ => return None,
+                };
+                (at + 4, swap(word(code, at + 4)?, shift, 9, int(3), int(4))?)
+            }
+            // DS: the opcode in bits 18..26, the byte offset in bits 0..16
+            CacheEdit::Position(_)
+                if first >> 26 == 0x36 && matches!(first >> 18 & 0xFF, 0x0D | 0x36) =>
+            {
+                (at, swap(first, 0, 16, 4, WIDE_POSITIONS)?)
+            }
+            // VOPC with a literal: the opcode in bits 17..25
+            CacheEdit::LastPass(_) if first >> 25 == 0x3E && first & 0x1FF == 255 => {
+                // v_cmpx_gt_u32 exec, 0xffffffc0, index: to v_cmpx_le_u32 exec, 128, index
+                let op = swap(first, 17, 8, 0xD4, 0xD3)?;
+                if word(code, at + 4)? != 0u32.wrapping_sub(64) {
+                    return None;
+                }
+                code[at + 4..at + 8].copy_from_slice(&128u32.to_le_bytes());
+                (at, op)
+            }
+            _ => return None,
+        };
+        code[place..place + 4].copy_from_slice(&new.to_le_bytes());
+        Some(())
+    }
+}
+
+impl WideCache {
+    /// `code` with every edit made, or `None` if one does not fit.
+    fn widened(&self, code: &[u8]) -> Option<Vec<u8>> {
+        let mut out = code.to_vec();
+        self.edits.iter().try_for_each(|e| e.apply(&mut out))?;
+        Some(out)
+    }
+}
+
+/// The wider cache of the program whose code as stored is `code`, with `LARP_GI_ULTRA_CACHE`.
+fn wide_cache(code: &[u8]) -> Option<&'static WideCache> {
+    if !gi_ultra_cache() || !GI_ULTRA_CACHE.iter().any(|w| w.len == code.len()) {
+        return None;
+    }
+    let fnv = code_key(code);
+    GI_ULTRA_CACHE.iter().find(|w| w.len == code.len() && w.fnv == fnv)
+}
+
+/// FAVELA: one change to a [`ScreenFilter`] program, by the instruction's offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterEdit {
+    /// The two instructions that make v3 the number "the reflection is as wide as the screen",
+    /// from s6 (2 then, 1 otherwise): made from s6, which also gives [`SAME`] and [`HALF`].
+    Start(usize),
+    /// The test that a further pixel's masked bit is 0: that it is [`SAME`].
+    Further(usize),
+    /// The first pixel's doubling, a shift by 1: by [`HALF`].
+    First(usize),
+    /// The seven dwords from the taking apart of the listed corner (s0 into s3 and s2) to the end
+    /// of what [`FilterEdit::Start`] wrote: the same with the corner shifted by [`SAME`] first.
+    /// After `Start`, and only with [`gi_ultra_tiles`].
+    Corner(usize),
+}
+
+/// FAVELA: a reflection filter that writes four screen pixels a texel
+/// (`by_hash/gi_ultra_filter.rs` says why and how).
+pub(crate) struct ScreenFilter {
+    /// As [`Code`]'s key.
+    pub len: usize,
+    pub fnv: u64,
+    pub edits: &'static [FilterEdit],
+}
+
+const GI_ULTRA_FILTER: &[ScreenFilter] = include!("by_hash/gi_ultra_filter.rs");
+
+/// The scalar registers that hold 1 and 0 where the reflection is as wide as the screen, and 0
+/// and 1 where it is half as wide.
+const SAME: u32 = 96;
+const HALF: u32 = 97;
+
+/// `LARP_GI_ULTRA_FILTER` (on unless `0` or `off`, since the pictures of 20/12): [`GI_ULTRA_FILTER`].
+pub(super) fn gi_ultra_filter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_ultra_cache_said(std::env::var("LARP_GI_ULTRA_FILTER").ok().as_deref()))
+}
+
+/// The half of `LARP_GI_ULTRA_TILES` a run has on: the corner the spatial filters take of a tile
+/// (here), the record they are dispatched from (`larp_gpu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UltraTiles {
+    pub corner: bool,
+    pub record: bool,
+}
+
+impl UltraTiles {
+    /// Of the variable's text, both unless it says otherwise; nothing without
+    /// `LARP_GI_ULTRA_FILTER` (`filter`), whose registers the corner's edit reads.
+    fn of(asked: Option<&str>, filter: bool) -> UltraTiles {
+        let (corner, record) = match asked.map(str::trim) {
+            _ if !filter => (false, false),
+            None | Some("" | "1" | "on") => (true, true),
+            Some("corner") => (true, false),
+            Some("record") => (false, true),
+            _ => (false, false),
+        };
+        UltraTiles { corner, record }
+    }
+}
+
+/// The variable's text, where it asks for something (not unset, empty, `0` or `off`) and nothing of
+/// it is on: an unknown word, or `LARP_GI_ULTRA_FILTER` off.
+fn tiles_refused(asked: Option<&str>, filter: bool) -> Option<&str> {
+    let asked = asked.map(str::trim).filter(|t| !matches!(*t, "" | "0" | "off"))?;
+    (UltraTiles::of(Some(asked), filter) == UltraTiles { corner: false, record: false }).then_some(asked)
+}
+
+pub(super) fn gi_ultra_tiles_refused() -> Option<String> {
+    let asked = std::env::var("LARP_GI_ULTRA_TILES").ok();
+    tiles_refused(asked.as_deref(), gi_ultra_filter()).map(str::to_owned)
+}
+
+/// `LARP_GI_ULTRA_TILES` (on unless `0` or `off`, since the pictures of 20/12).
+pub(super) fn gi_ultra_tiles() -> UltraTiles {
+    static ON: std::sync::OnceLock<UltraTiles> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| UltraTiles::of(std::env::var("LARP_GI_ULTRA_TILES").ok().as_deref(), gi_ultra_filter()))
+}
+
+impl FilterEdit {
+    /// (the kind's number, the offset): what [`rules_for`] digests.
+    fn key(self) -> (u64, usize) {
+        match self {
+            FilterEdit::Start(at) => (0, at),
+            FilterEdit::Further(at) => (1, at),
+            FilterEdit::First(at) => (2, at),
+            FilterEdit::Corner(at) => (3, at),
+        }
+    }
+
+    /// Makes the change in `code`; `None`, with nothing written, where the instruction there
+    /// is not the one the edit is for.
+    fn apply(self, code: &mut [u8]) -> Option<()> {
+        // an inline integer constant as a source operand
+        let int = |n: u32| 128 + n;
+        let (_, at) = self.key();
+        let word = |i: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(code.get(at + 4 * i..at + 4 * i + 4)?.try_into().ok()?))
+        };
+        let (place, new): (usize, Vec<u32>) = match self {
+            FilterEdit::Start(_) => {
+                // v_cmp_nlt_f32 s[0:1], (a width), (a width); v_cndmask_b32 v3, 0, 1, s[0:1]
+                let compares = word(0)? == 0xD40E << 16;
+                let chooses = word(2)? == 0xD501 << 16 | 3 && word(3)? == int(0) | int(1) << 9;
+                if !compares || !chooses {
+                    return None;
+                }
+                let sop2 = |op: u32, to: u32, a: u32, b: u32| 0b10 << 30 | op << 23 | to << 16 | b << 8 | a;
+                let start = vec![
+                    sop2(0x20, SAME, 6, int(1)),    // s_lshr_b32 same, s6, 1
+                    sop2(0x03, HALF, int(1), SAME), // s_sub_i32 half, 1, same
+                    0x3F << 25 | 3 << 17 | 1 << 9 | SAME, // v_mov_b32 v3, same
+                    S_NOP,
+                ];
+                (at, start)
+            }
+            FilterEdit::Further(_) => {
+                // VOP3 v_cmp_eq_u32 s[0:1], 0, (a register)
+                let operands = word(1)?;
+                if word(0)? != 0xD4C2 << 16 || operands & 0x1FF != int(0) || operands >> 17 != 1 {
+                    return None;
+                }
+                (at + 4, vec![operands & !0x1FF | SAME])
+            }
+            FilterEdit::First(_) => {
+                // VOP2 v_lshlrev_b32
+                let shift = word(0)?;
+                if shift >> 25 != 0x1A || shift & 0x1FF != int(1) {
+                    return None;
+                }
+                (at, vec![shift & !0x1FF | HALF])
+            }
+            FilterEdit::Corner(_) => {
+                // s_and_b32 s3, s0, 0xffff; s_lshr_b32 s2, s0, 16; then `Start`'s four
+                let old: Vec<u32> = (0..7).map(word).collect::<Option<_>>()?;
+                if old[..3] != [0x8703_FF00, 0xFFFF, 0x9002_9000] || old[3] != 0x9060_8106 || old[6] != S_NOP {
+                    return None;
+                }
+                // s_lshl_b32 s0, s0, same: both halves at once, each under 1 << 15
+                let shift = 0b10 << 30 | 0x1E << 23 | SAME << 8;
+                (at, vec![old[3], old[4], shift, old[0], old[1], old[2], old[5]])
+            }
+        };
+        for (i, w) in new.iter().enumerate() {
+            code[place + 4 * i..place + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        Some(())
+    }
+}
+
+impl ScreenFilter {
+    /// `code` with every edit made ([`FilterEdit::Corner`] where `corner`), or `None` if one
+    /// does not fit.
+    fn at_both_sizes(&self, code: &[u8], corner: bool) -> Option<Vec<u8>> {
+        let mut out = code.to_vec();
+        let edits = self.edits.iter().filter(|e| corner || !matches!(e, FilterEdit::Corner(_)));
+        edits.copied().try_for_each(|e| e.apply(&mut out))?;
+        Some(out)
+    }
+}
+
+/// What the cache key takes of `filter` for the program whose code as stored is `code`: whether
+/// the edits fit, and the code they make.
+fn feed_filter(f: &mut Feed, filter: &ScreenFilter, code: &[u8], corner: bool) {
+    let new = filter.at_both_sizes(code, corner);
+    f.bool(new.is_some());
+    f.u64(new.map_or(0, |new| code_key(&new)));
+}
+
+/// The entry of the program whose code as stored is `code`, with `LARP_GI_ULTRA_FILTER`.
+fn screen_filter(code: &[u8]) -> Option<&'static ScreenFilter> {
+    if !gi_ultra_filter() || !GI_ULTRA_FILTER.iter().any(|f| f.len == code.len()) {
+        return None;
+    }
+    let fnv = code_key(code);
+    GI_ULTRA_FILTER.iter().find(|f| f.len == code.len() && f.fnv == fnv)
+}
+
+/// The group memory of a compute program whose code as stored is `code`: what its header asks
+/// for, or what its [`WideCache`] takes.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    match wide_cache(code) {
+        Some(w) if cs.lds_bytes() == w.console_lds && w.widened(code).is_some() => w.lds,
+        _ => cs.lds_bytes(),
+    }
+}
+//~ end
+
 /// Programs whose `v_mad_f32`/`v_mac_f32` also stay unfused with `LARP_FMA_SPLIT`.
 const TILED_SHADOWS: &[u64] = &[
     0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27, 0x65de113e23fa4fdd,
@@ -94,6 +437,9 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .chain(FOG_TILE_BOUNDS.iter().filter(|_| fog_tile_bounds()))
         .chain(WATER_RESOLVE.iter().filter(|_| water_resolve()))
+//~ ray tracing
+        .chain(LIGHT_ATLAS_GROUPS.iter().filter(|_| light_atlas_groups()))
+//~ end
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -108,6 +454,17 @@ pub(crate) fn replace_code(code: &mut [u8]) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
+//~ ray tracing
+    if let Some(wide) = wide_cache(code) {
+        // (one that does not fit leaves the program, and its group memory, as they are)
+        if let Some(new) = wide.widened(code) {
+            code.copy_from_slice(&new);
+        }
+    }
+    if let Some(new) = screen_filter(code).and_then(|f| f.at_both_sizes(code, gi_ultra_tiles().corner)) {
+        code.copy_from_slice(&new);
+    }
+//~ end
 }
 
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
@@ -423,8 +780,12 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+//~ ray tracing
+        uint_buffer: tile_flags_uint(h).then_some((4, 480)),
+//~ was
+//        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+//            .then_some((4, 480)),
+//~ end
     }
 }
 
@@ -525,7 +886,15 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    rule_with(h, shadow_pairs(), decal_cb())
+//~ ray tracing
+    let set = shadow_switches();
+    if set.wavewide && SHADOW_PAIRS.contains(&h) {
+        return Some(Rule::WaveWide);
+    }
+    rule_with(h, set.pairs, decal_cb())
+//~ was
+//    rule_with(h, shadow_pairs(), decal_cb())
+//~ end
 }
 
 /// [`rule_of`], with the six tiled shadow programs of #432 in lane pairs again or not, and the
@@ -547,7 +916,11 @@ fn rule_with(h: u64, shadow_pairs: bool, decal_cb: bool) -> Option<Rule> {
 /// The six tiled shadow programs [`WHOLE`] has no entry for since larpcity/larp's #432 (they
 /// then run as approximate local waves on a host of 32-lane waves, as in the fork):
 /// CascadesAlphaCBPPPC, CascadesCBPPPC, CascadesPPPC, MiscAlphaPPPC, CascadesAlphaCB, CascadesCB.
-const SHADOW_PAIRS: [u64; 6] = [
+//~ ray tracing
+pub(super) const SHADOW_PAIRS: [u64; 6] = [
+//~ was
+//const SHADOW_PAIRS: [u64; 6] = [
+//~ end
     0xf133e35efed2a48a,
     0x20b78ee12ecdb57d,
     0xce79e9eba7ae0348,
@@ -566,6 +939,207 @@ pub fn shadow_pairs() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SHADOW_PAIRS").ok().as_deref().map(str::trim) == Some("1"))
 }
 
+//~ ray tracing
+/// FAVELA: the switches of the sun shadow programs, as they hold for the translation being made
+/// on this thread: the process's environment, or what a test sets ([`with_shadow_switches`]).
+/// Each is in the key of the programs it changes ([`rules_for`]) and of no other, so none of
+/// them is among [`crate::SWITCHES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShadowSwitches {
+    /// [`shadow_pairs`].
+    pub pairs: bool,
+    /// [`shadow_wavewide`].
+    pub wavewide: bool,
+    /// [`shadow_loops_open`].
+    pub loops_open: bool,
+    /// [`classifier_uint`].
+    pub classifier_uint: u8,
+}
+
+fn shadow_switches() -> ShadowSwitches {
+    #[cfg(test)]
+    if let Some(set) = TEST_SHADOW_SWITCHES.get() {
+        return set;
+    }
+    ShadowSwitches {
+        pairs: shadow_pairs(),
+        wavewide: shadow_wavewide(),
+        loops_open: shadow_loops_open(),
+        classifier_uint: classifier_uint(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADOW_SWITCHES: std::cell::Cell<Option<ShadowSwitches>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with these switches on this thread, whatever the environment says.
+#[cfg(test)]
+pub(crate) fn with_shadow_switches<R>(set: ShadowSwitches, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&TEST_SHADOW_SWITCHES, Some(set), f)
+}
+
+/// Runs `f` as if the program with hash `h` were being emitted on this thread.
+#[cfg(test)]
+pub(crate) fn as_program<R>(h: u64, f: impl FnOnce() -> R) -> R {
+    let _hash = enter_hash(h);
+    f()
+}
+
+/// `LARP_SHADOW_WAVEWIDE=1` (FAVELA, off unless set): the programs of [`SHADOW_PAIRS`] take the
+/// wave-wide form ([`Rule::WaveWide`]): the program as the console runs it, the two host waves
+/// exchanging through group memory. Asked before `LARP_SHADOW_PAIRS`. So far the form refuses
+/// all six, which then come out as with the switch off, to the byte (checked 19/12). Switching
+/// retranslates those six and no other program.
+pub fn shadow_wavewide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADOW_WAVEWIDE").ok().as_deref().map(str::trim) == Some("1"))
+}
+
+/// `LARP_SHADOW_LOOPS_OPEN=1` (FAVELA, off unless set): for the programs of [`SHADOW_PAIRS`],
+/// `ir::without_skips` also leaves out a skip it keeps only out of caution: the region behind it
+/// reads a lane and may go round a loop, with no proof that a wave with no lane left would stay
+/// there. A skip whose loop is proved endless for such a wave is still kept. All six are in
+/// [`STRIPPED_GONE`], whose marks have such a wave leave each loop at its next test. The exact
+/// forms without skips can then take these programs, which otherwise run as approximate local
+/// waves on a host of 32-lane waves. `LARP_SHADOW_WAVEWIDE` and `LARP_SHADOW_PAIRS` are asked
+/// first. Switching retranslates those six and no other program.
+pub fn shadow_loops_open() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADOW_LOOPS_OPEN").ok().as_deref().map(str::trim) == Some("1"))
+}
+
+/// Of [`rules_for`]: the meaning of `LARP_SHADOW_LOOPS_OPEN` in `ir.rs`, whose marked parts are
+/// in no key. Raise it when that changes.
+const LOOPS_OPEN_VERSION: u64 = 1;
+
+fn loops_open_of(h: u64) -> bool {
+    shadow_switches().loops_open && SHADOW_PAIRS.contains(&h)
+}
+
+/// Whether the program being emitted on this thread has `LARP_SHADOW_LOOPS_OPEN`.
+pub(crate) fn loops_open() -> bool {
+    loops_open_of(current_hash())
+}
+
+/// `LARP_CLASSIFIER_UINT` (FAVELA): how many of the programs that share the sun shadows' tile
+/// flags (an R32_UINT view at dword 480 of their first table) access them as integers rather
+/// than as floats of the same bits: `0` none, `3` the three this translator always did
+/// ([`TILE_FLAGS`]' first three; also for unset or any other value), `12` all of [`TILE_FLAGS`]. Switching
+/// retranslates only the programs whose access changes.
+pub fn classifier_uint() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| classifier_uint_from(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref()))
+}
+
+fn classifier_uint_from(v: Option<&str>) -> u8 {
+    match v.map(str::trim) {
+        Some("0") => 0,
+        Some("12") => 12,
+        _ => 3,
+    }
+}
+
+/// The programs `LARP_CLASSIFIER_UINT` names, the three of the default first: the shadow tile
+/// classifiers and the tiled distant traces. (The set is clancy-larp's, GPL-3.0-or-later; that
+/// each accesses a typed UAV at that place was checked on the title's programs. They are not
+/// every program that does: the 18 tiled shadow programs and the near tiled traces do too.)
+pub(super) const TILE_FLAGS: [u64; 12] = [
+    0x9991e29feaa26e3e, // CS_ShadowTileClassify
+    0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    0x4e9b58cc637d9272, // CS_WriteRTClassificationResults
+    0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
+    0xb8f3f7979d6bbc50, // CS_WriteRasterClassificationResults
+    0x1580e5a72e54fcdf, // CS_ShadowTileSimpleClear
+    0x0c028454b58543f0, // CS_ShadowUnifiedClearRaster
+    0x7b2c3c1db2298f44, // CS_ShadowTileBalanceRTCost
+    0xa1b20bc47e3c9597, // CS_RTDistantShadowTrace32_Tiled
+    0x17829ac71aab4e8d, // CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
+    0xe8c962358d862e3f, // CS_RTDistantShadowTraceLeakPlug32_Tiled
+    0xafeea48bbb9913ad, // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+];
+
+/// `LARP_COMPARE_REDUCTION=1` (FAVELA, off unless set): an immediate sampler with a minimum or
+/// maximum reduction that an instruction compares with becomes a comparison sampler
+/// ([`super::StaticSampler::immediate`]) instead of a maximum one. The DXIL is the same either
+/// way; the static sampler kept beside it is not. In the key of the programs it changes
+/// ([`rules_for`], tag 15, [`compares_reduced`]) and of no other, so it is not among
+/// [`crate::SWITCHES`]. None of the title's programs looked at has such a sampler (20/12).
+pub fn compare_reduction() -> bool {
+    #[cfg(test)]
+    if let Some(set) = TEST_COMPARE_REDUCTION.get() {
+        return set;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| compare_reduction_from(std::env::var("LARP_COMPARE_REDUCTION").ok().as_deref()))
+}
+
+fn compare_reduction_from(v: Option<&str>) -> bool {
+    v.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COMPARE_REDUCTION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `LARP_COMPARE_REDUCTION` on or off on this thread.
+#[cfg(test)]
+pub(crate) fn with_compare_reduction<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&TEST_COMPARE_REDUCTION, Some(on), f)
+}
+
+/// Of [`rules_for`]: the meaning of `LARP_COMPARE_REDUCTION`, whose code is in marked parts, in
+/// no key. Raise it when that changes.
+const COMPARE_REDUCTION_VERSION: u64 = 1;
+
+/// The descriptors `program` samples and compares with: `None` where it does not compare, an
+/// error where they do not trace.
+fn compared_samplers(
+    program: &crate::native::NativeProgram,
+) -> Option<Result<Vec<crate::resource::Source>, crate::ShaderError>> {
+    // `_c` or `_c_...`, not `_cl` (a level clamp) nor `_cd` (coarse derivatives)
+    let compares = |name: &str| {
+        ["image_sample_c", "image_gather4_c"]
+            .iter()
+            .any(|p| name.strip_prefix(*p).is_some_and(|rest| rest.is_empty() || rest.starts_with('_')))
+    };
+    let p = crate::spill::build(program).ok()?;
+    if !p.blocks.iter().flat_map(|b| &b.insts).any(|i| compares(i.name())) {
+        return None;
+    }
+    let lanes = crate::structure::structure(&p).ok();
+    let tracked = crate::resource::track(&p, &program.layout, program.stage, lanes.as_ref());
+    Some(tracked.map(|r| {
+        r.descriptors
+            .into_iter()
+            .filter(|d| d.role == crate::resource::Role::Sampler)
+            .filter(|d| compares(p.blocks[d.site.0].insts[d.site.1].name()))
+            .map(|d| d.source)
+            .collect()
+    }))
+}
+
+/// Whether [`compare_reduction`] changes the translation of `program`: it compares with an
+/// immediate sampler whose reduction is not the plain one. A program that compares and whose
+/// descriptors do not trace counts as one, so that no translation is served under another's key.
+fn compares_reduced(program: &crate::native::NativeProgram) -> bool {
+    match compared_samplers(program) {
+        None => false,
+        Some(Err(_)) => true,
+        Some(Ok(sources)) => sources.iter().flat_map(|s| s.leaves()).any(|leaf| {
+            matches!(leaf, crate::resource::Source::Constant(w)
+                if w.first_chunk().is_some_and(|w| super::sampler::comparison_replaces(*w)))
+        }),
+    }
+}
+
+fn tile_flags_uint(h: u64) -> bool {
+    TILE_FLAGS[..usize::from(shadow_switches().classifier_uint)].contains(&h)
+}
+
+//~ end
 /// FAVELA: the two scalarized projected-decal programs (64 lanes to a group, one console wave)
 /// that `LARP_DECAL_CB` gives [`Rule::ConsoleBranchesFirst`]: the per-tile resolve and the
 /// per-tile list reduction. A choice of form by hash; nothing of the programs is copied here.
@@ -713,6 +1287,29 @@ fn rules_digest(
         f.bool(*every_host);
         any = true;
     }
+//~ ray tracing
+    // [`GI_ULTRA_CACHE`], by the same code (tag 14), only when it is on
+    if let Some(wide) = program.and_then(|p| wide_cache(&p.code)) {
+        push_tag!(14);
+        f.u32(wide.console_lds);
+        f.u32(wide.lds);
+        f.u32(WIDE_POSITIONS);
+        f.list(wide.edits, |f, e| {
+            let (kind, at) = e.key();
+            f.u64(kind);
+            f.usize(at);
+        });
+        any = true;
+    }
+    // [`GI_ULTRA_FILTER`], by the same code (tag 15), only when it is on: by what the edits make
+    // of the program, since the instructions `FilterEdit::apply` writes are in no other key (this
+    // part of the file is not in [`crate::sources`]' digest)
+    if let Some((p, filter)) = program.and_then(|p| Some((p, screen_filter(&p.code)?))) {
+        push_tag!(15);
+        feed_filter(&mut f, filter, &p.code, gi_ultra_tiles().corner);
+        any = true;
+    }
+//~ end
     // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
@@ -787,6 +1384,16 @@ fn rules_digest(
     }
     if LOOP_SKIPS.contains(&h) {
         f.u64(9);
+        any = true;
+    }
+    if loops_open_of(h) {
+        push_tag!(14);
+        f.u64(LOOPS_OPEN_VERSION);
+        any = true;
+    }
+    if compare_reduction() && program.is_some_and(compares_reduced) {
+        push_tag!(15);
+        f.u64(COMPARE_REDUCTION_VERSION);
         any = true;
     }
 //~ end
@@ -866,6 +1473,12 @@ mod tests {
     /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
     /// depend on the order.
     #[test]
+    fn the_wider_reflection_cache_is_on_unless_told_off() {
+        assert!([None, Some("1"), Some("on"), Some("")].into_iter().all(gi_ultra_cache_said));
+        assert!(![Some("0"), Some("off"), Some(" 0 ")].into_iter().any(gi_ultra_cache_said));
+    }
+
+    #[test]
     fn tables_name_each_program_once() {
         let tables: [(&str, Vec<u64>); 14] = [
             ("DEFRAG_PAIRS", DEFRAG_PAIRS.to_vec()),
@@ -913,6 +1526,386 @@ mod tests {
         }
         assert_eq!(rules_for(b"not-a-dxbc"), NO_RULES);
     }
+//~ ray tracing
+    /// The instruction each edit changes, made from its fields, and what it becomes; an edit
+    /// made twice, or of another instruction, is refused.
+    #[test]
+    fn a_wide_cache_edit_changes_its_field_and_refuses_anything_else() {
+        let vop2 = |op: u32, src0: u32| vec![op << 25 | 11 << 17 | 7 << 9 | src0];
+        let vop3 = |op: u32, src: [u32; 3]| vec![0x35 << 26 | op << 16 | 6, src[0] | src[1] << 9 | src[2] << 18];
+        let ds = |op: u32, offset: u32| vec![0x36 << 26 | op << 18 | offset, 0x2B00_002B];
+        let vopc = |op: u32, literal: u32| vec![0x3E << 25 | op << 17 | 7 << 9 | 255, literal];
+        let cases = [
+            (CacheEdit::FillColumn(0), vop2(0x1B, 135), vop2(0x1B, 143)),
+            (CacheEdit::FillRow(0), vop2(0x16, 131), vop2(0x16, 132)),
+            (CacheEdit::Entry(0), vop2(0x1A, 131), vop2(0x1A, 132)),
+            (CacheEdit::Entry(0), vop3(0x346, [268, 131, 267]), vop3(0x346, [268, 132, 267])),
+            (CacheEdit::Entry(0), vop3(0x347, [12, 268, 131]), vop3(0x347, [12, 268, 132])),
+            (CacheEdit::Position(0), ds(0x0D, 4), ds(0x0D, 3332)),
+            (CacheEdit::Position(0), ds(0x36, 4), ds(0x36, 3332)),
+            (CacheEdit::LastPass(0), vopc(0xD4, 0xFFFF_FFC0), vopc(0xD3, 128)),
+        ];
+        let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        for (i, (edit, old, new)) in cases.iter().enumerate() {
+            let mut code = bytes(old);
+            assert_eq!(edit.apply(&mut code), Some(()), "{edit:?}");
+            assert_eq!(code, bytes(new), "{edit:?}");
+            assert_eq!(edit.apply(&mut code), None, "{edit:?} made twice");
+            assert_eq!(code, bytes(new), "{edit:?} wrote though refused");
+            for (j, (other, old, _)) in cases.iter().enumerate() {
+                if i != j && edit.key().0 != other.key().0 {
+                    let mut code = bytes(old);
+                    assert_eq!(edit.apply(&mut code), None, "{edit:?} took {other:?}'s instruction");
+                    assert_eq!(code, bytes(old));
+                }
+            }
+        }
+        assert_eq!(CacheEdit::Entry(8).apply(&mut [0; 8]), None, "past the code's end");
+    }
+
+    /// The layouts as the programs use them: what a group's pixels read was written by its fill
+    /// as that texel's, at half resolution in both, at full only in the wider cache.
+    #[test]
+    fn the_wide_cache_holds_what_a_group_reads_at_full_resolution() {
+        // (dword -> what was written there) of a fill of `passes` passes
+        let fill = |column: u32, positions: u32, passes: u32| {
+            let mut lds = std::collections::HashMap::new();
+            for i in 0..64 * passes {
+                let (x, y) = (i % column, i / column);
+                let e = x * column + y;
+                for c in 0..3 {
+                    assert!(lds.insert(260 + 12 * e + 4 * c, ("colour", c, x, y)).is_none());
+                }
+                assert!(lds.insert(positions + 4 * e, ("position", 0, x, y)).is_none());
+            }
+            lds
+        };
+        // whether every read of a group at `scale` (screen over reflection) finds its texel
+        let holds = |lds: &std::collections::HashMap<u32, (&str, u32, u32, u32)>, column: u32, positions: u32, scale: u32| {
+            (0..8 / scale + 4).all(|x| {
+                (0..8 / scale + 4).all(|y| {
+                    let e = x * column + y;
+                    (0..3).all(|c| lds.get(&(260 + 12 * e + 4 * c)) == Some(&("colour", c, x, y)))
+                        && lds.get(&(positions + 4 * e)) == Some(&("position", 0, x, y))
+                })
+            })
+        };
+        let (console, wide) = (fill(8, 4, 1), fill(16, WIDE_POSITIONS, 3));
+        assert!(holds(&console, 8, 4, 2));
+        assert!(!holds(&console, 8, 4, 1), "the defect: the console's cache at full resolution");
+        assert!(holds(&wide, 16, WIDE_POSITIONS, 2));
+        assert!(holds(&wide, 16, WIDE_POSITIONS, 1));
+        let end = wide.keys().max().unwrap() + 4;
+        for w in GI_ULTRA_CACHE {
+            assert!(end <= w.lds && w.lds.is_multiple_of(512) && w.console_lds == 1536);
+        }
+    }
+
+    /// The title's two programs (not in the repository: read from `LARP_GI_CACHE_DIR`, passed
+    /// without it): every edit fits, only the named instructions change, and no access to the
+    /// console's positions is left.
+    #[test]
+    fn the_wide_cache_fits_the_two_programs() {
+        let Some(dir) = std::env::var_os("LARP_GI_CACHE_DIR") else { return };
+        let mut met = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+            let Ok(c) = Container::parse(&bytes) else { continue };
+            let Ok(p) = super::super::translated_program(&c) else { continue };
+            let Some(w) = GI_ULTRA_CACHE.iter().find(|w| w.len == p.code.len() && w.fnv == code_key(&p.code)) else {
+                continue;
+            };
+            met += 1;
+            let crate::native::StageIo::Cs(cs) = p.io else { panic!("not compute") };
+            assert_eq!(cs.lds_bytes(), w.console_lds);
+            let new = w.widened(&p.code).expect("an edit does not fit");
+            let changed: std::collections::BTreeSet<usize> =
+                (0..new.len()).step_by(4).filter(|&at| new[at..at + 4] != p.code[at..at + 4]).collect();
+            for &at in &changed {
+                assert!(w.edits.iter().any(|e| (e.key().1..e.key().1 + 8).contains(&at)), "{at:#x}");
+            }
+            for e in w.edits {
+                let at = e.key().1;
+                assert!(changed.range(at..at + 8).next().is_some(), "{e:?} changed nothing");
+            }
+            let at_four = |code: &[u8]| {
+                let w = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+                (0..code.len())
+                    .step_by(4)
+                    .filter(|&at| w(at) >> 26 == 0x36 && matches!(w(at) >> 18 & 0xFF, 0x0D | 0x36) && w(at) & 0xFFFF == 4)
+                    .count()
+            };
+            assert_eq!(at_four(&p.code), w.edits.iter().filter(|e| matches!(e, CacheEdit::Position(_))).count());
+            assert_eq!(at_four(&new), 0);
+        }
+        assert_eq!(met, GI_ULTRA_CACHE.len(), "not every program is in the folder");
+    }
+
+    /// What each edit makes of its instruction, and that it takes no other.
+    #[test]
+    fn a_filter_edit_changes_its_instruction_and_refuses_anything_else() {
+        let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let start = [0xD40E << 16, 41 << 9 | 40, 0xD501 << 16 | 3, 129 << 9 | 128];
+        let further = [0xD4C2 << 16, 264 << 9 | 128];
+        let first = [0x1A << 25 | 2 << 17 | 1 << 9 | 129];
+        let cases: [(FilterEdit, &[u32], &[u32]); 3] = [
+            // (the first two as `by_hash/water_resolve.rs` spells these operations)
+            (FilterEdit::Start(0), &start, &[0x9060_8106, 0x81E1_6081, 0x7E06_0260, S_NOP]),
+            (FilterEdit::Further(0), &further, &[0xD4C2 << 16, 264 << 9 | 96]),
+            (FilterEdit::First(0), &first, &[0x1A << 25 | 2 << 17 | 1 << 9 | 97]),
+        ];
+        for (edit, old, new) in cases {
+            let mut code = bytes(old);
+            assert_eq!(edit.apply(&mut code), Some(()), "{edit:?}");
+            assert_eq!(code, bytes(new), "{edit:?}");
+            assert_eq!(edit.apply(&mut code), None, "{edit:?} made twice");
+            assert_eq!(code, bytes(new), "{edit:?} wrote though refused");
+            for (other, old, _) in cases.iter().filter(|c| c.0 != edit) {
+                let mut code = bytes(old);
+                assert_eq!(edit.apply(&mut code), None, "{edit:?} took {other:?}'s instruction");
+                assert_eq!(code, bytes(old));
+            }
+        }
+        assert_eq!(FilterEdit::First(4).apply(&mut [0; 4]), None, "past the code's end");
+    }
+
+    /// The corner's edit, over what [`FilterEdit::Start`] writes and nothing else: the corner
+    /// shifted by s96 once it is made, then taken apart as before.
+    #[test]
+    fn the_corner_is_shifted_before_it_is_taken_apart() {
+        let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let title = [0x8703_FF00, 0xFFFF, 0x9002_9000, 0xD40E << 16, 0x8838, 0xD501 << 16 | 3, 129 << 9 | 128];
+        let mut code = bytes(&title);
+        assert_eq!(FilterEdit::Corner(0).apply(&mut code), None, "before Start");
+        assert_eq!(code, bytes(&title));
+        FilterEdit::Start(12).apply(&mut code).unwrap();
+        FilterEdit::Corner(0).apply(&mut code).unwrap();
+        let want = [
+            0x9060_8106, // s_lshr_b32 s96, s6, 1
+            0x81E1_6081, // s_sub_i32 s97, 1, s96
+            0x8F00_6000, // s_lshl_b32 s0, s0, s96
+            0x8703_FF00, 0xFFFF, // s_and_b32 s3, s0, 0xffff
+            0x9002_9000, // s_lshr_b32 s2, s0, 16
+            0x7E06_0260, // v_mov_b32 v3, s96
+        ];
+        assert_eq!(code, bytes(&want));
+        assert_eq!(FilterEdit::Corner(0).apply(&mut code), None, "made twice");
+    }
+
+    #[test]
+    fn the_tiles_switch_has_two_halves_and_needs_the_filter_s() {
+        let of = |t: Option<&str>, filter| {
+            let UltraTiles { corner, record } = UltraTiles::of(t, filter);
+            (corner, record)
+        };
+        // (on unless told off, as the filter's own switch)
+        assert!([None, Some(""), Some("1"), Some("on")].into_iter().all(|t| of(t, true) == (true, true)));
+        assert!([Some("0"), Some(" off "), Some("both")].into_iter().all(|t| of(t, true) == (false, false)));
+        assert_eq!(of(None, false), (false, false));
+        assert_eq!(of(Some(" 1 "), true), (true, true));
+        assert_eq!(of(Some("corner"), true), (true, false));
+        assert_eq!(of(Some("record"), true), (false, true));
+        assert_eq!(of(Some("1"), false), (false, false));
+        // said where it asks and does nothing, and only there
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            assert_eq!([true, false].map(|filter| tiles_refused(off, filter)), [None; 2]);
+        }
+        assert_eq!(tiles_refused(Some("1"), true), None);
+        assert_eq!(tiles_refused(Some("record"), true), None);
+        assert_eq!(tiles_refused(Some("1"), false), Some("1"));
+        assert_eq!(tiles_refused(Some("both"), true), Some("both"));
+    }
+
+    /// Which texels the groups of a dispatch filter (the programs' own arithmetic): with the
+    /// record of four groups a tile and the doubled corner every texel of the listed tiles once,
+    /// at both sizes; with the title's record and corner a quarter of them, elsewhere.
+    #[test]
+    fn four_groups_a_tile_at_its_own_corner_cover_the_screen_once() {
+        // 4 x 2 tiles of 16 x 16 pixels, listed by the corner in pixels over two
+        let list: Vec<(u32, u32)> = (0..2).flat_map(|y| (0..4).map(move |x| (8 * x, 8 * y))).collect();
+        let covered = |same: u32, groups_a_tile: u32, doubled: bool| {
+            let mut out = std::collections::HashMap::new();
+            let width = 1 + same;
+            for group in 0..list.len() as u32 * groups_a_tile {
+                let (tile, quarter) = (group / (width * width), group % (width * width));
+                let (x, y) = list[tile as usize];
+                let shift = if doubled { same } else { 0 };
+                let (x, y) = ((x << shift) + 8 * (quarter & (width - 1)), (y << shift) + 8 * (quarter >> same));
+                for texel in 0..64 {
+                    *out.entry((x + texel % 8, y + texel / 8)).or_insert(0u32) += 1;
+                }
+            }
+            out
+        };
+        for (same, groups, texels) in [(0, 1, (32, 16)), (1, 4, (64, 32))] {
+            let out = covered(same, groups, true);
+            assert!(out.values().all(|&n| n == 1));
+            assert_eq!(out.len() as u32, texels.0 * texels.1);
+            assert!(out.keys().all(|&(x, y)| x < texels.0 && y < texels.1));
+        }
+        // the defect: two of the eight tiles' worth, all in the screen's first quarter
+        let out = covered(1, 1, false);
+        assert_eq!(out.values().sum::<u32>(), 64 * 32 / 4);
+        assert!(out.keys().all(|&(x, y)| x < 32 && y < 16));
+    }
+
+    /// The cache key follows the code the edits make: another edit, or one that does not fit,
+    /// is another key.
+    #[test]
+    fn the_key_of_a_filter_is_the_code_its_edits_make() {
+        const A: ScreenFilter = ScreenFilter { len: 8, fnv: 0, edits: &[FilterEdit::First(0)] };
+        const B: ScreenFilter = ScreenFilter { len: 8, fnv: 0, edits: &[FilterEdit::First(4)] };
+        const UNFIT: ScreenFilter = ScreenFilter { len: 8, fnv: 0, edits: &[FilterEdit::Further(0)] };
+        let shift: u32 = 0x1A << 25 | 2 << 17 | 1 << 9 | 129;
+        let code: Vec<u8> = [shift; 2].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let key = |filter: &ScreenFilter| {
+            let mut f = Feed(blake3::Hasher::new());
+            feed_filter(&mut f, filter, &code, true);
+            *f.0.finalize().as_bytes()
+        };
+        assert_eq!(key(&A), key(&A));
+        assert_ne!(key(&A), key(&B));
+        assert_ne!(key(&A), key(&UNFIT));
+    }
+
+    /// Where a texel's colour goes with the edits: at half resolution every screen pixel is
+    /// written once, by the texel that covers it, as on the console; at full resolution by its
+    /// own, where the title's code wrote another's.
+    #[test]
+    fn the_filters_write_each_pixel_from_its_own_texel_at_both_sizes() {
+        // (texel, same, edited) -> the pixels written, with every mask bit set to "write"
+        let writes = |x: u32, y: u32, same: u32, edited: bool| {
+            let (test, shift) = if edited { (same, 1 - same) } else { (0, 1) };
+            let mut out = vec![(x << shift, y << shift)];
+            if test == 0 {
+                out.extend([(x << 1, y << 1 | 1), (x << 1 | 1, y << 1 | 1), (x << 1 | 1, y << 1)]);
+            }
+            out
+        };
+        let (w, h) = (16, 8);
+        for (same, scale) in [(0, 2), (1, 1)] {
+            let mut from = std::collections::HashMap::new();
+            for (x, y) in (0..h / scale).flat_map(|y| (0..w / scale).map(move |x| (x, y))) {
+                for at in writes(x, y, same, true) {
+                    assert!(from.insert(at, (x, y)).is_none(), "{at:?} written twice");
+                }
+                if same == 0 {
+                    assert_eq!(writes(x, y, 0, true), writes(x, y, 0, false));
+                }
+            }
+            assert_eq!(from.len() as u32, w * h);
+            assert!(from.iter().all(|(&(px, py), &(x, y))| (px / scale, py / scale) == (x, y)));
+        }
+        assert!(!writes(3, 2, 1, false).contains(&(3, 2)), "the defect: the title's code at full resolution");
+    }
+
+    /// The title's two filters (not in the repository: read from `LARP_GI_CACHE_DIR`, passed
+    /// without it): every edit fits, and nothing else in them uses the two registers.
+    #[test]
+    fn the_filter_edits_fit_the_two_programs() {
+        let Some(dir) = std::env::var_os("LARP_GI_CACHE_DIR") else { return };
+        let mut met = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+            let Ok(c) = Container::parse(&bytes) else { continue };
+            let Ok(p) = super::super::translated_program(&c) else { continue };
+            let Some(filter) = GI_ULTRA_FILTER.iter().find(|f| f.len == p.code.len()) else { continue };
+            assert_eq!(filter.fnv, code_key(&p.code), "{:?}: {:#x}", entry.path(), code_key(&p.code));
+            met += 1;
+            for (corner, words, why) in [
+                (false, 9, "four words at the start, three tests, two shifts"),
+                (true, 12, "seven words at the start, three tests, two shifts"),
+            ] {
+                let new = filter.at_both_sizes(&p.code, corner).expect("an edit does not fit");
+                let changed = (0..new.len()).step_by(4).filter(|&at| new[at..at + 4] != p.code[at..at + 4]).count();
+                assert_eq!(changed, words, "{why}");
+            }
+        }
+        assert_eq!(met, GI_ULTRA_FILTER.len(), "not every filter is in the folder");
+    }
+
+    fn with_light_atlas_groups<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        crate::with_translation_setting(&TEST_LIGHT_ATLAS_GROUPS, Some(on), f)
+    }
+
+    /// The switch is off unless `1`, and gives its one rule to a program of that code only when on.
+    #[test]
+    fn the_light_atlas_rule_is_off_unless_asked_for() {
+        assert!([Some("1"), Some(" 1 ")].into_iter().all(light_atlas_groups_from));
+        assert!(![None, Some(""), Some("0"), Some("on")].into_iter().any(light_atlas_groups_from));
+        let [rule] = LIGHT_ATLAS_GROUPS else { panic!("one rule") };
+        assert!(rule.to <= rule.len && rule.to - rule.from == 4 * rule.words.len());
+        assert!(CODE.iter().all(|r| (r.len, r.fnv) != (rule.len, rule.fnv)));
+        // (a program of another code has no rule either way)
+        let other = vec![0u8; rule.len];
+        for on in [false, true] {
+            with_light_atlas_groups(on, || {
+                assert_eq!(code_rules(&other).count(), 0);
+                let mut code = other.clone();
+                replace_code(&mut code);
+                assert_eq!(code, other);
+            });
+        }
+    }
+
+    /// The rows the program makes of n groups, by its own arithmetic with the reciprocal exact or
+    /// one step off: with the title's literal a side passes 65,535, with the rule's none does, and
+    /// every group is still there.
+    #[test]
+    fn the_light_atlas_rows_stay_under_the_limit_and_lose_no_group() {
+        let [rule] = LIGHT_ATLAS_GROUPS else { panic!("one rule") };
+        let rows = |n: u32, per_row: f32, ulp: i32| -> (u64, u64) {
+            let y = (n as f32 * per_row).ceil();
+            let inverse = f32::from_bits((1.0 / y).to_bits().wrapping_add_signed(ulp));
+            ((n as f32 * inverse).ceil() as u64, y as u64)
+        };
+        let title = f32::from_bits(0x3780_0000);
+        assert_eq!(title, 1.0 / 65_536.0);
+        for n in [65_536, 131_071, 131_072, 196_606, 196_607, 196_608] {
+            assert_eq!(rows(n, title, 0).0, 65_536, "{n}");
+        }
+        assert_eq!(rows(65_535, title, 0), (65_535, 1));
+        let ours = f32::from_bits(rule.words[0]);
+        for ulp in [-1, 0, 1] {
+            for n in 1..=400_000 {
+                let (x, y) = rows(n, ours, ulp);
+                assert!(x <= 32_769 && y <= 65_535, "{n}: {x} x {y}");
+                assert!(x * y >= u64::from(n), "{n}: {x} x {y} leaves groups out");
+            }
+        }
+        // (what most frames ask for keeps its one row)
+        for n in 1..=32_768 {
+            assert_eq!(rows(n, ours, 0), rows(n, title, 0));
+        }
+    }
+
+    /// The title's program (not in the repository: read from the file `LARP_LIGHT_ATLAS_PROGRAM`
+    /// names, passed without it): the rule changes the one literal, the key only when on, and the
+    /// translation.
+    #[test]
+    fn the_light_atlas_rule_fits_its_program() {
+        let Some(file) = std::env::var_os("LARP_LIGHT_ATLAS_PROGRAM") else { return };
+        let bytes = std::fs::read(file).unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        assert_eq!(hash(&c), 0xdc20_f390_c435_4fb4);
+        let p = super::super::translated_program(&c).unwrap();
+        let [rule] = LIGHT_ATLAS_GROUPS else { panic!("one rule") };
+        assert_eq!((p.code.len(), code_key(&p.code)), (rule.len, rule.fnv));
+        let word = |code: &[u8], at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        assert_eq!((word(&p.code, 0xdc), word(&p.code, 0xe0)), (0x0E04_02FF, 0x3780_0000));
+        let [off, on] = [false, true].map(|set| {
+            with_light_atlas_groups(set, || {
+                (p.patched_code(), rules_for(&bytes), super::super::translate(&bytes).unwrap().dxil)
+            })
+        });
+        assert_eq!(off.0, p.code);
+        let changed: Vec<usize> = (0..p.code.len()).step_by(4).filter(|&at| word(&on.0, at) != word(&p.code, at)).collect();
+        assert_eq!(changed, [0xe0]);
+        assert_eq!(word(&on.0, 0xe0), 0x3800_0000);
+        assert_ne!(off.1, on.1);
+        assert_ne!(off.2, on.2);
+    }
+//~ end
 
     fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {
         crate::native::NativeProgram {
@@ -999,6 +1992,253 @@ mod tests {
         assert_ne!(rule_code(Rule::ConsoleBranchesFirst), rule_code(Rule::ConsoleBranches));
     }
 
+//~ ray tracing
+    /// A compute program of one sample of a 2D texture: `op` its first dword, `word0` the first
+    /// word of its immediate sampler (s[24:27]).
+    fn samples(op: u32, word0: u32) -> crate::native::NativeProgram {
+        let mut code: Vec<u32> = [0x7E00_0280, 0x7E02_0280, 0x7E04_0280].into(); // v_mov_b32 v0..v2, 0
+        let words = [0, 0, 0, 0, 0, 0, 0, 0, word0, 0xFFF << 12, 1 << 20 | 1 << 22 | 2 << 26, 0];
+        for (s, w) in (16..).zip(words) {
+            code.extend([0xBE80_03FF | s << 16, w]); // s_mov_b32 s<n>, literal
+        }
+        code.extend([op, 0x00C4_0000, 0xBF81_0000]); // v0, [v0,v1,v2], s[16:23], s[24:27]; s_endpgm
+        let mut p = cs_program(false, [8, 8, 1]);
+        p.vgprs = 4;
+        p.code = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        p
+    }
+
+    #[test]
+    fn compare_reduction_changes_the_keys_of_comparing_reduced_samplers_alone() {
+        const SAMPLE_LZ: u32 = 0xF09C_0108;
+        const SAMPLE_C_LZ: u32 = 0xF0BC_0108;
+        assert_eq!([None, Some("0"), Some("1"), Some(" 1 "), Some("on")].map(compare_reduction_from), [
+            false, false, true, true, false
+        ]);
+        let names = |p: &crate::native::NativeProgram| {
+            let p = crate::spill::build(p).expect("decodes");
+            p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect::<Vec<_>>()
+        };
+        assert!(names(&samples(SAMPLE_LZ, 0)).contains(&"image_sample_lz"));
+        assert!(names(&samples(SAMPLE_C_LZ, 0)).contains(&"image_sample_c_lz"));
+        for (op, reduction, affected) in [
+            (SAMPLE_C_LZ, 0, false),
+            (SAMPLE_C_LZ, 1, true),
+            (SAMPLE_C_LZ, 2, true),
+            (SAMPLE_C_LZ, 3, false),
+            (SAMPLE_LZ, 0, false),
+            (SAMPLE_LZ, 1, false),
+            (SAMPLE_LZ, 2, false),
+        ] {
+            let p = samples(op, 3 << 12 | reduction << 29);
+            if op == SAMPLE_C_LZ {
+                assert!(matches!(compared_samplers(&p), Some(Ok(s)) if s.len() == 1), "traced, not guessed");
+            }
+            let [off, on] = [false, true].map(|set| {
+                let mut tags = Vec::new();
+                let d = with_compare_reduction(set, || digest(0xDEAD_BEEF_CAFE_0001, &p, true, &mut tags));
+                (d, tags.contains(&15))
+            });
+            assert_eq!(off, (NO_RULES, false));
+            assert_eq!(on.1, affected, "{op:#x} reduction {reduction}");
+            assert_eq!(on.0 != off.0, affected, "{op:#x} reduction {reduction}");
+        }
+    }
+
+    /// The title's programs (not in the repository: read from the folders `LARP_COMPARE_CORPUS`
+    /// names, by `;`, passed without it), on a host of 32-lane waves: which compare, with what
+    /// samplers, and that the switch changes the key of the affected and the translation of no
+    /// other. `LARP_COMPARE_FORMS` (hashes, by commas): the form each ends in, printed.
+    #[test]
+    fn compare_reduction_in_the_title_s_programs() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let Some(dirs) = std::env::var_os("LARP_COMPARE_CORPUS") else { return };
+        let mut files: BTreeMap<u64, (String, Vec<u8>)> = BTreeMap::new();
+        for dir in std::env::split_paths(&dirs) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file()) {
+                let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+                let Ok(c) = Container::parse(&bytes) else { continue };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                files.entry(hash(&c)).or_insert_with(|| (name, bytes));
+            }
+        }
+        let files: Vec<_> = files.into_iter().collect();
+        let forms = std::env::var("LARP_COMPARE_FORMS").unwrap_or_default();
+        let forms: BTreeSet<u64> = forms.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect();
+        #[derive(Default)]
+        struct Found {
+            programs: usize,
+            comparing: usize,
+            translated: usize,
+            kinds: BTreeMap<String, usize>,
+            untraced: Vec<String>,
+            affected: Vec<String>,
+            lines: Vec<String>,
+            wrong: Vec<String>,
+        }
+        let found = Mutex::new(Found::default());
+        let next = AtomicUsize::new(0);
+        super::super::set_host_max_wave(32);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    while let Some((h, (name, bytes))) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let c = Container::parse(bytes).unwrap();
+                        let Ok(p) = super::super::translated_program(&c) else { continue };
+                        let [off, on] = [false, true].map(|set| with_compare_reduction(set, || rules_for(bytes)));
+                        let compared = compared_samplers(&p);
+                        let affected = compares_reduced(&p);
+                        // (the emission reads the switch for a sampler that compares, nowhere else)
+                        let made = compared.is_some().then(|| {
+                            [false, true].map(|set| with_compare_reduction(set, || super::super::translate(bytes)))
+                        });
+                        let form = forms.contains(h).then(|| {
+                            let r = super::super::translate(bytes).map(|_| super::super::last_form());
+                            format!("{h:016x} {name}: {r:?}, compares {}", compared.is_some())
+                        });
+                        let mut f = found.lock().unwrap();
+                        f.programs += 1;
+                        f.lines.extend(form);
+                        if (off != on) != affected {
+                            f.wrong.push(format!("{name}: key changed {}, affected {affected}", off != on));
+                        }
+                        if affected {
+                            f.affected.push(name.clone());
+                        }
+                        match compared {
+                            None => {}
+                            Some(Err(e)) => f.untraced.push(format!("{name}: {e}")),
+                            Some(Ok(sources)) => {
+                                f.comparing += 1;
+                                let kinds: BTreeSet<String> = sources
+                                    .iter()
+                                    .flat_map(|s| s.leaves())
+                                    .map(|leaf| match leaf {
+                                        crate::resource::Source::Constant(w) => {
+                                            format!("immediate {w:08x?} reduction {}", w[0] >> 29 & 3)
+                                        }
+                                        _ => "descriptor".to_owned(),
+                                    })
+                                    .collect();
+                                for k in kinds {
+                                    *f.kinds.entry(k).or_default() += 1;
+                                }
+                            }
+                        }
+                        match made {
+                            Some([Ok(a), Ok(b)]) => {
+                                f.translated += 1;
+                                if a.dxil != b.dxil || !affected && a != b {
+                                    f.wrong.push(format!("{name}: another translation"));
+                                }
+                            }
+                            Some([a, b]) if a.is_ok() != b.is_ok() => f.wrong.push(format!("{name}: one fails")),
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        super::super::set_host_max_wave(0);
+        let f = found.into_inner().unwrap();
+        eprintln!("{} programs, {} compare, {} of them translated both ways", f.programs, f.comparing, f.translated);
+        eprintln!("samplers they compare with (programs): {:#?}", f.kinds);
+        eprintln!("untraced {}: {:#?}", f.untraced.len(), f.untraced);
+        eprintln!("affected {}: {:#?}", f.affected.len(), f.affected);
+        for line in &f.lines {
+            eprintln!("form {line}");
+        }
+        assert!(f.wrong.is_empty(), "{:#?}", f.wrong);
+    }
+
+    const SWITCHES_OFF: ShadowSwitches =
+        ShadowSwitches { pairs: false, wavewide: false, loops_open: false, classifier_uint: 3 };
+
+    /// The key of every program any table here names, and of one none does, under `set`.
+    fn keys_under(set: ShadowSwitches) -> std::collections::BTreeMap<u64, [u8; 32]> {
+        let p = cs_program(true, [64, 1, 1]);
+        with_shadow_switches(set, || {
+            WHOLE
+                .iter()
+                .map(|e| e.0)
+                .chain(STRIPPED_GONE.iter().copied())
+                .chain(LOOP_SKIPS.iter().copied())
+                .chain(IDLE_LDS_READS.iter().copied())
+                .chain(ALIKE.iter().copied())
+                .chain(DECAL_CB)
+                .chain(SHADOW_PAIRS)
+                .chain(TILE_FLAGS)
+                .chain([0xDEAD_BEEF_CAFE_0001])
+                .map(|h| (h, rules_digest(h, Some(&p), Rules::default(), true, &D_ALIKE, &D_OWN_BITS, None)))
+                .collect()
+        })
+    }
+
+    fn changed(set: ShadowSwitches) -> std::collections::BTreeSet<u64> {
+        let (off, on) = (keys_under(SWITCHES_OFF), keys_under(set));
+        off.iter().filter(|(h, key)| on[h] != **key).map(|(h, _)| *h).collect()
+    }
+
+    #[test]
+    fn each_shadow_switch_changes_the_keys_of_its_programs_alone() {
+        let six: std::collections::BTreeSet<u64> = SHADOW_PAIRS.into();
+        let off = SWITCHES_OFF;
+        assert_eq!(changed(off), [].into());
+        assert_eq!(changed(ShadowSwitches { pairs: true, ..off }), six);
+        assert_eq!(changed(ShadowSwitches { wavewide: true, ..off }), six);
+        assert_eq!(changed(ShadowSwitches { loops_open: true, ..off }), six);
+        assert_eq!(changed(ShadowSwitches { classifier_uint: 0, ..off }), TILE_FLAGS[..3].iter().copied().collect());
+        assert_eq!(changed(ShadowSwitches { classifier_uint: 12, ..off }), TILE_FLAGS[3..].iter().copied().collect());
+        // and no two settings share a key of one of the six
+        let mut seen = std::collections::HashSet::new();
+        for set in [
+            off,
+            ShadowSwitches { pairs: true, ..off },
+            ShadowSwitches { wavewide: true, ..off },
+            ShadowSwitches { loops_open: true, ..off },
+        ] {
+            assert!(seen.insert(keys_under(set)[&SHADOW_PAIRS[0]]), "{set:?}");
+        }
+    }
+
+    #[test]
+    fn the_shadow_switches_choose_forms_for_the_six_alone() {
+        let off = SWITCHES_OFF;
+        let rule = |set, h| with_shadow_switches(set, || rule_of(h));
+        const OTHER: u64 = 0xd7db57731ada919b;
+        for h in SHADOW_PAIRS {
+            assert_eq!(rule(off, h), None, "{h:016x}");
+            assert_eq!(rule(ShadowSwitches { pairs: true, ..off }, h), Some(Rule::LanePairs));
+            assert_eq!(rule(ShadowSwitches { pairs: true, wavewide: true, ..off }, h), Some(Rule::WaveWide));
+            // (open loops are no rule: the forms without skips are tried as ever)
+            let open = ShadowSwitches { loops_open: true, ..off };
+            assert_eq!(rule(open, h), None);
+            assert!(with_shadow_switches(open, || loops_open_of(h)));
+            assert!(!with_shadow_switches(off, || loops_open_of(h)));
+            assert!(STRIPPED_GONE.contains(&h), "its marks end the loops: {h:016x}");
+        }
+        let all = ShadowSwitches { pairs: true, wavewide: true, loops_open: true, classifier_uint: 12 };
+        assert_eq!(rule(all, OTHER), rule(off, OTHER));
+        assert!(!with_shadow_switches(all, || loops_open_of(OTHER)));
+    }
+
+    #[test]
+    fn classifier_uint_takes_none_three_or_twelve() {
+        for (v, n) in [(None, 3), (Some("0"), 0), (Some(" 3 "), 3), (Some("12"), 12), (Some("1"), 3), (Some(""), 3)] {
+            assert_eq!(classifier_uint_from(v), n, "{v:?}");
+        }
+        for n in [0u8, 3, 12] {
+            let set = ShadowSwitches { classifier_uint: n, ..SWITCHES_OFF };
+            let uint: Vec<u64> = with_shadow_switches(set, || {
+                TILE_FLAGS.into_iter().filter(|&h| lowering_of(h).uint_buffer == Some((4, 480))).collect()
+            });
+            assert_eq!(uint, TILE_FLAGS[..usize::from(n)]);
+        }
+    }
+
+//~ end
     #[test]
     fn decal_cb_on_by_default() {
         // On unless `LARP_DECAL_CB=0` (measured 14/12: 41.6 ms without, 39.0/39.1 ms with).

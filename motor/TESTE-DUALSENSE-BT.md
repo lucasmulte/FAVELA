@@ -66,8 +66,10 @@ Ao conectar, o log diz "DualSense audio route sent" uma vez. É o comando que
 manda o som para o alto-falante.
 
 Ajustes:
-- `LARP_DS_SPEAKER_VOLUME` vai de 0 a 100 (padrão 100), no volume do próprio
-  controle.
+- `LARP_DS_SPEAKER_VOLUME` vai de 1 a 100 (padrão 100), no volume do próprio
+  controle (1 a 100 vira 0x3D a 0x64). **0 desliga o alto-falante** (desde
+  18/12): o motor não liga o som nem manda a rota. Só vale no Bluetooth; no
+  USB quem manda é o volume do menu F10.
 - `LARP_SPEAKER_GAIN_DB` vai de -24 a +24 (padrão 0), no som antes de sair.
 
 **Confira o atraso dos botões numa perseguição.** Com o alto-falante e os
@@ -83,9 +85,41 @@ botões atrasaram.
 para o fone do controle. Se o controle seguir vibrando ou o alto-falante
 continuar ligado depois de fechar, anote.
 
-**A ligação do celular ainda não sai no controle.** O grupo de áudio dela é
-desconhecido. Para achá-lo, faça uma ligação no jogo com `LARP_MIX_PROBE=1` e
-mande o log. Depois disso ela entra no padrão.
+**A ligação do celular sai no controle** (grupos `SpchDsp_*`, achados pela
+sonda em 13/12). No PS5 é assim: o controle toca a voz de quem está do outro
+lado da linha; a voz do seu personagem sai no fone ou na TV.
+
+**Ligação "só no controle" (menu F10, opção desligada por padrão).** Por
+padrão a voz da ligação é uma cópia: sai no controle e também no fone. Com
+"só no controle", o motor cala no PC o que o controle toca (a ligação e, se
+escolhido, o rádio da polícia) enquanto o controle está recebendo o som. Se o
+controle sair no meio da ligação, ou parar de tocar, a voz volta ao fone em
+até 0,15 s.
+
+## Roteiro da sonda (T-S1)
+
+Serve para confirmar quais grupos de áudio cada voz usa. Rode uma vez com
+`LARP_MIX_PROBE=1` (ela só lê, não muda o som) e mande o log inteiro.
+
+1. Abra o jogo com `LARP_MIX_PROBE=1`. A primeira linha "mix probe: the live
+   mix groups" lista os grupos vivos no formato `#índice=nome:hash:Nch` (N é o
+   número de canais).
+2. Faça cada cena abaixo e anote a hora do relógio do Windows em que começou:
+   - uma ligação Lucia ↔ Jason (anote quem você controla e quem está do
+     outro lado);
+   - o megafone da polícia numa perseguição;
+   - o rádio de um carro tocando;
+   - uma TV ligada dentro de casa;
+   - o telefone de uma missão (uma ligação com o nome de quem liga na tela).
+3. A cada segundo sai uma linha "mix probe" por grupo que soou, com `index`,
+   `name`, `rms_db`, `peak_db`, `frames` e `channels`. Pela hora de cada
+   cena dá para ver qual grupo acendeu.
+4. Se alguma voz aparecer num grupo com mais de 2 canais (`channels` acima de
+   2), avise: hoje o motor lê só os 2 primeiros.
+
+Sem a sonda, o "achador" (`LARP_DS_SPEAKER_FIND=1`, desligado por padrão
+desde 18/12) escreve uma linha quando um grupo fora da lista começa a soar,
+com menos linhas que a sonda.
 
 ## Se não sentir ou não ouvir nada
 
@@ -122,7 +156,8 @@ s", o controle recusou todos os relatórios.
 | LARP_DS_BT_REPORT | 35 | `36` usa o relatório 0x36 para o alto-falante (o 0x39 não foi feito) |
 | LARP_DS_BT_LEN | exact | `padded` grava 547 bytes; troca sozinho se o exato falhar |
 | LARP_DS_BT_BUFFER | 48 | byte de buffer da sessão de áudio (16 a 255) |
-| LARP_DS_SPEAKER_VOLUME | 100 | volume do alto-falante, de 0 a 100 |
+| LARP_DS_SPEAKER_VOLUME | 100 | volume do alto-falante, de 1 a 100; 0 desliga o alto-falante |
+| LARP_DS_SPEAKER_FIND | desligado | `1`: o achador de grupos de áudio escreve no log |
 | LARP_DS_BT_NC | desligado | `1` liga o bit 0x08 na rota do alto-falante |
 
 `LARP_HAPTICS_GAIN_DB`, `LARP_SPEAKER_GAIN_DB`, `LARP_DS_SPEAKER_GROUPS` e

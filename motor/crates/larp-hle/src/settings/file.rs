@@ -118,12 +118,20 @@ impl File {
     /// while the file on the disk could not be read, put into the disk's
     /// text when it can (`super::write_file`).
     pub(super) fn put_into(&self, other: &mut File) {
+        self.put_changes_into(&File { lines: Vec::new() }, other);
+    }
+
+    /// [`File::put_into`] for the lines whose value is not the one `base` has
+    /// for the key.
+    pub(super) fn put_changes_into(&self, base: &File, other: &mut File) {
         let mut section = section(Page::Picture).to_owned();
         for l in &self.lines {
             let t = l.trim();
             if t.starts_with('[') && t.ends_with(']') {
                 section = t[1..t.len() - 1].trim().to_owned();
-            } else if let Some((key, value)) = entry(l) {
+            } else if let Some((key, value)) = entry(l)
+                && base.entries().filter(|e| e.key == key).last().is_none_or(|e| e.value != value)
+            {
                 other.set_in(key, value, &section);
             }
         }
@@ -191,8 +199,9 @@ fn localize_start_reason(why: &str) -> &str {
         larp_game::settings::FRAME_GENERATION_BACKEND_WHEN => "setting.start_reason.fg_backend",
         "the game's code is changed before it runs, once, at start" => "setting.start_reason.code_patch",
         larp_game::settings::REFLECTION_QUALITY_WHEN => "setting.start_reason.reflections",
+        larp_game::settings::CAMERA_WHEN => "setting.start_reason.camera",
         larp_game::settings::HDR_WHEN => "setting.start_reason.hdr",
-        larp_game::settings::EXPERIMENT_WHEN => return "a chave do experimento é lida uma vez, ao abrir",
+        larp_game::settings::EXPERIMENT_WHEN => "setting.start_reason.experiment",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -274,9 +283,9 @@ pub(super) fn default_text() -> String {
          mods_favorites = default\n\
          \n\
          ; The small window of mods (F10 > Mods extremos > Janelinha, or Controle > Atalhos rapidos):\n\
-         ; the key that opens and closes it. F6 also lets the mouse go, F8 is sixm's, F9 the counter's,\n\
-         ; F12 the photos'.\n\
-         ; Values: default (off), off, F1 to F9, F11, F12, Insert, Home, End, PageUp, PageDown, Num0 to\n\
+         ; the key that opens and closes it. F6 also lets the mouse go, F8 is sixm's, F12 the photos'\n\
+         ; (F9 is the counter's alone).\n\
+         ; Values: default (off), off, F1 to F8, F11, F12, Insert, Home, End, PageUp, PageDown, Num0 to\n\
          ; Num9, NumDivide, NumMultiply, NumMinus, NumPlus. Takes effect at once.\n\
          mods_window_key = default\n\
          \n\
@@ -291,9 +300,103 @@ pub(super) fn default_text() -> String {
          ; How long View or Menu is held alone, in milliseconds. Values: default (1000), 500, 1000, 1500.\n\
          mods_window_hold = default\n\
          \n\
+         ; Its size and how much of it is opaque, in percent, and where on its side it stands.\n\
+         ; Values: default (100), 100, 85, 125, 150; default (100), 100, 85, 70; default (side), side, top, middle.\n\
+         mods_window_scale = default\n\
+         mods_window_opacity = default\n\
+         mods_window_place = default\n\
+         \n\
+         ; The last mods pressed in it, by their keys, and the places kept by \"save place\" (x,y,z each, - for none,\n\
+         ; joined with a semicolon). The game writes them.\n\
+         mods_recent = default\n\
+         mods_places = default\n\
+         \n\
          ; The ping beside the fps counter in an online session (the Rede tab's switch).\n\
          ; Values: default (off), off, on. Takes effect at once.\n\
-         online_ping = default\n",
+         online_ping = default\n\
+         \n\
+         ; Reduced motion in the menus (no 90 ms transitions). Values: default (off), off, on.\n\
+         menu_reduce_motion = default\n\
+         \n\
+         ; The tab the menu was left on, and the groups of mods opened or folded otherwise than at first.\n\
+         ; The menu writes them.\n\
+         menu_tab = default\n\
+         mods_groups = default\n",
+    );
+    // FAVELA (F10 input plan, M-F3, M-F7; 19/12): the menu's own options of
+    // its "Teclado e mouse" and Controle tabs, each set at once and here, and
+    // read again when the launcher changes them while the game runs. A value
+    // wins over the variable named for it, which says what `default` is.
+    out.push_str(
+        "\n; F10 > Teclado e mouse (each takes effect at once, changed here by hand too).\n\
+         ; The mouse's sensitivity, a multiplier (1.0 = 0.0015 rad a count). Values: default (LARP_MOUSE_SENS, else 1.0), 0.05 to 10.\n\
+         mnk_sensitivity = default\n\
+         ; The sensitivity while aiming, a multiplier. Values: default (1.0), 0.1 to 5.\n\
+         mnk_aim_mult = default\n\
+         ; Up and down of the mouse swapped. Values: default (LARP_MOUSE_INVERT_Y, else off), off, on.\n\
+         mnk_invert_y = default\n\
+         ; The wheel swapped. Values: default (LARP_WHEEL_SCROLL_INVERT, else off), off, on.\n\
+         mnk_invert_wheel = default\n\
+         ; The left click punches on foot with no weapon out. Values: default (LARP_LMB_MELEE, else on), off, on.\n\
+         mnk_lmb_melee = default\n\
+         ; Mouse and keyboard ignored while a pad is connected (F6, F9, F10 still work). Values: default (off), off, on.\n\
+         mnk_ignore_with_pad = default\n\
+         ; Walking slowly with left Alt: held, or a press on and a press off. Values: default (hold), hold, toggle.\n\
+         mnk_walk = default\n\
+         ; A and D steer through a short ramp while driving. Values: default (off), off, on.\n\
+         mnk_steer_ramp = default\n\
+         ; On foot the keyboard runs by itself, and the run key (Shift) walks. Values: default (off), off, on.\n\
+         mnk_auto_sprint = default\n\
+         ; The buttons the game's prompts show. Values: default (auto: LARP_PROMPTS, else the device in use), auto, xbox,\n\
+         ; playstation, keyboard.\n\
+         prompts_style = default\n\
+         \n\
+         ; F10 > Controle (each takes effect at once). Where a phone call is heard: the DualSense's speaker alone, the PC\n\
+         ; alone, both, or off (the pad's speaker off: the call is on the PC). Values: default (both with LARP_DS_SPEAKER or\n\
+         ; LARP_DS_BT_SPEAKER, else pc), pad, pc, both, off.\n\
+         ds_audio_route = default\n\
+         ; What goes to the pad's speaker: the calls, or the police radio too. Values: default (calls_radio), calls, calls_radio.\n\
+         ds_audio_content = default\n\
+         ; The speaker's volume, in percent (0 is silent). Values: default (LARP_DS_SPEAKER_VOLUME, else 100), 0 to 100.\n\
+         ds_speaker_volume = default\n\
+         ; The light bar: the game's colour, one of yours, or off. Values: default (fixed with LARP_DS_LIGHTBAR, else game),\n\
+         ; game, fixed, off.\n\
+         ds_lightbar = default\n\
+         ; Your colour, RRGGBB without a number sign (it would start a comment). Values: default (LARP_DS_LIGHTBAR, else 0040FF).\n\
+         ds_lightbar_color = default\n\
+         ; The light's brightness, in percent. Values: default (100), 0 to 100.\n\
+         ds_lightbar_brightness = default\n\
+         ; The game's light flashes with the police after you. Values: default (LARP_DS_POLICE, else on), off, on.\n\
+         ds_police = default\n\
+         ; The DualSense's adaptive triggers. Values: default (LARP_DS_TRIGGERS, else off), off, on.\n\
+         ds_triggers = default\n\
+         ; The triggers' strength, in percent. Values: default (100), 25 to 100.\n\
+         ds_trigger_strength = default\n\
+         ; The motors' strength, in percent. Values: default (100), 0 to 100.\n\
+         ds_rumble = default\n\
+         ; The sticks' dead zones, in percent of the way. Values: default (game: the title's own), game, 0 to 50.\n\
+         pad_dead_left = default\n\
+         pad_dead_right = default\n\
+         ; The right stick's sensitivity, a multiplier. Values: default (1.0), 0.25 to 3.\n\
+         pad_look_sens = default\n\
+         ; The right stick's curve. Values: default (linear), linear, smooth, precise.\n\
+         pad_look_curve = default\n\
+         ; The right stick's up and down swapped. Values: default (off), off, on.\n\
+         pad_invert_y = default\n\
+         ; What reads the pads: SDL, or Windows alone (native). Taken at the next start. Values: default (auto), auto, native.\n\
+         pad_source = default\n\
+         ; Holding the PS or Guide button half a second opens and closes the menu. Values: default (off), off, on.\n\
+         pad_guide_hold = default\n\
+         ; A/B and X/Y follow what a Nintendo-style pad has written on them. Values: default (off), off, on.\n\
+         pad_label_swap = default\n\
+         \n\
+         ; F10 > Controle > Interface: the menu's size and opacity, in percent.\n\
+         ; Values: default (100), 80, 90, 100, 110, 125, 150; and default (100), 40, 60, 80, 100.\n\
+         menu_scale = default\n\
+         menu_opacity = default\n\
+         ; The key that marks this moment in the log (a line with MARCA), for a report. Never F12.\n\
+         ; Values: default (f11), f11, f1, f2, f3, f4, f5, off. Takes effect at once.\n\
+         mark_key = default\n",
     );
     out
 }

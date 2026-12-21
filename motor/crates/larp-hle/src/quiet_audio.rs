@@ -37,7 +37,7 @@ static REAL_SET_VOLUME: AtomicUsize = AtomicUsize::new(0);
 
 /// Which of XAudio2's creation functions `symbol` of `dll` is, if any: 1 `XAudio2Create`
 /// (by name or ordinal 1), 2 `XAudio2CreateWithVersionInfo`.
-fn creation(dll: &str, symbol: &ImportSymbol) -> Option<u8> {
+pub(crate) fn creation(dll: &str, symbol: &ImportSymbol) -> Option<u8> {
     if !dll.to_ascii_lowercase().starts_with("xaudio2_9") {
         return None;
     }
@@ -97,7 +97,7 @@ unsafe extern "system" fn create_with_version(out: *mut *mut c_void, flags: u32,
 ///
 /// # Safety
 /// `slot` is an entry of a live table of methods.
-unsafe fn patch(slot: *mut usize, ours: usize, real: &AtomicUsize) -> bool {
+pub(crate) unsafe fn patch(slot: *mut usize, ours: usize, real: &AtomicUsize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     // SAFETY: the caller's slot.
     if unsafe { slot.read() } == ours {
@@ -106,7 +106,7 @@ unsafe fn patch(slot: *mut usize, ours: usize, real: &AtomicUsize) -> bool {
     let mut old = 0;
     // SAFETY: one pointer of a mapped image's page.
     if unsafe { VirtualProtect(slot.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) } == 0 {
-        tracing::warn!(target: "larp_gpu::host", "prep-only: the title's sound could not be muted (table not writable)");
+        tracing::warn!(target: "larp_gpu::host", "audio: XAudio2's table of methods is not writable (the preparation is not muted, or the videos' sound is not watched)");
         return false;
     }
     // SAFETY: the slot, writable now; the real method kept before ours is seen.
