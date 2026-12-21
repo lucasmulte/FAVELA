@@ -93,11 +93,66 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
 
-**Versão 0.6.25:** lançador 0.6.25 com o motor <!--motor-0.6.25-->**motor a definir**<!--/motor-->. Traz a aba **Controle** (teclas, mouse, botões e DualSense), **F9** e **F10** refeitos, tela de carregamento nova, efeitos de câmera que podem ser desligados, **benchmark** no lançador, figura nas conquistas e **Adicionar à Steam**. Boa parte só passou nos testes automáticos e ainda não foi vista no jogo; o [CHANGELOG](CHANGELOG.md) diz o quê. **Não promete mais quadros por segundo** com as opções de fábrica. Veja as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
+**Versão 0.6.25:** lançador 0.6.25 com o motor **FAVELA-40**, commit `783df3deb7b6d63df5da46a447ad73379cc08014`, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). Veja também as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
+
+Quem está na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+Testado em **um só PC, com NVIDIA RTX, em 4K**. Nada foi testado em placa AMD ou Intel. Esta versão **não promete mais quadros por segundo** com as opções de fábrica.
+
+**Depois de atualizar, parte dos shaders é preparada de novo, uma vez.** O botão **Preparar o jogo agora**, na aba Jogar, faz isso antes de abrir o jogo.
+
+### Novidades da 0.6.25
+
+**Benchmark**
+- Um botão mede o seu PC, com os seus ajustes, sempre nos mesmos lugares: **curto** (6 lugares, cerca de 7 minutos) ou **completo** (30 lugares, cerca de 28 minutos).
+- Enquanto mede, teclado, mouse e controle ficam travados; Alt+F4 cancela. O resultado fica só no seu PC, e os saves não são tocados.
+
+**Controle, teclado e mouse**
+- **Aba Controle, nova:** troque teclas, mouse e botões, a pé, no carro e em aeronaves.
+- **DualSense:** escolha onde tocam a ligação e o rádio da polícia, o volume, a luz, os gatilhos e a vibração, mesmo com o jogo aberto.
+- Zona morta, sensibilidade e curva dos analógicos, e correr sem segurar a tecla.
+- **Já vem ligado:** teclas próprias para aeronaves, Alt esquerdo anda devagar e mouse nos menus do jogo. Alt+Tab e Alt+Enter não chegam mais ao jogo como comando.
+
+**No jogo**
+- **F10 novo:** página inicial com o que você mudou, busca por opção ou mod, e os valores todos numa lista.
+- **Carregamento:** agora é a tela do próprio jogo, com o progresso pequeno no canto e um fundo que se move devagar. O tempo restante fica estável e arredondado, e o mundo só abre quando tudo termina.
+- **F9 com a cara do FAVELA:** cores do FAVELA, cantos arredondados, canto, tamanho e opacidade à escolha, e gráfico dos últimos 12 segundos. O nível completo mostra a pré-definição, o ray tracing, os engasgos dos últimos 12 s e os shaders que faltam.
+- **F9 em níveis:** cada toque passa de desligado a simples, detalhado e super detalhado, e o jogo lembra a escolha. Com geração de quadros, o FPS real aparece em verde. De fábrica, desligado.
+- **Conquistas:** o aviso aparece à direita, com a imagem, o nome e os pontos. Com geração de quadros ligada, ele esmaece no lugar, para as letras não entortarem; sem ela, desliza.
+- **Câmera:** vinheta, bordas escuras, ondas de calor e desfoque podem ser desligados.
+
+**Lançador e F10**
+- **Pré-definição de gráficos:** Low, Médio, High, Ultra ou Máximo, com ou sem ray tracing, e tudo é ajustado de uma vez. Fica no alto da aba Jogar e na aba Imagem do F10. Mudou uma opção, vira Personalizado, e dá para voltar ao seu.
+- **Indicador de nível:** uma fileira de segmentos mostra em que ponto da escala cada opção está.
+
+**Saves de outros programas**
+- **Trazer de outro programa** (aba Saves): encontra e copia o save do VODKA e de outros projetos da família, com cópia de segurança antes e botão de desfazer. O save original não é mexido. Testado com saves do VODKA 0.8.1, Darner e VIctory; nos outros, só com saves de teste.
+- As conquistas que o jogo guarda no save voltam ao abrir, num aviso só.
+- **Levar para outro programa** prepara o caminho de volta. Ainda não foi testado dentro do VODKA.
+
+**Lançador**
+- As seções das opções não fecham mais sozinhas.
+- **Mods:** um selo diz o que houve com cada um na última partida.
+- **Adicionar à Steam**, desfazer a última predefinição, estimativa da memória de vídeo e código para copiar os seus ajustes.
+
+### Correções da 0.6.25
+
+- **Som cortando:** quando o Windows atrasava o áudio por um instante, o jogo fechava e reabria a saída de som, cortando quase 1 segundo, às vezes dezenas de vezes por partida (também no DualSense). Agora esses atrasos curtos são esperados sem reabrir. Se a saída sumir de verdade, o som volta quando ela voltar.
+- **Sem ray tracing:** interiores que ficavam pretos agora têm luz. Medido em um quarto do jogo.
+- **Perfil Xbox 360:** fios e folhas não aparecem mais pontilhados.
+- **Iluminação global em Ultra roda como Alta** por enquanto. Sua escolha continua salva, e o F10 avisa.
+
+### Instalar a 0.6.25
+
+Baixe `FAVELA-Setup-0.6.25.exe` e abra com o lançador fechado. Precisa da **sua própria cópia** do jogo, do Windows 11 e do .NET Desktop Runtime 10 x64. O instalador **não traz arquivo do jogo, tabela BCPack nem as DLLs do DLSS e do XeSS**: o lançador baixa essas DLLs das fontes oficiais. O SHA-256 está em `SHA256SUMS.txt`.
+
+Motor FAVELA-40, commit `783df3deb7b6d63df5da46a447ad73379cc08014`, GPL-3.0: https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor
 
 ### O que vem desligado
 
-- **Limite de espera do Reflex** (aba DLSS e F10; só NVIDIA, com o Reflex ligado): `15 ms` ou `automático`. Medido em um só PC, em quatro lugares do jogo: em cena pesada, 5 a 10 ms a menos por quadro, com 6 a 17 ms a mais de atraso no controle.
+- **Limite de espera do Reflex** (aba DLSS e F10, só NVIDIA): em cenas pesadas tirou de 5 a 10 ms por quadro, mas **aumentou o atraso do controle de 6 a 17 ms**. Medido em um só PC, com poucas repetições.
+- **DLSS 5:** a opção aparece, mas ainda não pode ser ligada, porque a imagem não foi aprovada.
+- **Voz por IA:** aparece no lançador, mas travada.
 - **Limpeza da memória de vídeo** quando ela passa do limite do Windows.
 - **Reflex 2**, mecânicas (primeira pessoa, campo de visão e outras) e o FPS da comunidade.
 - A **comparação do benchmark pela internet** ainda não está aberta.
@@ -108,9 +163,11 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 
 - **Iluminação global em Ultra roda como Alta:** o Ultra do jogo ainda mostra defeitos. A sua escolha fica salva, e o F10 avisa.
 - **Sem ray tracing, ao ar livre:** imagem amarelada e clara demais debaixo de telhados, e poças que refletem pouco céu. Nos perfis Series S e Xbox 360, desligar o ray tracing pode não dar mais quadros.
-- **Sombras quadriculadas** em algumas cenas externas e **engasgos no som**: causa ainda não encontrada. Mande o registro por **Reportar problema**.
+- **Sombras quadriculadas** em algumas cenas externas e **engasgos no som**: causas ainda não encontradas. Se acontecer, use **Reportar problema**.
 - **Contorno em volta do personagem** com a geração de quadros da NVIDIA: use 2x fixo.
-- **DualSense com o som só no controle:** pode sobrar eco da voz no PC.
+- **DualSense só no controle:** pode sobrar eco da voz no PC.
+- **Voz em português:** só há voz em inglês. A voz por IA aparece no lançador, mas travada: no teste, o motor ainda não reconheceu as falas das cenas.
+- **Mais rápido sem perder muito:** num PC com RTX 5090 de notebook em 4K, trocar quase tudo de Ultra para as opções de um perfil no estilo PS5 Pro tirou de 4 a 6 ms por quadro.
 - **AMD e Intel:** nada desta versão foi testado numa placa dessas marcas.
 - **O instalador não é assinado:** o Windows pode avisar. Confira o SHA-256.
 - Em alemão, francês, polonês, turco e chinês, parte dos textos do F10 aparece em inglês.
@@ -153,8 +210,8 @@ Para não esperar na telinha, use **Preparar o jogo agora** na aba Jogar: o lan�
 - **Online e co-op:** tela Online simples, saves separados para Single, Multiplayer e Co-op, ping e região dos servidores, aba **Rede** no F10.
 - **Lançador:** guia da primeira abertura (com **Pular**), **Preparar o PC** (memória de shaders da NVIDIA e outros ajustes, com Desfazer), **prévias** das opções feitas no seu PC, **FSR incluso**, **Voltar à versão anterior** e um idioma só para o lançador, o F10 e o jogo.
 - **Saves com foto e porcentagem**, pontos para voltar e **Desfazer**; saves protegidos contra quedas no meio do salvamento.
-- **Benchmark:** curto (2 minutos medidos) ou completo (10 minutos medidos), sempre nos mesmos lugares do jogo, com as suas opções; o resultado fica no seu PC.
-- **F9:** quadros por segundo com gráfico dos últimos 12 segundos, canto, opacidade e tamanho à sua escolha.
+- **Benchmark:** curto (6 lugares, cerca de 7 minutos) ou completo (30 lugares, cerca de 28 minutos), sempre nos mesmos lugares, com os seus ajustes; teclado, mouse e controle ficam travados enquanto mede (Alt+F4 cancela); o resultado fica só no seu PC e os saves não são tocados.
+- **F9:** com a cara do FAVELA, em níveis (desligado, simples, detalhado e super detalhado), gráfico dos últimos 12 segundos, canto, tamanho e opacidade à sua escolha; de fábrica, desligado.
 - **Efeitos de câmera:** vinheta, bordas escuras, ondas de calor e desfoque podem ser desligados.
 - **Adicionar à Steam:** põe o FAVELA na sua biblioteca, com capa e ícone.
 - **Modo foto:** as fotos vão para a aba **Fotos** do lançador.
@@ -243,6 +300,7 @@ No lançador, o botão **Reportar problema** monta um relato com os dados do seu
 - **Lançador:** distribuído em binário junto do motor; os termos estão em `licenses\` dentro da instalação.
 - **NVIDIA** (Streamline, DLSS, geração de quadros, Reflex) e **AMD** (FidelityFX): componentes oficiais, de licença própria. As DLLs do DLSS são baixadas do repositório oficial da NVIDIA; o FSR da AMD vem no instalador, como a licença da AMD permite.
 - **Manrope** (fonte): SIL OFL 1.1.
+- **Créditos da 0.6.25 (GPL-3.0):** zeldapkmn (reflexos em Ultra), Darner, VIda e VI-Patch de ZiZc3 (efeitos de câmera), VGLALALA (amostradores), aqu1nex e larp-nerr (iluminação em Ultra), larpcity e skuza-oss/vodka; lugares do benchmark: AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Detalhes em [CREDITOS.md](CREDITOS.md).
 
 ## Aviso legal
 

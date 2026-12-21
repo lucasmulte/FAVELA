@@ -57,11 +57,68 @@
 
 On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **Updating to 0.6.25 repeats part of this preparation once.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
 
-**Version 0.6.25:** launcher 0.6.25 with the engine <!--motor-0.6.25-->**motor a definir**<!--/motor-->. It brings the **Controls** tab (keys, mouse, buttons and DualSense), redone **F9** and **F10**, a new loading screen, camera effects you can turn off, a **benchmark** in the launcher, pictures in the achievement notices and **Add to Steam**. Much of it passed only the automatic tests and has not been seen in game yet; the [CHANGELOG](CHANGELOG.md) (in Portuguese) says which parts. It **does not promise more frames per second** with the default options. See the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
+**Version 0.6.25:** launcher 0.6.25 with the engine **FAVELA-40**, commit `783df3deb7b6d63df5da46a447ad73379cc08014`, GPL-3.0 ([source](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). See also the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
+
+## FAVELA 0.6.25 (English)
+
+If you are on 0.6.21, the launcher updates with one click. Saves, settings and mods stay as they are.
+
+Tested on **a single PC, with an NVIDIA RTX card, at 4K**. Nothing was tested on an AMD or Intel card. This version **does not promise more frames per second** with the default options.
+
+**After updating, some of the shaders are prepared once more.** **Prepare the game now**, on the Play tab, does it before the game opens.
+
+### New in 0.6.25
+
+**Benchmark**
+- One button measures your PC, with your settings, always in the same places: **short** (6 places, about 7 minutes) or **full** (30 places, about 28 minutes).
+- While it measures, keyboard, mouse and controller are locked; Alt+F4 cancels. The result stays on your PC, and your saves are not touched.
+
+**Controller, keyboard and mouse**
+- **New Controls tab:** change keys, mouse and buttons, on foot, in cars and in aircraft.
+- **DualSense:** choose where calls and the police radio play, the volume, the light, the triggers and the rumble, even with the game open.
+- Dead zone, sensitivity and curve of the sticks, and running without holding the key.
+- **On by default:** separate keys for aircraft, left Alt walks slowly, and the mouse in the game's menus. Alt+Tab and Alt+Enter no longer reach the game as commands.
+
+**In the game**
+- **New F10:** a first page with what you changed, a search for any option or mod, and every value in a list.
+- **Loading:** it is now the game's own screen, with a small progress line in the corner and a slowly moving background. The time left stays steady and rounded, and the world only opens when everything is ready.
+- **F9 in FAVELA's look:** FAVELA's colours, rounded corners, your choice of corner, size and opacity, and a graph of the last 12 seconds. The full level shows the preset, ray tracing, the stutters of the last 12 s and the shaders left.
+- **F9 in levels:** each press goes from off to simple, detailed and super detailed, and the game remembers your choice. With frame generation, the real FPS shows in green. Off by default.
+- **Achievements:** the notice shows on the right, with the picture, the name and the points. With frame generation on it fades in place, so the letters do not warp; without it, it slides.
+- **Camera:** vignette, dark edges, heat haze and depth of field can be turned off.
+
+**Launcher and F10**
+- **Graphics preset:** Low, Medium, High, Ultra or Maximum, with or without ray tracing, sets everything at once. It is at the top of the Play tab and on F10's Image tab. Change one option and it becomes Custom, and you can go back to yours.
+- **Level indicator:** a row of segments shows where each option is on its scale.
+
+**Saves from other programs**
+- **Bring from another program** (Saves tab): finds and copies the save of VODKA and other projects of the family, with a backup first and an undo button. The original save is not touched. Tested with saves of VODKA 0.8.1, Darner and VIctory; the others only with test saves.
+- The achievements the game keeps in the save come back when it opens, in a single notice.
+- **Take to another program** prepares the way back. It was not tested inside VODKA yet.
+
+**Launcher**
+- The options' sections no longer close by themselves.
+- **Mods:** a badge says what happened to each one in the last game.
+- **Add to Steam**, undo the last preset, an estimate of video memory, and a code to copy your settings.
+
+### Fixed in 0.6.25
+
+- **Sound cutting out:** when Windows delayed the audio for a moment, the game closed and reopened its sound output, losing almost a second, sometimes dozens of times a game (on the DualSense too). Short delays are now waited out. If the output really goes away, the sound comes back when it does.
+- **Without ray tracing:** interiors that came out black now have light. Measured in one room of the game.
+- **Xbox 360 profile:** wires and leaves no longer look dotted.
+- **Global illumination at Ultra runs as High** for now. Your choice stays saved, and F10 says so.
+
+### Installing 0.6.25
+
+Download `FAVELA-Setup-0.6.25.exe` and run it with the launcher closed. You need **your own copy** of the game, Windows 11 and the .NET Desktop Runtime 10 x64. The installer **has no game file, no BCPack table and no DLSS or XeSS DLLs**: the launcher downloads those DLLs from the official sources. The SHA-256 is in `SHA256SUMS.txt`.
+
+Engine FAVELA-40, commit `783df3deb7b6d63df5da46a447ad73379cc08014`, GPL-3.0: https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor
 
 ### Off by default
 
-- **Reflex wait limit** (DLSS tab and F10; NVIDIA only, with Reflex on): `15 ms` or `automatic`. Measured on a single PC, in four places of the game: in heavy scenes, 5 to 10 ms less per frame, with 6 to 17 ms more controller delay.
+- **Reflex wait limit** (DLSS tab and F10, NVIDIA only): in heavy scenes it took 5 to 10 ms off each frame, but **added 6 to 17 ms of controller delay**. Measured on a single PC, with few repetitions.
+- **DLSS 5:** the option shows, but cannot be turned on yet, because the picture has not been approved.
+- **AI voice:** shows in the launcher, but locked.
 - **Video memory clean-up** when it passes Windows' limit.
 - **Reflex 2**, the mechanics (first person, field of view and others) and community FPS.
 - **Comparing benchmarks online** is not open yet.
@@ -72,9 +129,11 @@ On first start a small screen **prepares the shaders** for a few minutes (about 
 
 - **Global illumination at Ultra runs as High:** the game's Ultra still shows defects. Your choice stays saved, and F10 says so.
 - **Without ray tracing, outdoors:** a yellowish picture, too bright under roofs, and puddles that reflect little sky. In the Series S and Xbox 360 profiles, turning ray tracing off may not give more frames.
-- **Blocky shadows** in some outdoor scenes and **sound stutters**: cause not found yet. Send the log with **Report a problem**.
+- **Blocky shadows** in some outdoor scenes and **sound stutters**: causes not found yet. If it happens, use **Report a problem**.
 - **An outline around the character** with NVIDIA frame generation: use fixed 2x.
-- **DualSense with sound on the controller only:** an echo of the voice may remain on the PC.
+- **DualSense, controller only:** an echo of the voice may remain on the PC.
+- **Voices in Portuguese:** there is only English. AI voice shows in the launcher, but locked: in our test the engine did not recognise the lines of the scenes yet.
+- **Faster without losing much:** on a PC with a laptop RTX 5090 at 4K, changing nearly everything from Ultra to the options of a PS5 Pro style profile took 4 to 6 ms off each frame.
 - **AMD and Intel:** nothing in this version was tested on a card from either maker.
 - **The installer is not signed:** Windows may warn you. Check the SHA-256.
 - In German, French, Polish, Turkish and Chinese, part of the F10 text shows in English.
@@ -104,8 +163,8 @@ To do it by hand instead: create the folder `%LOCALAPPDATA%\FAVELA\bcpack\` and 
 - **Outputs** 16:9, ultrawide, **16:10** (2560x1600, 1920x1200, 1680x1050, 1280x800) and 1600x900; **DLAA on the Series S** up to 1440 lines.
 - **Mechanics** (F10): first person, field of view, vehicle camera auto-center and no cinema bars, all off by default; **Native** without AI (the game's TAA at 100%) apart from DLAA; **Reflex 2** experimental.
 - **Controls tab:** change keys, mouse and buttons, on foot, in cars and in aircraft; on the DualSense, choose where the sound plays, its volume, the light, the triggers and the rumble.
-- **Benchmark:** short (2 minutes measured) or full (10 minutes measured), always in the same places of the game, with your own options; the result stays on your PC.
-- **F9:** frames per second with a graph of the last 12 seconds, and your choice of corner, opacity and size.
+- **Benchmark:** short (6 places, about 7 minutes) or full (30 places, about 28 minutes), always in the same places, with your settings; keyboard, mouse and controller are locked while it measures (Alt+F4 cancels); the result stays on your PC and your saves are not touched.
+- **F9:** in FAVELA's look, in levels (off, simple, detailed and super detailed), a graph of the last 12 seconds, and your choice of corner, size and opacity; off by default.
 - **Camera effects:** vignette, dark edges, heat haze and depth of field can be turned off.
 - **Add to Steam:** puts FAVELA in your library, with cover and icon.
 - **Controls:** DualSense with adaptive triggers, light bar, HD haptics and speaker (USB and Bluetooth); button prompts that **switch by themselves** between PlayStation, Xbox and keyboard; PC-style keyboard and mouse.
@@ -146,6 +205,7 @@ Optional "online now" counter (random id only), optional community FPS (off by d
 - **Engine:** GPL-3.0-or-later, built from community free-software projects (credits in [CREDITOS.md](CREDITOS.md)); the source matching the installer is in [`motor/`](motor/) (commit in [`motor/LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md)).
 - **NVIDIA** (Streamline, DLSS, frame generation, Reflex) and **AMD** (FidelityFX): official components under their own licences. The DLSS DLLs are downloaded from NVIDIA's official repository; AMD's FSR ships with the installer, as AMD's licence allows.
 - **Manrope** font: SIL OFL 1.1.
+- **0.6.25 credits (GPL-3.0):** zeldapkmn (reflections at Ultra), Darner, VIda and VI-Patch by ZiZc3 (camera effects), VGLALALA (samplers), aqu1nex and larp-nerr (lighting at Ultra), larpcity and skuza-oss/vodka; benchmark places: AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). Details in [CREDITOS.md](CREDITOS.md).
 
 ## Legal notice
 
