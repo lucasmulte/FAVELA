@@ -8,7 +8,7 @@ Key facts:
 - Launcher (`FAVELA.exe`): C#/WPF; finds the game, checks the PC, prepares shaders, manages saves, photos, mods and achievements, one-click self-update.
 - Graphics: NVIDIA RTX recommended (DLSS, DLSS frame generation, Reflex); AMD Radeon (FSR 4 on RX 9000, FSR 3.1, Anti-Lag 2) and Intel XeSS are included but not tested by the project on real AMD or Intel cards.
 - Requirements: Windows 11 64-bit, DirectX 12 GPU, .NET 10 Desktop Runtime, 64 GB RAM recommended, about 10 GB disk, the user's own game copy, and a BCPack table (not in the installer; the launcher downloads it from the project's releases page and checks it, or the user picks a file).
-- Current version: 0.6.25 (see the changelog for what was tested on which hardware).
+- Current version: 0.6.26 (see the changelog for what was tested on which hardware).
 - Performance reported by the project on its own test PC (RTX 5090 Laptop, 4K, DLSS): about 30 fps of game frames without ray tracing, about 25 fps with ray tracing, 60 fps or more on screen with frame generation. Not a benchmark of other PCs.
 
 ## Site

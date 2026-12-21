@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Bring your own game" src="https://img.shields.io/badge/bring%20your%20own-game-f0a060">
   <img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue">
-  <img alt="Version 0.6.25" src="https://img.shields.io/badge/version-0.6.25-107c10">
+  <img alt="Version 0.6.26" src="https://img.shields.io/badge/version-0.6.26-107c10">
 </p>
 
 <p align="center"><a href="README.md">Português</a> · <b>English</b> · <a href="#install">Install</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="docs/FAQ.md">Common questions</a> · <a href="#privacy">Privacy</a> · <a href="CREDITOS.md">Credits</a></p>
@@ -55,17 +55,34 @@
 
 **Updates:** when a new version comes out, the launcher tells you and updates with **one click**.
 
-On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **Updating to 0.6.25 repeats part of this preparation once.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
+On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **Updating from 0.6.21 or earlier repeats part of this preparation once.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
 
-**Version 0.6.25:** launcher 0.6.25 with the engine <!--motor-0.6.25-->**FAVELA-40** (commit [`783df3d`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([source](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). See also the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
+**Version 0.6.26:** launcher 0.6.26 with the engine <!--motor-0.6.26-->**motor a definir**<!--/motor-->, GPL-3.0 ([source](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)). See also the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.26).
 
-## FAVELA 0.6.25 (English)
+## FAVELA 0.6.26 (English)
 
-If you are on 0.6.21, the launcher updates with one click. Saves, settings and mods stay as they are.
+If you are on 0.6.25 or 0.6.21, the launcher updates with one click. Saves, settings and mods stay as they are.
 
-Tested on **a single PC, with an NVIDIA RTX card, at 4K**. Nothing was tested on an AMD or Intel card. This version **does not promise more frames per second** with the default options.
+This is 0.6.25 with three changes in the engine; the launcher is the same. Tested on **a single PC, with an Intel processor and an NVIDIA RTX card, at 4K**. Nothing was tested on an AMD or Intel card. This version **does not promise more frames per second**: what changed is how even the frames are.
 
-**After updating, some of the shaders are prepared once more.** **Prepare the game now**, on the Play tab, does it before the game opens.
+### What changed in 0.6.26
+
+- **Fewer small hitches** (processors without the `clzero` instruction, such as Intel's): about once a second the game stopped for 15 to 21 ms waiting for a question to Windows. The engine now renews that answer ahead of time, off the game's own tasks. Measured in two scenes, alternating with and without the change: long frames (over 1.3 times the median) fell from **49 in 3,620 to 5 in 3,716**, and the time of the worst frames (p99) from **41 to 48 ms to 34 to 36 ms**. The average stayed in the same range: one scene about 2 ms faster, the other 0.5 ms slower. On a processor that has `clzero`, nothing changes.
+- **NVIDIA's dynamic frame generation on a queue of its own:** presenting the picture left the queue the game draws on, which stood still for about 4 ms a frame. Measured with one pair of runs per scene: that wait went from 4.0 to 4.2 ms to 0, the delay became 3 to 5 ms shorter, and the median dropped by 0 to 1.6 ms, depending on the scene. One of the runs was invalid, so the measurement is incomplete. It uses about 100 MB more video memory at 4K. Without this frame generation, nothing changes.
+- **Benchmark:** the strip shown while it measures now has the milliseconds per frame beside the real FPS, a line about the picture (output, upscaler and render size, frame generation) and the real clock: time elapsed and estimated total. The time left no longer goes up, and no longer stops while the world opens.
+
+**One real game, which is not a controlled measurement:** in about 4 h 20 of free play on that PC, with the first two changes on, the median was 30.2 ms a frame, and 10% of the 5-second stretches had a frame over 50 ms. In a much shorter game of 0.6.25 that afternoon it was 31.7 ms and 97%. The places, the length and some of the settings were different; it is a hint, not proof. That game had 1 freeze, and the sound was reopened 4 times.
+
+### Known issues in 0.6.26
+
+- **Global illumination at Ultra still runs as High**, because of a lock of ours: at Ultra there were blue blotches. Your choice stays saved, and F10 says so.
+- **Noisy reflections in the rain:** on wet ground, reflections can come out as broken patches and loose dots. Seen with Ray Reconstruction off. Cause not found yet.
+- **Dark face with some make-up:** in the salon, some make-up leaves the face and ears dark and shiny, and a character can show up like that. Cause not confirmed yet.
+- **Sound goes away when the DualSense is plugged in by cable:** over the cable the controller becomes a Windows sound output, and the game's sound can go to it. In Windows, under Settings > System > Sound, do not leave the DualSense as the default output.
+- **Coming back from the map with frame generation:** generation turns off on the map and hitches for a moment on the way back. A fix is planned for the next version.
+- The known issues of 0.6.25 remain: without ray tracing, outdoors, a yellowish picture under roofs; blocky shadows in some scenes; sound stutters; an echo of the voice with the DualSense as controller only; English voices only; some F10 texts in English in the other languages.
+
+0.6.26 has everything that came with 0.6.25, listed below.
 
 ### New in 0.6.25
 
@@ -108,11 +125,11 @@ Tested on **a single PC, with an NVIDIA RTX card, at 4K**. Nothing was tested on
 - **Xbox 360 profile:** wires and leaves no longer look dotted.
 - **Global illumination at Ultra runs as High** for now. Your choice stays saved, and F10 says so.
 
-### Installing 0.6.25
+### Installing 0.6.26
 
-Download `FAVELA-Setup-0.6.25.exe` and run it with the launcher closed. You need **your own copy** of the game, Windows 11 and the .NET Desktop Runtime 10 x64. The installer **has no game file, no BCPack table and no DLSS or XeSS DLLs**: the launcher downloads those DLLs from the official sources. The SHA-256 is in `SHA256SUMS.txt`.
+Download `FAVELA-Setup-0.6.26.exe` and run it with the launcher closed. You need **your own copy** of the game, Windows 11 and the .NET Desktop Runtime 10 x64. The installer **has no game file, no BCPack table and no DLSS or XeSS DLLs**: the launcher downloads those DLLs from the official sources. The SHA-256 is in `SHA256SUMS.txt`.
 
-Engine FAVELA-40, commit `783df3deb7b6d63df5da46a447ad73379cc08014`, GPL-3.0: https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor
+Engine FAVELA-42, commit `c3c112ad266a0d3c048040407cd026b852a89112`, GPL-3.0: https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor
 
 ### Off by default
 
@@ -205,7 +222,7 @@ Optional "online now" counter (random id only), optional community FPS (off by d
 - **Engine:** GPL-3.0-or-later, built from community free-software projects (credits in [CREDITOS.md](CREDITOS.md)); the source matching the installer is in [`motor/`](motor/) (commit in [`motor/LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md)).
 - **NVIDIA** (Streamline, DLSS, frame generation, Reflex) and **AMD** (FidelityFX): official components under their own licences. The DLSS DLLs are downloaded from NVIDIA's official repository; AMD's FSR ships with the installer, as AMD's licence allows.
 - **Manrope** font: SIL OFL 1.1.
-- **0.6.25 credits (GPL-3.0):** zeldapkmn (reflections at Ultra), Darner, VIda and VI-Patch by ZiZc3 (camera effects), VGLALALA (samplers), aqu1nex and larp-nerr (lighting at Ultra), larpcity and skuza-oss/vodka; benchmark places: AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). Details in [CREDITOS.md](CREDITOS.md).
+- **0.6.26 credits (GPL-3.0), the same as 0.6.25:** zeldapkmn (reflections at Ultra), Darner, VIda and VI-Patch by ZiZc3 (camera effects), VGLALALA (samplers), aqu1nex and larp-nerr (lighting at Ultra), larpcity and skuza-oss/vodka; benchmark places: AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). Details in [CREDITOS.md](CREDITOS.md).
 
 ## Legal notice
 

@@ -2,8 +2,68 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.26
+Lançador 0.6.26 (o mesmo da 0.6.25) + motor <!--motor-0.6.26-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)).
+
+Quem está na 0.6.25 ou na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+É a 0.6.25 com três mudanças no motor; o lançador é o mesmo. Testado em **um só PC, com processador Intel e NVIDIA RTX, em 4K**. Nada foi testado em placa AMD ou Intel. Esta versão **não promete mais quadros por segundo**: o que mudou foi a regularidade dos quadros.
+
+### O que mudou
+
+- **Menos travadinhas** (processadores sem a instrução `clzero`, como os Intel): cerca de uma vez por segundo, o jogo parava de 15 a 21 ms esperando uma consulta ao Windows. Agora o motor renova essa resposta antes, fora das tarefas do jogo. Medido em duas cenas, alternando com e sem a mudança: os quadros longos (acima de 1,3 vez a mediana) caíram de **49 em 3.620 para 5 em 3.716**, e o tempo dos piores quadros (p99) de **41 a 48 ms para 34 a 36 ms**. A média ficou na mesma faixa: uma cena cerca de 2 ms mais rápida, a outra 0,5 ms mais lenta. Em processador que tem `clzero`, nada muda.
+- **Geração de quadros dinâmica da NVIDIA com fila própria:** a entrega da imagem saiu da fila em que o jogo desenha, que ficava parada cerca de 4 ms por quadro. Medido com um par de passadas por cena: essa espera foi de 4,0 a 4,2 ms para 0, o atraso ficou de 3 a 5 ms menor e a mediana baixou de 0 a 1,6 ms, conforme a cena. Uma das passadas saiu inválida, então a medida está incompleta. Usa cerca de 100 MB a mais de memória de vídeo em 4K. Sem essa geração de quadros, nada muda.
+- **Benchmark:** a faixa mostrada durante a medida agora traz os milissegundos por quadro ao lado do FPS real, uma linha com a imagem (saída, upscaler e resolução interna, geração de quadros) e o relógio de verdade: tempo decorrido e total estimado. O tempo restante não sobe mais nem para enquanto o mundo abre.
+
+**Uma partida de verdade, que não é medida controlada:** em cerca de 4 h 20 de jogo livre nesse PC, com as duas primeiras mudanças ligadas, a mediana foi de 30,2 ms por quadro, e 10% dos trechos de 5 segundos tiveram algum quadro acima de 50 ms. Numa partida da 0.6.25 na tarde do mesmo dia, bem mais curta, foram 31,7 ms e 97%. Os lugares, a duração e parte dos ajustes eram diferentes; serve de indício, não de prova. Nessa partida houve 1 congelamento e o som foi reaberto 4 vezes.
+
+### Continua igual à 0.6.25
+
+- **Benchmark** curto e completo, aba Controle, F10 novo, pré-definições de gráficos e saves de outros programas.
+- **F9 em níveis**, desligado de fábrica. Zona morta, sensibilidade e curva dos analógicos.
+- **Limite de espera do Reflex:** desligado de fábrica. **DLSS 5:** a opção aparece, mas ainda não pode ser ligada.
+- Quem vem da 0.6.21 passa por parte do preparo dos shaders mais uma vez. O botão **Preparar o jogo agora**, na aba Jogar, faz isso antes de abrir o jogo.
+
+### Problemas conhecidos
+
+- **Iluminação global em Ultra segue rodando como Alta**, por uma trava nossa: em Ultra apareciam manchas azuis. Sua escolha continua salva, e o F10 avisa.
+- **Reflexos com ruído na chuva:** em piso molhado, os reflexos podem sair em manchas quebradas e pontos soltos. Visto com a Reconstrução de Raios desligada. Causa ainda não encontrada.
+- **Rosto escuro com algumas maquiagens:** no salão, certas maquiagens deixam o rosto e as orelhas escuros e brilhantes, e uma personagem pode aparecer assim. Causa ainda não confirmada.
+- **Som some ao ligar o DualSense no cabo:** pelo cabo, o controle vira uma saída de som do Windows, e o som do jogo pode ir para ela. No Windows, em Configurações > Sistema > Som, não deixe o DualSense como saída padrão.
+- **Voltar do mapa com geração de quadros:** a geração desliga no mapa e, na volta, engasga por um instante. Correção prevista para a próxima versão.
+- Os problemas conhecidos da 0.6.25 continuam: sem ray tracing, ao ar livre, a imagem fica amarelada debaixo de telhados; sombras quadriculadas em algumas cenas; engasgos no som; eco da voz com o DualSense só no controle; voz só em inglês; parte dos textos do F10 em inglês nos outros idiomas.
+
+### Instalar
+
+Baixe `FAVELA-Setup-0.6.26.exe` e abra com o lançador fechado. Precisa da **sua própria cópia** do jogo, do Windows 11 e do .NET Desktop Runtime 10 x64. O instalador **não traz arquivo do jogo, tabela BCPack nem as DLLs do DLSS e do XeSS**: o lançador baixa essas DLLs das fontes oficiais. O SHA-256 está em `SHA256SUMS.txt`.
+
+Motor FAVELA-42, commit `c3c112ad266a0d3c048040407cd026b852a89112`, GPL-3.0: https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor
+
+### English
+
+If you are on 0.6.25 or 0.6.21, the launcher updates with one click. Saves, settings and mods stay as they are.
+
+This is 0.6.25 with three changes in the engine; the launcher is the same. Tested on **a single PC, with an Intel processor and an NVIDIA RTX card, at 4K**. Nothing was tested on an AMD or Intel card. This version **does not promise more frames per second**: what changed is how even the frames are.
+
+**What changed**
+
+- **Fewer small hitches** (processors without the `clzero` instruction, such as Intel's): about once a second the game stopped for 15 to 21 ms waiting for a question to Windows. The engine now renews that answer ahead of time, off the game's own tasks. Measured in two scenes, alternating with and without the change: long frames (over 1.3 times the median) fell from **49 in 3,620 to 5 in 3,716**, and the time of the worst frames (p99) from **41 to 48 ms to 34 to 36 ms**. The average stayed in the same range: one scene about 2 ms faster, the other 0.5 ms slower. On a processor that has `clzero`, nothing changes.
+- **NVIDIA's dynamic frame generation on a queue of its own:** presenting the picture left the queue the game draws on, which stood still for about 4 ms a frame. Measured with one pair of runs per scene: that wait went from 4.0 to 4.2 ms to 0, the delay became 3 to 5 ms shorter, and the median dropped by 0 to 1.6 ms, depending on the scene. One of the runs was invalid, so the measurement is incomplete. It uses about 100 MB more video memory at 4K. Without this frame generation, nothing changes.
+- **Benchmark:** the strip shown while it measures now has the milliseconds per frame beside the real FPS, a line about the picture (output, upscaler and render size, frame generation) and the real clock: time elapsed and estimated total. The time left no longer goes up, and no longer stops while the world opens.
+
+**One real game, which is not a controlled measurement:** in about 4 h 20 of free play on that PC, with the first two changes on, the median was 30.2 ms a frame, and 10% of the 5-second stretches had a frame over 50 ms. In a much shorter game of 0.6.25 that afternoon it was 31.7 ms and 97%. The places, the length and some of the settings were different; it is a hint, not proof. That game had 1 freeze, and the sound was reopened 4 times.
+
+**Known issues**
+
+- **Global illumination at Ultra still runs as High**, because of a lock of ours: at Ultra there were blue blotches. Your choice stays saved, and F10 says so.
+- **Noisy reflections in the rain:** on wet ground, reflections can come out as broken patches and loose dots. Seen with Ray Reconstruction off. Cause not found yet.
+- **Dark face with some make-up:** in the salon, some make-up leaves the face and ears dark and shiny, and a character can show up like that. Cause not confirmed yet.
+- **Sound goes away when the DualSense is plugged in by cable:** over the cable the controller becomes a Windows sound output, and the game's sound can go to it. In Windows, under Settings > System > Sound, do not leave the DualSense as the default output.
+- **Coming back from the map with frame generation:** generation turns off on the map and hitches for a moment on the way back. A fix is planned for the next version.
+- The known issues of 0.6.25 remain: without ray tracing, outdoors, a yellowish picture under roofs; blocky shadows in some scenes; sound stutters; an echo of the voice with the DualSense as controller only; English voices only; some F10 texts in English in the other languages.
+
 ## 0.6.25
-Lançador 0.6.25 + motor <!--motor-0.6.25-->**FAVELA-40** (commit [`783df3d`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). As versões 0.6.22 a 0.6.24 foram só testes internos e não saíram.
+Lançador 0.6.25 + motor **FAVELA-40** (commit [`783df3d`](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)), GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). As versões 0.6.22 a 0.6.24 foram só testes internos e não saíram.
 
 Quem está na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 

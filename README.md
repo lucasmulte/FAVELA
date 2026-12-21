@@ -8,7 +8,7 @@
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-4fb3a9">
   <img alt="Traga o seu jogo" src="https://img.shields.io/badge/traga%20o%20seu-jogo-f0a060">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-blue">
-  <img alt="Versão 0.6.25" src="https://img.shields.io/badge/vers%C3%A3o-0.6.25-107c10">
+  <img alt="Versão 0.6.26" src="https://img.shields.io/badge/vers%C3%A3o-0.6.26-107c10">
 </p>
 
 <p align="center"><b>Português</b> · <a href="README.en.md">English</a> · <a href="#instalar">Instalar</a> · <a href="#recursos">Recursos</a> · <a href="#desempenho">Desempenho</a> · <a href="#problemas">Problemas comuns</a> · <a href="docs/PERGUNTAS-COMUNS.md">Perguntas comuns</a> · <a href="#privacidade">Privacidade</a> · <a href="CREDITOS.md">Créditos</a></p>
@@ -93,13 +93,30 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
 
-**Versão 0.6.25:** lançador 0.6.25 com o motor <!--motor-0.6.25-->**FAVELA-40** (commit [`783df3d`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). Veja também as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.25).
+**Versão 0.6.26:** lançador 0.6.26 com o motor <!--motor-0.6.26-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)). Veja também as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.26).
 
-Quem está na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+Quem está na 0.6.25 ou na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 
-Testado em **um só PC, com NVIDIA RTX, em 4K**. Nada foi testado em placa AMD ou Intel. Esta versão **não promete mais quadros por segundo** com as opções de fábrica.
+É a 0.6.25 com três mudanças no motor; o lançador é o mesmo. Testado em **um só PC, com processador Intel e NVIDIA RTX, em 4K**. Nada foi testado em placa AMD ou Intel. Esta versão **não promete mais quadros por segundo**: o que mudou foi a regularidade dos quadros.
 
-**Depois de atualizar, parte dos shaders é preparada de novo, uma vez.** O botão **Preparar o jogo agora**, na aba Jogar, faz isso antes de abrir o jogo.
+### O que mudou na 0.6.26
+
+- **Menos travadinhas** (processadores sem a instrução `clzero`, como os Intel): cerca de uma vez por segundo, o jogo parava de 15 a 21 ms esperando uma consulta ao Windows. Agora o motor renova essa resposta antes, fora das tarefas do jogo. Medido em duas cenas, alternando com e sem a mudança: os quadros longos (acima de 1,3 vez a mediana) caíram de **49 em 3.620 para 5 em 3.716**, e o tempo dos piores quadros (p99) de **41 a 48 ms para 34 a 36 ms**. A média ficou na mesma faixa: uma cena cerca de 2 ms mais rápida, a outra 0,5 ms mais lenta. Em processador que tem `clzero`, nada muda.
+- **Geração de quadros dinâmica da NVIDIA com fila própria:** a entrega da imagem saiu da fila em que o jogo desenha, que ficava parada cerca de 4 ms por quadro. Medido com um par de passadas por cena: essa espera foi de 4,0 a 4,2 ms para 0, o atraso ficou de 3 a 5 ms menor e a mediana baixou de 0 a 1,6 ms, conforme a cena. Uma das passadas saiu inválida, então a medida está incompleta. Usa cerca de 100 MB a mais de memória de vídeo em 4K. Sem essa geração de quadros, nada muda.
+- **Benchmark:** a faixa mostrada durante a medida agora traz os milissegundos por quadro ao lado do FPS real, uma linha com a imagem (saída, upscaler e resolução interna, geração de quadros) e o relógio de verdade: tempo decorrido e total estimado. O tempo restante não sobe mais nem para enquanto o mundo abre.
+
+**Uma partida de verdade, que não é medida controlada:** em cerca de 4 h 20 de jogo livre nesse PC, com as duas primeiras mudanças ligadas, a mediana foi de 30,2 ms por quadro, e 10% dos trechos de 5 segundos tiveram algum quadro acima de 50 ms. Numa partida da 0.6.25 na tarde do mesmo dia, bem mais curta, foram 31,7 ms e 97%. Os lugares, a duração e parte dos ajustes eram diferentes; serve de indício, não de prova. Nessa partida houve 1 congelamento e o som foi reaberto 4 vezes.
+
+### Problemas conhecidos da 0.6.26
+
+- **Iluminação global em Ultra segue rodando como Alta**, por uma trava nossa: em Ultra apareciam manchas azuis. Sua escolha continua salva, e o F10 avisa.
+- **Reflexos com ruído na chuva:** em piso molhado, os reflexos podem sair em manchas quebradas e pontos soltos. Visto com a Reconstrução de Raios desligada. Causa ainda não encontrada.
+- **Rosto escuro com algumas maquiagens:** no salão, certas maquiagens deixam o rosto e as orelhas escuros e brilhantes, e uma personagem pode aparecer assim. Causa ainda não confirmada.
+- **Som some ao ligar o DualSense no cabo:** pelo cabo, o controle vira uma saída de som do Windows, e o som do jogo pode ir para ela. No Windows, em Configurações > Sistema > Som, não deixe o DualSense como saída padrão.
+- **Voltar do mapa com geração de quadros:** a geração desliga no mapa e, na volta, engasga por um instante. Correção prevista para a próxima versão.
+- Os problemas conhecidos da 0.6.25 continuam: sem ray tracing, ao ar livre, a imagem fica amarelada debaixo de telhados; sombras quadriculadas em algumas cenas; engasgos no som; eco da voz com o DualSense só no controle; voz só em inglês; parte dos textos do F10 em inglês nos outros idiomas.
+
+A 0.6.26 traz tudo o que veio na 0.6.25, listado abaixo.
 
 ### Novidades da 0.6.25
 
@@ -142,11 +159,11 @@ Testado em **um só PC, com NVIDIA RTX, em 4K**. Nada foi testado em placa AMD o
 - **Perfil Xbox 360:** fios e folhas não aparecem mais pontilhados.
 - **Iluminação global em Ultra roda como Alta** por enquanto. Sua escolha continua salva, e o F10 avisa.
 
-### Instalar a 0.6.25
+### Instalar a 0.6.26
 
-Baixe `FAVELA-Setup-0.6.25.exe` e abra com o lançador fechado. Precisa da **sua própria cópia** do jogo, do Windows 11 e do .NET Desktop Runtime 10 x64. O instalador **não traz arquivo do jogo, tabela BCPack nem as DLLs do DLSS e do XeSS**: o lançador baixa essas DLLs das fontes oficiais. O SHA-256 está em `SHA256SUMS.txt`.
+Baixe `FAVELA-Setup-0.6.26.exe` e abra com o lançador fechado. Precisa da **sua própria cópia** do jogo, do Windows 11 e do .NET Desktop Runtime 10 x64. O instalador **não traz arquivo do jogo, tabela BCPack nem as DLLs do DLSS e do XeSS**: o lançador baixa essas DLLs das fontes oficiais. O SHA-256 está em `SHA256SUMS.txt`.
 
-Motor FAVELA-40, commit `783df3deb7b6d63df5da46a447ad73379cc08014`, GPL-3.0: https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor
+Motor FAVELA-42, commit `c3c112ad266a0d3c048040407cd026b852a89112`, GPL-3.0: https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor
 
 ### O que vem desligado
 
@@ -189,7 +206,7 @@ Se preferir fazer à mão: crie a pasta `%LOCALAPPDATA%\FAVELA\bcpack\` e copie 
 
 ### Primeira abertura
 
-Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita. **Quem atualiza para a 0.6.25 passa por parte dessa preparação mais uma vez.**
+Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita. **Quem atualiza da 0.6.21 ou de antes passa por parte dessa preparação mais uma vez.**
 
 Para não esperar na telinha, use **Preparar o jogo agora** na aba Jogar: o lançador prepara os shaders antes, sem abrir o jogo, e você entra pronto. Na telinha, o botão **Uso da CPU** (50% a 100%) deixa o PC mais leve enquanto ela trabalha.
 
@@ -300,7 +317,7 @@ No lançador, o botão **Reportar problema** monta um relato com os dados do seu
 - **Lançador:** distribuído em binário junto do motor; os termos estão em `licenses\` dentro da instalação.
 - **NVIDIA** (Streamline, DLSS, geração de quadros, Reflex) e **AMD** (FidelityFX): componentes oficiais, de licença própria. As DLLs do DLSS são baixadas do repositório oficial da NVIDIA; o FSR da AMD vem no instalador, como a licença da AMD permite.
 - **Manrope** (fonte): SIL OFL 1.1.
-- **Créditos da 0.6.25 (GPL-3.0):** zeldapkmn (reflexos em Ultra), Darner, VIda e VI-Patch de ZiZc3 (efeitos de câmera), VGLALALA (amostradores), aqu1nex e larp-nerr (iluminação em Ultra), larpcity e skuza-oss/vodka; lugares do benchmark: AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Detalhes em [CREDITOS.md](CREDITOS.md).
+- **Créditos da 0.6.26 (GPL-3.0), os mesmos da 0.6.25:** zeldapkmn (reflexos em Ultra), Darner, VIda e VI-Patch de ZiZc3 (efeitos de câmera), VGLALALA (amostradores), aqu1nex e larp-nerr (iluminação em Ultra), larpcity e skuza-oss/vodka; lugares do benchmark: AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Detalhes em [CREDITOS.md](CREDITOS.md).
 
 ## Aviso legal
 
