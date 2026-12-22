@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/lucasmulte/FAVELA/releases/latest"><img alt="Download FAVELA for Windows" src="https://img.shields.io/badge/Download%20for%20Windows-free-107c10?style=for-the-badge"></a>
-  <a href="https://discord.gg/cEvWbuRT9K"><img alt="Join the FAVELA Discord" src="https://img.shields.io/badge/Discord-join-a34115?style=for-the-badge"></a>
+  <a href="https://discord.gg/cEvWbuRT9K"><img alt="Join the FAVELA Discord" src="https://img.shields.io/badge/Discord-join-5865f2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -143,8 +143,8 @@ What goes and what does not, item by item: [common questions](docs/FAQ.md#does-f
 FAVELA is free for everyone and stays that way. If you want to help, it is optional and any amount is welcome. Support helps pay for the AI tools we use to fix bugs, improve performance and release updates. Supporters use the same FAVELA as everyone else.
 
 <p>
-  <a href="https://ko-fi.com/favelaa"><img alt="Support on Ko-fi, from any country" src="https://img.shields.io/badge/Support%20from%20any%20country-Ko--fi-a34115?style=for-the-badge"></a>
-  <a href="https://livepix.gg/playmulte"><img alt="Support with Pix through LivePix, in Brazil" src="https://img.shields.io/badge/Pix%20(Brazil)-LivePix-604052?style=for-the-badge"></a>
+  <a href="https://ko-fi.com/favelaa"><img alt="Support on Ko-fi, from any country" src="https://img.shields.io/badge/Support%20from%20any%20country-Ko--fi-a34115?style=for-the-badge&logo=kofi&logoColor=white"></a>
+  <a href="https://livepix.gg/playmulte"><img alt="Support with Pix through LivePix, in Brazil" src="https://img.shields.io/badge/Pix%20(Brazil)-LivePix-0f766e?style=for-the-badge&logo=pix&logoColor=white"></a>
 </p>
 
 ## Credits and licences
