@@ -264,6 +264,7 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64, prep_ms: f64) {
 }
 
 pub(crate) use sampler::{frame, limit_now};
+pub use sampler::image_now;
 
 mod sampler {
     use std::collections::VecDeque;
@@ -914,6 +915,28 @@ mod sampler {
             self
         }
 
+        /// FAVELA (26/12): the benchmark's strip: the picture and what generates frames, in words
+        /// (the same sources and words as the full view's rows). The picture: the output, then the
+        /// upscaler and the size drawn, or "native"; none while the output is not known. The
+        /// generation: none when it was not asked for.
+        fn strip(&self) -> (Option<String>, Option<String>) {
+            let by = |s: (u32, u32)| format!("{}x{}", s.0, s.1);
+            let image = self.output.map(|output| match (self.upscaler, self.render) {
+                (Some((which, scale)), Some(render)) if scale < 0.999 && render != output => {
+                    format!("{} \u{b7} {} {}", by(output), upscaler_words(which, scale), by(render))
+                }
+                (Some((which, scale)), _) => format!("{} \u{b7} {}", by(output), upscaler_words(which, scale)),
+                (None, _) => format!("{} \u{b7} {}", by(output), text("perf.native")),
+            });
+            let generation = match self.generating {
+                Some((by, n)) if self.dynamic => Some(larp_core::i18n::format("perf.fg_dynamic", &[&n, &by])),
+                Some((by, n)) => Some(format!("{n}x  {by}")),
+                None if self.asked => Some(text("perf.fg_waits").to_owned()),
+                None => None,
+            };
+            (image, generation)
+        }
+
         /// The full view's rows of it.
         fn rows(&self) -> [Row; 4] {
             let generation = match self.generating {
@@ -940,6 +963,11 @@ mod sampler {
                 line_or_dash("Ray Reconstruction", rr.map(str::to_owned), if self.rr == (true, true) { Tone::Value } else { Tone::Dim }),
             ]
         }
+    }
+
+    /// FAVELA (26/12): the picture and the frame generation as the benchmark's strip says them.
+    pub fn image_now() -> (Option<String>, Option<String>) {
+        Session::now().strip()
     }
 
     /// FAVELA (20/12): the full view's title, discreet, in amber, with the engine's version.
@@ -1372,6 +1400,27 @@ mod sampler {
             assert_eq!(said(&none)[1..], ["-", "-", "-"]);
             let half = Session { output: Some((3840, 2160)), ..Session::default() }.rows();
             assert_eq!(half[1].spans[1].text, "- \u{2192} 3840x2160");
+        }
+
+        /// 26/12: the benchmark's strip: native, scaled, and with or without generation.
+        #[test]
+        fn the_benchmark_strip_says_the_picture() {
+            use crate::dlss::{DLSS, OWN};
+            let _idioma = crate::splash::idioma_de_teste();
+            larp_core::i18n::set_language(Some("pt-BR"));
+            let base = Session { output: Some((3840, 2160)), render: Some((2224, 1248)), upscaler: Some((DLSS, 0.58)), ..Session::default() };
+            assert_eq!(base.strip(), (Some("3840x2160 \u{b7} DLSS Equilibrado 2224x1248".into()), None));
+            let native = Session { upscaler: None, render: None, ..base };
+            assert_eq!(native.strip().0.as_deref(), Some("3840x2160 \u{b7} nativa"));
+            assert_eq!(Session { upscaler: Some((DLSS, 1.0)), ..base }.strip().0.as_deref(), Some("3840x2160 \u{b7} DLAA"));
+            assert_eq!(Session { upscaler: Some((OWN, 2.0 / 3.0)), ..base }.strip().0.as_deref(), Some("3840x2160 \u{b7} TAA do jogo 67% 2224x1248"));
+            assert_eq!(Session::default().strip(), (None, None));
+            let fg = Session { asked: true, generating: Some(("DLSS", 2)), ..base };
+            assert_eq!(fg.strip().1.as_deref(), Some("2x  DLSS"));
+            assert_eq!(Session { dynamic: true, generating: Some(("DLSS", 6)), ..fg }.strip().1.as_deref(), Some("dinâmica, 6x  DLSS"));
+            assert_eq!(Session { generating: None, ..fg }.strip().1.as_deref(), Some("ligada, parada agora"));
+            larp_core::i18n::set_language(Some("en"));
+            assert_eq!(native.strip().0.as_deref(), Some("3840x2160 \u{b7} native"));
         }
 
         /// 20/12: the full view's own rows, in both languages, whole within

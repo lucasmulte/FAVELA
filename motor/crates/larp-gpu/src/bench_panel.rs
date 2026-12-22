@@ -70,6 +70,17 @@ pub struct Live {
     /// The process's use of the card's memory, and the card's whole.
     pub video: Option<(u64, u64)>,
     pub fps: Option<f64>,
+    /// Seconds really gone by since the run began (the wall clock, always moving).
+    pub elapsed_s: f64,
+    /// FAVELA (26/12): the picture in words: output, upscaler and render size ([`crate::overlay::perf::image_now`]).
+    pub image: Option<String>,
+    /// Frame generation, in words, if it is on.
+    pub generation: Option<String>,
+}
+
+/// A frame time in milliseconds from the rate it was averaged to (none: no rate yet).
+pub fn frame_ms(fps: f64) -> Option<f64> {
+    (fps.is_finite() && fps > 0.0).then(|| 1000.0 / fps)
 }
 
 /// A scene's line on the last screen: its name and its real rate (none: it does not count).
@@ -425,7 +436,7 @@ impl Drop for Canvas {
     }
 }
 
-const LIVE: (f32, f32) = (1000.0, 168.0);
+const LIVE: (f32, f32) = (1000.0, 192.0);
 
 fn draw_live(live: &Live, output: (u32, u32)) -> Option<Picture> {
     Some(live_canvas(live, fitted(output, LIVE))?.picture())
@@ -462,7 +473,12 @@ fn live_canvas(live: &Live, unit: f32) -> Option<Canvas> {
         let x = b0 + (b1 - b0) * (mark / live.total_s) as f32;
         c.fill(x - 0.75, y0, x + 0.75, y1, GROUND);
     }
-    c.text(&format!("{} / {}", clock(live.measured_s), clock(live.total_s)), 830.0, r, 54.0, 18.0, 600, TEXT, Side::Right);
+    // FAVELA (26/12): the time really gone by and the time it comes to, the left going down.
+    let clocks = match live.left_s {
+        Some(left) => format!("{} / {}", clock(live.elapsed_s), clock(live.elapsed_s + left)),
+        None => clock(live.elapsed_s),
+    };
+    c.text(&clocks, 830.0, r, 54.0, 18.0, 600, TEXT, Side::Right);
     // What is in use.
     let percent = |v: Option<f32>| v.map_or("--".into(), |v| format!("{v:.0}%"));
     let cells = [
@@ -483,6 +499,11 @@ fn live_canvas(live: &Live, unit: f32) -> Option<Canvas> {
         c.round(x, 74.0, x + cell, 134.0, 6.0, (TILE, TILE, x, x + cell));
         c.text(what, x + 12.0, x + cell - 8.0, 88.0, 12.0, 600, DIM, Side::Left);
         c.text(value, x + 12.0, x + cell - 8.0, 109.0, 22.0, 700, TEXT, Side::Left);
+        if i == 0
+            && let Some(ms) = live.fps.and_then(frame_ms)
+        {
+            c.text(&format!("{} ms", number(ms, 1)), x + 78.0, x + cell - 8.0, 111.0, 15.0, 600, SOFT, Side::Right);
+        }
         if let Some(part) = part {
             let (x0, x1) = (x + 12.0, x + cell - 12.0);
             c.round(x0, 126.0, x1, 129.0, 1.5, (TRACK, TRACK, x0, x1));
@@ -498,6 +519,21 @@ fn live_canvas(live: &Live, unit: f32) -> Option<Canvas> {
         let left = clock((left / 5.0).ceil() * 5.0);
         let text = format!("{} {left}{}", said("Faltam cerca de", "About"), said("", " left"));
         c.text(&text, 650.0, r, 151.0, 14.0, 400, SOFT, Side::Right);
+    }
+    // FAVELA (26/12): the picture, and frame generation if it is on.
+    if let Some(image) = &live.image {
+        let label = said("IMAGEM", "IMAGE");
+        let wide = c.measure(label, 12.0, 600);
+        c.text(label, l, l + 90.0, 174.0, 12.0, 600, DIM, Side::Left);
+        let x = l + wide + 10.0;
+        let end = if live.generation.is_some() { 700.0 } else { r };
+        c.text(image, x, end, 174.0, 14.0, 400, SOFT, Side::Left);
+        if let Some(generation) = &live.generation {
+            let tag = said("GERAÇÃO", "GENERATION");
+            let wide = c.measure(tag, 12.0, 600);
+            c.text(tag, 706.0, 706.0 + wide + 4.0, 174.0, 12.0, 600, DIM, Side::Left);
+            c.text(generation, 706.0 + wide + 10.0, r, 174.0, 14.0, 400, SOFT, Side::Left);
+        }
     }
     Some(c)
 }
@@ -605,6 +641,9 @@ mod tests {
             memory: Some(14_900_000_000),
             video: Some((10_600_000_000, 12_500_000_000)),
             fps: Some(27.9),
+            elapsed_s: 612.0,
+            image: Some("3840x2160 \u{b7} DLSS Equilibrado 2224x1248".into()),
+            generation: Some("dinâmica, 2x  DLSS".into()),
         }
     }
 
@@ -725,6 +764,14 @@ mod tests {
         e.set_color(png::ColorType::Rgb);
         e.set_depth(png::BitDepth::Eight);
         e.write_header().unwrap().write_image_data(&out).unwrap();
+    }
+
+    #[test]
+    fn the_frame_time_is_the_rate_turned_over() {
+        assert_eq!(frame_ms(27.9).map(|m| number(m, 1)), Some(number(35.842, 1)));
+        assert_eq!(frame_ms(0.0), None);
+        assert_eq!(frame_ms(f64::NAN), None);
+        assert_eq!(number(frame_ms(60.0).unwrap(), 1), number(16.667, 1));
     }
 
     #[test]

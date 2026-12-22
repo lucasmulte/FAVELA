@@ -127,10 +127,10 @@ pub(crate) fn wanted() -> bool {
 }
 
 /// FAVELA (19/12): whether Streamline's swap chain is to present on a queue
-/// of its own (`LARP_SL_PRESENT_QUEUE=1`).
+/// of its own (`LARP_SL_PRESENT_QUEUE`; on since 21/12, `0` turns it off).
 pub(crate) fn streamline_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_SL_PRESENT_QUEUE"))
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SL_PRESENT_QUEUE").unwrap_or(true))
 }
 
 /// FAVELA (19/12): [`make`] of Streamline's: around `queue`, the native one

@@ -532,6 +532,7 @@
     "perf.upscaler": "Upscaler",
     "perf.picture": "Image",
     "perf.generation": "Generation",
+    "perf.native": "native",
     "perf.compiling": "compiling",
     "perf.compiling_detail": "{0} now, {1} queued",
     "perf.heaps_free": "heaps' free space",

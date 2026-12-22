@@ -1,8 +1,8 @@
 # Código-fonte do motor FAVELA / FAVELA engine source
 
-Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.25** (motor **FAVELA-40**), como exige a GPL-3.0. É a árvore do commit **783df3d** (`783df3deb7b6d63df5da46a447ad73379cc08014`) do ramo de integração do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders do jogo (nem corrigidos nem traduzidos) e sem arquivos de nenhum jogo.
+Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.26** (motor **FAVELA-42**), como exige a GPL-3.0. É a árvore do commit **c3c112a** (`c3c112ad266a0d3c048040407cd026b852a89112`) do ramo de integração do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders do jogo (nem corrigidos nem traduzidos) e sem arquivos de nenhum jogo.
 
-This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.25** (engine **FAVELA-40**), as the GPL-3.0 requires: the tree of commit **783df3d** (`783df3deb7b6d63df5da46a447ad73379cc08014`) of the project's integration branch (tracked files only), **without** `target/`, BCPack tables, any of the game's shaders (corrected or translated) and any game file.
+This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.26** (engine **FAVELA-42**), as the GPL-3.0 requires: the tree of commit **c3c112a** (`c3c112ad266a0d3c048040407cd026b852a89112`) of the project's integration branch (tracked files only), **without** `target/`, BCPack tables, any of the game's shaders (corrected or translated) and any game file.
 
 Diferenças em relação ao commit (só textos, para não publicar caminhos do PC de desenvolvimento): os caminhos de desenvolvimento `D:\…` viraram `X:\favela…` (comentários, documentação e alguns testes), um texto de teste perdeu o nome de uma pasta de pacote do Windows, e os finais de linha estão em LF. O `perfis-qualidade.ini` entra no executável (`include_str!`): no binário, essa linha de comentário ainda traz o caminho original; os valores são os mesmos. Arquivos tocados:
 

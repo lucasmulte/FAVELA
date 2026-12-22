@@ -225,6 +225,10 @@ struct Run {
     phase: &'static str,
     scene_at: usize,
     phase_since: Instant,
+    /// The wall clock's start (FAVELA 20/12): it never stops, whatever the phase.
+    wall_start: Instant,
+    /// The time left as last shown, and when: it only goes down ([`Run::left_s`]).
+    left_shown: std::cell::Cell<Option<(Instant, f64)>>,
     last_status: Instant,
     why: String,
     start_check: Option<([f32; 3], [f32; 3], f32, bool)>,
@@ -286,6 +290,8 @@ impl Run {
             phase: "comecando",
             scene_at: 0,
             phase_since: now,
+            wall_start: now,
+            left_shown: std::cell::Cell::new(None),
             last_status: now.checked_sub(Duration::from_secs(2)).unwrap_or(now),
             why: String::new(),
             start_check: None,
@@ -355,8 +361,15 @@ impl Run {
         before + now.min(r.scenes.get(self.scene_at).map_or(0.0, |s| s.duration_s))
     }
 
-    /// About how much longer, by how long the scenes so far took to settle.
-    fn left_s(&self) -> Option<f64> {
+    /// Seconds really gone by since the run began: wall clock, always moving (the measured time
+    /// stands still while the world opens, scenes settle or the title waits for the window).
+    fn elapsed_s(&self) -> f64 {
+        self.wall_start.elapsed().as_secs_f64()
+    }
+
+    /// The plan's estimate of the time left: what the scenes still to measure ask, plus the
+    /// settling and travel they have taken so far (their mean excess over what they ask).
+    fn left_plan_s(&self) -> Option<f64> {
         let r = self.route.as_ref()?;
         if matches!(self.phase, "comecando" | "esperando_mundo" | "terminando" | "fim") {
             return None;
@@ -367,8 +380,26 @@ impl Run {
         let settles = |s: &Scene| s.settle_s + over;
         let here = self.phase_since.elapsed().as_secs_f64();
         let this = r.scenes.get(self.scene_at)?;
-        let now = if self.phase == "medindo" { (this.duration_s - here).max(0.0) } else { (settles(this) - here).max(3.0) + this.duration_s };
+        let now = if self.phase == "medindo" { (this.duration_s - here).max(0.0) } else { (settles(this) - here).max(0.0) + this.duration_s };
         Some(now + r.scenes.iter().skip(self.scene_at + 1).map(|s| s.duration_s + settles(s)).sum::<f64>())
+    }
+
+    /// About how much longer. FAVELA (20/12): it only goes down, a second a second, whatever the
+    /// plan's figure does (a long settling or a stall used to push it up or hold it); it does not
+    /// go under what the scenes still to measure ask for.
+    fn left_s(&self) -> Option<f64> {
+        let plan = self.left_plan_s()?;
+        let r = self.route.as_ref()?;
+        let now = Instant::now();
+        let floor: f64 = r.scenes.iter().skip(self.scene_at).map(|s| s.duration_s).sum::<f64>()
+            - if self.phase == "medindo" { self.phase_since.elapsed().as_secs_f64().min(r.scenes.get(self.scene_at).map_or(0.0, |s| s.duration_s)) } else { 0.0 };
+        let shown = match self.left_shown.get() {
+            Some((at, v)) => plan.min((v - now.duration_since(at).as_secs_f64()).max(0.0)),
+            None => plan,
+        }
+        .max(floor.max(0.0));
+        self.left_shown.set(Some((now, shown)));
+        Some(shown)
     }
 
     /// The panel as it stands (the player's benchmark).
@@ -388,6 +419,7 @@ impl Run {
         let scene = route.and_then(|r| r.scenes.get(self.scene_at));
         let bytes = |mb: f64| (mb * 1_048_576.0) as u64;
         let card = if self.facts.card_memory > 0 { self.facts.card_memory } else { rec::facts().card_memory };
+        let (image, generation) = larp_gpu::overlay::perf::image_now();
         panel::show_live(&panel::Live {
             step,
             name: scene.map_or(String::new(), |s| panel::said(&s.name, &s.name_en).to_owned()),
@@ -406,6 +438,9 @@ impl Run {
                     .collect()
             }),
             left_s: self.left_s(),
+            elapsed_s: self.elapsed_s(),
+            image,
+            generation,
             cpu: self.reading.cpu_pct.map(|v| v as f32),
             card: self.reading.card_pct.map(|v| v as f32),
             memory: self.reading.ram_mb.map(bytes),
@@ -2088,6 +2123,17 @@ mod tests {
         assert!((run.measured_s() - 45.0).abs() < 0.5);
         run.phase_since = Instant::now().checked_sub(Duration::from_secs(50)).unwrap();
         assert_eq!(run.measured_s(), 60.0, "never past the scene");
+        // The time left never goes up, and the wall clock moves on while nothing is measured.
+        run.phase = "assentando";
+        run.phase_since = Instant::now();
+        run.left_shown.set(None);
+        let first = run.left_s().unwrap();
+        run.phase_since = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let again = run.left_s().unwrap();
+        assert!(again <= first, "{again} {first}");
+        assert!(run.left_s().unwrap() >= run.route.as_ref().unwrap().scenes[2..].iter().map(|s| s.duration_s).sum::<f64>() - 1.0);
+        run.wall_start = Instant::now().checked_sub(Duration::from_secs(90)).unwrap();
+        assert!((run.elapsed_s() - 90.0).abs() < 0.5);
         run.phase = "fim";
         assert_eq!(run.measured_s(), 40.0, "cancelled: what was measured");
         assert_eq!(run.left_s(), None);

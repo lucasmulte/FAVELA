@@ -739,6 +739,8 @@ struct SharedRegion {
     start: u64,
     end: u64,
     at: Option<std::time::Instant>,
+    /// When a thread last took it ([`shared_find`]) or asked for it.
+    used: Option<std::time::Instant>,
 }
 
 /// With `LARP_CLZERO_SHARED_REGIONS=1`: the writable regions any thread
@@ -751,6 +753,7 @@ static SHARED: std::sync::Mutex<([SharedRegion; SHARED_SLOTS], usize)> = std::sy
         start: 0,
         end: 0,
         at: None,
+        used: None,
     }; SHARED_SLOTS],
     0,
 ));
@@ -779,11 +782,14 @@ fn shared_regions_on() -> bool {
 /// [`SHARED_LIFE`] ago.
 #[cfg(windows)]
 fn shared_find(at: u64) -> Option<(u64, u64)> {
-    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
-    shared.0.iter().find_map(|r| {
+    shared.0.iter_mut().find_map(|r| {
         let fresh = r.at.is_some_and(|t| now.saturating_duration_since(t) < SHARED_LIFE);
-        (fresh && r.start <= at && at < r.end).then_some((r.start, r.end))
+        (fresh && r.start <= at && at < r.end).then(|| {
+            r.used = Some(now);
+            (r.start, r.end)
+        })
     })
 }
 
@@ -802,9 +808,96 @@ fn shared_put(start: u64, end: u64) {
             start,
             end,
             at: Some(now),
+            used: Some(now),
         };
     }
     *next = (i + 1) % SHARED_SLOTS;
+}
+
+/// With `LARP_CLZERO_REFRESH=1`: the age at which a region of [`SHARED`]
+/// still in use is asked about again by a thread of ours. Under
+/// [`SHARED_LIFE`] by more than a turn of that thread and one long answer,
+/// so that a title's thread finds it fresh and does not ask itself.
+#[cfg(windows)]
+const REFRESH_AGE: std::time::Duration = std::time::Duration::from_millis(400);
+/// The refreshing thread's turn.
+#[cfg(windows)]
+const REFRESH_TURN: std::time::Duration = std::time::Duration::from_millis(100);
+/// A region no thread took for this long is left to expire.
+#[cfg(windows)]
+const REFRESH_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Regions asked about again off the title's threads, and the time it took
+/// in microseconds (diagnostics; not in [`QUERIES`] nor [`QUERY_US`]).
+#[cfg(windows)]
+static REFRESHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static REFRESH_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a region named at `at` and last taken at `used` is due for a
+/// refresh at `now`: old enough, not expired, and still in use.
+#[cfg(windows)]
+fn refresh_due(now: std::time::Instant, at: Option<std::time::Instant>, used: Option<std::time::Instant>) -> bool {
+    let age = |t: std::time::Instant| now.saturating_duration_since(t);
+    at.is_some_and(|t| age(t) >= REFRESH_AGE && age(t) < SHARED_LIFE) && used.is_some_and(|t| age(t) < REFRESH_IDLE)
+}
+
+/// Puts what Windows answered about the region that started at `start`, asked
+/// at `asked`, in its slot of `slots`: its new end, or nothing if it may no
+/// longer be written or starts elsewhere. The answer's age counts from before
+/// the question, so a region is never trusted longer than [`SHARED_LIFE`].
+#[cfg(windows)]
+fn refreshed(slots: &mut [SharedRegion], start: u64, asked: std::time::Instant, answer: Option<(u64, u64)>) {
+    for slot in slots.iter_mut().filter(|r| r.start == start && r.at.is_some_and(|t| t < asked)) {
+        match answer {
+            Some((s, end)) if s == start => {
+                slot.end = end;
+                slot.at = Some(asked);
+            }
+            _ => slot.at = None,
+        }
+    }
+}
+
+/// Whether `LARP_CLZERO_REFRESH` says no: `0` or `off`; on otherwise (21/12).
+#[cfg(windows)]
+fn refresh_off(said: Option<&str>) -> bool {
+    said.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// Unless `LARP_CLZERO_REFRESH=0` (on by default) and with the regions shared
+/// ([`shared_regions_on`]), a thread of ours asks Windows again about the
+/// shared regions in use before they expire: the question walks a large
+/// region's pages (~12 ms), and a title's thread that asks it stands there
+/// meanwhile, the render thread's own lists included.
+#[cfg(windows)]
+fn start_refresher() {
+    if refresh_off(std::env::var("LARP_CLZERO_REFRESH").ok().as_deref()) || !shared_regions_on() || host_has_clzero() {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("clzero-refresh".into()).spawn(|| loop {
+            std::thread::sleep(REFRESH_TURN);
+            let now = std::time::Instant::now();
+            let due: [Option<u64>; SHARED_SLOTS] = {
+                let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                std::array::from_fn(|i| shared.0.get(i).filter(|r| refresh_due(now, r.at, r.used)).map(|r| r.start))
+            };
+            for start in due.into_iter().flatten() {
+                let asked = std::time::Instant::now();
+                // The lock is not held while Windows walks the pages.
+                let answer = ask(start).and_then(|info| writable_region(&info));
+                REFRESHED.fetch_add(1, Relaxed);
+                REFRESH_US.fetch_add(asked.elapsed().as_micros() as u64, Relaxed);
+                let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                refreshed(&mut shared.0, start, asked, answer);
+            }
+        });
+        tracing::info!(
+            started = spawned.is_ok(),
+            "console instructions: the shared writable regions are asked about again off the title's threads (LARP_CLZERO_REFRESH)"
+        );
+    });
 }
 /// Bytes the zeroing loops zeroed (diagnostics).
 #[cfg(windows)]
@@ -1247,13 +1340,33 @@ fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
 fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     QUERIES.fetch_add(1, Relaxed);
     let asked = std::time::Instant::now();
+    let info = ask(at);
+    QUERY_US.fetch_add(asked.elapsed().as_micros() as u64, Relaxed);
+    info
+}
+
+/// [`query`] without its counters.
+#[cfg(windows)]
+fn ask(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     // SAFETY: the structure is plain data, which VirtualQuery fills.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
     // SAFETY: asks about an address, any address, into a local.
     let answered = unsafe { VirtualQuery(at as *const _, &mut info, size) } != 0;
-    QUERY_US.fetch_add(asked.elapsed().as_micros() as u64, Relaxed);
     answered.then_some(info)
+}
+
+/// The start and end of the region `info` describes if it may be written:
+/// committed, read-write or execute-read-write (a caching modifier aside; a
+/// guard page is not).
+#[cfg(windows)]
+fn writable_region(info: &MEMORY_BASIC_INFORMATION) -> Option<(u64, u64)> {
+    let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE) {
+        return None;
+    }
+    let start = info.BaseAddress as u64;
+    Some((start, start.saturating_add(info.RegionSize as u64)))
 }
 
 /// The end of the writable region that holds `at`, or None if `at` may not
@@ -1280,12 +1393,7 @@ fn writable_end(at: u64) -> Option<u64> {
         }
         None => {
             let info = query(at)?;
-            let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
-            if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE) {
-                return None;
-            }
-            let start = info.BaseAddress as u64;
-            let end = start.saturating_add(info.RegionSize as u64);
+            let (start, end) = writable_region(&info)?;
             if shared {
                 shared_put(start, end);
             }
@@ -2028,6 +2136,8 @@ fn start_stats_reporter() {
                         memory_queries_per_s = format_args!("{:.0}", rate(queries, last.2)),
                         memory_query_ms_per_s = format_args!("{:.1}", rate(QUERY_US.load(Relaxed), last_query.0) / 1e3),
                         shared_region_hits_per_s = format_args!("{:.0}", rate(SHARED_HITS.load(Relaxed), last_query.1)),
+                        refreshed = REFRESHED.load(Relaxed),
+                        refreshed_ms = REFRESH_US.load(Relaxed) / 1000,
                         veh_zeroed_mib = ZEROED.load(Relaxed) >> 20,
                         "clzero stats"
                     );
@@ -2102,6 +2212,7 @@ unsafe fn emit_thunks(block: *mut u8, slots: ThunkSlots, stats: bool) -> anyhow:
 #[cfg(windows)]
 pub(crate) unsafe fn patch_clzero_loops(base: usize, info: &larp_pe::ImageInfo) -> usize {
     shared_regions_on();
+    start_refresher();
     start_stats_reporter();
     if !env_on("LARP_PATCH_CLZERO") {
         return 0;
@@ -2201,6 +2312,64 @@ pub(crate) unsafe fn patch_clzero_loops(base: usize, info: &larp_pe::ImageInfo) 
         "clzero patch: zeroing loops call native thunks"
     );
     patched as usize
+}
+
+#[cfg(all(test, windows))]
+mod refresh_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{REFRESH_AGE, REFRESH_IDLE, SHARED_LIFE, SharedRegion, refresh_due, refreshed};
+
+    fn region(start: u64, end: u64, at: Instant) -> SharedRegion {
+        SharedRegion {
+            start,
+            end,
+            at: Some(at),
+            used: Some(at),
+        }
+    }
+
+    #[test]
+    fn due_only_while_old_enough_unexpired_and_in_use() {
+        let t = Instant::now();
+        assert!(!refresh_due(t, Some(t), Some(t)));
+        assert!(refresh_due(t + REFRESH_AGE, Some(t), Some(t)));
+        assert!(!refresh_due(t + SHARED_LIFE, Some(t), Some(t)));
+        let late = t + REFRESH_IDLE;
+        assert!(!refresh_due(late + REFRESH_AGE, Some(late), Some(t)));
+        assert!(!refresh_due(t, None, Some(t)));
+    }
+
+    #[test]
+    fn an_answer_takes_the_age_of_its_question() {
+        let t = Instant::now();
+        let asked = t + Duration::from_millis(400);
+        let mut slots = [region(0x1000, 0x9000, t), region(0x10000, 0x20000, t)];
+        refreshed(&mut slots, 0x1000, asked, Some((0x1000, 0x5000)));
+        assert_eq!((slots[0].end, slots[0].at), (0x5000, Some(asked)));
+        assert_eq!((slots[1].end, slots[1].at), (0x20000, Some(t)));
+    }
+
+    #[test]
+    fn a_region_gone_or_moved_is_forgotten() {
+        let t = Instant::now();
+        let asked = t + Duration::from_millis(400);
+        let mut slots = [region(0x1000, 0x9000, t)];
+        refreshed(&mut slots, 0x1000, asked, None);
+        assert_eq!(slots[0].at, None);
+        let mut slots = [region(0x1000, 0x9000, t)];
+        refreshed(&mut slots, 0x1000, asked, Some((0x0, 0x9000)));
+        assert_eq!(slots[0].at, None);
+    }
+
+    #[test]
+    fn a_newer_answer_of_a_title_thread_stays() {
+        let t = Instant::now();
+        let newer = t + Duration::from_millis(10);
+        let mut slots = [region(0x1000, 0x9000, newer)];
+        refreshed(&mut slots, 0x1000, t, None);
+        assert_eq!(slots[0].at, Some(newer));
+    }
 }
 
 #[cfg(test)]
@@ -3019,6 +3188,14 @@ mod wait_patch_tests {
     /// A span's bytes as the value [`splice`] takes.
     fn value(bytes: [u8; 16]) -> u128 {
         u128::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn the_refresh_is_on_unless_told_off() {
+        assert!(!super::refresh_off(None));
+        assert!(!super::refresh_off(Some("1")));
+        assert!(super::refresh_off(Some("0 ")));
+        assert!(super::refresh_off(Some("OFF")));
     }
 
     #[test]

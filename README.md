@@ -93,7 +93,7 @@ O caminho de NVIDIA foi testado no computador de referência do projeto. **AMD r
 
 **Atualizações:** quando sai uma versão nova, o lançador avisa e atualiza com **um clique**.
 
-**Versão 0.6.26:** lançador 0.6.26 com o motor <!--motor-0.6.26-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)). Veja também as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.26).
+**Versão 0.6.26:** lançador 0.6.26 com o motor <!--motor-0.6.26-->**FAVELA-42** (commit [`c3c112a`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)). Veja também as [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.26).
 
 Quem está na 0.6.25 ou na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 

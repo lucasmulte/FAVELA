@@ -19,7 +19,7 @@ O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md`
 
 ## Portes da 0.6.19 à 0.6.26 / Ports from 0.6.19 to 0.6.26
 
-Motor da 0.6.26 / engine of 0.6.26: <!--motor-0.6.26-->**motor a definir**<!--/motor--> (nenhum porte novo; as três mudanças são código nosso / no new port; the three changes are our own code). Motor da 0.6.25 / engine of 0.6.25: **FAVELA-40** (commit [`783df3d`](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). Tudo GPL-3.0 ou GPL-3.0-or-later, salvo onde diz outra licença. "Ideia" quer dizer que o código é nosso. / All GPL-3.0 or GPL-3.0-or-later unless another licence is named. "Idea" means the code is ours.
+Motor da 0.6.26 / engine of 0.6.26: <!--motor-0.6.26-->**FAVELA-42** (commit [`c3c112a`](motor/LEIA-ME-FAVELA.md))<!--/motor--> (nenhum porte novo; as três mudanças são código nosso / no new port; the three changes are our own code). Motor da 0.6.25 / engine of 0.6.25: **FAVELA-40** (commit [`783df3d`](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). Tudo GPL-3.0 ou GPL-3.0-or-later, salvo onde diz outra licença. "Ideia" quer dizer que o código é nosso. / All GPL-3.0 or GPL-3.0-or-later unless another licence is named. "Idea" means the code is ours.
 
 | Área / Area | Origem / Source |
 |---|---|
