@@ -31,7 +31,7 @@ Quem está na 0.6.25 ou na 0.6.21 atualiza com um clique no lançador. Saves, aj
 - **Rosto escuro com algumas maquiagens:** no salão, certas maquiagens deixam o rosto e as orelhas escuros e brilhantes, e uma personagem pode aparecer assim. Causa ainda não confirmada.
 - **Som some ao ligar o DualSense no cabo:** pelo cabo, o controle vira uma saída de som do Windows, e o som do jogo pode ir para ela. No Windows, em Configurações > Sistema > Som, não deixe o DualSense como saída padrão.
 - **Voltar do mapa com geração de quadros:** a geração desliga no mapa e, na volta, engasga por um instante. Correção prevista para a próxima versão.
-- Os problemas conhecidos da 0.6.25 continuam: sem ray tracing, ao ar livre, a imagem fica amarelada debaixo de telhados; sombras quadriculadas em algumas cenas; engasgos no som; eco da voz com o DualSense só no controle; voz só em inglês; parte dos textos do F10 em inglês nos outros idiomas.
+- Os problemas conhecidos da 0.6.25 continuam: sem ray tracing, ao ar livre, a imagem fica amarelada debaixo de telhados; desligar o ray tracing pode não baixar o tempo de quadro nos perfis Series S e Xbox 360; sombras quadriculadas em algumas cenas; engasgos no som; eco da voz com o DualSense só no controle; voz só em inglês; parte dos textos do F10 em inglês nos outros idiomas.
 
 ### Instalar
 
@@ -60,7 +60,7 @@ This is 0.6.25 with three changes in the engine; the launcher is the same. Teste
 - **Dark face with some make-up:** in the salon, some make-up leaves the face and ears dark and shiny, and a character can show up like that. Cause not confirmed yet.
 - **Sound goes away when the DualSense is plugged in by cable:** over the cable the controller becomes a Windows sound output, and the game's sound can go to it. In Windows, under Settings > System > Sound, do not leave the DualSense as the default output.
 - **Coming back from the map with frame generation:** generation turns off on the map and hitches for a moment on the way back. A fix is planned for the next version.
-- The known issues of 0.6.25 remain: without ray tracing, outdoors, a yellowish picture under roofs; blocky shadows in some scenes; sound stutters; an echo of the voice with the DualSense as controller only; English voices only; some F10 texts in English in the other languages.
+- The known issues of 0.6.25 remain: without ray tracing, outdoors, a yellowish picture under roofs; turning ray tracing off may not lower the frame time in the Series S and Xbox 360 profiles; blocky shadows in some scenes; sound stutters; an echo of the voice with the DualSense as controller only; English voices only; some F10 texts in English in the other languages.
 
 ## 0.6.25
 Lançador 0.6.25 + motor **FAVELA-40** (commit [`783df3d`](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)), GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). As versões 0.6.22 a 0.6.24 foram só testes internos e não saíram.

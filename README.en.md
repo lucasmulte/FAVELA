@@ -80,7 +80,7 @@ This is 0.6.25 with three changes in the engine; the launcher is the same. Teste
 - **Dark face with some make-up:** in the salon, some make-up leaves the face and ears dark and shiny, and a character can show up like that. Cause not confirmed yet.
 - **Sound goes away when the DualSense is plugged in by cable:** over the cable the controller becomes a Windows sound output, and the game's sound can go to it. In Windows, under Settings > System > Sound, do not leave the DualSense as the default output.
 - **Coming back from the map with frame generation:** generation turns off on the map and hitches for a moment on the way back. A fix is planned for the next version.
-- The known issues of 0.6.25 remain: without ray tracing, outdoors, a yellowish picture under roofs; blocky shadows in some scenes; sound stutters; an echo of the voice with the DualSense as controller only; English voices only; some F10 texts in English in the other languages.
+- The known issues of 0.6.25 remain: without ray tracing, outdoors, a yellowish picture under roofs; turning ray tracing off may not lower the frame time in the Series S and Xbox 360 profiles; blocky shadows in some scenes; sound stutters; an echo of the voice with the DualSense as controller only; English voices only; some F10 texts in English in the other languages.
 
 0.6.26 has everything that came with 0.6.25, listed below.
 
