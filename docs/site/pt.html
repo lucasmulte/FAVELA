@@ -8,7 +8,7 @@
 <link rel="alternate" hreflang="en" href="https://lucasmulte.github.io/FAVELA/"><link rel="alternate" hreflang="pt-BR" href="https://lucasmulte.github.io/FAVELA/pt.html"><link rel="alternate" hreflang="x-default" href="https://lucasmulte.github.io/FAVELA/">
 <link rel="alternate" type="text/markdown" title="llms.txt" href="https://lucasmulte.github.io/FAVELA/llms.txt">
 <meta name="robots" content="index, follow">
-<meta name="theme-color" content="#0d0e12">
+<meta name="theme-color" content="#211322">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="FAVELA">
 <meta property="og:title" content="FAVELA: camada de compatibilidade de Xbox Series X + lançador para PC com Windows">
@@ -17,14 +17,14 @@
 <meta property="og:image" content="https://lucasmulte.github.io/FAVELA/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="Logotipo FAVELA sobre a arte do lançador, com duas pessoas numa favela do Rio de Janeiro ao entardecer, e o texto: Windows 11 / Launcher + Engine">
+<meta property="og:image:alt" content="O nome FAVELA e, à direita, um morro do Rio de Janeiro ao entardecer">
 <meta property="og:locale" content="pt_BR">
 <meta property="og:locale:alternate" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="FAVELA: camada de compatibilidade de Xbox Series X + lançador para PC com Windows">
 <meta name="twitter:description" content="Grátis; motor de código aberto (GPL-3.0). Traga o seu jogo; nenhum arquivo do jogo. Não oficial.">
 <meta name="twitter:image" content="https://lucasmulte.github.io/FAVELA/social-preview.png">
-<meta name="twitter:image:alt" content="Logotipo FAVELA sobre a arte do lançador, com duas pessoas numa favela do Rio de Janeiro ao entardecer, e o texto: Windows 11 / Launcher + Engine">
+<meta name="twitter:image:alt" content="O nome FAVELA e, à direita, um morro do Rio de Janeiro ao entardecer">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -37,16 +37,16 @@
       "url": "https://lucasmulte.github.io/FAVELA/pt.html",
       "image": "https://lucasmulte.github.io/FAVELA/social-preview.png",
       "screenshot": [
-        "https://lucasmulte.github.io/FAVELA/img/inicio.webp",
-        "https://lucasmulte.github.io/FAVELA/img/jogar.webp",
-        "https://lucasmulte.github.io/FAVELA/img/saves.webp"
+        "https://lucasmulte.github.io/FAVELA/img/inicio-pt.webp",
+        "https://lucasmulte.github.io/FAVELA/img/jogar-pt.webp",
+        "https://lucasmulte.github.io/FAVELA/img/saves-pt.webp"
       ],
       "applicationCategory": "GameApplication",
       "applicationSubCategory": "Camada de compatibilidade / emulador",
       "operatingSystem": "Windows 11 (64 bits)",
       "softwareVersion": "0.6.26",
       "softwareRequirements": "Placa de vídeo DirectX 12 (NVIDIA RTX recomendada; suporte a AMD Radeon em testes), .NET 10 Desktop Runtime, a sua própria cópia do jogo e a sua tabela BCPack",
-      "memoryRequirements": "64 GB de RAM recomendados",
+      "memoryRequirements": "Testado só com 64 GB de RAM; mínimo não medido",
       "storageRequirements": "Cerca de 10 GB para o cache gráfico, além do jogo",
       "downloadUrl": "https://github.com/lucasmulte/FAVELA/releases/latest",
       "releaseNotes": "https://github.com/lucasmulte/FAVELA/blob/main/CHANGELOG.md",
@@ -89,7 +89,7 @@
 </script>
 <link rel="icon" href="img/icone.png"><link rel="stylesheet" href="style.css">
 </head><body>
-<header id="top"><nav class="wrap"><a class="logo" href="#top"><img width="35" height="35" src="img/icone.png" alt="">FAVELA</a><a class="wide" href="#launcher">Lançador</a><a class="wide" href="#requirements">Requisitos</a><a class="wide" href="#faq">FAQ</a><a href="https://github.com/lucasmulte/FAVELA">GitHub ↗</a><a class="lang" href="./" lang="en" hreflang="en" aria-label="English">EN</a></nav></header>
+<header id="top"><nav class="wrap"><a class="logo" href="#top"><img width="35" height="35" src="img/icone.png" alt="">FAVELA</a><a class="wide" href="#requirements">Requisitos</a><a class="wide" href="#launcher">Lançador</a><a class="wide" href="#faq">FAQ</a><a href="https://github.com/lucasmulte/FAVELA">GitHub ↗</a><a class="chat" href="https://discord.gg/cEvWbuRT9K">Discord ↗</a><a class="lang" href="./" lang="en" hreflang="en" aria-label="English">EN</a></nav></header>
 <main><div class="hero"><div class="wrap">
 <div class="tag">Lançador + motor / Windows 11</div>
 <h1>FAVELA</h1><p>Configure os gráficos, organize seus saves e abra sua cópia do jogo de Xbox Series X no PC.</p>
@@ -98,18 +98,18 @@
 <div class="wrap">
 <section class="split"><div><div class="tag">01 / FAVELA</div><h2>Como funciona</h2></div>
 <div><p>O FAVELA é um projeto da comunidade para um único título de Xbox Series X da família de projetos larp. O motor traduz os comandos do console para Windows e DirectX 12 enquanto você joga.</p>
-<p>No lançador, selecione a pasta do jogo e sua tabela BCPack. Escolha um perfil gráfico e clique em Jogar. Na primeira abertura, o lançador prepara os shaders.</p></div></section>
-<section id="launcher"><div class="tag">02 / Lançador</div><h2>Por dentro do lançador</h2>
-<div class="gallery"><figure><a href="img/inicio.webp"><img src="img/inicio.webp" width="1350" height="709" loading="lazy" alt="Tela inicial do lançador"><figcaption>Início<span aria-hidden="true">↗</span></figcaption></a></figure>
-<figure><a href="img/jogar.webp"><img src="img/jogar.webp" width="1350" height="781" loading="lazy" alt="Opções gráficas do lançador"><figcaption>Opções gráficas<span aria-hidden="true">↗</span></figcaption></a></figure>
-<figure><a href="img/saves.webp"><img src="img/saves.webp" width="1350" height="884" loading="lazy" alt="Página de saves do lançador"><figcaption>Seus saves<span aria-hidden="true">↗</span></figcaption></a></figure></div></section>
-<section id="requirements" class="split"><div><div class="tag">03 / PC</div><h2>Requisitos</h2><p>A disponibilidade de ray tracing, DLSS e FSR depende da placa e do driver.</p></div>
+<p>No lançador, escolha a pasta do seu jogo e um perfil gráfico, e clique em Jogar. Na primeira abertura ele prepara os shaders.</p></div></section>
+<section id="requirements" class="split"><div><div class="tag">02 / PC</div><h2>Requisitos</h2><p>A disponibilidade de ray tracing, DLSS e FSR depende da placa e do driver.</p><p><!--fps-curta-->Cerca de 29 fps do jogo em 4K com ray tracing, DLSS Equilibrado, numa cena pesada, sem geração de quadros. Medido num notebook com RTX 5090, na versão 0.6.26.<!--/fps-curta--></p></div>
 <dl><div><dt>Sistema</dt><dd>Windows 11 x64 · .NET 10 Desktop Runtime</dd></div>
-<div><dt>GPU</dt><dd>DirectX 12. NVIDIA RTX recomendada. Suporte a AMD Radeon em testes.</dd></div>
-<div><dt>RAM</dt><dd>64 GB recomendados</dd></div>
+<div><dt>GPU</dt><dd>DirectX 12. NVIDIA RTX recomendada. AMD Radeon e Intel Arc estão incluídas, mas não foram testadas por nós.</dd></div>
+<div><dt>RAM</dt><dd>Testado só com 64 GB. O mínimo ainda não foi medido.</dd></div>
 <div><dt>Espaço</dt><dd>Cerca de 10 GB para o cache gráfico, além do jogo.</dd></div>
-<div><dt>Arquivos</dt><dd>Sua cópia do jogo obtida legalmente e sua própria tabela BCPack. Ambas ficam fora do instalador.</dd></div>
+<div><dt>Arquivos</dt><dd>Sua cópia do jogo, obtida legalmente. A tabela BCPack também não vem no instalador: o lançador a baixa e confere.</dd></div>
 <div><dt>Controles</dt><dd>DualSense, controle Xbox ou teclado e mouse.</dd></div></dl></section>
+<section id="launcher"><div class="tag">03 / Lançador</div><h2>Por dentro do lançador</h2>
+<div class="gallery"><figure><a href="img/inicio-pt.webp"><img src="img/inicio-pt.webp" width="1600" height="839" loading="lazy" alt="Tela inicial do lançador, com o save atual e os ajustes de imagem"><figcaption>Início<span aria-hidden="true">↗</span></figcaption></a></figure>
+<figure><a href="img/jogar-pt.webp"><img src="img/jogar-pt.webp" width="1600" height="839" loading="lazy" alt="Opções de imagem do lançador"><figcaption>Opções gráficas<span aria-hidden="true">↗</span></figcaption></a></figure>
+<figure><a href="img/saves-pt.webp"><img src="img/saves-pt.webp" width="1600" height="839" loading="lazy" alt="Página de saves do lançador"><figcaption>Seus saves<span aria-hidden="true">↗</span></figcaption></a></figure></div></section>
 <section id="faq" class="split"><div><div class="tag">04 / Ajuda</div><h2>Perguntas comuns</h2><a href="https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md">Ver todas as perguntas ↗</a></div>
 <div><details><summary>O jogo vem junto?</summary><p>Não. O FAVELA não fornece arquivos do jogo.</p></details>
 <details><summary>Posso usar outros jogos de Xbox?</summary><p>Não. O motor foi desenvolvido para um único título.</p></details>
@@ -117,5 +117,8 @@
 <details><summary>Funciona em placa AMD?</summary><p>O FSR 4 (RX 9000), o FSR 3.1 e o Anti-Lag 2 já vêm para placas AMD Radeon com DirectX 12, mas o suporte a AMD ainda está em testes porque o PC de referência usa NVIDIA RTX. DLSS, a geração de quadros da NVIDIA e o Reflex são só NVIDIA.</p></details>
 <details><summary>Por que algumas texturas ficam pretas?</summary><p>Falta a tabela BCPack. O instalador não a inclui; o lançador a baixa da página de versões do projeto e a confere. Sem internet, escolha o seu próprio arquivo no lançador.</p></details>
 <details><summary>Como relato um problema?</summary><p>Use “Reportar problema” no lançador e revise os dados antes de enviar. Outra opção é o <a href="https://github.com/lucasmulte/FAVELA/issues">GitHub Issues</a>.</p></details></div></section>
+<section id="support" class="split"><div><div class="tag">Apoio opcional</div><h2>Apoie o projeto</h2></div>
+<div><p>O FAVELA é grátis para todos e continua assim. Se quiser ajudar, é opcional e vale qualquer valor. O apoio ajuda a pagar as ferramentas de IA que usamos para corrigir erros, melhorar o desempenho e lançar atualizações. Quem apoia usa o mesmo FAVELA que todo mundo.</p>
+<div class="actions"><a class="cta warm" href="https://livepix.gg/playmulte">Pix, pelo LivePix ↗</a><a class="cta plain" href="https://ko-fi.com/favelaa">Ko-fi, de qualquer país ↗</a></div></div></section>
 <section class="split"><div><div class="tag">05 / Comunidade</div><h2>Créditos e aviso legal</h2></div><div><p>O motor em Rust deriva dos projetos livres da família larp. O lançador é gratuito e distribuído em binário.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Créditos ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Motor GPL-3.0-or-later ↗</a></p><p>Projeto não oficial, sem vínculo com fabricantes de console, estúdios ou publicadoras. As marcas pertencem aos respectivos titulares.</p></div></section>
-</div></main><footer><div class="wrap"><p>FAVELA · Esta página não usa cookies nem rastreadores.</p><a href="#top">Voltar ao topo ↑</a></div></footer></body></html>
+</div></main><footer><div class="wrap"><p>FAVELA · Esta página não usa cookies nem rastreadores.</p><div class="links"><a href="https://discord.gg/cEvWbuRT9K">Dúvidas? Entre no Discord ↗</a><a href="#top">Voltar ao topo ↑</a></div></div></footer></body></html>

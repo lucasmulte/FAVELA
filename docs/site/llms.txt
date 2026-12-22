@@ -7,9 +7,9 @@ Key facts:
 - Engine (`favela-motor.exe`): Rust, translates console graphics and system calls to Windows and DirectX 12 at run time (shader translation to DXIL, ray tracing through DXR on the GPU's RT hardware). Built from community free-software projects of the "larp" family; credits in CREDITOS.md.
 - Launcher (`FAVELA.exe`): C#/WPF; finds the game, checks the PC, prepares shaders, manages saves, photos, mods and achievements, one-click self-update.
 - Graphics: NVIDIA RTX recommended (DLSS, DLSS frame generation, Reflex); AMD Radeon (FSR 4 on RX 9000, FSR 3.1, Anti-Lag 2) and Intel XeSS are included but not tested by the project on real AMD or Intel cards.
-- Requirements: Windows 11 64-bit, DirectX 12 GPU, .NET 10 Desktop Runtime, 64 GB RAM recommended, about 10 GB disk, the user's own game copy, and a BCPack table (not in the installer; the launcher downloads it from the project's releases page and checks it, or the user picks a file).
+- Requirements: Windows 11 64-bit, DirectX 12 GPU, .NET 10 Desktop Runtime, tested only with 64 GB of RAM (minimum not measured), about 10 GB disk, the user's own game copy, and a BCPack table (not in the installer; the launcher downloads it from the project's releases page and checks it, or the user picks a file).
 - Current version: 0.6.26 (see the changelog for what was tested on which hardware).
-- Performance reported by the project on its own test PC (RTX 5090 Laptop, 4K, DLSS): about 30 fps of game frames without ray tracing, about 25 fps with ray tracing, 60 fps or more on screen with frame generation. Not a benchmark of other PCs.
+- Performance measured by the project on its own test PC: <!--fps-curta-->About 29 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on a laptop with an RTX 5090, in version 0.6.26.<!--/fps-curta--> Not a benchmark of other PCs.
 
 ## Site
 
@@ -26,6 +26,7 @@ Key facts:
 - [README (Português)](https://github.com/lucasmulte/FAVELA/blob/main/README.md): página principal em português
 - [FAQ (English)](https://github.com/lucasmulte/FAVELA/blob/main/docs/FAQ.md): first start, BCPack table, AMD, crashes, reporting problems
 - [Perguntas comuns (Português)](https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md)
+- [Install guide](https://github.com/lucasmulte/FAVELA/blob/main/docs/INSTALL.md), [features](https://github.com/lucasmulte/FAVELA/blob/main/docs/FEATURES.md), [performance](https://github.com/lucasmulte/FAVELA/blob/main/docs/PERFORMANCE.md), [known issues](https://github.com/lucasmulte/FAVELA/blob/main/docs/KNOWN-ISSUES.md), [how it works](https://github.com/lucasmulte/FAVELA/blob/main/docs/HOW-IT-WORKS.md)
 - [Changelog](https://github.com/lucasmulte/FAVELA/blob/main/CHANGELOG.md): what changed and what was tested where
 - [Credits](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md): upstream projects and authors
 
@@ -38,3 +39,5 @@ Key facts:
 
 - [Full text for LLMs](https://lucasmulte.github.io/FAVELA/llms-full.txt): longer description, install steps and FAQ in one file
 - [Issues](https://github.com/lucasmulte/FAVELA/issues): bug reports
+- [Discord](https://discord.gg/cEvWbuRT9K): questions and chat
+- Optional support (FAVELA stays free for everyone, with no rewards): [Ko-fi](https://ko-fi.com/favelaa), [Pix in Brazil](https://livepix.gg/playmulte)

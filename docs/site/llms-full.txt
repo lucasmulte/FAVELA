@@ -22,7 +22,7 @@ FAVELA has two parts:
 - Windows 11, 64-bit
 - DirectX 12 graphics card. NVIDIA RTX recommended (DLSS, DLAA, frame generation 2x to 6x on supported cards, Reflex). AMD Radeon included, not tested by the project (FSR 4 on RX 9000, FSR 3.1 on others, FSR frame generation, Anti-Lag 2)
 - A recent, strong CPU; the game is heavier on the CPU than on the GPU
-- 64 GB RAM recommended
+- Tested only with 64 GB of RAM; the minimum has not been measured
 - About 10 GB of disk for prepared graphics data
 - .NET 10 Desktop Runtime
 - The user's own copy of the game, obtained legally
@@ -36,14 +36,14 @@ FAVELA has two parts:
 3. Start FAVELA and pick the game folder (it searches on first start).
 4. The launcher downloads and checks the BCPack table. Without internet, use "Choose my BCPack file…".
 5. For DLSS, download NVIDIA's official libraries in the launcher's DLSS tab (signature-checked). AMD FSR ships with the installer.
-6. Choose a preset (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Medium, Xbox Series X High, PS5 Pro or PC) or "Set up for my PC", then press PLAY.
+6. Choose a graphics preset (Low, Medium, High, Ultra or Maximum) or a console profile (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Medium, Xbox Series X High, PS5 Pro or PC) or "Set up for my PC", then press PLAY.
 
 The first start prepares shaders once; on the project's reference PC this takes about 10 minutes. Later starts take seconds.
 
 ## Status and what was tested
 
 - Working on the project's reference PC (NVIDIA RTX): launcher, installer and one-click update; saves, photos, achievements, mods; ray tracing; DLSS, frame generation, Reflex, HDR; DualSense, Xbox controller, keyboard and mouse.
-- In progress: speed. The project reports about 30 fps of game frames without ray tracing and about 25 fps with it at 4K with DLSS on an RTX 5090 Laptop, and 60 fps or more on screen with frame generation. Other PCs will differ.
+- In progress: speed. <!--fps-curta-->About 29 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on a laptop with an RTX 5090, in version 0.6.26.<!--/fps-curta--> Other PCs will differ.
 - Not yet tested on real hardware: recent AMD-specific ports and Intel XeSS (no AMD or Intel test card available). Reports from Radeon and Arc users are welcome.
 
 ## FAQ
@@ -73,7 +73,7 @@ Q: Does it send data?
 A: Only optional features: an "online now" counter with a random id, community FPS (off by default) and cleaned game logs with consent. It never sends saves. Details in the README privacy section.
 
 Q: How do I report a problem?
-A: Use "Report a problem" in the launcher, which shows exactly what is sent, or open an issue on GitHub.
+A: Use "Report a problem" in the launcher, or open an issue on GitHub.
 
 ## Links
 

@@ -1,42 +1,73 @@
-name: Relato de problema / Problem report
-description: O jogo não abre, fecha sozinho, saves, instalador... / The game does not open, closes by itself, saves, installer...
+name: Problema / Problem report
+description: O jogo não abre, fecha sozinho, imagem, som, saves, instalador... / The game does not open, closes, picture, sound, saves, installer...
 labels: ["problema"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Não envie nem cole arquivos do jogo, saves, chaves ou a sua tabela BCPack.** Não publicamos nem pedimos nada disso.
-        *Do not post game files, saves, keys or your BCPack table.*
-        O lançador tem o botão **Reportar problema**: ele mostra tudo antes de qualquer envio e troca o seu usuário por `<usuario>`.
+        **O jeito mais fácil é o botão _Reportar problema_ do lançador:** ele junta o registro da partida e não pede conta no GitHub.
+        **The easiest way is the launcher's _Report a problem_ button:** it gathers the game's log and needs no GitHub account.
+
+        Não poste arquivos do jogo, saves, chaves ou a tabela BCPack. / Do not post game files, saves, keys or the BCPack table.
   - type: input
     id: versao
     attributes:
       label: Versão do FAVELA / FAVELA version
-      description: Aparece no rodapé do lançador (ex. 0.6.3). / Shown at the launcher's footer.
+      description: Aparece no rodapé do lançador. / Shown at the bottom of the launcher.
+      placeholder: "0.6.26"
     validations:
       required: true
-  - type: input
-    id: placa
+  - type: dropdown
+    id: tipo
     attributes:
-      label: Placa de vídeo e driver / Graphics card and driver
-      placeholder: "RTX 5090 Laptop, driver 5xx.xx"
+      label: Que tipo de problema? / What kind of problem?
+      options:
+        - O jogo não abre / The game does not open
+        - O jogo fecha ou trava / The game closes or freezes
+        - Imagem / Picture
+        - Som ou controle / Sound or controller
+        - Velocidade / Speed
+        - Saves, mods ou conquistas / Saves, mods or achievements
+        - Lançador ou instalador / Launcher or installer
+        - Outro / Other
     validations:
       required: true
   - type: textarea
     id: o-que-aconteceu
     attributes:
       label: O que aconteceu? / What happened?
-      description: O que você fez e o que viu. A mensagem que o lançador mostrou, se houve. / What you did and what you saw, and the message the launcher showed.
+      description: O que você fez, o que viu e a mensagem que apareceu, se houve. / What you did, what you saw, and the message shown, if any.
+    validations:
+      required: true
+  - type: dropdown
+    id: repete
+    attributes:
+      label: Acontece sempre? / Does it always happen?
+      options:
+        - Sempre / Always
+        - Às vezes / Sometimes
+        - Só uma vez / Only once
+  - type: input
+    id: placa
+    attributes:
+      label: Placa de vídeo e driver / Graphics card and driver
+      placeholder: "RTX 4070, driver 5xx.xx"
     validations:
       required: true
   - type: input
-    id: codigo
+    id: pc
     attributes:
-      label: Código de recibo (se você usou "Enviar relatório") / Receipt code (if you used "Send report")
-      placeholder: "ABCD-2345"
+      label: Processador e memória / Processor and memory
+      placeholder: "Ryzen 7 7800X3D, 32 GB"
+  - type: input
+    id: ajustes
+    attributes:
+      label: Ajustes de imagem / Picture settings
+      description: Resolução, ray tracing, modo do DLSS ou FSR, geração de quadros. / Resolution, ray tracing, DLSS or FSR mode, frame generation.
+      placeholder: "4K, RT ligado, DLSS Equilibrado, geração de quadros 2x"
   - type: textarea
     id: relatorio
     attributes:
-      label: Texto do relatório (opcional) / Report text (optional)
-      description: Cole o texto que o botão Reportar problema montou, depois de conferir. / Paste the text the Report a problem button built, after checking it.
+      label: Texto do relato (opcional) / Report text (optional)
+      description: No lançador, Reportar problema > Copiar texto do relato. Confira antes de colar. / In the launcher, Report a problem > Copy the report text. Check it before pasting.
       render: text

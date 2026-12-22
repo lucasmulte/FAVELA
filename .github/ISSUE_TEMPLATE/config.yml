@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Pedido de recurso / Feature request
-    url: https://github.com/lucasmulte/FAVELA/issues/new?labels=ideia&title=Ideia%3A+
-    about: Tem uma ideia? Conte aqui. / Got an idea? Tell us here.
+  - name: Perguntas comuns / Common questions
+    url: https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md
+    about: Veja antes se a resposta já está aqui. / Check whether the answer is already here.
+  - name: Dúvidas? Entre no Discord / Questions? Join the Discord
+    url: https://discord.gg/cEvWbuRT9K
+    about: Para dúvida ou conversa. Erro do FAVELA é melhor contar pelo formulário. / For questions and chat. FAVELA bugs are best reported with the form.

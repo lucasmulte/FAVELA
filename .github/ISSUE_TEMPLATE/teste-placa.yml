@@ -1,0 +1,35 @@
+name: Testei no meu PC / I tested it on my PC
+description: Conte como o FAVELA roda na sua placa. Ajuda muito em AMD, Intel e RTX 20, 30 e 40. / Tell us how FAVELA runs on your card. It helps a lot on AMD, Intel and RTX 20, 30 and 40.
+labels: ["teste"]
+title: "Teste: "
+body:
+  - type: input
+    id: versao
+    attributes:
+      label: Versão do FAVELA / FAVELA version
+      placeholder: "0.6.26"
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Placa, processador e memória / Card, processor and memory
+      placeholder: "RX 9070 XT, Ryzen 7 7800X3D, 32 GB"
+    validations:
+      required: true
+  - type: dropdown
+    id: resultado
+    attributes:
+      label: Como foi? / How did it go?
+      options:
+        - Funciona bem / Works well
+        - Funciona com defeitos / Works with defects
+        - Abre, mas não dá para jogar / Opens, but is not playable
+        - Não abre / Does not open
+    validations:
+      required: true
+  - type: textarea
+    id: medida
+    attributes:
+      label: Medida (opcional) / Measurement (optional)
+      description: Resolução, ray tracing, DLSS ou FSR, geração de quadros e o fps. O botão BENCHMARK do lançador ajuda. / Resolution, ray tracing, DLSS or FSR, frame generation and the fps. The launcher's BENCHMARK button helps.
