@@ -44,7 +44,7 @@
       "applicationCategory": "GameApplication",
       "applicationSubCategory": "Camada de compatibilidade / emulador",
       "operatingSystem": "Windows 11 (64 bits)",
-      "softwareVersion": "0.6.26",
+      "softwareVersion": "0.6.28",
       "softwareRequirements": "Placa de vídeo DirectX 12 (NVIDIA RTX recomendada; suporte a AMD Radeon em testes), .NET 10 Desktop Runtime, a sua própria cópia do jogo e a sua tabela BCPack",
       "memoryRequirements": "Testado só com 64 GB de RAM; mínimo não medido",
       "storageRequirements": "Cerca de 10 GB para o cache gráfico, além do jogo",
@@ -89,7 +89,7 @@
 </script>
 <link rel="icon" href="img/icone.png"><link rel="stylesheet" href="style.css">
 </head><body>
-<header id="top"><nav class="wrap"><a class="logo" href="#top"><img width="35" height="35" src="img/icone.png" alt="">FAVELA</a><a class="wide" href="#requirements">Requisitos</a><a class="wide" href="#launcher">Lançador</a><a class="wide" href="#faq">FAQ</a><a href="https://github.com/lucasmulte/FAVELA">GitHub ↗</a><a class="chat" href="https://discord.gg/cEvWbuRT9K">Discord ↗</a><a class="lang" href="./" lang="en" hreflang="en" aria-label="English">EN</a></nav></header>
+<header id="top"><nav class="wrap"><a class="logo" href="#top"><img width="35" height="35" src="img/icone.png" alt="">FAVELA</a><a class="wide" href="#requirements">Requisitos</a><a class="wide" href="#compatibility">Compatibilidade</a><a class="wide" href="#launcher">Lançador</a><a class="wide" href="#faq">FAQ</a><a href="https://github.com/lucasmulte/FAVELA">GitHub ↗</a><a class="chat" href="https://discord.gg/cEvWbuRT9K">Discord ↗</a><a class="lang" href="./" lang="en" hreflang="en" aria-label="English">EN</a></nav></header>
 <main><div class="hero"><div class="wrap">
 <div class="tag">Lançador + motor / Windows 11</div>
 <h1>FAVELA</h1><p>Configure os gráficos, organize seus saves e abra sua cópia do jogo de Xbox Series X no PC.</p>
@@ -110,7 +110,21 @@
 <div class="gallery"><figure><a href="img/inicio-pt.webp"><img src="img/inicio-pt.webp" width="1600" height="839" loading="lazy" alt="Tela inicial do lançador, com o save atual e os ajustes de imagem"><figcaption>Início<span aria-hidden="true">↗</span></figcaption></a></figure>
 <figure><a href="img/jogar-pt.webp"><img src="img/jogar-pt.webp" width="1600" height="839" loading="lazy" alt="Opções de imagem do lançador"><figcaption>Opções gráficas<span aria-hidden="true">↗</span></figcaption></a></figure>
 <figure><a href="img/saves-pt.webp"><img src="img/saves-pt.webp" width="1600" height="839" loading="lazy" alt="Página de saves do lançador"><figcaption>Seus saves<span aria-hidden="true">↗</span></figcaption></a></figure></div></section>
-<section id="faq" class="split"><div><div class="tag">04 / Ajuda</div><h2>Perguntas comuns</h2><a href="https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md">Ver todas as perguntas ↗</a></div>
+<section id="compatibility" class="split"><div><div class="tag">04 / Compatibilidade</div><h2>O que testamos</h2><p>Um só PC, em 4K. “Incluído” quer dizer que o código está lá, mas não temos a peça para testar. Relatos são bem-vindos.</p></div>
+<div><table class="compat"><thead><tr><th scope="col">Peça</th><th scope="col">Situação</th><th scope="col">O que esperar</th></tr></thead><tbody>
+<tr><th scope="row">NVIDIA RTX 50</th><td class="sim">Testado</td><td>Testado numa RTX 5090 de notebook. DLSS, Reflex e geração de quadros até 6x.</td></tr>
+<tr><th scope="row">NVIDIA RTX 40</th><td class="nao">Incluído, não testado por nós</td><td>DLSS, Reflex e geração de quadros da NVIDIA em 2x.</td></tr>
+<tr><th scope="row">NVIDIA RTX 20 e 30</th><td class="nao">Incluído, não testado por nós</td><td>DLSS e Reflex. A geração de quadros da NVIDIA não existe nessas placas.</td></tr>
+<tr><th scope="row">AMD Radeon</th><td class="nao">Incluído, não testado por nós</td><td>FSR 4 nas RX 9000, FSR 3.1 nas outras, e Anti-Lag 2.</td></tr>
+<tr><th scope="row">Intel Arc</th><td class="nao">Incluído, não testado por nós</td><td>XeSS.</td></tr>
+<tr><th scope="row">Processador Intel</th><td class="sim">Testado</td><td>O jogo pesa mais no processador do que na placa.</td></tr>
+<tr><th scope="row">Processador AMD</th><td class="nao">Incluído, não testado por nós</td><td>O motor é o mesmo; não temos medida nele.</td></tr>
+<tr><th scope="row">Tela</th><td class="sim">Testado</td><td>Nossos testes são em 4K.</td></tr>
+<tr><th scope="row">DualSense no cabo ou por Bluetooth</th><td class="sim">Testado</td><td>Vibração, gatilhos, luz e alto-falante.</td></tr>
+<tr><th scope="row">Controle de Xbox, teclado e mouse</th><td class="sim">Testado</td><td>Dá para trocar teclas e botões na aba Controle.</td></tr>
+<tr><th scope="row">Saves de outros programas</th><td class="sim">Testado</td><td>Trazer do VODKA 0.8.1, do Darner e do VIctory. Nos outros, só com saves de teste.</td></tr>
+</tbody></table></div></section>
+<section id="faq" class="split"><div><div class="tag">05 / Ajuda</div><h2>Perguntas comuns</h2><a href="https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md">Ver todas as perguntas ↗</a></div>
 <div><details><summary>O jogo vem junto?</summary><p>Não. O FAVELA não fornece arquivos do jogo.</p></details>
 <details><summary>Posso usar outros jogos de Xbox?</summary><p>Não. O motor foi desenvolvido para um único título.</p></details>
 <details><summary>Por que a primeira abertura demora?</summary><p>A preparação inicial dos shaders levou cerca de dez minutos no PC de referência. O tempo varia conforme o hardware.</p></details>
@@ -120,5 +134,5 @@
 <section id="support" class="split"><div><div class="tag">Apoio opcional</div><h2>Apoie o projeto</h2></div>
 <div><p>O FAVELA é grátis para todos e continua assim. Se quiser ajudar, é opcional e vale qualquer valor. O apoio ajuda a pagar as ferramentas de IA que usamos para corrigir erros, melhorar o desempenho e lançar atualizações. Quem apoia usa o mesmo FAVELA que todo mundo.</p>
 <div class="actions"><a class="cta warm" href="https://livepix.gg/playmulte">Pix, pelo LivePix ↗</a><a class="cta plain" href="https://ko-fi.com/favelaa">Ko-fi, de qualquer país ↗</a></div></div></section>
-<section class="split"><div><div class="tag">05 / Comunidade</div><h2>Créditos e aviso legal</h2></div><div><p>O motor em Rust deriva dos projetos livres da família larp. O lançador é gratuito e distribuído em binário.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Créditos ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Motor GPL-3.0-or-later ↗</a></p><p>Projeto não oficial, sem vínculo com fabricantes de console, estúdios ou publicadoras. As marcas pertencem aos respectivos titulares.</p></div></section>
+<section class="split"><div><div class="tag">06 / Comunidade</div><h2>Créditos e aviso legal</h2></div><div><p>O motor em Rust deriva dos projetos livres da família larp. O lançador é gratuito e distribuído em binário.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Créditos ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Motor GPL-3.0-or-later ↗</a></p><p>Projeto não oficial, sem vínculo com fabricantes de console, estúdios ou publicadoras. As marcas pertencem aos respectivos titulares.</p></div></section>
 </div></main><footer><div class="wrap"><p>FAVELA · Esta página não usa cookies nem rastreadores.</p><div class="links"><a href="https://discord.gg/cEvWbuRT9K">Dúvidas? Entre no Discord ↗</a><a href="#top">Voltar ao topo ↑</a></div></div></footer></body></html>

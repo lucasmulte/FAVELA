@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        **O jeito mais fácil é o botão _Reportar problema_ do lançador:** ele junta o registro da partida e não pede conta no GitHub.
-        **The easiest way is the launcher's _Report a problem_ button:** it gathers the game's log and needs no GitHub account.
+        **O jeito mais fácil é o botão _Reportar problema_ do lançador:** ele junta o registro da partida, mostra tudo antes de enviar e não pede conta no GitHub.
+        **The easiest way is the launcher's _Report a problem_ button:** it gathers the game's log, shows everything before sending and needs no GitHub account.
 
         Não poste arquivos do jogo, saves, chaves ou a tabela BCPack. / Do not post game files, saves, keys or the BCPack table.
   - type: input
@@ -14,7 +14,7 @@ body:
     attributes:
       label: Versão do FAVELA / FAVELA version
       description: Aparece no rodapé do lançador. / Shown at the bottom of the launcher.
-      placeholder: "0.6.26"
+      placeholder: "0.6.28"
     validations:
       required: true
   - type: dropdown

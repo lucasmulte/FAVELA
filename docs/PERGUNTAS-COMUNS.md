@@ -2,7 +2,7 @@
 
 *[English version](FAQ.md)*
 
-Respostas curtas para o que mais aparece, conferidas para a versão 0.6.26. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
+Respostas curtas para o que mais aparece, conferidas para a versão 0.6.28. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
 
 - [O meu PC roda?](#o-meu-pc-roda)
 - [O jogo não abre](#o-jogo-não-abre)
@@ -256,11 +256,11 @@ Depois de atualizar, a primeira abertura pode demorar mais: parte dos shaders po
 **Só se você deixar.** O instalador pergunta, com duas escolhas e nenhuma marcada. Se você aceitar, ao fim de cada partida o lançador manda o **registro** (um arquivo de texto com o que o jogo fez) para o projeto, depois de passar por um filtro que tira o que identifica você.
 
 - **Vai:** placa de vídeo, driver, processador, memória, espaço livre no disco, versão do Windows e alguns ajustes dele (modo de desenvolvedor, agendamento de GPU, memória de shaders), versões do FAVELA, do motor e das bibliotecas, programas de sobreposição abertos, as opções de imagem, a hora em que a partida começou, o código com que o jogo fechou e o registro técnico da partida. Se o jogo já caiu antes, vai também o fim da lista de quedas.
-- **Não vai:** o seu nome, o nome do PC, IP, e-mail, saves, arquivos do jogo nem a tabela BCPack. O filtro tira ou troca isso antes de sair do seu PC. Na 0.6.26, o nome de uma pasta sua ainda pode aparecer no caminho de um arquivo (por exemplo, `C:\Users\<usuario>\Desktop\Jogos`). Nenhum filtro é perfeito: se quiser certeza, deixe desligado.
+- **Não vai:** o seu nome, o nome do PC, as suas pastas, IP, e-mail, saves, arquivos do jogo nem a tabela BCPack. O filtro tira ou troca isso antes de sair do seu PC. Nenhum filtro é perfeito: se quiser certeza, deixe desligado e use **Reportar problema**, que mostra o texto antes.
 - **Para onde vai:** para o serviço do projeto, na Cloudflare. Como em qualquer site, a Cloudflare vê o seu endereço de internet na hora do envio; o serviço do FAVELA não o grava. Só quem cuida do projeto lê os registros. Hoje eles não são publicados.
 - **Por quanto tempo:** partidas normais, 30 dias; partidas com problema e relatos seus, 60 dias. Depois o serviço apaga. O projeto pode guardar uma cópia para estudar um defeito.
 - **Sem internet:** ficam guardados no seu PC por até 14 dias e vão quando der.
-- **Para desligar:** no lançador, **Configurações → Lançador**, desmarque **Enviar registros**. Desligado, nenhum registro vai sozinho. Os que ainda esperavam ficam no seu PC e só vão se você ligar de novo.
+- **Para desligar:** no lançador, **Configurações → Lançador**, desmarque **Enviar registros**. Os que ainda esperavam no seu PC são apagados na hora.
 
 ## Como reportar um problema
 
@@ -269,15 +269,17 @@ Depois de atualizar, a primeira abertura pode demorar mais: parte dos shaders po
 Se o jogo caiu e você deixou **Enviar registros** ligado, o registro da partida já vai sozinho. Para contar o que aconteceu, ou para um problema que não derruba o jogo:
 
 1. No lançador, clique em **Reportar problema** (no alto da janela).
-2. Escreva em *O que aconteceu?* o que você fez e o que viu. Junto vão, já filtrados, os dados do seu PC, o fim do registro da última partida e o fim da lista de quedas. A janela mostra um resumo disso.
-3. Clique em **Enviar o relato**. Não precisa de conta no GitHub.
+2. Se for um erro que o FAVELA já conhece, a janela diz o que tentar primeiro.
+3. Escreva em *O que aconteceu?* o que você fez e o que viu. O resto da janela é tudo o que vai junto: você pode ler, mudar e apagar.
+4. Clique em **Enviar o relato**. Não precisa de conta no GitHub.
 
-**Como saber se chegou:** aparece **Relato enviado**, com um código (por exemplo, `K7QM-4TXD`). Guarde o código se estiver falando com alguém do projeto. Sem conexão, a janela avisa que o relato ficou guardado: com **Enviar registros** ligado, ele vai sozinho quando você abrir o lançador de novo. Uma cópia, **FAVELA-relato-….zip**, fica na sua Área de Trabalho.
+**Como saber se chegou:** aparece **Chegou**, com um código (por exemplo, `K7QM-4TXD`). Guarde o código se estiver falando com alguém do projeto. Se aparecer **Ficou na fila**, não havia conexão ou o limite da hora foi atingido: o relato vai sozinho quando você abrir o lançador de novo. A janela mostra os últimos envios deste PC.
 
-**O que NÃO vai:** o seu nome de usuário, o nome do PC, endereços de internet e e-mails são trocados por marcas como `<USER>` e `<PATH>`. Nunca vão saves, arquivos do jogo, chaves nem a tabela BCPack.
+**O que NÃO vai:** o seu nome de usuário, o nome do PC, as suas pastas, endereços de internet e e-mails são trocados por marcas como `<USER>` e `<PATH>`. Nunca vão saves, arquivos do jogo, chaves nem a tabela BCPack.
 
 Outros botões da janela:
 
+- **Juntar imagem…:** põe uma imagem que você escolher no arquivo da Área de Trabalho. Ela **não** vai no envio direto, e o filtro não lê imagem: confira se não aparece o seu nome.
 - **Abrir no GitHub:** salva um arquivo **FAVELA-relato-….zip** na Área de Trabalho e abre uma issue **pública**, com a sua conta do GitHub, para você arrastar o arquivo. O .zip leva mais que o envio direto: o registro inteiro da partida, os seus ajustes do jogo e os erros do lançador, também filtrados.
 - **Copiar texto do relato:** copia o texto para você colar onde quiser (Ctrl+V).
 - **Abrir a pasta do relato:** mostra o arquivo .zip na Área de Trabalho.

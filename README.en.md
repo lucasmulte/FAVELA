@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.6.26" src="https://img.shields.io/badge/version-0.6.26-107c10">
+  <img alt="Version 0.6.28" src="https://img.shields.io/badge/version-0.6.28-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Engine licensed under GPL-3.0" src="https://img.shields.io/badge/engine-GPL--3.0-2f6fb5">
 </p>
@@ -109,19 +109,40 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.26**, with the engine <!--motor-0.6.26-->**FAVELA-42** (commit [`c3c112a`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Version 0.6.28**, with the engine <!--motor-0.6.28-->**motor a definir**<!--/motor-->:
 
-- **Fewer small hitches** on Intel processors: long frames fell from 49 in 3,620 to 5 in 3,716 in our test.
-- **NVIDIA's dynamic frame generation** with less delay, 3 to 5 ms shorter in a test that is still incomplete.
-- **Clearer benchmark**, with milliseconds per frame and a correct time left.
+**New**
 
-Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.26) and the [changelog](CHANGELOG.md).
+- **Game sound** (the launcher's Controls tab and F10 > Controller; "Som do jogo" in Portuguese): choose which output the game plays on and how many speakers it uses (automatic, stereo, 2.1, 5.1 or 7.1).
+- **F10 menu redone:** each tab now has headings by subject, an option that does nothing is greyed out and says why, and one that only counts after reopening the game says so on its own line.
+- **Screen shape** (Play tab and F10 > Screen and FPS): choose between 16:9, 16:10, 21:9, 32:9, 3:2 and 4:3, with ten new sizes, such as 5120x2160, 3840x1080 and 2880x1920.
+- **A voice that reads the subtitles** (Play tab and F10 > Controller), off by default: a voice reads each subtitle as it appears, in the language of the game's texts.
+- **Mods tab:** the launcher can now install 180 of the catalogue's 291 mods with one click; it was 99.
+
+**Fixed**
+
+- **The sound no longer goes to the DualSense when you plug in the cable.**
+- **Coming back from the map with NVIDIA frame generation:** generation now waits 0.3 seconds before it turns back on after the map, a pause or a loading screen.
+- **Objects that could go missing:** fixed an error that could leave out everything drawn with certain materials.
+- **The launcher offers the way back** if the new version does not open: after two starts in a row in which the game's window does not show up, it asks whether you want to use the previous version's engine.
+- **Global illumination at Ultra is now real Ultra.**
+
+**Experimental, off by default**
+
+- **Processor and graphics card time cuts:** more than twenty new changes in how frames are prepared and sent, in geometry, shaders and ray tracing.
+- **Settings by brand of card and processor (AMD, Intel and NVIDIA):** these turn on by themselves, only on the parts they are for, and were not tested on them.
+- **Fixes being tested:** dark face with make-up, loose dots in the reflections on water and on the road, flashes in the hair, distant windows that flicker, and the hitch when saving.
+- **Reflex wait limit** and **F9 in levels** remain as options, off by default.
+
+**The first start of this version takes longer than usual:** the shaders are prepared again, once.
+
+Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.28) and the [changelog](CHANGELOG.md).
 
 <a id="problems"></a>
 
 ## Something wrong?
 
-See the [common questions](docs/FAQ.md) first. If that does not help, press **Report a problem** in the launcher: it gathers the game's log and needs no GitHub account. You can also [open a report here](https://github.com/lucasmulte/FAVELA/issues/new/choose).
+See the [common questions](docs/FAQ.md) first. If that does not help, press **Report a problem** in the launcher: it shows everything before sending and needs no GitHub account. You can also [open a report here](https://github.com/lucasmulte/FAVELA/issues/new/choose).
 
 Questions? [Join the Discord](https://discord.gg/cEvWbuRT9K).
 
@@ -130,8 +151,8 @@ Questions? [Join the Discord](https://discord.gg/cEvWbuRT9K).
 ## Privacy
 
 - **Your saves are never sent** to the project.
-- **Game logs** only go if you allow it, already without your name, IP or e-mail. You choose during installation and can turn it off later.
-- **Report a problem** only sends when you click: what you wrote, the PC's details, the end of the game's log and the list of crashes, already filtered.
+- **Game logs** only go if you allow it, already without your name, folders, IP or e-mail. You choose during installation and can turn it off later.
+- **Report a problem** only sends when you click, after showing you the content.
 - The **"online now"** counter sends only a random number and can be turned off. **Community FPS** is off by default.
 
 What goes and what does not, item by item: [common questions](docs/FAQ.md#does-favela-send-the-game-logs).
@@ -152,7 +173,7 @@ FAVELA is free for everyone and stays that way. If you want to help, it is optio
 The engine is **GPL-3.0-or-later** and exists thanks to the community's free projects: VIctory, larp, ReLarpory, Darner, VODKA and many others. **Every name, with what each one brought, is in [CREDITOS.md](CREDITOS.md) and, for the benchmark places, in [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-In 0.6.26: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0).<!--/creditos-versao-->
+In 0.6.28: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage.<!--/creditos-versao-->
 
 The source that matches the installer is in [`motor/`](motor/), at the commit named in [`LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md). The launcher is distributed as a binary, with its terms in the installation's `licenses` folder. The NVIDIA (DLSS, Reflex, Streamline) and AMD (FidelityFX) components are official and follow their own licences. The Manrope font uses the SIL OFL 1.1.
 

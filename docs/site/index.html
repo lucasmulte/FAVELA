@@ -44,7 +44,7 @@
       "applicationCategory": "GameApplication",
       "applicationSubCategory": "Compatibility layer / emulator",
       "operatingSystem": "Windows 11 (64-bit)",
-      "softwareVersion": "0.6.26",
+      "softwareVersion": "0.6.28",
       "softwareRequirements": "DirectX 12 graphics card (NVIDIA RTX recommended; AMD Radeon support being tested), .NET 10 Desktop Runtime, the user's own copy of the game and BCPack table",
       "memoryRequirements": "Tested only with 64 GB of RAM; minimum not measured",
       "storageRequirements": "About 10 GB for the graphics cache in addition to the game",
@@ -89,7 +89,7 @@
 </script>
 <link rel="icon" href="img/icone.png"><link rel="stylesheet" href="style.css">
 </head><body>
-<header id="top"><nav class="wrap"><a class="logo" href="#top"><img width="35" height="35" src="img/icone.png" alt="">FAVELA</a><a class="wide" href="#requirements">Requirements</a><a class="wide" href="#launcher">Launcher</a><a class="wide" href="#faq">FAQ</a><a href="https://github.com/lucasmulte/FAVELA">GitHub ↗</a><a class="chat" href="https://discord.gg/cEvWbuRT9K">Discord ↗</a><a class="lang" href="pt.html" lang="pt-BR" hreflang="pt-BR" aria-label="Português">PT</a></nav></header>
+<header id="top"><nav class="wrap"><a class="logo" href="#top"><img width="35" height="35" src="img/icone.png" alt="">FAVELA</a><a class="wide" href="#requirements">Requirements</a><a class="wide" href="#compatibility">Compatibility</a><a class="wide" href="#launcher">Launcher</a><a class="wide" href="#faq">FAQ</a><a href="https://github.com/lucasmulte/FAVELA">GitHub ↗</a><a class="chat" href="https://discord.gg/cEvWbuRT9K">Discord ↗</a><a class="lang" href="pt.html" lang="pt-BR" hreflang="pt-BR" aria-label="Português">PT</a></nav></header>
 <main><div class="hero"><div class="wrap">
 <div class="tag">Launcher + engine / Windows 11</div>
 <h1>FAVELA</h1><p>Adjust graphics, manage your saves and launch your own copy of the Xbox Series X game on PC.</p>
@@ -110,7 +110,21 @@
 <div class="gallery"><figure><a href="img/inicio-en.webp"><img src="img/inicio-en.webp" width="1600" height="839" loading="lazy" alt="Launcher home screen, with the current save and the picture settings"><figcaption>Home<span aria-hidden="true">↗</span></figcaption></a></figure>
 <figure><a href="img/jogar-en.webp"><img src="img/jogar-en.webp" width="1600" height="839" loading="lazy" alt="Launcher picture options"><figcaption>Graphics settings<span aria-hidden="true">↗</span></figcaption></a></figure>
 <figure><a href="img/saves-en.webp"><img src="img/saves-en.webp" width="1600" height="839" loading="lazy" alt="Launcher saves page"><figcaption>Saved games<span aria-hidden="true">↗</span></figcaption></a></figure></div></section>
-<section id="faq" class="split"><div><div class="tag">04 / Help</div><h2>FAQ</h2><a href="https://github.com/lucasmulte/FAVELA/blob/main/docs/FAQ.md">Read the full FAQ ↗</a></div>
+<section id="compatibility" class="split"><div><div class="tag">04 / Compatibility</div><h2>What we tested</h2><p>One PC, at 4K. “Included” means the code is there, but we do not have the part to test it. Reports are welcome.</p></div>
+<div><table class="compat"><thead><tr><th scope="col">Part</th><th scope="col">Status</th><th scope="col">What to expect</th></tr></thead><tbody>
+<tr><th scope="row">NVIDIA RTX 50</th><td class="sim">Tested</td><td>Tested on an RTX 5090 laptop. DLSS, Reflex and frame generation up to 6x.</td></tr>
+<tr><th scope="row">NVIDIA RTX 40</th><td class="nao">Included, not tested by us</td><td>DLSS, Reflex and NVIDIA frame generation at 2x.</td></tr>
+<tr><th scope="row">NVIDIA RTX 20 and 30</th><td class="nao">Included, not tested by us</td><td>DLSS and Reflex. NVIDIA frame generation does not exist on these cards.</td></tr>
+<tr><th scope="row">AMD Radeon</th><td class="nao">Included, not tested by us</td><td>FSR 4 on RX 9000, FSR 3.1 on the others, and Anti-Lag 2.</td></tr>
+<tr><th scope="row">Intel Arc</th><td class="nao">Included, not tested by us</td><td>XeSS.</td></tr>
+<tr><th scope="row">Intel processor</th><td class="sim">Tested</td><td>The game is heavier on the processor than on the card.</td></tr>
+<tr><th scope="row">AMD processor</th><td class="nao">Included, not tested by us</td><td>The engine is the same; we have no measurement on it.</td></tr>
+<tr><th scope="row">Screen</th><td class="sim">Tested</td><td>Our tests are at 4K.</td></tr>
+<tr><th scope="row">DualSense, by cable or Bluetooth</th><td class="sim">Tested</td><td>Vibration, triggers, light and speaker.</td></tr>
+<tr><th scope="row">Xbox controller, keyboard and mouse</th><td class="sim">Tested</td><td>Keys and buttons can be changed in the Controls tab.</td></tr>
+<tr><th scope="row">Saves from other programs</th><td class="sim">Tested</td><td>Bring them from VODKA 0.8.1, Darner and VIctory. For the others, only with test saves.</td></tr>
+</tbody></table></div></section>
+<section id="faq" class="split"><div><div class="tag">05 / Help</div><h2>FAQ</h2><a href="https://github.com/lucasmulte/FAVELA/blob/main/docs/FAQ.md">Read the full FAQ ↗</a></div>
 <div><details><summary>Is the game included?</summary><p>No. FAVELA does not supply game files.</p></details>
 <details><summary>Can I use other Xbox games?</summary><p>No. The engine is designed for one specific title.</p></details>
 <details><summary>Why does the first launch take longer?</summary><p>Initial shader preparation took around ten minutes on the reference PC. Timing varies by hardware.</p></details>
@@ -120,5 +134,5 @@
 <section id="support" class="split"><div><div class="tag">Optional support</div><h2>Support the project</h2></div>
 <div><p>FAVELA is free for everyone and stays that way. If you want to help, it is optional and any amount is welcome. Support helps pay for the AI tools we use to fix bugs, improve performance and release updates. Supporters use the same FAVELA as everyone else.</p>
 <div class="actions"><a class="cta warm" href="https://ko-fi.com/favelaa">Ko-fi, from any country ↗</a><a class="cta plain" href="https://livepix.gg/playmulte">Pix (Brazil), on LivePix ↗</a></div></div></section>
-<section class="split"><div><div class="tag">05 / Community</div><h2>Credits and legal notice</h2></div><div><p>The Rust engine builds on open-source projects in the larp family. The launcher is free and distributed as a binary.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Credits ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Engine GPL-3.0-or-later ↗</a></p><p>Unofficial project with no affiliation to any console maker, studio or publisher. Trademarks belong to their respective owners.</p></div></section>
+<section class="split"><div><div class="tag">06 / Community</div><h2>Credits and legal notice</h2></div><div><p>The Rust engine builds on open-source projects in the larp family. The launcher is free and distributed as a binary.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Credits ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Engine GPL-3.0-or-later ↗</a></p><p>Unofficial project with no affiliation to any console maker, studio or publisher. Trademarks belong to their respective owners.</p></div></section>
 </div></main><footer><div class="wrap"><p>FAVELA · This page uses no cookies or trackers.</p><div class="links"><a href="https://discord.gg/cEvWbuRT9K">Questions? Join the Discord ↗</a><a href="#top">Back to top ↑</a></div></div></footer></body></html>

@@ -2,8 +2,165 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.28
+Lançador 0.6.28 + motor <!--motor-0.6.28-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.28/motor)). 
+
+Quem está na 0.6.26, na 0.6.25 ou na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão. A 0.6.27 não foi publicada: tudo o que ela teria está aqui.
+
+É uma versão grande, no motor e no lançador. Testada pela equipe em **um só PC, com processador Intel e NVIDIA RTX 50, em 4K**. Nada foi testado em placa AMD ou Intel, nem em processador AMD. Esta versão **não promete mais quadros por segundo**.
+
+**A primeira abertura demora mais que o normal.** O tradutor de shaders mudou, então todos são preparados de novo, uma vez só. No nosso PC levou cerca de 12 minutos. O botão **Preparar o jogo agora**, na aba Jogar, faz isso antes de abrir o jogo.
+
+### Novo
+
+- **Som do jogo** (aba Controle do lançador e F10 > Controle): escolha em que saída o jogo toca e quantas caixas usar (automático, estéreo, 2.1, 5.1 ou 7.1). Só dá para escolher as caixas que o Windows diz que a saída tem. **Usa fone ligado no controle?** Escolha o controle nessa lista.
+- **Menu F10 refeito:** cada aba agora tem títulos por assunto, a opção que não faz efeito fica apagada e diz o motivo, e a que só vale ao reabrir o jogo avisa na própria linha. Voltar uma aba ao padrão pode ser desfeito. Há opções novas, todas desligadas: chuva do passeio livre, texturas mais nítidas com DLSS, FSR ou XeSS, chão e paredes mais nítidos de lado (16x), reflexos por raios em resolução cheia e quadros em intervalos iguais. As duas últimas podem deixar o jogo mais lento, e ainda não medimos nenhuma.
+- **Formato da tela** (aba Jogar e F10 > Tela e FPS): escolha entre 16:9, 16:10, 21:9, 32:9, 3:2 e 4:3, com dez tamanhos novos, como 5120x2160, 3840x1080 e 2880x1920. Em telas largas, o radar e os avisos podem ficar nas bordas ou no centro. **Ainda não vimos nenhum formato fora do 16:9 num monitor desses:** se algo sair do lugar, conte para a gente.
+- **Voz que lê as legendas** (aba Jogar e F10 > Controle), desligada de fábrica: uma voz lê cada legenda assim que ela aparece, no idioma dos textos do jogo. Pode ser a voz do Windows, uma voz por IA que roda no seu PC (só em português; o lançador baixa quando você pede) ou a ElevenLabs, com a sua conta: nesse caso o texto das legendas sai do PC e pode ter custo. Ainda não foi ouvida por nós dentro do jogo.
+- **Aba Mods:** o lançador agora sabe instalar com um clique 180 dos 291 mods do catálogo; antes eram 99. Isso quer dizer pôr cada arquivo no lugar certo: não testamos cada mod dentro do jogo. Há também ajustes por mod, instalação de um arquivo do seu PC e o botão **Jogar sem mods**, na tela inicial, que vale só para aquela vez. Mods com código continuam desligados até você permitir.
+- **Mods com DLL no online:** os mods com DLL que você deixou ligados agora entram também no Multiplayer e no Co-op; antes ficavam sempre de fora. Se você já tinha permitido algum, o lançador pergunta uma vez, antes da primeira partida online. Dá para desligar em **Mods com DLL no online**, na aba Mods. Um servidor ou amigo pode recusar mods diferentes dos dele. Ainda não jogamos uma partida online assim.
+- **Aba Online:** quando o servidor pede outra versão do mod, o lançador avisa antes de abrir o jogo, com as duas versões. O mod de online continua o mesmo da 0.6.26 (versão 185); o autor já está na 198, e muitos servidores podem recusar o nosso.
+- **Aba Builds:** a busca agora olha outros sites de código além do GitHub, e dá para desligar isso. A atualização baixa só o que mudou, quando o site permite, e pode ser pausada. Antes de trocar de build, a tela mostra o que vai junto e o que não vai, e dá para voltar com um clique.
+- **Ajuda das opções com imagens:** cada opção diz o que faz, o que melhora, o que custa e quando vale, e há 48 comparações em imagens. As imagens foram feitas para explicar, com a diferença exagerada: não são fotos do jogo.
+- **Controle desenhado** (aba Controle > Meu controle): o lançador mostra o desenho do seu DualSense, DualShock 4 ou controle de Xbox, ou do teclado e mouse, e você clica no botão para mudar o que ele faz. Dá para ter botões diferentes a pé, no carro e no avião. Ainda não conferido no jogo com um controle de verdade.
+- **Conquistas e perfil:** quem desbloquear todas as conquistas do jogo ganha a platina do FAVELA, "Lenda do morro". Ela é nossa: não dá pontos nem aparece na conta Xbox. O perfil só diz 100% com as 54 do jogo, e "Trinta firmes" agora conta também com o jogo travado em 30. Dez conquistas do FAVELA também ganharam um desenho novo.
+- **Benchmark:** dá para fazer uma série de corridas, com margem de erro, e comparar até 3 configurações com a sua. O resultado diz se foi a placa ou o processador que segurou o seu PC em cada lugar. O botão de gravar o resultado na internet já aparece, mas apagado: o serviço ainda não está no ar. As rotas curta e completa ficam nos mesmos lugares: os resultados da 0.6.26 continuam comparáveis.
+- **Relatórios e requisitos:** **Reportar problema** mostra tudo o que vai junto antes de você enviar e depois diz se chegou, se ficou na fila ou se não foi aceito. As 20 perguntas comuns abrem dentro do lançador, com busca e sem internet. Os requisitos só trazem o que foi medido.
+- **PC com duas placas de vídeo** (Configurações > Lançador): dá para escolher em qual delas o jogo roda. De fábrica fica na mais forte. A troca ainda não foi testada.
+- **Sair do jogo pelo F10** (aba Início): a primeira vez só pergunta, e escolher de novo em até 3 segundos fecha. Se um salvamento já começou, o jogo espera ele terminar. O que você fez desde o último salvamento se perde, e a tela avisa antes. Ainda não conferido por uma pessoa.
+- **Mais no lançador:** botões do que tentar depois de uma falha, fechar o jogo pelo lançador, guardar os seus ajustes com nome, ver o registro do jogo com busca e, se você ligar, usar o lançador com o controle.
+- **DLSS 5 (experimental, vem desligado):** para GeForce RTX 50, com o DLSS ligado. Precisa do arquivo `nvngx_dlssnr.dll`, da NVIDIA, que não vem com o FAVELA: você aponta o seu na linha DLSS 5 do lançador. Pesa bastante: 9,4 ms por quadro em 4K numa RTX 5090 de notebook. A imagem ainda não foi aprovada e a cor pode mudar.
+
+### Corrigido
+
+- **O som não vai mais para o DualSense quando você liga o cabo.** Pelo cabo, o controle vira uma saída de som do Windows, e o jogo ia atrás dela: o som sumia. Agora o jogo fica na saída em que estava, desde que haja outra ligada. Provado em teste automático; ainda não conferido por uma pessoa.
+- **Voltar do mapa com geração de quadros da NVIDIA:** a geração agora espera 0,3 segundo antes de religar depois do mapa, da pausa e do carregamento. Antes ela ligava, desligava e ligava de novo, e dava um tranco. Ainda não conferido por uma pessoa.
+- **Objetos que podiam sumir:** corrigido um erro que podia deixar de desenhar tudo o que usasse certos materiais. Achado no código e provado em teste; não sabemos em que lugares do jogo aparecia.
+- **O lançador oferece a volta** se a versão nova não abrir: depois de duas tentativas seguidas sem a janela do jogo aparecer, ele pergunta se você quer usar o motor da versão anterior. Nada muda sem o seu sim, os saves ficam onde estão, e dá para desfazer.
+- **Iluminação global em Ultra agora é Ultra de verdade.** Até a 0.6.26, quem escolhia Ultra recebia Alta, por uma trava nossa. Agora a luz que rebate e os reflexos usam todos os raios do Ultra. Pesa mais: de 4 a 7 ms por quadro nas nossas primeiras medidas, num só PC, em 4K. A predefinição Ultra também passou a pedir isso; se a sua tela mostrar **Personalizado**, escolha **Ultra** de novo. Quer mais fps? É a primeira opção a baixar para Alta.
+- **"Começar sozinho" não espera mais 40 segundos à toa:** ele segue assim que a tela inicial aparece. Conferido por nós num só PC.
+- **Iluminação global baixa volta a valer:** nos perfis Series S, Xbox One e Xbox 360, o jogo rodava em Alta mesmo pedindo menos. Agora roda no que o perfil pede, e a imagem desses perfis muda. Ainda não comparado por nós.
+- **Relatos mais limpos:** o caminho das suas pastas podia sair nos registros enviados. Agora é apagado antes do envio.
+- **Ajustes que não se perdem:** um valor que o lançador não conhece não apaga mais todas as suas opções, e um arquivo de ajustes cortado por queda de energia é recuperado.
+- **Internet que para no meio** não prende mais o lançador.
+
+### Para outros PCs
+
+O motor reconhece a placa e o processador e liga sozinho alguns ajustes feitos para eles. **Nada disto foi testado nessas máquinas, porque não as temos**, e não prometemos ganho. Se ajudou ou atrapalhou, conte para a gente.
+
+- **Placas AMD e Intel:** menos shaders preparados ao mesmo tempo, cuidados próprios no ray tracing, um relógio mais preciso para a geração de quadros e uma abertura mais cuidadosa depois de a placa cair duas vezes seguidas.
+- **Processadores AMD:** o motor pula uma limpeza de memória que só faz falta no console. Nos **Intel** diferentes do nosso, ele troca de uma vez as instruções do console que esses processadores não têm.
+- **PCs de poucos núcleos** (até 12 threads, como os de 6 núcleos): o motor faz menos tarefas ao mesmo tempo, no preparo dos quadros e na leitura do disco, para sobrar processador para o jogo.
+- **Placas de pouca memória** (até uns 12 GB): o motor guarda espaço para a geração de quadros e, até 10 GB, usa blocos menores de memória. Nas NVIDIA com menos de 20 GB, um aviso de memória cheia não prende mais a geração de quadros em 2x. A placa integrada ao processador passa a contar também com a memória do PC.
+- **Alguns processadores com dois blocos de núcleos (como o Ryzen 9 7950X3D) ou com núcleos de baixo consumo (como os Core Ultra 100H):** o FAVELA escolhe os núcleos que o jogo usa. Para desligar: Configurações > Lançador > **Deixar o FAVELA escolher os núcleos**.
+
+**O jogo piorou?** Em F10 > Experimentos, ligue **Desligar as regras automáticas deste PC** e abra o jogo de novo. Isso não desliga tudo: continuam os cuidados contra defeitos das placas AMD e Intel e o que faz o jogo caber na memória da placa.
+
+### Experimental, desligado
+
+Está no código, mas não muda nada enquanto estiver desligado. Só vai ser ligado depois de provado, e com a imagem igual. As exceções são os ajustes por marca, explicados em **Para outros PCs**, e sete cortes de processador, no primeiro item.
+
+- **Cortes de tempo do processador e da placa:** mais de vinte mudanças novas no preparo e no envio dos quadros, na geometria, nos shaders e no ray tracing. **Sete já saem ligadas**, todas no processador, porque fazem o mesmo trabalho em menos tempo: na nossa primeira medida, num só PC, a varanda do motel foi de 33,5 para cerca de 30 ms por quadro. Falta repetir essa medida, então não é promessa de ganho. As outras saem desligadas, fora as poucas que ligam sozinhas em outros PCs.
+- **Ajustes por marca de placa e de processador (AMD, Intel e NVIDIA):** estes ligam sozinhos, só nas peças a que servem, e não foram testados nelas. O que cada um faz está em **Para outros PCs**.
+- **Consertos em teste:** rosto escuro com maquiagem, pontos soltos nos reflexos da água e no asfalto, clarões no cabelo, janelas distantes piscando e engasgo ao salvar. Estão escritos, mas ainda não foram conferidos no jogo, e nesta versão não há botão para eles. O da luz tremendo à noite já pode ser ligado por você, também sem prova: **Sombra de faróis e postes mais firme**, em F10 > Experimentos.
+- **Limite de espera do Reflex** e **F9 em níveis** continuam como opção, desligados de fábrica. Zona morta, sensibilidade e curva dos analógicos continuam na aba Controle.
+
+### Problemas conhecidos
+
+- **Carro preto por um instante:** num teste nosso em 20/12, com uma versão anterior, dois carros perderam a textura, ficaram quase pretos e voltaram ao normal na hora. Aconteceu uma vez, ainda não sabemos a causa e não há conserto nesta versão. Se você vir, conte pelo **Reportar problema**.
+- **Reflexos com ruído na chuva:** em piso molhado, os reflexos podem sair em manchas quebradas e pontos soltos. Visto com a Reconstrução de Raios desligada.
+- **Rosto escuro com algumas maquiagens:** no salão, certas maquiagens deixam o rosto e as orelhas escuros e brilhantes, e uma personagem pode aparecer assim.
+- **Luz tremendo à noite**, perto de lâmpadas e faróis. Um possível conserto vem desligado e ainda sem prova: **Sombra de faróis e postes mais firme**, em F10 > Experimentos.
+- **Salvar causa um engasgo curto**, de um quadro.
+- Os outros problemas conhecidos continuam: sem ray tracing, ao ar livre, a imagem fica amarelada debaixo de telhados; desligar o ray tracing pode não baixar o tempo de quadro nos perfis Series S e Xbox 360; sombras quadriculadas em algumas cenas; engasgos no som; eco da voz com o DualSense só no controle; voz do jogo só em inglês; parte dos textos do F10 em inglês nos outros idiomas.
+
+### Instalar
+
+Baixe `FAVELA-Setup-0.6.28.exe` e abra com o lançador fechado. Precisa da **sua própria cópia** do jogo, do Windows 11 e do .NET Desktop Runtime 10 x64. O instalador **não traz arquivo do jogo, tabela BCPack nem as DLLs do DLSS e do XeSS**: o lançador baixa essas DLLs das fontes oficiais. O SHA-256 está em `SHA256SUMS.txt`. O instalador não tem assinatura digital, então o Windows pode avisar.
+
+Motor FAVELA-44, commit `3b22a16`, GPL-3.0: https://github.com/lucasmulte/FAVELA/tree/v0.6.28/motor
+
+### Apoio e Discord
+
+O FAVELA é grátis e continua assim. Apoiar é opcional, de qualquer valor, e ajuda a pagar as ferramentas de IA usadas para corrigir erros, melhorar o desempenho e lançar atualizações.
+
+- **Pix, no Brasil:** [LivePix do PlayMULTe](https://livepix.gg/playmulte).
+- **Ko-fi, de qualquer país:** [página do FAVELA no Ko-fi](https://ko-fi.com/favelaa). É novo no lançador: fica ao lado do Pix, em Configurações > Aparência, no cartão **Apoie o FAVELA**.
+- **Discord:** para tirar dúvida, dar ideia ou ajudar a testar, entre no [Discord do FAVELA](https://discord.gg/cEvWbuRT9K). O botão também está na barra da esquerda do lançador.
+
+### English
+
+If you are on 0.6.26, 0.6.25 or 0.6.21, the launcher updates with one click. Saves, settings and mods stay as they are. 0.6.27 was not published: everything it would have is here.
+
+This is a big version, in the engine and in the launcher. Tested by the team on **a single PC, with an Intel processor and an NVIDIA RTX 50 card, at 4K**. Nothing was tested on an AMD or Intel card, nor on an AMD processor. This version **does not promise more frames per second**.
+
+**The first start takes longer than usual.** The shader translator changed, so all of them are prepared again, once. On our PC it took about 12 minutes. **Prepare the game now**, on the Play tab, does it before the game opens.
+
+**New**
+
+- **Game sound** (the launcher's Controls tab and F10 > Controller; "Som do jogo" in Portuguese): choose which output the game plays on and how many speakers it uses (automatic, stereo, 2.1, 5.1 or 7.1). You can only choose the speakers Windows says the output has. **Headphones plugged into the controller?** Choose the controller in that list.
+- **F10 menu redone:** each tab now has headings by subject, an option that does nothing is greyed out and says why, and one that only counts after reopening the game says so on its own line. Putting a tab back to default can be undone. There are new options, all off: free roam rain, sharper textures with DLSS, FSR or XeSS, sharper floors and walls at an angle (16x), ray-traced reflections at full resolution, and even frame intervals. The last two may make the game slower, and we have not measured any of them yet.
+- **Screen shape** (Play tab and F10 > Screen and FPS): choose between 16:9, 16:10, 21:9, 32:9, 3:2 and 4:3, with ten new sizes, such as 5120x2160, 3840x1080 and 2880x1920. On wide screens, the radar and the messages can go at the edges or in the middle. **We have not seen any shape other than 16:9 on such a monitor yet:** if something is out of place, tell us.
+- **A voice that reads the subtitles** (Play tab and F10 > Controller), off by default: a voice reads each subtitle as it appears, in the language of the game's texts. It can be the Windows voice, an AI voice that runs on your PC (Portuguese only; the launcher downloads it when you ask) or ElevenLabs, on your own account: then the subtitles' text leaves the PC and may cost money. We have not heard it inside the game yet.
+- **Mods tab:** the launcher can now install 180 of the catalogue's 291 mods with one click; it was 99. That means putting each file in the right place: we did not test each mod inside the game. There are also settings for each mod, installing from a file on your PC, and the **Play without mods** button on the Home tab, which counts for that one time only. Mods with code stay off until you allow them.
+- **Mods with a DLL online:** the mods with a DLL that you left on now go into Multiplayer and Co-op too; before, they always stayed out. If you had already allowed some, the launcher asks once, before your first online game. You can turn it off in **Mods with a DLL online**, on the Mods tab. A server or a friend may refuse mods that differ from theirs. We have not played an online game this way yet.
+- **Online tab:** when a server asks for another version of the mod, the launcher says so before the game opens, with both versions. The online mod is still the one of 0.6.26 (version 185); its author is already on 198, and many servers may refuse ours.
+- **Builds tab:** the search now looks at other code sites besides GitHub, and you can turn that off. An update downloads only what changed, when the site allows it, and can be paused. Before you change builds, the screen shows what goes along and what does not, and you can go back with one click.
+- **Help with pictures for the options:** each option says what it does, what it improves, what it costs and when it counts, and there are 48 comparisons in pictures. The pictures were made to explain, with the difference exaggerated: they are not pictures of the game.
+- **Drawn controller** (Controls tab > My controls): the launcher shows a drawing of your DualSense, DualShock 4 or Xbox controller, or of the keyboard and mouse, and you click a button to change what it does. You can have different buttons on foot, driving and flying. Not checked in the game with a real controller yet.
+- **Achievements and profile:** unlocking every achievement in the game gives you FAVELA's platinum, "Legend of the hill". It is ours: it gives no points and does not show on the Xbox account. The profile only says 100% with all 54 of the game's, and "Steady thirty" now also counts with the game locked at 30. Ten of FAVELA's achievements also have a new picture.
+- **Benchmark:** you can make a series of runs, with a margin of error, and compare up to 3 configurations with yours. The result says whether the card or the processor held your PC back in each place. The button that records the result on the internet is there, but greyed out: the service is not up yet. The short and full routes stay in the same places: results from 0.6.26 can still be compared.
+- **Reports and requirements:** **Report a problem** shows everything that goes along before you send it, and then says whether it arrived, is waiting or was not accepted. The 20 common questions open inside the launcher, with a search and without internet. The requirements only have what was measured.
+- **PCs with two graphics cards** (Settings > Launcher): you can choose which one the game runs on. By default it is the fastest. Changing it has not been tested yet.
+- **Quit the game from F10** (Home tab): the first time it only asks, and choosing it again within 3 seconds closes the game. If a save has already started, the game waits for it to finish. What you did since the last save is lost, and the screen says so first. Not checked by a person yet.
+- **More in the launcher:** buttons for what to try after a failure, closing the game from the launcher, keeping your settings under a name, seeing the game's log with a search and, if you turn it on, using the launcher with a controller.
+- **DLSS 5 (experimental, off by default):** for GeForce RTX 50, with DLSS on. It needs NVIDIA's file `nvngx_dlssnr.dll`, which does not come with FAVELA: you point to yours in the launcher's DLSS 5 line. It is heavy: 9.4 ms per frame at 4K on a laptop RTX 5090. Its picture is not approved yet, and the colour may change.
+
+**Fixed**
+
+- **The sound no longer goes to the DualSense when you plug in the cable.** Over the cable the controller becomes a Windows sound output, and the game followed it: the sound went away. The game now stays on the output it was using, as long as another one is connected. Proved in an automatic test; not checked by a person yet.
+- **Coming back from the map with NVIDIA frame generation:** generation now waits 0.3 seconds before it turns back on after the map, a pause or a loading screen. It used to turn on, off and on again, which gave a jolt. Not checked by a person yet.
+- **Objects that could go missing:** fixed an error that could leave out everything drawn with certain materials. Found in the code and proved in a test; we do not know where in the game it showed.
+- **The launcher offers the way back** if the new version does not open: after two starts in a row in which the game's window does not show up, it asks whether you want to use the previous version's engine. Nothing changes without your yes, the saves stay where they are, and it can be undone.
+- **Global illumination at Ultra is now real Ultra.** Up to 0.6.26, choosing Ultra gave you High, because of a lock of ours. The light that bounces and the reflections now use all of Ultra's rays. It is heavier: 4 to 7 ms per frame in our first measurements, on one PC, at 4K. The Ultra preset now asks for it too; if your screen says **Custom**, choose **Ultra** again. Want more fps? It is the first option to lower to High.
+- **"Start on its own" no longer waits 40 seconds for nothing:** it goes on as soon as the title screen shows. Checked by us on one PC.
+- **Low global illumination works again:** in the Series S, Xbox One and Xbox 360 profiles, the game ran it at High even when asked for less. Now it runs at what the profile asks for, and the picture of those profiles changes. Not compared by us yet.
+- **Cleaner reports:** the path of your folders could go out in the logs that were sent. It is now removed before sending.
+- **Settings that do not get lost:** a value the launcher does not know no longer resets all your options, and a settings file cut short by a power failure is recovered.
+- **A connection that stops half way** no longer hangs the launcher.
+
+### For other PCs
+
+The engine recognises the card and the processor and turns on by itself some settings made for them. **None of this was tested on those machines, because we do not have them**, and we promise no gain. If it helped or made things worse, tell us.
+
+- **AMD and Intel cards:** fewer shaders prepared at once, care of their own in ray tracing, a more precise clock for frame generation, and a more careful start after the card fails twice in a row.
+- **AMD processors:** the engine skips a memory clean-up that only the console needs. On **Intel** processors other than ours, it replaces, once and for all, the console's instructions that those processors do not have.
+- **PCs with few cores** (up to 12 threads, such as those with 6 cores): the engine does fewer things at once, when preparing frames and when reading from the disk, to leave more of the processor to the game.
+- **Cards with little memory** (up to about 12 GB): the engine keeps room for frame generation and, up to 10 GB, uses smaller blocks of memory. On NVIDIA cards with less than 20 GB, a warning that the memory is full no longer holds frame generation at 2x. Graphics built into the processor now also count the PC's memory.
+- **Some processors with two blocks of cores (such as the Ryzen 9 7950X3D) or with low-power cores (such as the Core Ultra 100H):** FAVELA picks the cores the game uses. To turn it off: Settings > Launcher > **Let FAVELA pick the cores**.
+
+**Did the game get worse?** In F10 > Experiments, turn on **Turn off this PC's automatic rules** and open the game again. This does not turn everything off: what guards AMD and Intel cards against faults, and what makes the game fit the card's memory, stays on.
+
+**Experimental, off**
+
+It is in the code, but changes nothing while it is off. It will only be turned on once proved, and with the same picture. The exceptions are the settings by brand, explained in **For other PCs**, and seven processor cuts, in the first item.
+
+- **Processor and graphics card time cuts:** more than twenty new changes in how frames are prepared and sent, in geometry, shaders and ray tracing. **Seven already ship on**, all of them in the processor, because they do the same work in less time: in our first measurement, on one PC, the motel walkway went from 33.5 to about 30 ms per frame. That measurement still has to be repeated, so it is not a promise of a gain. The others ship off, except for the few that turn on by themselves on other PCs.
+- **Settings by brand of card and processor (AMD, Intel and NVIDIA):** these turn on by themselves, only on the parts they are for, and were not tested on them. What each one does is in **For other PCs**.
+- **Fixes being tested:** dark face with make-up, loose dots in the reflections on water and on the road, flashes in the hair, distant windows that flicker, and the hitch when saving. They are written, but not checked in the game yet, and this version has no switch for them. The one for the light that shakes at night can already be turned on by you, also with no proof: **Steadier headlight and street-lamp shadows**, in F10 > Experiments.
+- **Reflex wait limit** and **F9 in levels** remain as options, off by default. Dead zone, sensitivity and curve of the sticks remain in the Controls tab.
+
+**Known issues**
+
+- **A car that turns black for a moment:** in one of our tests on December 20, with an earlier version, two cars lost their texture, turned almost black and came back right away. It was seen once, we do not know the cause yet and there is no fix in this version. If you see it, tell us through **Report a problem**.
+- **Noisy reflections in the rain:** on wet ground, reflections can come out as broken patches and loose dots. Seen with Ray Reconstruction off.
+- **Dark face with some make-up:** in the salon, some make-up leaves the face and ears dark and shiny, and a character can show up like that.
+- **Light that shakes at night**, near lamps and headlights. A possible fix ships off, with no proof yet: **Steadier headlight and street-lamp shadows**, in F10 > Experiments.
+- **Saving causes a short hitch**, of one frame.
+- The other known issues remain: without ray tracing, outdoors, a yellowish picture under roofs; turning ray tracing off may not lower the frame time in the Series S and Xbox 360 profiles; blocky shadows in some scenes; sound stutters; an echo of the voice with the DualSense as controller only; the game's voices only in English; some F10 texts in English in the other languages.
+
 ## 0.6.26
-Lançador 0.6.26 (o mesmo da 0.6.25) + motor <!--motor-0.6.26-->**FAVELA-42** (commit [`c3c112a`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)).
+Lançador 0.6.26 (o mesmo da 0.6.25) + motor **FAVELA-42** (commit [`c3c112a`](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)), GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)).
 
 Quem está na 0.6.25 ou na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 

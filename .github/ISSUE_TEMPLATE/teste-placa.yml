@@ -7,7 +7,7 @@ body:
     id: versao
     attributes:
       label: Versão do FAVELA / FAVELA version
-      placeholder: "0.6.26"
+      placeholder: "0.6.28"
     validations:
       required: true
   - type: input

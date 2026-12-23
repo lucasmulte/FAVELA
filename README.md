@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Versão 0.6.26" src="https://img.shields.io/badge/vers%C3%A3o-0.6.26-107c10">
+  <img alt="Versão 0.6.28" src="https://img.shields.io/badge/vers%C3%A3o-0.6.28-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Motor com licença GPL-3.0" src="https://img.shields.io/badge/motor-GPL--3.0-2f6fb5">
 </p>
@@ -109,20 +109,41 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.26**, com o motor <!--motor-0.6.26-->**FAVELA-42** (commit [`c3c112a`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Versão 0.6.28**, com o motor <!--motor-0.6.28-->**motor a definir**<!--/motor-->:
 
-- **Menos travadinhas** em processadores Intel: os quadros longos caíram de 49 em 3.620 para 5 em 3.716 no nosso teste.
-- **Geração de quadros dinâmica da NVIDIA** com menos atraso, de 3 a 5 ms a menos em um teste ainda incompleto.
-- **Benchmark** mais claro, com milissegundos por quadro e tempo restante certo.
+**Novo**
 
-Tudo o que mudou está nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.26) e no [histórico](CHANGELOG.md).
+- **Som do jogo** (aba Controle do lançador e F10 > Controle): escolha em que saída o jogo toca e quantas caixas usar (automático, estéreo, 2.1, 5.1 ou 7.1).
+- **Menu F10 refeito:** cada aba agora tem títulos por assunto, a opção que não faz efeito fica apagada e diz o motivo, e a que só vale ao reabrir o jogo avisa na própria linha.
+- **Formato da tela** (aba Jogar e F10 > Tela e FPS): escolha entre 16:9, 16:10, 21:9, 32:9, 3:2 e 4:3, com dez tamanhos novos, como 5120x2160, 3840x1080 e 2880x1920.
+- **Voz que lê as legendas** (aba Jogar e F10 > Controle), desligada de fábrica: uma voz lê cada legenda assim que ela aparece, no idioma dos textos do jogo.
+- **Aba Mods:** o lançador agora sabe instalar com um clique 180 dos 291 mods do catálogo; antes eram 99.
+
+**Corrigido**
+
+- **O som não vai mais para o DualSense quando você liga o cabo.**
+- **Voltar do mapa com geração de quadros da NVIDIA:** a geração agora espera 0,3 segundo antes de religar depois do mapa, da pausa e do carregamento.
+- **Objetos que podiam sumir:** corrigido um erro que podia deixar de desenhar tudo o que usasse certos materiais.
+- **O lançador oferece a volta** se a versão nova não abrir: depois de duas tentativas seguidas sem a janela do jogo aparecer, ele pergunta se você quer usar o motor da versão anterior.
+- **Iluminação global em Ultra agora é Ultra de verdade.**
+
+**Experimental, desligado de fábrica**
+
+- **Cortes de tempo do processador e da placa:** mais de vinte mudanças novas no preparo e no envio dos quadros, na geometria, nos shaders e no ray tracing.
+- **Ajustes por marca de placa e de processador (AMD, Intel e NVIDIA):** estes ligam sozinhos, só nas peças a que servem, e não foram testados nelas.
+- **Consertos em teste:** rosto escuro com maquiagem, pontos soltos nos reflexos da água e no asfalto, clarões no cabelo, janelas distantes piscando e engasgo ao salvar.
+- **Limite de espera do Reflex** e **F9 em níveis** continuam como opção, desligados de fábrica.
+
+**A primeira abertura desta versão demora mais que o normal:** os shaders são preparados de novo, uma vez só.
+
+Tudo o que mudou está nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.28) e no [histórico](CHANGELOG.md).
 
 <a id="problemas"></a>
 <a id="relatar"></a>
 
 ## Deu problema?
 
-Veja primeiro as [Perguntas comuns](docs/PERGUNTAS-COMUNS.md). Se não resolver, clique em **Reportar problema** no lançador: ele junta o registro da partida e não pede conta no GitHub. Você também pode [abrir um relato aqui](https://github.com/lucasmulte/FAVELA/issues/new/choose).
+Veja primeiro as [Perguntas comuns](docs/PERGUNTAS-COMUNS.md). Se não resolver, clique em **Reportar problema** no lançador: ele mostra tudo o que vai antes de enviar, e não pede conta no GitHub. Você também pode [abrir um relato aqui](https://github.com/lucasmulte/FAVELA/issues/new/choose).
 
 Dúvidas? [Entre no Discord](https://discord.gg/cEvWbuRT9K).
 
@@ -131,8 +152,8 @@ Dúvidas? [Entre no Discord](https://discord.gg/cEvWbuRT9K).
 ## Privacidade
 
 - **Os seus saves nunca são enviados** ao projeto.
-- **Registros das partidas** só vão se você deixar, já sem o seu nome, IP ou e-mail. Você escolhe na instalação e pode desligar depois.
-- **Reportar problema** só envia com o seu clique: o que você escreveu, os dados do PC, o fim do registro da partida e a lista de quedas, já filtrados.
+- **Registros das partidas** só vão se você deixar, já sem o seu nome, as suas pastas, IP ou e-mail. Você escolhe na instalação e pode desligar depois.
+- **Reportar problema** só envia com o seu clique, depois de mostrar o conteúdo.
 - O contador **"online agora"** manda só um número aleatório e pode ser desligado. O **FPS da comunidade** vem desligado.
 
 O que vai e o que não vai, item por item: [Perguntas comuns](docs/PERGUNTAS-COMUNS.md#o-favela-envia-o-registro-das-partidas).
@@ -153,7 +174,7 @@ O FAVELA é grátis para todos e continua assim. Se quiser ajudar, é opcional e
 O motor é **GPL-3.0-or-later** e existe graças a projetos livres da comunidade: VIctory, larp, ReLarpory, Darner, VODKA e muitos outros. **Todos os nomes, com o que cada um trouxe, estão em [CREDITOS.md](CREDITOS.md) e, para os lugares do benchmark, em [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-Na 0.6.26: zeldapkmn, Darner, VIda, VI-Patch de ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity e skuza-oss/vodka; nos lugares do benchmark, AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0).<!--/creditos-versao-->
+Na 0.6.28: zeldapkmn, Darner, VIda, VI-Patch de ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity e skuza-oss/vodka; nos lugares do benchmark, AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Novos: larp-more-better e Beer; o VODKA 0.9.0 e quem fez cada conserto trazido dele; VI-Ultrawide de outcome (formato da tela); Larp Universal Rain Fix de KetcappDev, com Enlil, kGierek e CUWF (chuva); VISE de letilav0 (legendas); VIctory Bogdy (ajustes por marca); PengVIn; Kelvaroq; e VIrage.<!--/creditos-versao-->
 
 O código que corresponde ao instalador está em [`motor/`](motor/), no commit indicado em [`LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md). O lançador é distribuído em binário, com os termos na pasta `licenses` da instalação. Os componentes da NVIDIA (DLSS, Reflex, Streamline) e da AMD (FidelityFX) são oficiais e seguem as licenças deles. A fonte Manrope usa a SIL OFL 1.1.
 

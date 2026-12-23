@@ -8,7 +8,7 @@ Repository: https://github.com/lucasmulte/FAVELA
 Download: https://github.com/lucasmulte/FAVELA/releases/latest
 License: GPL-3.0-or-later (engine); launcher distributed in binary form with its terms in the install folder
 Languages: Portuguese (pt-BR) and English
-Current version: 0.6.26
+Current version: 0.6.28
 
 ## What it is
 
@@ -73,7 +73,7 @@ Q: Does it send data?
 A: Only optional features: an "online now" counter with a random id, community FPS (off by default) and cleaned game logs with consent. It never sends saves. Details in the README privacy section.
 
 Q: How do I report a problem?
-A: Use "Report a problem" in the launcher, or open an issue on GitHub.
+A: Use "Report a problem" in the launcher, which shows exactly what is sent, or open an issue on GitHub.
 
 ## Links
 

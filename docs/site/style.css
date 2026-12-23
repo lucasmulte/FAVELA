@@ -100,3 +100,4 @@ footer p { max-width: 55%; }
   .actions { margin-top: 24px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+.gallery img{height:auto}.compat{width:100%;border-collapse:collapse}.compat th,.compat td{text-align:left;vertical-align:top;padding:13px 14px 13px 0;border-top:1px solid var(--line)}.compat thead th{border-top:0;font-size:14px;color:var(--dim)}.compat tbody th{font-weight:650;width:30%}.compat td{color:var(--dim)}.compat .sim{color:var(--accent);font-weight:650}.compat td:nth-child(2){width:24%}@media(max-width:680px){.compat thead{display:none}.compat tr{display:block;border-top:1px solid var(--line);padding:12px 0}.compat th,.compat td,.compat tbody th,.compat td:nth-child(2){display:block;border:0;padding:2px 0;width:auto}}

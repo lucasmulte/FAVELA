@@ -2,7 +2,7 @@
 
 *[Versão em português](PERGUNTAS-COMUNS.md)*
 
-Short answers to what comes up most, checked for version 0.6.26. If your question is not here, see [How to report a problem](#how-to-report-a-problem).
+Short answers to what comes up most, checked for version 0.6.28. If your question is not here, see [How to report a problem](#how-to-report-a-problem).
 
 - [Will it run on my PC?](#will-it-run-on-my-pc)
 - [The game does not open](#the-game-does-not-open)
@@ -256,11 +256,11 @@ After an update, the first start can take longer: some shaders may be prepared a
 **Only if you allow it.** The installer asks, with two choices and none preselected. If you accept, at the end of each game the launcher sends the **log** (a text file with what the game did) to the project, after a filter takes out what identifies you.
 
 - **Sent:** graphics card, driver, processor, memory, free disk space, the Windows version and a few of its settings (Developer Mode, GPU scheduling, shader memory), the versions of FAVELA, the engine and the libraries, overlay programs open, the picture options, the time the game started, the code it closed with and the game's technical log. If the game has crashed before, the end of the list of crashes goes too.
-- **Not sent:** your name, the PC's name, IP, e-mail, saves, game files or the BCPack table. The filter removes or replaces them before anything leaves your PC. In 0.6.26, the name of one of your folders can still show up in a file's path (for example, `C:\Users\<usuario>\Desktop\Games`). No filter is perfect: if you want to be certain, leave it off.
+- **Not sent:** your name, the PC's name, your folders, IP, e-mail, saves, game files or the BCPack table. The filter removes or replaces them before anything leaves your PC. No filter is perfect: if you want to be certain, leave it off and use **Report a problem**, which shows the text first.
 - **Where it goes:** to the project's service, on Cloudflare. As with any website, Cloudflare sees your internet address at the moment of sending; FAVELA's service does not store it. Only the people who run the project read the logs. Today they are not published.
 - **For how long:** normal games, 30 days; games with a problem and your own reports, 60 days. Then the service deletes them. The project may keep a copy to study a defect.
 - **Without internet:** they are kept on your PC for up to 14 days and go when possible.
-- **To turn it off:** in the launcher, **Settings → Launcher**, untick **Send logs**. While it is off, no log goes by itself. The ones still waiting stay on your PC and only go if you turn it on again.
+- **To turn it off:** in the launcher, **Settings → Launcher**, untick **Send logs**. The ones still waiting on your PC are deleted right away.
 
 ## How to report a problem
 
@@ -269,15 +269,17 @@ After an update, the first start can take longer: some shaders may be prepared a
 If the game crashed and you left **Send logs** on, the game's log already goes by itself. To tell what happened, or for a problem that does not crash the game:
 
 1. In the launcher, click **Report a problem** (at the top of the window).
-2. Write in *What happened?* what you did and what you saw. Your PC's details, the end of the last game's log and the end of the list of crashes go with it, already filtered. The window shows a summary of that.
-3. Click **Send the report**. No GitHub account needed.
+2. If it is an error FAVELA already knows, the window says what to try first.
+3. Write in *What happened?* what you did and what you saw. The rest of the window is everything that goes with it: you can read, change and delete it.
+4. Click **Send the report**. No GitHub account needed.
 
-**How to know it arrived:** you see **Report sent**, with a code (for example, `K7QM-4TXD`). Keep the code if you are talking to someone from the project. Without a connection, the window says the report was kept: with **Send logs** on, it goes by itself the next time you open the launcher. A copy, **FAVELA-relato-….zip**, stays on your Desktop.
+**How to know it arrived:** you see **It arrived**, with a code (for example, `K7QM-4TXD`). Keep the code if you are talking to someone from the project. If you see **It is waiting**, there was no connection or this hour's limit was reached: the report goes by itself the next time you open the launcher. The window lists this PC's latest reports.
 
-**What does NOT go:** your user name, the PC's name, internet addresses and e-mails are replaced by marks like `<USER>` and `<PATH>`. Saves, game files, keys and the BCPack table never go.
+**What does NOT go:** your user name, the PC's name, your folders, internet addresses and e-mails are replaced by marks like `<USER>` and `<PATH>`. Saves, game files, keys and the BCPack table never go.
 
 Other buttons in the window:
 
+- **Add a picture…:** puts a picture you choose in the file on the Desktop. It does **not** go with the direct report, and the filter cannot read pictures: check that your name is not in it.
 - **Open on GitHub:** saves a **FAVELA-relato-….zip** file on the Desktop and opens a **public** issue, with your GitHub account, for you to drag the file. The .zip carries more than the direct report: the game's whole log, your game settings and the launcher's errors, filtered too.
 - **Copy the report text:** copies the text so you can paste it anywhere (Ctrl+V).
 - **Open the report's folder:** shows the .zip file on the Desktop.
