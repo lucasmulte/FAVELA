@@ -127,12 +127,37 @@ fn place(tab: usize) -> String {
 // ---- the first page ----
 
 /// The rows of the first page before the options changed: the preset, the
-/// mark, the search, leaving the game, and the heading of what was changed.
-pub(super) const HOME_TOP: usize = 5;
-const HOME_MARK: usize = 1;
-const HOME_SEARCH: usize = 2;
-const HOME_EXIT: usize = 3;
-const HOME_HEADING: usize = 4;
+/// ways to what is asked for the most (23/12: the pad drawn, the mods, and
+/// their small window, whose key is picked right there: with none it never
+/// opens, and nobody knew it was there), the mark, the search, leaving the
+/// game, and the heading of what was changed.
+pub(super) const HOME_TOP: usize = 8;
+pub(super) const HOME_PAD: usize = 1;
+const HOME_MODS: usize = 2;
+const HOME_WINDOW: usize = 3;
+const HOME_MARK: usize = 4;
+const HOME_SEARCH: usize = 5;
+const HOME_EXIT: usize = 6;
+const HOME_HEADING: usize = 7;
+
+/// The tab "Meu controle" goes to: the drawn one, or the pad's lines where that is off.
+fn pad_tab() -> usize {
+    if desenho::on() { MY_PAD_TAB } else { CONTROL_TAB }
+}
+
+/// The small window's key on the first page, picked there as on the Controle tab.
+fn window_line(line: Line) -> Line {
+    use larp_core::i18n::text;
+    let picked = crate::mods::index_of("window_key").map_or(0, crate::mods::picked);
+    Line {
+        value: if picked == 0 { text("home.mark.no_key").to_owned() } else { crate::mods::WINDOW_KEYS[picked].to_owned() },
+        choosing: true,
+        steps: true,
+        status: window_warning("window_key").map(|w| text(w).to_owned()).unwrap_or_default(),
+        seal: text("menu.effect.now").to_owned(),
+        ..line
+    }
+}
 
 /// Whether the cursor is on "Sair do jogo" (A there is `act_on`'s: asked
 /// for once, then done).
@@ -179,6 +204,9 @@ pub(super) fn home_lines(s: &State) -> Vec<Line> {
     };
     let mut lines = vec![
         preset_line(s, s.menu.edit.filter(|_| at == 0)),
+        action("pad", text("search.open").to_owned(), Pic::CtlGenerico),
+        action("mods", text("search.open").to_owned(), Pic::GrupoFavoritos),
+        window_line(action("window", String::new(), Pic::GrupoJanela)),
         action("mark", mark_key_text(), Pic::Aviso),
         action("search", String::new(), Pic::Busca),
         action("exit", String::new(), Pic::SairJogo),
@@ -207,12 +235,23 @@ pub(super) fn act_on_home(s: &mut State, act: u32) -> bool {
         s.menu.cursor[HOME_TAB] = to;
         return true;
     }
+    if at == HOME_WINDOW && act & (LEFT | RIGHT | DEFAULT) != 0 {
+        step_window_setting(s, "window_key", act & LEFT == 0, act & DEFAULT != 0);
+        return true;
+    }
     if act & CONFIRM == 0 || s.menu.edit.is_some() {
-        // (Nothing to change on the mark's, the search's and the exit's lines.)
-        return act & BACK == 0 && (HOME_MARK..HOME_TOP).contains(&at);
+        // (Nothing to change on the lines that only go somewhere or do something.)
+        return act & BACK == 0 && (HOME_PAD..HOME_TOP).contains(&at);
     }
     match at {
         0 => return false,
+        HOME_PAD => enter(s, pad_tab()),
+        HOME_MODS => enter(s, MODS_TAB),
+        HOME_WINDOW => {
+            // (Where the pad's button for it is too.)
+            enter(s, CONTROL_TAB);
+            s.menu.cursor[CONTROL_TAB] = ROW_WINDOW;
+        }
         HOME_MARK => s.menu.note = Some(mark_note(marca::mark("F10"))),
         HOME_SEARCH => open_search(s),
         _ => {
@@ -634,4 +673,4 @@ pub(super) fn go_part(s: &mut State, part: f32) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

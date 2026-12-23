@@ -184,7 +184,7 @@
     "menu.preset.mine.in_use": "in Benutzung",
     "menu.preset.mine.back": "dorthin zurück",
     "menu.preset.mine.none": "nichts gespeichert",
-    "menu.preset.mine.about": "Die Qualitätsoptionen, wie sie vor der Wahl einer Stufe waren, gespeichert in meu-personalizado.ini (der Launcher liest dieselbe Datei). A, ← oder → stellt sie wieder her.",
+    "menu.preset.mine.about": "Die Qualitätsoptionen, wie sie vor der Wahl einer Stufe waren, gespeichert in meu-personalizado.ini (der Launcher liest dieselbe Datei). {confirm}, ← oder → stellt sie wieder her.",
     "menu.preset.mine.none_note": "Nichts gespeichert: Benutzerdefiniert wird gespeichert, wenn du von dort eine Stufe wählst.",
     "menu.seal.untested": "effect not confirmed on PC",
     "menu.status.no_hooks": "Keine Hooks für diesen Build: Spieleinstellungen bleiben unverändert.",

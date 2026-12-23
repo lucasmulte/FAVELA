@@ -56,7 +56,7 @@ pub(super) mod colour {
     pub(crate) const EDGE: Color32 = OUTLINE;
 }
 
-fn of(tone: Tone) -> Color32 {
+pub(super) fn of(tone: Tone) -> Color32 {
     match tone {
         Tone::Heading | Tone::Text => colour::TEXT,
         Tone::Dim => colour::TEXT_2,
@@ -542,6 +542,8 @@ pub(super) struct Rolls {
     tabs: usize,
     /// 22/12: the pads' drawings as painted last.
     boards: super::desenho::Boards,
+    /// 23/12: the comparison picture beside the list.
+    photos: super::fotos::Photos,
 }
 
 impl Look {
@@ -579,7 +581,15 @@ impl Look {
     /// Whether the last frame was in a transition: the next must be laid
     /// out again though the screen is the same.
     pub(super) fn busy(&self) -> bool {
-        self.busy
+        // (Of the menu alone: nothing else takes a picture that has come.)
+        self.busy || self.marks.is_some_and(|m| m.kind == 1) && self.rolls.photos.busy()
+    }
+
+    /// Whether a comparison picture is still being read (the pictures drawn
+    /// without a card wait for it).
+    #[cfg(any(test, feature = "render-check"))]
+    pub(super) fn waiting(&self) -> bool {
+        self.rolls.photos.waiting()
     }
 
     /// The texture with the picture of `toast`'s notice, sent if it is not
@@ -870,7 +880,7 @@ fn pitch(size: f32) -> f32 {
 }
 
 /// `words` wrapped at `most` points, its lines `pitch(size)` apart.
-fn wrapped(p: &egui::Painter, words: String, size: f32, colour: Color32, most: f32) -> Arc<Galley> {
+pub(super) fn wrapped(p: &egui::Painter, words: String, size: f32, colour: Color32, most: f32) -> Arc<Galley> {
     let mut job = LayoutJob::simple(words, text(size), colour, most);
     for s in &mut job.sections {
         s.format.line_height = Some(pitch(size));
@@ -1173,7 +1183,7 @@ impl Ink<'_> {
 
     /// Entry `entry` in `to`, `alpha` opaque (D2: a white tint; the kit's
     /// pictures have their own colours).
-    fn picture(&self, entry: usize, to: Rect, alpha: f32) -> Option<Fig> {
+    pub(super) fn picture(&self, entry: usize, to: Rect, alpha: f32) -> Option<Fig> {
         let (id, uv, fig) = self.fig(entry, to.height())?;
         self.p.image(id, to, uv, Color32::WHITE.gamma_multiply(alpha));
         Some(fig)
@@ -2011,6 +2021,19 @@ fn paint_compact(ink: &mut Ink, c: &Compact, points: Vec2, fade: &Fade, own: f32
     }
 }
 
+/// `words` on one line `most` wide: in a line's type, or a little smaller
+/// where they do not fit in it, cut with "…" only where they do not fit in the least.
+fn whole_or_smaller(ink: &Ink, words: &str, tone: Color32, most: f32) -> Arc<Galley> {
+    let mut g = ink.line(words, 17.0, tone, most);
+    for size in [15.0, 14.0, 13.0] {
+        if !g.elided {
+            break;
+        }
+        g = ink.line(words, size, tone, most);
+    }
+    g
+}
+
 /// A line of the F10 menu in `row` (§4.4, §4.5): its ground, the pointer's
 /// light, a group's or a pad's picture, the label cut before the badges,
 /// the value between its ‹ › (drawn on the chosen line and the one under
@@ -2058,8 +2081,16 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
     let tone = if line.dim && !line.choosing { quiet } else { value_tone(here, line.choosing) };
     let value = bare(&line.value);
     let right_area = Rect::from_center_size(pos2(row.max.x - 8.0 - STEP.x / 2.0, cy), STEP);
-    // (B36/B42: on one line, at most 45% of the line, cut with "…".)
-    let g = (!value.is_empty()).then(|| ink.line(value, 17.0, tone, row.width() * VALUE_SHARE));
+    // (B36/B42: on one line, at most 45% of the line, or what a short label
+    // leaves (23/12); smaller before it is cut with "…".)
+    let marked = line.mark.filter(|m| ink.has[mark(*m)].is_some());
+    let mark_room = if marked.is_some() { MARK_LINE + 8.0 } else { 0.0 };
+    let g = (!value.is_empty()).then(|| {
+        let label = ink.line(&line.label, 17.0, tone, f32::INFINITY).size().x;
+        let badges = line.badges.len() as f32 * (BADGE + BADGE_GAP) + 8.0;
+        let left = row.max.x - x - label - mark_room - badges - 2.0 * STEP.x - 40.0;
+        whole_or_smaller(ink, value, tone, left.max(row.width() * VALUE_SHARE))
+    });
     let (value_at, left_area) = match &g {
         Some(g) => {
             let v = Rect::from_min_size(pos2(right_area.min.x - 4.0 - g.size().x, value_cy - g.size().y / 2.0), g.size());
@@ -2084,8 +2115,7 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
         end = start - 8.0;
     }
     // The label, cut before them and its mark (never under them).
-    let marked = line.mark.filter(|m| ink.has[mark(*m)].is_some());
-    let room = end - x - if marked.is_some() { MARK_LINE + 8.0 } else { 0.0 };
+    let mut room = end - x - mark_room;
     // (A field with nothing written: its example, quiet.)
     let label_ink = if line.field == Some(false) {
         colour::TEXT_2.gamma_multiply(0.75)
@@ -2094,7 +2124,12 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
     } else {
         colour::TEXT
     };
-    let lg = ink.line(&line.label, 17.0, label_ink, room);
+    // (23/12: where it would be cut, on a line with no ‹ it has that one's room too.)
+    if let (Some(v), true) = (value_at, line.badges.is_empty() && !(here && line.steps)) {
+        room = room.max(v.min.x - 14.0 - x - mark_room);
+        end = end.max(v.min.x - 14.0);
+    }
+    let lg = whole_or_smaller(ink, &line.label, label_ink, room);
     let label_at = pos2(x, cy - lg.size().y / 2.0);
     ink.band(Rect::from_min_size(label_at, lg.size()));
     let label = ink.galley(label_at, lg, label_ink);
@@ -2105,8 +2140,15 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
     // Where the option is kept, small, in what is left before the value.
     let after = label.max.x + if marked.is_some() { MARK_LINE + 20.0 } else { 14.0 };
     if !line.place.is_empty() && end - after >= 56.0 {
-        let g = ink.line(&line.place, 13.0, colour::TEXT_2, end - after);
-        ink.galley(pos2(after, cy - g.size().y / 2.0), g, colour::TEXT_2);
+        let mut g = ink.line(&line.place, 13.0, colour::TEXT_2, end - after);
+        // (23/12: cut, the tab's name alone says more than half of both.)
+        if let (true, Some((_, tab))) = (g.elided, line.place.rsplit_once('\u{203A}')) {
+            g = ink.line(tab.trim(), 13.0, colour::TEXT_2, end - after);
+        }
+        // (And half a name says nothing.)
+        if !g.elided {
+            ink.galley(pos2(after, cy - g.size().y / 2.0), g, colour::TEXT_2);
+        }
     }
     // FAVELA (13/12): whose the option is, after its label (the labels stay in line).
     if let Some(m) = marked
@@ -2278,7 +2320,18 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, ro
     // A light veil over the game, then the panel: its glass at the level
     // chosen (A3, D5), its frame as made over it.
     p.rect_filled(Rect::from_min_size(Pos2::ZERO, points), CornerRadius::ZERO, Color32::from_black_alpha(VEIL));
-    let panel = if screen.drawing.is_some() { super::desenho::panel_in(points) } else { panel_in(points) };
+    // 23/12: the column at the right of the list, where there is room for it
+    // (the virtual keyboard has the whole width while it is up).
+    rolls.photos.begin(p.ctx(), p.ctx().input(|i| i.time));
+    // (As large as with the pad drawn: the menu keeps its size from tab to tab.)
+    let wide = super::desenho::panel_in(points);
+    let column = screen.side.as_ref().filter(|_| screen.drawing.is_none()).and_then(|s| Some((s, super::fotos::wide_in(wide.width() - 48.0)?)));
+    let panel = match column {
+        Some(_) => wide,
+        None if screen.drawing.is_some() => super::desenho::panel_in(points),
+        None => panel_in(points),
+    };
+    let column = column.filter(|_| screen.keyboard.is_none());
     let nine_at = match ink.has[PANEL_FRAME] {
         Some(size) => {
             let pieces = nine(panel.expand(PANEL_EXPAND), PANEL_CORNER, size, PANEL_CUT);
@@ -2430,6 +2483,11 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, ro
     // (A group's name over its lines: lower than a line.)
     const HEADER: f32 = 28.0;
     let mut list = Rect::from_min_max(pos2(body.min.x + side + 18.0, body.min.y), body.max);
+    let column = column.map(|(side, wide)| {
+        let area = Rect::from_min_max(pos2(list.max.x - wide, list.min.y), list.max);
+        list.max.x = area.min.x - 18.0;
+        (side, area)
+    });
     // The virtual keyboard at the foot of the list, which is what is left over it.
     let keyboard = screen.keyboard.as_ref().map(|k| {
         let size = teclado::size();
@@ -2444,7 +2502,8 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, ro
         super::desenho::paint(ink, d, screen, area, &mut rolls.boards)
     });
     let about_wide = list.width() - SCROLL_AREA - 6.0 - 32.0;
-    let about: Vec<Arc<Galley>> = screen.lines.get(screen.at).map_or_else(Vec::new, |line| {
+    // (With the column the words are there, and every line keeps its height.)
+    let about: Vec<Arc<Galley>> = screen.lines.get(screen.at).filter(|_| column.is_none()).map_or_else(Vec::new, |line| {
         let part = |t: &str, size: f32, tone: Color32| (!t.is_empty()).then(|| wrapped(&p, t.to_owned(), size, tone, about_wide));
         [part(&line.about, 14.0, colour::TEXT_2), part(&line.status, 14.0, colour::FOCUS), part(&line.seal, 13.0, of(line.tone))]
             .into_iter()
@@ -2504,6 +2563,9 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, ro
         paint_scroll(&p, &s, over, held);
         s
     });
+    if let Some((side, area)) = column {
+        super::fotos::paint(ink, side, screen, area, &mut rolls.photos);
+    }
     // An open list, over the chosen line.
     let dropdown = match screen.dropdown.as_ref() {
         None => None,
@@ -2523,7 +2585,15 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, ro
                 bar_held: mix(fade.t, fade.was.pressed == Some(bar), screen.pressed == Some(bar)),
             };
             let (title, value) = line.map_or(("", ""), |l| (l.label.as_str(), bare(&l.value)));
-            let room = Rect::from_min_size(Pos2::ZERO, points);
+            // (23/12: beside the list's own lines, never over the menu's head,
+            // where the list has the height for it whole.)
+            let whole = Rect::from_min_size(Pos2::ZERO, points);
+            let high = DROP_MENU.head + DROP_MENU.items as f32 * DROP_MENU.item + DROP_MENU.air;
+            let room = if list.height() >= high {
+                Rect::from_min_max(pos2(0.0, list.min.y - DROP_MARGIN), pos2(points.x, list.max.y + DROP_MARGIN))
+            } else {
+                whole
+            };
             Some(paint_dropdown(ink, d, title, value, room, width, anchor.max.x - width, anchor.min.y + 20.0, &DROP_MENU, m, fade.t))
         }
     };
@@ -3275,6 +3345,47 @@ pub(super) mod tests {
         }
     }
 
+    /// 23/12: the column beside the list has the chosen line's words, whole,
+    /// over nothing else and inside the panel, with a picture and without
+    /// one, for the longest there are; every line keeps its height. Without
+    /// room for it the words are under the chosen line, as before.
+    #[test]
+    fn the_column_has_the_chosen_lines_words() {
+        let Some(mut look) = bare_look() else { return };
+        let photo = super::super::fotos::Photo {
+            set: "none-such".into(),
+            levels: ["Baixo", "Médio", "Alto"].map(|l| (l.to_lowercase(), l.to_owned())).to_vec(),
+            at: 2,
+            known: true,
+            note: "Imagem criada para explicar, com a diferença exagerada. Não é foto do jogo.".into(),
+        };
+        let words = |n: usize| "palavra ".repeat(n / 8).trim_end().to_owned();
+        for (photo, long) in [(Some(photo), 300), (None, 546)] {
+            for (size, scale) in [((1280, 720), 1.0), ((1280, 800), 1.0), ((1920, 1080), 1.0), ((3840, 2160), 1.0), ((1280, 720), 1.5)] {
+                let mut screen = super::super::tests::screen(20, 3);
+                screen.side = Some(super::super::fotos::Side { icon: Icon::Image, photo: photo.clone() });
+                (screen.lines[3].about, screen.lines[3].status, screen.lines[3].seal) = (words(long), words(88), words(96));
+                screen.note = Some((words(120), Tone::Later));
+                screen.ui_scale = scale;
+                let frame = look.frame(&Shown::Menu(screen.clone()), size, 0.0);
+                let l = laid_menu(&frame);
+                let chosen = l.rows.iter().find(|r| r.at == 3).unwrap();
+                let about = &l.texts.iter().find(|(_, t)| *t == screen.lines[3].about).unwrap().0;
+                if scale > 1.0 {
+                    assert!(chosen.row.contains_rect(*about), "no room for the column: as before");
+                    continue;
+                }
+                let edge = l.scroll.is_some().then_some(SCROLL_AREA).unwrap_or(0.0) + chosen.row.max.x;
+                assert!(l.rows.iter().all(|r| r.row.height() <= 40.5) && about.min.x > edge, "{size:?}: {about:?} past {edge}");
+                let foot = l.hints.iter().map(|h| h.0.min.y).fold(f32::MAX, f32::min);
+                for text in [&screen.lines[3].about, &screen.lines[3].status, &screen.lines[3].seal] {
+                    let r = l.texts.iter().find(|(_, t)| t == text).unwrap().0;
+                    assert!(l.panel.contains_rect(r) && r.max.y < foot, "{size:?}: {r:?} in {:?} over {foot}", l.panel);
+                }
+            }
+        }
+    }
+
     /// C5 `hit_devolve_aba_linha_seta`: a tab, a line and its two arrows,
     /// each by its number.
     #[test]
@@ -3370,6 +3481,18 @@ pub(super) mod tests {
         assert_eq!(numbers, (10..18).collect::<Vec<_>>());
         assert!(drop.scroll.is_some(), "twenty do not fit: a bar");
         assert_eq!(laid_menu(&frame).hit(drop.items[3].1.center()), Some(Hit::List(13)));
+        // 23/12: its last item chosen on the first line, it goes no higher than the lines.
+        for size in [(1280, 720), (1280, 800), (1920, 1080), (3840, 2160)] {
+            let mut screen = super::super::tests::screen(20, 0);
+            screen.side = Some(super::super::fotos::Side { icon: Icon::Image, photo: None });
+            screen.dropdown = Some(Dropdown { items: (0..8).map(|i| format!("carro {i}")).collect(), chosen: 7, first: 0, ..Default::default() });
+            let frame = look.frame(&Shown::Menu(screen), size, 0.0);
+            let l = laid_menu(&frame);
+            let drop = l.dropdown.as_ref().expect("the open list");
+            let (first, last) = (drop.items[0].1, drop.items[7].1);
+            let foot = l.hints.iter().map(|h| h.0.min.y).fold(f32::MAX, f32::min);
+            assert!(first.min.y - DROP_MENU.head >= l.rows[0].row.min.y - 1.0 && last.max.y < foot, "{size:?}: {first:?} to {last:?}");
+        }
     }
 
     /// M-F5: the version after the logo, from the first line of `VERSAO.txt`.

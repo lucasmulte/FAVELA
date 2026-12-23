@@ -374,9 +374,10 @@ pub(super) fn panel_in(points: Vec2) -> Rect {
 }
 
 /// How high the drawing is in a list `room` points high: the lines under it
-/// keep the rest.
+/// keep the rest (23/12: six of them on 1080p, so that whose drawing it is,
+/// the presets and the button are all in sight as the tab opens).
 pub(super) fn height_in(room: f32) -> f32 {
-    (room * 0.58).min(560.0).max(1.0)
+    (room * 0.56).min(560.0).max(1.0)
 }
 
 /// The labels' words: a button's name, and what it does.
@@ -518,12 +519,15 @@ fn pad_layout(ink: &Ink, d: &Drawing, model: &Model, area: Rect) -> (Rect, Vec<L
 }
 
 /// The keyboard and the mouse beside each other, their labels in a row over
-/// and a row under them.
+/// and a row under them; the mouse's, whose names are the longest, one over
+/// the other (23/12: side by side they were cut).
 fn keys_layout(ink: &Ink, d: &Drawing, keyboard: &Model, mouse: &Model, area: Rect) -> (Vec<Rect>, Vec<Label>) {
     let row = LABEL + 18.0;
     let room = (area.height() - 2.0 * row).max(1.0);
     const BETWEEN: f32 = 36.0;
-    let mouse_high = room.min(area.width() * 0.16 * mouse.ratio);
+    /// From a mouse's label to the one over it.
+    const STEP: f32 = LABEL + 4.0;
+    let mouse_high = (room - 2.0 * (STEP - 8.0)).max(1.0).min(area.width() * 0.16 * mouse.ratio);
     let mouse_wide = mouse_high / mouse.ratio;
     let wide = (area.width() - mouse_wide - BETWEEN).min(room / keyboard.ratio).max(1.0);
     // (The pair in the middle, where the height is what binds.)
@@ -553,8 +557,9 @@ fn keys_layout(ink: &Ink, d: &Drawing, keyboard: &Model, mouse: &Model, area: Re
                 if above != top {
                     continue;
                 }
-                let (name, does, wide) = words(ink, p, if board == 1 { (to - from) / 2.0 - 8.0 } else { 220.0 });
-                if used + wide + 8.0 > to - from {
+                let (name, does, wide) = words(ink, p, if board == 1 { to - from - 48.0 } else { 300.0 });
+                let full = if board == 1 { fit.len() == 2 } else { used + wide + 8.0 > to - from };
+                if full {
                     continue;
                 }
                 used += wide + 8.0;
@@ -562,6 +567,26 @@ fn keys_layout(ink: &Ink, d: &Drawing, keyboard: &Model, mouse: &Model, area: Re
                 fit.push((n, name, does, wide, r.min + vec2(ax, ay) * r.size()));
             }
             fit.sort_by(|a, b| a.4.x.total_cmp(&b.4.x));
+            if board == 1 {
+                // The left part's outside, from the left; the other nearer the
+                // mouse, from the right: the first's line goes down beside it.
+                let two = fit.len() == 2;
+                for (at, (n, name, does, wide, end)) in fit.into_iter().enumerate() {
+                    let outer = two && at == 0;
+                    let row = at as f32 * STEP;
+                    let y = if top { area.min.y + row } else { area.max.y - LABEL - row };
+                    let rect = Rect::from_min_size(pos2(if outer { from } else { to - wide }, y), vec2(wide, LABEL));
+                    let edge = if top { rect.max.y } else { rect.min.y };
+                    let x = if outer { from + 24.0 } else { rect.center().x };
+                    let mut line = vec![pos2(x, edge)];
+                    if outer {
+                        line.push(pos2(x, edge + if top { STEP + 2.0 } else { -STEP - 2.0 }));
+                    }
+                    line.push(end);
+                    labels.push(Label { n, rect, line, name, does, name_last: false });
+                }
+                continue;
+            }
             let xs = spread(&fit.iter().map(|f| (f.4.x, f.3)).collect::<Vec<_>>(), from, to);
             for (&x, (n, name, does, wide, end)) in xs.iter().zip(fit) {
                 let y = if top { area.min.y } else { area.max.y - LABEL };

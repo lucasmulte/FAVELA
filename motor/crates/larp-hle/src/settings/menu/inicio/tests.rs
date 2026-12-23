@@ -80,7 +80,7 @@ fn the_menu_opens_as_it_was_left() {
     assert!(!searching(), "closed: letters are the game's");
     assert_eq!(Menu::from_file(&file::File::parse(&s.file.text())).tab, 10);
     let m = Menu::from_file(&file::File::parse("[menu]\nmenu_tab = nada\nmods_groups = world, nonsense\n"));
-    assert_eq!((m.tab, m.toggled.len()), (MODS_TAB, 1));
+    assert_eq!((m.tab, m.toggled.len()), (FIRST_TAB, 1));
     let _ = std::fs::remove_file(path);
 }
 
@@ -113,6 +113,48 @@ fn the_first_page_shows_what_was_changed() {
     assert_eq!(s.menu.tab, tab_of("fps_counter"));
     assert_eq!(option_at(&s), Some(o), "on its own line");
     QUEUED.store(queued, Relaxed);
+    let _ = std::fs::remove_file(path);
+}
+
+/// 23/12: the first page leads to the pad drawn and to the mods, and the
+/// small window's key is picked there: written to the file, said on its
+/// line, and taken back by the default.
+#[test]
+fn the_first_page_leads_to_what_is_asked_for_the_most() {
+    let _alone = alone();
+    let _globals = crate::settings::test_globals();
+    let (mut s, path) = menu_state("inicio-caminhos", "");
+    for (row, tab, at) in [(HOME_PAD, pad_tab(), None), (HOME_MODS, MODS_TAB, None), (HOME_WINDOW, CONTROL_TAB, Some(ROW_WINDOW))] {
+        enter(&mut s, HOME_TAB);
+        s.menu.cursor[HOME_TAB] = row;
+        act_on_rest(&mut s, CONFIRM, false);
+        assert_eq!(s.menu.tab, tab, "row {row}");
+        assert!(at.is_none_or(|at| s.menu.cursor[tab] == at), "row {row}");
+    }
+    let key = crate::mods::index_of("window_key").unwrap();
+    let before = crate::mods::picked(key);
+    crate::mods::choose(key, 0);
+    enter(&mut s, HOME_TAB);
+    s.menu.cursor[HOME_TAB] = HOME_WINDOW;
+    let value = |s: &State| lines_of(s).0[HOME_WINDOW].value.clone();
+    assert_eq!(value(&s), larp_core::i18n::text("home.mark.no_key"), "none is said in words");
+    for _ in 0..4 {
+        act_on_rest(&mut s, RIGHT, false);
+    }
+    assert_eq!((value(&s).as_str(), s.menu.tab), ("F4", HOME_TAB));
+    assert!(s.file.text().contains("mods_window_key = F4"), "{}", s.file.text());
+    act_on_rest(&mut s, LEFT, false);
+    assert_eq!(value(&s), "F3");
+    act_on_rest(&mut s, DEFAULT, false);
+    assert_eq!(crate::mods::picked(key), 0);
+    // Left and right on the lines that only go somewhere change nothing and stay.
+    for row in [HOME_PAD, HOME_MODS] {
+        s.menu.cursor[HOME_TAB] = row;
+        act_on_rest(&mut s, RIGHT, false);
+        assert_eq!(s.menu.tab, HOME_TAB);
+    }
+    crate::mods::choose(key, before);
+    tell_window();
     let _ = std::fs::remove_file(path);
 }
 
@@ -406,8 +448,9 @@ fn f10_fotos_grau() {
     }
     let light_tab = tab("menu.tab.light");
     enter(&mut s, light_tab);
-    s.menu.cursor[light_tab] = 1;
-    let o = option_at(&s).unwrap();
+    // (By its key: the sections put the lines in another order than the table's.)
+    let o = option(&s, "directional_shadow_quality");
+    s.menu.cursor[light_tab] = (0..200).find(|&at| { s.menu.cursor[light_tab] = at; option_at(&s) == Some(o) }).unwrap();
     for size in [(1280, 720), HD, (3840, 2160)] {
         s.opts[o].wanted = Some(1);
         shot(&s, "sombra-antes", size, false);
@@ -437,6 +480,94 @@ fn f10_fotos_grau() {
     let _ = std::fs::remove_file(path);
 }
 
+/// `LARP_F10_SO=inicio,letras`: only the pictures whose name begins so.
+pub(in super::super) fn wanted(name: &str) -> bool {
+    let only = std::env::var("LARP_F10_SO").unwrap_or_default();
+    only.is_empty() || only.split(',').any(|o| name.starts_with(o))
+}
+
+/// 23/12: pictures of the column beside the list, to `LARP_F10_RENDER_DIR`,
+/// with the comparison pictures of `LARP_AJUDAS_ART`: options at more than
+/// one of their values, one with none known, one with no picture, an open
+/// list and the preset, at 720p, 800p, 1080p and 4K and with large letters.
+#[test]
+#[ignore = "F10's pictures, drawn on the CPU; runs through the queue, in release"]
+fn f10_comparacao() {
+    let _alone = alone();
+    let Some(dir) = std::env::var_os("LARP_F10_RENDER_DIR").map(PathBuf::from) else { return };
+    let kit = std::env::var_os("LARP_F10_KIT").map_or_else(|| PathBuf::from(r"X:\favela\launcher\assets\ui"), PathBuf::from);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut s, path) = menu_state("comparacao", "");
+    s.menu.live = "63 (32) fps".to_owned();
+    const HD: (u32, u32) = (1920, 1080);
+    // (Option, value, and whether a picture is there: at its own level, or as an example.)
+    const SHOWN: &[(&str, Option<&str>, Option<bool>)] = &[
+        ("directional_shadow_quality", Some("low"), Some(true)),
+        ("directional_shadow_quality", Some("ultra"), Some(true)),
+        ("reflection_quality", None, Some(false)),
+        ("upscaler_mode", Some("quality"), Some(true)),
+        ("frame_generation", Some("2x"), Some(true)),
+        ("host_rt", Some("on"), Some(true)),
+        ("host_rt", Some("off"), Some(true)),
+        ("heat_haze", Some("on"), Some(true)),
+        ("first_person", Some("on"), Some(true)),
+        ("global_illumination_quality", Some("high"), Some(true)),
+        ("crowd_density", Some("150%"), Some(true)),
+        ("water_quality", Some("medium"), Some(true)),
+        ("draw_scale", Some("20%"), Some(true)),
+        ("resolution", Some("3840x2160"), Some(true)),
+        ("overlay_opacity", None, None),
+    ];
+    for tag in ["pt-BR", "en"] {
+        larp_core::i18n::set_language(Some(tag));
+        let shot = |s: &State, name: &str, size: (u32, u32), light: bool| {
+            if !wanted(name) {
+                return;
+            }
+            let to = dir.join(format!("comparacao-{tag}-{name}-{}x{}.png", size.0, size.1));
+            for c in menu::retrato::fotografa(&screen_of(s), size, light, &kit, &to).into_iter().flatten() {
+                println!("CORTADO\t{tag}\t{name}\t{}x{}\t{c}", size.0, size.1);
+            }
+        };
+        enter(&mut s, HOME_TAB);
+        s.menu.cursor[HOME_TAB] = 0;
+        for size in [(1280, 720), (1280, 800), HD, (3840, 2160)] {
+            shot(&s, "inicio", size, false);
+        }
+        s.menu.cursor[HOME_TAB] = HOME_WINDOW;
+        shot(&s, "inicio-janelinha", HD, false);
+        for &(key, value, picture) in SHOWN {
+            let o = option(&s, key);
+            s.opts[o].wanted = value.map(|v| s.opts[o].def.choices.iter().position(|c| c.text == v).unwrap());
+            let t = tab_of(key);
+            enter(&mut s, t);
+            s.menu.cursor[t] = (0..200).find(|&at| { s.menu.cursor[t] = at; option_at(&s) == Some(o) }).unwrap();
+            let side = screen_of(&s).side.expect("the column");
+            if std::env::var_os("LARP_AJUDAS_ART").is_some() {
+                assert_eq!(side.photo.as_ref().map(|p| p.known), picture, "{key}");
+            }
+            shot(&s, &format!("{key}-{}", value.unwrap_or("padrao")), HD, false);
+            if key == "directional_shadow_quality" && value == Some("ultra") {
+                for size in [(1280, 720), (1280, 800), (3840, 2160)] {
+                    shot(&s, key, size, false);
+                }
+                shot(&s, "sobre-claro", HD, true);
+                let k = own_index(MENU_SCALE_KEY).unwrap();
+                s.menu.set_own(k, Some("150".to_owned()));
+                shot(&s, "letras-150", HD, false);
+                s.menu.set_own(k, None);
+            }
+            if key == "upscaler_mode" {
+                act_on_rest(&mut s, CONFIRM, false);
+                shot(&s, "lista-aberta", HD, false);
+                set_list(&mut s, None);
+            }
+        }
+    }
+    larp_core::i18n::set_language(Some("en"));
+    let _ = std::fs::remove_file(path);
+}
+
 /// Pictures of F10 with its own options and words, at 720p, 1080p and 4K, in
 /// Portuguese and English, to `LARP_F10_RENDER_DIR`; and the pieces of text
 /// that did not fit, said (a name of a tab or of a group cut is a failure).
@@ -459,6 +590,9 @@ fn f10_fotos() {
     for tag in ["pt-BR", "en"] {
         larp_core::i18n::set_language(Some(tag));
         let mut shot = |s: &State, name: &str, size: (u32, u32), light: bool| {
+            if !wanted(name) {
+                return;
+            }
             let to = dir.join(format!("{tag}-{name}-{}x{}.png", size.0, size.1));
             let screen = screen_of(s);
             let names: Vec<String> = screen.tabs.iter().map(|t| t.name.clone()).chain(screen.groups.iter().map(|g| g.name.clone())).collect();

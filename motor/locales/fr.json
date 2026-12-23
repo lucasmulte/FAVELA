@@ -184,7 +184,7 @@
     "menu.preset.mine.in_use": "en cours",
     "menu.preset.mine.back": "y revenir",
     "menu.preset.mine.none": "rien de gardé",
-    "menu.preset.mine.about": "Les options de qualité comme avant le choix d'un degré, gardées dans meu-personalizado.ini (le lanceur lit le même fichier). A, ← ou → les remet.",
+    "menu.preset.mine.about": "Les options de qualité comme avant le choix d'un degré, gardées dans meu-personalizado.ini (le lanceur lit le même fichier). {confirm}, ← ou → les remet.",
     "menu.preset.mine.none_note": "Rien de gardé : Personnalisé est gardé quand vous choisissez un degré depuis lui.",
     "menu.seal.untested": "effect not confirmed on PC",
     "menu.status.no_hooks": "Aucun hook pour cette version : les paramètres du titre ne sont pas modifiés.",

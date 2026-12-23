@@ -38,6 +38,7 @@ use crate::modules::gameinput::chord;
 
 mod desenho;
 mod formato;
+mod fotos;
 mod grau;
 mod inicio;
 mod instalados;
@@ -133,6 +134,9 @@ const FIRST_SETTINGS_TAB: usize = 6;
 /// options: the first one and the search ([`inicio`]).
 const EXPERIMENTS_TAB: usize = 15;
 const HOME_TAB: usize = 16;
+/// 23/12: the tab the menu opens on the first time: the first page, with the
+/// preset, the search and the way out of the game (the mods' before).
+const FIRST_TAB: usize = HOME_TAB;
 const SEARCH_TAB: usize = 17;
 /// 22/12: the player's own pad, or keyboard and mouse, drawn ([`desenho`]):
 /// the first of the controls' group, there as [`desenho::on`] says.
@@ -552,7 +556,7 @@ impl Menu {
         let own = own_from_file(&value);
         let saved_tab = value(TAB_KEY).and_then(|t| inicio::tab_named(&t));
         let toggled = value(GROUPS_KEY).map(|t| groups_of(&t)).unwrap_or_default();
-        Menu { sections: secoes::asked(), favorites, calm, own, saved_tab, tab: saved_tab.unwrap_or(MODS_TAB), toggled, ..Menu::default() }
+        Menu { sections: secoes::asked(), favorites, calm, own, saved_tab, tab: saved_tab.unwrap_or(FIRST_TAB), toggled, ..Menu::default() }
     }
 
     /// The mods kept on top of their tab.
@@ -1207,7 +1211,7 @@ fn close_with(s: &mut State, sources: u32) {
 fn keep_tab(s: &mut State) {
     let Some(name) = inicio::tab_name(s.menu.tab).filter(|_| s.menu.saved_tab != Some(s.menu.tab)) else { return };
     // (Never written, and the tab it opens on without it: nothing to write.)
-    if s.menu.saved_tab.is_none() && s.menu.tab == MODS_TAB {
+    if s.menu.saved_tab.is_none() && s.menu.tab == FIRST_TAB {
         return;
     }
     s.menu.saved_tab = Some(s.menu.tab);
@@ -2515,6 +2519,7 @@ fn screen_of(s: &State) -> Screen {
         live: s.menu.live.clone(),
         keyboard: inicio::screen_keyboard(s),
         drawing: desenho::drawing(s),
+        side: fotos::side(s),
         ..Default::default()
     }
 }

@@ -115,7 +115,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.29**, com o motor <!--motor-0.6.29-->**motor a definir**<!--/motor-->:
+**Versão 0.6.29**, com o motor <!--motor-0.6.29-->**FAVELA-45** (commit [`9ff13c6`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Fotos de comparação** ao lado das opções, no lançador e no F10.
 - **Seu controle desenhado**, com cada botão clicável: DualSense, Xbox, teclado e mouse e outros.

@@ -21,6 +21,8 @@ pub(crate) mod draw;
 mod layout;
 mod look;
 pub mod desenho;
+pub mod fotos;
+mod jpeg;
 pub(crate) mod notice_art;
 #[cfg(test)]
 mod render_check;
@@ -557,6 +559,10 @@ pub struct Screen {
     /// 22/12: the player's pad, or keyboard and mouse, drawn over the lines
     /// ([`desenho`]); `None`: none, the menu as before.
     pub drawing: Option<desenho::Drawing>,
+    /// 23/12: the column at the right of the list, with the chosen option's
+    /// comparison picture over its words ([`fotos`]); `None`: none, the words
+    /// under the chosen line as before.
+    pub side: Option<fotos::Side>,
 }
 
 impl Default for Screen {
@@ -581,6 +587,7 @@ impl Default for Screen {
             live: String::new(),
             keyboard: None,
             drawing: None,
+            side: None,
         }
     }
 }

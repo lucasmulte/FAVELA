@@ -184,7 +184,7 @@
     "menu.preset.mine.in_use": "使用中",
     "menu.preset.mine.back": "返回",
     "menu.preset.mine.none": "尚无保存",
-    "menu.preset.mine.about": "选择档位之前的画质选项，保存在 meu-personalizado.ini（启动器读取同一文件）。按 A、← 或 → 恢复。",
+    "menu.preset.mine.about": "选择档位之前的画质选项，保存在 meu-personalizado.ini（启动器读取同一文件）。按 {confirm}、← 或 → 恢复。",
     "menu.preset.mine.none_note": "尚无保存：从自定义选择档位时会保存它。",
     "menu.seal.untested": "effect not confirmed on PC",
     "menu.status.no_hooks": "当前版本无挂钩：不会更改游戏设置。",

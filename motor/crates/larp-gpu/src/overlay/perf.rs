@@ -534,7 +534,11 @@ mod sampler {
         }
     }
 
-    /// The title's own rate beside the one on the screen: the kit's amber.
+    /// The title's own rate beside the one on the screen: the kit's green, as
+    /// in the menu's head (23/12, the owner's words: "do lado, em VERDE, o FPS
+    /// real"; since the panel had FAVELA's colours it was amber).
+    const OWN_RATE: [u8; 3] = [169, 215, 181];
+    /// What is in use, within its budget: the kit's amber.
     const REAL: [u8; 3] = [243, 165, 108];
 
     /// A warning, quiet: the kit's rose (a spike in the graph, the card's
@@ -851,7 +855,7 @@ mod sampler {
         let mut spans = vec![span(0, big, Tone::Heading)];
         if let Some(own) = own {
             let width = own.chars().count() as u16;
-            spans.push(span(after, own, Tone::Rgb(REAL)));
+            spans.push(span(after, own, Tone::Rgb(OWN_RATE)));
             after += width + 1;
         }
         spans.push(span(after, "fps", Tone::Dim));
@@ -1343,7 +1347,7 @@ mod sampler {
         #[test]
         fn the_simple_view_is_the_rates_alone_and_green_is_the_titles_own() {
             let s = |text: &str, tone: Tone| (text.to_owned(), tone);
-            let (at, own) = (Some((24.0, 41.7)), Tone::Rgb(REAL));
+            let (at, own) = (Some((24.0, 41.7)), Tone::Rgb(OWN_RATE));
             assert_eq!(spans(SIMPLE, at, Some(71.8)), [s("72", Tone::Heading), s("(24)", own), s("fps", Tone::Dim)]);
             assert_eq!(spans(SIMPLE, at, None), [s("24", Tone::Heading), s("fps", Tone::Dim)]);
             // Asked for and standing aside: what is presented is the title's.
@@ -1490,12 +1494,13 @@ mod sampler {
             assert_eq!(super::super::version_of("favela-abc"), None);
         }
 
-        /// FAVELA (20/12): nothing in the panel is green or rainbow: the title's own
-        /// rate is the kit's amber, the memory's colours are ambers and greys.
+        /// FAVELA (20/12): nothing in the panel is rainbow: the memory's colours are
+        /// ambers and greys; the one green is the title's own rate's (23/12).
         #[test]
         fn the_panel_is_ambers_and_greys() {
             let green = |[r, g, b]: [u8; 3]| i32::from(g) > i32::from(r) + 20 && i32::from(g) > i32::from(b) + 20;
             let warm_or_grey = |[r, g, b]: [u8; 3]| (r >= g && g >= b) || r.max(g).max(b) - r.min(g).min(b) <= 40;
+            assert!(green(OWN_RATE), "the owner's word");
             assert!(!green(REAL) && warm_or_grey(REAL));
             assert!(r_over_b(ALERT), "the alert is a rose, not a red");
             for pool in crate::hostmem::POOLS {

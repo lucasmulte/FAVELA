@@ -184,7 +184,7 @@
     "menu.preset.mine.in_use": "używane",
     "menu.preset.mine.back": "wróć do niego",
     "menu.preset.mine.none": "nic nie zapisano",
-    "menu.preset.mine.about": "Opcje jakości sprzed wyboru stopnia, zapisane w meu-personalizado.ini (launcher czyta ten sam plik). A, ← lub → je przywraca.",
+    "menu.preset.mine.about": "Opcje jakości sprzed wyboru stopnia, zapisane w meu-personalizado.ini (launcher czyta ten sam plik). {confirm}, ← lub → je przywraca.",
     "menu.preset.mine.none_note": "Nic nie zapisano: Własne zapisuje się, gdy wybierasz z niego stopień.",
     "menu.seal.untested": "effect not confirmed on PC",
     "menu.status.no_hooks": "Brak hooków dla tej wersji: ustawienia gry nie są zmieniane.",

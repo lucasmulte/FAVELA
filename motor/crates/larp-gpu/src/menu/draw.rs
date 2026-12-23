@@ -390,7 +390,11 @@ impl Renderer {
         for (id, delta) in set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |d| (id, d))) {
             let egui::ImageData::Color(image) = &delta.image;
             let part = (image.size[0] as u32, image.size[1] as u32);
-            let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+            // (Room made once: a comparison picture is half a million pixels.)
+            let mut rgba: Vec<u8> = Vec::with_capacity(image.pixels.len() * 4);
+            for c in &image.pixels {
+                rgba.extend_from_slice(&c.to_array());
+            }
             // Whole: a texture of that size, in place of one of another.
             if delta.pos.is_none() && self.textures.get(id).is_none_or(|t| t.size != part) {
                 let texture = self.texture(host, part)?;

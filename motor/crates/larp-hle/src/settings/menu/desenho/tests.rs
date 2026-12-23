@@ -363,6 +363,9 @@ fn f10_fotos_meu_controle() {
     for tag in ["pt-BR", "en"] {
         larp_core::i18n::set_language(Some(tag));
         let shot = |s: &State, name: &str, size: (u32, u32), light: bool| {
+            if !super::super::inicio::tests::wanted(name) {
+                return;
+            }
             let screen = screen_of(s);
             let drawn = screen.drawing.as_ref().expect("LARP_CONTROLE_ART has the drawings");
             assert!(!drawn.parts.is_empty());
@@ -381,7 +384,7 @@ fn f10_fotos_meu_controle() {
             s.menu.my_pad.seat = FOOT;
         }
         s.menu.my_pad.model = 0;
-        for size in [(1280, 720), (3840, 2160)] {
+        for size in [(1280, 720), (1280, 800), (3840, 2160)] {
             shot(&s, "dualsense", size, false);
         }
         shot(&s, "dualsense-claro", HD, true);
@@ -405,8 +408,49 @@ fn f10_fotos_meu_controle() {
     let _ = std::fs::remove_dir_all(own);
 }
 
+/// 23/12: the first page's own line opens it, on the button.
+#[test]
+fn the_first_page_opens_the_tab() {
+    let _on = On::new();
+    let (mut s, own) = state_in("do-inicio", None);
+    enter(&mut s, super::super::HOME_TAB);
+    s.menu.cursor[super::super::HOME_TAB] = super::super::inicio::HOME_PAD;
+    press(&mut s, CONFIRM);
+    assert_eq!((s.menu.tab, s.menu.cursor[MY_PAD_TAB]), (MY_PAD_TAB, PART_ROW));
+    let _ = std::fs::remove_dir_all(own);
+}
+
+/// 23/12: the tab opens on the button's line with the presets just over it:
+/// both are under the drawing on the smallest screen.
+#[test]
+fn the_presets_are_beside_the_button() {
+    for model in [0, MODELS.len() - 1] {
+        let page = Page { model, ..Page::default() };
+        assert_eq!(page.rows()[PART_ROW], Row::Part);
+        assert_eq!(page.rows()[PART_ROW - 1], Row::Ready);
+    }
+}
+
+/// Without the drawings the tab has all its lines, and its foot says why
+/// there is no drawing (what is wrong with the map comes before).
+#[test]
+fn without_the_drawings_the_tab_says_so() {
+    if std::env::var_os("LARP_CONTROLE_ART").is_some() {
+        return;
+    }
+    let _on = On::new();
+    let (mut s, dir) = state_in("sem-desenho", None);
+    enter(&mut s, MY_PAD_TAB);
+    let screen = screen_of(&s);
+    assert!(screen.drawing.is_none() && screen.side.is_none());
+    assert_eq!(screen.lines.len(), s.menu.my_pad.rows().len());
+    assert_eq!(note(&s), Some((text("my_pad.no_art").to_owned(), Tone::Later)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn the_switch_says_whether_the_tab_is_there() {
+    const { assert!(BY_DEFAULT) };
     assert!(asked(Some("1")) && asked(Some(" 1 ")));
     assert!(!asked(Some("0")), "always a way to turn it off");
     assert_eq!((asked(None), asked(Some(""))), (BY_DEFAULT, BY_DEFAULT));

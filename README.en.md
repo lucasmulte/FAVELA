@@ -115,7 +115,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.29**, with the engine <!--motor-0.6.29-->**motor a definir**<!--/motor-->:
+**Version 0.6.29**, with the engine <!--motor-0.6.29-->**FAVELA-45** (commit [`9ff13c6`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Comparison pictures** beside the options, in the launcher and in F10.
 - **Your controller, drawn**, with every button clickable: DualSense, Xbox, keyboard and mouse, and others.

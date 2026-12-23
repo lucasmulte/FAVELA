@@ -36,9 +36,9 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// The tab without `LARP_F10_DESENHO`: the one word to change once its tests
-/// pass and its pictures are right (and the row of `docs/environment-variables.md`).
-const BY_DEFAULT: bool = false;
+/// The tab without `LARP_F10_DESENHO`: there (the owner's word, 23/12; the row
+/// of `docs/environment-variables.md` says the same).
+const BY_DEFAULT: bool = true;
 
 /// What `LARP_F10_DESENHO` asks.
 fn asked(value: Option<&str>) -> bool {
@@ -154,6 +154,9 @@ enum Row {
     AllBack,
 }
 
+/// Where [`Row::Part`] is, the line the tab opens on.
+const PART_ROW: usize = 3;
+
 impl Page {
     fn pad(&self) -> bool {
         MODELS[self.model] != KEYBOARD
@@ -161,7 +164,8 @@ impl Page {
 
     fn rows(&self) -> [Row; 10] {
         let own = if self.pad() { Row::Sticks } else { Row::Layout };
-        [Row::Model, Row::Seat, Row::Part, Row::Press, Row::PartBack, Row::Ready, own, Row::Undo, Row::SeatBack, Row::AllBack]
+        // (23/12: the presets before the button, seen under the drawing as the tab opens; after it they were only seen by scrolling.)
+        [Row::Model, Row::Seat, Row::Ready, Row::Part, Row::Press, Row::PartBack, own, Row::Undo, Row::SeatBack, Row::AllBack]
     }
 
     /// The drawings of the model chosen.
@@ -437,7 +441,7 @@ pub(super) fn arrive(s: &mut State) {
     settle_part(page);
     if !page.visited {
         page.visited = true;
-        s.menu.cursor[MY_PAD_TAB] = 2;
+        s.menu.cursor[MY_PAD_TAB] = PART_ROW;
     }
 }
 
@@ -801,7 +805,7 @@ pub(super) fn press_part(s: &mut State, n: usize) -> bool {
         return false;
     }
     page.set_part(&part);
-    s.menu.cursor[MY_PAD_TAB] = 2;
+    s.menu.cursor[MY_PAD_TAB] = PART_ROW;
     s.menu.note = None;
     open_actions(s);
     true
@@ -895,7 +899,7 @@ pub(super) fn poll(s: &mut State, now: Instant, wheel: i32) -> bool {
     typed_dropped();
     if let Some(part) = chosen {
         page.set_part(&part);
-        s.menu.cursor[MY_PAD_TAB] = 2;
+        s.menu.cursor[MY_PAD_TAB] = PART_ROW;
         open_actions(s);
     }
     true
@@ -995,8 +999,15 @@ pub(super) fn note(s: &State) -> Option<(String, Tone)> {
     }
     Some(match page.conflict() {
         Some(why) => (why, Tone::Later),
+        // (The package came without the drawings: every line works all the same.)
+        None if !drawn(page) => (text("my_pad.no_art").to_owned(), Tone::Later),
         None => (text(if page.pad() { "my_pad.f10_pad" } else { "my_pad.f10_keys" }).to_owned(), Tone::Dim),
     })
+}
+
+/// Whether the drawings of the model shown are there.
+fn drawn(page: &Page) -> bool {
+    page.boards().iter().all(|b| drawing_of(b).is_some())
 }
 
 /// The drawing over the lines; `None` on another tab, or without its files.
@@ -1006,7 +1017,7 @@ pub(super) fn drawing(s: &State) -> Option<Drawing> {
     }
     let page = &s.menu.my_pad;
     let boards = page.boards();
-    if boards.iter().any(|b| drawing_of(b).is_none()) {
+    if !drawn(page) {
         return None;
     }
     let pick = page.pickable();

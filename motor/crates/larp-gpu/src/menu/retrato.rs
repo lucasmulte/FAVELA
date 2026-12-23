@@ -329,6 +329,15 @@ impl Pintor {
         self.time += 10.0;
         let first = self.look.frame(shown, size, self.time);
         self.tex.aplica(&first);
+        // (A comparison picture is read on a thread: it is waited for, then drawn whole.)
+        for _ in 0..1000 {
+            if !self.look.waiting() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let next = self.look.frame(shown, size, self.time);
+            self.tex.aplica(&next);
+        }
         let second = self.look.frame(shown, size, self.time + 1.0);
         self.tex.aplica(&second);
         second

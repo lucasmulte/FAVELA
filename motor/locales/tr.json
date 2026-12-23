@@ -184,7 +184,7 @@
     "menu.preset.mine.in_use": "kullanımda",
     "menu.preset.mine.back": "ona dön",
     "menu.preset.mine.none": "kayıtlı yok",
-    "menu.preset.mine.about": "Bir basamak seçilmeden önceki kalite seçenekleri, meu-personalizado.ini içinde saklanır (başlatıcı aynı dosyayı okur). A, ← veya → onları geri getirir.",
+    "menu.preset.mine.about": "Bir basamak seçilmeden önceki kalite seçenekleri, meu-personalizado.ini içinde saklanır (başlatıcı aynı dosyayı okur). {confirm}, ← veya → onları geri getirir.",
     "menu.preset.mine.none_note": "Kayıtlı yok: Özel, ondan bir basamak seçtiğinde saklanır.",
     "menu.seal.untested": "effect not confirmed on PC",
     "menu.status.no_hooks": "Bu sürüm için hook yok: oyun ayarları değiştirilmiyor.",

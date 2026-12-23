@@ -227,13 +227,20 @@ pub(super) fn setting(opt: &super::super::Opt, shown: Pick) -> Option<Ladder> {
     let worth = worth_of(opt.def)?;
     let choices = opt.def.choices;
     let amounts: Vec<Option<f64>> = choices.iter().map(|c| amount(worth, c)).collect();
+    Some(ladder(&amounts, standing(opt, shown), opt.env.is_none() && shown.is_none()))
+}
+
+/// The choice option `opt` stands on with `shown` chosen: the variable's
+/// where one fixes it; with none, the layer's own or the title's, if it is
+/// known and a choice.
+pub(super) fn standing(opt: &super::super::Opt, shown: Pick) -> Option<usize> {
+    let choices = opt.def.choices;
     let valued = |v: f64| choices.iter().position(|c| (c.value - v).abs() < 1e-4);
-    let (at, outlined) = match (&opt.env, shown) {
-        (Some((_, v)), _) => (valued(*v), false),
-        (None, Some(i)) => (Some(i), false),
-        (None, None) => (title_at(opt.def.target, choices).or_else(|| opt.title.and_then(valued)), true),
-    };
-    Some(ladder(&amounts, at, outlined))
+    match (&opt.env, shown) {
+        (Some((_, v)), _) => valued(*v),
+        (None, Some(i)) => Some(i),
+        (None, None) => title_at(opt.def.target, choices).or_else(|| opt.title.and_then(valued)),
+    }
 }
 
 /// The layer's own value of an option of its own, as a choice.

@@ -1,5 +1,5 @@
 //! The mods installed in the launcher, to read at the end of the Mods tab
-//! (FAVELA, 22/12/2026; `LARP_F10_INSTALADOS=1`, off until the owner sees it):
+//! (FAVELA, 22/12/2026; there since 23/12, `LARP_F10_INSTALADOS=0` for none):
 //! each one's name and what became of it in this run. Nothing is switched
 //! here: that is the launcher's, for the next game.
 //!
@@ -51,9 +51,9 @@ pub(super) struct Installed {
     became: Became,
 }
 
-/// The mods installed, as the two files say now; none without the switch.
+/// The mods installed, as the two files say now; none with the switch off.
 pub(super) fn read() -> Vec<Installed> {
-    if !larp_core::switch::on(SWITCH) {
+    if larp_core::switch::asked(SWITCH) == Some(false) {
         return Vec::new();
     }
     let Some(result) = std::env::var_os(mods_result::ENV).map(std::path::PathBuf::from).filter(|p| p.is_absolute()) else { return Vec::new() };
@@ -295,6 +295,32 @@ mod tests {
         }
         assert_eq!(asked_beside(std::path::Path::new(r"C:\l\jogo.log.mods.json")).unwrap(), std::path::Path::new(r"C:\l\jogo.log.mods-pedido.json"));
         assert_eq!(asked_beside(std::path::Path::new(r"C:\l\outro.json")), None);
+    }
+
+    /// 23/12: the picture of the list, to `LARP_F10_RENDER_DIR`.
+    #[test]
+    #[ignore = "F10's pictures, drawn on the CPU; runs through the queue, in release"]
+    fn f10_comparacao_instalados() {
+        let Some(dir) = std::env::var_os("LARP_F10_RENDER_DIR").map(std::path::PathBuf::from) else { return };
+        let kit = std::env::var_os("LARP_F10_KIT").map_or_else(|| std::path::PathBuf::from(r"X:\favela\launcher\assets\ui"), std::path::PathBuf::from);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut s, path) = super::super::tests::art_state("instalados-foto");
+        s.menu.open = true;
+        s.menu.tab = MODS_TAB;
+        s.menu.installed = list(ASKED_FILE, RESULT_FILE);
+        for tag in ["pt-BR", "en"] {
+            larp_core::i18n::set_language(Some(tag));
+            jump_end(&mut s, true);
+            for back in [0, 4] {
+                s.menu.cursor[MODS_TAB] -= back;
+                let to = dir.join(format!("comparacao-{tag}-mods-instalados-{back}-1920x1080.png"));
+                for c in larp_gpu::menu::retrato::fotografa(&screen_of(&s), (1920, 1080), false, &kit, &to).into_iter().flatten() {
+                    println!("CORTADO\t{tag}\tinstalados\t{c}");
+                }
+            }
+        }
+        larp_core::i18n::set_language(Some("en"));
+        let _ = std::fs::remove_file(path);
     }
 
     /// The lines come after the small window's, the cursor goes through them
