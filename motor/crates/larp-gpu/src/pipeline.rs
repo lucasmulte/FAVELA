@@ -94,6 +94,25 @@ impl std::fmt::Debug for Shader {
     }
 }
 
+/// The list words a translation reads as root constants (`LARP_LIST_WORD_ROOT`).
+fn list_words(host: &larp_shader::emit::HostShader) -> usize {
+    let word = larp_shader::RootType::Other(larp_shader::emit::USER_LIST_WORD);
+    host.user_data.iter().filter(|u| u.root == word).count()
+}
+
+/// Whether a translation takes root signature room that the one without
+/// promotions gives back ([`Shader::unpromoted`]): promoted table constant
+/// views (`LARP_PROMOTE_TABLE_CBV`), list words read as root constants
+/// (`LARP_LIST_WORD_ROOT`), or a block of list words (`LARP_LIST_BLOCK`),
+/// whose root view costs a dword more than the lists' table. Asked in one
+/// place, so that who decides to go back (`host::HostPipeline::new`) and
+/// who makes the way back agree: with the words left out of the second, a
+/// pipeline of words alone past the 64 dwords went back to the same
+/// translation, its root signature was refused and its draws were dropped.
+pub(crate) fn takes_extra_root(host: &larp_shader::emit::HostShader) -> bool {
+    !host.promoted_cbvs.is_empty() || !host.list_block.is_empty() || list_words(host) > 0
+}
+
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
@@ -171,6 +190,11 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// FAVELA: the title's name for it, from its container (`crate::facewatch`; read anew each time).
+    pub(crate) fn title_name(&self) -> Option<&str> {
+        entry_name(&self.container)
+    }
+
     /// FAVELA: its part in the ambient light, if it has one, looked for in
     /// its container at the first ask (its first dispatch).
     pub(crate) fn ambient(&self) -> Option<crate::ambient::Role> {
@@ -223,9 +247,12 @@ impl Shader {
                 // through the lists, as the translation did without them: with them, one
                 // whose constant views were all promoted would bind lists the host no longer
                 // declares and be refused, and one taken would leave the promoted root views
-                // bound for nothing.
+                // bound for nothing. List words read as root constants (`LARP_LIST_WORD_ROOT`)
+                // the same: with all of them in the root the lists are not declared either, and
+                // a replaced program has no other translation to give the room back with
+                // ([`Shader::unpromoted`]).
                 if let Ok(t) = &done
-                    && !t.host.promoted_cbvs.is_empty()
+                    && takes_extra_root(&t.host)
                     && crate::shader_replace::has(&self.hash, self.stage)
                 {
                     match translate_unpromoted(&self.container, false) {
@@ -343,13 +370,14 @@ impl Shader {
     /// The translation (`quad`: the quad mask variant) with no table
     /// constant view promoted to a root CBV (`LARP_PROMOTE_TABLE_CBV`), for
     /// a pipeline whose stages together would not fit the host's root
-    /// signature with their promotions (`host::HostPipeline::new`): the
-    /// translation itself where it promotes none (a replaced program's
-    /// among them), else one made on first use (cached apart,
-    /// `shader_cache::host_shader_unpromoted`). Said once per program.
+    /// signature with their promotions (`host::HostPipeline::new`), and with
+    /// no list word read as a root constant (`LARP_LIST_WORD_ROOT`), which
+    /// takes room there too: the translation itself where it has neither (a
+    /// replaced program's among them), else one made on first use (cached
+    /// apart, `shader_cache::host_shader_unpromoted`). Said once per program.
     pub(crate) fn unpromoted(&self, quad: bool) -> Option<&Translated> {
         let t = if quad { self.quad_translated()? } else { self.translated()? };
-        if t.host.promoted_cbvs.is_empty() || t.replaced {
+        if !takes_extra_root(&t.host) || t.replaced {
             return Some(t);
         }
         timed(&self.unpromoted[usize::from(quad)], || match translate_unpromoted(&self.container, quad) {
@@ -360,6 +388,7 @@ impl Shader {
                     hash = %self.hash,
                     quad,
                     promoted = t.host.promoted_cbvs.len(),
+                    list_words = list_words(&t.host),
                     "shader: translated again without promoted constant views, for a pipeline whose root \
                      signature would not hold them or that runs without them"
                 );
@@ -1217,6 +1246,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+mod bgcores;
 mod blobs;
 pub(crate) mod samplers;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity, windows_folder};
@@ -1255,6 +1285,13 @@ pub(crate) fn leave_cores(on: bool, cores: usize) {
     make::set_headroom(on, cores);
 }
 
+/// Called by a storage worker before each read (`larp-hle`'s `dstorage`):
+/// in the title's world it keeps to the cores the frame needs least, where
+/// `LARP_BG_ECORES` asks for it.
+pub fn storage_worker_cores() {
+    bgcores::storage(make::in_world_now());
+}
+
 /// The user's limit on the processor went from `old` to `new` percent
 /// (`crate::prep::set_cpu_limit`): the workers past it park at their next
 /// pipeline, those it lets back are woken (`make::cpu_limit_changed`).
@@ -1272,6 +1309,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
+}
+
+/// Whether the first part's pipelines are still being made, though the title
+/// may have its input already (`make::first_part_making`).
+pub fn first_part_making() -> bool {
+    make::first_part_making()
 }
 
 /// Whether the title is kept at its menu while its pipelines are made
@@ -1468,6 +1511,120 @@ pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
 /// on disk (`blobs::entries`), for `crate::prep`'s journal.
 pub(crate) fn blob_folder() -> Option<String> {
     blobs::entries().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod root_room_tests {
+    use super::*;
+    use larp_shader::RootType;
+    use larp_shader::emit::{HostShader, USER_LIST_WORD, UserData};
+
+    fn blank() -> HostShader {
+        HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            list_block: Vec::new(),
+        }
+    }
+
+    /// A translation that reads `own` dwords of the title's user data, then `words` list words
+    /// as root constants, with `promoted` constant views in the root.
+    fn translation(own: u32, words: u32, promoted: u8) -> Translated {
+        let mut host = blank();
+        host.user_data = (0..own)
+            .map(|index| UserData { index, slot: 0, root: RootType::Table, dword: index })
+            .chain((0..words).map(|w| UserData {
+                index: own + w,
+                slot: 1,
+                root: RootType::Other(USER_LIST_WORD),
+                dword: w * 8,
+            }))
+            .collect();
+        for k in 0..promoted {
+            let slot = larp_shader::emit::PROMOTED_CBV_BASE + k;
+            host.root_cbvs.push(slot);
+            host.promoted_cbvs.push((slot, 1, u32::from(k) * 8));
+        }
+        Translated {
+            host,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+        }
+    }
+
+    /// A program with these two translations already made.
+    fn program(stage: &'static str, with: Translated, without: Translated) -> Shader {
+        let unpromoted: [OnceLock<Option<Translated>>; 2] = Default::default();
+        let _ = unpromoted[0].set(Some(without));
+        Shader {
+            stage,
+            hash: String::new(),
+            cull: false,
+            container: Vec::new(),
+            translated: OnceLock::from(Some(with)),
+            quad: OnceLock::new(),
+            unpromoted,
+            ambient: OnceLock::new(),
+        }
+    }
+
+    /// A pipeline past the 64 dwords for its list words alone, no constant view promoted: the
+    /// translations it goes back to have no list word and fit. (They were the same ones: the
+    /// host refused the root signature and every draw of the pipeline was dropped.)
+    #[test]
+    fn list_words_alone_past_the_root_have_a_way_back() {
+        let stages = [
+            // (more than its share by itself, with nothing of ours to give back)
+            program("vertex", translation(40, 0, 0), translation(40, 0, 0)),
+            program("pixel", translation(16, 20, 0), translation(16, 0, 0)),
+        ];
+        let with: u32 = stages.iter().map(|s| s.translated().expect("made").host.root_dwords()).sum();
+        assert!(with > 64, "{with}: the case is not the one meant");
+        assert!(stages.iter().any(|s| takes_extra_root(&s.translated().expect("made").host)));
+        let back: Vec<_> = stages.iter().map(|s| s.unpromoted(false).expect("made")).collect();
+        assert!(back.iter().all(|t| list_words(&t.host) == 0), "a list word is still in the root");
+        let without: u32 = back.iter().map(|t| t.host.root_dwords()).sum();
+        assert!(without <= 64, "{without} dwords after going back");
+    }
+
+    /// Promoted views go back as before, with or without list words beside them; a translation
+    /// with neither, or a replacement's, stays itself.
+    #[test]
+    fn only_what_takes_room_is_translated_again() {
+        for (words, promoted) in [(0, 2), (3, 2), (3, 0)] {
+            let s = program("pixel", translation(8, words, promoted), translation(8, 0, 0));
+            let back = s.unpromoted(false).expect("made");
+            assert!(!takes_extra_root(&back.host), "{words} words, {promoted} promoted");
+        }
+        // (a block of list words alone, too)
+        let mut block = translation(8, 0, 0);
+        block.host.list_block = vec![(1, 0)];
+        let s = program("pixel", block, translation(8, 0, 0));
+        assert!(s.unpromoted(false).expect("made").host.list_block.is_empty());
+        let s = program("pixel", translation(8, 0, 0), translation(9, 0, 0));
+        assert_eq!(s.unpromoted(false).expect("made").host.user_data.len(), 8);
+        let mut replaced = translation(8, 3, 0);
+        replaced.replaced = true;
+        let s = program("pixel", replaced, translation(8, 0, 0));
+        assert_eq!(list_words(&s.unpromoted(false).expect("made").host), 3);
+    }
 }
 
 #[cfg(test)]

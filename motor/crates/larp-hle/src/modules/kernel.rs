@@ -9,6 +9,8 @@
 
 use std::ffi::{CStr, c_void};
 
+use larp_core::processor;
+
 use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -465,11 +467,17 @@ const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 
-/// `LARP_TITLE_PRIORITY_MAX`: unset, empty, `off`/`none` or not a number:
-/// no cap (the title's value is passed through); a number: the highest
-/// priority the title is given, held to `-1..=2`.
-fn parse_title_priority_max(raw: Option<&str>) -> Option<i32> {
-    let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
+/// `LARP_TITLE_PRIORITY_MAX`: `off`/`none` or not a number: no cap (the
+/// title's value is passed through); a number: the highest priority the
+/// title is given, held to `-1..=2`; unset, empty or `auto`: 1 on a
+/// processor of `few` threads, where the title's job threads at 2 keep the
+/// layer's and the driver's from running, no cap on another (the limit of
+/// twelve threads is skuza-oss/vodka's, GPL-3.0-or-later).
+fn parse_title_priority_max(raw: Option<&str>, few: bool) -> Option<i32> {
+    let s = raw.map(str::trim).unwrap_or_default();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return few.then_some(1);
+    }
     if matches!(s.to_ascii_lowercase().as_str(), "off" | "none") {
         return None;
     }
@@ -484,7 +492,22 @@ fn parse_title_priority_max(raw: Option<&str>) -> Option<i32> {
 
 fn title_priority_max() -> Option<i32> {
     static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| parse_title_priority_max(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref()))
+    *MAX.get_or_init(|| {
+        let threads = processor::usable();
+        let max = parse_title_priority_max(
+            std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref(),
+            processor::few(threads) && larp_core::switch::pc_rules(),
+        );
+        if let Some(max) = max {
+            tracing::info!(
+                target: "larp_gpu::host",
+                max,
+                threads,
+                "title thread priority cap: a title thread that asks for more is given this (LARP_TITLE_PRIORITY_MAX); by itself on few threads, UNTESTED there"
+            );
+        }
+        max
+    })
 }
 
 /// `LARP_TITLE_PRIORITY_MIN`: unset, empty, `off`/`none` or not a number:
@@ -585,6 +608,44 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     host::set_thread_priority(thread, given)
 }
 
+/// The most threads a processor has for the title's wish to be set aside by
+/// default ([`keeps_boost`]): with more, a woken thread finds one idle.
+const BOOST_THREADS: usize = 16;
+
+/// Whether Windows' wake boost is kept against the title's wish: as `asked`
+/// (`LARP_PRIORITY_BOOST`), else on a processor of at most [`BOOST_THREADS`]
+/// `threads`.
+fn keeps_boost(asked: Option<bool>, threads: usize) -> bool {
+    asked.unwrap_or(threads <= BOOST_THREADS)
+}
+
+/// The title's `SetProcessPriorityBoost`. It turns the boost Windows gives a
+/// thread it wakes off for the whole process, which here holds the layer's
+/// threads and the driver's too: with more threads ready than processors, one
+/// woken for the frame then waits behind those that run. Answered as done
+/// and not passed on where [`keeps_boost`]. The idea is of skuza-oss/vodka
+/// and larp-more-better (GPL-3.0-or-later), which keep it everywhere.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetProcessId};
+    static KEEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let threads = processor::usable();
+    let keeps = *KEEPS.get_or_init(|| keeps_boost(larp_core::switch::asked_by_pc("LARP_PRIORITY_BOOST"), threads));
+    // SAFETY: plain queries; the handle is the title's.
+    let own = unsafe { GetProcessId(process) == GetCurrentProcessId() };
+    let held = keeps && disable != 0 && own;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            target: "larp_gpu::host",
+            disable,
+            threads,
+            passed_on = !held,
+            "title: SetProcessPriorityBoost; where passed_on=false, Windows' wake boost is kept (LARP_PRIORITY_BOOST)"
+        );
+    });
+    if held { 1 } else { host::set_process_priority_boost(process, disable) }
+}
+
 /// FAVELA 13/12: the title's own language (its texts and subtitles) is the
 /// settings file's `language` (`crate::settings::title_locale`), the one
 /// the launcher writes as its own and the layer's menu speaks: the game,
@@ -649,6 +710,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
@@ -672,7 +734,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::{SetThreadPriority, TerminateProcess};
+    use windows_sys::Win32::System::Threading::{SetProcessPriorityBoost, SetThreadPriority, TerminateProcess};
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -756,6 +818,11 @@ mod host {
         unsafe { TerminateProcess(process, code) }
     }
 
+    pub(super) fn set_process_priority_boost(process: *mut c_void, disable: i32) -> i32 {
+        // SAFETY: see above.
+        unsafe { SetProcessPriorityBoost(process, disable) }
+    }
+
     pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
         // SAFETY: see above.
         unsafe { SetThreadPriority(thread, priority) }
@@ -809,9 +876,11 @@ mod tests {
     // Testes do MiniXS 2bf3d24/b33d725, com o padrão nosso (sem trava).
     #[test]
     fn title_priority_max_is_off_unless_a_number_is_given() {
+        let parse_title_priority_max = |raw| super::parse_title_priority_max(raw, false);
         assert_eq!(parse_title_priority_max(None), None);
         assert_eq!(parse_title_priority_max(Some("")), None);
         assert_eq!(parse_title_priority_max(Some("  ")), None);
+        assert_eq!(parse_title_priority_max(Some("auto")), None);
         assert_eq!(parse_title_priority_max(Some("-1")), Some(-1));
         assert_eq!(parse_title_priority_max(Some("-5")), Some(-1));
         assert_eq!(parse_title_priority_max(Some("0")), Some(0));
@@ -821,6 +890,41 @@ mod tests {
         assert_eq!(parse_title_priority_max(Some("off")), None);
         assert_eq!(parse_title_priority_max(Some(" NONE ")), None);
         assert_eq!(parse_title_priority_max(Some("invalid")), None);
+    }
+
+    /// The part it is for, its neighbours, and the owner's PC.
+    #[test]
+    fn by_default_the_cap_is_for_twelve_threads_or_fewer() {
+        use larp_core::processor::{few, simulated};
+        let unset = |p: &larp_core::processor::Processor| {
+            super::parse_title_priority_max(None, few(p.threads().count_ones() as usize))
+        };
+        for capped in [simulated::ryzen_7600(), simulated::core_12400f(), simulated::core_12100f()] {
+            assert_eq!(unset(&capped), Some(1), "{}", capped.name);
+        }
+        for as_asked in [simulated::ryzen_9800x3d(), simulated::core_13600k(), simulated::owner()] {
+            assert_eq!(unset(&as_asked), None, "{}", as_asked.name);
+        }
+        // By hand it is off there too, and time-critical is never capped.
+        assert_eq!(super::parse_title_priority_max(Some("off"), true), None);
+        assert_eq!(super::parse_title_priority_max(Some("2"), true), Some(2));
+        assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(1), None), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+
+    /// The part it is for, its neighbours, and the owner's PC.
+    #[test]
+    fn by_default_the_wake_boost_is_kept_on_sixteen_threads_or_fewer() {
+        use super::keeps_boost;
+        use larp_core::processor::simulated;
+        let unset = |p: &larp_core::processor::Processor| keeps_boost(None, p.threads().count_ones() as usize);
+        for kept in [simulated::ryzen_7600(), simulated::ryzen_9800x3d(), simulated::core_12400f()] {
+            assert!(unset(&kept), "{}", kept.name);
+        }
+        for as_asked in [simulated::ryzen_7950x3d(), simulated::core_14900k(), simulated::owner()] {
+            assert!(!unset(&as_asked), "{}", as_asked.name);
+        }
+        assert!(keeps_boost(Some(true), 24));
+        assert!(!keeps_boost(Some(false), 12));
     }
 
     #[test]

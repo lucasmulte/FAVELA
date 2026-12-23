@@ -1,11 +1,13 @@
 {
  "rota": "nenhuma",
+ "minutos": 16,
  "bracos": [
   {
    "id": "N-base-a",
-   "motor": "dlss5base",
+   "motor": "s27junta",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
@@ -15,9 +17,10 @@
   },
   {
    "id": "N-novo-a",
-   "motor": "dlss5p",
+   "motor": "dlss5q",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
@@ -27,9 +30,10 @@
   },
   {
    "id": "N-novo-b",
-   "motor": "dlss5p",
+   "motor": "dlss5q",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
@@ -41,9 +45,10 @@
   },
   {
    "id": "N-base-b",
-   "motor": "dlss5base",
+   "motor": "s27junta",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",

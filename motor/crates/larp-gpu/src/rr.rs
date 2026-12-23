@@ -53,6 +53,9 @@
 mod convert;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
+pub(crate) mod masks;
+mod pass;
+pub(crate) mod water;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -798,7 +801,43 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     hit::reset(keep_frame);
+    water::forget(|frame| Some(frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+}
+
+/// `LARP_RR_CUT_KEEP` (off): at a camera cut the bindings of the newest frame
+/// stay ([`camera_cut`]). Read once.
+fn cut_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_RR_CUT_KEEP");
+        tracing::info!(
+            target: "larp_gpu::host",
+            "Ray Reconstruction: at a camera cut the guides {} stay (LARP_RR_CUT_KEEP)",
+            if on { "of the newest frame bound" } else { "of the frame counted now" }
+        );
+        on
+    })
+}
+
+/// The title's dispatch asks its history dropped (a camera cut): what was
+/// noted of older scenes goes. With `LARP_RR_CUT_KEEP=1` the newest frame's
+/// bindings stay, with the hit distance and the camera of that frame or
+/// later; without it only those of the frame counted now do, which drops the
+/// cut's own guides where a present was counted since they were bound: that
+/// frame is then Super Resolution's, a blink at the cut. From skuza-oss/vodka
+/// 5f2120c (#4251 by Rohan03x; GPL-3.0).
+pub(crate) fn camera_cut() {
+    let now = now();
+    if !cut_keep() {
+        return reset_guides(Some(now));
+    }
+    let kept = gbuffer::camera_cut(now);
+    let old = |frame: u64| kept.is_none_or(|first| frame < first);
+    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| old(*frame));
+    hit::keep_from(kept);
+    water::forget(old);
+    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| old(*frame));
 }
 
 /// Everything noted of the title's targets forgotten, and the guides'
@@ -807,7 +846,9 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
 pub(crate) fn release_guides() {
     reset_guides(None);
     hit::release();
+    masks::release();
     convert::release_targets();
+    water::release();
 }
 
 /// NGX refused a Ray Reconstruction evaluation with `code`.
@@ -949,10 +990,12 @@ pub(crate) fn gather(
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    depth: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
     if !ready() {
         return None;
     }
+    let kept_water = water::take(render);
     // (Before any way out: a copy not taken by its own frame's dispatch would be the next one's.)
     let source = hit::source();
     let copied = (source != hit::Source::Surface).then(|| hit::take(now()));
@@ -1060,6 +1103,9 @@ pub(crate) fn gather(
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
+        if let Some(kept) = &kept_water {
+            water::write(list, kept, bound.frame, render, flags, depth, view, &made);
+        }
         // The hit distance and reactive mask are made only where their input is.
         let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
         return Some(Guides {

@@ -1095,6 +1095,7 @@ pub(crate) fn message(window: isize, message: u32, wparam: usize, lparam: isize)
         }
         WM_WINDOWPOSCHANGED | WM_STYLECHANGED => watch(window),
         WM_DISPLAYCHANGE => {
+            crate::outputrate::display_changed();
             if shown(window) && load(&CURRENT).is_some_and(DisplayMode::covers) {
                 post(window, When::DisplayChange);
             }

@@ -29,6 +29,26 @@ pub fn title_lists(w: u32, h: u32) -> bool {
     matches!((w, h), (3840, 2160) | (2560, 1440) | (1920, 1080) | (1664, 936) | (1280, 720))
 }
 
+/// FAVELA (22/12): which patches a non-16:9 output takes: these (ReVIctory's, `classic`) or
+/// VI-Ultrawide's ([`crate::ultrawide_vi`], `vi`). By default these for the sizes they were
+/// written for, VI-Ultrawide's for every other; `LARP_ULTRAWIDE_PATCHES=classic|vi` for all.
+pub fn by_vi(size: (u32, u32)) -> bool {
+    let word = std::env::var("LARP_ULTRAWIDE_PATCHES").unwrap_or_default();
+    by_vi_as(&word, size)
+}
+
+fn by_vi_as(word: &str, (w, h): (u32, u32)) -> bool {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "vi" => is_non_16_9(w, h),
+        "classic" => false,
+        _ => is_non_16_9(w, h) && !WRITTEN_FOR.contains(&(w, h)),
+    }
+}
+
+/// The non-16:9 sizes of the versions up to 0.6.26, all by the patches of this file.
+const WRITTEN_FOR: [(u32, u32); 8] =
+    [(5120, 1440), (3840, 1600), (3440, 1440), (2560, 1600), (2560, 1080), (1920, 1200), (1680, 1050), (1280, 800)];
+
 /// The aspect `w:h` in its smallest terms, for the log (`16:10`, `43:18`).
 fn ratio(w: u32, h: u32) -> String {
     fn gcd(a: u32, b: u32) -> u32 {
@@ -505,5 +525,22 @@ mod tests {
         assert_eq!(map_cursor_norm_code(3440, 1440).len(), MAP_CURSOR_NORM.bytes.len());
         assert_eq!(map_cursor_norm_to_px_code(inv, ox, oy).len(), MAP_CURSOR_NORM_TO_PX.bytes.len());
         assert_eq!(map_cursor_set_ui_code().len(), MAP_CURSOR_SET_UI.bytes.len());
+    }
+
+    /// FAVELA (22/12): 16:9 never takes VI-Ultrawide's patches, whatever is asked; what worked
+    /// before goes on as it was, and only the new shapes take them by default.
+    #[test]
+    fn a_16_9_output_never_takes_the_any_shape_patches() {
+        for size in [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1600, 900), (1280, 720)] {
+            for word in ["", "auto", "vi", "VI", "classic", "1"] {
+                assert!(!by_vi_as(word, size), "{word} {size:?}");
+            }
+        }
+        for size in WRITTEN_FOR {
+            assert!(!by_vi_as("", size) && by_vi_as("vi", size) && !by_vi_as("classic", size), "{size:?}");
+        }
+        for size in [(5120, 2160), (3840, 2400), (3840, 1080), (2880, 1920), (1440, 1080), (1280, 960)] {
+            assert!(by_vi_as("", size) && !by_vi_as("classic", size), "{size:?}");
+        }
     }
 }

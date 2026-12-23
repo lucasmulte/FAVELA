@@ -6,26 +6,33 @@
 mod advisor;
 mod agility;
 mod alloc16;
+mod scene_queue;
+mod batch_contexts;
 mod census;
 mod copyback;
 #[cfg(windows)]
 mod dpi;
+mod few_cores;
 mod gi_ultra;
 mod header;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod list_prefetch;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
 mod prep_check;
+mod rain;
+mod record_order;
 mod run;
 mod shader;
 mod subrender;
 mod translate;
 mod ultrawide;
+mod ultrawide_vi;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
@@ -131,9 +138,10 @@ enum Command {
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
-        /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB")]
-        card_budget: Option<u64>,
+        /// programs share, or to run as a smaller card. With `%`, a part
+        /// of the card's own memory (`75%`).
+        #[arg(long, value_name = "MB or %")]
+        card_budget: Option<larp_hle::cardmem::CardBudget>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -363,7 +371,7 @@ fn run_options(
     execute: bool,
     console: Option<Console>,
     stream_budget: Option<u64>,
-    card_budget: Option<u64>,
+    card_budget: Option<larp_hle::cardmem::CardBudget>,
     title_args: usize,
 ) -> String {
     let mut options = Vec::new();
@@ -384,8 +392,8 @@ fn run_options(
     if let Some(mb) = stream_budget {
         options.push(format!("--stream-budget {mb}"));
     }
-    if let Some(mb) = card_budget {
-        options.push(format!("--card-budget {mb}"));
+    if let Some(budget) = card_budget {
+        options.push(format!("--card-budget {budget}"));
     }
     if title_args > 0 {
         options.push(format!("{title_args} arguments for the title"));
@@ -397,7 +405,7 @@ fn run_options(
 #[test]
 fn run_options_are_said_without_the_titles_path() {
     assert_eq!(
-        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
+        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(larp_hle::cardmem::CardBudget::Mb(6144)), 0),
         "--console series-s --execute --card-budget 6144"
     );
     assert_eq!(

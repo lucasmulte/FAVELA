@@ -152,7 +152,7 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    write_all(stripes()).clear(slots as usize);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -484,9 +484,184 @@ fn held_as(raise: bool) -> Held {
     Held { state: state(), _raised: raised }
 }
 
+/// `LARP_PIECES_STRIPES` (read once, on by default since 0.6.28).
+fn striped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_PIECES_STRIPES").unwrap_or(true);
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                stripes = STRIPES,
+                "pieces: the buffers' host copies found through a table of the thread's own stripe (LARP_PIECES_STRIPES)"
+            );
+        }
+        on
+    })
+}
+
+/// The equal tables of [`SHADOWS`] with `LARP_PIECES_STRIPES`: over the
+/// title's eight recording threads and ours.
+const STRIPES: usize = 16;
+
+/// A table by slot under a lock of its own, on cache lines of its own.
+#[repr(align(128))]
+struct Stripe<T>(RwLock<Vec<Option<Arc<T>>>>);
+
 /// The host copy object of each slot (an own buffer's in each of its
-/// slots), read at every bind without the state's lock.
-static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// slots), read at every bind without the state's lock. One table, the
+/// first; with `LARP_PIECES_STRIPES` all of them, equal, each thread reading
+/// one: a reader writes its lock's count, and the recording threads then no
+/// longer pass that line of memory between them at every bind (the copy's
+/// own count of references they still do). A write (a buffer made or let
+/// go) holds every table's lock at once
+/// ([`write_all`]), so no thread sees a change another does not.
+static SHADOWS: [Stripe<Shadow>; STRIPES] = [const { Stripe(RwLock::new(Vec::new())) }; STRIPES];
+
+/// The tables in use.
+fn stripes() -> &'static [Stripe<Shadow>] {
+    if striped() { &SHADOWS } else { &SHADOWS[..1] }
+}
+
+/// The table of `tables` the calling thread reads: threads take them in
+/// turn, each at its first ask.
+fn own_stripe<T>(tables: &[Stripe<T>]) -> &Stripe<T> {
+    if tables.len() == 1 {
+        return &tables[0];
+    }
+    thread_local! {
+        static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let mut mine = MINE.get();
+    if mine == usize::MAX {
+        mine = NEXT.fetch_add(1, Relaxed) % STRIPES;
+        MINE.set(mine);
+    }
+    &tables[mine % tables.len()]
+}
+
+/// What `slot` has in the calling thread's table of `tables`; None past the
+/// table's end too.
+fn read_slot<T>(tables: &[Stripe<T>], slot: usize) -> Option<Arc<T>> {
+    own_stripe(tables).0.read().unwrap_or_else(|e| e.into_inner()).get(slot)?.clone()
+}
+
+/// Every table of [`SHADOWS`] in use, held for a write.
+struct AllTables<'a, T>(Vec<std::sync::RwLockWriteGuard<'a, Vec<Option<Arc<T>>>>>);
+
+/// Every table's lock, taken in their order. A reader holds one and asks
+/// for no other.
+fn write_all<T>(tables: &[Stripe<T>]) -> AllTables<'_, T> {
+    AllTables(tables.iter().map(|t| t.0.write().unwrap_or_else(|e| e.into_inner())).collect())
+}
+
+impl<T> AllTables<'_, T> {
+    /// `slots` slots, all empty.
+    fn clear(&mut self, slots: usize) {
+        for table in &mut self.0 {
+            **table = (0..slots).map(|_| None).collect();
+        }
+    }
+
+    fn set(&mut self, slot: usize, copy: Option<&Arc<T>>) {
+        for table in &mut self.0 {
+            if let Some(e) = table.get_mut(slot) {
+                *e = copy.cloned();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stripes_tests {
+    use super::*;
+
+    fn tables(n: usize, slots: usize) -> Vec<Stripe<u64>> {
+        let tables: Vec<_> = (0..n).map(|_| Stripe(RwLock::new(Vec::new()))).collect();
+        write_all(&tables).clear(slots);
+        tables
+    }
+
+    /// Every table answers alike, one or sixteen, and a slot let go keeps
+    /// no count of what it had.
+    #[test]
+    fn every_table_has_what_was_set() {
+        for n in [1, STRIPES] {
+            let tables = tables(n, 4);
+            let copy = Arc::new(7u64);
+            {
+                let mut all = write_all(&tables);
+                all.set(1, Some(&copy));
+                all.set(2, Some(&copy));
+                all.set(9, Some(&copy)); // past the end: nothing
+            }
+            assert_eq!(Arc::strong_count(&copy), 1 + 2 * n);
+            for t in &tables {
+                let t = t.0.read().unwrap();
+                assert_eq!(t.iter().map(|e| e.as_deref().copied()).collect::<Vec<_>>(), [None, Some(7), Some(7), None]);
+            }
+            assert!(Arc::ptr_eq(&read_slot(&tables, 1).unwrap(), &copy));
+            assert!(read_slot(&tables, 0).is_none() && read_slot(&tables, 9).is_none());
+            {
+                let mut all = write_all(&tables);
+                all.set(1, None);
+                all.set(2, None);
+            }
+            assert!(read_slot(&tables, 1).is_none());
+            assert_eq!(Arc::strong_count(&copy), 1);
+        }
+    }
+
+    /// A thread reads the same table at every ask, and threads that ask
+    /// together read more than one.
+    #[test]
+    fn threads_read_tables_of_their_own() {
+        let tables = tables(STRIPES, 1);
+        let at: std::collections::BTreeSet<usize> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mine = std::ptr::from_ref(own_stripe(&tables)) as usize;
+                        assert_eq!(std::ptr::from_ref(own_stripe(&tables)) as usize, mine);
+                        mine
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(at.len() > 1, "{at:?}");
+        assert_eq!(size_of::<Stripe<u64>>() % 128, 0);
+    }
+
+    /// A change seen by one thread is seen by every thread asked after it:
+    /// the threads read a number that only grows, and what one read is
+    /// never above what another reads later.
+    #[test]
+    fn no_thread_sees_a_change_another_does_not() {
+        let tables = tables(STRIPES, 1);
+        write_all(&tables).set(0, Some(&Arc::new(0)));
+        let seen = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..7 {
+                s.spawn(|| {
+                    loop {
+                        let before = seen.load(Ordering::SeqCst);
+                        let now = *read_slot(&tables, 0).unwrap();
+                        seen.fetch_max(now, Ordering::SeqCst);
+                        assert!(now >= before, "{now} after {before}");
+                        if now == 5000 {
+                            break;
+                        }
+                    }
+                });
+            }
+            for n in 1..=5000u64 {
+                write_all(&tables).set(0, Some(&Arc::new(n)));
+            }
+        });
+    }
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -533,12 +708,10 @@ impl State {
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                        let mut shadows = write_all(stripes());
                         for s in slot..slot + b.slots {
                             self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
-                            }
+                            shadows.set(s as usize, None);
                         }
                         // Views staged there answer no more.
                         let start = slot_address(slot);
@@ -612,12 +785,10 @@ impl State {
         });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
-            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            let mut shadows = write_all(stripes());
             for s in slot..slot + slots {
                 self.taken[s as usize] = true;
-                if let Some(e) = shadows.get_mut(s as usize) {
-                    *e = Some(shadow.clone());
-                }
+                shadows.set(s as usize, Some(&shadow));
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
@@ -1014,6 +1185,42 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
+/// `LARP_PIECES_ZERO_UNREAD` (off): a piece whose system copy could not be
+/// read goes up as zeros. Read at the first such piece.
+fn zero_unread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_PIECES_ZERO_UNREAD");
+        tracing::info!(
+            target: "larp_gpu::host",
+            "pieces: a system copy could not be read; its bytes go up {} (LARP_PIECES_ZERO_UNREAD)",
+            if on { "as zeros" } else { "as the upload memory had them" }
+        );
+        on
+    })
+}
+
+/// Upload memory `into` whose title bytes could not be read: zeros with
+/// `zero`, or left with what an earlier copy of other bytes put there, and
+/// what was read before the failure (skuza-oss/vodka a9ddea7).
+fn unread(into: &mut [u8], zero: bool) {
+    if zero {
+        into.fill(0);
+    }
+}
+
+#[cfg(test)]
+mod unread_tests {
+    #[test]
+    fn an_unread_piece_goes_up_as_zeros_only_with_the_switch() {
+        let mut upload = [7u8; 32];
+        super::unread(&mut upload, false);
+        assert_eq!(upload, [7; 32]);
+        super::unread(&mut upload, true);
+        assert_eq!(upload, [0; 32]);
+    }
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
@@ -1033,6 +1240,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
+        unread(into, zero_unread());
     }
     let mut g = held();
     let s = g.get_or_insert_with(State::default);
@@ -1239,7 +1447,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let shadow = read_slot(stripes(), slot_of(address) as usize);
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);

@@ -126,7 +126,10 @@ impl Module {
                     // The host's user data only (`b0`, a buffer the host always binds), at a
                     // constant row: a root CBV of the title's (promoted tables) may name memory
                     // a path not taken never reads.
-                    return self.user_data_row(args);
+                    // (And the host's own block of list words, bound whole at every bind.)
+                    return self.user_data_row(args)
+                        || args.get(2).is_some_and(|&row| self.int_value(row).is_some())
+                            && args.get(1).is_some_and(|&h| self.list_block_handle(h));
                 }
                 effects[*f as usize] == Effect::Pure
                     && MOVABLE_CALLS.iter().any(|p| name.starts_with(p))

@@ -13,6 +13,13 @@
 //! ([`jpeg`]) and written to a temporary file renamed into place. The title
 //! waits for none of it. One frame serves every request waiting for it.
 //!
+//! FAVELA (22/12): with `LARP_PHOTO_ASYNC=1` ([`flies`]) the present does not
+//! wait for the card either: the copy goes on the present's list, sent ahead
+//! as on any other frame, and the photo's thread reads the buffer once that
+//! submission has finished ([`take`]). The same frame, the same picture.
+//! The readback buffer is then kept from one photo to the next and made ahead
+//! off the present ([`warm`]): the present of a photo's frame makes none.
+//!
 //! No request outlives [`GIVE_UP`]: if no frame comes (a menu with no present,
 //! a picture in a format not read) the photo is not taken, and the log says so.
 //!
@@ -517,9 +524,165 @@ fn prune(folder: &Path) {
     }
 }
 
-/// The frame's readback (`buffer`, copied and finished: the submission is
-/// waited for) is the photo asked for: taken in hand by a thread of its own.
-pub(crate) fn take(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+/// FAVELA (22/12, `LARP_PHOTO_ASYNC`, off by default): a photo's frame is
+/// copied into its readback buffer on the present's own list, sent ahead as
+/// any other frame's, and the photo's thread reads the buffer once that
+/// submission has finished; the present does not wait for the card. The same
+/// frame and the same picture as without it; only when the file is written
+/// moves, by the few milliseconds the card takes. Read once.
+pub(crate) fn flies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flies_in(std::env::var_os("LARP_PHOTO_ASYNC").as_deref());
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                presenting_thread = ?std::thread::current().id(),
+                "LARP_PHOTO_ASYNC=1: a photo's frame is copied on the present's own list and read once that list has run; \
+                 the present does not wait for the card"
+            );
+        }
+        on
+    })
+}
+
+/// [`flies`] of the variable's value: on only for an on word.
+fn flies_in(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_PHOTO_ASYNC", value).unwrap_or(false)
+}
+
+/// What the present of a frame does about its being read back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reading {
+    /// The layer's own frame generation steps aside for the frame (it is
+    /// presented the old way): a frame read back, at once or not.
+    pub plain: bool,
+    /// The present's list is waited for before the present: what reads the
+    /// frame reads it at once.
+    pub now: bool,
+}
+
+/// The [`Reading`] of a frame: `held` if a saved or listed frame
+/// (`crate::capture`) reads it at once, `photo` if a photo is taken of it,
+/// `flies` as [`flies`] says. A photo alone waits for nothing with `flies`.
+pub(crate) fn reading(held: bool, photo: bool, flies: bool) -> Reading {
+    Reading { plain: held || photo, now: held || (photo && !flies) }
+}
+
+/// One thing kept for the next use that needs as many bytes: the photos'
+/// readback buffer, between one photo and the next ([`SPARE`]).
+struct Kept<T>(Option<(u64, T)>);
+
+impl<T> Kept<T> {
+    /// What is kept, if it has `total` bytes; one of another size is let go
+    /// (the picture changed its size or format).
+    fn take(&mut self, total: u64) -> Option<T> {
+        let (has, kept) = self.0.take()?;
+        (has == total).then_some(kept)
+    }
+
+    /// Keeps `thing` (`total` bytes), unless one of that size is kept
+    /// already. Whether it was kept.
+    fn put(&mut self, total: u64, thing: T) -> bool {
+        if self.0.as_ref().is_some_and(|(has, _)| *has == total) {
+            return false;
+        }
+        self.0 = Some((total, thing));
+        true
+    }
+}
+
+/// With [`flies`]: the photos' readback buffer, kept from one photo to the
+/// next and made ahead by a thread of its own ([`warm`]), so that the present
+/// of a photo's frame makes none (33 MB at 4K, 66 MB in HDR: some 8 ms of
+/// the frame's thread, 22/12). Out of here while a photo is read from it.
+static SPARE: Mutex<Kept<ID3D12Resource>> = Mutex::new(Kept(None));
+
+fn kept() -> std::sync::MutexGuard<'static, Kept<ID3D12Resource>> {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The kept readback buffer, if it has `total` bytes (for
+/// `crate::capture::read_back_with`); the caller makes one otherwise.
+pub(crate) fn spare(total: u64) -> Option<ID3D12Resource> {
+    kept().take(total)
+}
+
+/// `buffer` is read and its copy has run: kept for the next photo.
+fn keep(buffer: ID3D12Resource) {
+    // SAFETY: a plain query of a live buffer.
+    let total = unsafe { buffer.GetDesc() }.Width;
+    kept().put(total, buffer);
+}
+
+/// What tells one picture's size and format from another's ([`warm`]).
+fn shape(width: u64, height: u32, format: i32) -> u64 {
+    (width & 0xff_ffff) << 40 | u64::from(height & 0xff_ffff) << 16 | (format as u64 & 0xffff)
+}
+
+/// With [`flies`], at each present: a readback buffer for a photo of
+/// `picture` (what a photo's frame is copied from) is made ahead by a thread
+/// of its own, once for each size and format the picture has, and kept
+/// ([`SPARE`]). Nothing but a query of the picture where one was made for it.
+pub(crate) fn warm(device: &ID3D12Device, picture: &ID3D12Resource) {
+    static FOR: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: a plain query of a live texture.
+    let desc = unsafe { picture.GetDesc() };
+    let shape = shape(desc.Width, desc.Height, desc.Format.0);
+    if FOR.swap(shape, Ordering::AcqRel) == shape {
+        return;
+    }
+    let (device, picture) = (device.clone(), picture.clone());
+    let work = move || {
+        let (_, total) = crate::capture::footprint_of(&device, &picture, 0);
+        let from = Instant::now();
+        let Some(buffer) = crate::capture::readback_buffer(&device, total) else {
+            tracing::warn!(target: "larp_gpu::host", bytes = total, "photo: no readback buffer made ahead (LARP_PHOTO_ASYNC=1): the present of a photo's frame makes it");
+            return;
+        };
+        let made_us = from.elapsed().as_micros() as u64;
+        let kept = kept().put(total, buffer);
+        tracing::info!(
+            target: "larp_gpu::host",
+            bytes = total,
+            made_us,
+            kept,
+            "photo: a readback buffer made ahead, off the present (LARP_PHOTO_ASYNC=1)"
+        );
+    };
+    if let Err(e) = std::thread::Builder::new().name("favela-photo-warm".into()).spawn(work) {
+        tracing::warn!(target: "larp_gpu::host", %e, "photo: no thread to make the readback buffer ahead");
+    }
+}
+
+/// A photo's thread gives a submission this long to finish ([`landed`]).
+const LANDS_IN: Duration = Duration::from_secs(5);
+
+/// Waits until `finished()` (the number up to which the host's submissions
+/// have finished) reaches `flown`, looking every `nap`: how long it took, or
+/// none if it had not in `most`. Nothing is waited for with `flown` 0 (the
+/// submission was waited for where it was made).
+fn landed(flown: u64, finished: impl Fn() -> u64, most: Duration, nap: Duration) -> Option<Duration> {
+    let from = Instant::now();
+    loop {
+        if flown == 0 || finished() >= flown {
+            return Some(from.elapsed());
+        }
+        if from.elapsed() >= most {
+            return None;
+        }
+        std::thread::sleep(nap);
+    }
+}
+
+/// The frame's readback (`buffer`) is the photo asked for: taken in hand by a
+/// thread of its own. `flown` is 0 where the copy has finished (the
+/// submission was waited for), else the host's submission the copy went on,
+/// sent ahead and not waited for ([`flies`]): the requests are taken here all
+/// the same, on the frame's thread (the photo is of this frame), and the
+/// photo's thread reads the buffer once that submission has finished
+/// ([`landed`]).
+pub(crate) fn take(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, flown: u64) {
     let asked: Vec<Pending> = {
         let mut waiting = pending();
         // Those whose turn it is not (asked again later, or over, for `wanted`) stay.
@@ -549,6 +712,30 @@ pub(crate) fn take(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE
     let paths: Vec<PathBuf> = asked.iter().map(|p| p.path.clone()).collect();
     let (buffer, f) = (buffer.clone(), f);
     let work = move || {
+        match landed(flown, || crate::host::submissions().1, LANDS_IN, Duration::from_micros(500)) {
+            Some(_) if flown == 0 => {}
+            Some(waited) => tracing::info!(
+                target: "larp_gpu::host",
+                submission = flown,
+                waited_us = waited.as_micros() as u64,
+                "photo: read behind the present's list (LARP_PHOTO_ASYNC=1), not at the present"
+            ),
+            None => {
+                for p in &asked {
+                    tracing::warn!(
+                        target: "larp_gpu::host",
+                        path = %p.path.display(),
+                        submission = flown,
+                        "photo: no photo of {}: the present's list had not run in {} s (LARP_PHOTO_ASYNC=1)",
+                        p.options.of,
+                        LANDS_IN.as_secs()
+                    );
+                }
+                // (The buffer is let go by the frame's thread, once the list has run.)
+                done_writing(&asked);
+                return;
+            }
+        }
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy finished before this was called; the mapping spans the footprint's rows.
         let pictures: Vec<Option<Made>> = unsafe {
@@ -565,6 +752,10 @@ pub(crate) fn take(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE
             buffer.Unmap(0, None);
             pictures
         };
+        if flown != 0 {
+            // Read, and its copy has run: the next photo's ([`SPARE`]).
+            keep(buffer);
+        }
         for (p, picture) in asked.into_iter().zip(pictures) {
             let flat = p.options.needs_game && picture.as_ref().is_some_and(|(rgb, ..)| no_picture(rgb));
             let photo = picture.and_then(|(rgb, width, height)| encode(&rgb, width, height, &p.options));
@@ -924,6 +1115,86 @@ mod tests {
         assert_eq!(NEWEST.load(Ordering::Acquire), older + 1);
         pending().clear();
         assert!(!wanted());
+    }
+
+    #[test]
+    fn the_async_switch_is_off_unless_asked_for() {
+        use std::ffi::OsStr;
+        assert!(!flies_in(None), "off by default");
+        assert!(!flies_in(Some(OsStr::new(""))));
+        assert!(!flies_in(Some(OsStr::new("0"))));
+        assert!(flies_in(Some(OsStr::new("1"))));
+        assert!(flies_in(Some(OsStr::new("on"))));
+    }
+
+    #[test]
+    fn a_photo_alone_holds_the_present_only_without_the_switch() {
+        // No frame read: nothing changes either way.
+        for flies in [false, true] {
+            assert_eq!(reading(false, false, flies), Reading { plain: false, now: false });
+        }
+        // Off: a photo is read at once, as before.
+        assert_eq!(reading(false, true, false), Reading { plain: true, now: true });
+        // On: the same plain present (frame generation of ours aside), no wait.
+        assert_eq!(reading(false, true, true), Reading { plain: true, now: false });
+        // A saved or listed frame (`LARP_CAPTURE`) is read at once whatever the switch says.
+        for (photo, flies) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(reading(true, photo, flies), Reading { plain: true, now: true });
+        }
+    }
+
+    #[test]
+    fn the_readback_buffer_is_kept_for_the_next_photo_of_the_same_size() {
+        let mut kept: Kept<&str> = Kept(None);
+        assert_eq!(kept.take(100), None, "none kept yet: the present makes one");
+        assert!(kept.put(100, "first"));
+        // One of that size is kept already: the newcomer is let go.
+        assert!(!kept.put(100, "second"));
+        assert_eq!(kept.take(100), Some("first"));
+        assert_eq!(kept.take(100), None, "out while a photo is read from it");
+        // Back after the photo is read; another size or format lets it go.
+        assert!(kept.put(100, "first"));
+        assert_eq!(kept.take(200), None);
+        assert_eq!(kept.take(100), None, "let go, not kept beside");
+        // A buffer of another size takes the place of the one kept.
+        assert!(kept.put(100, "small"));
+        assert!(kept.put(200, "large"));
+        assert_eq!(kept.take(200), Some("large"));
+    }
+
+    #[test]
+    fn pictures_of_another_size_or_format_are_told_apart() {
+        let base = shape(3840, 2160, 24);
+        assert_eq!(base, shape(3840, 2160, 24));
+        for other in [shape(2560, 2160, 24), shape(3840, 1440, 24), shape(3840, 2160, 10), shape(2160, 3840, 24)] {
+            assert_ne!(base, other);
+        }
+    }
+
+    #[test]
+    fn a_flown_copy_is_read_only_once_its_submission_has_finished() {
+        use std::sync::atomic::AtomicU64;
+        let (most, nap) = (Duration::from_secs(5), Duration::from_micros(100));
+        // Waited for where it was made (0): read at once, the count not looked at.
+        assert!(landed(0, || panic!("not looked at"), most, nap).is_some());
+        // Finished already.
+        assert!(landed(7, || 7, most, nap).is_some());
+        assert!(landed(7, || 9, most, nap).is_some());
+        // Not yet: looked at again until it has, and not before.
+        let (finished, looks) = (AtomicU64::new(4), AtomicU64::new(0));
+        let took = landed(
+            7,
+            || {
+                looks.fetch_add(1, Ordering::Relaxed);
+                finished.fetch_add(1, Ordering::Relaxed)
+            },
+            most,
+            nap,
+        );
+        assert!(took.is_some());
+        assert_eq!(looks.load(Ordering::Relaxed), 4, "4, 5, 6 are not 7; the fourth look is");
+        // Never: given up, not read.
+        assert_eq!(landed(7, || 6, Duration::from_millis(20), nap), None);
     }
 
     /// `width` by `height` 8-bit RGB, each pixel `at(x, y)`.

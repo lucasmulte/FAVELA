@@ -42,6 +42,27 @@ pub fn asked(name: &str) -> Option<bool> {
     asked_in(name, std::env::var_os(name).as_deref())
 }
 
+/// Whether what the layer chooses by itself for this PC (its processor, its
+/// card's maker and memory) is chosen: yes unless `LARP_PC_RULES` is an off
+/// word (FAVELA, 22/12). Those choices are made for parts not at hand here,
+/// so the player has one switch that undoes them all; a choice's own switch
+/// still says more. What guards against a lost card does not go by it. Read
+/// once.
+pub fn pc_rules() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| asked("LARP_PC_RULES") != Some(false))
+}
+
+/// [`asked`] for a switch whose default is one of those choices: off, not
+/// unset, where [`pc_rules`] is off.
+pub fn asked_by_pc(name: &str) -> Option<bool> {
+    under(asked(name), pc_rules())
+}
+
+fn under(asked: Option<bool>, rules: bool) -> Option<bool> {
+    if rules { asked } else { asked.or(Some(false)) }
+}
+
 /// [`asked`] of a value already read; `name` is only for the warning.
 pub fn asked_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
     if value.is_some_and(|v| v.to_string_lossy().trim().is_empty()) {
@@ -82,11 +103,21 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, asked_in, said, value_on};
+    use super::{Said, asked_in, said, under, value_on};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))
+    }
+
+    /// With the PC's rules off a switch left unset is off; one that was set
+    /// says what it said.
+    #[test]
+    fn the_pcs_rules_off_leave_only_what_was_asked() {
+        for asked in [None, Some(false), Some(true)] {
+            assert_eq!(under(asked, true), asked);
+            assert_eq!(under(asked, false), Some(asked == Some(true)));
+        }
     }
 
     /// A three-state switch: the words, unset for the caller's default, and

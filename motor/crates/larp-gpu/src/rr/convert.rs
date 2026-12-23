@@ -32,8 +32,8 @@ use crate::host::HostList;
 pub(super) const NOV: f32 = 0.5;
 /// The diffuse albedo of a pixel the G-buffer pass did not write (sky).
 pub(super) const UNWRITTEN: f32 = 0.5;
-const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
-const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
+pub(super) const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+pub(super) const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 const GROUP: u32 = 8;
 /// The reactive mask: 0 up to this luminance, [`REACTIVE_MOST`] from
@@ -222,6 +222,13 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// The shader's functions, for a pass of ours that writes the same guides
+/// ([`super::water`]).
+pub(super) fn functions() -> &'static str {
+    let start = SOURCE.find("float3 oct24(").unwrap_or(0);
+    &SOURCE[start..SOURCE.find(ENTRY).unwrap_or(start)]
+}
+
 struct Made {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -303,7 +310,7 @@ const RING_MOST: usize = 48;
 /// ([`HostList::hold`]) until the list has run and is reset, so a slot whose
 /// token the ring alone holds is read by nothing on the card and may be
 /// written again.
-struct Ring<H> {
+pub(super) struct Ring<H> {
     heap: H,
     tokens: Vec<Arc<()>>,
     next: usize,
@@ -342,7 +349,7 @@ fn slot_offset(slot: usize, step: usize) -> usize {
 /// held the ring grows to twice its slots in a new heap made by `make`
 /// (the lists holding the old heap's slots keep that heap alive); `None`
 /// past [`RING_MOST`].
-fn ring_slot<H: Clone, E>(
+pub(super) fn ring_slot<H: Clone, E>(
     ring: &mut Option<Ring<H>>,
     make: impl FnOnce(usize) -> Result<H, E>,
 ) -> Result<Option<(H, usize, Arc<()>)>, E> {
@@ -359,12 +366,12 @@ fn ring_slot<H: Clone, E>(
     Ok(r.take().map(|(slot, token)| (r.heap.clone(), slot, token)))
 }
 
-struct HeldRing(Option<Ring<ID3D12DescriptorHeap>>);
+pub(super) struct HeldRing(pub(super) Option<Ring<ID3D12DescriptorHeap>>);
 // SAFETY: a D3D12 descriptor heap is free-threaded; reached under `RING`'s lock.
 unsafe impl Send for HeldRing {}
 static RING: Mutex<HeldRing> = Mutex::new(HeldRing(None));
 
-fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<ID3D12DescriptorHeap> {
+pub(super) fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<ID3D12DescriptorHeap> {
     // SAFETY: plain creation of a shader-visible heap.
     unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -588,7 +595,7 @@ const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guid
 /// The shader's sixteen constants: the size, N.V without a camera, whether
 /// there is one, its three axes with the projection's scales after the
 /// first two, and the flags (1: a hit distance, 2: a reactive mask).
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+pub(super) fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let flags = u32::from(hit) | (u32::from(reactive) << 1);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];

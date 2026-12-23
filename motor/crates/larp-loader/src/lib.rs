@@ -45,6 +45,8 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 pub use after::call_after;
+#[cfg(windows)]
+pub use console_insn::configure as configure_instructions;
 pub use frame_batch_take::enable_frame_batch_take;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};

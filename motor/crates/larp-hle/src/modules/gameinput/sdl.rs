@@ -73,7 +73,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::chord::GUIDE;
 use super::haptics::{bt_start, bt_wanted};
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADDLE_L1, PADDLE_L2, PADDLE_R1,
+    PADDLE_R2, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, device, host, lock, mnk, note_used,
     now, pad_in_use, playstation,
 };
@@ -119,10 +120,11 @@ const DS5_RIGHT_TRIGGER: usize = 10;
 const DS5_LEFT_TRIGGER: usize = 21;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: paddles, misc; the guide is
+/// our bit for it. Not given to the title: misc, and the back buttons, which
+/// press what `bindings.ini` says (`mnk::remapped`); the guide is
 /// `chord::GUIDE` (the menu's alone, taken out before the title). FAVELA
 /// (B20): the touchpad's click is View, as the HID readers have it.
-const BUTTONS: [(c_int, u32); 16] = [
+const BUTTONS: [(c_int, u32); 20] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -139,6 +141,10 @@ const BUTTONS: [(c_int, u32); 16] = [
     (14, RIGHT),
     (5, GUIDE),
     (20, VIEW), // touchpad click
+    (16, PADDLE_R1),
+    (17, PADDLE_L1),
+    (18, PADDLE_R2),
+    (19, PADDLE_L2),
 ];
 /// `SDL_GamepadButton`'s south, east, west and north, and the labels
 /// (`SDL_GamepadButtonLabel`) a Nintendo-style pad has on south and west.
@@ -1835,8 +1841,9 @@ mod tests {
         assert!(BUTTONS.contains(&(20, VIEW)), "SDL_GAMEPAD_BUTTON_TOUCHPAD");
         assert!(BUTTONS.contains(&(5, GUIDE)), "SDL_GAMEPAD_BUTTON_GUIDE");
         assert!(BUTTONS.contains(&(4, VIEW)), "back stays View");
-        // Nothing else of SDL's (misc, paddles) reaches a bit.
-        assert!(BUTTONS.iter().all(|&(b, _)| (0..=14).contains(&b) || b == 20));
+        // The back buttons have bits of their own, above the title's; misc has none.
+        assert!(BUTTONS.iter().all(|&(b, _)| (0..=20).contains(&b) && b != 15));
+        assert!(BUTTONS.iter().all(|&(b, bit)| (16..=19).contains(&b) == (bit & super::super::PADDLES != 0)));
         // Each SDL button once.
         let mut seen: Vec<c_int> = BUTTONS.iter().map(|&(b, _)| b).collect();
         seen.sort_unstable();

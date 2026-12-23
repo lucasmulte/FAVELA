@@ -112,15 +112,17 @@ pub(crate) fn block() -> u64 {
     CHOSEN.load(Ordering::Relaxed)
 }
 
-/// The dedicated memory of the adapter `device` was made on, in bytes; 0
-/// where it cannot be asked (as an unknown card). A plain query of DXGI's.
+/// The memory of the adapter `device` was made on that the rules by the
+/// card's size go by (`crate::cardmem::own_memory`: its own, on a dedicated
+/// card), in bytes; 0 where it cannot be asked (as an unknown card). A plain
+/// query of DXGI's.
 pub(crate) fn dedicated_of(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> u64 {
     // SAFETY: plain queries of live objects.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc())
-            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+            .map_or(0, |d| crate::cardmem::own_memory(device, d.DedicatedVideoMemory as u64, d.SharedSystemMemory as u64))
     }
 }
 
@@ -248,7 +250,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
         (|| -> windows::core::Result<(Allocator, u64, bool)> {
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-            let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+            let dedicated = dedicated_of(&host.device);
             let asked = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
             let (block, refused) = block_of(dedicated, asked.as_deref());
             if refused {

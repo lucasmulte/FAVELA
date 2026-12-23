@@ -59,6 +59,34 @@ fn dsp_gain() -> f32 {
     })
 }
 
+/// `LARP_DSP_DRY=1` (FAVELA, from PengVIn issue b666414, GPL-3.0-or-later; off unless set): a
+/// convolution's output is its input at the title's gain with the convolution on top, not the
+/// convolution alone. Its reporter heard an echo on the dialogue go away with it. What the
+/// console's DSP gives is not known: for a voice through a phone or a TV the convolution is the
+/// sound itself, and the input on top would be too much. For the ear to say.
+fn dry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_DSP_DRY");
+        if on {
+            tracing::info!(target: "larp_gpu::host", "sound DSP: a convolution's output keeps its input too (LARP_DSP_DRY)");
+        }
+        on
+    })
+}
+
+/// Adds the block `dry` to `output`, at the gain that goes from one of `gains` to the other.
+fn add_dry(dry: &[f32], output: &mut [f32], gains: [f32; 2]) {
+    let step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    for (i, (out, dry)) in output.iter_mut().zip(dry).enumerate() {
+        let with = *out + dry * (gains[0] + step * (i as f32));
+        // (As [`guard_on`]: what is not finite never reaches the title's mixer.)
+        if with.is_finite() {
+            *out = with;
+        }
+    }
+}
+
 /// Whether NaN and infinity are kept out of the convolutions and their outputs
 /// (`LARP_DSP_GUARD=0`: no). One such sample stays in the title's mixer for good: its
 /// filters feed their own output back.
@@ -497,10 +525,15 @@ pub extern "system" fn XDspSubmitCommand(
             };
             let gain = dsp_gain();
             let gains = command.gains.map(|g| g * gain);
+            // (The title may give one buffer for both.)
+            let dry: Option<[f32; BLOCK_SIZE]> = dry_on().then(|| std::array::from_fn(|i| input[i]));
             if guard_on() {
                 conv.process_guarded(input, output, gains);
             } else {
                 conv.process(input, output, gains);
+            }
+            if let Some(dry) = dry {
+                add_dry(&dry, output, gains);
             }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
@@ -727,5 +760,22 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+}
+
+#[cfg(test)]
+mod dry_tests {
+    use super::{BLOCK_SIZE, add_dry};
+
+    #[test]
+    fn the_input_is_added_at_the_titles_gain() {
+        let mut out = [0.5f32; BLOCK_SIZE];
+        add_dry(&[1.0; BLOCK_SIZE], &mut out, [0.0, 1.0]);
+        assert_eq!((out[0], out[BLOCK_SIZE / 2]), (0.5, 1.0));
+        let mut out = [0.25f32; BLOCK_SIZE];
+        let mut dry = [0.0f32; BLOCK_SIZE];
+        (dry[3], dry[4]) = (f32::NAN, 2.0);
+        add_dry(&dry, &mut out, [0.5, 0.5]);
+        assert_eq!((out[3], out[4], out[5]), (0.25, 1.25, 0.25));
     }
 }

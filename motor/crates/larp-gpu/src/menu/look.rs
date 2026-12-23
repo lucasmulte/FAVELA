@@ -36,6 +36,8 @@ use crate::overlay::Tone;
 pub(super) mod colour {
     use egui::Color32;
     pub(crate) const AMBER: Color32 = Color32::from_rgb(0xf3, 0xa5, 0x6c);
+    /// The platinum's notice, in the place of the amber.
+    pub(crate) const PLATINUM: Color32 = Color32::from_rgb(0xd6, 0xe2, 0xf4);
     pub(crate) const GROUND: Color32 = Color32::from_rgb(0x15, 0x15, 0x1f);
     /// The glass (`#17181B`).
     pub(crate) const SURFACE: Color32 = Color32::from_rgb(0x17, 0x18, 0x1b);
@@ -538,6 +540,8 @@ pub(super) struct Look {
 pub(super) struct Rolls {
     lines: std::collections::HashMap<usize, usize>,
     tabs: usize,
+    /// 22/12: the pads' drawings as painted last.
+    boards: super::desenho::Boards,
 }
 
 impl Look {
@@ -853,7 +857,7 @@ fn nine(to: Rect, corner: f32, size: (u32, u32), cut: f32) -> [(Rect, Rect); 9] 
     })
 }
 
-fn text(size: f32) -> FontId {
+pub(super) fn text(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
@@ -1117,19 +1121,19 @@ fn paint_scroll(p: &egui::Painter, s: &ScrollRects, over: f32, held: f32) {
 
 /// The painter of a frame, with what it needs to draw the kit and where it
 /// keeps each piece of text it writes.
-struct Ink<'a> {
-    p: egui::Painter,
+pub(super) struct Ink<'a> {
+    pub(super) p: egui::Painter,
     has: &'a [Option<(u32, u32)>; PICTURES],
     entries: &'a [bool; ENTRIES],
     /// Pixels a point.
-    ppp: f32,
+    pub(super) ppp: f32,
     /// The glass's level.
     glass: f32,
     texts: Vec<(Rect, String)>,
 }
 
 impl Ink<'_> {
-    fn galley(&mut self, at: Pos2, g: Arc<Galley>, colour: Color32) -> Rect {
+    pub(super) fn galley(&mut self, at: Pos2, g: Arc<Galley>, colour: Color32) -> Rect {
         let rect = Rect::from_min_size(at, g.size());
         if !g.is_empty() {
             // (One cut to fit says so, for the checks: the galley keeps it whole.)
@@ -1139,14 +1143,14 @@ impl Ink<'_> {
         rect
     }
 
-    fn text(&mut self, at: Pos2, anchor: Align2, words: &str, font: FontId, colour: Color32) -> Rect {
+    pub(super) fn text(&mut self, at: Pos2, anchor: Align2, words: &str, font: FontId, colour: Color32) -> Rect {
         let g = self.p.layout_no_wrap(words.to_owned(), font, colour);
         let rect = anchor.anchor_size(at, g.size());
         self.galley(rect.min, g, colour)
     }
 
     /// `words` on one line at most `most` wide, cut with "…".
-    fn line(&self, words: &str, size: f32, colour: Color32, most: f32) -> Arc<Galley> {
+    pub(super) fn line(&self, words: &str, size: f32, colour: Color32, most: f32) -> Arc<Galley> {
         let mut job = LayoutJob::simple(words.to_owned(), text(size), colour, most.max(1.0));
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
@@ -1518,7 +1522,8 @@ fn paint_hint(ctx: &egui::Context, hint: &Hint, points: Vec2) {
 /// panel at the right side with the achievement's picture (`art`, at `scale`
 /// pixels a point), the cup on it, "achievement unlocked", the name and what
 /// it was for: the panel's place, at rest. Our own drawing (FAVELA,
-/// 09/12/2026; the picture, 20/12/2026).
+/// 09/12/2026; the picture, 20/12/2026). The platinum's (22/12/2026) is the
+/// same panel in its own colour, with a second edge and sparks.
 fn paint_toast_on(p: egui::Painter, toast: &Toast, art: TextureId, points: Vec2, scale: f32) -> Rect {
     if let Some(badge) = toast.badge {
         return paint_other(&p, toast, badge, points, scale);
@@ -1532,8 +1537,9 @@ fn paint_toast_on(p: egui::Painter, toast: &Toast, art: TextureId, points: Vec2,
         job.wrap.max_rows = rows;
         p.layout_job(job)
     };
-    let says = lines(&toast.says, 13.5, colour::AMBER, 1);
-    let title = lines(&toast.title, 20.0, colour::TEXT, 2);
+    let accent = if toast.special { colour::PLATINUM } else { colour::AMBER };
+    let says = lines(&toast.says, 13.5, accent, 1);
+    let title = lines(&toast.title, if toast.special { 23.0 } else { 20.0 }, colour::TEXT, 2);
     let about = (!toast.about.trim().is_empty()).then(|| lines(toast.about.trim(), 13.5, colour::TEXT_2, 2));
     let mut words = vec2(says.size().x.max(title.size().x), says.size().y + 3.0 + title.size().y);
     if let Some(about) = &about {
@@ -1542,19 +1548,26 @@ fn paint_toast_on(p: egui::Painter, toast: &Toast, art: TextureId, points: Vec2,
     let size = vec2(picture.x + GAP + words.x + 2.0 * PAD + 10.0, picture.y.max(words.y) + 2.0 * PAD);
     let panel = notice_card(points, size, scale);
     p.rect_filled(panel, cr(18.0), colour::GROUND.gamma_multiply(0.93));
-    p.rect_stroke(panel, cr(18.0), Stroke::new(1.5, colour::AMBER.gamma_multiply(0.7)), StrokeKind::Inside);
+    p.rect_stroke(panel, cr(18.0), Stroke::new(if toast.special { 2.0 } else { 1.5 }, accent.gamma_multiply(0.7)), StrokeKind::Inside);
+    if toast.special {
+        p.rect_stroke(panel.shrink(5.0), cr(13.0), Stroke::new(1.0, accent.gamma_multiply(0.35)), StrokeKind::Inside);
+        for (x, y, r) in [(-26.0, 22.0, 7.0), (-44.0, 15.0, 3.5), (-19.0, 40.0, 3.0)] {
+            spark(&p, pos2(panel.max.x + x, panel.min.y + y), r, accent);
+        }
+    }
     let frame = Rect::from_min_size(pos2(panel.min.x + PAD, panel.center().y - picture.y / 2.0), picture);
     let part = super::notice_art::Art::part(scale);
     p.add(egui::epaint::RectShape::filled(frame, cr(9.0), Color32::WHITE).with_texture(art, part));
-    p.rect_stroke(frame, cr(9.0), Stroke::new(1.0, colour::AMBER.gamma_multiply(0.45)), StrokeKind::Inside);
-    // The cup: on the picture's corner, large in the middle of ours.
-    if toast.own {
-        cup(&p, frame.max - vec2(10.0, 10.0), 34.0);
-    } else {
-        cup(&p, frame.center(), 52.0);
+    p.rect_stroke(frame, cr(9.0), Stroke::new(1.0, accent.gamma_multiply(0.45)), StrokeKind::Inside);
+    // The cup: on the picture's corner, large in the middle of ours. (The
+    // platinum's own picture is of one.)
+    match (toast.own, toast.special) {
+        (true, true) => {}
+        (true, false) => cup(&p, frame.max - vec2(10.0, 10.0), 34.0, accent),
+        (false, _) => cup(&p, frame.center(), 52.0, accent),
     }
     let (x, mut y) = (frame.max.x + GAP, panel.center().y - words.y / 2.0);
-    for (galley, colour) in [(Some(says), colour::AMBER), (Some(title), colour::TEXT), (about, colour::TEXT_2)] {
+    for (galley, colour) in [(Some(says), accent), (Some(title), colour::TEXT), (about, colour::TEXT_2)] {
         let Some(galley) = galley else { continue };
         let below = galley.size().y + 3.0;
         p.galley(pos2(x, y), galley, colour);
@@ -1589,13 +1602,22 @@ fn paint_other(p: &egui::Painter, toast: &Toast, badge: Badge, points: Vec2, sca
     pill
 }
 
-/// The notice's cup on its amber disc, `across` points, about `centre`: a
-/// bowl, two handles, a stem and a foot.
-fn cup(p: &egui::Painter, centre: Pos2, across: f32) {
+/// A spark of four points, `r` from its middle to each.
+fn spark(p: &egui::Painter, centre: Pos2, r: f32, colour: Color32) {
+    // (Two thin diamonds: the drawing fills only convex shapes.)
+    for (x, y) in [(r, r * 0.24), (r * 0.24, r)] {
+        let points = [vec2(-x, 0.0), vec2(0.0, -y), vec2(x, 0.0), vec2(0.0, y)].map(|v| centre + v);
+        p.add(egui::Shape::convex_polygon(points.to_vec(), colour, Stroke::NONE));
+    }
+}
+
+/// The notice's cup on its disc (amber, or the platinum's colour), `across`
+/// points, about `centre`: a bowl, two handles, a stem and a foot.
+fn cup(p: &egui::Painter, centre: Pos2, across: f32, disc: Color32) {
     let k = across / 52.0;
     let ink = colour::GROUND;
     p.circle_filled(centre, across / 2.0 + 2.5 * k, ink);
-    p.circle_filled(centre, across / 2.0, colour::AMBER);
+    p.circle_filled(centre, across / 2.0, disc);
     p.circle_stroke(centre, across / 2.0 - 3.0 * k, Stroke::new(1.5 * k, ink.gamma_multiply(0.5)));
     let bowl = Rect::from_center_size(centre + vec2(0.0, -5.0) * k, vec2(18.0, 14.0) * k);
     let (rim, round) = ((2.0 * k).round() as u8, (9.0 * k).round() as u8);
@@ -2032,7 +2054,8 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
     }
     // The value, centred between its ‹ › (their room kept on every line, so
     // that it does not move when they show).
-    let tone = value_tone(here, line.choosing);
+    let quiet = colour::TEXT_2.gamma_multiply(if here { 0.9 } else { 0.62 });
+    let tone = if line.dim && !line.choosing { quiet } else { value_tone(here, line.choosing) };
     let value = bare(&line.value);
     let right_area = Rect::from_center_size(pos2(row.max.x - 8.0 - STEP.x / 2.0, cy), STEP);
     // (B36/B42: on one line, at most 45% of the line, cut with "…".)
@@ -2064,7 +2087,13 @@ fn menu_line(ink: &mut Ink, s: &Screen, at: usize, line: &Line, row: Rect, fade:
     let marked = line.mark.filter(|m| ink.has[mark(*m)].is_some());
     let room = end - x - if marked.is_some() { MARK_LINE + 8.0 } else { 0.0 };
     // (A field with nothing written: its example, quiet.)
-    let label_ink = if line.field == Some(false) { colour::TEXT_2.gamma_multiply(0.75) } else { colour::TEXT };
+    let label_ink = if line.field == Some(false) {
+        colour::TEXT_2.gamma_multiply(0.75)
+    } else if line.dim {
+        quiet
+    } else {
+        colour::TEXT
+    };
     let lg = ink.line(&line.label, 17.0, label_ink, room);
     let label_at = pos2(x, cy - lg.size().y / 2.0);
     ink.band(Rect::from_min_size(label_at, lg.size()));
@@ -2249,7 +2278,7 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, ro
     // A light veil over the game, then the panel: its glass at the level
     // chosen (A3, D5), its frame as made over it.
     p.rect_filled(Rect::from_min_size(Pos2::ZERO, points), CornerRadius::ZERO, Color32::from_black_alpha(VEIL));
-    let panel = panel_in(points);
+    let panel = if screen.drawing.is_some() { super::desenho::panel_in(points) } else { panel_in(points) };
     let nine_at = match ink.has[PANEL_FRAME] {
         Some(size) => {
             let pieces = nine(panel.expand(PANEL_EXPAND), PANEL_CORNER, size, PANEL_CUT);
@@ -2408,6 +2437,12 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, ro
         list.max.y = (at.y - 12.0).max(list.min.y + 46.0);
         paint_keyboard(ink, k, Rect::from_min_size(at, size), screen, fade)
     });
+    // 22/12: the pad drawn at the head of the list, its lines under it.
+    let parts = screen.drawing.as_ref().map_or_else(Vec::new, |d| {
+        let area = Rect::from_min_size(list.min, vec2(list.width(), super::desenho::height_in(list.height())));
+        list.min.y = area.max.y + 14.0;
+        super::desenho::paint(ink, d, screen, area, &mut rolls.boards)
+    });
     let about_wide = list.width() - SCROLL_AREA - 6.0 - 32.0;
     let about: Vec<Arc<Galley>> = screen.lines.get(screen.at).map_or_else(Vec::new, |line| {
         let part = |t: &str, size: f32, tone: Color32| (!t.is_empty()).then(|| wrapped(&p, t.to_owned(), size, tone, about_wide));
@@ -2500,6 +2535,7 @@ fn paint(ink: &mut Ink, screen: &Screen, points: Vec2, fade: &Fade, own: f32, ro
         tabs,
         groups,
         keyboard,
+        parts,
         rows,
         scroll,
         dropdown,

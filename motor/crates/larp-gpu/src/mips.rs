@@ -519,8 +519,24 @@ struct Mips {
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
+/// The handles' lock; standing at it is a part of the frame of its own
+/// (`crate::hitch`).
+fn lock_mips(mips: &Mutex<Option<Mips>>) -> std::sync::MutexGuard<'_, Option<Mips>> {
+    match mips.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _part = crate::hitch::time(crate::hitch::Part::HandlesWait);
+            mips.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    // (Before the lock and until after it: the storage workers and the
+    // title's loader run below the threads that wait for it.)
+    let _boost = crate::lockboost::hold();
+    let mut g = lock_mips(&MIPS);
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -597,6 +613,15 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
                 r.range.texinfo, r.range.class
             )
         });
+    }
+    // From here on its reads take their milliseconds, or, for fewer levels,
+    // none are made: with `LARP_MIPS_MADE_FIRST` its texture is made
+    // meanwhile. A found one is made already.
+    if made_first()
+        && !found
+        && let Some(hosted) = &hosted
+    {
+        made_ahead(hosted);
     }
     let id = r.next_change;
     r.next_change += 1;
@@ -757,6 +782,65 @@ fn level_delta(r: &Record, first: u32) -> (u32, u32) {
         return (first, levels_of(r).max(first));
     }
     (first, before.max(first))
+}
+
+/// `LARP_MIPS_REPAIR=1` (FAVELA, port of larp-more-better v0.8.1 82a3657a, Vodka #4020; off
+/// unless set): a read that brings a whole 2D texture puts right a texture shown with pieces
+/// missing, or coarser than the change takes it to be ([`read_levels`]).
+fn repair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_MIPS_REPAIR");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "textures: LARP_MIPS_REPAIR=1, a whole read repairs a texture shown incomplete (Vodka #4020)"
+            );
+        }
+        on
+    })
+}
+
+/// A texture put right by [`repair`]: counted, and said the first time.
+fn repaired_note() {
+    static REPAIRED: AtomicU64 = AtomicU64::new(0);
+    if REPAIRED.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(target: "larp_gpu::host", "textures: a texture shown incomplete was repaired by a whole read (LARP_MIPS_REPAIR)");
+    }
+}
+
+/// The levels taken from a read of `len` bytes from `offset` for the change `c` of `r`
+/// ([`repair`] only): every level from the change's first on, where the read holds the whole
+/// texture and what the handle shows cannot give the levels the change keeps (pieces missing,
+/// too coarse, or an earlier change still open); else the change's own.
+fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    let layout = shape.layout();
+    if offset == 0
+        && len as u64 >= layout.size
+        && r.range.kind == Kind::InPlace
+        && !r.range.shifted
+        && !c.found
+        && c.new.0 < c.new.1
+        && c.new.1 < layout.desc.mips
+        && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
+            || r.changes.front().is_some_and(|front| front.id != c.id))
+    {
+        return (c.first, layout.desc.mips);
+    }
+    c.new
+}
+
+/// The pieces a read brought to `c`; the change brings the levels `new` of [`read_levels`]
+/// once every piece of them has landed, its own until then. Whether it does from now on.
+fn record_pieces(c: &mut Change, shape: &Shape, new: (u32, u32), pieces: impl IntoIterator<Item = (u32, u32)>) -> bool {
+    c.done.extend(pieces);
+    let widened = new.1 > c.new.1 && missing_pieces(shape, new, &c.done) == 0;
+    if widened {
+        c.new = new;
+    }
+    widened
 }
 
 /// The (level, slice) pieces of the levels `new` brings that no read brought whole.
@@ -1053,6 +1137,7 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
 /// hold on the buffer's memory goes at the end.
 pub fn landed(into: Destination, ok: bool) {
     let Destination::Buffer(hold) = into else { return };
+    let _part = crate::hitch::time(crate::hitch::Part::Landed);
     if hold.len == 0 {
         return;
     }
@@ -1119,13 +1204,15 @@ pub fn landed(into: Destination, ok: bool) {
         let id = b.change?;
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let c = r.changes.iter_mut().find(|c| c.id == id)?;
+        let i = r.changes.iter().position(|c| c.id == id)?;
+        let c = &r.changes[i];
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            let new = if repair() { read_levels(r, c, &shape, b.offset, b.memory.len) } else { c.new };
+            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
-        c.open -= 1;
+        r.changes[i].open -= 1;
         advance(&mut m.store, handle, r);
         None
     });
@@ -1158,7 +1245,7 @@ pub fn landed(into: Destination, ok: bool) {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             if d.upload.is_some() {
-                made_ahead(&hosted);
+                made_before_queued(&hosted);
             }
             (id, d, shape, new, origin)
         }
@@ -1198,7 +1285,9 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        if record_pieces(c, &shape, new, d.done) {
+            repaired_note();
+        }
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1228,12 +1317,91 @@ fn made_ahead(hosted: &Arc<Hosted>) {
         return;
     }
     static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", early_most() as usize, make_early));
     let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
     }
+}
+
+/// `LARP_MIPS_MADE_FIRST=1` (FAVELA, 22/12; off by default): no texture of
+/// streamed levels is left to the submitting thread. Driving into a new part
+/// of the city opens hundreds of changes in a few frames, and of those three
+/// kinds were made by the drain, tens of microseconds each, in the middle of
+/// the frame's submission: past [`EARLY_MOST`] or [`EARLY_BYTES_MOST`] all the
+/// rest of the burst; those whose detiling ended just before a submission,
+/// given to the maker's thread too late; and every change to fewer levels,
+/// which has no read and was never given at all. With it:
+/// - a texture is given to be made where its change is opened
+///   ([`open_change`]), a read's time ahead, and to fewer levels as well;
+/// - more may wait ([`early_most`], [`early_bytes_most`]);
+/// - a read that landed makes its texture itself, if it is not made yet,
+///   before its upload is queued ([`made_before_queued`]).
+///
+/// The same textures with the same bytes in the same order; a level may show
+/// as much later as the read's thread took to make its texture, as with a
+/// slower disk.
+fn made_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_MIPS_MADE_FIRST") && crate::perf_flags::opt_mips_ahead();
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_MIPS_MADE_FIRST=1: streamed textures are made from their change's opening on, not by the submission"
+            );
+        }
+        on
+    })
+}
+
+/// `hosted`'s upload is about to be queued: with [`made_first`] its texture
+/// is made here, on the thread that detiled it, unless it was made since its
+/// change was opened (or waited for, if it is being made); else as
+/// [`made_ahead`]. One thread at a time makes one here: more of them only
+/// stand at the allocator's lock, where the submitting thread would stand
+/// behind them all.
+fn made_before_queued(hosted: &Arc<Hosted>) {
+    if !made_first() {
+        return made_ahead(hosted);
+    }
+    if hosted.made().is_some() || hosted.unmade() {
+        return;
+    }
+    static ONE: Mutex<()> = Mutex::new(());
+    let _boost = crate::lockboost::hold();
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // (Given already, most often: counted off by its drain either way.)
+    hosted.give_early();
+    let made = hosted.make_early();
+    add(
+        match made {
+            crate::texevents::MadeEarly::Made => EARLY_MADE,
+            crate::texevents::MadeEarly::NotMade => EARLY_NOT_MADE,
+            crate::texevents::MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.early_dealt_with();
+}
+
+/// [`EARLY_MOST`], or with [`made_first`] a burst's worth.
+fn early_most() -> u64 {
+    if made_first() { 4096 } else { EARLY_MOST }
+}
+
+/// [`EARLY_BYTES_MOST`], or with [`made_first`] as much as
+/// [`first_bytes_most`] gives the card.
+fn early_bytes_most() -> u64 {
+    if made_first() { first_bytes_most(crate::cardmem::figures().map(|f| f.budget)) } else { EARLY_BYTES_MOST }
+}
+
+/// A 32nd of the card's budget, from [`EARLY_BYTES_MOST`] to 512 MiB: what
+/// textures made at their change's opening may take before their bytes are
+/// there.
+fn first_bytes_most(budget: Option<u64>) -> u64 {
+    budget.map_or(EARLY_BYTES_MOST, |b| (b / 32).clamp(EARLY_BYTES_MOST, 512 << 20))
 }
 
 /// Makes the texture of one given to [`made_ahead`], on its thread.
@@ -1248,13 +1416,14 @@ fn make_early(hosted: Arc<Hosted>) {
     }
     // (As many, or as many bytes, made early wait for their drain already,
     // or its size is not known: the drain makes this one, as it would
-    // with none made early. Only this thread adds to them: what it lets
+    // with none made early. Only this thread adds to them, but for what
+    // [`made_before_queued`] makes, whose drain is the next: what it lets
     // in stays within both.)
     let room = hosted
         .bytes_estimate()
-        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
+        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, early_most(), early_bytes_most()));
     if !room {
-        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
+        let full = crate::texevents::early_undrained().count >= early_most();
         add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
         hosted.not_given_early();
         return;
@@ -1652,7 +1821,7 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
             }
         }
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+        complete(store, handle, r, c, exchange);
     }
 }
 
@@ -1663,7 +1832,14 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+/// `show` is [`exchange`] (the tests give their own).
+fn complete(
+    store: &mut Store,
+    handle: u64,
+    r: &mut Record,
+    c: Change,
+    show: impl FnOnce(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
+) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     // (a texture that could not be made: nothing to show; VODKA v0.7.1)
     if keep_whole() && hosted.unmade() {
@@ -1679,7 +1855,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(name, &hosted);
             return;
         }
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        show(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -1755,7 +1931,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         kept_whole_note();
         return;
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -1830,6 +2006,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The frame it was kept at ([`KeepRecent`]).
+    kept_frame: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1846,8 +2024,9 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: u64,
+    /// The frame of the last look at the card's memory ([`Store::trim`]) and
+    /// the look's id (`LARP_KEPT_MIPS_RESAMPLE`; 0 without it).
+    looked: (u64, u64),
     /// The last cut past the cache's line ([`Store::trim`], [`may_cut`]);
     /// none since the use was last under it.
     cut: Option<Cut>,
@@ -1900,7 +2079,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_frame: 0, hashes });
         true
     }
 
@@ -1918,7 +2097,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_frame) = (self.tick, bytes, crate::frame::current());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1930,17 +2109,21 @@ impl Store {
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
     /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// keeps tens of textures and sends tens of submissions. With
+    /// `LARP_KEPT_MIPS_RESAMPLE=1` again at each new look at the card, which
+    /// a frame longer than 50 ms has several of; what an earlier look of the
+    /// frame dropped is in `going` and is not asked for twice.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        if self.looked == (frame, crate::cardmem::sample_id()) {
             return;
         }
-        self.looked = frame;
-        let Some(f) = crate::cardmem::figures() else {
+        let (sample, figures) = crate::cardmem::sampled_figures();
+        self.looked = (frame, sample);
+        let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
             return;
@@ -1997,7 +2180,7 @@ impl Store {
         let over = f.used > line;
         let cutting = over && may_cut(self.cut, frame, f.used, heaps, f.reserve());
         let (asked, mut free, most) =
-            kept_trim(f.used, line, f.target(), f.reserve(), heaps.saturating_sub(taken), going, cutting);
+            kept_trim(f.used, line, f.cache_target(), f.reserve(), heaps.saturating_sub(taken), going, cutting);
         if over {
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -2019,7 +2202,11 @@ impl Store {
             }
         }
         let mut dropped = 0u64;
+        let hold = keep_recent().filter(|_| !KeepRecent::full(f.used, f.budget));
         while free < asked && dropped < most {
+            if hold.is_some_and(|h| self.oldest_held(frame, h)) {
+                break;
+            }
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
             dropped += bytes;
@@ -2027,6 +2214,12 @@ impl Store {
         if cutting && dropped > 0 {
             self.cut = Some(Cut { at: frame, used: f.used, heaps });
         }
+    }
+
+    /// Whether `hold` keeps the least recently kept texture (the others were kept after it).
+    fn oldest_held(&self, frame: u64, hold: KeepRecent) -> bool {
+        let oldest = self.kept.first_key_value().and_then(|(_, name)| self.by_name.get(name));
+        oldest.is_some_and(|s| hold.holds(frame, s.kept_frame, self.kept_bytes))
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -2060,6 +2253,61 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+/// FAVELA (22/12), `LARP_TEX_KEEP_RECENT=<seconds>` (`1`, `on`: 10; off unless
+/// set): the trim for the card's memory stops at a texture kept less than that
+/// ago (60 frames a second), and leaves `LARP_TEX_KEEP_FLOOR_MB` (512) of them
+/// at least: a texture dropped a moment before the title asks for it again is
+/// read and uploaded twice, and shows late. With the use at 95% of the budget
+/// nothing is held. The player's own limits (`LARP_KEPT_MIPS_MB`, `vram_trim`)
+/// go first. Adapted from VIctory Bogdy 2.7.0 (`crates/bogdy-gpu/src/mips.rs`,
+/// `KeepRecent`; there for AMD cards), GPL-3.0-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeepRecent {
+    frames: u64,
+    floor: u64,
+}
+
+impl KeepRecent {
+    fn parse(value: Option<&str>, floor_mb: Option<&str>) -> Option<Self> {
+        let seconds = match value?.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "no" => return None,
+            "1" | "on" | "true" | "yes" => 10,
+            n => n.parse::<u64>().ok()?.min(600),
+        };
+        let floor_mb = floor_mb.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).min(8192);
+        Some(Self { frames: seconds * 60, floor: floor_mb << 20 })
+    }
+
+    /// The use is at the budget: nothing is held.
+    fn full(used: u64, budget: u64) -> bool {
+        used >= budget / 100 * 95
+    }
+
+    /// Whether the oldest kept texture, kept at frame `at`, stays with `kept` bytes kept.
+    fn holds(self, frame: u64, at: u64, kept: u64) -> bool {
+        kept <= self.floor || frame.saturating_sub(at) < self.frames
+    }
+}
+
+fn keep_recent() -> Option<KeepRecent> {
+    static KEEP: std::sync::OnceLock<Option<KeepRecent>> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = KeepRecent::parse(
+            std::env::var("LARP_TEX_KEEP_RECENT").ok().as_deref(),
+            std::env::var("LARP_TEX_KEEP_FLOOR_MB").ok().as_deref(),
+        );
+        if let Some(k) = keep {
+            tracing::info!(
+                target: "larp_gpu::host",
+                frames = k.frames,
+                floor_mb = k.floor >> 20,
+                "kept mip textures: those kept a moment ago are not dropped for room (LARP_TEX_KEEP_RECENT)"
+            );
+        }
+        keep
+    })
 }
 
 /// A cut of the kept side past the cache's line ([`Store::trim`]): the
@@ -2110,6 +2358,130 @@ fn kept_trim(
         ((used + reserve) - line, holes.min(reserve) + going, (used - line).saturating_sub(going))
     } else {
         ((used + reserve).saturating_sub(target).max(reserve), holes + going, u64::MAX)
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    /// An in-place RGBA8 texture of 64 x 64, seven levels, `slices` slices.
+    fn texture(slices: u32) -> Record {
+        let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 0x109, 0, 0];
+        let layout = crate::resource::placed_layout(&key).unwrap();
+        Record {
+            range: Range {
+                kind: Kind::InPlace,
+                texinfo: 0,
+                class: 0,
+                desc: key,
+                first: 2,
+                size: layout.size,
+                cpu_read: false,
+                shifted: false,
+                content: Some(Content { path: 3, index: 2 }),
+            },
+            key,
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 2,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        }
+    }
+
+    /// Completes the oldest change; the card copies it asks for.
+    fn publish(store: &mut Store, r: &mut Record) -> usize {
+        let change = r.changes.pop_front().unwrap();
+        let mut copies = 0;
+        complete(store, HANDLE, r, change, |_, _, _, _, _, ops| copies = ops.len());
+        copies
+    }
+
+    fn pieces(levels: std::ops::Range<u32>, slices: u32) -> Vec<(u32, u32)> {
+        levels.flat_map(|l| (0..slices).map(move |s| (l, s))).collect()
+    }
+
+    /// Vodka #4020: the texture shown lacks a piece, or a refused change left it coarser than
+    /// the target; a read of the whole texture then brings every level, once all have landed.
+    #[test]
+    fn a_whole_read_repairs_a_texture_shown_incomplete_or_too_coarse() {
+        for (slices, partial) in [(1, true), (2, true), (1, false)] {
+            let mut store = Store::default();
+            let mut r = texture(slices);
+            let levels = levels_of(&r);
+            open_change(&mut store, &mut r, 2, (2, levels));
+            let mut first = pieces(2..levels, slices);
+            if partial {
+                first.pop();
+            }
+            r.changes[0].done.extend(first);
+            publish(&mut store, &mut r);
+            assert_eq!((r.shown.as_ref().unwrap().0, r.shown_whole), (2, !partial));
+            if !partial {
+                r.target = 1;
+            }
+
+            let delta = level_delta(&r, 0);
+            open_change(&mut store, &mut r, 0, delta);
+            let shape = r.changes[0].shape.clone().unwrap();
+            let bytes = shape.layout().size as usize;
+            // A read short of the whole texture, or not from its start, brings its own levels.
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes - 1), delta);
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0x1_0000, bytes), delta);
+            let new = read_levels(&r, &r.changes[0], &shape, 0, bytes);
+            assert_eq!(new, (0, levels));
+
+            let mut all = pieces(0..levels, slices);
+            let last = all.pop().unwrap();
+            assert!(!record_pieces(&mut r.changes[0], &shape, new, all));
+            assert_eq!(r.changes[0].new, delta);
+            assert!(record_pieces(&mut r.changes[0], &shape, new, [last]));
+            assert_eq!(r.changes[0].new, new);
+
+            assert_eq!(publish(&mut store, &mut r), 0, "nothing is copied from the incomplete texture");
+            assert_eq!((r.shown.as_ref().unwrap().0, r.shown_whole), (0, true));
+        }
+    }
+
+    /// A complete texture grows by the levels of the change alone, as without the switch.
+    #[test]
+    fn a_complete_texture_keeps_its_levels() {
+        let mut store = Store::default();
+        let mut r = texture(1);
+        let levels = levels_of(&r);
+        open_change(&mut store, &mut r, 2, (2, levels));
+        r.changes[0].done.extend(pieces(2..levels, 1));
+        publish(&mut store, &mut r);
+        let delta = level_delta(&r, 1);
+        open_change(&mut store, &mut r, 1, delta);
+        let shape = r.changes[0].shape.clone().unwrap();
+        let bytes = shape.layout().size as usize;
+        assert_eq!(delta, (1, 2));
+        assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes), delta);
+        assert!(!record_pieces(&mut r.changes[0], &shape, delta, [(1, 0)]));
+        assert_eq!(publish(&mut store, &mut r), 1);
+        assert!(r.shown_whole);
+    }
+}
+
+#[cfg(test)]
+mod made_first_tests {
+    use super::{EARLY_BYTES_MOST, first_bytes_most};
+
+    /// What is made before its bytes are there stays a small share of any
+    /// card, and never less than without the switch.
+    #[test]
+    fn the_bytes_made_first_follow_the_card() {
+        assert_eq!(first_bytes_most(None), EARLY_BYTES_MOST);
+        assert_eq!(first_bytes_most(Some(1 << 30)), EARLY_BYTES_MOST);
+        assert_eq!(first_bytes_most(Some(8 << 30)), 256 << 20);
+        assert_eq!(first_bytes_most(Some(24 << 30)), 512 << 20);
     }
 }
 
@@ -2216,7 +2588,25 @@ mod ahead_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{Cut, GOING_FRAMES, kept_trim, may_cut, parse_kept_cap};
+    use super::{Cut, GOING_FRAMES, KeepRecent, kept_trim, may_cut, parse_kept_cap};
+
+    #[test]
+    fn a_texture_kept_a_moment_ago_is_held_only_when_asked() {
+        // Off unless set: every card, the RTX 5090 too, as before.
+        for off in [None, Some(""), Some("0"), Some("off"), Some("lots")] {
+            assert_eq!(KeepRecent::parse(off, None), None, "{off:?}");
+        }
+        let hold = KeepRecent::parse(Some("1"), None).unwrap();
+        assert_eq!(hold, KeepRecent { frames: 600, floor: 512 << 20 });
+        assert_eq!(KeepRecent::parse(Some("5"), Some("0")), Some(KeepRecent { frames: 300, floor: 0 }));
+        const GB: u64 = 1 << 30;
+        assert!(hold.holds(1000, 401, GB));
+        assert!(!hold.holds(1000, 400, GB));
+        assert!(hold.holds(100_000, 0, 512 << 20), "the floor stays");
+        // At 95% of the budget the hold is let go.
+        assert!(!KeepRecent::full(94 * GB / 10, 10 * GB));
+        assert!(KeepRecent::full(96 * GB / 10, 10 * GB));
+    }
 
     const MB: u64 = 1 << 20;
     // A 24 GB card's figures (10/12): line 18,200 MB, target 21,329 MB.
@@ -2332,7 +2722,7 @@ fn trim_store_for_submission(
     frame: impl FnOnce() -> u64,
     trim: impl FnOnce(&mut Store),
 ) {
-    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mips = lock_mips(mips);
     let checked = frame() + 1;
     if trimmed.load(Relaxed) < checked {
         trim(&mut mips.get_or_insert_with(Mips::default).store);
@@ -2552,7 +2942,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             if d.upload.is_some() {
-                made_ahead(hosted);
+                made_before_queued(hosted);
             }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
@@ -3745,9 +4135,10 @@ pub(crate) fn line(frames: f64) {
         let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
         if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
             let u = crate::texevents::early_undrained();
+            let most = early_most();
             tracing::debug!(
                 "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
-                 drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
+                 drain), made already {:.2}, held by nothing {:.2}; not made early: {most} made early waiting \
                  for their drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made \
                  early and not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being \
                  made early {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
@@ -3756,7 +4147,7 @@ pub(crate) fn line(frames: f64) {
                 c[EARLY_ALREADY],
                 c[EARLY_UNHELD],
                 c[EARLY_HELD_BACK],
-                EARLY_BYTES_MOST >> 20,
+                early_bytes_most() >> 20,
                 c[EARLY_HELD_BYTES],
                 c[EARLY_FULL],
                 c[EARLY_NO_THREAD],

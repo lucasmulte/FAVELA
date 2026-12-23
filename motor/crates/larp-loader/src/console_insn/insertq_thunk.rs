@@ -21,8 +21,8 @@
 //!
 //! Each thunk is a function with unwind data ([`Layout`]), so a stack walk
 //! (an exception, a profiler, a crash report) inside one finds the title's
-//! frame. Off unless `LARP_PATCH_INSERTQ=1` (upstream defaults it on): off,
-//! every execution is emulated, as before.
+//! frame. `LARP_PATCH_INSERTQ` switches it (its default:
+//! [`super::patched_by_default`]): off, every execution is emulated.
 //!
 //! Port of larpcity/larp #5559 (Noologos) with the fixes of #5616
 //! (kdima8398-ctrl), as of larpcity/larp a2e4c340 and as packaged in
@@ -295,9 +295,9 @@ mod host {
     /// Sites replaced by a call (diagnostics).
     static PATCHED: AtomicU64 = AtomicU64::new(0);
 
-    /// Reads [`SWITCH`] once: off unless it says on.
+    /// Reads [`SWITCH`] once.
     pub(in super::super) fn configure() {
-        let on = larp_core::switch::on(SWITCH);
+        let on = super::super::patch_on(SWITCH);
         ON.store(on, Relaxed);
         if on {
             tracing::info!(

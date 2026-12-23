@@ -125,6 +125,10 @@ struct List {
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
+    /// The lists a thread of ours makes of the title's structure updates
+    /// (`crate::rt::trail`), each with how many of `earlier` go before it:
+    /// put among them as the list is submitted ([`settle`]).
+    trails: Vec<(usize, std::sync::Arc<crate::rt::trail::Part>)>,
     /// The waits recorded before the first work of `host`: the queue stands
     /// at them before it runs `host`.
     gate: Vec<ValueWait>,
@@ -275,6 +279,8 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): the layer's work ends a run of draws.
+    crate::prepparts::broke(this, crate::prepparts::Why::Layer);
     with_recording_quiet(this, |host, state| {
         // The layer's work in the middle of the list goes after a title wait
         // held back (`LARP_WAIT_MERGE=1`).
@@ -390,7 +396,7 @@ fn idle_list(alloc_kind: usize) -> Option<crate::host::HostList> {
 
 /// A host list of `alloc_kind` open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list(alloc_kind: usize) -> Option<crate::host::HostList> {
+pub(crate) fn fresh_list(alloc_kind: usize) -> Option<crate::host::HostList> {
     match idle_list(alloc_kind) {
         Some(list) => {
             list.open();
@@ -588,6 +594,65 @@ fn cut(this: This, wait: ValueWait) {
         crate::cardzones::origin(host, crate::cardzones::ORIGIN_WAIT);
         list.state.get_mut().replay(host);
         crate::query::take_over(host, open);
+    }
+}
+
+/// List `this` is cut for `part`, the list a thread of ours makes of the
+/// title's structure updates from here on (`crate::rt::trail`): the host
+/// list so far ends (what it holds back recorded in it), `part` goes behind
+/// it, and the title's calls record into a new one, which takes what the
+/// title set so far, as at a wait ([`cut`]). False, and nothing done, where
+/// there is no new host list.
+pub(crate) fn cut_for_trail(this: This, part: std::sync::Arc<crate::rt::trail::Part>) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the caller asked `with_recording_quiet`: one of our lists; a
+    // list is recorded by one thread at a time and is not submitted while it
+    // records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return false;
+    };
+    let Some(fresh) = fresh_list(list_alloc_kind(list.kind)) else {
+        return false;
+    };
+    if crate::barriers::merge::active() {
+        crate::barriers::merge::flush(current);
+    }
+    let open = crate::query::hand_over(current);
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    list.trails.push((list.earlier.len(), part));
+    if let Some(host) = list.host.as_ref() {
+        crate::cardzones::origin(host, crate::cardzones::ORIGIN_WAIT);
+        list.state.get_mut().replay(host);
+        crate::query::take_over(host, open);
+    }
+    true
+}
+
+/// `lists` are about to be submitted: the lists a thread of ours makes for
+/// them are waited for and take their places among the parts.
+pub(crate) fn settle(lists: &[This]) {
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        // SAFETY: one of our lists, closed and submitted by this thread:
+        // nothing records into it.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if list.trails.is_empty() {
+            continue;
+        }
+        let trails = std::mem::take(&mut list.trails)
+            .into_iter()
+            .map(|(at, part)| (at, crate::rt::trail::submitted(&part).map(|host| Part { waits: Vec::new(), host })))
+            .collect();
+        list.earlier = crate::rt::trail::woven(std::mem::take(&mut list.earlier), trails);
     }
 }
 
@@ -1134,6 +1199,7 @@ fn new_list(
         #[cfg(debug_assertions)]
         state_busy: std::sync::atomic::AtomicBool::new(false),
         earlier: Vec::new(),
+        trails: Vec::new(),
         gate: Vec::new(),
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
@@ -1170,10 +1236,14 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): the list's census joins its thread's sums.
+    crate::prepparts::closed(this);
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): the list's census joins its thread's sums.
+    crate::prepparts::opened(this);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -1192,6 +1262,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
+        list.trails.clear();
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1422,6 +1493,10 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LBarrier);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    if count > 0 {
+        crate::prepparts::broke(this, crate::prepparts::Why::Barrier);
+    }
     let _zone = larp_tracy::zone_fine!("list: barrier");
     // (`LARP_RT_BUILD_MERGE=1`: waits for shader writes to buffers leave the
     // structure builds held; the wait behind those is of the same kind.)
@@ -1442,45 +1517,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let needs_buf_uav = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         });
-        let mut stack = [UAV_BARRIER; 16];
-        let mut stack_len = 0usize;
-        let mut heap: Vec<Barrier> = Vec::new();
-        for b in barriers {
-            if let Some(hb) = host_barrier(list, b) {
-                if heap.is_empty() && stack_len < stack.len() {
-                    stack[stack_len] = hb;
-                    stack_len += 1;
-                } else {
-                    if heap.is_empty() {
-                        heap.reserve(barriers.len() + 1);
-                        heap.extend_from_slice(&stack[..stack_len]);
-                    }
-                    heap.push(hb);
-                }
-            }
-        }
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        let call = HostCall::of(
+            barriers.iter().filter_map(|b| host_barrier(list, b)),
+            needs_buf_uav,
+            larp_shader::emit::promote_table_srv(),
+        );
+        #[cfg(feature = "diagnostics")]
         if needs_buf_uav {
-            if heap.is_empty() && stack_len < stack.len() {
-                stack[stack_len] = UAV_BARRIER;
-                stack_len += 1;
-            } else {
-                if heap.is_empty() {
-                    heap.reserve(stack_len + 1);
-                    heap.extend_from_slice(&stack[..stack_len]);
-                }
-                heap.push(UAV_BARRIER);
-            }
-            #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        let host_slice: &[Barrier] = if heap.is_empty() {
-            &stack[..stack_len]
-        } else {
-            &heap
-        };
-        if !host_slice.is_empty() {
+        let (host_slice, to_constants) = (call.legacy(), call.to_constants);
+        if !host_slice.is_empty() || to_constants {
             // Title transitions of this call held (`LARP_BARRIER_COALESCE`): recorded first, in
             // the call's order.
             if passes && crate::rt::hold::holding(list) {
@@ -1501,11 +1548,136 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     host_slice.len(),
                 )
             };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            if !host.is_empty() {
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(host) };
+            }
+            if to_constants {
+                crate::barriers::uav_to_constants(list);
+            }
         }
     }
     0
+}
+
+/// What one legacy `ResourceBarrier` call of the title's is recorded as on
+/// the host ([`barrier`]).
+struct HostCall {
+    stack: [Barrier; 16],
+    stack_len: usize,
+    /// All of them, once they pass `stack`.
+    heap: Vec<Barrier>,
+    /// `crate::barriers::UAV_TO_CONSTANTS` behind the legacy ones.
+    to_constants: bool,
+}
+
+impl HostCall {
+    /// The host barriers `hosts` ([`host_barrier`], in the call's order) and,
+    /// with `buffers` (one of the call's is on a buffer), a wait for every
+    /// shader write before it: buffers have host copies, not resources the
+    /// barrier can name.
+    ///
+    /// With `constants` (`LARP_PROMOTE_TABLE_SRV_CB`): a promoted table
+    /// shader resource view is read through a root CBV, by the constant
+    /// cache, which a legacy UAV barrier does not make writes visible to.
+    /// The legacy UAV barriers on every resource (one for the buffers, the
+    /// title's own on no resource) become one enhanced global barrier that
+    /// makes them visible to constant buffer reads too
+    /// (`crate::barriers::UAV_TO_CONSTANTS`), recorded after the call's
+    /// other barriers.
+    fn of(hosts: impl Iterator<Item = Barrier>, buffers: bool, constants: bool) -> Self {
+        let mut call = Self { stack: [UAV_BARRIER; 16], stack_len: 0, heap: Vec::new(), to_constants: false };
+        for b in hosts.chain(buffers.then_some(UAV_BARRIER)) {
+            if constants && replaced_by_global(&b) {
+                call.to_constants = true;
+            } else {
+                call.push(b);
+            }
+        }
+        call
+    }
+
+    fn push(&mut self, b: Barrier) {
+        if self.heap.is_empty() && self.stack_len < self.stack.len() {
+            self.stack[self.stack_len] = b;
+            self.stack_len += 1;
+        } else {
+            if self.heap.is_empty() {
+                self.heap.reserve(2 * self.stack.len());
+                self.heap.extend_from_slice(&self.stack[..self.stack_len]);
+            }
+            self.heap.push(b);
+        }
+    }
+
+    /// The barriers recorded with `ResourceBarrier`.
+    fn legacy(&self) -> &[Barrier] {
+        if self.heap.is_empty() { &self.stack[..self.stack_len] } else { &self.heap }
+    }
+}
+
+/// Whether host barrier `b` (one [`host_barrier`] gave) is a legacy UAV
+/// barrier on every resource, which `LARP_PROMOTE_TABLE_SRV_CB` records as
+/// `crate::barriers::UAV_TO_CONSTANTS` instead ([`barrier`]).
+fn replaced_by_global(b: &Barrier) -> bool {
+    b.kind == UAV_BARRIER.kind && b.first.is_null()
+}
+
+#[cfg(test)]
+mod uav_to_constants_tests {
+    use super::{Barrier, HostCall, UAV_BARRIER, replaced_by_global};
+
+    /// `LARP_PROMOTE_TABLE_SRV_CB`: the UAV barrier the layer puts for the
+    /// buffers and a title UAV barrier on no resource are recorded as the
+    /// enhanced global barrier; a UAV barrier on a texture, an aliasing
+    /// barrier and a transition keep their legacy form.
+    #[test]
+    fn only_uav_barriers_on_every_resource_become_the_global() {
+        let texture = 0x1000usize as super::This;
+        assert!(replaced_by_global(&UAV_BARRIER));
+        assert!(!replaced_by_global(&Barrier { first: texture, ..UAV_BARRIER }));
+        assert!(!replaced_by_global(&Barrier { kind: 1, ..UAV_BARRIER }));
+        assert!(!replaced_by_global(&Barrier { kind: 0, ..UAV_BARRIER }));
+    }
+
+    fn same(a: &[Barrier], b: &[Barrier]) -> bool {
+        let key = |b: &Barrier| (b.kind, b.flags, b.first as usize, b.second, b.last);
+        a.iter().map(key).eq(b.iter().map(key))
+    }
+
+    /// `LARP_PROMOTE_TABLE_SRV_CB`: every legacy call that made shader writes
+    /// to buffers visible (a barrier on a buffer, the title's UAV barrier on
+    /// no resource) makes them visible to constant buffer reads as well, by
+    /// which a promoted view is read; the call's other barriers are all still
+    /// recorded, in order. Commit 9ec0a06 alone left these calls out: the
+    /// picture could show the constants of before the write.
+    #[test]
+    fn a_legacy_wait_for_buffers_reaches_constant_reads() {
+        let texture = |k: usize| Barrier { first: (0x1000 * (k + 1)) as super::This, ..UAV_BARRIER };
+        let to_constants = crate::barriers::UAV_TO_CONSTANTS;
+        // D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, _UNORDERED_ACCESS.
+        assert_eq!(to_constants.access[1] & 0x2, 0x2);
+        assert_eq!(to_constants.access[0] & 0x10, 0x10);
+        for textures in [0usize, 1, 15, 16, 17, 40] {
+            let named: Vec<Barrier> = (0..textures).map(texture).collect();
+            for (null_uav, buffers) in [(true, false), (false, true), (true, true)] {
+                let hosts = || null_uav.then_some(UAV_BARRIER).into_iter().chain(named.iter().copied());
+                let on = HostCall::of(hosts(), buffers, true);
+                assert!(on.to_constants, "{textures} textures, null {null_uav}, buffers {buffers}: constants do not see the writes");
+                assert!(same(on.legacy(), &named), "{textures} textures: the others stand");
+                // Off: the call as it was, the wait for the buffers last.
+                let off = HostCall::of(hosts(), buffers, false);
+                let was: Vec<Barrier> = hosts().chain(buffers.then_some(UAV_BARRIER)).collect();
+                assert!(!off.to_constants);
+                assert!(same(off.legacy(), &was), "{textures} textures, off");
+            }
+            // Nothing on buffers: nothing added, on or off.
+            for on in [false, true] {
+                let call = HostCall::of(named.iter().copied(), false, on);
+                assert!(!call.to_constants && same(call.legacy(), &named));
+            }
+        }
+    }
 }
 
 /// A command of the title's about to be recorded into the list uses
@@ -1638,6 +1810,8 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LCopy);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1665,6 +1839,8 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LCopy);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     use windows::core::Interface;
     let Some(list) = host_list(this) else {
@@ -1763,6 +1939,8 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LCopy);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1832,7 +2010,12 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            if crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize) {
+                // The title may write the next frame's rows there before the submission.
+                crate::host::fill_at_recording(staging, data, bytes as usize);
+            } else {
+                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            }
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();
@@ -2082,6 +2265,8 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): the layer's work ends a run of draws.
+    crate::prepparts::broke(this, crate::prepparts::Why::Layer);
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
@@ -2206,6 +2391,8 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LCopy);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Resolve);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -2291,6 +2478,8 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LClear);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Clear);
     let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -2349,6 +2538,8 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LClear);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Clear);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     // Guards off: zero flags go through as before (`LARP_LIST_GUARDS=0`).
@@ -2399,6 +2590,8 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LCopy);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2479,6 +2672,8 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Query);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2487,6 +2682,8 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Query);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2537,6 +2734,8 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Query);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2615,6 +2814,8 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Wait);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2909,6 +3110,8 @@ mod state {
         first_instance: u32,
     ) {
         let _cs = crate::cpustages::scope(crate::cpustages::Stage::LDraw);
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
+        let _census = crate::prepparts::drawn(this, false);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2917,6 +3120,8 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _cs = crate::cpustages::scope(crate::cpustages::Stage::LDispatch);
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
+        let _census = crate::prepparts::drawn(this, true);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         super::with_state_dispatch(this, |list, s| s.dispatch(list, x, y, z, false));
@@ -2924,6 +3129,8 @@ mod state {
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         let _cs = crate::cpustages::scope(crate::cpustages::Stage::LDispatch);
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
+        let _census = crate::prepparts::drawn(this, true);
         super::count_dispatch();
         super::with_state_dispatch(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
@@ -2931,6 +3138,8 @@ mod state {
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _cs = crate::cpustages::scope(crate::cpustages::Stage::LDispatch);
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
+        let _census = crate::prepparts::drawn(this, false);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -2950,6 +3159,8 @@ mod state {
         _payload: u64,
     ) {
         let _cs = crate::cpustages::scope(crate::cpustages::Stage::LDispatch);
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
+        let _census = crate::prepparts::drawn(this, false);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -2968,6 +3179,8 @@ mod state {
         first_instance: u32,
     ) {
         let _cs = crate::cpustages::scope(crate::cpustages::Stage::LDraw);
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
+        let _census = crate::prepparts::drawn(this, false);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -3061,6 +3274,8 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
+        let _census = crate::prepparts::drawn(this, kind == DISPATCH);
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
@@ -3237,6 +3452,8 @@ extern "system" fn wait_value(
     _flags: u32,
 ) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Wait);
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
 extern "system" fn wait_value64(
@@ -3247,6 +3464,8 @@ extern "system" fn wait_value64(
     _flags: u32,
 ) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Wait);
     wait_for(this, address, comparison, reference, None);
 }
 
@@ -3257,6 +3476,10 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LBarrier);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    if count > 0 {
+        crate::prepparts::broke(this, crate::prepparts::Why::Barrier);
+    }
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -3291,12 +3514,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Write);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
+    crate::prepparts::broke(this, crate::prepparts::Why::Write);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

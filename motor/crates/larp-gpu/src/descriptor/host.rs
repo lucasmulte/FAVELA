@@ -2915,7 +2915,9 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
     if same {
         return;
     }
-    held.store(shift as u8, Relaxed);
+    // (FAVELA 22/12: one past a byte is held as 255, which no reader takes
+    // for a shift, not cut to a byte.)
+    held.store(u8::try_from(shift).unwrap_or(u8::MAX), Relaxed);
     // (After the store: a reader that sees the new count sees the shift.)
     shifts.epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
     // SAFETY: inside the mapping; shaders read it while we write (a
@@ -4027,12 +4029,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            let desc = crate::sampler::filtered(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
+            let desc =
+                crate::sampler::filtered(crate::sampler::console(words, crate::sampler::aniso_point_mip(device)));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -4749,6 +4753,49 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    /// FAVELA 22/12 (`LARP_INLINE_SHIFTS`): every raw view the host makes begins 0, 4, 8 or
+    /// 12 bytes early, wherever the host's copy lies: a list's word has two bits for it.
+    #[test]
+    fn a_raw_views_shift_always_fits_two_bits() {
+        let mut seen = [false; 4];
+        for offset in 0..64u64 {
+            for first in 0..20u64 {
+                for element in 1..=24u32 {
+                    for count in [0u32, 1, 3, 4] {
+                        let Some((start, _, shift)) = raw_window(offset, first, count, element) else { continue };
+                        assert!(shift % 4 == 0 && shift <= 12, "{offset} {first} {element}: {shift}");
+                        assert_eq!(start * 4 + u64::from(shift), offset + first * u64::from(element));
+                        seen[shift as usize / 4] = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, [true; 4]);
+    }
+
+    /// The count of shift changes moves where a slot's shift changes and only there, after
+    /// the slot holds the new one; a shift past a byte is never held as one that fits.
+    #[test]
+    fn a_shifts_change_is_counted_and_never_cut() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut card = vec![0u32; 16];
+        let shifts = Shifts::new(card.as_mut_ptr());
+        let held = |i: usize| shifts.held[i].load(Relaxed);
+        let epoch = || shifts.epoch.load(Relaxed);
+        write_shift(Some(&shifts), 5, 0);
+        assert_eq!((held(5), epoch()), (0, 0));
+        write_shift(Some(&shifts), 5, 4);
+        assert_eq!((held(5), epoch()), (4, 1));
+        write_shift(Some(&shifts), 5, 4);
+        assert_eq!((held(5), epoch()), (4, 1));
+        write_shift(Some(&shifts), 5, 12);
+        assert_eq!((held(5), held(4), epoch()), (12, 0, 2));
+        write_shift(Some(&shifts), 5, 256 + 4);
+        assert_eq!((held(5), epoch()), (u8::MAX, 3));
+        assert_eq!(card[5], 260);
+        assert_eq!(card.iter().filter(|&&d| d != 0).count(), 1);
     }
 
     /// A retiring slot's texture view gets the null view of its kind and

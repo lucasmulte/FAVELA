@@ -135,6 +135,13 @@ fn paper_white_of(var: Option<f32>, file: u32) -> f32 {
         .clamp(PAPER_WHITE_RANGE.0, PAPER_WHITE_RANGE.1)
 }
 
+/// FAVELA (22/12): what `LARP_HDR` (or `DARNER_HDR`) says, where one is set: it wins over the
+/// settings file ([`output_of`]), and the launcher sets it. For the settings menu. Read once.
+pub fn variable() -> Option<bool> {
+    static SAID: OnceLock<Option<bool>> = OnceLock::new();
+    *SAID.get_or_init(|| std::env::var_os("LARP_HDR").or_else(|| std::env::var_os("DARNER_HDR")).map(|v| word_on(&v)))
+}
+
 /// Whether HDR10 output was opted in: `LARP_HDR=1`, or `hdr = on` in the
 /// settings file with the variable absent. Read once.
 pub fn hdr_enabled() -> bool {

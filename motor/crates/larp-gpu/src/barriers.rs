@@ -102,8 +102,16 @@ pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_CLEAR_UAV: u32 = 0x8000;
+/// The syncs whose work reads constant buffers: all, draw, vertex,
+/// pixel, compute, all and non-pixel shading (D3D12_BARRIER_SYNC_ALL,
+/// _DRAW, _VERTEX_SHADING, _PIXEL_SHADING, _COMPUTE_SHADING,
+/// _ALL_SHADING, _NON_PIXEL_SHADING), with which constant buffer access
+/// goes (`Read::constants`).
+const SYNC_READS_CONSTANTS: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x1000 | 0x2000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+/// Constant buffer reads (`Read::constants`).
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -526,6 +534,35 @@ pub(crate) fn uav_before_copy(list: &ID3D12GraphicsCommandList, is_compute: bool
     }
 }
 
+/// With `LARP_PROMOTE_TABLE_SRV_CB` (`larp_shader::emit::promote_table_srv`):
+/// what stands for a legacy UAV barrier on every resource in the title's
+/// legacy `ResourceBarrier` calls (`crate::list` `barrier`: a title
+/// barrier on a buffer, which the host has as a copy no barrier can name,
+/// and a title UAV barrier on no resource). A legacy UAV barrier orders and
+/// makes visible unordered access to unordered access only (its enhanced
+/// form in Microsoft's D3D12EnhancedBarriers.md: sync ALL_SHADING both
+/// sides, access UNORDERED_ACCESS both sides), and a promoted table shader
+/// resource view is read through a root CBV, by the constant cache
+/// (`crate::draw` `promoted_srv`): this one makes shader (and clear) writes
+/// before it visible to unordered access, shader resource and constant
+/// buffer reads after it. It is the legacy barrier's form with more after
+/// it, so nothing the title asked is lost. What the title's barrier groups
+/// give is widened by [`Read::constants`].
+pub(crate) const UAV_TO_CONSTANTS: Global = Global {
+    sync: [SYNC_ALL_SHADING | SYNC_CLEAR_UAV, SYNC_ALL_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER],
+};
+
+/// [`UAV_TO_CONSTANTS`] recorded into `list` (on a compute list with the
+/// syncs and accesses it takes).
+pub(crate) fn uav_to_constants(list: &HostList) {
+    let mut g = UAV_TO_CONSTANTS;
+    if list.is_compute() {
+        sanitize_compute_global(&mut g);
+    }
+    record(&list.list7, &[g], &[]);
+}
+
 /// Global enhanced barrier ordering overlapping `CopyBufferRegion` runs inside
 /// a single inline graphics-queue upload list.
 pub(crate) fn copy_between(list: &ID3D12GraphicsCommandList) {
@@ -601,6 +638,20 @@ impl Global {
     pub(crate) fn orders_indirect(&self) -> bool {
         self.sync[1] & (SYNC_ALL | SYNC_EXECUTE_INDIRECT) != 0
             && (self.access[1] == ACCESS_COMMON || self.access[1] & ACCESS_INDIRECT_ARGUMENT != 0)
+    }
+
+    /// What it makes visible to shader resource or unordered access after it, where a stage that
+    /// reads constants waits, made visible to constant buffer reads as well
+    /// (`LARP_PROMOTE_TABLE_SRV_CB`: see `Read::constants`; [`wait`]). A side that names any
+    /// access, or none, stays as it is.
+    fn reach_constants(&mut self) {
+        if self.access[1] != ACCESS_COMMON
+            && self.access[1] != ACCESS_NO_ACCESS
+            && self.access[1] & (ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS) != 0
+            && self.sync[1] & SYNC_READS_CONSTANTS != 0
+        {
+            self.access[1] |= ACCESS_CONSTANT_BUFFER;
+        }
     }
 
     /// Whether D3D12 takes its access pair in a global barrier. A global
@@ -910,6 +961,27 @@ impl Read {
         }
     }
 
+    /// With `LARP_PROMOTE_TABLE_SRV_CB` (`larp_shader::emit::promote_table_srv`):
+    /// the kept entries of the title's barrier groups that give shader
+    /// resource or unordered access after them, behind a sync of shading,
+    /// give constant buffer access too. (The title's legacy
+    /// `ResourceBarrier` calls on buffers, and its legacy UAV barriers on
+    /// no resource, become [`UAV_TO_CONSTANTS`] instead, `crate::list`
+    /// `barrier`.) The title names such accesses for the buffers its shaders read
+    /// through shader resource views, and a promoted table shader
+    /// resource view is read through a root CBV, by the constant cache
+    /// (`crate::draw` `promoted_srv`): D3D12 promises what a global
+    /// barrier makes visible only to the accesses it names after it
+    /// (Microsoft's D3D12EnhancedBarriers.md), so a shader write before
+    /// such a barrier must be made visible to constant buffer reads as
+    /// well. A promoted table constant view needs nothing: the title
+    /// names constant buffer access for those (`LARP_PROMOTE_TABLE_CBV`
+    /// binds them as they are, or copies them on the card into a buffer
+    /// in the constant buffer state). Off, the entries are the title's.
+    fn constants(&mut self) {
+        self.kept.iter_mut().for_each(Global::reach_constants);
+    }
+
     /// The kept entries whose access pair D3D12 refuses in a global barrier
     /// ([`Global::global_takes`]: the title states them of one buffer)
     /// keep their syncs, which order, and name any access before and
@@ -1102,6 +1174,10 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    /// Before an indirect draw of the distant windows' emissive mask
+    /// (`PS_DistantWindowEmissivesDeferred`, `LARP_WINDOW_FENCE`): its
+    /// culling dispatch wrote both the arguments and what the shaders read.
+    WindowMask,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1116,6 +1192,8 @@ impl Wait {
     /// - Between the two copies through a list buffer: the first copy's
     ///   read of a range the second writes.
     /// - After a copy: its reads and writes before; anything after.
+    /// - Before a distant window draw: the culling's compute writes before;
+    ///   the argument fetch and the shaders' reads after.
     /// - Before the dump's copies: anything before; the copies after.
     ///
     /// A global barrier whose access before is any (COMMON) has any after:
@@ -1130,6 +1208,10 @@ impl Wait {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1142,6 +1224,7 @@ impl Wait {
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
+            Wait::WindowMask => "before a distant window draw",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1153,6 +1236,7 @@ impl Wait {
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -1308,6 +1392,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     let mut g = wait.global();
+    if larp_shader::emit::promote_table_srv() {
+        g.reach_constants();
+    }
     if list.is_compute() {
         sanitize_compute_global(&mut g);
     }
@@ -1410,6 +1497,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.widen();
+        if larp_shader::emit::promote_table_srv() {
+            read.constants();
+        }
         read.host_access();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1890,7 +1980,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_MASK: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2058,7 +2149,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} before distant window draws; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2068,6 +2159,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_MASK],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2078,6 +2170,18 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// skuza-oss/vodka ae22008 (#4360), GPL-3.0.
+    #[test]
+    fn window_mask_wait_covers_the_argument_fetch_and_shader_reads() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let g = Wait::WindowMask.global();
+        assert!(g.orders_indirect());
+        let after = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0;
+        assert_eq!(g.sync, [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, after as u32]);
+        let reads = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+        assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]);
+    }
 
     /// vodka-rdna 098203d (larpcity/larp pull request 5502): SHADER_RESOURCE widened by default,
     /// kept with `LARP_KEEP_SRV_LAYOUT=1`; the other read layouts as they were.
@@ -2182,5 +2286,74 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
+    }
+
+    /// `LARP_PROMOTE_TABLE_SRV_CB`: what stands for a title's legacy UAV
+    /// barrier (`crate::list` `barrier`) is a barrier D3D12 takes on every
+    /// list kind, holds the legacy barrier's enhanced form (sync
+    /// ALL_SHADING, access UNORDERED_ACCESS on both sides) and makes the
+    /// writes visible to shader resource and constant buffer reads too.
+    #[test]
+    fn uav_to_constants_covers_the_legacy_uav_barrier_and_constant_reads() {
+        let g = UAV_TO_CONSTANTS;
+        assert!(g.global_takes(), "{g:?}");
+        assert_eq!(g.sync[0] & SYNC_ALL_SHADING, SYNC_ALL_SHADING);
+        assert_eq!(g.sync[1] & SYNC_ALL_SHADING, SYNC_ALL_SHADING);
+        assert_ne!(g.access[0] & ACCESS_UNORDERED_ACCESS, 0);
+        for bit in [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER] {
+            assert_ne!(g.access[1] & bit, 0, "{bit:#x}");
+        }
+        let mut c = g;
+        sanitize_compute_global(&mut c);
+        assert!(c.global_takes(), "{c:?}");
+        assert_ne!(c.sync[0] & SYNC_COMPUTE_SHADING, 0, "{c:?}");
+        assert_ne!(c.sync[1] & SYNC_COMPUTE_SHADING, 0, "{c:?}");
+        assert_eq!(c.access, g.access, "compute lists take these accesses as they are");
+    }
+
+    /// `LARP_PROMOTE_TABLE_SRV_CB`: a global barrier that makes shader writes
+    /// visible to shader resource (or unordered access) reads makes them
+    /// visible to constant buffer reads too, behind a sync of shading
+    /// alone; others are the title's.
+    #[test]
+    fn constants_follow_shader_resource_access_behind_shading() {
+        let mut r = Read::default();
+        let entries = [
+            // UAV write, then SRV read in compute: constant buffer reads added.
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] },
+            // UAV to UAV behind all shading: added.
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS] },
+            // Any access after: already covers constant buffers.
+            Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            // A copy's read after: not a shader's.
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] },
+            // Indirect arguments behind execute-indirect: not a shading sync.
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT],
+            },
+        ];
+        for g in entries {
+            r.take(g);
+        }
+        r.constants();
+        let after: Vec<u32> = r.kept.iter().map(|g| g.access[1]).collect();
+        assert_eq!(
+            after,
+            [
+                ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER,
+                ACCESS_UNORDERED_ACCESS | ACCESS_CONSTANT_BUFFER,
+                ACCESS_COMMON,
+                ACCESS_COPY_SOURCE,
+                ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT,
+            ]
+        );
+        // Still a barrier D3D12 takes, on any list kind.
+        for g in &r.kept {
+            assert!(g.global_takes(), "{g:?}");
+            let mut c = *g;
+            sanitize_compute_global(&mut c);
+            assert_eq!(c.access[1] & ACCESS_CONSTANT_BUFFER, g.access[1] & ACCESS_CONSTANT_BUFFER, "{g:?}");
+        }
     }
 }

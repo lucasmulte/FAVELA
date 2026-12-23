@@ -109,7 +109,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.28**, com o motor <!--motor-0.6.28-->**motor a definir**<!--/motor-->:
+**Versão 0.6.28**, com o motor <!--motor-0.6.28-->**FAVELA-44** (commit [`3b22a16`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 **Novo**
 

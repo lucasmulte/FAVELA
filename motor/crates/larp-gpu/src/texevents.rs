@@ -919,6 +919,7 @@ impl Hosted {
     /// [`Hosted::make_early`]. `None`: the host had no memory for it.
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let _part = crate::hitch::time(crate::hitch::Part::TextureMake);
         let host = crate::host::host()?;
         let texture = crate::resource::placed_host_texture(&self.title)?;
         // SAFETY: plain queries on a live resource and device.

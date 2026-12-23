@@ -2813,6 +2813,8 @@ impl Drop for Resource {
         // no live list may read them, before the host copy is taken below.
         // (larpcity/larp #6491, issue #4810.)
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // (after the views: one looked up before is found again as none)
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
         if made

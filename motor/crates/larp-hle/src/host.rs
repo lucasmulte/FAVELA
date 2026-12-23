@@ -84,7 +84,10 @@ impl HostPolicy {
         let instead = if larp_gpu::prep_only::on() {
             crate::quiet_audio::instead(dll, symbol, found)
         } else {
-            crate::quiet_audio::creation(dll, symbol).and_then(|kind| crate::audio_watch::xaudio::instead(kind, found))
+            // And its playback device is the one chosen (`crate::audio_watch::route`).
+            crate::quiet_audio::creation(dll, symbol)
+                .and_then(|kind| crate::audio_watch::xaudio::instead(kind, found))
+                .or_else(|| crate::audio_watch::route::instead(dll, symbol, found))
         };
         Some(instead.unwrap_or(found))
     }

@@ -692,10 +692,26 @@ fn aviso_de_conquista_com_e_sem_arte() {
         about: about.into(),
         art: art.clone(),
         own,
+        special: false,
         clock: super::slide::Clock::of(false),
         badge: None,
     };
     let (pt, en) = ("Conquista desbloqueada  \u{b7}  20 pontos", "Achievement unlocked  \u{b7}  20 points");
+    // The platinum's, with the words the game shows. Its picture comes from
+    // the launcher: named here (`LARP_NOTICE_PLATINUM`, a folder with
+    // `favela.platina.png`), else ours.
+    let words = |tag: &str, key: &str| {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../locales/{tag}.json"));
+        let text = std::fs::read_to_string(file).unwrap();
+        let from = text.split_once(&format!("\"achievement.platinum{key}\": \"")).unwrap_or_else(|| panic!("{tag} {key}")).1;
+        from.split_once("\",").unwrap().0.to_owned()
+    };
+    let (platinum_art, had) = notice_art::ready(std::env::var_os("LARP_NOTICE_PLATINUM").map(PathBuf::from), crate::achievements::PLATINUM, wait);
+    let platinum_own = had == Had::Own;
+    let platinum = |n: usize, art: &notice_art::Art, own: bool| {
+        let (tag, about) = [("pt-BR", ".about"), ("en", ".about"), ("pt-BR", ".about_from_save")][n];
+        Toast { special: true, ..toast(&words(tag, ""), &words(tag, ".title"), &words(tag, about), art, own) }
+    };
     let long = "Um nome de conquista muito comprido, desses que não cabem numa linha só do aviso de jeito nenhum";
     let cases = [
         ("pt-com-arte", toast(pt, "Conquista de teste", "Fez o que a conquista pedia.", &with, true)),
@@ -705,6 +721,10 @@ fn aviso_de_conquista_com_e_sem_arte() {
         ("pt-favela", toast("Conquista desbloqueada", "Por dentro do motor", "Abriu o menu do motor (F10).", &square, true)),
         ("pt-longo", toast(pt, long, &format!("{long}. {long}."), &without, false)),
         ("pt-so-nome", toast("Conquista desbloqueada", "Conquista #13", "", &without, false)),
+        ("pt-platina", platinum(0, &platinum_art, platinum_own)),
+        ("en-platina", platinum(1, &platinum_art, platinum_own)),
+        ("pt-platina-sem-arte", platinum(0, &notice_art::moonlit(), false)),
+        ("pt-platina-do-save", platinum(2, &platinum_art, platinum_own)),
     ];
     for size in [(1920u32, 1080u32), (3840, 2160)] {
         for scene in [Cena::Clara, Cena::Escura] {
@@ -829,6 +849,7 @@ fn aviso_entra_e_sai_pela_lateral_direita() {
         about: "Fez o que a conquista pedia.".into(),
         art: own,
         own: true,
+        special: false,
         clock: slide::Clock::of(false),
         badge: None,
     };

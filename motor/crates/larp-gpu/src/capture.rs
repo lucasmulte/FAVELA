@@ -646,6 +646,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 /// Records a copy of `texture` (in the copy-source state) into a
 /// readback buffer.
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn read_back(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
@@ -654,14 +655,25 @@ pub(crate) fn read_back(
     read_back_of(device, list, texture, 0)
 }
 
-/// As [`read_back`], of subresource `sub` (the stencil plane of a
-/// one-level, one-slice depth-stencil texture is subresource 1).
-fn read_back_of(
+/// Records a copy of `texture` (in the copy-source state) into a readback
+/// buffer: one `spare` gives for the bytes it takes (made before, of that
+/// size, the copies into it finished: `crate::photo`), or a new one where it
+/// gives none.
+pub(crate) fn read_back_with(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
-    sub: u32,
+    spare: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    let (footprint, total) = footprint_of(device, texture, 0);
+    let buffer = spare(total).or_else(|| readback_buffer(device, total))?;
+    copy_into(list, &buffer, footprint, texture, 0);
+    Some((buffer, footprint))
+}
+
+/// How subresource `sub` of `texture` lies in a readback buffer, and the
+/// bytes it takes.
+pub(crate) fn footprint_of(device: &ID3D12Device, texture: &ID3D12Resource, sub: u32) -> (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64) {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0;
     // SAFETY: a live texture; outputs for one subresource.
@@ -678,6 +690,11 @@ fn read_back_of(
             Some(&mut total),
         );
     }
+    (footprint, total)
+}
+
+/// A readback buffer of `total` bytes, a copy's destination.
+pub(crate) fn readback_buffer(device: &ID3D12Device, total: u64) -> Option<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_READBACK,
         ..Default::default()
@@ -696,7 +713,7 @@ fn read_back_of(
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation; an open list; locations naming live resources.
+    // SAFETY: plain creation.
     unsafe {
         device
             .CreateCommittedResource(
@@ -708,10 +725,25 @@ fn read_back_of(
                 &mut buffer,
             )
             .ok()?;
-        let buffer = buffer?;
-        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+    }
+    let buffer = buffer?;
+    crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+    Some(buffer)
+}
+
+/// Records the copy of subresource `sub` of `texture` (in the copy-source
+/// state) into `buffer` as `footprint` lays it.
+fn copy_into(
+    list: &ID3D12GraphicsCommandList,
+    buffer: &ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    texture: &ID3D12Resource,
+    sub: u32,
+) {
+    // SAFETY: an open list; locations naming live resources.
+    unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&buffer),
+            pResource: std::mem::transmute_copy(buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: footprint,
@@ -725,11 +757,25 @@ fn read_back_of(
             },
         };
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        Some((buffer, footprint))
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// As [`read_back`], of subresource `sub` (the stencil plane of a
+/// one-level, one-slice depth-stencil texture is subresource 1).
+#[cfg(any(test, feature = "diagnostics"))]
+fn read_back_of(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    sub: u32,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    let (footprint, total) = footprint_of(device, texture, sub);
+    let buffer = readback_buffer(device, total)?;
+    copy_into(list, &buffer, footprint, texture, sub);
+    Some((buffer, footprint))
+}
+
+/// Saves a frame read back by [`read_back_with`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,

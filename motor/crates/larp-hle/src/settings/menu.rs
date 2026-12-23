@@ -36,8 +36,14 @@ use larp_gpu::overlay::Tone;
 use super::{Pick, QUEUED, State, file, state};
 use crate::modules::gameinput::chord;
 
+mod desenho;
+mod formato;
 mod grau;
 mod inicio;
+mod instalados;
+mod secoes;
+
+pub(crate) use desenho::{my_pad_down, my_pad_shown};
 pub use inicio::{mark_key_down, mark_moment, searching};
 
 /// The menu's actions, as bits of what is held.
@@ -128,6 +134,9 @@ const FIRST_SETTINGS_TAB: usize = 6;
 const EXPERIMENTS_TAB: usize = 15;
 const HOME_TAB: usize = 16;
 const SEARCH_TAB: usize = 17;
+/// 22/12: the player's own pad, or keyboard and mouse, drawn ([`desenho`]):
+/// the first of the controls' group, there as [`desenho::on`] says.
+const MY_PAD_TAB: usize = 18;
 /// FAVELA: the "Online" tab ([`crate::online`]), after the others, only in a multiplayer or co-op
 /// session the launcher started (`FAVELA_ONLINE`): every function of the session, its key, and
 /// where it can, the function itself. Its lines are no options of the file's.
@@ -268,7 +277,7 @@ const ROW_WINDOW: usize = 5;
 const CONTROL_WINDOW: [&str; 3] = ["window_key", "window_pad", "window_hold"];
 
 /// The tabs: each's name (a key of the locales) and picture.
-const TABS: [(&str, Icon); 18] = [
+const TABS: [(&str, Icon); 19] = [
     ("menu.tab.mods", Icon::Mods),
     ("menu.tab.extreme", Icon::Extreme),
     ("menu.tab.controle", Icon::Controle),
@@ -287,6 +296,7 @@ const TABS: [(&str, Icon); 18] = [
     ("menu.tab.experiments", Icon::Experiments),
     ("menu.tab.home", Icon::Home),
     ("menu.tab.search", Icon::Search),
+    ("menu.tab.my_pad", Icon::MyPad),
 ];
 
 /// C13 (F10 art, B1): the Online and Rede tabs (an online session's), after [`TABS`].
@@ -344,6 +354,7 @@ fn settings_tab_of(key: &str) -> usize {
         | "local_shadow_quality"
         | "mirror_quality"
         | "reflection_quality"
+        | "exp_full_reflections"
         | "directional_screen_space_shadow_quality"
         | "alpha_transmission"
         | "subsurface_scatter_quality"
@@ -369,16 +380,16 @@ fn settings_tab_of(key: &str) -> usize {
         | larp_game::settings::TRAFFIC_DENSITY_KEY
         | larp_game::settings::DRAW_SCALE_KEY => 3,
         "texture_detail" | "vram_trim" | "texture_quality" | "decoration_resolution_shift" | "max_tex_upgrades_per_frame"
-        | "texture_streaming_quality" | "manual_mip_bias" => 4,
+        | "texture_streaming_quality" | "manual_mip_bias" | "exp_secondary_mip_bias" | "exp_aniso_16" => 4,
         k if k.starts_with("tex_lod_scale_") || k.ends_with("_max_texture_quality") => 4,
-        "particle_quality" | "deepsurface_quality" => 5,
+        "particle_quality" | "deepsurface_quality" | "rain_fix" => 5,
         k if k.starts_with("water_") || k.starts_with("volumetrics_") => 5,
         "bvh_quality" | larp_game::settings::HOST_RT_KEY => 6,
         k if k.starts_with("rt_") => 6,
         "console" | "frame_rate" | "desired_fps" | "sync_interval" | "graphics_quality_preset" | "async_compute_enabled"
-        | "transfer_queues_enabled" | "vrs_enabled" => 7,
+        | "transfer_queues_enabled" | "vrs_enabled" | "exp_frame_pacing" => 7,
         larp_game::settings::PREP_CPU_LIMIT_KEY => 7,
-        "fps_counter" | "resolution" | "display_mode" | "language" => 8,
+        "fps_counter" | "resolution" | "display_mode" | "language" | larp_game::settings::HUD_PLACEMENT_KEY | larp_game::settings::SHAPE_KEY => 8,
         k if k.starts_with("overlay_") => 8,
         larp_game::settings::HDR_KEY | larp_game::settings::HDR_MAX_NITS_KEY | larp_game::settings::HDR_PAPER_WHITE_KEY => 8,
         // FAVELA (16/12): the experiments in measurement, on a tab of their own (20/12).
@@ -409,15 +420,33 @@ pub(super) struct Menu {
     /// B17: nothing waits for a restart: the second press must be A or
     /// Enter, not F12 or Y again (F12 is also Steam's screenshot key).
     restart_confirm: bool,
+    /// FAVELA (22/12): the resolution each shape was left with in this run (`formato`), so that
+    /// going to another shape and back brings the same one.
+    shape_left: Vec<(larp_game::settings::Shape, Pick)>,
     /// B06: "Desligar tudo" asked for once, or done and still undoable.
     all_off: AllOff,
+    /// FAVELA (22/12): the options' tabs in sections ([`secoes`]; off by `LARP_F10_SECOES=0`),
+    /// and where a section's way back to its default stands.
+    sections: bool,
+    back: secoes::Back,
+    /// The options nothing reads whose lines were shown since the menu opened
+    /// ([`secoes::before`]): they stay until it closes.
+    unread_shown: Vec<&'static str>,
     /// B07: the Online tab's "Sair" asked for once (on this row), until then.
     quit_until: Option<(usize, Instant)>,
+    /// 22/12: the first page's "Sair do jogo" asked for once, until then: a
+    /// second A on it ends the game, any other action takes it back.
+    exit_until: Option<Instant>,
+    /// That second press was a click ([`pointer_act`]): [`input`] ends the
+    /// game, with the state's lock let go.
+    exit_clicked: bool,
     /// M-F4: the list of every value of the chosen line, open over it.
     list: Option<ValueList>,
     /// M-F3, M-F7: the menu's own options ([`OWN`]) as chosen, by place;
     /// `None`: at its default.
     own: Vec<Option<String>>,
+    /// The mods installed in the launcher, as the menu opened ([`instalados`]).
+    installed: Vec<instalados::Installed>,
     /// How many times `[` and `]` had changed the mouse's sensitivity when it
     /// was last written (B16).
     sens_keys: u32,
@@ -463,6 +492,8 @@ pub(super) struct Menu {
     query: String,
     results: Vec<inicio::Found>,
     keyboard: Option<inicio::Board>,
+    /// 22/12: the drawn pad's tab.
+    my_pad: desenho::Page,
     /// The head's frame rate, and when it was made.
     live: String,
     live_at: Option<Instant>,
@@ -521,7 +552,7 @@ impl Menu {
         let own = own_from_file(&value);
         let saved_tab = value(TAB_KEY).and_then(|t| inicio::tab_named(&t));
         let toggled = value(GROUPS_KEY).map(|t| groups_of(&t)).unwrap_or_default();
-        Menu { favorites, calm, own, saved_tab, tab: saved_tab.unwrap_or(MODS_TAB), toggled, ..Menu::default() }
+        Menu { sections: secoes::asked(), favorites, calm, own, saved_tab, tab: saved_tab.unwrap_or(MODS_TAB), toggled, ..Menu::default() }
     }
 
     /// The mods kept on top of their tab.
@@ -597,9 +628,9 @@ fn next_in(list: &[u32], now: u32, right: bool) -> u32 {
 /// The options of tab `tab`, by index into the state's: those whose effect
 /// is known first.
 fn on_tab(s: &State, tab: usize) -> Vec<usize> {
-    let mut list: Vec<usize> = (0..s.opts.len()).filter(|&i| tab_of(s.opts[i].def.key) == tab).collect();
+    let mut list: Vec<usize> = (0..s.opts.len()).filter(|&i| tab_of(s.opts[i].def.key) == tab && !secoes::left_out(s, i)).collect();
     list.sort_by_key(|&i| s.opts[i].def.page == Page::Untested);
-    list
+    if s.menu.sections { secoes::sorted(s, list) } else { list }
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -638,6 +669,25 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
         capture_input(s, pressed, raw);
         return true;
     }
+    // 22/12: what is held lit on the drawn pad; a press it waits for is that
+    // part chosen, and nothing of the menu's (F10 or the chord gives it up).
+    if s.menu.open && s.menu.tab == MY_PAD_TAB {
+        let waited = desenho::listening(s);
+        if waited && pressed & TOGGLE != 0 {
+            desenho::stop_listening(s);
+            show(s);
+            return true;
+        }
+        // (Asked for only while it waits: the pointer's presses are told once,
+        // and are the lines' otherwise.)
+        let wheel = if waited { crate::modules::gameinput::mnk::overlay_pointer().map_or(0, |p| p.wheel) } else { 0 };
+        if desenho::poll(s, now, wheel) {
+            show(s);
+        }
+        if waited {
+            return true;
+        }
+    }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close_with(s, TOGGLE);
@@ -674,8 +724,18 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
     if pointer_input(s) && s.menu.open {
         show(s);
     }
+    if std::mem::take(&mut s.menu.exit_clicked) {
+        close(s);
+        drop(guard);
+        leave();
+        return true;
+    }
     // B17: a restart asked for once and not confirmed is forgotten.
     if restart_expired(s, now) && s.menu.open {
+        show(s);
+    }
+    // 22/12: and so is "Sair do jogo".
+    if exit_expired(s, now) && s.menu.open {
         show(s);
     }
     // FAVELA (20/12): the head's frame rate, twice a second.
@@ -707,11 +767,16 @@ pub fn input(held: u32, anything: bool, raw: u32) -> bool {
     let list_open = s.menu.list.is_some();
     let act = acts(held, was, &mut s.menu.repeat, now, |d| list_open || repeats(tab, d, pick));
     if act != 0 {
-        if act_on(s, act) == Next::Restart {
+        let next = act_on(s, act);
+        if next != Next::Stay {
             close(s);
             // `restart_now` takes the state's lock itself: let it go first.
             drop(guard);
-            restart();
+            if next == Next::Exit {
+                leave()
+            } else {
+                restart()
+            }
             return true;
         }
         if s.menu.open {
@@ -811,6 +876,7 @@ fn pointer_act(s: &mut State, target: Hit) -> bool {
             inicio::press_key(s, n);
             true
         }
+        Hit::Part(n) if tab == MY_PAD_TAB => desenho::press_part(s, n),
         Hit::Row(r) | Hit::StepLeft(r) | Hit::StepRight(r) => {
             let (lines, at) = lines_of(s);
             let Some(line) = lines.get(r) else { return false };
@@ -837,8 +903,8 @@ fn pointer_act(s: &mut State, target: Hit) -> bool {
                 settle_now(s);
                 s.menu.cursor[tab] = r;
             }
-            if act != 0 {
-                let _ = act_on(s, act);
+            if act != 0 && act_on(s, act) == Next::Exit {
+                s.menu.exit_clicked = true;
             }
             true
         }
@@ -848,12 +914,14 @@ fn pointer_act(s: &mut State, target: Hit) -> bool {
 
 /// FAVELA (13/12): the value being chosen ([`Menu::edit`]) is set now, on
 /// the option the cursor is on: by itself after [`RESET_SETTLE`], and before
-/// the cursor, the tab or the menu moves away from it.
+/// the cursor, the tab or the menu moves away from it. (Moving away takes
+/// back a "Sair do jogo" asked for once too.)
 fn settle_now(s: &mut State) {
+    s.menu.exit_until = None;
     s.menu.settle = None;
     let Some(e) = s.menu.edit.take() else { return };
     let tab = s.menu.tab;
-    if is_mods_tab(tab) || tab == CONTROL_TAB || tab == KEYS_TAB || tab == SHORTCUTS_TAB {
+    if is_mods_tab(tab) || tab == CONTROL_TAB || tab == KEYS_TAB || tab == SHORTCUTS_TAB || tab == MY_PAD_TAB {
         return;
     }
     if on_preset(s) {
@@ -895,14 +963,12 @@ fn option_at(s: &State) -> Option<usize> {
             _ => None,
         };
     }
-    let list = on_tab(s, tab);
-    let top = preset_rows(tab);
-    let at = s.menu.cursor[tab].min((list.len() + top).saturating_sub(1));
-    // (The preset's second row is the host's rays: an option like any, the switch of the preset.)
-    if at < top {
-        return (at == 1).then(|| s.opts.iter().position(|o| o.def.key == larp_game::settings::HOST_RT_KEY)).flatten();
+    match secoes::row_at(s)? {
+        // (The preset's second row is the host's rays: an option like any, the switch of the preset.)
+        secoes::TabRow::Preset(1) => s.opts.iter().position(|o| o.def.key == larp_game::settings::HOST_RT_KEY),
+        secoes::TabRow::Setting(o) => Some(o),
+        _ => None,
     }
-    list.get(at - top).copied()
 }
 
 /// FAVELA (20/12): the tab whose first rows are the graphics preset (Imagem): the five steps of
@@ -1119,6 +1185,8 @@ fn close_with(s: &mut State, sources: u32) {
     s.menu.restart_until = None;
     s.menu.restart_confirm = false;
     s.menu.quit_until = None;
+    s.menu.back = secoes::Back::Idle;
+    s.menu.unread_shown.clear();
     s.menu.repeat = None;
     s.menu.note = None;
     set_list(s, None);
@@ -1147,11 +1215,12 @@ fn keep_tab(s: &mut State) {
 }
 
 /// What [`input`] does after an action: the menu goes on, or the game is to
-/// be started again (made there, with the state's lock let go).
+/// be started again or ended (made there, with the state's lock let go).
 #[derive(PartialEq, Eq)]
 enum Next {
     Stay,
     Restart,
+    Exit,
 }
 
 fn act_on(s: &mut State, act: u32) -> Next {
@@ -1172,6 +1241,8 @@ fn act_on(s: &mut State, act: u32) -> Next {
         return Next::Stay;
     }
     s.menu.note = None;
+    // 22/12: whatever is pressed, "Sair do jogo" is no longer asked for.
+    let leaving = s.menu.exit_until.take().is_some_and(|until| now < until);
     restart_expired(s, now);
     let asked = std::mem::take(&mut s.menu.restart);
     let confirm = std::mem::take(&mut s.menu.restart_confirm);
@@ -1192,6 +1263,16 @@ fn act_on(s: &mut State, act: u32) -> Next {
         save_now(s);
         return Next::Restart;
     }
+    if leaving && act & BACK != 0 {
+        return Next::Stay;
+    }
+    if act == CONFIRM && inicio::on_exit(s) {
+        if leaving {
+            return Next::Exit;
+        }
+        s.menu.exit_until = Some(now + QUIT_ARMED);
+        return Next::Stay;
+    }
     act_on_rest(s, act, asked);
     Next::Stay
 }
@@ -1202,6 +1283,7 @@ fn act_on_rest(s: &mut State, act: u32, asked: bool) {
     if asked && act & BACK != 0 {
         return;
     }
+    secoes::before(s, act);
     if act & (PREV_PAGE | NEXT_PAGE) != 0 {
         let to = inicio::tab_beside(s.menu.tab, act & NEXT_PAGE != 0);
         inicio::enter(s, to);
@@ -1239,6 +1321,9 @@ fn act_on_rest(s: &mut State, act: u32, asked: bool) {
     if tab == SHORTCUTS_TAB {
         return act_on_shortcuts(s, act);
     }
+    if tab == MY_PAD_TAB {
+        return desenho::act(s, act);
+    }
     if tab == ONLINE_TAB || tab == REDE_TAB {
         return act_on_online(s, act);
     }
@@ -1254,14 +1339,20 @@ fn act_on_rest(s: &mut State, act: u32, asked: bool) {
     }
     // (The first page and the search go through their lines themselves.)
     if tab != HOME_TAB && tab != SEARCH_TAB {
-        let rows = on_tab(s, tab).len() + preset_rows(tab);
-        if rows == 0 {
+        let rows = secoes::rows(s, tab);
+        if rows.is_empty() {
             return;
         }
-        let at = s.menu.cursor[tab].min(rows - 1);
+        let at = secoes::chosen(&rows, s.menu.cursor[tab]);
         if act & (UP | DOWN) != 0 {
             settle_now(s);
-            s.menu.cursor[tab] = (at + if act & DOWN != 0 { 1 } else { rows - 1 }) % rows;
+            s.menu.cursor[tab] = secoes::beside(&rows, at, act & DOWN != 0);
+            return;
+        }
+        if rows[at] == secoes::TabRow::Reset {
+            if act & (CONFIRM | DEFAULT) != 0 {
+                secoes::press(s, secoes::What::Tab(tab), None, Instant::now());
+            }
             return;
         }
     }
@@ -1308,14 +1399,23 @@ fn act_on_rest(s: &mut State, act: u32, asked: bool) {
         s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
         return;
     }
+    if formato::act(s, o, act) {
+        return;
+    }
     let stands = index(s.opts[o].wanted);
     if act & DEFAULT != 0 {
         s.menu.edit = None;
         s.menu.settle = None;
+        let was = s.opts[o].wanted;
         change(s, o, None);
+        secoes::after_default(s, o, was, Instant::now());
     } else if act & (LEFT | RIGHT) != 0 {
         let n = s.opts[o].def.choices.len() + 1;
-        let to = (s.menu.edit.unwrap_or(stands) + if act & RIGHT != 0 { 1 } else { n - 1 }) % n;
+        let step = if act & RIGHT != 0 { 1 } else { n - 1 };
+        let mut to = (s.menu.edit.unwrap_or(stands) + step) % n;
+        while !secoes::offered(s, o, to) {
+            to = (to + step) % n;
+        }
         // FAVELA (13/12): no A or Enter for any line (the module's head).
         match applies(s.opts[o].when(s.live)) {
             super::Applies::Reset => {
@@ -1373,10 +1473,11 @@ fn act_on_mods(s: &mut State, act: u32) {
     let extreme = tab == EXTREME_TAB;
     let mut favorites = s.menu.favorites();
     let list = s.menu.mod_rows(extreme);
-    // M-F8: the Mods tab's last line opens the small window.
-    let extra = usize::from(tab == MODS_TAB);
-    let on_extra = extra == 1 && s.menu.cursor[tab] >= list.len();
-    let at = if on_extra { list.len() } else { row_at(&list, s.menu.cursor[tab]) };
+    // M-F8: the line after the Mods tab's mods opens the small window; after it, the
+    // launcher's mods, only to read ([`instalados`]).
+    let extra = if tab == MODS_TAB { 1 + instalados::count(s) } else { 0 };
+    let on_extra = extra > 0 && s.menu.cursor[tab] >= list.len();
+    let at = if on_extra { s.menu.cursor[tab].min(list.len() + extra - 1) } else { row_at(&list, s.menu.cursor[tab]) };
     if act & (UP | DOWN) != 0 {
         let n = list.len() + extra;
         s.menu.cursor[tab] = if extra == 0 { next_row(&list, at, act & DOWN != 0) } else if act & DOWN != 0 { (at + 1) % n } else { (at + n - 1) % n };
@@ -1388,7 +1489,7 @@ fn act_on_mods(s: &mut State, act: u32) {
         return;
     }
     if on_extra {
-        if act & CONFIRM != 0 {
+        if act & CONFIRM != 0 && at == list.len() {
             s.menu.note = Some(window_now_note());
         }
         return;
@@ -1599,6 +1700,13 @@ fn act_on_control(s: &mut State, act: u32) {
             set_list(s, Some(list));
         } else {
             act_on_own(s, k, act);
+        }
+        return;
+    }
+    // 22/12: an invented sentence in the voice chosen.
+    if let Some(ControlExtra::ReaderSample) = at.checked_sub(CONTROL_ROWS).and_then(|k| extra.get(k)) {
+        if act & CONFIRM != 0 {
+            crate::voz::leitor::exemplo();
         }
         return;
     }
@@ -1839,6 +1947,13 @@ fn control_lines(s: &State) -> Vec<Line> {
             ControlExtra::Pad(pad) => pad_line(&pad),
             ControlExtra::Speaker => speaker_line(),
             ControlExtra::Own(k) => own_line(s, k),
+            ControlExtra::ReaderSample => Line {
+                label: text("controle.reader.sample.label").to_owned(),
+                value: text("controle.reader.sample.value").to_owned(),
+                about: text("controle.reader.sample.about").to_owned(),
+                tone: Tone::Now,
+                ..Default::default()
+            },
             ControlExtra::SteamInput => Line {
                 label: text("controle.steam_input.label").to_owned(),
                 value: text("controle.steam_input.value").to_owned(),
@@ -1985,7 +2100,9 @@ fn mod_lines(s: &State) -> (Vec<Line>, usize) {
     let cursor = s.menu.cursor[s.menu.tab];
     if s.menu.tab == MODS_TAB {
         lines.push(window_now_line());
-        return (lines, cursor.min(list.len()));
+        lines.extend(instalados::lines(s));
+        let last = lines.len() - 1;
+        return (lines, cursor.min(last));
     }
     (lines, crate::mods::row_at(&list, cursor))
 }
@@ -2000,11 +2117,22 @@ fn restart() {
     super::restart_now();
 }
 
+/// 22/12: "Sair do jogo" confirmed: the same safe end as the window's close
+/// (`lifecycle::end_title`: a save being written is waited for; none is
+/// asked for). Returns at once. Called with the state's lock let go.
+fn leave() {
+    println!("settings       menu: the player leaves the game, after the title's saves");
+    crate::modules::lifecycle::end_title("exit chosen in the F10 menu", Box::new(|| {}));
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start. Another
 /// console takes the graphics preset along (`api::follow_console_in`), in
 /// the same writing.
 fn change(s: &mut State, o: usize, to: Pick) {
+    if s.opts[o].def.target == Target::ScreenShape {
+        return formato::choose(s, to);
+    }
     if s.opts[o].wanted == to {
         // FAVELA: the file's display mode is not always the window's (the launcher's wins at the
         // start): picked again, it is applied.
@@ -2167,13 +2295,13 @@ fn mark_of(key: &str, word: Option<&str>, word_of: &dyn Fn(&str) -> Option<&'sta
         "frame_generation_backend" | "dlss5" | "reflex" | "reflex_sleep_limit" | "frame_warp" | "ray_reconstruction" => Some(Mark::Nvidia),
         "anti_lag" | "anti_lag_max_fps" | "exp_sharpener_cas" => Some(Mark::Amd),
         "console" => Some(Mark::Xbox),
-        "display_mode" | "resolution" | "sync_interval" => Some(Mark::Pc),
+        "display_mode" | "resolution" | "screen_shape" | "hud_placement" | "sync_interval" => Some(Mark::Pc),
         _ => None,
     }
 }
 
 /// FAVELA (13/12): the marks of whose the options of tab `at` are: NVIDIA,
-/// AMD and (14/12) Intel on NVIDIA e DLSS; the DualSense and the Xbox pad on Controle; the
+/// AMD and (14/12) Intel on DLSS, FSR e XeSS; the DualSense and the Xbox pad on Controle; the
 /// Xbox on Desempenho (the console); the PC on Tela e FPS.
 fn tab_marks(at: usize) -> &'static [Mark] {
     match TABS.get(at).map(|t| t.0) {
@@ -2204,9 +2332,10 @@ fn line(s: &State, o: usize, edit: Option<usize>) -> Line {
         ..Default::default()
     };
     if let (Some((text, _)), Some(var)) = (&opt.env, opt.def.env) {
-        line.value = text.clone();
+        line.value = super::display_choice(opt.def.target, text);
         line.seal = larp_core::i18n::format("menu.effect.env", &[&var, text]);
         line.tone = Tone::Fixed;
+        secoes::finish(s, o, &mut line);
         return line;
     }
     let when = opt.when(s.live);
@@ -2225,11 +2354,13 @@ fn line(s: &State, o: usize, edit: Option<usize>) -> Line {
         let held = larp_core::i18n::format("menu.preset.held_here", &[&step_word(level)]);
         line.status = if line.status.is_empty() { held } else { format!("{}  {held}", line.status) };
     }
+    formato::dress(s, o, &mut line);
     line.tone = when_text(when).1;
     line.seal = file::when_localized(when);
     if opt.def.page == Page::Untested {
         line.seal = format!("{}  ({})", line.seal, larp_core::i18n::text("menu.seal.untested"));
     }
+    secoes::finish(s, o, &mut line);
     line
 }
 
@@ -2239,8 +2370,6 @@ fn lines_of(s: &State) -> (Vec<Line>, usize) {
     let mods = is_mods_tab(tab);
     let control = tab == CONTROL_TAB;
     let online = tab == ONLINE_TAB || tab == REDE_TAB;
-    let own = tab == KEYS_TAB || tab == SHORTCUTS_TAB;
-    let list = if mods || control || online || own { Vec::new() } else { on_tab(s, tab) };
     if mods {
         mod_lines(s)
     } else if online {
@@ -2256,21 +2385,10 @@ fn lines_of(s: &State) -> (Vec<Line>, usize) {
             keys_lines(s)
         } else if tab == SHORTCUTS_TAB {
             shortcut_lines(&own_index("mark_key").map(|k| s.menu.own_text(k)).unwrap_or_default())
+        } else if tab == MY_PAD_TAB {
+            desenho::lines(s)
         } else {
-            let top = preset_rows(tab);
-            let at = s.menu.cursor[tab].min((list.len() + top).saturating_sub(1));
-            let mut lines: Vec<Line> = Vec::with_capacity(list.len() + top);
-            if top == PRESET_ROWS {
-                lines.push(preset_line(s, s.menu.edit.filter(|_| at == 0)));
-                // (The rays' switch is the option's own line.)
-                match s.opts.iter().position(|o| o.def.key == larp_game::settings::HOST_RT_KEY) {
-                    Some(o) => lines.push(line(s, o, s.menu.edit.filter(|_| at == 1))),
-                    None => lines.push(Line { header: true, ..Default::default() }),
-                }
-                lines.push(mine_line(s));
-            }
-            lines.extend(list.iter().enumerate().map(|(i, &o)| line(s, o, s.menu.edit.filter(|_| i + top == at))));
-            lines
+            return secoes::lines(s, tab);
         };
         let at = s.menu.cursor[tab].min(lines.len().saturating_sub(1));
         (lines, at)
@@ -2282,9 +2400,39 @@ fn show(s: &State) {
     menu::show(screen_of(s));
 }
 
+/// What the footer says over the hints, if anything (`online`: in a session
+/// with other players).
+fn note_of(s: &State, online: bool) -> Option<(String, Tone)> {
+    use larp_core::i18n::{format, text};
+    if s.menu.exit_until.is_some() {
+        return Some((text("home.exit.ask").to_owned(), Tone::Later));
+    }
+    // FAVELA: in an online session the footer says the ping to the server (coloured) and where it is, when nothing else is to be said.
+    if s.menu.note.is_none() && !s.menu.restart && s.menu.capture.is_none() && s.menu.edit.is_none() && waiting(s) == 0 && online {
+        Some(crate::online::rodape(&crate::online::estado(), &t_owned, &f_owned))
+    } else if let Some(note) = &s.menu.note {
+        Some((note.clone(), if s.menu.restart { Tone::Later } else { Tone::Fixed }))
+    } else if s.menu.restart && s.menu.restart_confirm {
+        // B17: nothing waits for a restart: A or Enter confirms it.
+        Some((text("menu.note.restart_nothing").to_owned(), Tone::Later))
+    } else if s.menu.restart {
+        Some((text("menu.note.restart_ask").to_owned(), Tone::Later))
+    } else if s.menu.capture.is_some() {
+        Some((text("controle.note.listening").to_owned(), Tone::Value))
+    } else if s.menu.edit.is_some() {
+        Some((text("menu.note.unchosen").to_owned(), Tone::Value))
+    } else {
+        match waiting(s) {
+            _ if s.menu.tab == MY_PAD_TAB => desenho::note(s),
+            0 => None,
+            n => Some((format("menu.note.restart_pending", &[&n]), Tone::Later)),
+        }
+    }
+}
+
 /// The screen for the menu as it stands.
 fn screen_of(s: &State) -> Screen {
-    use larp_core::i18n::{format, text};
+    use larp_core::i18n::text;
     let tab = s.menu.tab;
     let mods = is_mods_tab(tab);
     let control = tab == CONTROL_TAB;
@@ -2308,31 +2456,14 @@ fn screen_of(s: &State) -> Screen {
         &HINTS_CONTROLE
     } else if tab == SHORTCUTS_TAB {
         &HINTS_SHORTCUTS
+    } else if tab == MY_PAD_TAB {
+        &HINTS_MY_PAD
     } else if s.menu.edit.is_some() {
         &HINTS_EDIT
     } else {
         &HINTS_BROWSE
     };
-    // FAVELA: in an online session the footer says the ping to the server (coloured) and where it is, when nothing else is to be said.
-    let note = if s.menu.note.is_none() && !s.menu.restart && s.menu.capture.is_none() && s.menu.edit.is_none() && waiting(s) == 0 && crate::online::ativo() {
-        Some(crate::online::rodape(&crate::online::estado(), &t_owned, &f_owned))
-    } else if let Some(note) = &s.menu.note {
-        Some((note.clone(), if s.menu.restart { Tone::Later } else { Tone::Fixed }))
-    } else if s.menu.restart && s.menu.restart_confirm {
-        // B17: nothing waits for a restart: A or Enter confirms it.
-        Some((text("menu.note.restart_nothing").to_owned(), Tone::Later))
-    } else if s.menu.restart {
-        Some((text("menu.note.restart_ask").to_owned(), Tone::Later))
-    } else if s.menu.capture.is_some() {
-        Some((text("controle.note.listening").to_owned(), Tone::Value))
-    } else if s.menu.edit.is_some() {
-        Some((text("menu.note.unchosen").to_owned(), Tone::Value))
-    } else {
-        match waiting(s) {
-            0 => None,
-            n => Some((format("menu.note.restart_pending", &[&n]), Tone::Later)),
-        }
-    };
+    let note = note_of(s, crate::online::ativo());
     // B05, M-F1: the buttons a text names, as the device used last has them.
     let note = note.map(|(t, tone)| (with_buttons(&t, device), tone));
     for line in &mut lines {
@@ -2361,7 +2492,7 @@ fn screen_of(s: &State) -> Screen {
                     "menu.hints.mods"
                 } else if online {
                     "menu.hints.online"
-                } else if control || tab == KEYS_TAB || tab == SHORTCUTS_TAB {
+                } else if control || tab == KEYS_TAB || tab == SHORTCUTS_TAB || tab == MY_PAD_TAB {
                     "menu.hints.controle"
                 } else if s.menu.edit.is_some() {
                     "menu.hints.edit"
@@ -2383,6 +2514,7 @@ fn screen_of(s: &State) -> Screen {
         group_keys: inicio::group_keys(device),
         live: s.menu.live.clone(),
         keyboard: inicio::screen_keyboard(s),
+        drawing: desenho::drawing(s),
         ..Default::default()
     }
 }
@@ -2723,6 +2855,15 @@ const HINTS_CONTROLE: [(Press, &str); 6] = [
     (Press::Tabs, "menu.hint.tab"),
     (Press::Back, "menu.hint.close"),
 ];
+/// 22/12: the drawn pad's tab.
+const HINTS_MY_PAD: [(Press, &str); 6] = [
+    (Press::Move, "menu.hint.move"),
+    (Press::Change, "my_pad.hint.change"),
+    (Press::Confirm, "my_pad.hint.choose"),
+    (Press::Default, "menu.hint.default"),
+    (Press::Tabs, "menu.hint.tab"),
+    (Press::Back, "menu.hint.close"),
+];
 const HINTS_ONLINE: [(Press, &str); 4] =
     [(Press::Move, "menu.hint.move"), (Press::Confirm, "menu.hint.do"), (Press::Tabs, "menu.hint.tab"), (Press::Back, "menu.hint.close")];
 
@@ -2738,6 +2879,8 @@ enum ControlExtra {
     Speaker,
     /// M-F3, M-F7: one of the menu's own options ([`OWN`]).
     Own(usize),
+    /// 22/12: "Ouvir exemplo" of the subtitles read aloud.
+    ReaderSample,
     /// M-C6: Steam Input stands between the pad and the game.
     SteamInput,
 }
@@ -2748,6 +2891,16 @@ fn control_extra() -> Vec<ControlExtra> {
     use crate::modules::gameinput::sdl::{PadFamily, pads_info, steam_virtual};
     let mut rows = vec![ControlExtra::Heading("controle.interface"), ControlExtra::ReduceMotion];
     rows.extend(own_rows(OwnPlace::Interface).into_iter().map(ControlExtra::Own));
+    // (22/12: where the game's sound goes, and its speakers.)
+    rows.push(ControlExtra::Heading("controle.sound"));
+    rows.extend(own_rows(OwnPlace::Sound).into_iter().map(ControlExtra::Own));
+    // (22/12: the subtitles read aloud, for who cannot read them while playing.)
+    let reader = own_rows(OwnPlace::Reader);
+    if !reader.is_empty() {
+        rows.push(ControlExtra::Heading("controle.reader"));
+        rows.extend(reader.into_iter().map(ControlExtra::Own));
+        rows.push(ControlExtra::ReaderSample);
+    }
     let pads = pads_info();
     if !pads.is_empty() {
         rows.push(ControlExtra::Heading("controle.pads"));
@@ -2841,7 +2994,8 @@ const RESTART_KEPT: Duration = Duration::from_secs(4);
 /// and how long, once done, Delete again undoes it.
 const ALL_OFF_ARMED: Duration = Duration::from_secs(3);
 const ALL_OFF_UNDO: Duration = Duration::from_secs(5);
-/// B07: how long the Online tab's "Sair" asked for once waits for the second press.
+/// B07: how long the Online tab's "Sair" (and the first page's "Sair do
+/// jogo") asked for once waits for the second press.
 const QUIT_ARMED: Duration = Duration::from_secs(3);
 /// M-F6: the file is written this long after the last change of a burst.
 const SAVE_AFTER: Duration = Duration::from_millis(400);
@@ -2874,6 +3028,8 @@ enum ListOf {
     Mod(usize),
     /// One of the menu's own options ([`OWN`]).
     Own(usize),
+    /// 22/12: what the drawn pad's tab asks ([`desenho`]).
+    MyPad,
 }
 
 /// M-F4: the list of every value of the chosen line, open over it.
@@ -3004,10 +3160,10 @@ fn list_for(s: &State) -> Option<ValueList> {
 
 fn own_list(s: &State, k: usize) -> Option<ValueList> {
     let o = &OWN[k];
-    if o.words.len() < LIST_FROM {
+    if own_len(o) < LIST_FROM {
         return None;
     }
-    let items = o.words.iter().map(|w| own_word_text(o, w)).collect();
+    let items = o.words.iter().take(own_len(o)).map(|w| own_word_text(o, w)).collect();
     Some(ValueList::new(ListOf::Own(k), items, s.menu.own_at(k)))
 }
 
@@ -3042,6 +3198,7 @@ fn list_set(s: &mut State, of: ListOf, at: usize) {
             change(s, o, pick(at));
         }
         ListOf::Own(k) => own_set_at(s, k, at),
+        ListOf::MyPad => desenho::list_set(s, at),
         ListOf::Mod(i) => {
             crate::mods::choose(i, at);
             if !crate::mods::MODS[i].choices.only_chooses() {
@@ -3066,6 +3223,10 @@ enum OwnPlace {
     Pad,
     /// The Controle tab, under "Interface".
     Interface,
+    /// 22/12: the Controle tab, under "Som do jogo".
+    Sound,
+    /// 22/12: the Controle tab, under "Ler as legendas em voz alta".
+    Reader,
 }
 
 /// How an own option's words are shown.
@@ -3107,6 +3268,8 @@ enum Free {
     Range(f32, f32),
     /// `RRGGBB`.
     Colour,
+    /// 22/12: a playback device's id, or a part of its name.
+    Device,
 }
 
 /// The variable `name`, if set to something.
@@ -3151,10 +3314,11 @@ fn word_colour(word: &str) -> Option<[u8; 3]> {
 
 /// M-F3, M-F7 (and M-K1, M-K8, M-C1, M-C2, M-C7, M-S1, M-S3 through C9):
 /// the menu's own options, in the order of their lines.
-const OWN: [OwnOpt; 31] = {
+const OWN: [OwnOpt; 40] = {
+    use crate::voz::leitor;
     use crate::modules::gameinput::{chord, haptics::live as speaker, mnk::live as mnk, pad_feel, playstation::live as ds, sdl};
     use larp_game::prompts::{StyleChoice, set_style};
-    use {Free::{Colour, No, Range}, OwnPlace::{Interface, Keys, Pad}, Unit::{Percent, Times, Words}};
+    use {Free::{Colour, No, Range}, OwnPlace::{Interface, Keys, Pad, Reader, Sound}, Unit::{Percent, Times, Words}};
     const fn opt(key: &'static str, words: &'static [&'static str], default: usize, place: OwnPlace, apply: fn(Option<&str>)) -> OwnOpt {
         OwnOpt { key, words, default, env: None, free: No, place, unit: Words, apply }
     }
@@ -3258,6 +3422,27 @@ const OWN: [OwnOpt; 31] = {
         OwnOpt { unit: Percent, ..opt(MENU_OPACITY_KEY, &["40", "60", "80", "100"], 3, Interface, |_| {}) },
         // (20/12: the key that marks a moment in the log.)
         opt("mark_key", inicio::MARK_KEYS, 0, Interface, inicio::set_mark_key),
+        // (22/12, the owner's order: the device the game's sound goes to and the speakers
+        // it mixes for, `audio_watch::route`. Left and right also go through the devices
+        // active now, [`act_on_own`].)
+        OwnOpt {
+            free: Free::Device,
+            env: Some(|| env_text("LARP_AUDIO_DEVICE")),
+            ..opt("audio_device", &["windows", "windows_any"], 0, Sound, crate::audio_watch::route::set_device)
+        },
+        OwnOpt {
+            env: Some(|| env_text("LARP_AUDIO_LAYOUT")),
+            ..opt("audio_layout", &["auto", "stereo", "2.1", "5.1", "7.1"], 0, Sound, crate::audio_watch::route::set_layout)
+        },
+        // (22/12, the owner's order: the subtitles read aloud, `voz::leitor`. Shown only when
+        // the launcher gave the program that speaks, [`own_rows`].)
+        OwnOpt { env: Some(|| env_text("LARP_LEITOR")), ..opt(leitor::CHAVE, leitor::VOZES, 0, Reader, leitor::poe_voz) },
+        OwnOpt { unit: Percent, free: Range(50.0, 250.0), ..opt("subtitle_reader_speed", leitor::VELOCIDADES, 3, Reader, leitor::poe_velocidade) },
+        OwnOpt { unit: Percent, free: Range(0.0, 100.0), ..opt("subtitle_reader_volume", leitor::VOLUMES, 3, Reader, leitor::poe_volume) },
+        OwnOpt { unit: Percent, free: Range(0.0, 100.0), ..opt("subtitle_reader_duck", leitor::SOBRAS, 3, Reader, leitor::poe_sobra) },
+        opt("subtitle_reader_voices", leitor::QUEM, 0, Reader, leitor::poe_quem),
+        opt("subtitle_reader_what", leitor::O_QUE, 0, Reader, leitor::poe_o_que),
+        opt("subtitle_reader_key", leitor::TECLAS, 0, Reader, leitor::poe_tecla),
     ]
 };
 
@@ -3278,7 +3463,19 @@ pub(super) const OWN_KEYS: [&str; OWN.len()] = {
 
 /// The places in [`OWN`] of the options shown at `place`.
 fn own_rows(place: OwnPlace) -> Vec<usize> {
-    (0..OWN.len()).filter(|&k| OWN[k].place == place).collect()
+    (0..OWN.len()).filter(|&k| OWN[k].place == place && own_offered(k)).collect()
+}
+
+/// 22/12: whether own option `k` is anywhere in the menu: the reader's only
+/// with the launcher's program that speaks (no option that does nothing).
+fn own_offered(k: usize) -> bool {
+    OWN[k].place != OwnPlace::Reader || crate::voz::leitor::oferecido()
+}
+
+/// How many of the words of `o` the menu offers: the reader's local voice
+/// (its last word) only with one on this PC.
+fn own_len(o: &OwnOpt) -> usize {
+    o.words.len() - usize::from(o.key == crate::voz::leitor::CHAVE && !crate::voz::leitor::tem_local())
 }
 
 fn own_index(key: &str) -> Option<usize> {
@@ -3302,6 +3499,10 @@ fn own_value(o: &OwnOpt, text: &str) -> Option<Option<String>> {
     }
     if let Some(w) = o.words.iter().find(|w| w.eq_ignore_ascii_case(&t)) {
         return Some(Some((*w).to_owned()));
+    }
+    if o.free == Free::Device {
+        // (An id or a name, as written.)
+        return (!t.is_empty()).then(|| Some(text.trim().to_owned()));
     }
     // ("80%" and "1.5x" as their numbers.)
     let t = t.trim_end_matches(['%', 'x']).trim();
@@ -3348,6 +3549,8 @@ fn own_word_text(o: &OwnOpt, word: &str) -> String {
         Unit::Times => format!("{word}x"),
         Unit::Words if word == "on" => text("menu.choice.on").to_owned(),
         Unit::Words if word == "off" => text("menu.choice.off").to_owned(),
+        // (A device: its name while it is active, else what the file says.)
+        Unit::Words if o.free == Free::Device && !o.words.contains(&word) => crate::audio_watch::route::device_label(word),
         Unit::Words => text(&format!("own.{}.{word}", o.key)).to_owned(),
         Unit::Colour if o.words.contains(&word) => text(&format!("own.{}.{}", o.key, word.to_ascii_lowercase())).to_owned(),
         Unit::Colour => word.to_owned(),
@@ -3461,7 +3664,17 @@ fn own_set(s: &mut State, k: usize, to: Option<&str>) {
 /// The actions on a line of own option `k`: left and right step (round),
 /// Delete puts its default back, A steps on (or opens its list, [`list_for`]).
 fn act_on_own(s: &mut State, k: usize, act: u32) {
-    let n = OWN[k].words.len();
+    if OWN[k].free == Free::Device && act & (LEFT | RIGHT | CONFIRM) != 0 {
+        // (22/12: its words, then the playback devices active now, by their ids.)
+        let mut all: Vec<String> = OWN[k].words.iter().map(|w| (*w).to_owned()).collect();
+        all.extend(crate::audio_watch::route::devices().into_iter().map(|e| e.id));
+        let now = s.menu.own_text(k);
+        let at = all.iter().position(|w| w.eq_ignore_ascii_case(&now)).unwrap_or(0);
+        let to = all[if act & LEFT != 0 { (at + all.len() - 1) % all.len() } else { (at + 1) % all.len() }].clone();
+        own_set(s, k, Some(&to));
+        return;
+    }
+    let n = own_len(&OWN[k]);
     let at = s.menu.own_at(k);
     if act & DEFAULT != 0 {
         own_set(s, k, None);
@@ -3474,15 +3687,52 @@ fn act_on_own(s: &mut State, k: usize, act: u32) {
 fn own_line(s: &State, k: usize) -> Line {
     use larp_core::i18n::text;
     let o = &OWN[k];
+    // FAVELA (22/12): read once, when the title first asks for its pads (`gameinput::host`).
+    let when = if o.key == "pad_source" { When::Start("the pads are opened once, at start") } else { When::Now };
     Line {
         label: text(&format!("own.{}.label", o.key)).to_owned(),
         value: own_word_text(o, &s.menu.own_text(k)),
         about: text(&format!("own.{}.about", o.key)).to_owned(),
-        seal: text("menu.effect.now").to_owned(),
-        tone: Tone::Now,
+        seal: file::when_localized(when),
+        tone: when_text(when).1,
         steps: true,
         ladder: grau::own(o, s.menu.own_at(k)),
+        status: match o.place {
+            OwnPlace::Sound => sound_status(o.key),
+            OwnPlace::Reader if o.key == crate::voz::leitor::CHAVE => reader_status(),
+            _ => String::new(),
+        },
         ..Default::default()
+    }
+}
+
+/// 22/12: under the reader's voice, how it is: ready, quiet by its key, from the next start on, or
+/// why Windows' voice reads in place of the one chosen.
+fn reader_status() -> String {
+    crate::voz::leitor::situacao().map(|w| larp_core::i18n::text(&format!("own.subtitle_reader.status.{w}")).to_owned()).unwrap_or_default()
+}
+
+/// 22/12: under a sound option, what the title's output was opened with last: the device and
+/// why it, or the layout the title mixes for and the device's format in Windows (and a
+/// layout asked for that the device has not the speakers of: not used, said here).
+fn sound_status(key: &str) -> String {
+    use crate::audio_watch::route::{self, Why};
+    use larp_core::i18n::{format, text};
+    let Some(now) = route::status() else { return text("own.audio.status.none").to_owned() };
+    if key == "audio_device" {
+        let why = match now.why {
+            Why::Default => "own.audio.why.default",
+            Why::Chosen => "own.audio.why.chosen",
+            Why::PadSkipped | Why::ChosenAwayPadSkipped => "own.audio.why.pad",
+            Why::ChosenAway => "own.audio.why.away",
+        };
+        return format("own.audio_device.status", &[&now.device.name, &text(why)]);
+    }
+    let mixing = route::title_layout().map_or("?", route::title_layout_name);
+    let said = format("own.audio_layout.status", &[&mixing, &now.device.channels, &now.device.rate, &now.device.bits]);
+    match (now.asked, now.used) {
+        (Some(asked), None) => std::format!("{said}  {}", format("own.audio_layout.unfit", &[&asked.word()])),
+        _ => said,
     }
 }
 
@@ -3525,6 +3775,8 @@ fn shortcut_rows(mark_word: &str) -> Vec<(String, &'static str)> {
         ("F10".to_owned(), "shortcut.menu"),
         (chord_now, "shortcut.chord"),
         ("F6".to_owned(), "shortcut.mouse"),
+        // (By the character, whichever keys print them: `mnk::is_sensitivity_key`.)
+        ("[  ]".to_owned(), "shortcut.mouse_speed"),
         ("F9".to_owned(), "shortcut.perf"),
         (mark, "shortcut.mark"),
         ("F12".to_owned(), "shortcut.restart"),
@@ -3687,6 +3939,16 @@ fn restart_expired(s: &mut State, now: Instant) -> bool {
     false
 }
 
+/// 22/12: "Sair do jogo" asked for once is forgotten after [`QUIT_ARMED`].
+/// True if it was now.
+fn exit_expired(s: &mut State, now: Instant) -> bool {
+    let late = s.menu.exit_until.is_some_and(|until| now >= until);
+    if late {
+        s.menu.exit_until = None;
+    }
+    late
+}
+
 /// B38: the language differs from the one the game started with: its own
 /// texts and subtitles change at the next start.
 fn language_waits(s: &State) -> bool {
@@ -3700,7 +3962,7 @@ fn jump_end(s: &mut State, last: bool) {
     let tab = s.menu.tab;
     settle_now(s);
     if is_mods_tab(tab) {
-        let n = s.menu.mod_rows(tab == EXTREME_TAB).len() + usize::from(tab == MODS_TAB);
+        let n = s.menu.mod_rows(tab == EXTREME_TAB).len() + if tab == MODS_TAB { 1 + instalados::count(s) } else { 0 };
         s.menu.cursor[tab] = if last { n.saturating_sub(1) } else { 0 };
     } else if tab == ONLINE_TAB || tab == REDE_TAB {
         let rows = online_rows_of(tab);
@@ -3854,7 +4116,7 @@ mod tests {
     fn every_line_of_the_f10_menu_is_in_the_inventory_as_it_takes_hold() {
         use larp_game::settings::SETTINGS;
         // The tabs' names as the Portuguese locale has them.
-        const TAB_NAMES: [&str; 18] = ["Mods", "Mods extremos", "Controle", "Teclado e mouse", "Atalhos", "Mecânicas", "NVIDIA e DLSS", "Imagem", "Luz e sombras", "Geometria", "Texturas", "Água e efeitos", "Ray tracing", "Desempenho", "Tela e FPS", "Experimentos", "Início", "Buscar"];
+        const TAB_NAMES: [&str; 19] = ["Mods", "Mods extremos", "Controle", "Teclado e mouse", "Atalhos", "Mecânicas", "DLSS, FSR e XeSS", "Imagem", "Luz e sombras", "Geometria", "Texturas", "Água e efeitos", "Ray tracing", "Desempenho", "Tela e FPS", "Experimentos", "Início", "Buscar", "Meu controle"];
         assert_eq!(TAB_NAMES.len(), TABS.len());
         let doc = include_str!("../../../../docs/f10-inventario.md").replace("\r\n", "\n");
         let class = |when: larp_game::settings::When| match super::applies(when) {
@@ -3965,7 +4227,7 @@ mod tests {
     #[ignore = "prints the launcher's catalog of the F10 options (opcoes-f10.tsv): run with --ignored --nocapture"]
     fn print_the_launchers_catalog() {
         let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
-        for def in larp_game::settings::SETTINGS {
+        for def in larp_game::settings::SETTINGS.iter().filter(|s| s.key != larp_game::settings::SHAPE_KEY) {
             let page = match def.page {
                 larp_game::settings::Page::Picture => "Picture",
                 larp_game::settings::Page::Untested => "Untested",
@@ -4163,12 +4425,18 @@ mod tests {
         assert!(queued > 10, "the picture's options wait in the one batch: {queued}");
         assert_eq!(super::super::api::preset_in(&s), Preset::Step(Step::Maximum, true));
         super::super::QUEUED.store(false, std::sync::atomic::Ordering::Release);
-        // The engine holds the global illumination in Máximo (ultra) at High: said on the option and on the preset.
-        let gi = s.opts.iter().position(|o| o.def.key == "global_illumination_quality").unwrap();
-        let held_here = larp_core::i18n::format("menu.preset.held_here", &[&super::step_word("high")]);
-        assert!(super::line(&s, gi, None).status.contains(&held_here), "{:?}", super::line(&s, gi, None).status);
-        let held = larp_core::i18n::format("menu.preset.held", &[&super::setting_label(s.opts[gi].def), &super::step_word("high")]);
+        // The engine holds the rays' local shadows in Máximo (ultra) at Low: said on the option and on the preset.
+        // (Global illumination runs as asked since 23/12: nothing is said of it.)
+        let at = |key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let (local, gi) = (at("rt_local_shadows"), at("global_illumination_quality"));
+        let held_here = larp_core::i18n::format("menu.preset.held_here", &[&super::step_word("low")]);
+        assert!(super::line(&s, local, None).status.contains(&held_here), "{:?}", super::line(&s, local, None).status);
+        let held = larp_core::i18n::format("menu.preset.held", &[&super::setting_label(s.opts[local].def), &super::step_word("low")]);
         assert!(super::preset_line(&s, None).status.contains(&held), "{:?}", super::preset_line(&s, None).status);
+        let runs = super::line(&s, gi, None).status;
+        for level in ["high", "medium", "low"] {
+            assert!(!runs.contains(&larp_core::i18n::format("menu.preset.held_here", &[&super::step_word(level)])), "{runs:?}");
+        }
         // Without the title running, the changes only start with the game: the row says which.
         let (mut s, dir2) = preset_state("later", "");
         super::super::api::apply_step_with_note(&mut s, Step::High, true);
@@ -4256,7 +4524,7 @@ mod tests {
     #[test]
     fn every_tab_has_options_and_every_name_a_text() {
         use super::{KEYS_TAB, SHORTCUTS_TAB};
-        let own = |tab: usize| tab == MODS_TAB || tab == EXTREME_TAB || tab == CONTROL_TAB || tab == KEYS_TAB || tab == SHORTCUTS_TAB || tab == super::HOME_TAB || tab == super::SEARCH_TAB;
+        let own = |tab: usize| tab == MODS_TAB || tab == EXTREME_TAB || tab == CONTROL_TAB || tab == KEYS_TAB || tab == SHORTCUTS_TAB || tab == super::HOME_TAB || tab == super::SEARCH_TAB || tab == super::MY_PAD_TAB;
         for (tab, (name, _)) in TABS.iter().enumerate() {
             // (the mods' tab has the mods, the Controle tab the pad's chord, and the keyboard's and
             // the shortcuts' tabs the menu's own lines, not options of the file's)
@@ -4389,7 +4657,7 @@ mod tests {
     }
 
     /// C13 (F10 art): a menu's state for a test, its file at a path of its own.
-    fn art_state(name: &str) -> (super::super::State, std::path::PathBuf) {
+    pub(super) fn art_state(name: &str) -> (super::super::State, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("larp-f10-arte-{name}-{}.ini", std::process::id()));
         let opts: Vec<super::super::Opt> =
             SETTINGS.iter().map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect();
@@ -5097,6 +5365,23 @@ mod tests {
         assert!(pointer_poll(&mut s, false, true, 0, None));
         assert!(!s.menu.open);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 22/12: how the pads are read is asked once, at start: its line says so and no other own
+    /// option's does, in a text of the menu's language.
+    #[test]
+    fn a_fonte_dos_controles_avisa_que_espera_reabrir() {
+        use super::{OWN, When, file, own_line};
+        let (s, path) = art_state("fonte-controles");
+        let now = file::when_localized(When::Now);
+        for (k, o) in OWN.iter().enumerate() {
+            let seal = own_line(&s, k).seal;
+            assert_eq!(seal != now, o.key == "pad_source", "{}: {seal}", o.key);
+        }
+        for file in [include_str!("../../../../locales/pt-BR.json"), include_str!("../../../../locales/en.json")] {
+            assert!(file.contains("\"setting.start_reason.pad_source\":"));
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     /// 19/12: the launcher changes the file while the game runs: each own

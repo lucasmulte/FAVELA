@@ -353,10 +353,10 @@ pub fn comando_permitido(cmd: &str) -> bool {
 pub fn enviar(cmd: &str) -> Result<(), String> {
     use std::io::Write;
     if !comando_permitido(cmd) {
-        return Err(format!("not a command the menu sends: {cmd}"));
+        return Err(larp_core::i18n::format("online.note.not_allowed", &[&cmd]));
     }
     let Some(path) = std::env::var_os("LARP_CONTROL") else {
-        return Err("LARP_CONTROL is not set".into());
+        return Err(larp_core::i18n::text("online.note.no_channel").to_owned());
     };
     let mut file = std::fs::OpenOptions::new().append(true).create(true).open(&path).map_err(|e| e.to_string())?;
     writeln!(file, "f10 mod sixm {cmd}").map_err(|e| e.to_string())?;

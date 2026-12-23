@@ -70,6 +70,8 @@ pub(crate) struct Lowered {
     /// can interleave in different orders across counters instead of preserving
     /// single-wave lane order. (VODKA v0.7.1 0585b408.)
     pub split_lds_atomics: bool,
+    /// The group barriers the finished program waits at.
+    pub waits: u32,
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
@@ -77,6 +79,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: as `user_rows`, for the reads of the promoted constant views (a row the
+    /// code computes is not among them).
+    #[cfg(test)]
+    pub(super) promoted_rows: Vec<(i64, Option<V>)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -92,6 +98,13 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::promoted_cbvs`].
     pub promoted_cbvs: Vec<(u8, u8, u32)>,
+    /// See [`super::HostShader::list_block`].
+    pub list_block: Vec<(u8, u32)>,
+    /// The table places the planner found promotable
+    /// ([`Lower::plan_promoted_cbvs`]), constant views and shader resource
+    /// views, before the stage's room cut them: for the log of how many
+    /// were left.
+    pub promotion_eligible: [u32; 2],
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -130,10 +143,24 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    // `LARP_MESH_COUNTS_FOLD`: an attempt that planned the program's own counts for the
+    // wave-32 fold stands only if the fold took them; if it did not, or the attempt failed,
+    // the program is made again with the maxima, as with the switch off.
+    let mut counts_back = COUNTS_BACK.get();
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
+        COUNTS_TAKEN.set(false);
+        COUNTS_MISSED.set(false);
+        let run = crate::with_translation_setting(&COUNTS_BACK, counts_back, || {
+            Lower::new(parts, &bad, &ask, &together, &wavewise).run()
+        });
+        if !counts_back && COUNTS_TAKEN.get() && (COUNTS_MISSED.get() || matches!(run, Err(Stop::Fail(_)))) {
+            counts_back = true;
+            MESH_COUNTS_FOLD_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        match run {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(more)) => {
                 let before = bad.len();
@@ -209,9 +236,256 @@ pub fn mesh_counts_key() -> Option<&'static str> {
     mesh_counts_exact().then_some("exact")
 }
 
+/// `LARP_MESH_COUNTS_FOLD=1` (off unless asked for; FAVELA 17/12, kel-dobra): exact counts in
+/// the mesh programs the wave-32 fold takes ([`Shader::mesh_fold_shape`], off AMD), where
+/// `LARP_MESH_COUNTS=exact` gives way to the fold. Whatever `LARP_MESH_COUNTS` says, such a
+/// program declares the counts its allocation request holds, with no group memory and no
+/// barrier ([`plan_counts_fold`], the Kelvaroq contributors' idea): the lowering calls
+/// `setMeshOutputCounts` at the end of a block every thread passes once, above the request,
+/// with the request's two scalars; the fold computes them once for the group ahead of its
+/// passes, as thread 0 does ([`super::bitcode::Module::fold_mesh_wave32_with`]). Every output
+/// write is then held within the counts. A program planned so stands only folded: if the
+/// fold refuses it (or the attempt fails) it is lowered again with the maxima, as with the
+/// switch off ([`lower`]). Other mesh programs are not touched. One of [`crate::SWITCHES`].
+pub fn mesh_counts_fold() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_COUNTS_FOLD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_mesh_counts_fold(std::env::var("LARP_MESH_COUNTS_FOLD").ok().as_deref()))
+}
+
+/// What `LARP_MESH_COUNTS_FOLD` asks: `1`/`on`/`true`/`yes` on, `lean` on with the lean loop
+/// ([`mesh_counts_lean`]), anything else (and unset) off.
+fn parse_mesh_counts_fold(value: Option<&str>) -> bool {
+    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes")) || parse_mesh_counts_lean(value)
+}
+
+/// `LARP_MESH_COUNTS_FOLD=lean` (FAVELA 22/12, s27-placa15): with the program's own counts
+/// known ahead of the passes, the fold goes round only for the passes that hold a vertex or a
+/// primitive of the count (none where either count is 0), and what every pass computes alike
+/// on the way to the counts (the reads of the meshlet's record and of the tables that lead to
+/// it) is read once, ahead of the loop
+/// ([`super::bitcode::Module::fold_mesh_wave32_how`]).
+pub fn mesh_counts_lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_COUNTS_LEAN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_mesh_counts_lean(std::env::var("LARP_MESH_COUNTS_FOLD").ok().as_deref()))
+}
+
+/// Whether `LARP_MESH_COUNTS_FOLD` asks for the lean loop.
+fn parse_mesh_counts_lean(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("lean"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`mesh_counts_fold`] for the tests of this thread.
+    pub(crate) static TEST_MESH_COUNTS_FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`mesh_counts_lean`] for the tests of this thread.
+    pub(crate) static TEST_MESH_COUNTS_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// `LARP_MESH_COUNTS_FOLD`: this attempt is the one made again with the maxima ([`lower`]).
+    static COUNTS_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `LARP_MESH_COUNTS_FOLD`: this attempt planned the program's own counts ([`Lower::new`]).
+    static COUNTS_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `LARP_MESH_COUNTS_FOLD`: this attempt's counts did not come out folded
+    /// ([`mesh_counts_fold_done`]) or could not be read where planned.
+    static COUNTS_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `LARP_MESH_COUNTS_FOLD`: translations that came out folded with the program's own counts,
+/// and programs lowered again with the maxima because one did not, since the process started.
+pub static MESH_COUNTS_FOLDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// See [`MESH_COUNTS_FOLDED`].
+pub static MESH_COUNTS_FOLD_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `LARP_MESH_COUNTS_FOLD`, from [`Shader::finish`] of a program whose own counts were
+/// declared ([`Lower::mesh_counts_fold_now`]): whether the wave-32 fold took it.
+pub(super) fn mesh_counts_fold_done(folded: bool) {
+    if folded {
+        MESH_COUNTS_FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        COUNTS_MISSED.set(true);
+    }
+}
+
+/// One count of a mesh program's allocation request ([`plan_counts_fold`]): a scalar of the
+/// program or a number its code holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeshCount {
+    Value(Value),
+    Fixed(u32),
+}
+
+/// `LARP_MESH_COUNTS_FOLD`: the IR block at whose end the counts are declared, and the counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CountsFold {
+    block: usize,
+    vertices: MeshCount,
+    primitives: MeshCount,
+}
+
+// Ported from the Kelvaroq contributors' kelvaroq-shader, `emit/mesh_counts.rs` (`plan`;
+// Copyright (C) 2026 the Kelvaroq contributors, GPL-3.0-or-later): the walk from the request's
+// `m0` back through the scalar registers and the climb from the request's dominator to a
+// block ahead of every output. Adapted for this tree (FAVELA 17/12): no proof here that the
+// counts are alike in the group (the wave-32 fold computes them once, as thread 0 does, and
+// the program stands only folded); the block is one every thread passes exactly once
+// ([`every_thread_blocks`], [`once_per_thread`]) that dominates every export.
+/// `LARP_MESH_COUNTS_FOLD`: where a mesh program whose one allocation request is in IR block
+/// `a` can declare the counts it requests, with no group memory. The request's `m0` is
+/// followed back through `s_mov_b32` to `s_or_b32` of the vertices and `s_lshl_b32
+/// primitives, 12`; the block is the nearest above the request (its dominators, upwards) that
+/// every thread passes once, with both counts made at or above it and every export below it.
+/// None when the request has another shape or no such block is found.
+fn plan_counts_fold(p: &Program, st: &Structured, a: usize, index: &[usize], idom: &[usize]) -> Option<CountsFold> {
+    let request = |i: &Inst| i.name() == "s_sendmsg" && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ);
+    let mut requests = p.blocks[a].insts.iter().filter(|&i| request(i));
+    let (Some(sent), None) = (requests.next(), requests.next()) else {
+        return None;
+    };
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut made_in: HashMap<Value, usize> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for &(_, w) in &inst.writes {
+                def.insert(w, (b, i));
+                made_in.insert(w, b);
+            }
+        }
+        for phi in &blk.phis {
+            made_in.insert(phi.value, b);
+        }
+    }
+    let inst_at = |(b, i): (usize, usize)| &p.blocks[b].insts[i];
+    let operand = |inst: &Inst, k: usize| -> Option<MeshCount> {
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        match *src.get(k)? {
+            Operand::Scalar { code, dwords: 1 } => inst.read(Reg::S(code)).map(MeshCount::Value),
+            Operand::Const(c @ 128..=192) => Some(MeshCount::Fixed(u32::from(c - 128))),
+            Operand::Literal(x) => Some(MeshCount::Fixed(x)),
+            _ => None,
+        }
+    };
+    let moves = |c: MeshCount| -> MeshCount {
+        let mut c = c;
+        for _ in 0..64 {
+            let MeshCount::Value(v) = c else { break };
+            match def.get(&v).map(|&s| inst_at(s)) {
+                Some(inst) if inst.name() == "s_mov_b32" => match operand(inst, 0) {
+                    Some(w) => c = w,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        c
+    };
+    let m0 = sent.read(Reg::S(crate::ir::M0))?;
+    let MeshCount::Value(m0) = moves(MeshCount::Value(m0)) else {
+        return None;
+    };
+    let or = def.get(&m0).map(|&s| inst_at(s))?;
+    if or.name() != "s_or_b32" {
+        return None;
+    }
+    let sides = [moves(operand(or, 0)?), moves(operand(or, 1)?)];
+    let shifted = |c: MeshCount| -> Option<MeshCount> {
+        let MeshCount::Value(v) = c else { return None };
+        let inst = def.get(&v).map(|&s| inst_at(s))?;
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        let by_12 = matches!(src.get(1), Some(Operand::Const(140) | Operand::Literal(12)));
+        if inst.name() != "s_lshl_b32" || !by_12 {
+            return None;
+        }
+        operand(inst, 0).map(|c| moves(c))
+    };
+    let (vertices, primitives) = match (shifted(sides[0]), shifted(sides[1])) {
+        (None, Some(pr)) => (sides[0], pr),
+        (Some(pr), None) => (sides[1], pr),
+        _ => return None,
+    };
+    let all = every_thread_blocks(st)?;
+    let once = once_per_thread(st)?;
+    let dominates = |d: usize, mut b: usize| loop {
+        if b == d {
+            break true;
+        }
+        let up = idom.get(b).copied().unwrap_or(usize::MAX);
+        if up == usize::MAX || up == b {
+            break false;
+        }
+        b = up;
+    };
+    // (a count nothing in the program makes arrived with it: it holds everywhere)
+    let makers: Vec<usize> = [vertices, primitives]
+        .into_iter()
+        .filter_map(|c| match c {
+            MeshCount::Value(v) => made_in.get(&v).copied(),
+            MeshCount::Fixed(_) => None,
+        })
+        .collect();
+    let exports: Vec<usize> = (0..p.blocks.len())
+        .filter(|&b| index.get(b).is_some_and(|&n| n != usize::MAX))
+        .filter(|&b| p.blocks[b].insts.iter().any(|i| matches!(i.fields, Fields::Exp { .. })))
+        .collect();
+    let mut d = idom.get(a).copied().unwrap_or(usize::MAX);
+    if d == usize::MAX || d == a {
+        return None;
+    }
+    loop {
+        if !makers.iter().all(|&m| dominates(m, d)) {
+            return None;
+        }
+        let fits = all.get(d).copied().unwrap_or(false)
+            && once.get(d).copied().unwrap_or(false)
+            && exports.iter().all(|&b| b != d && dominates(d, b));
+        if fits {
+            break;
+        }
+        let up = idom.get(d).copied().unwrap_or(usize::MAX);
+        if up == d || up == usize::MAX {
+            return None;
+        }
+        d = up;
+    }
+    Some(CountsFold { block: d, vertices, primitives })
+}
+
 #[cfg(test)]
 mod mesh_counts_tests {
-    use super::parse_mesh_counts;
+    use super::{parse_mesh_counts, parse_mesh_counts_fold, parse_mesh_counts_lean};
+
+    /// `LARP_MESH_COUNTS_FOLD` is off unless asked for, and one of the cache's keys.
+    #[test]
+    fn mesh_counts_fold_is_off_unless_asked_and_keyed() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("exact"), Some("junk")] {
+            assert!(!parse_mesh_counts_fold(off), "{off:?}");
+        }
+        for on in ["1", " ON ", "true", "yes"] {
+            assert!(parse_mesh_counts_fold(Some(on)) && !parse_mesh_counts_lean(Some(on)), "{on:?}");
+        }
+        assert!(parse_mesh_counts_fold(Some(" Lean ")) && parse_mesh_counts_lean(Some(" Lean ")));
+        assert!(!parse_mesh_counts_lean(None));
+        assert!(crate::SWITCHES.contains(&"LARP_MESH_COUNTS_FOLD"));
+        // (the tests' own switch: unset, the variable's; set, either way)
+        super::TEST_MESH_COUNTS_FOLD.set(Some(true));
+        assert!(super::mesh_counts_fold());
+        super::TEST_MESH_COUNTS_FOLD.set(Some(false));
+        assert!(!super::mesh_counts_fold());
+        super::TEST_MESH_COUNTS_FOLD.set(None);
+    }
 
     /// Unset is by the host (on for AMD only, item A7); set, it forces either way on any host.
     #[test]
@@ -406,6 +680,64 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+/// The DXIL shape of an image access `name` of the console's 2D array dimension: a 2D array
+/// (7), or a cube array (9) where the program in hand samples one (`by_hash::CUBE_ARRAYS`). The
+/// console has one dimension for both, and its code names a cube array's texel by the face
+/// coordinates and the face plus 8 times the slice.
+fn array_kind(name: &str, offset: usize) -> u8 {
+    if name == "image_sample_lz" && super::by_hash::current_lowering().cube_array_sample == Some(offset) {
+        9
+    } else {
+        7
+    }
+}
+
+/// DXIL signature element for each hardware color export. The full-width
+/// patches can number EXPs densely across the nonzero CB_SHADER_MASK nibbles.
+/// Decide for the whole program: a compact slot can itself be a valid row.
+///
+/// The compact mapping is taken only when the exports cover exactly
+/// `mrt0..mrtN-1` for the N enabled rows. A program that exports a strict
+/// subset of its enabled rows (e.g. the mask enables rows 0 and 2 but only
+/// `mrt0` is written) deliberately keeps the direct mapping: such slots fit
+/// either numbering, and the direct one is what every program used before,
+/// so an ambiguous program translates as it always did. (larp #3260, #3259)
+///
+/// FAVELA: the compact mapping only with `routed` (`LARP_MAKEUP`, `by_hash::makeup`); without it
+/// the direct one, as before.
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export], routed: bool) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16
+            && let Some(row @ 0..=7) = output.row
+        {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    if !routed {
+        return direct;
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 { compact } else { direct }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -466,10 +798,24 @@ struct Lower<'a> {
     /// [`super::shader::USER_LIST_WORD`]), planned before the code is
     /// lowered ([`Self::plan_list_words`]). Empty with the switch off.
     list_words: std::collections::BTreeSet<(u8, u32)>,
+    /// `LARP_LIST_BLOCK` for this program ([`list_block_wanted`]).
+    list_block_on: bool,
+    /// The table entries (root parameter, entry) whose list word the code
+    /// reads from the host's block of constants, in the block's order
+    /// ([`super::shader::SLOT_LIST_BLOCK`], [`Self::block_word`]).
+    list_block: Vec<(u8, u32)>,
+    /// The places of [`Self::promoted_cbvs`] that hold table shader
+    /// resource views (`LARP_PROMOTE_TABLE_SRV_CB`).
+    promoted_srvs: std::collections::BTreeSet<(u8, u32)>,
+    /// The places that could have been promoted ([`Self::plan_promoted_cbvs`]):
+    /// constant views and shader resource views.
+    promotion_eligible: [u32; 2],
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
+    /// DXIL output element per colour export ([`color_outputs`]).
+    color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
@@ -510,6 +856,13 @@ struct Lower<'a> {
     /// With [`Lower::mesh_counts`]: the IR blocks the allocation request dominates, which the
     /// requesting thread alone runs; their exports are left out.
     alloc_region: HashSet<usize>,
+    /// Mesh with `LARP_MESH_COUNTS_FOLD` ([`mesh_counts_fold`]): the IR block at whose end the
+    /// program's own counts are declared for the wave-32 fold, and the counts
+    /// ([`plan_counts_fold`]).
+    counts_fold: Option<CountsFold>,
+    /// With [`Lower::counts_fold`], once declared ([`Lower::mesh_counts_fold_now`]): the
+    /// counts (vertices, primitives) every later output write is held within.
+    counts_live: Option<(V, V)>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -1324,6 +1677,37 @@ pub(super) fn branches_around_of(
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
+}
+
+/// A compute program's sample with derivatives whose quad has lanes with no value to give at
+/// the read ([`Lower::quad_lanes`]), under [`with_whole_quads`]. (Its ending is what
+/// [`needs_every_lane`] goes by.)
+pub(super) const QUAD_AWAY: Why = "a sample's quad read where not every lane runs";
+
+thread_local! {
+    /// See [`with_whole_quads`].
+    static WHOLE_QUADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`quads_away`].
+    static QUADS_AWAY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// FAVELA (`LARP_QUAD_EXACT`, 22/12): runs `f` with compute programs' samples with derivatives
+/// refused where a lane of the quad has no value to give ([`QUAD_AWAY`]), the block named among
+/// the needs, so that the forms that take a branch by the whole wave put every lane there.
+pub(super) fn with_whole_quads<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&WHOLE_QUADS, true, f)
+}
+
+/// The coordinates the last lowering on this thread read across a quad where a lane of it may
+/// not have been, or may have written the register since: what such a lane gives is not
+/// defined on the host.
+pub(super) fn quads_away() -> u32 {
+    QUADS_AWAY.get()
+}
+
+/// [`quads_away`] from nothing: a lowering begins.
+pub(super) fn forget_quads_away() {
+    QUADS_AWAY.set(0);
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
@@ -2491,6 +2875,45 @@ static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
+//~ ray tracing
+
+/// Whether the host GPU looks like AMD RDNA 2 (`set_host_rdna2`).
+pub(super) fn host_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The narrowest wave the host GPU may run (32 until told: every NVIDIA and AMD card's).
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+
+/// Tells the translator the narrowest wave the host GPU may run (`WaveLaneCountMin`).
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether mesh programs keep their threads instead of running folded to one wave of 32
+/// (`super::shader::Shader::try_fold_mesh_wave32`): on a host that may run narrower waves
+/// (Intel: 8 or 16), where the 32 threads left may be more than one wave. FAVELA (22/12),
+/// UNTESTED on an Arc card. `LARP_MESH_FOLD_ANY_WAVE=1` folds them there too. The translation
+/// cache keys it where it is true.
+pub fn mesh_fold_held() -> bool {
+    static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let any = *ANY.get_or_init(|| std::env::var("LARP_MESH_FOLD_ANY_WAVE").is_ok_and(|v| v.trim() == "1"));
+    mesh_fold_held_for(HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed), any)
+}
+
+fn mesh_fold_held_for(min_wave: u32, any: bool) -> bool {
+    min_wave < 32 && !any
+}
+
+#[cfg(test)]
+#[test]
+fn the_mesh_fold_is_held_only_where_waves_may_be_narrower() {
+    assert!(mesh_fold_held_for(8, false) && mesh_fold_held_for(16, false), "Intel");
+    assert!(!mesh_fold_held_for(16, true), "asked for");
+    assert!(!mesh_fold_held_for(32, false), "NVIDIA and AMD");
+}
+//~ was
+//~ end
 
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
@@ -2651,6 +3074,11 @@ thread_local! {
 
 /// `LARP_USER_ZERO=1`: the graphics stages add the host's zero to their user-data rows
 /// (`super::shader::USER_ZERO` says why; for NVIDIA). Off by default; never on an AMD host.
+/// Since 22/12 the rows of the promoted constant views ([`promote_table_cbv`]) and of the
+/// quad mask's own pixel stage ([`super::quad_mask_ps`]) take it too: a root constant view
+/// read at a row the code names is stale on the same drivers (a character's skin and clothes
+/// flicker). After skuza-oss/vodka b66448f (#3894, subbon after shiroaki193's #3213) and
+/// 1b022a5 (#3920, Cheetostain), GPL-3.0, there on by default on NVIDIA.
 /// One of [`crate::SWITCHES`], so the shader cache keys on it.
 ///
 /// Ported from larpcity 038c34e (https://github.com/larpcity/larp/commit/038c34e, GPL-3.0-or-later,
@@ -2668,7 +3096,7 @@ pub fn user_zero() -> bool {
 /// Whether a program of `stage` adds the host's zero to its user-data rows: with
 /// [`user_zero`] on, in the stages of a graphics pipeline (`super::shader::USER_ZERO`);
 /// compute programs, AMD hosts and the switch off read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
@@ -2736,12 +3164,17 @@ pub mod lote {
     pub const BVH_SAME_PAGE: u8 = 4;
     /// `LARP_MEMORY_FAST_FAULT`: the fault's place computed in the missing-page branch.
     pub const MEMORY_FAST_FAULT: u8 = 8;
+    /// `LARP_LIST_BLOCK` (FAVELA 22/12): the table list words at fixed places that are no
+    /// root constant (`LARP_LIST_WORD_ROOT`) read from a block of constants the host writes
+    /// at each bind (`shader.rs` `SLOT_LIST_BLOCK`), not from the lists (`t252`).
+    pub const LIST_BLOCK: u8 = 16;
     /// The switches by bit, with their variables.
-    pub const NAMES: [(u8, &str); 4] = [
+    pub const NAMES: [(u8, &str); 5] = [
         (INLINE_SHIFTS, "LARP_INLINE_SHIFTS"),
         (LEGACY_DENOM_FLOOR, "LARP_LEGACY_DENOM_FLOOR"),
         (BVH_SAME_PAGE, "LARP_BVH_SAME_PAGE"),
         (MEMORY_FAST_FAULT, "LARP_MEMORY_FAST_FAULT"),
+        (LIST_BLOCK, "LARP_LIST_BLOCK"),
     ];
 }
 
@@ -2787,11 +3220,12 @@ pub fn with_lote_switches<R>(mask: u8, f: impl FnOnce() -> R) -> R {
 /// What the [`lote`] switches did since the process started, for their proof line
 /// (`larp-gpu`'s `shader translator:` line and the static translation's report):
 /// raw view shifts taken from the table word, legacy guards whose reciprocal test went,
-/// second node lookups made conditional, fault places moved into the missing-page branch.
-pub static LOTE_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// second node lookups made conditional, fault places moved into the missing-page branch,
+/// list words read from the block of constants.
+pub static LOTE_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// [`LOTE_COUNTS`] as they stand, in the order of [`lote::NAMES`].
-pub fn lote_counts() -> [u64; 4] {
+pub fn lote_counts() -> [u64; 5] {
     LOTE_COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -2827,8 +3261,8 @@ pub(super) fn promotion_room(stage: HwStage) -> Option<(usize, u32)> {
 /// bank. The host writes the lists on the CPU and the card never writes
 /// them, so the word is the one the list holds at that bind, bit for bit.
 /// On by default (FAVELA pilha, owner's order 17/12); `0` (or `off`, `false`, `no`) turns it
-/// off, and so does `LARP_INLINE_SHIFTS` on with this variable unset (the two do not join
-/// yet: the root constant would miss the shift bits). One of
+/// off, and so does `LARP_INLINE_SHIFTS` on with this variable unset. Both asked for join
+/// (FAVELA 22/12): the root constant carries the shift bits. One of
 /// [`crate::SWITCHES`], so the shader cache keys on it. The idea is
 /// larpcity's #6874 part 2 (iurysf, "list words as root constants",
 /// GPL-3.0, measured −1.97 ms on an RTX 4070); this implementation is
@@ -2867,6 +3301,30 @@ thread_local! {
 pub fn with_list_word_limit<R>(most: usize, f: impl FnOnce() -> R) -> R {
     let most = most.min(LIST_WORDS_MOST.with(std::cell::Cell::get));
     crate::with_translation_setting(&LIST_WORDS_MOST, most, f)
+}
+
+thread_local! {
+    /// See [`with_list_block_allowed`].
+    static LIST_BLOCK_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Runs `f` with the block of list words (`LARP_LIST_BLOCK`) allowed or not:
+/// for a stage whose root signature would not hold its root view
+/// ([`super::emit_program`]).
+pub(super) fn with_list_block_allowed<R>(allowed: bool, f: impl FnOnce() -> R) -> R {
+    let allowed = allowed && LIST_BLOCK_ALLOWED.with(std::cell::Cell::get);
+    crate::with_translation_setting(&LIST_BLOCK_ALLOWED, allowed, f)
+}
+
+/// Whether a program of `stage` reads list words from a block of constants
+/// (`LARP_LIST_BLOCK`): where the switch is on, the stage has a share of the
+/// root signature ([`promotion_room`]), and neither the block nor the
+/// promotions ([`with_promotion_limit`] 0) are off for this translation.
+fn list_block_wanted(stage: HwStage) -> bool {
+    lote_on(lote::LIST_BLOCK)
+        && promotion_room(stage).is_some()
+        && LIST_BLOCK_ALLOWED.with(std::cell::Cell::get)
+        && PROMOTE_MOST.with(std::cell::Cell::get) != 0
 }
 
 #[cfg(test)]
@@ -3000,6 +3458,44 @@ mod list_word_root_tests {
         assert!(list_words(&none).is_empty(), "{:?}", none.user_data);
     }
 
+    /// `LARP_LIST_BLOCK`: every fixed place that is no root constant goes to the block, and
+    /// the program reads no list; off for the stage, or with the promotions off, none does.
+    #[test]
+    fn fixed_places_left_over_go_to_the_block() {
+        use crate::emit::{SLOT_LIST_BLOCK, SLOT_TABLES};
+        let on = |words, most| super::with_lote_switches(super::lote::LIST_BLOCK, || lowered(words, most));
+        let sorted = |l: &super::Lowered| {
+            let mut b = l.list_block.clone();
+            b.sort_unstable();
+            b
+        };
+        // No root constant: both entries (0 and 2) in the block.
+        let all = on(false, usize::MAX);
+        assert_eq!(sorted(&all), [(1, 0), (1, 2)]);
+        assert!(all.root_cbvs.contains(&SLOT_LIST_BLOCK) && !all.root_srvs.contains(&SLOT_TABLES), "{:?}", all.root_srvs);
+        // One root constant: the other in the block; each entry in one place alone.
+        let one = on(true, 1);
+        let mut places: Vec<_> = list_words(&one).into_iter().map(|(slot, dword)| (slot, dword / 8)).collect();
+        assert_eq!((places.len(), one.list_block.len()), (1, 1));
+        places.extend(&one.list_block);
+        places.sort_unstable();
+        assert_eq!(places, [(1, 0), (1, 2)]);
+        assert!(!one.root_srvs.contains(&SLOT_TABLES), "{:?}", one.root_srvs);
+        // Room for every word: no block, no root view for it.
+        let none_left = on(true, usize::MAX);
+        assert!(none_left.list_block.is_empty() && !none_left.root_cbvs.contains(&SLOT_LIST_BLOCK));
+        // The ways back: the lists, as with the switch off.
+        let off = lowered(false, usize::MAX);
+        assert!(off.list_block.is_empty());
+        for back in [
+            super::with_list_block_allowed(false, || on(false, usize::MAX)),
+            super::with_promotion_limit(0, || on(false, usize::MAX)),
+        ] {
+            assert!(back.list_block.is_empty() && back.root_srvs.contains(&SLOT_TABLES), "{:?}", back.root_srvs);
+            assert_eq!(back.dxil, off.dxil);
+        }
+    }
+
     #[test]
     fn a_limit_within_a_limit_keeps_the_smaller() {
         let most = || super::LIST_WORDS_MOST.with(std::cell::Cell::get);
@@ -3013,6 +3509,118 @@ mod list_word_root_tests {
     }
 }
 
+/// Whether a value of a switch is one of the words for on.
+fn switch_on(v: Option<&str>) -> bool {
+    matches!(v.map(str::trim), Some("1" | "on" | "true" | "yes"))
+}
+
+thread_local! {
+    /// For tests on this thread: [`promote_room_exact`] and
+    /// [`promote_table_srv`] whatever the environment says.
+    pub(super) static TEST_ROOM_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_PROMOTE_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_PROMOTE_ROOM_EXACT=1` (off by default; FAVELA, Claude 16/12,
+/// `DICAS-DO-CLAUDE-1612.md` 6.2): the promotions of table views
+/// ([`Lower::plan_promoted_cbvs`]) are no longer cut by the planner's
+/// estimate of the stage's fixed root signature dwords, which counts the
+/// console's own user-data rows (the heap pointers at user data 15 and 16
+/// of the mesh programs give 20 dwords where the host's user data takes
+/// 16) and 5 slots of the host's whatever the stage takes: in the six mesh
+/// programs of the top it gave 27 of 28 dwords, room 0, against a real
+/// cost of 21 (16 user data, 1 for the lists t252, 2 for the shifts t253,
+/// 2 for the title's root view t3). With the switch, the stage's count
+/// ([`promotion_room`]) is planned, and the stage's real cost
+/// (`root_dwords` of what was lowered) decides how many stay: lowered
+/// again with as many fewer as the dwords over its share ask
+/// ([`super::emit_program`]), so the promotions kept are exactly those its
+/// share holds. One of [`crate::SWITCHES`], so the shader cache keys on it.
+pub fn promote_room_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_PROMOTE_ROOM_EXACT").ok().as_deref()))
+}
+
+/// [`promote_room_exact`], or a test's choice on this thread.
+fn room_exact_wanted() -> bool {
+    TEST_ROOM_EXACT.with(std::cell::Cell::get).unwrap_or_else(promote_room_exact)
+}
+
+/// `LARP_PROMOTE_TABLE_SRV_CB=1` (off by default; FAVELA, Claude 16/12,
+/// `DICAS-DO-CLAUDE-1612.md` 6.1): with `LARP_PROMOTE_TABLE_CBV`, a table
+/// shader resource view (a buffer) that the program reads only with
+/// scalar buffer loads (`s_buffer_load_dword*`) at offsets fixed in its
+/// code, all below 64 KiB, competes with the table constant views for a
+/// root CBV of its own ([`Lower::plan_promoted_cbvs`]) and is read with
+/// `cbufferLoadLegacy` through the constant cache instead of three
+/// dependent raw loads (the list t252, the shift t253, the bytes). Its
+/// entry in [`super::HostShader::promoted_cbvs`] carries
+/// [`super::shader::PROMOTED_SRV`] in its dword: the host binds the
+/// view's bytes there as the raw view shows them, and zeros where the
+/// program reads past the view's end (`larp-gpu` `draw.rs`
+/// `promoted_srv`, [`promoted_srv_fill`]). One of [`crate::SWITCHES`], so
+/// the shader cache keys on it.
+pub fn promote_table_srv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_PROMOTE_TABLE_SRV_CB").ok().as_deref()))
+}
+
+/// [`promote_table_srv`], or a test's choice on this thread.
+fn promote_srv_wanted() -> bool {
+    TEST_PROMOTE_SRV.with(std::cell::Cell::get).unwrap_or_else(promote_table_srv)
+}
+
+/// How the host binds a promoted table shader resource view
+/// ([`promote_table_srv`]) of `view` bytes, of which the host's copy holds
+/// `left` from the view's start, for a program that reads `reach` bytes
+/// from it at fixed offsets: the bytes of the view to bind (in place or
+/// copied) and how many of zeros follow them, `view.min(left)` and the
+/// rest of `reach` past those. Through the raw view
+/// (`larp-gpu` `descriptor/host.rs` `raw_window`, cut at the buffer's end)
+/// a dword at or past `view.min(left)` reads zero: the root CBV shows the
+/// same zeros there, so the view may be bound in place only when
+/// `reach` is within both (and its address lies on 256 bytes), and is
+/// copied with zeros after it otherwise. `(0, reach)`: zeros alone (the
+/// buffer of zeros).
+pub fn promoted_srv_fill(view: u64, left: u64, reach: u32) -> (u32, u32) {
+    let reach = reach.min(1 << 16);
+    let have = view.min(left).min(u64::from(reach)) as u32 & !3;
+    (have, reach - have)
+}
+
+/// What [`Lower::plan_promoted_cbvs`] planned: each promoted table place
+/// and its register, the places among them that hold shader resource
+/// views, and how many places of each kind (constant views, shader
+/// resource views) were promotable before the stage's room cut them.
+#[derive(Default)]
+struct Planned {
+    regs: std::collections::BTreeMap<(u8, u32), u8>,
+    srvs: std::collections::BTreeSet<(u8, u32)>,
+    eligible: [u32; 2],
+}
+
+/// The end of the bytes `inst` reads when it is a scalar buffer load at an
+/// offset fixed in its code (`s_buffer_load_dword*` with no `soffset` and
+/// an offset of 0 or more), as `Lower::smem` lowers such a load with a
+/// constant address; `None` for any other instruction.
+fn fixed_scalar_end(inst: &Inst) -> Option<u32> {
+    let count = match inst.name().strip_prefix("s_buffer_load_dword")? {
+        "" => 1,
+        "x2" => 2,
+        "x4" => 4,
+        "x8" => 8,
+        "x16" => 16,
+        _ => return None,
+    };
+    let Fields::Smem { offset, soffset, .. } = &inst.fields else {
+        return None;
+    };
+    if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+        return None;
+    }
+    u32::try_from(*offset).ok()?.checked_add(4 * count)
+}
+
 #[cfg(test)]
 mod promote_table_cbv_tests {
     #[test]
@@ -3023,6 +3631,33 @@ mod promote_table_cbv_tests {
         for v in [Some("0"), Some(" 0 "), Some("off"), Some("false"), Some("no")] {
             assert!(!super::promote_table_cbv_from(v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn room_exact_and_table_srv_are_off_unless_turned_on() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+            assert!(!super::switch_on(v), "{v:?}");
+        }
+        for v in [Some("1"), Some(" on "), Some("true"), Some("yes")] {
+            assert!(super::switch_on(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_promoted_srv_shows_its_bytes_and_zeros_past_them() {
+        use super::promoted_srv_fill as fill;
+        // Within the view and its copy: all of it, no zeros (in place if aligned).
+        assert_eq!(fill(64, 1 << 20, 48), (48, 0));
+        assert_eq!(fill(64, 1 << 20, 64), (64, 0));
+        // Past the view's end: its bytes, then zeros.
+        assert_eq!(fill(60, 1 << 20, 80), (60, 20));
+        // Past the copy's end (the raw view is cut at the buffer's end).
+        assert_eq!(fill(4096, 40, 64), (40, 24));
+        // No bytes: zeros alone.
+        assert_eq!(fill(0, 1 << 20, 32), (0, 32));
+        assert_eq!(fill(64, 0, 32), (0, 32));
+        // Never past what a constant buffer holds.
+        assert_eq!(fill(1 << 20, 1 << 20, 1 << 17), (1 << 16, 0));
     }
 
     #[test]
@@ -3114,7 +3749,7 @@ mod user_zero_tests {
                 slot: 0,
             }],
             used: Vec::new(),
-            io: StageIo::Ps { inputs: Vec::new(), input_addr: 0, db_shader_control: 0, patches: Vec::new() },
+            io: StageIo::Ps { inputs: Vec::new(), input_addr: 0, db_shader_control: 0, cb_shader_mask: 0xF, patches: Vec::new() },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let target = SigElement {
@@ -3955,6 +4590,7 @@ impl<'a> Lower<'a> {
         }
         let mut no_barrier = HashSet::new();
         let (mut mesh_counts, mut alloc_region) = (None, HashSet::new());
+        let mut counts_fold = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -4042,6 +4678,19 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += 2;
                 }
             }
+            // `LARP_MESH_COUNTS_FOLD`: where the fold would take the program, its own counts
+            // with no group memory and no barrier, declared where every thread passes
+            // ([`plan_counts_fold`]); the fold calls them once ahead of its passes.
+            if mesh_counts.is_none()
+                && mesh_counts_fold()
+                && !COUNTS_BACK.get()
+                && !host_amd()
+                && s.mesh_fold_shape().is_some()
+                && let [a] = alloc[..]
+            {
+                counts_fold = plan_counts_fold(p, x.st, a, &index, &idom);
+                COUNTS_TAKEN.set(counts_fold.is_some());
+            }
             if mesh_counts.is_none() {
                 alloc_region.clear();
             }
@@ -4096,6 +4745,10 @@ impl<'a> Lower<'a> {
             halves_only: Default::default(),
             promoted_cbvs: Default::default(),
             list_words: Default::default(),
+            list_block_on: false,
+            list_block: Vec::new(),
+            promoted_srvs: Default::default(),
+            promotion_eligible: [0; 2],
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -4105,6 +4758,7 @@ impl<'a> Lower<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports, super::by_hash::makeup().1),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
@@ -4160,6 +4814,8 @@ impl<'a> Lower<'a> {
             no_barrier,
             mesh_counts,
             alloc_region,
+            counts_fold,
+            counts_live: None,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -4794,8 +5450,12 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
-        self.promoted_cbvs = self.plan_promoted_cbvs();
+        let planned = self.plan_promoted_cbvs();
+        self.promoted_cbvs = planned.regs;
+        self.promoted_srvs = planned.srvs;
+        self.promotion_eligible = planned.eligible;
         self.list_words = self.plan_list_words();
+        self.list_block_on = list_block_wanted(self.x.native.stage);
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -4918,6 +5578,9 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            if self.counts_fold.is_some_and(|c| c.block == b) {
+                self.mesh_counts_fold_now();
+            }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
@@ -4981,6 +5644,18 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        if self.counts_fold.is_some() && self.counts_live.is_none() {
+            // `LARP_MESH_COUNTS_FOLD`: the block planned for the counts was never closed, so
+            // the program declares none: it is made again with the maxima ([`lower`]).
+            COUNTS_MISSED.set(true);
+        }
+        #[cfg(test)]
+        let promoted_rows = {
+            let regs: Vec<u8> = self.promoted_cbvs.values().copied().collect();
+            let handles: Vec<V> =
+                self.s.root_cbvs.iter().filter(|r| regs.contains(&r.0)).map(|r| r.1).collect();
+            handles.into_iter().flat_map(|h| self.s.m.cbuffer_rows(h)).collect()
+        };
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4988,10 +5663,13 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             loop_barriers,
             split_lds_atomics,
+            waits: super::waits(),
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            promoted_rows,
             wave_size,
             cmp_samplers,
             root_cbvs: root_cbvs.clone(),
@@ -5006,8 +5684,13 @@ impl<'a> Lower<'a> {
                 .promoted_cbvs
                 .iter()
                 .filter(|&(_, &reg)| root_cbvs.contains(&reg))
-                .map(|(&(slot, dword), &reg)| (reg, slot, dword))
+                .map(|(&(slot, dword), &reg)| {
+                    let srv = if self.promoted_srvs.contains(&(slot, dword)) { super::shader::PROMOTED_SRV } else { 0 };
+                    (reg, slot, dword | srv)
+                })
                 .collect(),
+            list_block: std::mem::take(&mut self.list_block),
+            promotion_eligible: self.promotion_eligible,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -5436,22 +6119,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -5461,6 +6129,35 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// Constant-buffer row `row`, in block `at`, plus a dword the host sets to 0 where the
+    /// driver must not know the row when it compiles the program ([`Self::row_zero`]);
+    /// `row` itself elsewhere, and for the load of that dword.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        match self.row_zero() {
+            Some(zero) => self.s.m.bin(at, Bin::Add, row, zero),
+            None => row,
+        }
+    }
+
+    /// The dword [`Self::unknown_row`] adds (`USER_ZERO`, which says why), where it adds
+    /// one: loaded once, in the entry block. The title's own root constant views do not get
+    /// it: no stale read of one is known.
+    fn row_zero(&mut self) -> Option<V> {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return None;
+        }
+        Some(match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        })
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -7183,7 +7880,16 @@ impl<'a> Lower<'a> {
         self.meets.push(self.ir_block(block));
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
-        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode])
+        let v = self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.note_meeting(v);
+        v
+    }
+
+    /// FAVELA (`LARP_LDS_JOIN`): a group barrier the lowering made for host waves to meet at.
+    fn note_meeting(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.s.meetings.push(i);
+        }
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -8098,6 +8804,10 @@ impl<'a> Lower<'a> {
             // (both after the barrier that follows the request: `mesh_counts_now`)
             return Ok(());
         }
+        if self.counts_fold.is_some() {
+            // (at the end of the block planned: `mesh_counts_fold_now`)
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -8201,6 +8911,76 @@ impl<'a> Lower<'a> {
                 .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
             self.end_guarded(at, &[]);
         }
+    }
+
+    /// `LARP_MESH_COUNTS_FOLD`, at the end of the block planned ([`plan_counts_fold`]): the
+    /// request's two counts as this thread holds them (within the declared maxima), declared
+    /// with no group memory; the wave-32 fold computes them once for the group, as thread 0
+    /// does, and the program stands only folded ([`Shader::counts_dynamic`]). Then every
+    /// primitive of the count starts culled, as with the maxima: one the program does not
+    /// export draws nothing.
+    fn mesh_counts_fold_now(&mut self) {
+        let (Some(plan), Some(mesh)) = (self.counts_fold, self.s.mesh) else {
+            return;
+        };
+        let threads = self.s.threads.expect("mesh")[0];
+        let count = |l: &mut Self, c: MeshCount, max: u32| -> Option<V> {
+            let x = match c {
+                MeshCount::Fixed(k) => return Some(l.s.m.i32(k.min(max))),
+                MeshCount::Value(v) => l.i32_of(v).ok()?,
+            };
+            let (c, max) = (l.cur, l.s.m.i32(max));
+            let below = l.s.m.cmp(c, pred::IULT, x, max);
+            Some(l.s.m.select(c, below, x, max))
+        };
+        let v = count(self, plan.vertices, mesh.max_vertices);
+        let p = count(self, plan.primitives, mesh.max_primitives);
+        let (v, p) = match (v, p) {
+            (Some(v), Some(p)) => (v, p),
+            // a count with no value here: the maxima, and the program is made again
+            _ => {
+                COUNTS_MISSED.set(true);
+                (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives))
+            }
+        };
+        let void = self.s.t.void;
+        let c = self.cur;
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.s.counts_dynamic = true;
+        self.counts_live = Some((v, p));
+        let flat = self.mesh_thread();
+        let z = self.s.m.i32(0);
+        for pass in 0..mesh.max_primitives.div_ceil(threads.max(1)) {
+            let c = self.cur;
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(c, Bin::Add, flat, past)
+            };
+            let inside = self.s.m.cmp(c, pred::IULT, index, p);
+            let at = self.begin_guarded(Some(inside));
+            self.s
+                .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
+            self.end_guarded(at, &[]);
+        }
+    }
+
+    // (`mesh_count_guard`: after the Kelvaroq contributors' kelvaroq-shader,
+    // `emit/mesh_counts.rs`, GPL-3.0-or-later.)
+    /// `LARP_MESH_COUNTS_FOLD`: `guard`, and that the thread's vertex (or `primitive`) lies
+    /// within the counts declared ([`Lower::counts_live`]); `guard` as it is where none are.
+    fn mesh_count_guard(&mut self, flat: V, primitive: bool, guard: Option<V>) -> Option<V> {
+        let Some((v, p)) = self.counts_live else {
+            return guard;
+        };
+        let c = self.cur;
+        let inside = self.s.m.cmp(c, pred::IULT, flat, if primitive { p } else { v });
+        Some(match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, inside),
+            None => inside,
+        })
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -8323,8 +9103,9 @@ impl<'a> Lower<'a> {
     /// block (a lane outside EXEC here holds `v` from there, as on the console, unless what it
     /// ran since wrote that register).
     /// shortcut: where neither holds they are read here, a lane that is not here as the host
-    /// gives it.
-    fn quad_lanes(&mut self, v: Value, x: V) -> [V; 3] {
+    /// gives it (which D3D12 does not define): counted ([`quads_away`]), and refused under
+    /// [`with_whole_quads`].
+    fn quad_lanes(&mut self, r: u8, v: Value, x: V) -> Result<[V; 3], Why> {
         self.s.flags |= flags::WAVE_OPS;
         let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st)).clone();
         let runs = |b: usize| every.as_ref().is_some_and(|e| e.get(b).copied().unwrap_or(false));
@@ -8338,6 +9119,8 @@ impl<'a> Lower<'a> {
                 Some(_) => self.cur,
             }
         };
+        let mut whole = runs(self.cur_ir)
+            || at != self.cur && !self.rewritten(r, v, self.def_block.get(&v).copied().unwrap_or(0));
         let i32t = self.s.t.i32;
         // read earlier: the value as made there (`x` may be made here of it)
         let x = if at == self.cur {
@@ -8348,10 +9131,18 @@ impl<'a> Lower<'a> {
                 Some(&Val::Bit(b)) => self.s.m.cast(at, Cast::ZExt, b, i32t),
                 _ => {
                     at = self.cur;
+                    whole = false;
                     x
                 }
             }
         };
+        if !whole {
+            if WHOLE_QUADS.get() {
+                need(self.cur_ir);
+                return Err(QUAD_AWAY);
+            }
+            QUADS_AWAY.set(QUADS_AWAY.get() + 1);
+        }
         let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let not3 = self.s.m.i32(!3);
         let first = self.s.m.bin(at, Bin::And, lane, not3);
@@ -8365,7 +9156,20 @@ impl<'a> Lower<'a> {
             };
             *slot = self.s.op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src]);
         }
-        r
+        Ok(r)
+    }
+
+    /// Whether a lane that is not at the block being lowered may have written VGPR `r` since
+    /// block `made`, where its value `v` was: by any other write of it that stands between the
+    /// two in the code (the console's wave runs its blocks in that order, the lanes outside
+    /// EXEC along; in the two blocks themselves such a write would have ended `v`). Behind
+    /// `made` in the code (a loop's next round): taken to be so.
+    fn rewritten(&self, r: u8, v: Value, made: usize) -> bool {
+        self.x.p.blocks.get(made + 1..self.cur_ir).is_none_or(|between| {
+            between.iter().any(|b| {
+                b.insts.iter().any(|i| i.write(Reg::V(r)).is_some_and(|w| w != v))
+            })
+        })
     }
 
     /// This pixel lane's position in its quad (0 top left, 1 top right, 2 bottom left, 3
@@ -9229,7 +10033,8 @@ impl<'a> Lower<'a> {
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let v = self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            self.note_meeting(v);
         }
         if let Some(live) = live {
             // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
@@ -9438,7 +10243,8 @@ impl<'a> Lower<'a> {
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
-        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let v = self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.note_meeting(v);
     }
 
     /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
@@ -10211,7 +11017,71 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        let constant = match addr {
+            V::Const(_)
+                if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
+            {
+                Some(*offset as u32)
+            }
+            _ => None,
+        };
+        // A promoted table constant view (`LARP_PROMOTE_TABLE_CBV`):
+        // its own root CBV, read through the constant cache as a root
+        // view is below. So is a promoted table shader resource view
+        // (`LARP_PROMOTE_TABLE_SRV_CB`), before the raw reads below: the
+        // planner promotes one only where every read of it is at a fixed
+        // offset, and the host binds zeros past its end, which the raw
+        // view reads there.
+        if let Some(reg) = self.promoted_cbv_reg(src) {
+            if matches!(kind, Some(u) if u.kind == ResourceType::Srv) && constant.is_none() {
+                return Err("a promoted shader resource view read at an offset the code computes");
+            }
+            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            let h = self.s.root_cbv_handle(reg);
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = base + 4 * k;
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let ri = self.s.m.i32(byte >> 4);
+                                let ri = self.unknown_row(c, ri);
+                                let r = self.s.op(
+                                    c,
+                                    "cbufferLoadLegacy.i32",
+                                    Attr::ReadOnly,
+                                    self.s.t.cbuf_ret,
+                                    59,
+                                    &[h, ri],
+                                );
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        self.s.m.extract(c, row, (byte >> 2) & 3)
+                    }
+                    None => {
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, addr, off);
+                        self.promoted_dword(h, a)
+                    }
+                };
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // The console's range check gives zero for the bytes past the title's view; the
+            // whole-heap form of a table entry (`BYTES_IN_HEAP`) keeps the view's start but
+            // not its end. For the programs `by_hash::BOUNDED_SCALAR_READS` names a read at
+            // an offset the code computes takes its entry as a slot alone: the host binds a
+            // raw view with the title's bounds, and D3D12 gives zero past it, also for single
+            // dwords of a wider load across its end. Every other read keeps the heap form.
+            if super::by_hash::current_lowering().bounded_scalar_reads && !matches!(addr, V::Const(_)) {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -10234,53 +11104,6 @@ impl<'a> Lower<'a> {
                 );
                 let x = self.s.m.extract(c, r, 0);
                 let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
-            }
-            return Ok(());
-        }
-        let constant = match addr {
-            V::Const(_)
-                if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
-            {
-                Some(*offset as u32)
-            }
-            _ => None,
-        };
-        // A promoted table constant view (`LARP_PROMOTE_TABLE_CBV`):
-        // its own root CBV, read through the constant cache as a root
-        // view is below.
-        if let Some(reg) = self.promoted_cbv_reg(src) {
-            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let h = self.s.root_cbv_handle(reg);
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
-                        let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
-                            Some(&r) => r,
-                            None => {
-                                let ri = self.s.m.i32(byte >> 4);
-                                let r = self.s.op(
-                                    c,
-                                    "cbufferLoadLegacy.i32",
-                                    Attr::ReadOnly,
-                                    self.s.t.cbuf_ret,
-                                    59,
-                                    &[h, ri],
-                                );
-                                rows.insert(byte >> 4, r);
-                                r
-                            }
-                        };
-                        self.s.m.extract(c, row, (byte >> 2) & 3)
-                    }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.cbuffer_dword(h, a)
-                    }
-                };
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -10434,7 +11257,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un, ui.machine.offset).into(),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -10709,6 +11532,23 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// [`Self::cbuffer_dword`] of a promoted constant view, whose row must stay unknown to
+    /// the driver ([`Self::unknown_row`]) where the address comes out a constant. The zero
+    /// goes into the address as a whole row, so the clean-up still sees which dwords share
+    /// one.
+    fn promoted_dword(&mut self, h: V, a: V) -> V {
+        let c = self.cur;
+        let a = match self.row_zero() {
+            Some(zero) => {
+                let four = self.s.m.i32(4);
+                let rows = self.s.m.bin(c, Bin::Shl, zero, four);
+                self.s.m.bin(c, Bin::Add, a, rows)
+            }
+            None => a,
+        };
+        self.cbuffer_dword(h, a)
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -11296,6 +12136,47 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Whether the texel of the rays' colour (`src`, loaded with `args`) was written: the ID of
+    /// the same ray, at the same level and place, has no [`super::by_hash::WATER_REJECT_BIT`].
+    /// Nothing where the two views are not the tables' entries this program's are, or it does
+    /// not read the IDs itself.
+    fn water_ray_hit(&mut self, src: &Source, args: &[V]) -> Option<V> {
+        use super::by_hash::{WATER_COLOUR, WATER_RAY_ID, WATER_REJECT_BIT};
+        let Source::Loaded { load, first } = src else { return None };
+        let a = self.scalar.get(load)?;
+        let (param, dword) = (a.param, a.offset / 4 + u32::from(*first));
+        let rp = self.x.native.layout.get(param)?;
+        let ids = |u: &crate::UsedResource| {
+            u.root == RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == rp.user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+        };
+        if rp.root != RootType::Table
+            || a.dynamic.is_some()
+            || (rp.slot, dword) != WATER_COLOUR
+            || !self.x.native.used.iter().any(ids)
+        {
+            return None;
+        }
+        let Val::I32(base) = self.user(param, 0) else { return None };
+        // As `note_slot`: the host follows a texture by its entry of the table.
+        self.slot_entries.insert((WATER_RAY_ID.0, WATER_RAY_ID.1 / 8));
+        let at = self.s.m.i32(WATER_RAY_ID.1 * 4);
+        let at = self.s.m.bin(self.cur, Bin::Add, base, at);
+        let index = self.heap_slot(RootType::Table, at, false);
+        let mut args = args.to_vec();
+        args[0] = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
+        let i32t = self.s.t.i32;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let id = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+        let id = self.s.m.extract(self.cur, id, 0);
+        let bit = self.s.m.i32(WATER_REJECT_BIT);
+        let bit = self.s.m.bin(self.cur, Bin::And, id, bit);
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(self.cur, pred::EQ, bit, zero))
+    }
+
     /// The word of what `src` names is taken as a view's slot alone (a
     /// handle that is no raw shader view's, a measure of the view). For
     /// [`super::HostShader::slot_views`]: the table entry the code loads
@@ -11382,6 +12263,11 @@ impl<'a> Lower<'a> {
     /// Cbv, outside a waterfall loop); any other use, a descriptor
     /// chosen by control flow, or the program picking from that table
     /// at run time bans the place, as in [`Self::places_read_as_halves`].
+    /// With `LARP_PROMOTE_TABLE_SRV_CB` ([`promote_table_srv`]) a place of a
+    /// used-resource entry of kind Srv qualifies too when every use of it
+    /// is a scalar buffer load at an offset fixed in the code (no
+    /// `soffset`), ending within 64 KiB: such a place is in
+    /// [`Planned::srvs`], and a place used as both kinds is banned.
     /// The most-read places win, up to the stage's count and the root
     /// signature room left by an estimate of its fixed dwords (user
     /// data, the title's root descriptors, the host's own slots): a
@@ -11390,12 +12276,17 @@ impl<'a> Lower<'a> {
     /// more than five): the stage's real cost is checked once it is
     /// lowered, and it is lowered again with fewer promotions where it
     /// does not fit ([`super::emit_program`], [`with_promotion_limit`]).
+    /// With `LARP_PROMOTE_ROOM_EXACT` ([`promote_room_exact`]) there is no
+    /// estimate: the stage's count is planned and that real cost alone
+    /// cuts it, so the room is exactly the stage's (the estimate gave
+    /// none to the mesh programs of the top, which had 7 dwords left).
     /// After skuza-oss/vodka v0.7.2 (60e4ffd2,
     /// Whiskey promoted bindings, GPL-3.0), whose planner weighs loop
     /// depth and lets every binding kind compete; here only the static
-    /// constant views compete, by reads.
-    fn plan_promoted_cbvs(&self) -> std::collections::BTreeMap<(u8, u32), u8> {
-        let mut plan = std::collections::BTreeMap::new();
+    /// constant views (and with the switch the scalar-read buffer views)
+    /// compete, by reads.
+    fn plan_promoted_cbvs(&self) -> Planned {
+        let mut plan = Planned::default();
         if !promote_table_cbv() {
             return plan;
         }
@@ -11403,31 +12294,40 @@ impl<'a> Lower<'a> {
             return plan;
         };
         let most = most.min(PROMOTE_MOST.with(std::cell::Cell::get));
-        let user = self
-            .x
-            .native
-            .layout
-            .iter()
-            .map(|rp| u32::from(rp.user_data) + rp.sgprs)
-            .max()
-            .unwrap_or(0)
-            .next_multiple_of(4);
-        let roots = self
-            .x
-            .native
-            .layout
-            .iter()
-            .filter(|rp| rp.root == RootType::Descriptor)
-            .count() as u32;
-        let fixed = user + 2 * roots + 5;
-        let room = cap.saturating_sub(fixed) / 2;
-        let take = most.min(room as usize);
-        if take == 0 {
-            return plan;
-        }
+        let take = if room_exact_wanted() {
+            most
+        } else {
+            let user = self
+                .x
+                .native
+                .layout
+                .iter()
+                .map(|rp| u32::from(rp.user_data) + rp.sgprs)
+                .max()
+                .unwrap_or(0)
+                .next_multiple_of(4);
+            let roots = self
+                .x
+                .native
+                .layout
+                .iter()
+                .filter(|rp| rp.root == RootType::Descriptor)
+                .count() as u32;
+            let fixed = user + 2 * roots + 5;
+            let room = cap.saturating_sub(fixed) / 2;
+            most.min(room as usize)
+        };
+        // With no room (`take == 0`) the places are still ranked: none is
+        // promoted, but [`Planned::eligible`] counts those the room left to
+        // their tables (the `promoted table views:` line), which is all of
+        // them exactly when the estimate or a lowering again with a limit
+        // of 0 (`super::emit_program`) cut every promotion.
+        let srv = promote_srv_wanted();
         let mut uses: std::collections::BTreeMap<(u8, u32), u32> = Default::default();
         let mut banned = std::collections::BTreeSet::new();
         let mut picked = HashSet::new();
+        let mut as_cbv = std::collections::BTreeSet::new();
+        let mut as_srv = std::collections::BTreeSet::new();
         for d in &self.x.res.descriptors {
             if d.role == Role::Sampler {
                 continue;
@@ -11442,6 +12342,8 @@ impl<'a> Lower<'a> {
                 let name = i.name();
                 name.starts_with("s_buffer_load_dword") || name.starts_with("buffer_load_dword")
             });
+            // The end of the bytes a scalar buffer load at a fixed offset reads.
+            let fixed_end = inst.and_then(fixed_scalar_end);
             for leaf in d.source.leaves() {
                 let Source::Loaded { load, .. } = leaf else {
                     continue;
@@ -11460,27 +12362,38 @@ impl<'a> Lower<'a> {
                 let Some(place) = self.table_place(leaf) else {
                     continue;
                 };
-                let good = matches!(d.source, Source::Loaded { .. })
+                let kind = self.used_kind(leaf).map(|u| u.kind);
+                let fixed_place = matches!(d.source, Source::Loaded { .. })
                     && place.1 % 8 == 0
-                    && reads_constants
-                    && !self.x.res.waterfall.loads.contains(load)
-                    && self
-                        .used_kind(leaf)
-                        .is_some_and(|u| u.kind == ResourceType::Cbv);
-                if good {
+                    && !self.x.res.waterfall.loads.contains(load);
+                if fixed_place && reads_constants && kind == Some(ResourceType::Cbv) {
                     *uses.entry(place).or_default() += 1;
+                    as_cbv.insert(place);
+                } else if srv
+                    && fixed_place
+                    && kind == Some(ResourceType::Srv)
+                    && fixed_end.is_some_and(|end| end <= 1 << 16)
+                {
+                    *uses.entry(place).or_default() += 1;
+                    as_srv.insert(place);
                 } else {
                     banned.insert(place);
                 }
             }
         }
+        banned.extend(as_cbv.intersection(&as_srv).copied());
         let mut ranked: Vec<((u8, u32), u32)> = uses
             .into_iter()
             .filter(|(place, _)| !banned.contains(place) && !picked.contains(&place.0))
             .collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let srvs = ranked.iter().filter(|(place, _)| as_srv.contains(place)).count() as u32;
+        plan.eligible = [ranked.len() as u32 - srvs, srvs];
         for (k, (place, _)) in ranked.into_iter().take(take).enumerate() {
-            plan.insert(place, super::shader::PROMOTED_CBV_BASE + k as u8);
+            plan.regs.insert(place, super::shader::PROMOTED_CBV_BASE + k as u8);
+            if as_srv.contains(&place) {
+                plan.srvs.insert(place);
+            }
         }
         plan
     }
@@ -11505,10 +12418,12 @@ impl<'a> Lower<'a> {
         let mut plan = std::collections::BTreeSet::new();
         let on = TEST_LIST_WORD_ROOT.with(std::cell::Cell::get).unwrap_or_else(list_word_root);
         // (in tests, `with_lote_switches`' mask too: with `LARP_INLINE_SHIFTS` on there, the root
-        // constant is off, as `list_word_root` makes it in a run with the variable; the two do not
-        // join yet)
+        // constant is off, as `list_word_root` makes it in a run with the variable, unless the
+        // test asks for it, as with both variables set)
         #[cfg(test)]
-        let on = on && !LOTE_OVERRIDE.with(std::cell::Cell::get).is_some_and(|m| m & lote::INLINE_SHIFTS != 0);
+        let on = on
+            && (TEST_LIST_WORD_ROOT.with(std::cell::Cell::get).is_some()
+                || !LOTE_OVERRIDE.with(std::cell::Cell::get).is_some_and(|m| m & lote::INLINE_SHIFTS != 0));
         if !on || PROMOTE_MOST.with(std::cell::Cell::get) == 0 {
             return plan;
         }
@@ -12097,12 +13012,26 @@ impl<'a> Lower<'a> {
         };
         // A list word read as a root constant (`LARP_LIST_WORD_ROOT`): the
         // word the list holds at that entry, set by the host at the bind.
-        if root == RootType::Table
-            && !sampler
-            && let Some(entry) = self.list_word_entry(&Source::Loaded { load, first })
+        let entry = (root == RootType::Table && !sampler)
+            .then(|| self.list_word_entry(&Source::Loaded { load, first }))
+            .flatten();
+        if let Some(entry) = entry
             && self.list_words.contains(&entry)
         {
-            return Ok(self.host_word(RootType::Other(super::shader::USER_LIST_WORD), entry.0, entry.1 * 8));
+            // With `LARP_INLINE_SHIFTS` the host gives the word as the list holds
+            // it, its raw view's shift in bits 29-30: the slot is the rest, and
+            // the word gives the shift ([`Self::table_word`]), as a loaded one.
+            let word = self.host_word(RootType::Other(super::shader::USER_LIST_WORD), entry.0, entry.1 * 8);
+            return Ok(self.table_word(word));
+        }
+        // The other fixed places (`LARP_LIST_BLOCK`): the same word, from the
+        // block of constants. An entry the code computes, or one past the
+        // block's most, is no word of it: read from the lists, below.
+        if self.list_block_on
+            && let Some(entry) = entry
+            && let Some(word) = self.block_word(entry)
+        {
+            return Ok(self.table_word(word));
         }
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
@@ -12117,6 +13046,33 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         Ok(self.heap_slot(root, addr, sampler))
+    }
+
+    /// The list word of table entry `entry` (root parameter, entry), read in
+    /// the current block from the host's block of constants
+    /// ([`super::shader::SLOT_LIST_BLOCK`]), at the place it has there, taken
+    /// at its first read. None where the block is full.
+    fn block_word(&mut self, entry: (u8, u32)) -> Option<V> {
+        let k = match self.list_block.iter().position(|&e| e == entry) {
+            Some(k) => k,
+            None if self.list_block.len() < super::shader::LIST_BLOCK_MOST => {
+                self.list_block.push(entry);
+                self.list_block.len() - 1
+            }
+            None => return None,
+        } as u32;
+        lote_count(lote::LIST_BLOCK);
+        let h = self.s.root_cbv_handle(super::shader::SLOT_LIST_BLOCK);
+        let row = self.s.m.i32(k / 4);
+        let r = self.s.op(
+            self.cur,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.s.t.cbuf_ret,
+            59,
+            &[h, row],
+        );
+        Some(self.s.m.extract(self.cur, r, k % 4))
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -12152,16 +13108,7 @@ impl<'a> Lower<'a> {
                 );
                 let f = self.s.m.extract(c, r, 0);
                 let word = self.as_int(f);
-                if !lote_on(lote::INLINE_SHIFTS) {
-                    return word;
-                }
-                // `LARP_INLINE_SHIFTS`: the word carries its raw view's shift in bits 29-30
-                // (`shader.rs` `SHIFT_IN_WORD`); the slot (or the place, bit 31 and the low 28
-                // bits) is the rest. The word is kept for the shift ([`Self::view_shift`]).
-                let keep = self.s.m.i32(!super::shader::SHIFT_IN_WORD);
-                let slot = self.s.m.bin(c, Bin::And, word, keep);
-                self.packed_words.insert(slot, word);
-                slot
+                self.table_word(word)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
@@ -12173,6 +13120,24 @@ impl<'a> Lower<'a> {
             },
             _ => index,
         }
+    }
+
+    /// The slot (or place) a table list's `word` names, in the current block:
+    /// the word itself, or with `LARP_INLINE_SHIFTS` the word without its raw
+    /// view's shift in bits 29-30 (`shader.rs` `SHIFT_IN_WORD`; the slot, or the
+    /// place, bit 31 and the low 28 bits, is the rest), the word kept for the
+    /// shift ([`Self::view_shift`]). The same for a word loaded from the
+    /// stage's lists ([`Self::heap_slot`]) and one read as a root constant
+    /// (`LARP_LIST_WORD_ROOT`, [`Self::heap_index`]: the host gives it as the
+    /// list holds it).
+    fn table_word(&mut self, word: V) -> V {
+        if !lote_on(lote::INLINE_SHIFTS) {
+            return word;
+        }
+        let keep = self.s.m.i32(!super::shader::SHIFT_IN_WORD);
+        let slot = self.s.m.bin(self.cur, Bin::And, word, keep);
+        self.packed_words.insert(slot, word);
+        slot
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -15335,9 +16300,11 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name, inst.machine.offset).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
+        // Sampled by a direction: a cube, or a cube array (`array_kind`).
+        let cube = kind == 5 || kind == 9;
         // Address VGPRs in order.
         let mut regs = Vec::new();
         for a in addr {
@@ -15596,6 +16563,8 @@ impl<'a> Lower<'a> {
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
+        // Whether a texel of the water rays' colour is one (`water_ray_hit`).
+        let mut has_colour = None;
         let rs = if sample {
             let ss = self
                 .descriptors
@@ -15627,7 +16596,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -15647,7 +16616,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -15665,9 +16634,12 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -15717,7 +16689,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -15867,7 +16839,7 @@ impl<'a> Lower<'a> {
                     for (j, &x) in raw.iter().enumerate() {
                         let r = *regs.get(coord_base + j).ok_or("an image address")?;
                         let v = inst.read(Reg::V(r)).ok_or("an image address")?;
-                        let q = self.quad_lanes(v, x);
+                        let q = self.quad_lanes(r, v, x)?;
                         for (l, x) in lanes.iter_mut().zip(q) {
                             l.push(x);
                         }
@@ -15875,7 +16847,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -15914,7 +16886,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -16098,6 +17070,9 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
+            if kind == 2 && !uav && !*d16 && super::by_hash::water_fallback_load(inst.machine.offset) {
+                has_colour = self.water_ray_hit(src, &args);
+            }
             vec![self.s.op(
                 c,
                 "textureLoad.f32",
@@ -16135,6 +17110,13 @@ impl<'a> Lower<'a> {
                     }
                     x
                 }
+            };
+            let x = match has_colour {
+                Some(hit) => {
+                    let black = self.s.m.f32(0);
+                    self.s.m.select(c, hit, x, black)
+                }
+                None => x,
             };
             if native_d16 {
                 let h = self.narrow_native(x);
@@ -16183,9 +17165,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// With `array` the view is a cube array, whose third coordinate is the face plus 8 times
+    /// the slice: the slice too, as the host's sampler takes it.
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -16199,14 +17181,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -16214,7 +17203,8 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -16405,6 +17395,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match placed {
                     Some((_, at)) => self.constants_dword(h, at, a),
+                    None if promoted.is_some() => self.promoted_dword(h, a),
                     None => self.cbuffer_dword(h, a),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
@@ -16895,10 +17886,10 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => self
+                    .color_outputs
+                    .get(usize::from(n))
+                    .and_then(|&id| id.map(|id| (id, ch))),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -16984,6 +17975,7 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            let mesh_guard = self.mesh_count_guard(flat, primitive, mesh_guard);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -17065,6 +18057,7 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        let guard = self.mesh_count_guard(flat, true, guard);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -17084,6 +18077,11 @@ impl<'a> Lower<'a> {
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            // (`LARP_MESH_COUNTS_FOLD`: nor a vertex past the count declared)
+            if let Some((count, _)) = self.counts_live {
+                let past = self.s.m.cmp(c, pred::IUGE, i, count);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
@@ -18025,6 +19023,144 @@ fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
 }
 
 #[cfg(test)]
+mod cube_array_tests {
+    use super::super::by_hash::{Lowering, enter_lowering};
+    use super::array_kind;
+
+    /// A cube array only at the profile's own sample, and only while its program is lowered.
+    #[test]
+    fn a_cube_array_takes_the_exact_sample() {
+        assert_eq!(array_kind("image_sample_lz", 0x1600), 7);
+        let _rule = enter_lowering(Lowering { cube_array_sample: Some(0x1600), ..Lowering::default() });
+        assert_eq!(array_kind("image_sample_lz", 0x1600), 9);
+        assert_eq!(array_kind("image_sample_lz", 0x1608), 7);
+        assert_eq!(array_kind("image_load", 0x1600), 7);
+    }
+}
+
+#[cfg(test)]
+mod color_output_tests {
+    use super::*;
+
+    fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
+        routes_with(rows, cb_shader_mask, slots, true)
+    }
+
+    fn routes_with(rows: &[u32], cb_shader_mask: u32, slots: &[u8], routed: bool) -> [Option<usize>; 8] {
+        let stage = StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask,
+            patches: vec![],
+        };
+        // Put a non-color element first so an element ID cannot be mistaken for a row.
+        let output = |kind, row: Option<u32>| SigElement {
+            name: String::new(),
+            index: row.unwrap_or(0),
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let outputs: Vec<_> = std::iter::once(output(17, None))
+            .chain(rows.iter().map(|&row| output(16, Some(row))))
+            .collect();
+        let exports: Vec<_> = slots
+            .iter()
+            .copied()
+            .map(Target::Color)
+            .chain([Target::Depth, Target::Null])
+            .map(|target| Export { site: (0, 0), target, values: [None; 4], compressed: false, done: false })
+            .collect();
+        color_outputs(&stage, &outputs, &exports, routed)
+    }
+
+    #[test]
+    fn compact_and_direct_exports_for_every_target_mask() {
+        for mask in 0u16..256 {
+            // Deliberately reverse the signature and instruction order. Only the
+            // hardware slot number and the logical target's row determine routing.
+            let rows: Vec<u32> = (0..8).rev().filter(|r| mask & (1 << r) != 0).collect();
+            let channels = rows.iter().fold(0, |m, r| m | (0x5 << (4 * r)));
+            let count = rows.len();
+            let dense: Vec<_> = (0..count as u8).rev().collect();
+            let direct: Vec<_> = rows.iter().map(|&row| row as u8).collect();
+            let compact_routes = routes(&rows, channels, &dense);
+            let direct_routes = routes(&rows, channels, &direct);
+            for (n, &row) in rows.iter().rev().enumerate() {
+                assert_eq!(compact_routes[n], Some(count - n), "compact {mask:#x}");
+                assert_eq!(direct_routes[row as usize], Some(count - n), "direct {mask:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_exports_keep_direct_rows() {
+        let rows = [0, 2, 4];
+        for (mask, slots) in [(0xf0f0f, &[0, 2][..]), (0xf000f0f, &[0, 1, 2])] {
+            let map = routes(&rows, mask, slots);
+            assert_eq!(map, [Some(1), None, Some(2), None, Some(3), None, None, None]);
+        }
+        // A dual-source PS exposes two output semantics for one blended attachment.
+        assert_eq!(&routes(&[0, 1], 0xf, &[0, 1])[..2], &[Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn repeated_exports_and_declared_but_disabled_rows() {
+        let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
+        assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
+    }
+
+    /// FAVELA: without `LARP_MAKEUP` every program keeps the direct rows.
+    #[test]
+    fn without_the_switch_every_export_keeps_its_own_row() {
+        let map = routes_with(&[0, 2, 4], 0xf0f0f, &[0, 1, 2], false);
+        assert_eq!(map, [Some(1), None, Some(2), None, Some(3), None, None, None]);
+        let map = routes_with(&[0, 2, 4], 0xf0f0f, &[0, 1, 2], true);
+        assert_eq!(map, [Some(1), Some(2), Some(3), None, None, None, None, None]);
+    }
+
+    /// The title's own pixel programs (not in the repository: containers read from
+    /// `LARP_CDXIL_DIR`, passed without it): which take the compact rows.
+    #[test]
+    fn the_programs_with_compact_exports() {
+        let Some(dir) = std::env::var_os("LARP_CDXIL_DIR") else { return };
+        let (mut pixels, mut gaps, mut named) = (0, 0, Vec::new());
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+            let Ok(c) = crate::dxbc::Container::parse(&bytes) else { continue };
+            let Ok(native) = super::super::translated_program(&c) else { continue };
+            let StageIo::Ps { cb_shader_mask, .. } = native.io else { continue };
+            pixels += 1;
+            let on: Vec<u32> = (0..8).filter(|n| cb_shader_mask >> (4 * n) & 0xF != 0).collect();
+            if on.iter().enumerate().all(|(k, &n)| k as u32 == n) {
+                continue;
+            }
+            gaps += 1;
+            let Ok(p) = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs) else { continue };
+            let Ok(io) = crate::io::raise(&p, &native) else { continue };
+            let slots = io.exports.iter().fold(0u16, |m, e| match e.target {
+                Target::Color(n) => m | 1 << n,
+                _ => m,
+            });
+            let compact = slots == (1 << on.len()) - 1;
+            named.push(format!("{} mask {cb_shader_mask:08x} exports {slots:08b} compact {compact}",
+                entry.file_name().to_string_lossy()));
+        }
+        named.sort();
+        println!("pixel programs {pixels}, with a target left out {gaps}");
+        for n in named {
+            println!("{n}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod rcp_tests {
     use super::rcp_rounded_bits;
 
@@ -18137,6 +19273,7 @@ mod interp_f16_tests {
                 // PERSP_CENTER_ENA: i and j in v0 and v1.
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0xF,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -18253,13 +19390,16 @@ mod worker_unwind {
 /// in a branch only the lanes that hit enter, not in every lane. Exact: every reader of these
 /// values selects on the hit (a miss takes the entry registers or 0). Part of
 /// [`crate::SWITCHES`]: the shader cache keys on it.
+/// `auto` (FAVELA 22/12): on for an AMD or Intel host only, UNTESTED on both.
 pub fn rq_branch() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_RQ_BRANCH.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| rq_branch_from(std::env::var("LARP_RQ_BRANCH").ok().as_deref()))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| rq_branch_from(std::env::var("LARP_RQ_BRANCH").ok().as_deref()))
+        .unwrap_or_else(|| host_amd() || host_intel())
 }
 
 #[cfg(test)]
@@ -18268,9 +19408,14 @@ thread_local! {
     pub(crate) static TEST_RQ_BRANCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`rq_branch`] for a value of `LARP_RQ_BRANCH`: on for `1`, `on`, `true`, `yes`.
-fn rq_branch_from(v: Option<&str>) -> bool {
-    matches!(v.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+/// [`rq_branch`] for a value of `LARP_RQ_BRANCH`: on for `1`, `on`, `true`, `yes`; by the host's
+/// maker (`None`) for `auto`; else off.
+fn rq_branch_from(v: Option<&str>) -> Option<bool> {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("auto") => None,
+        _ => Some(false),
+    }
 }
 //~ was
 //~ end
@@ -18283,11 +19428,12 @@ mod rq_branch_tests {
     #[test]
     fn only_the_words_for_on_turn_it_on() {
         for on in ["1", "on", "true", "yes", " ON "] {
-            assert!(rq_branch_from(Some(on)), "{on}");
+            assert_eq!(rq_branch_from(Some(on)), Some(true), "{on}");
         }
         for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
-            assert!(!rq_branch_from(off), "{off:?}");
+            assert_eq!(rq_branch_from(off), Some(false), "{off:?}");
         }
+        assert_eq!(rq_branch_from(Some(" Auto ")), None, "by the maker");
     }
 }
 //~ was

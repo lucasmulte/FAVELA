@@ -80,6 +80,8 @@ pub(super) fn on() -> bool {
             || crate::pause_sair::wants_texts()
             // (The spoken lines' subtitles, `crate::voz`: off unless asked for.)
             || crate::voz::ligada()
+            // (The controls page's probe, `LARP_TELA_CONTROLE=sonda`.)
+            || larp_game::prompts::sonda::on()
     })
 }
 
@@ -181,6 +183,10 @@ unsafe extern "system" fn lookup(table: *const u64, key: u32, empty_if_missing: 
         super::tab::name_asked(key, title);
     }
     if title {
+        if larp_game::prompts::sonda::on() {
+            // SAFETY: the title's text, ending in a zero (not empty).
+            unsafe { larp_game::prompts::sonda::text(key, found) };
+        }
         if crate::voz::ligada() {
             // SAFETY: the title's text, ending in a zero (not empty).
             unsafe { crate::voz::texto_visto(key, found.cast()) };

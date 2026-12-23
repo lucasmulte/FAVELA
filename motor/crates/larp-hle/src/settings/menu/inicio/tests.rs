@@ -48,7 +48,9 @@ fn every_tab_is_reached_through_its_group() {
         assert!(!seen.contains(&s.menu.tab), "round before all: {seen:?}");
         seen.push(s.menu.tab);
     }
-    assert_eq!(seen.len(), tab_count());
+    // (The drawn pad's tab is off here: not gone through.)
+    assert_eq!(seen.len(), tab_count() - 1);
+    assert!(!seen.contains(&MY_PAD_TAB));
     act_on_rest(&mut s, PREV_PAGE, false);
     assert_eq!(s.menu.tab, *seen.last().unwrap(), "back, round");
     enter(&mut s, 10);
@@ -99,7 +101,7 @@ fn the_first_page_shows_what_was_changed() {
     assert_eq!(lines.len(), HOME_TOP + 1);
     assert!(!lines[HOME_TOP].place.is_empty(), "where it is kept is said");
     // The heading is passed over, both ways.
-    s.menu.cursor[HOME_TAB] = HOME_SEARCH;
+    s.menu.cursor[HOME_TAB] = HOME_EXIT;
     act_on_rest(&mut s, DOWN, false);
     assert_eq!(s.menu.cursor[HOME_TAB], HOME_TOP);
     act_on_rest(&mut s, DEFAULT, false);
@@ -111,6 +113,144 @@ fn the_first_page_shows_what_was_changed() {
     assert_eq!(s.menu.tab, tab_of("fps_counter"));
     assert_eq!(option_at(&s), Some(o), "on its own line");
     QUEUED.store(queued, Relaxed);
+    let _ = std::fs::remove_file(path);
+}
+
+/// A state on the first page's "Sair do jogo", nothing pressed yet.
+fn on_the_exit(name: &str) -> (State, PathBuf) {
+    let (mut s, path) = menu_state(name, "");
+    enter(&mut s, HOME_TAB);
+    s.menu.cursor[HOME_TAB] = HOME_EXIT;
+    assert!(on_exit(&s));
+    (s, path)
+}
+
+/// 22/12: "Sair do jogo" ends the game at the second A, never at the first,
+/// and says before it what is lost.
+#[test]
+fn sair_do_jogo_pede_dois_toques() {
+    let _alone = alone();
+    let (mut s, path) = on_the_exit("sair");
+    assert!(
+        act_on(&mut s, CONFIRM) == Next::Stay,
+        "asked once: nothing is ended"
+    );
+    assert!(s.menu.open && s.menu.exit_until.is_some());
+    let (note, tone) = note_of(&s, false).expect("the warning");
+    assert_eq!(
+        (note.as_str(), tone),
+        (larp_core::i18n::text("home.exit.ask"), Tone::Later)
+    );
+    assert!(
+        act_on(&mut s, CONFIRM) == Next::Exit,
+        "the second press leaves"
+    );
+    assert!(s.menu.exit_until.is_none());
+    let _ = std::fs::remove_file(path);
+}
+
+/// Asked for once, it is forgotten after 3 s: the next A only asks again.
+#[test]
+fn sair_do_jogo_expira() {
+    let _alone = alone();
+    let (mut s, path) = on_the_exit("sair-expira");
+    let t0 = Instant::now();
+    s.menu.exit_until = Some(t0 + QUIT_ARMED);
+    assert!(!exit_expired(
+        &mut s,
+        t0 + QUIT_ARMED - Duration::from_millis(1)
+    ));
+    assert!(exit_expired(&mut s, t0 + QUIT_ARMED));
+    assert!(
+        s.menu.exit_until.is_none() && note_of(&s, false).is_none(),
+        "the warning goes with it"
+    );
+    // Late, before the poll that forgets it: asked anew too.
+    s.menu.exit_until = Some(t0);
+    assert!(act_on(&mut s, CONFIRM) == Next::Stay);
+    assert!(s.menu.exit_until.is_some_and(|until| until > t0));
+    let _ = std::fs::remove_file(path);
+}
+
+/// Any other action takes it back; B does only that, the menu stays.
+#[test]
+fn outra_tecla_cancela_o_sair_do_jogo() {
+    let _alone = alone();
+    let (mut s, path) = on_the_exit("sair-cancela");
+    for other in [
+        UP, DOWN, LEFT, RIGHT, BACK, DEFAULT, PIN, RESTART, NEXT_PAGE, NEXT_GROUP, SEARCH, FIRST,
+    ] {
+        enter(&mut s, HOME_TAB);
+        s.menu.cursor[HOME_TAB] = HOME_EXIT;
+        assert!(act_on(&mut s, CONFIRM) == Next::Stay, "{other:#x}");
+        assert!(s.menu.exit_until.is_some(), "{other:#x}");
+        assert!(act_on(&mut s, other) == Next::Stay, "{other:#x}");
+        assert!(s.menu.exit_until.is_none() && s.menu.open, "{other:#x}");
+        // (A restart asked for meanwhile is not what is looked at here.)
+        s.menu.restart = false;
+        s.menu.restart_until = None;
+        s.menu.restart_confirm = false;
+        enter(&mut s, HOME_TAB);
+        s.menu.cursor[HOME_TAB] = HOME_EXIT;
+        assert!(
+            act_on(&mut s, CONFIRM) == Next::Stay,
+            "{other:#x}: asked anew, not left"
+        );
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// With the mouse: the first click only chooses the line, the second asks,
+/// the third leaves; a click on another line or tab between takes it back.
+#[test]
+fn sair_do_jogo_com_o_mouse() {
+    let _alone = alone();
+    let (mut s, path) = menu_state("sair-mouse", "");
+    enter(&mut s, HOME_TAB);
+    assert!(pointer_act(&mut s, Hit::Row(HOME_EXIT)));
+    assert!(
+        on_exit(&s) && s.menu.exit_until.is_none(),
+        "chosen, nothing asked"
+    );
+    assert!(pointer_act(&mut s, Hit::Row(HOME_EXIT)));
+    assert!(s.menu.exit_until.is_some() && !s.menu.exit_clicked, "asked");
+    pointer_act(&mut s, Hit::Row(HOME_MARK));
+    assert!(s.menu.exit_until.is_none(), "another line");
+    pointer_act(&mut s, Hit::Row(HOME_EXIT));
+    pointer_act(&mut s, Hit::Row(HOME_EXIT));
+    pointer_act(&mut s, Hit::Tab(SEARCH_TAB));
+    assert!(s.menu.exit_until.is_none(), "another tab");
+    pointer_act(&mut s, Hit::Tab(HOME_TAB));
+    pointer_act(&mut s, Hit::Row(HOME_EXIT));
+    assert!(
+        s.menu.exit_until.is_some() && !s.menu.exit_clicked,
+        "asked anew"
+    );
+    pointer_act(&mut s, Hit::Row(HOME_EXIT));
+    assert!(s.menu.exit_clicked, "the click that leaves");
+    let _ = std::fs::remove_file(path);
+}
+
+/// In an online session the footer (the ping's place there) says the same
+/// warning, over any other note; and its words are in both languages.
+#[test]
+fn sair_do_jogo_avisa_igual_no_online() {
+    let _alone = alone();
+    let (mut s, path) = on_the_exit("sair-online");
+    assert!(act_on(&mut s, CONFIRM) == Next::Stay);
+    let warning = note_of(&s, false);
+    assert!(warning.is_some());
+    assert_eq!(note_of(&s, true), warning);
+    s.menu.note = Some("another".to_owned());
+    assert_eq!(note_of(&s, true), warning);
+    let [pt, en] = [
+        include_str!("../../../../../../locales/pt-BR.json"),
+        include_str!("../../../../../../locales/en.json"),
+    ];
+    for part in ["label", "about", "ask"] {
+        let key = format!("\"home.exit.{part}\":");
+        assert!(pt.contains(&key) && en.contains(&key), "{key}");
+    }
     let _ = std::fs::remove_file(path);
 }
 
@@ -308,6 +448,8 @@ fn f10_fotos() {
     let kit = std::env::var_os("LARP_F10_KIT").map_or_else(|| PathBuf::from(r"X:\favela\launcher\assets\ui"), PathBuf::from);
     std::fs::create_dir_all(&dir).unwrap();
     let (mut s, path) = menu_state("fotos", "");
+    // (`LARP_F10_SECOES=0`: the same pictures with the plain lists of before.)
+    s.menu.sections = secoes::asked();
     for key in ["fps_counter", "upscaler", "upscaler_mode", "texture_detail", "motion_blur"] {
         let o = option(&s, key);
         s.opts[o].wanted = Some(0);
@@ -351,8 +493,26 @@ fn f10_fotos() {
         for (tab, name) in TABS.iter().enumerate().filter(|(t, _)| *t != HOME_TAB && *t != SEARCH_TAB) {
             enter(&mut s, tab);
             s.menu.cursor[tab] = 0;
-            shot(&s, &format!("aba-{}", name.0.trim_start_matches("menu.tab.")), HD, false);
+            let name = name.0.trim_start_matches("menu.tab.");
+            shot(&s, &format!("aba-{name}"), HD, false);
+            // (An options' tab too long for the screen: its end too.)
+            if tab == MECHANICS_TAB || tab >= FIRST_SETTINGS_TAB && tab < HOME_TAB {
+                act_on_rest(&mut s, LAST, false);
+                shot(&s, &format!("aba-{name}-fim"), HD, false);
+            }
         }
+        // The largest letters (`menu_scale = 150`), where the names are the longest.
+        let k = own_index(MENU_SCALE_KEY).unwrap();
+        s.menu.set_own(k, Some("150".to_owned()));
+        for name in ["menu.tab.nvidia", "menu.tab.textures", "menu.tab.light", "menu.tab.screen", "menu.tab.controle"] {
+            let t = TABS.iter().position(|t| t.0 == name).unwrap();
+            enter(&mut s, t);
+            s.menu.cursor[t] = 1;
+            for size in [HD, (3840, 2160)] {
+                shot(&s, &format!("letras-150-{}", name.trim_start_matches("menu.tab.")), size, false);
+            }
+        }
+        s.menu.set_own(k, None);
     }
     larp_core::i18n::set_language(Some("en"));
     let _ = std::fs::remove_file(path);

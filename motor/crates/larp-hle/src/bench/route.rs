@@ -92,7 +92,7 @@ pub struct Scene {
     pub settle_max_s: f64,
     /// Hour and minute held, if any.
     pub clock: Option<(u32, u32)>,
-    /// The weather held: its index in [`crate::mods::WEATHERS`].
+    /// The weather held: its place, as [`crate::mods::weather_place`] tells it.
     pub weather: Option<usize>,
     /// Rain intensity (0..1) asked of the title each frame, if any.
     pub rain: Option<f32>,
@@ -325,9 +325,7 @@ fn parse_scene(s: &Value, at: &str) -> Result<Scene, String> {
     let weather = match s.get("clima") {
         None | Some(Value::Null) => None,
         Some(Value::Str(w)) => Some(
-            crate::mods::WEATHERS
-                .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case(w))
+            crate::mods::weather_place(w)
                 .ok_or_else(|| format!("{at}.clima: {w} is not one of the title's weathers"))?,
         ),
         Some(_) => return Err(format!("{at}.clima: a weather's name is needed")),
@@ -604,7 +602,9 @@ mod tests {
         assert_eq!(r.world_wait_s, 45.0);
         let a = &r.scenes[0];
         assert_eq!(a.clock, Some((21, 30)));
-        assert_eq!(crate::mods::WEATHERS[a.weather.unwrap()].0, "thunderstorm");
+        assert_eq!(crate::mods::weather_name(a.weather.unwrap()), "thunderstorm");
+        let season = parse(&GOOD.replace("thunderstorm", "estacao:shower")).unwrap();
+        assert_eq!(crate::mods::weather_name(season.scenes[0].weather.unwrap()), "estacao:shower");
         assert_eq!(a.rain, Some(1.0));
         assert_eq!(a.density.vehicles, Some(1.0));
         assert_eq!(a.density.peds, None);

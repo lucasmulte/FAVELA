@@ -138,6 +138,8 @@ pub fn version() -> Option<String> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    /// The last dispatch failed: the next starts its history again (FAVELA 22/12).
+    broken: AtomicBool,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -291,7 +293,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context), broken: AtomicBool::new(false) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -364,6 +366,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     };
     let mut code = ffx::ERROR;
     let mut ran = false;
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): an upscaler's work ends a run of draws.
+    crate::prepparts::broke(title_list, crate::prepparts::Why::Layer);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
@@ -405,6 +409,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
+            // (what a failed dispatch left of the history is not the last picture's)
+            if runtime.broken.load(Relaxed) {
+                d.reset = 1;
+            }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
@@ -431,6 +439,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
+        runtime.broken.store(result != ffx::OK, Relaxed);
         if result != ffx::OK {
             once_failed("dispatching", result);
             return;

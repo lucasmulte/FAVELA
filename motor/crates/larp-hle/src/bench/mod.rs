@@ -42,7 +42,9 @@
 //! camera: the fallback), `LARP_BENCH_RESERVA=0` (no fallback when the
 //! script camera fails: the run fails), `LARP_BENCH_CAMERA_S` (how long the
 //! script camera is waited for, once a run: 20 s; then the fallback),
-//! `LARP_BENCH_LOAD_SCENE=1` (the title's load scene at each cut, unproven).
+//! `LARP_BENCH_LOAD_SCENE=1` (the title's load scene at each cut, unproven),
+//! `LARP_BENCH_ALTERNA` (one switch alternated inside each scene, both sides
+//! measured in the same opening: [`larp_gpu::alternate`]).
 //!
 //! The camera's job is watched each look ([`camera::decide`]), while
 //! settling and while measuring: a script executor that never ticks it (5
@@ -78,6 +80,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use larp_gpu::achievements::json::quote;
+use larp_gpu::alternate;
 use larp_gpu::bench as rec;
 use larp_gpu::bench_panel::{self as panel, Step as Shown};
 
@@ -220,6 +223,8 @@ struct Run {
     events: Vec<Event>,
     scenes: Vec<SceneResult>,
     frames_csv: Option<std::io::BufWriter<std::fs::File>>,
+    /// The switch alternated inside each scene, if one is (`LARP_BENCH_ALTERNA`).
+    alternates: Option<alternate::Plan>,
     frame_index: u64,
     started_unix_ms: u64,
     phase: &'static str,
@@ -285,6 +290,7 @@ impl Run {
             events: Vec::new(),
             scenes: Vec::new(),
             frames_csv: None,
+            alternates: None,
             frame_index: 0,
             started_unix_ms: unix_ms(),
             phase: "comecando",
@@ -569,11 +575,33 @@ impl Run {
             "rota",
             format!("{} rev {} ({} cena(s), {} s medidos)", route.id, route.revision, route.scenes.len(), route.total_s()),
         );
+        // One switch alternated inside each scene (engineering only: `product` takes the name away).
+        // A name or a pair not known ends the run: it would measure something else than asked.
+        if let Some(asked) = env("LARP_BENCH_ALTERNA") {
+            let seed = env("LARP_BENCH_ALTERNA_SEMENTE");
+            let plan = match seed.as_deref().map(str::parse::<u64>) {
+                Some(Err(_)) => Err("LARP_BENCH_ALTERNA_SEMENTE nao e um numero inteiro".into()),
+                Some(Ok(seed)) => alternate::parse(&asked, seed),
+                None => alternate::parse(&asked, self.started_unix_ms),
+            };
+            match plan {
+                Ok(plan) => {
+                    alternate::arm(plan);
+                    self.alternates = Some(plan);
+                    let [a, b] = plan.values.map(u8::from);
+                    self.event("alterna", format!("LARP_BENCH_ALTERNA: {} A={a} B={b}, semente {}", plan.switch, plan.seed));
+                }
+                Err(why) => {
+                    self.why = format!("LARP_BENCH_ALTERNA: {why}");
+                    return FAILED;
+                }
+            }
+        }
         self.route = Some(route.clone());
         match std::fs::File::create(self.out.join("quadros.csv")) {
             Ok(f) => {
                 let mut w = std::io::BufWriter::new(f);
-                let _ = writeln!(w, "{}", head_of_frames(&route, self.started_unix_ms));
+                let _ = writeln!(w, "{}", head_of_frames(&route, self.started_unix_ms, self.alternates));
                 self.frames_csv = Some(w);
             }
             Err(e) => {
@@ -961,7 +989,7 @@ impl Run {
                 "{} ({}): clima {:?}, relogio {:?}, chuva {:?}, densidade {:?}, radar {:?}{}{}",
                 scene.id,
                 scene.name,
-                scene.weather.map(|w| crate::mods::WEATHERS[w].0),
+                scene.weather.map(crate::mods::weather_name),
                 scene.clock,
                 scene.rain,
                 scene.density,
@@ -1163,6 +1191,9 @@ impl Run {
         self.limits.clear();
         self.crowds.clear();
         self.meters.restart();
+        if let Some(plan) = self.alternates {
+            self.event("alterna_ordem", format!("{} {}", scene.id, alternate::order(plan.seed, k as u32 + 1, scene.duration_s)));
+        }
         let begin_us = rec::begin_scene(k as u32 + 1);
         self.event("cena_inicio", format!("{} t_us={begin_us} populacao {population_before:?} relogio {clock:?} clima {weather:?}{}", scene.id, begin_reached.map_or(String::new(), |r| format!(" alcancado {}", r.to_json()))));
         let start = Instant::now();
@@ -1338,7 +1369,8 @@ impl Run {
         let Some(w) = self.frames_csv.as_mut() else { return };
         for f in frames {
             self.frame_index += 1;
-            let _ = writeln!(w, "{},{},{},R,{},{},{},{},{},{},{}", self.frame_index, k + 1, id, f.t_us, f.interval_us, f.generated, f.pipelines, f.flags, f.draws, self.try_number);
+            let _ = write!(w, "{},{},{},R,{},{},{},{},{},{},{}", self.frame_index, k + 1, id, f.t_us, f.interval_us, f.generated, f.pipelines, f.flags, f.draws, self.try_number);
+            let _ = if self.alternates.is_some() { writeln!(w, "{}", alternated_fields(&f.ab)) } else { writeln!(w) };
         }
         let _ = w.flush();
     }
@@ -1426,9 +1458,10 @@ impl Run {
         let all: Vec<&SceneResult> = self.scenes.iter().collect();
         let short = match &self.route {
             // (The scenes it has in common with the short route: their count is the short route's.)
-            Some(r) if r.id == product::LONG => {
-                let n = product::short_scenes().min(all.len());
-                let block = if n == product::short_scenes() { self.total_json(&all[..n]) } else { "null".into() };
+            Some(r) if product::short_of(&r.id).is_some() => {
+                let whole = product::short_of(&r.id).map_or(0, product::scenes_of);
+                let n = whole.min(all.len());
+                let block = if n == whole && n > 0 { self.total_json(&all[..n]) } else { "null".into() };
                 format!("\"total_2min\":{block},")
             }
             _ => String::new(),
@@ -1619,6 +1652,7 @@ impl Run {
     /// The end: the camera let go, the files written, the title ended with
     /// the route's code.
     fn finish(&mut self, code: u32) {
+        crate::mods_engine::bench_season(None);
         let state = state_of(code);
         self.set_phase("terminando");
         self.event("fim", format!("{state} (codigo {code}){}", if self.why.is_empty() { String::new() } else { format!(": {}", self.why) }));
@@ -1644,12 +1678,41 @@ impl Run {
 }
 
 /// The two lines `quadros.csv` begins with.
-fn head_of_frames(route: &Route, started_unix_ms: u64) -> String {
+/// With a switch alternated they say which, its two values, the seed and the
+/// blocks' measures, and name five columns more ([`alternated_fields`]).
+fn head_of_frames(route: &Route, started_unix_ms: u64, alternates: Option<alternate::Plan>) -> String {
+    let (said, columns) = match alternates {
+        Some(p) => (
+            format!(
+                "; alterna={}; valor_a={}; valor_b={}; semente={}; bloco_us={}; assenta_us={}",
+                p.switch,
+                u8::from(p.values[0]),
+                u8::from(p.values[1]),
+                p.seed,
+                alternate::BLOCK_US,
+                alternate::SETTLE_US
+            ),
+            ",ab_bloco,ab_lado,ab_valor,ab_assenta,ab_leituras",
+        ),
+        None => (String::new(), ""),
+    };
     format!(
-        "# favela-bench v1; rota={}; revisao={}; inicio_unix_ms={started_unix_ms}; tempos em microssegundos do relogio do gravador\n\
-         quadro,cena,cena_id,tipo,t_us,intervalo_us,gerados,pipelines_fila,flags,desenhos,tentativa",
+        "# favela-bench v1; rota={}; revisao={}; inicio_unix_ms={started_unix_ms}; tempos em microssegundos do relogio do gravador{said}\n\
+         quadro,cena,cena_id,tipo,t_us,intervalo_us,gerados,pipelines_fila,flags,desenhos,tentativa{columns}",
         route.id, route.revision
     )
+}
+
+/// The end of a frame's row while a switch is alternated: the block, the side
+/// (`A`, `B`), the switch's value, `1` in the block's first moments (not to be
+/// counted), and the reads the switch's path made.
+fn alternated_fields(m: &alternate::Mark) -> String {
+    let side = match (m.block, m.side) {
+        (0, _) => "",
+        (_, 0) => "A",
+        _ => "B",
+    };
+    format!(",{},{side},{},{},{}", m.block, u8::from(m.value), u8::from(m.settling), m.reads)
 }
 
 /// `resultado.json` written aside and put in its place, and its SHA-256 beside it; whether it was.
@@ -1729,7 +1792,10 @@ fn camera_word(state: &State) -> String {
 /// The scene's weather, held (the mods' own "weather_pick").
 fn set_weather(scene: &Scene) {
     if let Some(w) = scene.weather {
-        press_pick("weather_pick", w);
+        // (The season's kinds are not in the menu's list: said beside the press.)
+        let season = w.checked_sub(crate::mods::WEATHERS.len());
+        crate::mods_engine::bench_season(season);
+        press_pick("weather_pick", if season.is_some() { 0 } else { w });
     }
 }
 
@@ -1766,7 +1832,7 @@ fn not_reached(scene: &Scene) -> Option<String> {
         why.push(format!(
             "clima do titulo {:?}, pedido {:?} (tipo {:?})",
             crate::mods_engine::weather_forced(),
-            scene.weather.map(|w| crate::mods::WEATHERS[w].0),
+            scene.weather.map(crate::mods::weather_name),
             crate::mods_engine::weather_picked()
         ));
     }
@@ -2053,7 +2119,7 @@ mod tests {
             run.hz = Some(120);
             run.pipelines_made = Some(12);
             let mut csv = std::io::BufWriter::new(std::fs::File::create(dir.join("quadros.csv")).unwrap());
-            let _ = writeln!(csv, "{}", head_of_frames(&route, run.started_unix_ms));
+            let _ = writeln!(csv, "{}", head_of_frames(&route, run.started_unix_ms, None));
             run.frames_csv = Some(csv);
             let mut scenes = std::mem::take(&mut run.scenes);
             let mut at = 1_000_000u64;
@@ -2145,6 +2211,23 @@ mod tests {
         assert_eq!(version_of("favela-x\ncommit=nao"), ("favela-x".into(), None));
         assert_eq!(version_of(""), (String::new(), None));
         assert_eq!((figure(None, 1), figure(Some(f64::NAN), 1), figure(Some(41.25), 1)), ("null".into(), "null".into(), "41.2".into()));
+    }
+
+    #[test]
+    fn the_frames_file_names_the_side_only_while_a_switch_is_alternated() {
+        let route = route::parse(product::embedded(product::LONG).unwrap()).unwrap();
+        let plain = head_of_frames(&route, 9, None);
+        assert!(plain.ends_with(",desenhos,tentativa") && !plain.contains("alterna"));
+        let plan = alternate::parse("LARP_BUILD_READS_DIRECT", 42).unwrap();
+        let with = head_of_frames(&route, 9, Some(plan));
+        assert!(with.contains("; alterna=LARP_BUILD_READS_DIRECT; valor_a=0; valor_b=1; semente=42; bloco_us=2500000; assenta_us=500000\n"), "{with}");
+        assert_eq!(with.lines().count(), 2);
+        // (The columns before stay where they were, for the readers there are.)
+        assert!(with.lines().nth(1).unwrap().starts_with(plain.lines().nth(1).unwrap()));
+        let row = alternated_fields(&alternate::Mark { block: 3, side: 1, value: true, settling: false, reads: 5120 });
+        assert_eq!(row, ",3,B,1,0,5120");
+        assert_eq!(row.matches(',').count(), with.lines().nth(1).unwrap().matches(',').count() - plain.lines().nth(1).unwrap().matches(',').count());
+        assert_eq!(alternated_fields(&alternate::Mark::default()), ",0,,0,0,0");
     }
 
     #[test]

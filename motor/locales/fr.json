@@ -357,8 +357,6 @@
     "setting.taa.label": "Anticrénelage TAA",
     "setting.tessellation.about": "Niveau de tessellation.",
     "setting.tessellation.label": "Tessellation",
-    "setting.tex_lod_scale_all.about": "Échelle de distance des détails pour toutes les textures.",
-    "setting.tex_lod_scale_all.label": "Dist. textures, toutes",
     "setting.tex_lod_scale_buildings.about": "Échelle de distance des textures des bâtiments.",
     "setting.tex_lod_scale_buildings.label": "Dist. textures, bât.",
     "setting.tex_lod_scale_global.about": "Échelle de distance des détails pour toutes les textures.",

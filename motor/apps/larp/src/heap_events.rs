@@ -18,7 +18,7 @@ use larp_hle::heapfeed::{self, Event};
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
 /// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static ORIGINALS: [AtomicUsize; 19] = [const { AtomicUsize::new(0) }; 19];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -38,6 +38,7 @@ const VIEW_FINISH: usize = 15;
 const MATERIAL_COPY_PARAM: usize = 16;
 #[cfg(feature = "diagnostics")]
 const HIT_RECORD: usize = 17;
+const ITEM_RECORDED: usize = 18;
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -172,10 +173,60 @@ impl Marks {
     }
 }
 
+/// `LARP_SKIP_TITLE_CLWB=1`, or `auto` ([`clwb_auto`]); unset, on an AMD
+/// processor that has the instruction ([`clwb_by_itself`], 22/12, UNTESTED
+/// there). Read once. While the heap is
+/// fed, `xmem_cache_writeback_range` is not run after its range is heard
+/// ([`written_back`]). Ported from skuza-oss/vodka 0.9.0 (34f5be7;
+/// GPL-3.0-or-later), where it is on.
+fn skip_title_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("LARP_SKIP_TITLE_CLWB").unwrap_or_default();
+        clwb_auto(&value, has_clwb).unwrap_or_else(|| {
+            larp_core::switch::asked_by_pc("LARP_SKIP_TITLE_CLWB")
+                .unwrap_or_else(|| clwb_by_itself(larp_core::processor::this(), has_clwb))
+        })
+    })
+}
+
+/// Unasked: on AMD's processors that have the instruction. On Intel's it
+/// waits for a measure, for the PC this project is measured on is one.
+fn clwb_by_itself(processor: Option<&larp_core::processor::Processor>, has_clwb: impl FnOnce() -> bool) -> bool {
+    processor.is_some_and(|p| p.brand == larp_core::processor::Brand::Amd) && has_clwb()
+}
+
+/// `auto`: only on a processor that has the instruction (AMD's from Zen 2,
+/// and Intel's that have it); none for any other value. Where there is no
+/// such instruction the loader already put a jump in its place at its first
+/// fault (`larp_loader`'s `console_insn`), so there is next to nothing to
+/// save.
+fn clwb_auto(value: &str, has_clwb: impl FnOnce() -> bool) -> Option<bool> {
+    value.trim().eq_ignore_ascii_case("auto").then(has_clwb)
+}
+
+/// CPUID leaf 7, `ebx` bit 24.
+fn has_clwb() -> bool {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 24) != 0
+}
+
+/// What `xmem_cache_writeback_range(address, len)` returns: its first
+/// instruction is `lea rax, [rdx + rcx - 1]` and nothing after it writes
+/// `rax`, so the address of the range's last byte, wrapping as the `lea`
+/// does.
+const fn writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless [`skip_title_clwb`]: all it does is
+/// `clwb` each cache line of the range, which on the console hands lines the
+/// CPU wrote to the GPU. Here the range is ordinary memory whose bytes the
+/// feed was just told of, and the instruction changes nothing a later read
+/// returns.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -193,6 +244,11 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             if base != 0 && base == address {
                 MARKS.job_wrote(i, base, address + len);
             }
+        }
+        // (The feed asked again: an announcement that found it cannot be fed
+        // turns it off for good, and from then on the function runs.)
+        if skip_title_clwb() && heapfeed::on() {
+            return writeback_result(address, len);
         }
     }
     original(address, len)
@@ -316,6 +372,15 @@ fn print_seen() {
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
     );
+    if item_end() {
+        tracing::info!(
+            target: "larp_gpu::host",
+            pages = ITEM_END[0].load(Ordering::Relaxed),
+            bytes = ITEM_END[1].load(Ordering::Relaxed),
+            flips = FLIPS.load(Ordering::Relaxed),
+            "heap events: pages that went up at the end of their item, since the start (LARP_FEED_ITEM_END)"
+        );
+    }
 }
 
 /// Each page on the freed chains of a batch's entries, the pages the title
@@ -455,26 +520,73 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     }
 }
 
+/// The end of what of the page at `memory` has not gone up in this lifetime
+/// of it: the page's own without a mark, else the mark, which moves to
+/// `after`.
+fn take_mark(mark: &AtomicUsize, memory: usize, page: usize, after: usize) -> usize {
+    let end = memory + page;
+    match mark.swap(after, Ordering::AcqRel) {
+        0 => end,
+        m if (memory..=end).contains(&m) => m,
+        _ => {
+            seen(STALE_MARK, 1);
+            end
+        }
+    }
+}
+
+/// `LARP_FEED_ITEM_END=1` (off unless asked for, read once): the pages a
+/// parallel item's batch releases go up when the item has been recorded, on
+/// its recording thread ([`item_recorded`]), instead of at the batch's
+/// enqueue, on the render thread.
+fn item_end() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FEED_ITEM_END"))
+}
+
+/// The pages told at the end of an item and their bytes, since the start.
+static ITEM_END: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// In place of `sub_144DEB5A0(record)`, with [`item_end`]: the freed pages of
+/// the item's batch are final. Each goes up from here and its mark moves to
+/// the page's start, so that its release at the enqueue finds nothing left of
+/// it; one outside the pool has no mark and is left to the release. Then the
+/// function, which says the item is done: what the render thread does with
+/// the batch comes after it.
+extern "system" fn item_recorded(record: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize) -> u64 = unsafe { original(ITEM_RECORDED) };
+    if heapfeed::on()
+        && let Some((t, image)) = TABLE.get()
+    {
+        let tell = |pool: Option<&Pool>, memory: usize, page: usize| {
+            let Some(mark) = pool.and_then(|p| p.mark(memory)) else { return };
+            let top = take_mark(mark, memory, page, memory);
+            if top > memory {
+                heapfeed::written(memory, top - memory, Event::TransientRelease);
+                ITEM_END[0].fetch_add(1, Ordering::Relaxed);
+                ITEM_END[1].fetch_add((top - memory) as u64, Ordering::Relaxed);
+            }
+        };
+        // SAFETY: the execution record the title passed, alive for this call;
+        // its batch is the closed context's (0: none), which nothing but this
+        // thread has until the function has run.
+        unsafe { walk_freed(t, *image, load(record + t.item_batch_at), tell) };
+    }
+    original(record)
+}
+
 /// One released page at `memory`, `page` bytes.
 fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
     if memory == 0 {
         seen(OUTSIDE, 1);
         return;
     }
-    let end = memory + page;
-    let mark = match pool.and_then(|p| p.mark(memory)) {
-        Some(mark) => mark.swap(0, Ordering::AcqRel),
+    let top = match pool.and_then(|p| p.mark(memory)) {
+        Some(mark) => take_mark(mark, memory, page, 0),
         None => {
             seen(OUTSIDE, 1);
-            0
-        }
-    };
-    let top = match mark {
-        0 => end,
-        m if (memory..=end).contains(&m) => m,
-        _ => {
-            seen(STALE_MARK, 1);
-            end
+            memory + page
         }
     };
     if top > memory {
@@ -1568,6 +1680,101 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    // LARP_FEED_ITEM_END: nothing rests on it, the enqueues tell what it does not.
+    if item_end() {
+        let f = &e.item_recorded;
+        // SAFETY: as above.
+        match unsafe {
+            larp_loader::detour(base + f.rva, f.entry, f.rip_relative, item_recorded as *const () as usize, &ORIGINALS[ITEM_RECORDED])
+        } {
+            Ok(()) => tracing::info!(
+                target: "larp_gpu::host",
+                "hook: an item's released pages go up when it has been recorded, on its thread (LARP_FEED_ITEM_END)"
+            ),
+            Err(e) => tracing::warn!("hook: the end of a recorded item at title+{:#x} not placed: {e} (LARP_FEED_ITEM_END)", f.rva),
+        }
+    }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    if skip_title_clwb() {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "hook: xmem_cache_writeback_range: LARP_SKIP_TITLE_CLWB: its clwb loop is not run while the heap is fed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::{AtomicUsize, Ordering, take_mark};
+
+    const PAGE: usize = 0x1_0000;
+    const AT: usize = 0x2_4000_0000;
+
+    /// Told at the end of its item, a page's release finds nothing left of it
+    /// and forgets the mark: the next lifetime goes up whole again.
+    #[test]
+    fn a_page_told_at_the_end_of_its_item_goes_up_once_a_lifetime() {
+        let mark = AtomicUsize::new(0);
+        for _ in 0..2 {
+            assert_eq!(take_mark(&mark, AT, PAGE, AT), AT + PAGE);
+            assert_eq!(take_mark(&mark, AT, PAGE, 0), AT);
+            assert_eq!(mark.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// The bytes above a kick's cursor went up at the kick.
+    #[test]
+    fn a_kicked_page_goes_up_below_its_mark_on_either_way() {
+        for after in [AT, 0] {
+            let mark = AtomicUsize::new(AT + 0x800);
+            assert_eq!(take_mark(&mark, AT, PAGE, after), AT + 0x800);
+            assert_eq!(mark.load(Ordering::Relaxed), after);
+        }
+    }
+
+    /// Without the switch, and for a page whose item said nothing, the
+    /// release tells it whole; so it does with a mark of another page.
+    #[test]
+    fn a_release_alone_tells_the_page_whole() {
+        for before in [0, AT - 1, AT + PAGE + 1] {
+            assert_eq!(take_mark(&AtomicUsize::new(before), AT, PAGE, 0), AT + PAGE, "{before:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod writeback_tests {
+    use super::{clwb_auto, clwb_by_itself, writeback_result};
+
+    #[test]
+    fn unasked_only_amds_that_have_it() {
+        use larp_core::processor::simulated;
+        assert!(clwb_by_itself(Some(&simulated::ryzen_7600()), || true));
+        assert!(!clwb_by_itself(Some(&simulated::ryzen_7600()), || false));
+        assert!(!clwb_by_itself(Some(&simulated::owner()), || true));
+        assert!(!clwb_by_itself(None, || true));
+    }
+
+    #[test]
+    fn auto_follows_the_processor_and_other_words_are_the_switchs() {
+        assert_eq!(clwb_auto(" Auto ", || true), Some(true));
+        assert_eq!(clwb_auto("auto", || false), Some(false));
+        for word in ["", "0", "1", "on"] {
+            assert_eq!(clwb_auto(word, || true), None);
+        }
+    }
+
+    /// VODKA's test (34f5be7): `lea rax, [rdx + rcx - 1]` with rcx the
+    /// address and rdx the length.
+    #[test]
+    fn a_skipped_writeback_returns_what_the_titles_lea_leaves_in_rax() {
+        assert_eq!(writeback_result(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(writeback_result(0x2_4000_003f, 2), 0x2_4000_0040);
+        assert_eq!(writeback_result(0x2_4000_0000, 0x0AE0_0000), 0x2_4ADF_FFFF);
+        // No length: the byte before the address, never a panic on a title's thread.
+        assert_eq!(writeback_result(0x2_4000_0040, 0), 0x2_4000_003f);
+        assert_eq!(writeback_result(0, 0), u64::MAX);
+        assert_eq!(writeback_result(usize::MAX, 2), 0);
+    }
 }

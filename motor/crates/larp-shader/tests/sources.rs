@@ -85,12 +85,16 @@ const SCOPED: &[&str] = &[
 ];
 /// In `aux_sources`: no translation runs them.
 const AUX: &[&str] = &[
+    "emit/bitcode/jam/jam_tests.rs",
+    "emit/bitcode/listing.rs",
+    "emit/bitcode/meetings/fuzz.rs",
     "emit/bitcode/opt/opt_tests.rs",
     "emit/buffer_tests.rs",
     "emit/defrag_tests.rs",
     "emit/visibility_tests.rs",
     "emit/float_forms_tests.rs",
     "emit/fp16_forms_tests.rs",
+    "emit/guarda_bench.rs",
     "emit/lote_tests.rs",
     "emit/opt_validate.rs",
     "resource/movrel_tests.rs",

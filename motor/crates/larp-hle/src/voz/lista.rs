@@ -5,7 +5,7 @@
 //!
 //! ```json
 //! {"formato":1,"tipo":"voz-ia-falas","idioma":"pt-BR","jogo":"<the title's hash, 16 digits>"}
-//! {"id":"..","rotulo":"..","texto":"..","personagem":"","duracao_original_ms":2100}
+//! {"id":"..","rotulo":"..","texto":"..","personagem":"voz_1a2b3c4d","duracao_original_ms":2100}
 //! ```
 //!
 //! The text of the subtitles and nothing else: no sound. The file stays on
@@ -59,7 +59,8 @@ fn escreve(pasta: &Path, motor: &str, recebe: &Receiver<Pedido>) {
 /// Whether the launcher would take the line at all.
 fn serve(p: &Pedido) -> bool {
     let nome = |n: &str| (1..=MAIOR_NOME).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    nome(&p.id) && nome(&p.rotulo) && p.texto.encode_utf16().count() <= MAIOR_TEXTO && p.texto.chars().any(char::is_alphanumeric)
+    // (The character is ours, `voz_` and a hash, or empty.)
+    nome(&p.id) && nome(&p.rotulo) && (p.personagem.is_empty() || nome(&p.personagem)) && p.texto.encode_utf16().count() <= MAIOR_TEXTO && p.texto.chars().any(char::is_alphanumeric)
 }
 
 pub struct Arquivo {

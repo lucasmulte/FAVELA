@@ -119,7 +119,7 @@ mod fp16_forms_tests;
 #[cfg(test)]
 mod lote_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for, shadow_pairs};
+pub use by_hash::{code_key, cube_arrays, makeup, road_gradients, water_fallback, rules_for, shadow_pairs};
 //~ ray tracing
 pub use by_hash::{classifier_uint, compare_reduction, shadow_loops_open, shadow_wavewide};
 //~ end
@@ -133,6 +133,9 @@ mod made;
 /// Programs lowered under the opt-in passes, validated by `dxil.dll` (CPU only).
 #[cfg(all(test, windows))]
 mod opt_validate;
+/// What the zero guard of `v_mul_legacy_f32` costs on the card, form by form (FAVELA s27-shader, 22/12).
+#[cfg(all(test, windows))]
+mod guarda_bench;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -149,18 +152,20 @@ pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views, heap_first_lane, heap_nonuniform_programs, host_amd, host_intel,
     host_native_fp16, host_uses_wave32, mesh_counts_exact, mesh_counts_key, set_host_amd, set_host_intel,
+    mesh_counts_fold, mesh_counts_lean, MESH_COUNTS_FOLDED, MESH_COUNTS_FOLD_BACK,
     set_host_max_wave, set_host_native_fp16,
-    list_word_root, promote_table_cbv, set_host_rdna2, user_zero, wave32_relax, with_list_word_limit,
+    list_word_root, promote_room_exact, promote_table_cbv, promote_table_srv, promoted_srv_fill, set_host_rdna2, user_zero, wave32_relax, with_list_word_limit,
     with_promotion_limit,
     lote, lote_counts, lote_switches, with_lote_switches, LOTE_COUNTS,
 };
 //~ ray tracing
 pub use lower::rq_branch;
+pub use lower::{mesh_fold_held, set_host_min_wave};
 //~ end
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_CBV_BASE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, SHIFT_IN_WORD, SHIFT_IN_WORD_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_LIST_WORD, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_CBV_BASE, PROMOTED_SRV, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    LIST_BLOCK_MOST, SLOT_LIST_BLOCK, SLOT_STRIDES_COUNT, SLOT_TABLES, SHIFT_IN_WORD, SHIFT_IN_WORD_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_LIST_WORD, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -1148,6 +1153,172 @@ pub fn fold_cache_for(hash: u64) -> bool {
     *all || (hash != 0 && list.binary_search(&hash).is_ok())
 }
 
+/// FAVELA (22/12, s27-malha): the mesh programs left out of the fold to one wave of 32
+/// (`Shader::try_fold_mesh_wave32`; `LARP_MESH_FOLD_SKIP`, the words of
+/// [`fold_cache_programs`], empty by default): `(every mesh, the listed hashes)`. A folded
+/// group is one wave that goes round its body up to 4 times; left alone it is up to 4 waves
+/// side by side, with the same outputs. For measuring one against the other on this card.
+pub fn mesh_fold_skip() -> &'static (bool, Vec<u64>) {
+    #[cfg(test)]
+    if let Some(list) = TEST_MESH_FOLD_SKIP.with(std::cell::Cell::get) {
+        return list;
+    }
+    static LIST: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_fold_cache_programs(std::env::var("LARP_MESH_FOLD_SKIP").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`mesh_fold_skip`] for the tests of this thread.
+    pub(crate) static TEST_MESH_FOLD_SKIP: std::cell::Cell<Option<&'static (bool, Vec<u64>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether mesh `hash` is left out of the fold. 0 (no program entered) only with `todos`.
+pub fn mesh_fold_skip_for(hash: u64) -> bool {
+    let (all, list) = mesh_fold_skip();
+    *all || (hash != 0 && list.binary_search(&hash).is_ok())
+}
+
+/// FAVELA (22/12, s28-jam): the folded mesh programs whose passes run two at a time, side by side
+/// in each thread ([`bitcode::jam`]; `LARP_MESH_FOLD_JAM`, the words of [`fold_cache_programs`]
+/// and `1` for every one, empty by default): `(every mesh, the listed hashes)`. The same
+/// outputs; a pass then waits for its memory reads together with its neighbour. With `x4` among
+/// the words, four at a time ([`mesh_fold_jam_four`]).
+pub fn mesh_fold_jam() -> &'static (bool, Vec<u64>) {
+    #[cfg(test)]
+    if let Some(list) = TEST_MESH_FOLD_JAM.with(std::cell::Cell::get) {
+        return list;
+    }
+    static LIST: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_mesh_fold_jam(std::env::var("LARP_MESH_FOLD_JAM").ok().as_deref()))
+}
+
+fn parse_mesh_fold_jam(value: Option<&str>) -> (bool, Vec<u64>) {
+    match value.map(str::trim) {
+        Some("1") => (true, Vec::new()),
+        Some("0") => (false, Vec::new()),
+        other => parse_fold_cache_programs(other),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`mesh_fold_jam`] for the tests of this thread.
+    pub(crate) static TEST_MESH_FOLD_JAM: std::cell::Cell<Option<&'static (bool, Vec<u64>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the programs of [`mesh_fold_jam`] run all four passes of 128 lanes at once (`x4` in
+/// `LARP_MESH_FOLD_JAM`).
+pub fn mesh_fold_jam_four() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_FOLD_JAM_FOUR.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_mesh_fold_jam_four(std::env::var("LARP_MESH_FOLD_JAM").ok().as_deref()))
+}
+
+fn parse_mesh_fold_jam_four(value: Option<&str>) -> bool {
+    value.unwrap_or("").split([',', ';', ' ', '\t']).any(|w| w.trim().eq_ignore_ascii_case("x4"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`mesh_fold_jam_four`] for the tests of this thread.
+    pub(crate) static TEST_MESH_FOLD_JAM_FOUR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the mesh program `hash` runs its passes two at a time. 0 (no program entered) only
+/// with every one asked for.
+pub fn mesh_fold_jam_for(hash: u64) -> bool {
+    let (all, list) = mesh_fold_jam();
+    *all || (hash != 0 && list.binary_search(&hash).is_ok())
+}
+
+/// What [`mesh_fold_jam`] did in the translations made since the process started.
+#[derive(Debug, Clone, Default)]
+pub struct MeshFoldJams {
+    /// The programs whose passes run two at a time, and those of them that run four.
+    pub programs: u64,
+    pub four: u64,
+    /// Their memory reads done once for both lanes, and once for each.
+    pub once: u64,
+    pub each: u64,
+    /// The first-lane loops that now run once.
+    pub loops_once: u64,
+    /// The programs asked for that could not be written so, by why.
+    pub refused: std::collections::BTreeMap<&'static str, u64>,
+}
+
+static MESH_FOLD_JAMS: std::sync::Mutex<Option<MeshFoldJams>> = std::sync::Mutex::new(None);
+
+/// See [`MeshFoldJams`].
+pub fn mesh_fold_jams() -> MeshFoldJams {
+    MESH_FOLD_JAMS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn note_mesh_fold_jam(again: bool, done: &Result<bitcode::jam::Jammed, &'static str>) {
+    let mut all = MESH_FOLD_JAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    match done {
+        // (the reads of the first time: the second's are made of them)
+        Ok(_) if again => all.four += 1,
+        Ok(done) => {
+            all.programs += 1;
+            all.once += u64::from(done.once);
+            all.each += u64::from(done.each);
+            all.loops_once += u64::from(done.loops_once);
+        }
+        Err(why) => *all.refused.entry(why).or_default() += 1,
+    }
+}
+
+#[cfg(test)]
+mod mesh_fold_jam_tests {
+    use super::*;
+
+    #[test]
+    fn empty_by_default_one_for_every_mesh_and_by_hash() {
+        assert_eq!(parse_mesh_fold_jam(None), (false, vec![]));
+        assert_eq!(parse_mesh_fold_jam(Some("0")), (false, vec![]));
+        assert_eq!(parse_mesh_fold_jam(Some(" 1 ")), (true, vec![]));
+        assert_eq!(parse_mesh_fold_jam(Some("todos")), (true, vec![]));
+        assert_eq!(parse_mesh_fold_jam(Some("x4,todos")), (true, vec![]));
+        assert_eq!(parse_mesh_fold_jam(Some("fd08d25a8c755b78, x4")), (false, vec![0xfd08_d25a_8c75_5b78]));
+        assert!(parse_mesh_fold_jam_four(Some("x4,todos")) && parse_mesh_fold_jam_four(Some("fd08d25a8c755b78, x4")));
+        assert!(!parse_mesh_fold_jam_four(Some("todos")) && !parse_mesh_fold_jam_four(None));
+        assert_eq!(parse_mesh_fold_jam(Some("fd08d25a8c755b78")), (false, vec![0xfd08_d25a_8c75_5b78]));
+        static NONE: (bool, Vec<u64>) = (false, Vec::new());
+        TEST_MESH_FOLD_JAM.set(Some(&NONE));
+        assert!(!mesh_fold_jam_for(0xfd08_d25a_8c75_5b78) && !mesh_fold_jam_for(0));
+        let one = Box::leak(Box::new((false, vec![0xfd08_d25a_8c75_5b78])));
+        TEST_MESH_FOLD_JAM.set(Some(one));
+        assert!(mesh_fold_jam_for(0xfd08_d25a_8c75_5b78) && !mesh_fold_jam_for(0) && !mesh_fold_jam_for(1));
+        TEST_MESH_FOLD_JAM.set(None);
+        assert!(crate::SWITCHES.contains(&"LARP_MESH_FOLD_JAM"), "the shader cache keys it");
+    }
+}
+
+#[cfg(test)]
+mod mesh_fold_skip_tests {
+    use super::*;
+
+    #[test]
+    fn empty_by_default_and_by_hash() {
+        static NONE: (bool, Vec<u64>) = (false, Vec::new());
+        static ALL: (bool, Vec<u64>) = (true, Vec::new());
+        TEST_MESH_FOLD_SKIP.set(Some(&NONE));
+        assert!(!mesh_fold_skip_for(0xfd08_d25a_8c75_5b78) && !mesh_fold_skip_for(0));
+        TEST_MESH_FOLD_SKIP.set(Some(&ALL));
+        assert!(mesh_fold_skip_for(0xfd08_d25a_8c75_5b78) && mesh_fold_skip_for(0));
+        let one = Box::leak(Box::new((false, vec![0xfd08_d25a_8c75_5b78])));
+        TEST_MESH_FOLD_SKIP.set(Some(one));
+        assert!(mesh_fold_skip_for(0xfd08_d25a_8c75_5b78) && !mesh_fold_skip_for(0) && !mesh_fold_skip_for(1));
+        TEST_MESH_FOLD_SKIP.set(None);
+        assert!(crate::SWITCHES.contains(&"LARP_MESH_FOLD_SKIP"), "the shader cache keys it");
+    }
+}
+
 /// Folded programs the uniform cache changed, and the words of shared memory it made, since
 /// the process started (the proof line).
 pub static FOLD_CACHE_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1278,8 +1449,16 @@ pub struct HostShader {
     /// view's bytes at that register for every draw. Each register is
     /// also in [`Self::root_cbvs`]. After skuza-oss/vodka v0.7.2
     /// (60e4ffd2, Whiskey promoted bindings, GPL-3.0); only the static
-    /// constant views are promoted here.
+    /// constant views are promoted here, and with `LARP_PROMOTE_TABLE_SRV_CB`
+    /// the buffer views read only by scalar loads at fixed offsets, whose
+    /// dword carries [`PROMOTED_SRV`].
     pub promoted_cbvs: Vec<(u8, u8, u32)>,
+    /// The table entries (root parameter, entry) whose list word the program
+    /// reads from a block of constants (`LARP_LIST_BLOCK`, off by default):
+    /// dword `k` of `b<SLOT_LIST_BLOCK>` in [`ROOT_CBV_SPACE`] is the word of
+    /// entry `k` here. The host writes the block at each bind. The register
+    /// is also in [`Self::root_cbvs`]; empty: no block.
+    pub list_block: Vec<(u8, u32)>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -1354,6 +1533,176 @@ pub struct UserData {
     pub root: RootType,
     /// Dword within the parameter.
     pub dword: u32,
+}
+
+/// FAVELA s27-shader (22/12): the programs a switch names: none, every one, or a list of
+/// hashes (sorted). See [`parse_programs`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum Programs {
+    None,
+    All,
+    These(Vec<u64>),
+}
+
+impl std::fmt::Debug for Programs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Programs::None => f.write_str("none"),
+            Programs::All => f.write_str("all"),
+            Programs::These(list) => f.write_str(&list.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")),
+        }
+    }
+}
+
+impl Programs {
+    /// Whether the program `hash` is named; 0 (no program entered) only by `All`.
+    pub fn has(&self, hash: u64) -> bool {
+        match self {
+            Programs::None => false,
+            Programs::All => true,
+            Programs::These(list) => hash != 0 && list.binary_search(&hash).is_ok(),
+        }
+    }
+}
+
+/// A switch's program list: hashes (16 hex digits) separated by commas, semicolons or spaces;
+/// `padrao` stands for `usual`, `todos` for every program. Empty, `0`, `off` or `nenhum`: none.
+/// Unreadable entries are left out.
+fn parse_programs(value: Option<&str>, usual: &[u64]) -> Programs {
+    let mut out = Vec::new();
+    for item in value.unwrap_or("").split([',', ';', ' ', '\t']).filter(|s| !s.is_empty()) {
+        if ["todos", "all"].iter().any(|w| item.eq_ignore_ascii_case(w)) {
+            return Programs::All;
+        }
+        if ["0", "off", "nenhum", "none"].iter().any(|w| item.eq_ignore_ascii_case(w)) {
+            continue;
+        }
+        if ["1", "on", "padrao"].iter().any(|w| item.eq_ignore_ascii_case(w)) {
+            out.extend_from_slice(usual);
+        } else {
+            // (a whole hash only: a shortened one would name no program and say nothing)
+            let digits = item.trim_start_matches('#').trim_start_matches("0x");
+            if let (16, Ok(h)) = (digits.len(), u64::from_str_radix(digits, 16)) {
+                out.push(h);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.is_empty() { Programs::None } else { Programs::These(out) }
+}
+
+/// What `LARP_LDS_JOIN=padrao` names: the programs whose meetings are most of what they wait
+/// for (static counts of 22/12, by a mirror of the rule): CS_WriteRTClassificationResults (422
+/// barriers to 20), CS_CalcRTClassificationListCounts (424 to 21),
+/// CS_ComputeLuminanceBilateralGrid (18 to 2). Waits passed fall far less (about 14, 14 and 11 %):
+/// the ones left stand in the loops.
+pub const LDS_JOIN_USUAL: &[u64] = &[0x4e9b_58cc_637d_9272, 0x6735_3810_417f_6c19, 0xfd46_5200_3220_8bed];
+
+/// `LARP_LDS_JOIN` (FAVELA s27-shader, 22/12; off unless set): in the programs named, a group
+/// barrier the lowering made for the host waves of a split console wave to meet at is left out
+/// where nothing on one side of it can disturb anything on the other
+/// (`bitcode::meetings`). In the key of the programs it names ([`rules_for`]) and of no other.
+pub fn lds_join() -> &'static Programs {
+    static LIST: std::sync::OnceLock<Programs> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_programs(std::env::var("LARP_LDS_JOIN").ok().as_deref(), LDS_JOIN_USUAL))
+}
+
+#[cfg(test)]
+mod program_list_tests {
+    use super::{LDS_JOIN_USUAL, Programs, parse_programs};
+
+    #[test]
+    fn lists_name_whole_hashes_only() {
+        for none in [None, Some(""), Some("0"), Some("off"), Some("4e9b58cc"), Some("lixo")] {
+            assert_eq!(parse_programs(none, LDS_JOIN_USUAL), Programs::None);
+        }
+        assert_eq!(parse_programs(Some("todos"), &[]), Programs::All);
+        let these = parse_programs(Some("#67353810417f6c19, 0x4e9b58cc637d9272"), &[]);
+        assert_eq!(format!("{these:?}"), "4e9b58cc637d9272,67353810417f6c19");
+        assert!(these.has(0x4e9b_58cc_637d_9272) && !these.has(0) && !these.has(1));
+        assert!(parse_programs(Some("padrao"), LDS_JOIN_USUAL).has(0xfd46_5200_3220_8bed));
+    }
+}
+
+/// [`lds_join`] for the program `hash`.
+pub fn lds_join_for(hash: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_JOIN.with(std::cell::Cell::get) {
+        return on;
+    }
+    lds_join().has(hash)
+}
+
+/// `LARP_PAIRS_OVER_SPLIT` (FAVELA s27-shader, 22/12; off unless set): a console wave64 compute
+/// program named, whose exact form for a host of 32-lane waves waits at more group barriers
+/// than the title's, runs as lane pairs instead ([`lane_pairs`]: exact, no barrier of its own)
+/// where it pairs. In the key of the programs it names ([`rules_for`]) and of no other.
+pub fn pairs_over_split() -> &'static Programs {
+    static LIST: std::sync::OnceLock<Programs> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_programs(std::env::var("LARP_PAIRS_OVER_SPLIT").ok().as_deref(), PAIRS_OVER_SPLIT_USUAL))
+}
+
+/// What `LARP_PAIRS_OVER_SPLIT=padrao` names.
+pub const PAIRS_OVER_SPLIT_USUAL: &[u64] = &[];
+
+/// [`pairs_over_split`] for the program `hash`.
+pub fn pairs_over_split_for(hash: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIRS_OVER_SPLIT.with(std::cell::Cell::get) {
+        return on;
+    }
+    pairs_over_split().has(hash)
+}
+
+thread_local! {
+    /// The group barriers that wait in the last module finished on this thread.
+    static WAITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// [`lds_join_for`] and [`pairs_over_split_for`] for the tests of this thread.
+    #[cfg(test)]
+    static TEST_LDS_JOIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static TEST_PAIRS_OVER_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn note_waits(n: u32) {
+    WAITS.set(n);
+}
+
+pub(crate) fn waits() -> u32 {
+    WAITS.get()
+}
+
+/// The form the last translation on this thread took, for the offline tools.
+pub fn form_taken() -> &'static str {
+    FORM.get().0
+}
+
+// FAVELA s27-shader (22/12): diagnosis only
+thread_local! {
+    /// While [`with_listing`] runs: the listing of the last module finished on this thread.
+    static LISTING: std::cell::RefCell<Option<Option<(String, std::collections::BTreeMap<String, usize>, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `f`, and the text listing, instruction counts by kind and block count of the last module
+/// it finished on this thread (`bitcode::listing`): for reading what the translator emits.
+/// Nothing in the translation changes.
+pub fn with_listing<R>(f: impl FnOnce() -> R) -> (R, Option<(String, std::collections::BTreeMap<String, usize>, usize)>) {
+    LISTING.with(|l| *l.borrow_mut() = Some(None));
+    let r = f();
+    let got = LISTING.with(|l| l.borrow_mut().take()).flatten();
+    (r, got)
+}
+
+/// Called as a module is finished: kept if [`with_listing`] asked for it.
+pub(crate) fn listing_capture(m: &bitcode::Module) {
+    LISTING.with(|l| {
+        if let Some(slot) = l.borrow_mut().as_mut() {
+            let (counts, blocks) = m.counts();
+            *slot = Some((m.listing(), counts, blocks));
+        }
+    });
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -1450,7 +1799,16 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let b = s.entry;
     let h = s.user_data_handle();
     s.user_data = 1;
-    let row = s.m.i32(0);
+    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }];
+    let mut row = s.m.i32(0);
+    if lower::user_zero_wanted(HwStage::Ps) {
+        // The mask at a row the driver does not know (`USER_ZERO`): the zero is dword 1.
+        let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+        let zero = s.m.extract(b, r, 1);
+        row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+        s.user_data = 2;
+        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(shader::USER_ZERO), dword: 0 });
+    }
     let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
@@ -1458,7 +1816,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -1470,6 +1828,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         promoted_cbvs: Vec::new(),
+        list_block: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1513,6 +1872,11 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuadsHost {
     Amd,
+//~ ray tracing
+    /// AMD past RDNA 2 (RX 7000 and 9000), or one not told apart: [`LATER_NO_LIVE_QUADS`] too.
+    AmdLater,
+//~ was
+//~ end
     Intel,
     /// NVIDIA, or any other card: nothing by default.
     Other,
@@ -1533,7 +1897,17 @@ impl QuadsHost {
     fn now() -> QuadsHost {
         if lower::host_amd() {
             // Under Wine an AMD card takes nothing by default (`set_no_live_quads_wine`).
-            if QUADS_WINE.load(std::sync::atomic::Ordering::Relaxed) { QuadsHost::Other } else { QuadsHost::Amd }
+//~ ray tracing
+            if QUADS_WINE.load(std::sync::atomic::Ordering::Relaxed) {
+                QuadsHost::Other
+            } else if lower::host_rdna2() {
+                QuadsHost::Amd
+            } else {
+                QuadsHost::AmdLater
+            }
+//~ was
+//            if QUADS_WINE.load(std::sync::atomic::Ordering::Relaxed) { QuadsHost::Other } else { QuadsHost::Amd }
+//~ end
         } else if lower::host_intel() {
             QuadsHost::Intel
         } else {
@@ -1555,6 +1929,14 @@ const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
 ];
+//~ ray tracing
+
+/// The pixel program taken besides [`DEFAULT_NO_LIVE_QUADS`] on an AMD host past RDNA 2: a
+/// glass's. FAVELA (22/12), after skuza-oss/vodka 0.9.0 (`crates/larp-gpu/src/vendor.rs`
+/// `kill_exclusions`, its #1928 and VGLALALA's vodka-rdna #87), GPL-3.0-or-later. UNTESTED here.
+const LATER_NO_LIVE_QUADS: u64 = 0xc5d4_ff74_b695_d1f2;
+//~ was
+//~ end
 
 /// What `LARP_NO_LIVE_QUADS` says of the pixel programs whose killed lanes go on with their quad
 /// ([`structure::live_quad_sources`]): which of them are translated with those lanes leaving at
@@ -1617,6 +1999,10 @@ impl NoLiveQuads {
         match self {
             NoLiveQuads::ByHost => match host {
                 QuadsHost::Amd => DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+//~ ray tracing
+                QuadsHost::AmdLater => hash == LATER_NO_LIVE_QUADS || DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+//~ was
+//~ end
                 QuadsHost::Intel => true,
                 QuadsHost::Other => false,
             },
@@ -1633,6 +2019,10 @@ impl NoLiveQuads {
         match self {
             NoLiveQuads::ByHost => match host {
                 QuadsHost::Amd => Some(list(&DEFAULT_NO_LIVE_QUADS)),
+//~ ray tracing
+                QuadsHost::AmdLater => Some(format!("{},{LATER_NO_LIVE_QUADS:016x}", list(&DEFAULT_NO_LIVE_QUADS))),
+//~ was
+//~ end
                 QuadsHost::Intel => Some("all".to_owned()),
                 QuadsHost::Other => None,
             },
@@ -1709,7 +2099,9 @@ pub fn with_queries() -> bool {
 /// the nearer first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fit {
-    /// The program as the console runs it.
+    /// The program as the console runs it. (But for the derivatives of a compute program's
+    /// samples where a lane of the quad is away, [`lower::quads_away`]: the form's name says
+    /// so, and `LARP_QUAD_EXACT` asks for a form without that.)
     Exact,
     /// Each host wave's masks and lane reads its own, where the program's wave operations are
     /// not the allocation idiom (a tile-wide result becomes two half-tile ones).
@@ -1841,6 +2233,108 @@ pub fn emit(
     })
 }
 
+/// `LARP_QUAD_EXACT` (FAVELA, 22/12; off unless set): `todos`, or program hashes (16 hex
+/// digits, separated by commas). In the key of the programs it names ([`rules_for`]).
+///
+/// The console's sampler takes a sample's derivatives from the registers of the four lanes of
+/// a quad, those outside EXEC included. A compute program lowered with per-lane branches has
+/// such a lane somewhere else, and what the host's `WaveReadLaneAt` gives for it is not
+/// defined. In the programs named, the branches around such samples are taken by the whole
+/// wave, as on the console, where an exact form comes of it; else they stay as they are.
+fn quad_exact() -> &'static (bool, Vec<u64>) {
+    static ON: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    ON.get_or_init(|| parse_quad_exact(std::env::var("LARP_QUAD_EXACT").ok().as_deref()))
+}
+
+/// [`quad_exact`]'s value: every program, and the ones named (sorted).
+fn parse_quad_exact(value: Option<&str>) -> (bool, Vec<u64>) {
+    let items = || value.unwrap_or("").split([',', ';', ' ']).map(str::trim).filter(|i| !i.is_empty());
+    let mut named: Vec<u64> = items()
+        .map(|i| i.trim_start_matches('#').trim_start_matches("0x"))
+        .filter(|i| i.len() == 16)
+        .filter_map(|i| u64::from_str_radix(i, 16).ok())
+        .collect();
+    named.sort_unstable();
+    (items().any(|i| ["todos", "all", "1", "on"].iter().any(|w| i.eq_ignore_ascii_case(w))), named)
+}
+
+/// The switch as given, for the host's proof line: every program, and how many are named.
+pub fn quad_exact_asked() -> (bool, usize) {
+    let (all, named) = quad_exact();
+    (*all, named.len())
+}
+
+/// [`quad_exact`] for the program `hash`.
+pub(crate) fn quad_exact_for(hash: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUAD_EXACT.with(std::cell::Cell::get) {
+        return on;
+    }
+    let (all, named) = quad_exact();
+    *all || named.binary_search(&hash).is_ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`quad_exact_for`] for the tests of this thread.
+    static TEST_QUAD_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a compute program has a sample that takes its derivatives from a quad.
+fn has_quad_samples(native: &NativeProgram, p: &ir::Program) -> bool {
+    native.stage == HwStage::Cs && lower::lane_reads(p, native.stage, native.wave64)[1] > 0
+}
+
+#[cfg(test)]
+mod quad_exact_tests {
+    use super::{TEST_QUAD_EXACT, last_form, lower, parse_quad_exact, set_host_max_wave, translate};
+
+    /// The form and the code of `hash` with the switch on or off: its container from the
+    /// folder `LARP_QUAD_DIR` (the title's, not in the repository; without it, `None`).
+    fn made(hash: &str, on: bool) -> Option<(&'static str, u32, Vec<u8>)> {
+        let dir = std::env::var_os("LARP_QUAD_DIR")?;
+        let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))).expect("the container");
+        set_host_max_wave(32);
+        TEST_QUAD_EXACT.set(Some(on));
+        let r = translate(&bytes);
+        let (form, away) = (last_form().0, lower::quads_away());
+        TEST_QUAD_EXACT.set(None);
+        set_host_max_wave(0);
+        Some((form, away, r.unwrap_or_else(|e| panic!("{hash}: {e:?}")).dxil))
+    }
+
+    /// The particles' light atlas: two of its samples stand behind a branch each lane takes on
+    /// its own. Off, the form says it is not exact; on, no lane of a quad is away.
+    #[test]
+    fn the_light_atlas_reads_whole_quads_only_when_asked() {
+        let Some((form, away, off)) = made("2561af9577c47289", false) else { return };
+        assert!(away > 0 && form.contains("not exact"), "{form}, {away}");
+        let (form, away, on) = made("2561af9577c47289", true).expect("the folder");
+        assert!(away == 0 && form.contains("quads whole"), "{form}, {away}");
+        assert!(on != off);
+    }
+
+    /// A program whose samples stand where every lane is comes out the same either way.
+    #[test]
+    fn a_program_with_whole_quads_stays_as_it_is() {
+        let Some((_, away, off)) = made("58eaf4a171102e0a", false) else { return };
+        assert_eq!(away, 0);
+        assert!(made("58eaf4a171102e0a", true).expect("the folder").2 == off);
+    }
+
+    #[test]
+    fn off_unless_all_or_whole_hashes_are_named() {
+        for off in [None, Some(""), Some("0"), Some("2561af95")] {
+            assert_eq!(parse_quad_exact(off), (false, vec![]));
+        }
+        assert_eq!(parse_quad_exact(Some("todos")), (true, vec![]));
+        assert_eq!(
+            parse_quad_exact(Some("0x2561af9577c47289, 0a5ecfee6b79e13b")),
+            (false, vec![0x0a5e_cfee_6b79_e13b, 0x2561_af95_77c4_7289])
+        );
+    }
+}
+
 /// [`emit`]: the forms tried.
 fn emit_forms(
     c: &Container,
@@ -1863,7 +2357,63 @@ fn emit_forms(
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
     SPLIT_PAIRS.set(None);
-    let chosen = choose_form(c, native, p, st, io, res)?;
+    // FAVELA (`LARP_QUAD_EXACT`): a compute program's samples with derivatives read their quads
+    // where every lane is, or the form is not taken; only an exact form without the card's
+    // refusal replaces the one the program has without the switch.
+    let whole = if quad_exact_for(hash) && has_quad_samples(native, p) {
+        lower::with_whole_quads(|| choose_form(c, native, p, st, io, res)).ok().filter(|_| FORM.get().1 == Fit::Exact)
+    } else {
+        None
+    };
+    let chosen = match whole {
+        Some(form) => {
+            FORM.set((kept_text(format!("{}, quads whole", FORM.get().0)), Fit::Exact));
+            form
+        }
+        None => {
+            lower::take_needs();
+            lower::take_live_quads();
+            FORM.set(("as is", Fit::Exact));
+            let form = choose_form(c, native, p, st, io, res)?;
+            // (the name says what `Fit` does not: `Fit` picks between a program's forms with
+            // host ray queries and with its walks, which read their quads alike)
+            if lower::quads_away() > 0 {
+                let (name, fit) = FORM.get();
+                FORM.set((kept_text(format!("{name}, not exact: quads read where lanes are away")), fit));
+            }
+            form
+        }
+    };
+    // FAVELA (`LARP_PAIRS_OVER_SPLIT`): lane pairs in place of an exact split form that waits at
+    // barriers the title does not have.
+    if pairs_over_split_for(hash)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
+        && FORM.get().1 == Fit::Exact
+        && chosen.waits as usize > p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "s_barrier").count()
+    {
+        let wave = WAVE.get();
+        match lane_pairs(c, native, p) {
+            Ok((shader, w)) if w != Some(64) && waits() < chosen.waits => {
+                FORM.set(("lane pairs (over the split form)", Fit::Exact));
+                SPLIT_PAIRS.set(Some(("split-wave barriers", "run as lane pairs")));
+                return Ok(shader);
+            }
+            Ok(_) => SPLIT_PAIRS.set(Some((
+                "split-wave barriers",
+                "the paired form asks for 64-lane waves or waits as often, split form kept",
+            ))),
+            Err(e) => {
+                let why = match &e {
+                    ShaderError::Unsupported { what, .. } => (*what).to_owned(),
+                    e => e.to_string(),
+                };
+                SPLIT_PAIRS.set(Some(("split-wave barriers", kept_text(format!("lane pairs refused ({why}), split form kept")))));
+            }
+        }
+        WAVE.set(wave);
+    }
     // VODKA v0.7.1 (0585b408), from LarpCity #6131 (lysergia25, after brunofgmag's #4326) and
     // #6509 (Yahiake): only the winning attempt matters (an earlier attempt with a divergent
     // barrier may have been discarded). A console wave split into two 32-lane host waves
@@ -1936,11 +2486,13 @@ struct Form {
     shader: HostShader,
     loop_barriers: bool,
     split_lds_atomics: bool,
+    /// The group barriers it waits at.
+    waits: u32,
 }
 
 impl Form {
     fn resolved(shader: HostShader) -> Self {
-        Self { shader, loop_barriers: false, split_lds_atomics: false }
+        Self { shader, loop_barriers: false, split_lds_atomics: false, waits: 0 }
     }
 }
 
@@ -2339,7 +2891,7 @@ fn choose_form(
     // lowering has named the skipped blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
-            if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
+            if native.stage == HwStage::Cs && (what == lower::LANE_MASK || what == lower::QUAD_AWAY) =>
         {
             let again = widen(c, native, p, false);
             match again {
@@ -2779,7 +3331,10 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let lowered = || lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts));
+    let lowered = || {
+        lower::forget_quads_away();
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
+    };
     let mut l = lowered()?;
     // Promoted table constant views (`LARP_PROMOTE_TABLE_CBV`) where the
     // stage's real root signature cost passes its room (the planner only
@@ -2792,13 +3347,26 @@ fn emit_program(
         // first, the least read left out, down to none; then the promoted
         // views, as before.
         let words = |l: &lower::Lowered| l.user_data.iter().filter(|u| u.root == RootType::Other(USER_LIST_WORD)).count();
+        // A word left out goes to the block of constants (`LARP_LIST_BLOCK`),
+        // whose root view costs a dword more than the lists' table: where the
+        // stage does not fit with it and no word left, it is lowered as with
+        // that switch off, so no promoted view is given up for the block.
         let mut kept = words(&l);
-        while kept > 0 && cost(&l) > cap {
-            kept = kept.saturating_sub(((cost(&l) - cap) as usize).max(1));
-            l = lower::with_list_word_limit(kept, lowered)?;
-            kept = kept.min(words(&l));
+        let mut block = true;
+        loop {
+            while kept > 0 && cost(&l) > cap {
+                kept = kept.saturating_sub(((cost(&l) - cap) as usize).max(1));
+                l = lower::with_list_block_allowed(block, || lower::with_list_word_limit(kept, lowered))?;
+                kept = kept.min(words(&l));
+            }
+            if cost(&l) <= cap || l.list_block.is_empty() {
+                break;
+            }
+            block = false;
+            l = lower::with_list_block_allowed(false, lowered)?;
+            kept = words(&l);
         }
-        let lowered = || lower::with_list_word_limit(kept, lowered);
+        let lowered = || lower::with_list_block_allowed(block, || lower::with_list_word_limit(kept, lowered));
         let mut most = l.promoted_cbvs.len();
         while most > 0 && cost(&l) > cap {
             let over = (cost(&l) - cap).div_ceil(2) as usize;
@@ -2807,6 +3375,7 @@ fn emit_program(
             most = most.min(l.promoted_cbvs.len());
         }
     }
+    note_promotions(&l);
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -2839,11 +3408,43 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         promoted_cbvs: l.promoted_cbvs,
+        list_block: l.list_block,
     };
 //~ ray tracing
     WAVE.set(wave_size);
 //~ end
-    Ok((Form { shader, loop_barriers: l.loop_barriers, split_lds_atomics: l.split_lds_atomics }, wave_size))
+    Ok((Form { shader, loop_barriers: l.loop_barriers, split_lds_atomics: l.split_lds_atomics, waits: l.waits }, wave_size))
+}
+
+/// Since the start, of the programs translated here (not those served from
+/// the shader cache): programs with a promoted table view, constant views
+/// and shader resource views promoted (`LARP_PROMOTE_TABLE_CBV`,
+/// `LARP_PROMOTE_TABLE_SRV_CB`), and the promotable places of each kind the
+/// stage's room left out ([`promotion_counts`]).
+static PROMOTIONS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Counts a lowered program's promotions in [`PROMOTIONS`].
+fn note_promotions(l: &lower::Lowered) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let srvs = l.promoted_cbvs.iter().filter(|p| p.2 & PROMOTED_SRV != 0).count() as u64;
+    let cbvs = l.promoted_cbvs.len() as u64 - srvs;
+    let [eligible_cbvs, eligible_srvs] = l.promotion_eligible.map(u64::from);
+    if cbvs + srvs > 0 {
+        PROMOTIONS[0].fetch_add(1, Relaxed);
+    }
+    PROMOTIONS[1].fetch_add(cbvs, Relaxed);
+    PROMOTIONS[2].fetch_add(srvs, Relaxed);
+    PROMOTIONS[3].fetch_add(eligible_cbvs.saturating_sub(cbvs), Relaxed);
+    PROMOTIONS[4].fetch_add(eligible_srvs.saturating_sub(srvs), Relaxed);
+}
+
+/// The counts of [`PROMOTIONS`] since the start: programs translated with
+/// a promoted table view, table constant views promoted, table shader
+/// resource views promoted, and promotable constant views and shader
+/// resource views left to their tables for the stage's room. Translations
+/// served from the shader cache are not counted.
+pub fn promotion_counts() -> [u64; 5] {
+    PROMOTIONS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,
@@ -3013,6 +3614,7 @@ mod paired_retry_tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             promoted_cbvs: Vec::new(),
+            list_block: Vec::new(),
         }
     }
 
@@ -3213,4 +3815,21 @@ mod no_live_quads_tests {
             }
         }
     }
+//~ ray tracing
+
+    #[test]
+    fn the_glass_is_taken_on_amd_past_rdna2_only() {
+        let unset = parse_no_live_quads(None);
+        assert!(unset.takes(QuadsHost::AmdLater, super::LATER_NO_LIVE_QUADS));
+        assert!(DEFAULT_NO_LIVE_QUADS.iter().all(|&h| unset.takes(QuadsHost::AmdLater, h)));
+        assert!(!unset.takes(QuadsHost::AmdLater, OTHER));
+        for host in [QuadsHost::Amd, QuadsHost::Other] {
+            assert!(!unset.takes(host, super::LATER_NO_LIVE_QUADS), "{host:?}");
+        }
+        assert!(!parse_no_live_quads(Some("0")).takes(QuadsHost::AmdLater, super::LATER_NO_LIVE_QUADS));
+        assert_ne!(unset.key(QuadsHost::AmdLater), unset.key(QuadsHost::Amd));
+        assert_eq!(unset.key(QuadsHost::Other), None, "NVIDIA keys nothing");
+    }
+//~ was
+//~ end
 }

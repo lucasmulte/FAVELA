@@ -16,12 +16,17 @@
 //! `present` (swap chain).
 
 mod submitzones;
-mod cpustages;
+pub mod cpustages;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+// FAVELA (22/12): one switch alternated inside one opening, to measure it (`LARP_BENCH_ALTERNA`).
+pub mod alternate;
 mod amdgen;
+mod intelgen;
+mod cardpick;
+mod cardcaps;
 mod vendor_profile;
 pub mod achievements;
 pub mod photo;
@@ -44,12 +49,22 @@ mod marks;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod memtrail;
+pub mod safestart;
 mod hostmem;
+mod hairtables;
 mod poolheap;
 mod placedrt;
 mod present;
+mod driverwork;
+mod dxcachewarm;
+mod outputrate;
 mod ownedslab;
 pub mod heapfeed;
+mod feedahead;
+mod feedrepeats;
+mod passrepeats;
+mod uploadaside;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
@@ -71,6 +86,8 @@ pub mod dlssfg;
 /// FAVELA (13/12): the unofficial extras the launcher installs on request (DLSS INT8 Accelerator, MFG-Unlocker),
 /// loaded before the host device on the cards they are for; from skuza-oss/vodka.
 mod extras;
+/// FAVELA (22/12), measuring only: what the one-time draws of a decorated skin read (`LARP_FACE_WATCH`).
+mod facewatch;
 pub mod rr;
 /// FAVELA: DLSS 5's neural rendering: who asks for it and how it stands (the `dlss5` setting).
 pub mod nr;
@@ -105,11 +122,18 @@ pub mod device;
 mod draw;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
+/// FAVELA 22/12: the draw-only parts of a title list (`LARP_PREP_PARTS`) and their census
+/// (`LARP_PREP_PARTS_CENSUS`).
+mod prepparts;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
 /// FAVELA (19/12): the title's frame from its tick to its present (`LARP_FRAME_CHAIN`).
 mod framechain;
+/// FAVELA (22/12): whose a long frame is (`LARP_HITCH_LEDGER`).
+mod hitch;
+/// FAVELA (22/12): low threads hold the streaming locks at normal priority (`LARP_STREAM_LOCK_BOOST`).
+pub mod lockboost;
 mod finals;
 pub mod cardzones;
 mod fillclose;

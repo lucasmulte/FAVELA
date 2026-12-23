@@ -51,7 +51,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - **Our menus:** with the F10 menu open or the small window taking the input the mouse is let go, the pointer shows, and clicks and the wheel go to the menu (also without `LARP_MNK`). A click there does not take the mouse back after F6.
 - **The game's menus and map:** left click A, right click B, the wheel up/down, Mouse4/Mouse5 LB/RB (short presses).
 - **System shortcuts:** a key pressed with Windows held, or Enter/Tab/Esc/Space/F-keys with Alt held (Alt+Enter, Alt+Tab), reaches neither the game nor our menus until let go.
-- **Notices** (an achievement unlocked, a moment marked, a pad's low battery): they slide in from the right edge of the screen, in the upper part, stay and slide out, one after another. They keep clear of F9's panel and of the small window of mods. With `menu_reduce_motion = on` (F10 > Controle > Interface) they appear and go without sliding. `LARP_ACHIEVEMENT_NOTICE=0` leaves the achievements' out.
+- **Notices** (an achievement unlocked, a moment marked, a pad's low battery): they slide in from the right edge of the screen, in the upper part, stay and slide out, one after another. They keep clear of F9's panel and of the small window of mods. With `menu_reduce_motion = on` (F10 > Controle > Interface) they appear and go without sliding. `LARP_ACHIEVEMENT_NOTICE=0` leaves the achievements' out. FAVELA's platinum (every achievement of the title's unlocked) has a notice of its own, in its own colour, that stays 9 seconds. `FAVELA_ACHIEVEMENT_NOTICE_TEST=favela.platina` shows it as an example when the game starts, and unlocks nothing.
 - **F10 menu keys:** Home/End first/last line, Backspace back, 1-9 jump to a tab, F favourite, Shift+Tab previous tab.
 
 ### Remapping Every Key and Button (`bindings.ini`)
@@ -59,6 +59,9 @@ With mouse and keyboard on (`LARP_MNK=1`), the keys come from `bindings.ini` (th
 - `[foot]` (or before any section): the whole scheme on foot. With the header, only what it says presses something (walking and looking not named keep `WASD` and `IJKL`, and `Esc` the pause if it has no key).
 - `[car]` and `[aircraft]`: only the controls named change in that seat; a key named there presses nothing else in it.
 - `[pad]`: the pad's own buttons, with or without mouse and keyboard: `A = B` has the pad's B press the game's A. A button named on the right gives up what it pressed before. PlayStation names work too (`Cross`, `L2`...). F10 and the small window of mods keep the buttons as they are on the pad.
+  - In one seat alone: `Car.A = RB`, `Aircraft.LT = RT`. Over the lines without a seat; a button named there presses nothing else in that seat. The title's menus always use the lines without a seat. What is held while the player gets in or out goes on as it was until let go.
+  - `Sticks = swapped` changes the two sticks over (also `Car.Sticks`, `Aircraft.Sticks`; `normal` undoes it for a seat). Their clicks are `LS` and `RS`, with lines of their own.
+  - The back buttons, on the right side only: `LP1`, `RP1` (the DualSense Edge's back buttons, the Elite's first paddles), `LP2`, `RP2` (the Edge's function buttons, the Elite's second paddles), as in `A = A, LP1`. Without a line they press nothing. Read through SDL alone, for the pads it lists with them.
 
 `control = none` leaves a control without a key. `F6`, `F9`, `F10` and `F12` cannot be bound.
 
@@ -96,3 +99,4 @@ Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xin
    - The log says, for each file, whether it was loaded, failed (with the Windows error), left to ViceHook, or skipped because a file of the same name was already taken from an earlier mods folder.
 3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+5. The FAVELA launcher keeps the mods out of this folder: it points the engine at a folder of its own with `LARP_MODS_DIR` (and `LARP_MODS_DIR_ONLY=1`, so that only that one is read). `ordem-mods.txt` in it, one file name a line, gives the load order. With `LARP_MODS_MARK=1` the result file (`FAVELA_MODS_RESULT`) names the file being loaded, so that a mod that closes the game while loading is known by name. All off without the launcher.

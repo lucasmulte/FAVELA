@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering::Relaxed;
 const GROUPS: [(&str, &[usize]); 6] = [
     ("menu.group.home", &[HOME_TAB, SEARCH_TAB]),
     ("menu.group.game", &[MODS_TAB, EXTREME_TAB, MECHANICS_TAB]),
-    ("menu.group.controls", &[CONTROL_TAB, KEYS_TAB, SHORTCUTS_TAB]),
+    ("menu.group.controls", &[MY_PAD_TAB, CONTROL_TAB, KEYS_TAB, SHORTCUTS_TAB]),
     ("menu.group.image", &[6, 7, 8, 9, 10, 11, 12]),
     ("menu.group.speed", &[13, 14, EXPERIMENTS_TAB]),
     ("menu.group.online", &[ONLINE_TAB, REDE_TAB]),
@@ -28,7 +28,9 @@ const GROUPS: [(&str, &[usize]); 6] = [
 /// The groups that have a tab now (the Online one only in a session).
 fn groups() -> impl Iterator<Item = (&'static str, &'static [usize])> {
     let tabs = tab_count();
-    GROUPS.into_iter().filter(move |(_, g)| g.iter().all(|&t| t < tabs))
+    // (22/12: the drawn pad's tab, the first of its group, only where it is on.)
+    let there = |g: &'static [usize]| if g[0] == MY_PAD_TAB && !desenho::on() { &g[1..] } else { g };
+    GROUPS.into_iter().filter(move |(_, g)| g.iter().all(|&t| t < tabs)).map(move |(name, g)| (name, there(g)))
 }
 
 pub(super) fn group_count() -> usize {
@@ -86,6 +88,7 @@ pub(super) fn arrive(s: &mut State) {
         search(s, false);
     }
     SEARCHING.store(s.menu.open && s.menu.tab == SEARCH_TAB, Relaxed);
+    desenho::arrive(s);
 }
 
 /// Group `n` of those shown, on the tab it was left on.
@@ -107,7 +110,7 @@ pub(super) fn group_beside(s: &mut State, next: bool) {
 /// The tab of the settings file's `menu_tab` (a tab's name without its
 /// `menu.tab.`), and back. The search and an online session's tabs are not kept.
 pub(super) fn tab_named(name: &str) -> Option<usize> {
-    TABS.iter().position(|t| t.0.strip_prefix("menu.tab.") == Some(name.trim())).filter(|&t| t != SEARCH_TAB)
+    TABS.iter().position(|t| t.0.strip_prefix("menu.tab.") == Some(name.trim())).filter(|&t| t != SEARCH_TAB && (t != MY_PAD_TAB || desenho::on()))
 }
 
 pub(super) fn tab_name(tab: usize) -> Option<&'static str> {
@@ -124,11 +127,18 @@ fn place(tab: usize) -> String {
 // ---- the first page ----
 
 /// The rows of the first page before the options changed: the preset, the
-/// mark, the search, and the heading of what was changed.
-pub(super) const HOME_TOP: usize = 4;
+/// mark, the search, leaving the game, and the heading of what was changed.
+pub(super) const HOME_TOP: usize = 5;
 const HOME_MARK: usize = 1;
 const HOME_SEARCH: usize = 2;
-const HOME_HEADING: usize = 3;
+const HOME_EXIT: usize = 3;
+const HOME_HEADING: usize = 4;
+
+/// Whether the cursor is on "Sair do jogo" (A there is `act_on`'s: asked
+/// for once, then done).
+pub(super) fn on_exit(s: &State) -> bool {
+    s.menu.tab == HOME_TAB && s.menu.cursor[HOME_TAB] == HOME_EXIT
+}
 
 /// What a line of the first page or of the search is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +181,7 @@ pub(super) fn home_lines(s: &State) -> Vec<Line> {
         preset_line(s, s.menu.edit.filter(|_| at == 0)),
         action("mark", mark_key_text(), Pic::Aviso),
         action("search", String::new(), Pic::Busca),
+        action("exit", String::new(), Pic::SairJogo),
         Line { label: heading, tone: Tone::Heading, header: true, ..Default::default() },
     ];
     lines.extend(s.menu.changed.iter().enumerate().map(|(n, &o)| Line {
@@ -197,7 +208,7 @@ pub(super) fn act_on_home(s: &mut State, act: u32) -> bool {
         return true;
     }
     if act & CONFIRM == 0 || s.menu.edit.is_some() {
-        // (Nothing to change on the mark's and the search's lines.)
+        // (Nothing to change on the mark's, the search's and the exit's lines.)
         return act & BACK == 0 && (HOME_MARK..HOME_TOP).contains(&at);
     }
     match at {
@@ -279,9 +290,11 @@ pub fn searching() -> bool {
 pub(super) fn opened(s: &mut State, open: bool) {
     if open {
         arrive(s);
+        s.menu.installed = instalados::read();
     } else {
         s.menu.keyboard = None;
         SEARCHING.store(false, Relaxed);
+        desenho::left(s);
     }
 }
 
@@ -344,15 +357,15 @@ fn find(s: &State, query: &str) -> Vec<Found> {
             all.push((r, kind, n, found));
         }
     };
-    for (t, (name, _)) in TABS.iter().enumerate().filter(|(t, _)| *t != SEARCH_TAB) {
+    for (t, (name, _)) in TABS.iter().enumerate().filter(|(t, _)| *t != SEARCH_TAB && (*t != MY_PAD_TAB || desenho::on())) {
         add(0, t, Found::Tab(t), text(name), String::new());
     }
-    for (o, opt) in s.opts.iter().enumerate() {
+    for (o, opt) in s.opts.iter().enumerate().filter(|(o, _)| !secoes::left_out(s, *o)) {
         let def = opt.def;
         let rest = format!("{} {} {} {}", def.label, def.key.replace('_', " "), setting_about(def), text(TABS[tab_of(def.key)].0));
         add(1 + u8::from(def.page == Page::Experiments), o, Found::Setting(o), setting_label(def), rest);
     }
-    for (k, o) in OWN.iter().enumerate() {
+    for (k, o) in OWN.iter().enumerate().filter(|(k, _)| own_offered(*k)) {
         let rest = format!("{} {}", o.key.replace('_', " "), text(&format!("own.{}.about", o.key)));
         add(1, 1000 + k, Found::Own(k), text(&format!("own.{}.label", o.key)), rest);
     }
@@ -519,7 +532,7 @@ fn go_to(s: &mut State, found: Found) {
         }
         Found::Setting(o) => {
             let tab = tab_of(s.opts[o].def.key);
-            (tab, on_tab(s, tab).iter().position(|&i| i == o).map(|n| n + preset_rows(tab)))
+            (tab, secoes::rows(s, tab).iter().position(|r| *r == secoes::TabRow::Setting(o)))
         }
         Found::Own(k) if own_tab(k) == KEYS_TAB => (KEYS_TAB, own_rows(OwnPlace::Keys).iter().position(|&n| n == k)),
         Found::Own(k) => (CONTROL_TAB, control_extra().iter().position(|e| *e == ControlExtra::Own(k)).map(|n| n + CONTROL_ROWS)),

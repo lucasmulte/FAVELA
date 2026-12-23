@@ -1987,6 +1987,8 @@ struct MeshGen {
     cur: usize,
     tid: V,
     rows: u32,
+    /// Whether the code may write outputs (not ahead of counts declared later).
+    outs: bool,
 }
 
 impl MeshGen {
@@ -2134,7 +2136,7 @@ impl MeshGen {
                     self.cur = j;
                     self.set(p);
                 }
-                11 => {
+                11 if self.outs => {
                     let x = self.value();
                     let (z, row) = (self.k.m.i32(0), self.k.m.i32(self.rows));
                     self.rows += 1;
@@ -2164,7 +2166,7 @@ impl MeshGen {
 fn mesh_program(seed: u64) -> Module {
     let (k, f) = mesh_kit();
     let b = k.b;
-    let mut g = MeshGen { k, f, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, regs: Vec::new(), cur: b, tid: V::Const(0), rows: 0 };
+    let mut g = MeshGen { k, f, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, regs: Vec::new(), cur: b, tid: V::Const(0), rows: 0, outs: true };
     let (k168, k128, k96, k59) = (g.k.m.i32(168), g.k.m.i32(128), g.k.m.i32(96), g.k.m.i32(59));
     g.k.m.call(b, g.f.counts, vec![k168, k128, k128]);
     let tid = g.k.m.call(b, g.f.tid, vec![k96]);
@@ -2200,6 +2202,13 @@ fn mesh_mix(seed: u64, a: u64, b: u64) -> u64 {
 /// lane in turn, sharing the group's memory, then each lane's passes to its return. Per lane,
 /// the events: outputs, the title's reads, reads of t253 past its end ("fault").
 fn run_mesh(m: &Module, lanes: &[u32], seed: u64) -> Vec<Vec<(String, Vec<u64>)>> {
+    run_mesh_from(m, lanes, seed, true)
+}
+
+/// [`run_mesh`]; without `entry_first` each lane runs from the entry to its return in one go
+/// (a program not folded, or one whose block 0 does not lead straight to the fold's loop:
+/// neither holds shared memory).
+fn run_mesh_from(m: &Module, lanes: &[u32], seed: u64, entry_first: bool) -> Vec<Vec<(String, Vec<u64>)>> {
     let shifts_end = u64::from(crate::emit::shader::SLOT_STRIDES_COUNT) * 4;
     let mut lds: HashMap<(u32, u64), u64> = HashMap::new();
     let mut vals: Vec<Vec<Option<u64>>> = vec![vec![None; m.insts.len()]; lanes.len()];
@@ -2368,8 +2377,10 @@ fn run_mesh(m: &Module, lanes: &[u32], seed: u64) -> Vec<Vec<(String, Vec<u64>)>
         }
         traces[n].push(("still running".into(), Vec::new()));
     };
-    for n in 0..lanes.len() {
-        step(n, true, &mut lds);
+    if entry_first {
+        for n in 0..lanes.len() {
+            step(n, true, &mut lds);
+        }
     }
     for n in 0..lanes.len() {
         step(n, false, &mut lds);
@@ -2488,4 +2499,368 @@ fn the_uniform_cache_leaves_what_is_no_fold_alone() {
     let _ = k.m.call(b, k.pure, vec![one, one, one]);
     k.m.terminate(b, Term::Ret);
     assert!(k.m.cache_fold_uniforms().is_none());
+}
+
+// ---- FAVELA (17/12, kel-dobra): the wave-32 fold under the program's own counts ----
+// (`Module::fold_mesh_wave32_with`, `LARP_MESH_COUNTS_FOLD`.) Random mesh programs of 128
+// lanes that declare counts they compute, where every lane passes once: after code every lane
+// holds alike (with branches on it), a branch whose sides make a count and a value of the
+// lane's, and code of the lane's own (with branches on it). Not folded, every lane is run by
+// the interpreter; folded, the lanes of the one wave. The fold must declare, once and ahead of
+// every output, the counts lane 0 computes, and write what the 128 lanes wrote.
+
+/// A mesh program of 128 lanes (not folded) that declares its own counts. With `by_lane` the
+/// counts are computed from the lane's index, behind a branch on it (the program then means
+/// the ones lane 0 computes); without, from what every lane holds alike, and the program
+/// writes the counts out after declaring them (as the lowering's guards read them).
+fn counted_mesh_program(seed: u64, by_lane: bool) -> Module {
+    let (k, f) = mesh_kit();
+    let b = k.b;
+    let mut g = MeshGen { k, f, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, regs: Vec::new(), cur: b, tid: V::Const(0), rows: 0, outs: false };
+    let (k168, k96, k59, k118) = (g.k.m.i32(168), g.k.m.i32(96), g.k.m.i32(59), g.k.m.i32(118));
+    let i32t = g.k.m.int(32);
+    let tid = g.k.m.call(b, g.f.tid, vec![k96]);
+    g.tid = tid;
+    for r in 0..4u32 {
+        let row = g.k.m.i32(r);
+        let v = g.k.m.call(b, g.f.cb, vec![k59, g.f.user, row]);
+        g.regs.push(v);
+    }
+    // What every lane holds alike, with branches on it and no output.
+    g.code(2);
+    // A branch whose sides make a count and a value of the lane's.
+    let (x, y) = (g.reg(), g.reg());
+    let at = g.cur;
+    let (k64, k3, k7, k1) = (g.k.m.i32(64), g.k.m.i32(3), g.k.m.i32(7), g.k.m.i32(1));
+    let c = if by_lane { g.k.m.cmp(at, pred::IULT, tid, k64) } else { g.k.m.cmp(at, pred::IULT, x, y) };
+    let (t, e, j) = (g.k.m.new_block(), g.k.m.new_block(), g.k.m.new_block());
+    g.k.m.terminate(at, Term::CondBr(c, t, e));
+    let ut = g.k.m.bin(t, Bin::Add, x, k7);
+    let lt = g.k.m.bin(t, Bin::Mul, tid, k3);
+    let lt = g.k.m.bin(t, Bin::Add, lt, y);
+    g.k.m.terminate(t, Term::Br(j));
+    let ue = g.k.m.bin(e, Bin::Xor, y, k3);
+    let le = g.k.m.bin(e, Bin::Add, tid, k1);
+    g.k.m.terminate(e, Term::Br(j));
+    let u = g.k.m.phi(j, i32t);
+    g.k.m.set_phi(u, vec![(ut, t), (ue, e)]);
+    let l = g.k.m.phi(j, i32t);
+    g.k.m.set_phi(l, vec![(lt, t), (le, e)]);
+    g.cur = j;
+    let v_raw = if by_lane { g.k.m.bin(j, Bin::Add, u, l) } else { u };
+    let p_src = g.reg();
+    let p_raw = g.k.m.call(j, g.f.wave, vec![k118, p_src]);
+    // The lane's own code, with branches on it, still with no output.
+    g.regs.push(tid);
+    g.regs.push(l);
+    g.code(2);
+    // The counts, within 128, where every lane passes once.
+    let here = g.cur;
+    let k128 = g.k.m.i32(128);
+    let vc = g.umin(v_raw, 128);
+    let below = g.k.m.cmp(here, pred::IULT, p_raw, k128);
+    let pc = g.k.m.select(here, below, p_raw, k128);
+    g.k.m.call(here, g.f.counts, vec![k168, vc, pc]);
+    g.outs = true;
+    if !by_lane {
+        for (n, count) in [vc, pc].into_iter().enumerate() {
+            let (z, row) = (g.k.m.i32(0), g.k.m.i32(900 + n as u32));
+            g.k.m.call(here, g.f.out, vec![z, z, row, z, count, tid]);
+        }
+    }
+    g.code(2);
+    for r in 0..g.regs.len() {
+        let (z, row) = (g.k.m.i32(0), g.k.m.i32(1000 + r as u32));
+        let (v, tid) = (g.regs[r], g.tid);
+        g.k.m.call(g.cur, g.f.out, vec![z, z, row, z, v, tid]);
+    }
+    g.k.m.terminate(g.cur, Term::Ret);
+    g.k.m
+}
+
+const COUNTS_EVENT: &str = "dx.op.setMeshOutputCounts";
+const OUTPUT_EVENT: &str = "dx.op.storeVertexOutput.i32";
+
+/// The events `name` of a lane's trace, in order.
+fn events_of(trace: &[(String, Vec<u64>)], name: &str) -> Vec<Vec<u64>> {
+    trace.iter().filter(|e| e.0 == name).map(|e| e.1.clone()).collect()
+}
+
+/// A counted fold's lane against the program not folded: one call of the counts, ahead of
+/// every output and of lane 0's values; the outputs of lanes `lane`, `lane + 32`, ... of the
+/// program not folded, pass by pass; then the return. `plain_of(n)`: the trace of lane `n` of
+/// the program not folded.
+fn check_counted_lane<'t>(what: &str, lane: u32, got: &[(String, Vec<u64>)], plain_of: impl Fn(u32) -> &'t [(String, Vec<u64>)]) {
+    let counts = events_of(got, COUNTS_EVENT);
+    assert_eq!(counts, events_of(plain_of(0), COUNTS_EVENT), "{what}, lane {lane}: lane 0's counts, once");
+    assert_eq!(counts.len(), 1, "{what}, lane {lane}");
+    let first = |name: &str| got.iter().position(|e| e.0 == name);
+    if let Some(out) = first(OUTPUT_EVENT) {
+        assert!(first(COUNTS_EVENT).is_some_and(|c| c < out), "{what}, lane {lane}: the counts ahead of every output");
+    }
+    let want: Vec<Vec<u64>> = (0..4).flat_map(|pass| events_of(plain_of(lane + 32 * pass), OUTPUT_EVENT)).collect();
+    assert_eq!(events_of(got, OUTPUT_EVENT), want, "{what}, lane {lane}: the outputs of its four passes");
+    assert_eq!(got.last().map(|e| e.0.as_str()), Some("ret"), "{what}, lane {lane}");
+}
+
+#[test]
+fn the_counted_fold_of_random_meshes_declares_lane_0s_counts_and_writes_what_the_lanes_wrote() {
+    // The lanes of the wave that are run, and the lanes of the group they stand for.
+    let wave = [0u32, 5, 31];
+    let group: Vec<u32> = wave.iter().flat_map(|&l| (0..4).map(move |pass| l + 32 * pass)).collect();
+    let mut prologues = 0usize;
+    for seed in 1..=300u64 {
+        for by_lane in [false, true] {
+            let what = format!("seed {seed}, by lane {by_lane}");
+            let plain = counted_mesh_program(seed, by_lane);
+            if let Err(e) = verify(&plain) {
+                panic!("{what}: the generator made {e}");
+            }
+            let mut m = counted_mesh_program(seed, by_lane);
+            let i32t = m.int(32);
+            // Without the switch the fold leaves such a program as it is.
+            let before = m.write();
+            assert!(!m.fold_mesh_wave32(4, i32t), "{what}: folded without the switch");
+            assert_eq!(m.write(), before, "{what}: changed without the switch");
+            assert!(m.fold_mesh_wave32_with(4, i32t, true), "{what}: the program does not fold");
+            if let Err(e) = verify(&m) {
+                panic!("{what}: {e}");
+            }
+            m.write();
+            // (a prologue of more than block 0: block 0 does not lead straight to the loop)
+            prologues += usize::from(!matches!(m.blocks[0].term, Some(Term::Br(h)) if m.blocks[h].phis.len() == 1));
+            for s in [seed, seed ^ 0xdead_beef] {
+                let want = run_mesh_from(&plain, &group, s, false);
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_mesh_from(&m, &wave, s, false)))
+                    .unwrap_or_else(|_| panic!("{what}/{s}: the folded program panicked"));
+                let plain_of = |n: u32| want[group.iter().position(|&g| g == n).expect("a lane that was run")].as_slice();
+                if !by_lane {
+                    for &n in &group {
+                        assert_eq!(events_of(plain_of(n), COUNTS_EVENT), events_of(plain_of(0), COUNTS_EVENT), "{what}/{s}: every lane holds the counts alike");
+                    }
+                }
+                for (n, &lane) in wave.iter().enumerate() {
+                    check_counted_lane(&format!("{what}/{s}"), lane, &got[n], plain_of);
+                }
+            }
+        }
+    }
+    // Every program has the branch ahead of its counts, so every fold has a prologue of blocks.
+    assert_eq!(prologues, 600, "{prologues} of 600 folds with a prologue of more than block 0");
+}
+
+/// The counts computed from the lane's index in block 0, and read again by an output after
+/// the call: the fold declares lane 0's and every pass reads those, while the lane's own
+/// values stay the lane's.
+#[test]
+fn the_counted_fold_declares_lane_0s_counts_and_the_passes_read_them() {
+    let (mut k, f) = mesh_kit();
+    let b0 = k.b;
+    let (k168, k96, k59, k0, k1, k40, k128) = (k.m.i32(168), k.m.i32(96), k.m.i32(59), k.m.i32(0), k.m.i32(1), k.m.i32(40), k.m.i32(128));
+    let tid = k.m.call(b0, f.tid, vec![k96]);
+    let row = k.m.call(b0, f.cb, vec![k59, f.user, k0]);
+    let sum = k.m.bin(b0, Bin::Add, tid, row);
+    let count = k.m.call(b0, f.bin, vec![k40, sum, k128]);
+    k.m.call(b0, f.counts, vec![k168, count, count]);
+    k.m.call(b0, f.out, vec![k0, k0, k0, k0, count, tid]);
+    k.m.call(b0, f.out, vec![k0, k0, k1, k0, sum, tid]);
+    k.m.terminate(b0, Term::Ret);
+    let mut m = k.m;
+    let i32t = m.int(32);
+    assert!(m.fold_mesh_wave32_with(4, i32t, true));
+    verify(&m).unwrap();
+    m.write();
+    // (block 0 is the whole prologue: the call is in it, the lane's sum is not)
+    assert!(m.blocks[0].body.iter().any(|&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == COUNTS_EVENT)));
+    assert!(!m.blocks[0].body.contains(&inst_id(sum)));
+    let seed = 11u64;
+    let cb = mesh_mix(seed, 59, 0);
+    let declared = cb.min(128);
+    let traces = run_mesh_from(&m, &[0, 9], seed, false);
+    for (n, lane) in [0u64, 9].into_iter().enumerate() {
+        assert_eq!(events_of(&traces[n], COUNTS_EVENT), vec![vec![168, declared, declared]], "lane {lane}");
+        let want: Vec<Vec<u64>> = (0..4u64)
+            .flat_map(|pass| {
+                let flat = lane + 32 * pass;
+                [vec![0, 0, 0, 0, declared, flat], vec![0, 0, 1, 0, (flat + cb) & 0xffff_ffff, flat]]
+            })
+            .collect();
+        assert_eq!(events_of(&traces[n], OUTPUT_EVENT), want, "lane {lane}");
+    }
+}
+
+/// Counts a thread may not come to (behind a branch, a way around them to the return) and
+/// counts on a cycle are refused, the program left as it was.
+#[test]
+fn the_counted_fold_refuses_counts_not_every_thread_passes_once() {
+    // Behind a branch on the lane.
+    let (mut k, f) = mesh_kit();
+    let b0 = k.b;
+    let (k168, k96, k59, k0, k64) = (k.m.i32(168), k.m.i32(96), k.m.i32(59), k.m.i32(0), k.m.i32(64));
+    let tid = k.m.call(b0, f.tid, vec![k96]);
+    let row = k.m.call(b0, f.cb, vec![k59, f.user, k0]);
+    let c = k.m.cmp(b0, pred::IULT, tid, k64);
+    let (t, j) = (k.m.new_block(), k.m.new_block());
+    k.m.terminate(b0, Term::CondBr(c, t, j));
+    k.m.call(t, f.counts, vec![k168, row, row]);
+    k.m.terminate(t, Term::Br(j));
+    k.m.call(j, f.out, vec![k0, k0, k0, k0, row, tid]);
+    k.m.terminate(j, Term::Ret);
+    let mut m = k.m;
+    verify(&m).unwrap();
+    let i32t = m.int(32);
+    let before = m.write();
+    assert!(!m.fold_mesh_wave32_with(4, i32t, true), "counts behind a branch");
+    assert_eq!(m.write(), before);
+
+    // In a loop.
+    let (mut k, f) = mesh_kit();
+    let b0 = k.b;
+    let (k168, k96, k59, k0, k1, k2) = (k.m.i32(168), k.m.i32(96), k.m.i32(59), k.m.i32(0), k.m.i32(1), k.m.i32(2));
+    let i32t = k.m.int(32);
+    let tid = k.m.call(b0, f.tid, vec![k96]);
+    let row = k.m.call(b0, f.cb, vec![k59, f.user, k0]);
+    let (l, x) = (k.m.new_block(), k.m.new_block());
+    k.m.terminate(b0, Term::Br(l));
+    let i = k.m.phi(l, i32t);
+    k.m.call(l, f.counts, vec![k168, row, row]);
+    k.m.call(l, f.out, vec![k0, k0, k0, k0, i, tid]);
+    let next = k.m.bin(l, Bin::Add, i, k1);
+    k.m.set_phi(i, vec![(k0, b0), (next, l)]);
+    let again = k.m.cmp(l, pred::IULT, next, k2);
+    k.m.terminate(l, Term::CondBr(again, l, x));
+    k.m.terminate(x, Term::Ret);
+    let mut m = k.m;
+    verify(&m).unwrap();
+    let before = m.write();
+    assert!(!m.fold_mesh_wave32_with(4, i32t, true), "counts in a loop");
+    assert_eq!(m.write(), before);
+}
+
+/// A program whose counts are constants in block 0 folds the same with the switch and
+/// without it, byte for byte.
+#[test]
+fn the_counted_fold_leaves_the_fold_of_constant_counts_as_it_was() {
+    for seed in 1..=60u64 {
+        let (mut plain, mut counted) = (mesh_program(seed), mesh_program(seed));
+        let i32t = plain.int(32);
+        assert!(plain.fold_mesh_wave32(4, i32t), "seed {seed}");
+        let i32t = counted.int(32);
+        assert!(counted.fold_mesh_wave32_with(4, i32t, true), "seed {seed}");
+        assert_eq!(plain.write(), counted.write(), "seed {seed}");
+    }
+}
+
+/// Whether instruction `i` stands in a block the loop of passes goes round.
+fn in_the_loop(m: &Module, i: u32) -> bool {
+    let b = (0..m.blocks.len()).find(|&b| m.blocks[b].body.contains(&i)).expect("a block's");
+    let (mut seen, mut work) = (vec![false; m.blocks.len()], vec![b]);
+    while let Some(x) = work.pop() {
+        for &s in successors(m.blocks[x].term).iter() {
+            if s == b {
+                return true;
+            }
+            if !seen[s] {
+                seen[s] = true;
+                work.push(s);
+            }
+        }
+    }
+    false
+}
+
+/// `LARP_MESH_COUNTS_FOLD=lean` (FAVELA 22/12, s27-placa15): the random programs of the
+/// counted fold, folded lean, write what the lanes of the passes within the counts wrote and
+/// nothing of the others (the lowering's guards leave those nothing to write), none where a
+/// count is 0; the counts are declared once either way.
+#[test]
+fn the_lean_fold_of_random_meshes_runs_the_passes_of_the_counts_and_no_other() {
+    let wave = [0u32, 5, 31];
+    let group: Vec<u32> = wave.iter().flat_map(|&l| (0..4).map(move |pass| l + 32 * pass)).collect();
+    let mut seen = [0usize; 5];
+    let mut left = 0usize;
+    for seed in 1..=300u64 {
+        for by_lane in [false, true] {
+            let what = format!("seed {seed}, by lane {by_lane}");
+            let plain = counted_mesh_program(seed, by_lane);
+            let (mut full, mut m) = (counted_mesh_program(seed, by_lane), counted_mesh_program(seed, by_lane));
+            let i32t = full.int(32);
+            assert!(full.fold_mesh_wave32_with(4, i32t, true), "{what}");
+            let i32t = m.int(32);
+            assert!(m.fold_mesh_wave32_how(4, i32t, true, true), "{what}: the program does not fold lean");
+            if let Err(e) = verify(&m) {
+                panic!("{what}: {e}");
+            }
+            m.write();
+            let looped = |m: &Module| {
+                let ids: Vec<u32> = (0..m.blocks.len()).flat_map(|b| m.blocks[b].body.clone()).collect();
+                ids.into_iter().filter(|&i| matches!(m.insts[i as usize].op, Op::Call(..)) && in_the_loop(m, i)).count()
+            };
+            let (before, after) = (looped(&full), looped(&m));
+            assert!(after <= before, "{what}: {after} calls in the loop, {before} in the full fold's");
+            left += usize::from(after < before);
+            for s in [seed, seed ^ 0xdead_beef, seed.wrapping_mul(77)] {
+                let want = run_mesh_from(&plain, &group, s, false);
+                let got = run_mesh_from(&m, &wave, s, false);
+                let plain_of = |n: u32| want[group.iter().position(|&g| g == n).expect("a lane that was run")].as_slice();
+                let counts = events_of(plain_of(0), COUNTS_EVENT);
+                let (v, p) = (counts[0][1], counts[0][2]);
+                let turns = if v == 0 || p == 0 { 0 } else { v.max(p).div_ceil(32).min(4) as u32 };
+                seen[turns as usize] += 1;
+                for (n, &lane) in wave.iter().enumerate() {
+                    let what = format!("{what}/{s}, lane {lane}, {v} vertices, {p} primitives");
+                    assert_eq!(events_of(&got[n], COUNTS_EVENT), counts, "{what}: the counts, once");
+                    let outs: Vec<Vec<u64>> = (0..turns).flat_map(|pass| events_of(plain_of(lane + 32 * pass), OUTPUT_EVENT)).collect();
+                    assert_eq!(events_of(&got[n], OUTPUT_EVENT), outs, "{what}: the outputs of its {turns} passes");
+                    assert_eq!(got[n].last().map(|e| e.0.as_str()), Some("ret"), "{what}");
+                }
+            }
+        }
+    }
+    println!("passes run (0 to 4): {seen:?}; {left} of 600 programs with fewer calls in the loop");
+    assert!(seen[0] > 0 && seen[4] > 0, "{seen:?}");
+    assert!(left > 300, "{left}");
+}
+
+/// The passes at the edges of a count, and the reads of the record: out of the loop.
+#[test]
+fn the_lean_fold_stops_at_the_last_pass_and_reads_the_record_once() {
+    for (v, p, turns) in [(0u32, 0u32, 0u64), (0, 9, 0), (9, 0, 0), (1, 1, 1), (32, 32, 1), (33, 2, 2), (2, 33, 2), (64, 64, 2), (65, 1, 3), (96, 96, 3), (97, 3, 4), (128, 128, 4)] {
+        let (mut k, f) = mesh_kit();
+        let b0 = k.b;
+        let (k168, k96, k139, k0, k1, k4) = (k.m.i32(168), k.m.i32(96), k.m.i32(139), k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let tid = k.m.call(b0, f.tid, vec![k96]);
+        // The record's two reads, the second at the first's word; neither makes a count.
+        let first = k.m.call(b0, f.raw, vec![k139, f.t252, k0, k0, k1, k4]);
+        let k3 = k.m.i32(3);
+        let at = k.m.bin(b0, Bin::And, first, k3);
+        let record = k.m.call(b0, f.raw, vec![k139, f.t252, at, k0, k1, k4]);
+        // (counts the fold cannot tell are constants)
+        let nil = k.m.bin(b0, Bin::Xor, record, record);
+        let (kv, kp) = (k.m.i32(v), k.m.i32(p));
+        let (vc, pc) = (k.m.bin(b0, Bin::Add, nil, kv), k.m.bin(b0, Bin::Add, nil, kp));
+        k.m.call(b0, f.counts, vec![k168, vc, pc]);
+        // A read of the lane's own stays in the loop.
+        let own = k.m.call(b0, f.raw, vec![k139, f.t252, tid, k0, k1, k4]);
+        k.m.call(b0, f.out, vec![k0, k0, k0, k0, record, tid]);
+        k.m.call(b0, f.out, vec![k0, k0, k1, k0, own, tid]);
+        k.m.terminate(b0, Term::Ret);
+        let mut m = k.m;
+        let i32t = m.int(32);
+        assert!(m.fold_mesh_wave32_how(4, i32t, true, true));
+        verify(&m).unwrap();
+        m.write();
+        let reads: Vec<u32> = (0..m.blocks.len())
+            .flat_map(|b| m.blocks[b].body.clone())
+            .filter(|&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32"))
+            .collect();
+        assert_eq!(reads.len(), 3, "{v}/{p}: no read twice");
+        assert_eq!(reads.iter().filter(|&&i| in_the_loop(&m, i)).count(), 1, "{v}/{p}: only the lane's own read in the loop");
+        for (n, trace) in run_mesh_from(&m, &[0, 31], 5, false).iter().enumerate() {
+            let lane = [0u64, 31][n];
+            let lanes: Vec<u64> = events_of(trace, OUTPUT_EVENT).iter().map(|e| e[5]).collect();
+            let want: Vec<u64> = (0..turns).flat_map(|t| [lane + 32 * t; 2]).collect();
+            assert_eq!(lanes, want, "{v} vertices, {p} primitives, lane {lane}");
+        }
+    }
 }

@@ -1564,6 +1564,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
         // its maker under the same lock): it runs below normal, this thread
         // does not, so it is raised for as long as it makes it.
+        let _waiting = super::bgcores::Waiting::new(let_workers_go);
         boost_maker(p);
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1807,6 +1808,8 @@ fn claim(p: &Pending) -> bool {
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 fn make_here(p: &Pending) {
+    // (It may wait for a shader a worker translates: that one on any core.)
+    let _waiting = super::bgcores::Waiting::new(let_workers_go);
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     // (a panic is caught: [`HERE_NOW`] comes down whatever happens)
     let ns = make_caught(p, "a title thread");
@@ -1917,6 +1920,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
+    let _waiting = super::bgcores::Waiting::new(let_workers_go);
     let (lock, done) = &DONE;
     loop {
         boost_maker(p);
@@ -2219,6 +2223,8 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// every one that can and draws to a target set one of those draws did
 /// ([`GraphicsState::target_set`]), for its blob only (`Pending::guessed`).
 fn listed() {
+    // `LARP_DXCACHE_WARM` (off by default): on a thread of its own.
+    crate::dxcachewarm::start();
     HOLD.store(true, Ordering::Relaxed);
     part_counts_begin();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -2402,6 +2408,12 @@ pub fn holding_input() -> bool {
         )
 }
 
+/// Whether the first part is still being made, whoever has the input: what
+/// [`holding_input`] was before the title had its input early.
+pub fn first_part_making() -> bool {
+    HOLD.load(Ordering::Relaxed)
+}
+
 /// Whether the title has its input before its pipelines are made: only where
 /// the render phases hold its world (`hooked`), once the list is all queued
 /// (`listed`), in the new style, and not with `LARP_SPLASH_EARLY_INPUT=0`.
@@ -2503,6 +2515,9 @@ pub fn wait_until_all_made() {
     } else {
         AT_PHASES.store(true, Ordering::Relaxed);
     }
+    // Every core for what is being made (`LARP_BG_ECORES`), too: as for a
+    // title thread that waits, until every pipeline is made.
+    let _waiting = super::bgcores::Waiting::new(let_workers_go);
     // Workers the first part's end parked take the queue again.
     wake_parked();
     // `LARP_PREP_ENTRY=1`: what earlier plays drew in the world's first
@@ -3631,7 +3646,7 @@ fn in_world(hold: bool, at_phases: bool, phases_done: bool) -> bool {
     phases_done && !hold && !at_phases
 }
 
-fn in_world_now() -> bool {
+pub(super) fn in_world_now() -> bool {
     in_world(
         HOLD.load(Ordering::Relaxed),
         AT_PHASES.load(Ordering::Relaxed),
@@ -3679,7 +3694,13 @@ fn worker_count() -> (usize, usize) {
         .ok();
     let asked = asked_workers(env_val.as_deref(), logical);
     let vendor = crate::amdgen::Vendor::of_host_now();
-    let (workers, while_held) = vendor_capped(counts_for(asked, logical, ram_gib), asked.is_some(), vendor);
+    let counts = vendor_capped(counts_for(asked, logical, ram_gib), asked.is_some(), vendor);
+    let intel_cap = (vendor == crate::amdgen::Vendor::Intel && asked.is_none()).then(|| {
+        let shared = crate::host::host().is_some_and(|h| crate::cardcaps::is_shared_memory(&h.device));
+        intel_worker_cap(shared, ram_gib)
+    });
+    let most = intel_cap.unwrap_or(usize::MAX);
+    let (workers, while_held) = (counts.0.min(most), counts.1.min(most));
     tracing::info!(
         target: "larp_gpu::host",
         workers,
@@ -3689,7 +3710,8 @@ fn worker_count() -> (usize, usize) {
         memory_gate = crate::prep::memgate_on(),
         vendor = vendor.name(),
         amd_cap = (vendor == crate::amdgen::Vendor::Amd && asked.is_none()).then_some(AMD_WORKER_CAP),
-        "host pipeline workers: started (LARP_PIPELINE_WORKERS / LARP_PRELOAD_THREADS; at most 8 by default on AMD)"
+        intel_cap = ?intel_cap,
+        "host pipeline workers: started (LARP_PIPELINE_WORKERS / LARP_PRELOAD_THREADS; at most 8 by default on AMD, 2 to 6 on Intel)"
     );
     (workers, while_held)
 }
@@ -3698,6 +3720,20 @@ fn worker_count() -> (usize, usize) {
 /// more often with many pipelines compiled at once. Port of iceboerg00/larp-amd 76d0bb80 (from
 /// gamingwithhomie/larp v1.1.12-amd, larp #208), GPL-3.0-or-later.
 const AMD_WORKER_CAP: usize = 8;
+
+/// The most pipeline workers an Intel card gets where no count was asked (a word that is no count,
+/// as `auto`, asks none): its compiler takes much of the PC's memory for each pipeline in flight.
+/// Two on an integrated GPU (`shared`: its memory is the PC's), else by the PC's memory. The
+/// numbers are VIctory Bogdy 2.7.0's, the code ours; FAVELA (22/12), UNTESTED on an Arc card.
+fn intel_worker_cap(shared: bool, ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        _ if shared => 2,
+        // (a PC sold with 16 GB says 15, one with 24 says 23)
+        None | Some(0..=16) => 3,
+        Some(17..=24) => 4,
+        Some(_) => 6,
+    }
+}
 
 /// The worker counts `counts` for a card of `vendor`: on AMD, where the count was not asked
 /// (`asked`), both at most [`AMD_WORKER_CAP`]; anything asked, and every other card, as they are.
@@ -3938,7 +3974,26 @@ fn workers() -> bool {
                         // one keeps every core, the wait being what slows the
                         // load most.
                         let waited = mark.load(Ordering::Acquire) == BOOST_RAISED;
-                        headroom = apply_headroom(headroom, if waited { 0 } else { HEADROOM.load(Ordering::Relaxed) });
+                        // In the world, off the frame's cores for one no draw
+                        // asked for (`LARP_BG_ECORES`). Changed, the cores
+                        // left above are to be chosen again.
+                        let place = if super::bgcores::pipelines() {
+                            let turned = super::bgcores::worker(i, lock, || {
+                                mark.load(Ordering::Acquire) != BOOST_RAISED
+                                    // (one that can be let off)
+                                    && WORKER_HANDLES.get(i).is_some_and(|h| h.load(Ordering::Acquire) != 0)
+                                    && p.asked.load(Ordering::Relaxed) == u64::MAX
+                                    && in_world_now()
+                            });
+                            if turned.changed {
+                                headroom = 0;
+                            }
+                            turned.place
+                        } else {
+                            None
+                        };
+                        let any_core = waited || place.is_some();
+                        headroom = apply_headroom(headroom, if any_core { 0 } else { HEADROOM.load(Ordering::Relaxed) });
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         let made_ns = {
@@ -3950,6 +4005,7 @@ fn workers() -> bool {
                             make_caught(&p, "a worker")
                         };
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        drop(place);
                         // Raised by a waiter: only the worker sets itself
                         // back, at its next pipeline ([`after_made`]).
                         raised = after_made(lock, mark, raised);
@@ -4365,11 +4421,27 @@ fn boost_maker(p: &Pending) {
         handle != 0
             && unsafe {
                 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+                // (And on every core again, if kept off the frame's.)
+                super::bgcores::let_go(i, handle as *mut std::ffi::c_void);
                 SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
             }
     });
     if raised {
         BOOSTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Lets every worker kept off the frame's cores (`LARP_BG_ECORES`) run on
+/// any, each under its lock ([`super::bgcores::let_go`]).
+fn let_workers_go() {
+    for (i, (lock, handle)) in PRIORITY_LOCKS.iter().zip(&WORKER_HANDLES).enumerate() {
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = handle.load(Ordering::Acquire);
+        if handle != 0 {
+            // SAFETY: a handle of ours with the right to set its cores, never
+            // closed, and its worker's lock is held.
+            unsafe { super::bgcores::let_go(i, handle as *mut std::ffi::c_void) };
+        }
     }
 }
 
@@ -4444,8 +4516,10 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4), and hangs it on RDNA 2. Skipped on
+/// AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`, but on RDNA 3 (RX 7000), where it is made since
+/// 22/12 unless `0`: without it the breakable glass has no depth of its own. (The rule by
+/// generation is skuza-oss/vodka 0.9.0's, `vendor.rs`, GPL-3.0-or-later; UNTESTED here.)
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
@@ -4461,14 +4535,41 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// Whether [`AMD_GLASS_PREPASS`] is left out on a card of `vendor` and PCI device id `device`, with
+/// `LARP_AMD_GLASS_PREPASS` at `value`.
+fn glass_left_out_for(value: Option<&str>, vendor: crate::amdgen::Vendor, device: u32) -> bool {
+    use crate::amdgen::{AmdGen, Vendor};
+    vendor == Vendor::Amd
+        && match value.map(str::trim) {
+            Some("1") => false,
+            Some("0") => true,
+            _ => {
+                let asked = crate::amdgen::parse_asked(std::env::var("LARP_AMD_GEN").ok().as_deref());
+                crate::amdgen::generation_for(vendor, device, asked) != Some(AmdGen::Rdna3)
+            }
+        }
+}
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static OUT: OnceLock<bool> = OnceLock::new();
+    *OUT.get_or_init(|| {
+        let ids = crate::host::host().and_then(|h| h.adapter_ids());
+        let vendor = ids.map_or(crate::amdgen::Vendor::Other, |(vendor, _)| crate::amdgen::Vendor::of(vendor));
+        let out = glass_left_out_for(
+            std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref(),
+            vendor,
+            ids.map_or(0, |(_, device)| device),
+        );
+        tracing::info!(
+            target: "larp_gpu::host",
+            left_out = out,
+            "the breakable glass's depth pass (LARP_AMD_GLASS_PREPASS: made on RX 7000 and other makers' cards)"
+        );
+        out
+    })
 }
 
 /// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device (page fault,
@@ -6189,6 +6290,34 @@ mod tests {
         assert_eq!(vendor_capped((18, 24), true, Vendor::Amd), (18, 24));
         for other in [Vendor::Nvidia, Vendor::Intel, Vendor::Other] {
             assert_eq!(vendor_capped((18, 24), false, other), (18, 24), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn intel_worker_cap_by_memory() {
+        assert_eq!(intel_worker_cap(true, Some(64)), 2);
+        assert_eq!([None, Some(15), Some(16)].map(|ram| intel_worker_cap(false, ram)), [3; 3]);
+        assert_eq!([Some(23), Some(31), Some(63)].map(|ram| intel_worker_cap(false, ram)), [4, 6, 6]);
+        assert_eq!(asked_workers(Some("auto"), 24), None, "auto: by the card");
+        assert_eq!(asked_workers(Some("high"), 24), Some(18), "the launcher's count is kept");
+    }
+
+    #[test]
+    fn the_glass_is_made_on_rx7000_and_never_left_out_elsewhere() {
+        use crate::amdgen::Vendor;
+        for rdna3 in [0x744c, 0x747e, 0x73f0, 0x7480] {
+            assert!(!glass_left_out_for(None, Vendor::Amd, rdna3), "{rdna3:#x}");
+            assert!(glass_left_out_for(Some("0"), Vendor::Amd, rdna3));
+        }
+        // RX 6800, RX 9070 XT, RX 9060 XT, a card the table does not know.
+        for other in [0x73bf, 0x7550, 0x7590, 0x0001] {
+            assert!(glass_left_out_for(None, Vendor::Amd, other), "{other:#x}");
+            assert!(!glass_left_out_for(Some("1"), Vendor::Amd, other));
+        }
+        for vendor in [Vendor::Nvidia, Vendor::Intel, Vendor::Other] {
+            for value in [None, Some("0"), Some("1")] {
+                assert!(!glass_left_out_for(value, vendor, 0x2c18), "{vendor:?}");
+            }
         }
     }
 

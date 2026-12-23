@@ -53,6 +53,8 @@ pub struct Frame {
     pub pipelines: u32,
     /// Draws recorded for the host since the present before it.
     pub draws: u32,
+    /// What it ran under while a switch is alternated ([`crate::alternate`]; else nothing).
+    pub ab: crate::alternate::Mark,
 }
 
 /// What a scene recorded.
@@ -128,6 +130,7 @@ pub fn begin_scene(id: u32) -> u64 {
     MISSED.store(0, Relaxed);
     let t = now_us();
     BEGIN_US.store(t, Relaxed);
+    crate::alternate::begin(id.max(1), t);
     SCENE.store(id.max(1), Relaxed);
     t
 }
@@ -137,6 +140,7 @@ pub fn begin_scene(id: u32) -> u64 {
 pub fn end_scene() -> Recorded {
     // (Before the lock: [`frame`] reads it when the lock is taken.)
     SCENE.store(0, SeqCst);
+    crate::alternate::end();
     let end_us = now_us();
     let room = CAPACITY.load(Relaxed);
     let mut f = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,7 +326,8 @@ pub(crate) fn frame(now: Instant, interval_us: Option<u32>) {
     if pipelines > 0 {
         flags |= PIPELINES;
     }
-    let record = Frame { t_us: us_of(now), interval_us, generated: generated_now(), flags, pipelines, draws };
+    let ab = crate::alternate::frame(us_of(now), interval_us);
+    let record = Frame { t_us: us_of(now), interval_us, generated: generated_now(), flags, pipelines, draws, ab };
     match FRAMES.try_lock() {
         Ok(mut f) if f.len() < f.capacity() => f.push(record),
         Ok(_) => {
@@ -347,6 +352,7 @@ mod tests {
 
     #[test]
     fn frames_are_kept_only_inside_a_scene_and_handed_over_at_its_end() {
+        let _one = crate::alternate::ONE_SCENE.lock().unwrap_or_else(|e| e.into_inner());
         arm(4);
         let t = Instant::now();
         frame(t, Some(1000));

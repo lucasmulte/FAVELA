@@ -38,6 +38,7 @@ pub use menu::{
     BACK, CONFIRM, DEFAULT, DOWN, ERASE, FIRST, LAST, LEFT, NEXT_GROUP, NEXT_PAGE, PIN, PIN_ALT, PREV_GROUP, PREV_PAGE, RESTART, RIGHT, SEARCH, TAB_JUMP_BASE, TAB_JUMPS, TOGGLE, UP,
     chosen_line, graphics_keys, input, is_open, mark_key_down, mark_moment, point_at_mod, reduce_motion, searching, text_capture,
 };
+pub(crate) use menu::{my_pad_down, my_pad_shown};
 pub(crate) use menu::{HintDevice, PointerHold, Press, hint_device, press_parts};
 pub use api::next_fps_view;
 
@@ -119,12 +120,13 @@ impl Opt {
                 format!("{default_word} ({ours_label})")
             }
             None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
-                format!("{} (0)", larp_core::i18n::text("menu.value.default"))
+                format!("{} ({})", larp_core::i18n::text("menu.value.default"), display_choice(self.def.target, &self.number(0.0)))
             }
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
                 match self.title {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
+                    // FAVELA (22/12): the title's value in the menu's language too ("do jogo (on)" before).
+                    Some(v) => format!("{title_word} ({})", display_choice(self.def.target, &self.number(v))),
                     None => title_word.to_owned(),
                 }
             }
@@ -183,6 +185,10 @@ fn reflection_live() -> bool {
 /// the reflection quality by the title's frame reset ([`reflection_live`]);
 /// every other option, and these with their switch off, as its row says.
 pub(crate) fn promoted(def: &Setting) -> When {
+    // (The hook in the game: the choice is read at its next update of the weather.)
+    if def.target == Target::RainFix && crate::rainfix::available() {
+        return When::Now;
+    }
     let backend = def.target == Target::FrameGenerationBackend && larp_gpu::slfg::backend_live();
     let reflection = def.key == REFLECTION_KEY && reflection_live();
     promoted_by(def, backend, reflection)
@@ -372,43 +378,127 @@ fn effective_block_value(
 /// where its programs do not translate, with them too
 /// ([`larp_game::settings::HELD_WITH_RAYS_TOO`], FAVELA).
 fn held_ray_option(s: &Setting, rays: bool) -> Option<f64> {
+    held_ray_in(s, rays, bvh_quality_held())
+}
+
+/// [`held_ray_option`], with the structures' quality one of those held (`structures`) or not.
+fn held_ray_in(s: &Setting, rays: bool, structures: bool) -> Option<f64> {
     use larp_game::settings::{HELD_WITH_RAYS_TOO, HELD_WITHOUT_RAYS};
     if rays && !HELD_WITH_RAYS_TOO.contains(&s.key) {
+        return None;
+    }
+    if s.key == larp_game::settings::BVH_QUALITY_KEY && !structures {
         return None;
     }
     let held = HELD_WITHOUT_RAYS.iter().find(|h| h.0 == s.key)?;
     s.choices.iter().find(|c| c.text == held.1).map(|c| c.value)
 }
 
-/// The global illumination's hold (FAVELA, 18/12): while its ultra shows blue
-/// artifacts on this PC, the title is given "high" whatever the settings file
-/// says; what the file says stays written, for when ultra is fixed (the same
-/// shape as [`held_ray_option`]). Released by `LARP_GI_ULTRA_HELD=0`, for the
-/// A/B captures that prove the fix.
-fn held_gi_option(s: &Setting) -> Option<f64> {
-    if s.key != larp_game::settings::GI_QUALITY_KEY || !gi_ultra_held() {
-        return None;
+/// What the global illumination's hold covers (`LARP_GI_ULTRA_HELD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GiHold {
+    /// `0`, `off`: nothing.
+    Off,
+    /// Unset (since 0.6.28): only no level asked for. A level asked for runs as asked, ultra too.
+    Unasked,
+    /// `1`, `on`: a level above [`larp_game::settings::GI_HELD_VALUE`], and no level asked for
+    /// (what unset was from 22/12 to 23/12).
+    Above,
+    /// `all`: every level, the lower ones raised to it too (as from 18/12 to 22/12, for A/B).
+    All,
+}
+
+impl GiHold {
+    fn of(v: Option<&str>) -> GiHold {
+        match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no") => GiHold::Off,
+            Some("1" | "on" | "true" | "yes") => GiHold::Above,
+            Some("all") => GiHold::All,
+            _ => GiHold::Unasked,
+        }
     }
-    let held = s.choices.iter().find(|c| c.text == larp_game::settings::GI_HELD_VALUE)?;
+}
+
+/// The global illumination's hold (FAVELA, 18/12). From 18/12 to 23/12 its ultra
+/// was given as "high" (blue artifacts on the owner's PC in a motel room); since
+/// 0.6.28 a level asked for, by the variable or the file, runs as asked (the
+/// owner's choice, 23/12: ultra for real, though it costs more), and only no
+/// level asked for (`default`) is given "high", as the High and Medium profiles
+/// have looked since 18/12. `LARP_GI_ULTRA_HELD=1` holds ultra at "high" as
+/// before; what the file says stays written (the same shape as
+/// [`held_ray_option`]). `0`: nothing is held, the title's own level where none
+/// is asked for.
+///
+/// FAVELA (22/12): "low" and "medium" asked for are given as asked. The hold
+/// raised them to "high" too, so the profiles below High paid for its rays and
+/// probes, and choosing less gave nothing back.
+fn held_gi_option(s: &Setting, asked: Option<f64>) -> Option<f64> {
+    let hold = gi_hold();
+    let held = held_gi_in(s, asked, hold)?;
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
+        if hold == GiHold::Unasked {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "gi: no level of global_illumination_quality asked for: {} given",
+                larp_game::settings::GI_HELD_VALUE
+            );
+            return;
+        }
         tracing::info!(
             target: "larp_gpu::host",
-            "gi ultra: global_illumination_quality held at {} (blue artifacts at ultra on this PC; {}=0 releases the hold)",
+            "gi ultra: global_illumination_quality held at {} ({} says so; unset, a level asked for runs as asked)",
             larp_game::settings::GI_HELD_VALUE,
             larp_game::settings::GI_ULTRA_HELD_ENV
         );
     });
-    Some(held.value)
+    Some(held)
 }
 
-/// The GI ultra hold, read once: on unless `LARP_GI_ULTRA_HELD` is `0` or `off`
-/// (the shape of `LARP_GI_ULTRA_FIX`'s switch in `apps/larp/src/gi_ultra.rs`).
-fn gi_ultra_held() -> bool {
+fn held_gi_in(s: &Setting, asked: Option<f64>, hold: GiHold) -> Option<f64> {
+    if s.key != larp_game::settings::GI_QUALITY_KEY || hold == GiHold::Off {
+        return None;
+    }
+    let held = s.choices.iter().find(|c| c.text == larp_game::settings::GI_HELD_VALUE)?.value;
+    let as_asked = match hold {
+        GiHold::Unasked => asked.is_some(),
+        GiHold::Above => asked.is_some_and(|v| v < held),
+        GiHold::Off | GiHold::All => false,
+    };
+    (!as_asked).then_some(held)
+}
+
+/// Whether the global illumination runs at another level than the one asked for: what the menu
+/// says (nothing of no level asked for, where only that is given one).
+fn gi_held_elsewhere(s: &Setting, asked: Option<f64>) -> bool {
+    gi_elsewhere_in(s, asked, gi_hold())
+}
+
+fn gi_elsewhere_in(s: &Setting, asked: Option<f64>, hold: GiHold) -> bool {
+    hold != GiHold::Unasked && held_gi_in(s, asked, hold).is_some_and(|held| asked != Some(held))
+}
+
+/// The global illumination's hold, read once.
+fn gi_hold() -> GiHold {
+    static HELD: std::sync::OnceLock<GiHold> = std::sync::OnceLock::new();
+    *HELD.get_or_init(|| GiHold::of(std::env::var(larp_game::settings::GI_ULTRA_HELD_ENV).ok().as_deref()))
+}
+
+/// Whether the title's structures' quality is held at its least without rays (FAVELA 22/12),
+/// read once: as `LARP_BVH_QUALITY_HELD` says, else by itself ([`bvh_held_on`]).
+fn bvh_quality_held() -> bool {
     static HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HELD.get_or_init(|| {
-        !std::env::var(larp_game::settings::GI_ULTRA_HELD_ENV).is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+        let asked = larp_core::switch::asked_by_pc(larp_game::settings::BVH_QUALITY_HELD_ENV);
+        bvh_held_on(asked, larp_core::processor::usable())
     })
+}
+
+/// By itself only on a processor of few threads, the one the title's calls for those
+/// structures weigh on. That the picture does not follow them is deduced: elsewhere the
+/// quality stays as chosen until a photo shows it.
+fn bvh_held_on(asked: Option<bool>, threads: usize) -> bool {
+    asked.unwrap_or_else(|| larp_core::processor::few(threads))
 }
 
 /// The settings of this run, locked.
@@ -551,6 +641,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // FAVELA (22/12): no variable of its own, the resolution's fixes it.
+        Target::ScreenShape => None,
         // (no variable fixes it: `LARP_DISPLAY_MODE` is read by `larp_gpu::display_mode`)
         Target::DisplayMode => larp_gpu::DisplayMode::of(&text).map(larp_gpu::DisplayMode::value),
         Target::Exposure => match text.trim() {
@@ -599,6 +691,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Overlay(OverlayPart::Position | OverlayPart::Graph) => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
+        Target::RainFix => match crate::rainfix::asked(Some(&text)) {
+            crate::rainfix::Asked::On => Some(1.0),
+            // (Ready in the game and the menu's to choose: nothing is fixed.)
+            crate::rainfix::Asked::Live => return None,
+            crate::rainfix::Asked::Off => matches!(text.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no").then_some(0.0),
+        },
         // Off or on, by the text or as 0 and 1.
         Target::Camera(_) | Target::VramTrim | Target::AntiLag | Target::Xell | Target::FirstPerson | Target::RayReconstruction => match text.trim() {
             "0" => Some(0.0),
@@ -700,6 +798,7 @@ fn mechanic_env_value(s: &Setting, m: Mechanic, text: &str) -> Option<f64> {
             "1" => Some(1.0),
             _ => by_text(),
         },
+        Mechanic::HudPlacement => by_text(),
     }
 }
 
@@ -801,6 +900,8 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
             }
         }
         Target::VramTrim => larp_gpu::cardmem::ask_trim(value == Some(1.0)),
+        // (Not set: what `LARP_RAIN_FIX` starts with.)
+        Target::RainFix => crate::rainfix::choose(value.map(|v| v == 1.0)),
         Target::PrepCpuLimit => larp_gpu::prep::set_cpu_limit(value.map_or(100, |v| v as u32)),
         // FAVELA (13/12): taken once, when the swap chain is made (later: at the next start);
         // a variable that is set wins there (`larp_gpu::hdr`).
@@ -815,6 +916,7 @@ fn ours_from(target: Target, value: Option<f64>, from: larp_gpu::DisplayFrom) {
         | Target::Experiment(..)
         | Target::Field { .. }
         | Target::OutputSize { .. }
+        | Target::ScreenShape
         | Target::DrawScale => {}
     }
 }
@@ -888,7 +990,7 @@ fn experiments_to_set(on: &[(&'static str, &'static str)], set: impl Fn(&str) ->
 
 #[cfg(test)]
 mod experiment_tests {
-    use super::{experiment_on, experiments_to_set, layer_value_in, SETTINGS, Target};
+    use super::{Path, experiment_on, experiments_to_set, layer_value_in, SETTINGS, Target};
 
     #[test]
     fn experiments_are_off_by_default_and_a_set_variable_wins() {
@@ -917,6 +1019,34 @@ mod experiment_tests {
             assert_eq!(s.target.layer_default(), Some("off"));
             let Target::Experiment(var, _) = s.target else { unreachable!() };
             assert!(var.starts_with("LARP_"), "{var}");
+        }
+    }
+
+    /// FAVELA (22/12): an experiment whose variable no code of the engine names would be a line
+    /// that does nothing: every one of them is in a source other than the options' own table.
+    #[test]
+    fn every_experiment_s_variable_is_read_by_the_engine() {
+        fn sources(dir: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    if path.file_name().is_none_or(|n| n != "target") {
+                        sources(&path, out);
+                    }
+                } else if path.extension().is_some_and(|x| x == "rs") && !path.ends_with("settings.rs") && !path.ends_with("tests.rs") {
+                    out.push(std::fs::read_to_string(&path).unwrap_or_default());
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut all = Vec::new();
+        for dir in ["crates", "apps"] {
+            sources(&root.join(dir), &mut all);
+        }
+        for s in SETTINGS {
+            let Target::Experiment(var, _) = s.target else { continue };
+            let named = format!("\"{var}\"");
+            assert!(all.iter().any(|t| t.contains(&named)), "{}: no code reads {var}", s.key);
         }
     }
 }
@@ -1018,6 +1148,9 @@ fn display_choice(target: Target, text: &str) -> String {
         "balanced" => Some("menu.choice.balanced"),
         "performance" => Some("menu.choice.performance"),
         "ultra performance" => Some("menu.choice.ultra_performance"),
+        "fine quality" => Some("menu.choice.fine_quality"),
+        "high quality" => Some("menu.choice.high_quality"),
+        "ultra quality" => Some("menu.choice.ultra_quality"),
         "boost" => Some("menu.choice.boost"),
         "simple" => Some("menu.choice.simple"),
         "detailed" => Some("menu.choice.detailed"),
@@ -1045,6 +1178,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "top_right" => Some("menu.choice.top_right"),
         "bottom_left" => Some("menu.choice.bottom_left"),
         "bottom_right" => Some("menu.choice.bottom_right"),
+        "edges" => Some("menu.choice.edges"),
+        "center" => Some("menu.choice.center"),
         "12s" => Some("menu.choice.12s"),
         "frames" => Some("menu.choice.frames"),
         // FAVELA: the game's own (a gameplay mechanic's default).
@@ -1062,15 +1197,15 @@ fn status_of(o: &Opt) -> String {
             .replace("{lines}", &larp_gpu::dlss::context_lines().to_string())
             .replace("{below}", &taa_below().to_string());
     }
+    if gi_held_elsewhere(o.def, o.written()) {
+        return larp_core::i18n::text("status.gi_ultra_held").to_owned();
+    }
     status(o.def)
 }
 
 /// How an option stands, where the layer can say: a line for the menu, empty
 /// with nothing to say.
 fn status(def: &Setting) -> String {
-    if def.key == larp_game::settings::GI_QUALITY_KEY && gi_ultra_held() {
-        return larp_core::i18n::text("status.gi_ultra_held").to_owned();
-    }
     ray_status(def, larp_gpu::host_ray_tracing())
         .map_or_else(|| ours_status(def.target), |key| larp_core::i18n::text(key).to_owned())
 }
@@ -1112,9 +1247,11 @@ fn ours_status(target: Target) -> String {
         Target::NeuralRendering => larp_gpu::nr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::Camera(CameraEffect::AimVignette) => crate::mechanics::aimvignette::status(),
+        Target::RainFix if crate::rainfix::online() => larp_core::i18n::text("status.rain_online").to_owned(),
         Target::Camera(_)
         | Target::Overlay(_)
         | Target::VramTrim
+        | Target::RainFix
         | Target::Language
         | Target::FpsCounter
         | Target::PrepCpuLimit
@@ -1124,6 +1261,7 @@ fn ours_status(target: Target) -> String {
         | Target::Experiment(..)
         | Target::Field { .. }
         | Target::OutputSize { .. }
+        | Target::ScreenShape
         | Target::DrawScale => String::new(),
     }
 }
@@ -1197,7 +1335,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, console_of, file, gi_ultra_held, held_gi_option, held_ray_option, host_rt_of, layer_value_in, ray_status, status};
+    use super::{GiHold, LAYER_KEYS, SETTINGS, console_of, file, gi_elsewhere_in, gi_held_elsewhere, gi_hold, held_gi_in, held_gi_option, held_ray_in, held_ray_option, host_rt_of, layer_value_in, ray_status};
 
     #[test]
     fn the_hosts_rays_are_the_files_and_off_without_it() {
@@ -1265,9 +1403,9 @@ mod layer_tests {
         for (key, _) in larp_game::settings::HELD_WITHOUT_RAYS {
             // (each held at one of its own values: the first, the least the title takes)
             let least = Some(of(key).choices[0].value);
-            assert_eq!(held_ray_option(of(key), false), least, "{key}");
+            assert_eq!(held_ray_in(of(key), false, true), least, "{key}");
             let too = larp_game::settings::HELD_WITH_RAYS_TOO.contains(key);
-            assert_eq!(held_ray_option(of(key), true), least.filter(|_| too), "{key}");
+            assert_eq!(held_ray_in(of(key), true, true), least.filter(|_| too), "{key}");
         }
         for rays in [false, true] {
             assert_eq!(held_ray_option(of("taa"), rays), None);
@@ -1298,19 +1436,75 @@ mod layer_tests {
         assert_eq!(ray_status(of("taa"), false), None);
     }
 
-    /// FAVELA (18/12): while ultra's blue artifacts are open, the title is given
-    /// "high" for the global illumination whatever the file says (the file keeps
-    /// "ultra"), and the menu says so. The tests run without
-    /// `LARP_GI_ULTRA_HELD` in the environment, so the hold stands.
+    /// FAVELA (23/12): ultra asked for is given as asked, and only no level asked
+    /// for is given "high"; the menu says nothing of either. `1` is the hold as it
+    /// was from 18/12: ultra at "high" too, and the menu says so. The tests run
+    /// without `LARP_GI_ULTRA_HELD` in the environment.
     #[test]
-    fn the_global_illumination_is_held_at_high_while_ultra_is_held() {
+    fn a_global_illumination_of_ultra_runs_as_asked() {
         let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
         let gi = of(larp_game::settings::GI_QUALITY_KEY);
-        assert!(gi_ultra_held());
-        assert_eq!(held_gi_option(gi), Some(2.0));
-        assert_eq!(held_gi_option(of("taa")), None);
-        assert_eq!(status(gi), larp_core::i18n::text("status.gi_ultra_held"));
+        assert_eq!(gi_hold(), GiHold::Unasked);
+        assert_eq!(held_gi_option(gi, Some(3.0)), None);
+        assert_eq!(held_gi_option(gi, None), Some(2.0));
+        assert_eq!(held_gi_option(of("taa"), Some(3.0)), None);
+        assert!(!gi_held_elsewhere(gi, Some(3.0)) && !gi_held_elsewhere(gi, None));
+        assert_eq!(held_gi_in(gi, Some(3.0), GiHold::Above), Some(2.0));
+        assert_eq!(held_gi_in(gi, None, GiHold::Above), Some(2.0));
+        assert_eq!(held_gi_in(of("taa"), Some(3.0), GiHold::Above), None);
+        assert!(gi_elsewhere_in(gi, Some(3.0), GiHold::Above) && gi_elsewhere_in(gi, None, GiHold::Above));
         assert!(larp_core::i18n::lookup("status.gi_ultra_held").is_some_and(|t| !t.is_empty()));
+    }
+
+    /// FAVELA (22/12): the hold is a ceiling. "low" and "medium" reach the title as asked
+    /// (raised to "high", the profiles below High gave no time back), and the menu says
+    /// nothing of them; `all` is the hold as it was, `0` none.
+    #[test]
+    fn a_lower_global_illumination_is_given_as_asked() {
+        let gi = SETTINGS.iter().find(|s| s.key == larp_game::settings::GI_QUALITY_KEY).unwrap();
+        let value = |text: &str| gi.choices.iter().find(|c| c.text == text).map(|c| c.value);
+        assert!(value("low").is_some() && value("medium").is_some());
+        for text in ["low", "medium"] {
+            assert_eq!(held_gi_option(gi, value(text)), None, "{text}");
+            assert!(!gi_held_elsewhere(gi, value(text)), "{text}");
+            assert_eq!(held_gi_in(gi, value(text), GiHold::All), value("high"), "{text}");
+        }
+        assert!(!gi_held_elsewhere(gi, value("high")), "high runs as asked");
+        for text in ["low", "medium", "high", "ultra"] {
+            assert_eq!(held_gi_in(gi, value(text), GiHold::Off), None, "{text}");
+        }
+        // (23/12: unset holds no level asked for; the hold as it was until 0.6.26 is `1`.)
+        assert_eq!(GiHold::of(None), GiHold::Unasked);
+        assert_eq!(GiHold::of(Some("1")), GiHold::Above);
+        assert_eq!(GiHold::of(Some(" OFF ")), GiHold::Off);
+        assert_eq!(GiHold::of(Some("0")), GiHold::Off);
+        assert_eq!(GiHold::of(Some("all")), GiHold::All);
+    }
+
+    /// FAVELA (22/12): without the host's rays no structure is made, so where it is held the
+    /// title is asked for the least work on them; with them, what is chosen.
+    #[test]
+    fn the_structures_quality_is_held_at_its_least_without_rays() {
+        let bvh = SETTINGS.iter().find(|s| s.key == larp_game::settings::BVH_QUALITY_KEY).unwrap();
+        assert_eq!(held_ray_in(bvh, false, true), Some(0.0));
+        for rays in [false, true] {
+            assert_eq!(held_ray_in(bvh, rays, false), None);
+        }
+        assert_eq!(held_ray_in(bvh, true, true), None);
+        // (the others are held without rays whatever is said of this one)
+        let shadows = SETTINGS.iter().find(|s| s.key == "rt_directional_shadows").unwrap();
+        assert_eq!(held_ray_in(shadows, false, false), Some(0.0));
+    }
+
+    /// FAVELA (22/12): by itself on a processor of few threads alone; the one this project is
+    /// measured on (24) is given what is chosen, and a word said wins on any.
+    #[test]
+    fn the_structures_quality_is_held_by_itself_on_a_processor_of_few_threads() {
+        for (threads, held) in [(4, true), (12, true), (13, false), (16, false), (24, false)] {
+            assert_eq!(super::bvh_held_on(None, threads), held, "{threads}");
+            assert!(super::bvh_held_on(Some(true), threads), "{threads}");
+            assert!(!super::bvh_held_on(Some(false), threads), "{threads}");
+        }
     }
 
     #[test]
@@ -1736,6 +1930,8 @@ pub fn load(path: PathBuf) {
         if LAYER_KEYS.contains(&e.key)
             || MENU_KEYS.contains(&e.key)
             || e.key == larp_game::profiles::KEPT_KEY
+            // (The voice's language: the launcher's, read by `crate::voz`.)
+            || e.key == crate::voz::CHAVE
         {
             continue;
         }
@@ -2354,7 +2550,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Camera(_)
             | Target::Overlay(_)
             | Target::VramTrim
+            | Target::RainFix
             | Target::Language
+            | Target::ScreenShape
             | Target::DrawScale => None,
         }
     }
@@ -2373,6 +2571,15 @@ static UI_PLANE_4K: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub fn ui_plane_4k(on: bool) {
     UI_PLANE_4K.store(on, std::sync::atomic::Ordering::Relaxed);
     larp_gpu::ui_plane_4k(on);
+}
+
+static UI_PLANE_ANY_SHAPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// FAVELA (22/12): the output of this run is not 16:9 and is made by VI-Ultrawide's patches
+/// (`apps/larp` `ultrawide_vi`), which draw the interface on the title's separate plane; call once
+/// they are in, before the title's first settings apply.
+pub fn ui_plane_any_shape() {
+    UI_PLANE_ANY_SHAPE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the title's separate interface plane (+0x638, at 3840x2160 in
@@ -2405,7 +2612,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // the ultrawide UI-root scaling patches preserve native 21:9 HUD proportions.
                 // FAVELA: at 4K too where `LARP_UI_PLANE_4K` grew its pool (vodka#1402), so
                 // frame generation gets the colour without the interface (`larp_gpu` hudless).
-                if ui_plane_on((w, h), UI_PLANE_4K.load(std::sync::atomic::Ordering::Relaxed)) {
+                // FAVELA (22/12): and for the shapes made by VI-Ultrawide's patches.
+                if ui_plane_on((w, h), UI_PLANE_4K.load(std::sync::atomic::Ordering::Relaxed))
+                    || ((w, h) != (3840, 2160) && UI_PLANE_ANY_SHAPE.load(std::sync::atomic::Ordering::Relaxed))
+                {
                     write(block, 0x638, Kind::Bool, 1.0);
                     write(block, 0x63C, Kind::U32, 3840.0);
                     write(block, 0x640, Kind::U32, 2160.0);
@@ -2443,7 +2653,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Camera(_)
             | Target::Overlay(_)
             | Target::VramTrim
+            | Target::RainFix
             | Target::Language
+            | Target::ScreenShape
             | Target::DrawScale => {}
         }
     }
@@ -2487,7 +2699,7 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        let held = held_ray_option(o.def, rays).or_else(|| held_gi_option(o.def));
+        let held = held_ray_option(o.def, rays).or_else(|| held_gi_option(o.def, o.written()));
         let want = held.or_else(|| effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa));
         // (The draw scale over the title's own value, the one known, else
         // the block's: never over a value it put itself. At the first apply
@@ -2501,7 +2713,10 @@ pub unsafe fn applying(block: *mut u8) {
         };
         let scaled = if want.is_none() { draw_scaled(o, draw_scale, Some(base)) } else { None };
         let want = want.or(scaled);
-        let fixed = o.env.is_some() || held.is_some() || matches!(o.when(live), When::Start(_));
+        // (The global illumination is never adopted while its hold stands, whatever is asked:
+        // the title's own menu could bring its ultra in.)
+        let gi_held = o.def.key == larp_game::settings::GI_QUALITY_KEY && gi_hold() != GiHold::Off;
+        let fixed = o.env.is_some() || held.is_some() || gi_held || matches!(o.when(live), When::Start(_));
         let ours_apply = adopt::is_ours(&ours_given, index, was);
         let mut verdict = adopt::decide(adopting && !first, ours_apply, fixed, was, last.get(index).copied().flatten(), want);
         let pick = adopt::choice_of(o.def, was);
@@ -2737,7 +2952,7 @@ unsafe fn hand_over(manager: usize) {
         }
         if o.def.target.in_block()
             && let Some(v) = held_ray_option(o.def, rays)
-                .or_else(|| held_gi_option(o.def))
+                .or_else(|| held_gi_option(o.def, o.written()))
                 .or_else(|| {
                     effective_block_value(
                         o.def.key,
@@ -2822,6 +3037,38 @@ mod ui_plane_tests {
 mod tests {
     use super::{effective_block_value, few_lines, taa_below_of};
 
+    /// FAVELA (22/12): the title's own value is shown in the menu's language, as a chosen one
+    /// is, for every option of the title's and each of its values.
+    #[test]
+    fn the_title_s_value_is_shown_as_the_same_choice_is() {
+        let _held = super::test_globals();
+        let title_word = larp_core::i18n::text("menu.value.title");
+        let mut seen = 0;
+        for def in larp_game::settings::SETTINGS.iter().filter(|d| d.target.layer_default().is_none() && d.key != "taa") {
+            for (i, c) in def.choices.iter().enumerate() {
+                let o = super::Opt { def, wanted: None, running: None, queued: None, title: Some(c.value), env: None };
+                // (Two choices of one number: the first is the one shown.)
+                if o.number(c.value) == c.text {
+                    assert_eq!(o.display_text(None), format!("{title_word} ({})", o.display_text(Some(i))), "{} {}", def.key, c.text);
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 100, "{seen}");
+        // No choice made of words is left in English in the Portuguese menu.
+        let before = larp_core::i18n::language();
+        larp_core::i18n::set_language(Some("pt-BR"));
+        let english: Vec<String> = larp_game::settings::SETTINGS
+            .iter()
+            .filter(|d| d.target != super::Target::Language)
+            .flat_map(|d| d.choices.iter().map(move |c| (d, c.text)))
+            .filter(|(d, text)| text.contains(' ') && super::display_choice(d.target, text) == **text)
+            .map(|(d, text)| format!("{}: {text}", d.key))
+            .collect();
+        larp_core::i18n::set_language(Some(before));
+        assert!(english.is_empty(), "{english:?}");
+    }
+
     /// `LARP_KEEP_GAME_TAA_BELOW`: 400 unless told otherwise, strictly below, and not before
     /// the title made its context.
     #[test]
@@ -2866,6 +3113,26 @@ mod tests {
             "settings       the title's own values: taa=high, resolution=2560x1440, upscaler=ultra performance"
         );
         assert!(super::title_values_line(&[]).ends_with("values: "));
+    }
+
+    /// FAVELA (22/12): the rain of the wet weathers waits for a start until its
+    /// hook is in the game, then takes hold at once; the file's word reaches
+    /// the hook, and no word leaves the variable's.
+    #[test]
+    fn the_wet_weathers_rain_is_live_once_its_hook_is_in() {
+        use super::{SETTINGS, promoted};
+        use larp_game::settings::{Target, When};
+        let _held = super::test_globals();
+        let def = SETTINGS.iter().find(|s| s.key == "rain_fix").expect("the option");
+        assert_eq!((def.target, def.target.layer_default()), (Target::RainFix, Some("off")));
+        assert!(matches!(promoted(def), When::Start(_)));
+        for (value, want) in [(Some(1.0), Some(true)), (Some(0.0), Some(false)), (None, None)] {
+            super::ours_from(def.target, value, larp_gpu::DisplayFrom::Startup);
+            assert_eq!(crate::rainfix::chosen(), want, "{value:?}");
+        }
+        crate::rainfix::set_available();
+        assert_eq!(promoted(def), When::Now);
+        crate::rainfix::unset_available();
     }
 
     /// FAVELA (13/12): the options of `LIVE_SWITCHES` wait for the next start

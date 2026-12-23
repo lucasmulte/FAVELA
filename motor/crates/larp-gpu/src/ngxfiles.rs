@@ -143,6 +143,25 @@ pub(crate) fn parse_preset(variable: &str, text: Option<&str>, unset: u32, live:
     }
 }
 
+/// `LARP_DLSS_PRESET=card` (`placa`): by the card and the mode, as
+/// skuza-oss/vodka 0.9.0's Auto (`dlss.rs` `sr_preset`; GPL-3.0-or-later).
+/// NVIDIA's own per mode ([`nvidia_default_for`]: M for Performance, L for
+/// Ultra Performance, K for the rest), but K in every mode on RTX 20/30,
+/// which have no FP8 math for M and L; unless the DLSS INT8 Accelerator is
+/// asked (`int8`), whose modes are M's and L's. `None`: another value.
+pub(crate) fn sr_card_preset(text: Option<&str>, g: crate::extras::Generation, int8: bool) -> Option<Preset> {
+    use crate::extras::Generation;
+    let t = text?.trim();
+    if !["card", "placa"].iter().any(|w| t.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    let value = match g {
+        Generation::Rtx20 | Generation::Rtx30 if !int8 => PRESET_K,
+        _ => RECOMMENDED,
+    };
+    Some(Preset { value, warning: None })
+}
+
 /// `LARP_DLSS_PRESET`'s preset; `unset` when it is unset or no preset
 /// ([`sr_unset_preset`]).
 pub(crate) fn sr_preset_from(text: Option<&str>, unset: u32) -> Preset {
@@ -304,7 +323,8 @@ pub(crate) fn picked() -> &'static Picked {
         let sr_text = get("LARP_DLSS_PRESET");
         let (generation, int8) = (crate::extras::card_generation(), crate::extras::int8_asked());
         let unset = sr_unset_preset(generation, int8);
-        let sr = sr_preset_from(sr_text.as_deref(), unset);
+        let sr = sr_card_preset(sr_text.as_deref(), generation, int8)
+            .unwrap_or_else(|| sr_preset_from(sr_text.as_deref(), unset));
         let sr_source = match (&sr_text, unset) {
             (Some(_), _) if sr.warning.is_none() || sr.value != unset => "LARP_DLSS_PRESET",
             (_, PRESET_K) => "default for RTX 20/30 (larpcity/larp #6611)",
@@ -391,7 +411,7 @@ pub(crate) fn say_loaded(file: &'static str, said: &AtomicBool) {
             tracing::info!(
                 version = file_version(&path).as_deref().unwrap_or("unread"),
                 "DLSS: after {file} was asked for, a model loaded is {}",
-                path.display()
+                crate::nr_final::for_the_log(&path.display().to_string())
             );
         }
         return;
@@ -403,7 +423,7 @@ pub(crate) fn say_loaded(file: &'static str, said: &AtomicBool) {
     tracing::info!(
         version = file_version(&path).as_deref().unwrap_or("unread"),
         "DLSS: the model loaded is {}",
-        path.display()
+        crate::nr_final::for_the_log(&path.display().to_string())
     );
 }
 
@@ -447,6 +467,26 @@ fn loaded_like(prefix: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sr_preset_card_is_nvidias_per_mode_but_k_on_rtx_20_30() {
+        use crate::extras::Generation;
+        let value = |text, g, int8| sr_card_preset(Some(text), g, int8).map(|p| p.value);
+        for old in [Generation::Rtx20, Generation::Rtx30] {
+            assert_eq!(value("card", old, false), Some(PRESET_K));
+            assert_eq!(value("card", old, true), Some(RECOMMENDED));
+        }
+        for newer in [Generation::Rtx40, Generation::Rtx50OrNewer, Generation::Other] {
+            assert_eq!(value(" Placa ", newer, false), Some(RECOMMENDED));
+        }
+        // VODKA's table by mode: Performance M, Ultra Performance L, the rest K.
+        assert_eq!([0, 1, 2, 3].map(nvidia_default_for), [PRESET_M, PRESET_K, PRESET_K, 12]);
+        // What was asked before says the same as before.
+        for text in ["K", "recommended", "auto", "", "13"] {
+            assert_eq!(sr_card_preset(Some(text), Generation::Rtx30, false), None, "{text:?}");
+        }
+        assert_eq!(sr_card_preset(None, Generation::Rtx30, false), None);
+    }
 
     #[test]
     fn sr_preset_unset_stays_m_and_recommended_is_nvidias() {

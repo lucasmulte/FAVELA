@@ -17,6 +17,7 @@
 // Only diagnostics builds count and log.
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
@@ -189,6 +190,203 @@ const SAID_EACH: u64 = 16;
 
 fn owned_map() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, (usize, Owner)>> {
     OWNED.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A count alone on its cache line.
+#[repr(align(64))]
+struct Alone(AtomicU64);
+
+/// The changes of [`OWNED`], plus one: every change of the map moves it with
+/// the write lock still held ([`owned_write`]), so under the read lock it
+/// says which map is read, and a gap kept at another count is of an earlier
+/// map ([`Gaps`]). Never 0, the count of a gap not kept yet.
+static OWNED_SEQ: Alone = Alone(AtomicU64::new(1));
+
+/// [`OWNED`] to be written: the only way to it. And whether the map was
+/// asked for as writable: a refused take or a reservation that is not the
+/// pool's changes nothing, and the threads' gaps stand.
+struct OwnedWrite(std::sync::RwLockWriteGuard<'static, BTreeMap<usize, (usize, Owner)>>, bool);
+
+impl std::ops::Deref for OwnedWrite {
+    type Target = BTreeMap<usize, (usize, Owner)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for OwnedWrite {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.1 = true;
+        &mut self.0
+    }
+}
+
+impl Drop for OwnedWrite {
+    /// Before the lock is let go (the guard is dropped after this).
+    fn drop(&mut self) {
+        if self.1 {
+            OWNED_SEQ.0.fetch_add(1, Release);
+        }
+    }
+}
+
+fn owned_write() -> OwnedWrite {
+    OwnedWrite(OWNED.write().unwrap_or_else(|e| e.into_inner()), false)
+}
+
+/// `LARP_TAKEN_GAP`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GapUse {
+    Off,
+    On,
+    /// Every answer from a gap is asked of the map too.
+    Check,
+}
+
+/// `LARP_TAKEN_GAP` (read once, on by default since 0.6.28).
+fn gap_use() -> GapUse {
+    static USE: std::sync::OnceLock<GapUse> = std::sync::OnceLock::new();
+    *USE.get_or_init(|| {
+        let name = "LARP_TAKEN_GAP";
+        let said = std::env::var(name).unwrap_or_default();
+        let how = if said.trim().eq_ignore_ascii_case("check") {
+            GapUse::Check
+        } else if larp_core::switch::asked(name).unwrap_or(true) {
+            GapUse::On
+        } else {
+            GapUse::Off
+        };
+        if how != GapUse::Off {
+            tracing::info!(
+                target: "larp_gpu::host",
+                check = how == GapUse::Check,
+                "owned map: the reads' question about taken buffers answered from a gap the thread knows, the lock \
+                 only where it knows none or the map changed (LARP_TAKEN_GAP)"
+            );
+        }
+        how
+    })
+}
+
+/// Whether `LARP_TAKEN_GAP` is on: the structure builds' reads are then
+/// counted by thread too (`crate::safecopy::build_read`).
+#[inline]
+pub(crate) fn taken_gap() -> bool {
+    gap_use() != GapUse::Off
+}
+
+/// Addresses `[from, to)` no range of [`OWNED`] had a byte of when it was
+/// at the count `seq`.
+#[derive(Clone, Copy)]
+struct Gap {
+    seq: u64,
+    from: usize,
+    to: usize,
+}
+
+/// The gaps a thread keeps, the oldest replaced first, and what it asked
+/// since it last told ([`GAP_ASKS`]).
+struct Gaps {
+    kept: [Cell<Gap>; 4],
+    next: Cell<usize>,
+    asked: Cell<u64>,
+    locked: Cell<u64>,
+}
+
+thread_local! {
+    static GAPS: Gaps = const {
+        Gaps {
+            kept: [const { Cell::new(Gap { seq: 0, from: 0, to: 0 }) }; 4],
+            next: Cell::new(0),
+            asked: Cell::new(0),
+            locked: Cell::new(0),
+        }
+    };
+}
+
+/// With `LARP_TAKEN_GAP`: questions asked, those that took the lock, and
+/// with `check` the gaps' answers the map contradicted. Each thread tells
+/// its own [`GAP_TOLD`] questions at a time.
+static GAP_ASKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const GAP_TOLD: u64 = 1024;
+
+/// The gap of `map` around `[at, end)`: from the end of the last range
+/// starting below `end` to the start of the next one. None if that range
+/// has a byte of `[at, end)`.
+fn gap_around(map: &BTreeMap<usize, (usize, Owner)>, at: usize, end: usize) -> Option<(usize, usize)> {
+    let from = match map.range(..end).next_back() {
+        None => 0,
+        Some((_, v)) if v.0 <= at => v.0,
+        Some(_) => return None,
+    };
+    let to = map.range(end..).next().map_or(usize::MAX, |(&start, _)| start);
+    Some((from, to))
+}
+
+/// [`touches_taken`] of `[at, end)` with `LARP_TAKEN_GAP`. A gap holds no
+/// byte of any range, so a question inside one is answered as the map
+/// answers it: no. A yes is never kept, nor a no about bytes of the pool.
+fn touches_taken_by_gap(at: usize, end: usize, check: bool) -> bool {
+    GAPS.with(|gaps| {
+        let asked = gaps.asked.get() + 1;
+        gaps.asked.set(asked);
+        if asked == GAP_TOLD {
+            gaps.asked.set(0);
+            gap_told(asked, gaps.locked.replace(0));
+        }
+        let seq = OWNED_SEQ.0.load(Acquire);
+        let known = gaps.kept.iter().any(|g| {
+            let g = g.get();
+            g.seq == seq && g.from <= at && end <= g.to
+        });
+        if known && !check {
+            return false;
+        }
+        gaps.locked.set(gaps.locked.get() + 1);
+        let owned = owned_map();
+        let taken = meeting(&owned, at, end).any(|r| r.2 == Owner::Taken);
+        // (the count cannot move under the lock)
+        let now = OWNED_SEQ.0.load(Relaxed);
+        if known {
+            if taken && now == seq {
+                let nth = GAP_ASKS[2].fetch_add(1, Relaxed) + 1;
+                if nth <= SAID_EACH || nth.is_power_of_two() {
+                    tracing::error!(
+                        target: "larp_gpu::host",
+                        at = format_args!("{at:#x}"),
+                        end = format_args!("{end:#x}"),
+                        nth,
+                        "owned map gaps: a kept gap says no buffer is taken there and the map says one is"
+                    );
+                }
+            }
+            return taken;
+        }
+        if let Some((from, to)) = gap_around(&owned, at, end) {
+            let next = gaps.next.get();
+            gaps.kept[next].set(Gap { seq: now, from, to });
+            gaps.next.set((next + 1) % gaps.kept.len());
+        }
+        taken
+    })
+}
+
+/// A thread's `asked` questions, `locked` of them under the lock, go to the
+/// total; said each time it passes a multiple of 2^22.
+#[cold]
+fn gap_told(asked: u64, locked: u64) {
+    let before = GAP_ASKS[0].fetch_add(asked, Relaxed);
+    let locked = GAP_ASKS[1].fetch_add(locked, Relaxed) + locked;
+    if before >> 22 != (before + asked) >> 22 {
+        tracing::info!(
+            target: "larp_gpu::host",
+            asked = before + asked,
+            locked,
+            map_changes = OWNED_SEQ.0.load(Relaxed) - 1,
+            different = GAP_ASKS[2].load(Relaxed),
+            "owned map gaps: the questions so far and those that took the lock (LARP_TAKEN_GAP)"
+        );
+    }
 }
 
 /// The ranges of `map` sharing a byte with `[at, end)`, highest first.
@@ -470,13 +668,18 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 
 /// Whether any of `[at, at + len)` lies in a taken buffer
 /// (`crate::wcheap`): a read of title memory there reads bytes the GPU no
-/// longer keeps in it. One atomic load while no buffer is taken.
+/// longer keeps in it. One atomic load while no buffer is taken; with
+/// `LARP_TAKEN_GAP` no lock inside a gap the thread knows.
 #[inline]
 pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     if !ANY_TAKEN.load(Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    match gap_use() {
+        GapUse::Off => {}
+        how => return touches_taken_by_gap(at, end, how == GapUse::Check),
+    }
     meeting(&owned_map(), at, end).any(|r| r.2 == Owner::Taken)
 }
 
@@ -625,7 +828,7 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
 /// of it is the GPU's already.
 pub(crate) fn take(start: usize, len: usize) -> bool {
     let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
-    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    let mut owned = owned_write();
     if meeting(&owned, start, end).next().is_some() {
         return false;
     }
@@ -642,7 +845,7 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 /// creation that failed). Returns the exclusive end of the released range;
 /// None if none was taken there.
 pub(crate) fn untake(start: usize) -> Option<usize> {
-    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    let mut owned = owned_write();
     let Some(&(end, Owner::Taken)) = owned.get(&start) else { return None };
     owned.remove(&start);
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
@@ -905,7 +1108,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if title_placed && (kind, flags, protect) != POOL {
         return;
     }
-    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    let mut owned = owned_write();
     let end = base + len;
     if (kind, flags, protect) == POOL {
         POOL_PLACEMENTS.fetch_add(1, Relaxed);
@@ -1588,9 +1791,165 @@ mod tests {
         assert_eq!(untake(base), Some(base + 0x1000));
         assert!(!in_taken(base, 0x1000));
         assert!(!touches_taken(base, 0x1000));
+        // (both move under the write lock only: other tests take buffers too)
+        let _still = owned_map();
         if TAKEN_NOW[0].load(Relaxed) == 0 {
             assert!(!ANY_TAKEN.load(Acquire));
         }
+    }
+
+    /// The map's own answer, as without `LARP_TAKEN_GAP`.
+    fn by_map(map: &BTreeMap<usize, (usize, Owner)>, at: usize, end: usize) -> bool {
+        meeting(map, at, end).any(|r| r.2 == Owner::Taken)
+    }
+
+    /// A small repeatable sequence of numbers (xorshift).
+    fn draw(state: &mut u64) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state as usize
+    }
+
+    /// Every question inside a gap has the map's answer, no, and a gap is
+    /// given exactly where no range has a byte of the question.
+    #[test]
+    fn a_gap_answers_as_the_map_does() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..200 {
+            let mut map = BTreeMap::new();
+            let mut at = draw(&mut state) % 64;
+            for _ in 0..round % 12 {
+                let end = at + 1 + draw(&mut state) % 32;
+                map.insert(at, (end, if draw(&mut state) % 3 == 0 { Owner::Pool } else { Owner::Taken }));
+                // (0: ranges that touch)
+                at = end + draw(&mut state) % 40;
+            }
+            if round % 5 == 0 {
+                map.insert(usize::MAX - 16, (usize::MAX, Owner::Taken));
+            }
+            for _ in 0..500 {
+                let from = if draw(&mut state) % 8 == 0 { usize::MAX - draw(&mut state) % 40 } else { draw(&mut state) % 700 };
+                let end = from.saturating_add((draw(&mut state) % 40).max(1));
+                let gap = gap_around(&map, from, end);
+                assert_eq!(gap.is_none(), meeting(&map, from, end).next().is_some(), "{from:#x}..{end:#x} in {map:?}");
+                let Some((a, b)) = gap else { continue };
+                assert!(a <= from && end <= b);
+                for _ in 0..4 {
+                    let q = a + draw(&mut state) % (b - a).max(1);
+                    let e = q.saturating_add(1 + draw(&mut state) % 40).min(b);
+                    assert!(!by_map(&map, q, e), "{q:#x}..{e:#x} of the gap {a:#x}..{b:#x} in {map:?}");
+                }
+            }
+        }
+    }
+
+    /// Whether the thread answers `[at, end)` with no lock.
+    fn knows(at: usize, end: usize) -> bool {
+        let seq = OWNED_SEQ.0.load(Acquire);
+        GAPS.with(|g| g.kept.iter().any(|g| g.get().seq == seq && g.get().from <= at && end <= g.get().to))
+    }
+
+    /// A take inside a kept gap is seen by the next question, a release too;
+    /// no yes is kept. (Other tests may move the count meanwhile: a gap then
+    /// is only asked again.)
+    #[test]
+    fn a_take_inside_a_kept_gap_is_seen() {
+        let base = 0x5556_0000_0000usize;
+        for _ in 0..1000 {
+            assert!(!touches_taken_by_gap(base, base + 8, false));
+            assert!(take(base, 0x1000));
+            assert!(touches_taken_by_gap(base + 0xff8, base + 0x1000, false));
+            assert!(!knows(base, base + 8));
+            assert!(!touches_taken_by_gap(base + 0x1000, base + 0x1008, false));
+            assert!(!touches_taken_by_gap(base - 8, base, false));
+            assert!(touches_taken_by_gap(base, base + 8, false));
+            assert_eq!(untake(base), Some(base + 0x1000));
+            assert!(!touches_taken_by_gap(base, base + 8, false));
+        }
+        assert_eq!(GAP_ASKS[2].load(Relaxed), 0);
+    }
+
+    /// Only what changes the map ends the gaps kept of it.
+    #[test]
+    fn a_refused_take_leaves_the_count() {
+        let marked = Cell::new(false);
+        let write = |change: bool| {
+            let mut owned = owned_write();
+            let before = OWNED_SEQ.0.load(Relaxed);
+            assert!(owned.get(&0x5559_0000_0000).is_none());
+            if change {
+                owned.remove(&0x5559_0000_0000);
+            }
+            marked.set(owned.1);
+            before
+        };
+        let before = write(false);
+        assert!(!marked.get());
+        write(true);
+        assert!(marked.get());
+        assert!(OWNED_SEQ.0.load(Relaxed) > before);
+    }
+
+    /// A buffer taken by another thread is seen by one with a warm gap over
+    /// it once it is told of the take.
+    #[test]
+    fn a_take_told_to_another_thread_is_seen_there() {
+        use std::sync::mpsc::channel;
+        let base = 0x5557_0000_0000usize;
+        let (told, tell) = (channel::<bool>(), channel::<()>());
+        let (to, from) = (told.0, told.1);
+        let (back, answered) = (tell.0, tell.1);
+        let asks = std::thread::spawn(move || {
+            while let Ok(taken) = from.recv() {
+                assert_eq!(touches_taken_by_gap(base + 16, base + 24, false), taken);
+                assert_eq!(touches_taken_by_gap(base + 16, base + 24, true), taken);
+                back.send(()).unwrap();
+            }
+        });
+        for _ in 0..5000 {
+            to.send(false).unwrap();
+            answered.recv().unwrap();
+            assert!(take(base, 64));
+            to.send(true).unwrap();
+            answered.recv().unwrap();
+            assert!(untake(base).is_some());
+        }
+        drop(to);
+        asks.join().unwrap();
+    }
+
+    /// Takes and releases under seven asking threads: no kept gap
+    /// contradicts the map, and a buffer that stays taken is always met.
+    #[test]
+    fn gaps_stand_with_the_map_under_takes() {
+        let base = 0x5558_0000_0000usize;
+        assert!(take(base + 0x10_0000, 0x100));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for n in 0..7usize {
+                let done = &done;
+                s.spawn(move || {
+                    let mut state = 0x1234_5678_9abc_def1u64 + n as u64;
+                    while !done.load(Relaxed) {
+                        let at = base + draw(&mut state) % 0x4000;
+                        touches_taken_by_gap(at, at + 8, true);
+                        assert!(touches_taken_by_gap(base + 0x10_0080, base + 0x10_0088, false));
+                    }
+                });
+            }
+            // (asserted after the threads are told to end: they would wait for ever)
+            let mut right = true;
+            for n in 0..20_000usize {
+                let at = base + n % 64 * 0x100;
+                right &= take(at, 0x80);
+                right &= untake(at).is_some();
+            }
+            done.store(true, Relaxed);
+            assert!(right);
+        });
+        assert!(untake(base + 0x10_0000).is_some());
+        assert_eq!(GAP_ASKS[2].load(Relaxed), 0);
     }
 
     #[test]

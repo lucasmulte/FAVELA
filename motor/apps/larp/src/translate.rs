@@ -328,11 +328,11 @@ pub fn run(
     );
     // FAVELA (fa-lote-forks 16/12): what the batch's translator switches did, when any is on.
     if larp_shader::emit::lote_switches() != 0 {
-        let [shifts, denoms, same_page, fast_fault] = larp_shader::emit::lote_counts();
+        let [shifts, denoms, same_page, fast_fault, block_words] = larp_shader::emit::lote_counts();
         println!(
             "lote         switches {:#x}: {shifts} raw view shifts from the table word, {denoms} legacy guard tests of a \
              never-zero quotient left out, {same_page} node second halves by page test, {fast_fault} fault places in the \
-             missing branch",
+             missing branch, {block_words} list words read from the block of constants",
             larp_shader::emit::lote_switches()
         );
     }
@@ -603,19 +603,23 @@ fn check(
         ));
     }
     // The stage's root signature dwords, its list words read as root constants
-    // (`LARP_LIST_WORD_ROOT`) and its promoted table constant views.
+    // (`LARP_LIST_WORD_ROOT`) and its promoted table views (`LARP_PROMOTE_TABLE_CBV`,
+    // `LARP_PROMOTE_TABLE_SRV_CB`; the room by `LARP_PROMOTE_ROOM_EXACT`).
     if t.list {
         let words = shader
             .user_data
             .iter()
             .filter(|u| u.root == larp_shader::RootType::Other(emit::USER_LIST_WORD))
             .count();
+        let srvs = shader.promoted_cbvs.iter().filter(|p| p.2 & emit::PROMOTED_SRV != 0).count();
         t.lines.push(format!(
-            "{}  root dwords {}; list words {}; promoted {}",
+            "{}  root dwords {}; list words {}; promoted {} ({} constant, {} shader resource)",
             label(),
             shader.root_dwords(),
             words,
-            shader.promoted_cbvs.len()
+            shader.promoted_cbvs.len(),
+            shader.promoted_cbvs.len() - srvs,
+            srvs
         ));
     }
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {

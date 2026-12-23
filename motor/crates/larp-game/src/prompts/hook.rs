@@ -290,11 +290,16 @@ impl<'a> InMemory<'a> {
     /// `None` when the text names no movie, or one shorter than a movie's
     /// header or larger than this module copies.
     fn parse(text: &'a str) -> Option<Self> {
+        Self::parse_up_to(text, LARGEST_MOVIE_BYTES)
+    }
+
+    /// As [`Self::parse`], for a movie of `largest` bytes at most.
+    fn parse_up_to(text: &'a str, largest: usize) -> Option<Self> {
         let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        (address != 0 && (gfx::HEADER_BYTES..=largest).contains(&len)).then_some(Self {
             address,
             len,
             tag,
@@ -636,6 +641,29 @@ unsafe fn watched(location: *const Location, out: *mut UiString) {
     );
 }
 
+/// The controls page's probe ([`super::sonda`]): the request and its answer,
+/// and the movie's bytes when the store has just put them in memory. Only
+/// read.
+///
+/// # Safety
+/// `location` and `out` are the caller's record and its answer string, the
+/// title's function having just assigned the answer.
+unsafe fn probed(location: *const Location, out: *mut UiString) {
+    // SAFETY: the caller's.
+    let (Location { kind, name }, answer) = unsafe { (location.read_unaligned(), out.read_unaligned()) };
+    // SAFETY: strings of the caller's, alive for this call.
+    let (name, answer) = unsafe { (UiText::read(name), UiText::read(answer)) };
+    let answer = answer.as_ref().map_or("", UiText::as_str);
+    super::sonda::movie(kind, name.as_ref().map_or("", UiText::as_str), answer, || {
+        if Request::try_from(kind) != Ok(Request::HandedOver) {
+            return None;
+        }
+        let memory = InMemory::parse_up_to(answer, super::sonda::LARGEST_KEPT_BYTES)?;
+        // SAFETY: the store has just read the movie into the bytes it names.
+        Some(unsafe { std::slice::from_raw_parts(memory.address as *const u8, memory.len) }.into())
+    });
+}
+
 /// The title's movie address function, with the icon movie's address
 /// replaced by our copy's.
 ///
@@ -650,6 +678,10 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     unsafe { (title.build_address)(this, out, location) };
     if out.is_null() || location.is_null() {
         return;
+    }
+    if super::sonda::on() {
+        // SAFETY: as below: the caller's record and its answer string.
+        unsafe { probed(location, out) };
     }
     if MOVIES_WATCHED.load(Ordering::Relaxed) > 0 {
         // SAFETY: as below: the caller's record and its answer string.
@@ -769,6 +801,24 @@ static CLASS_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 /// another way, which keeps the look of the load.
 static ICON_LOOKUPS: AtomicU32 = AtomicU32::new(0);
 static PROBES: AtomicU64 = AtomicU64::new(0);
+/// When the title first looked up an icon class: its first screen with a
+/// button to press, the start screen ([`first_icon_at`]).
+static FIRST_ICON: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// Whether the title's lookup of its icon classes comes through here
+/// ([`class_lookup`]): without it (another build, `LARP_PROMPTS=xbox`)
+/// [`first_icon_at`] never says anything.
+pub fn lookups_seen() -> bool {
+    CLASS_LOOKUP.load(Ordering::Acquire) != 0
+}
+
+/// When the title first put a button's picture on a screen: its start
+/// screen ("press to begin") has come up. `None`: not yet, or never seen
+/// here ([`lookups_seen`]).
+pub fn first_icon_at() -> Option<std::time::Instant> {
+    FIRST_ICON.get().copied()
+}
+
 /// The first lookups of an icon class are said one by one.
 const MOST_LOOKUPS_SAID: u32 = 24;
 
@@ -785,6 +835,9 @@ fn note_lookup(name: &[u8], live: bool) {
         return;
     }
     let times = ICON_LOOKUPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if times == 1 {
+        let _ = FIRST_ICON.set(std::time::Instant::now());
+    }
     if times <= MOST_LOOKUPS_SAID {
         tracing::info!(
             times,
@@ -829,6 +882,9 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
     let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
         // SAFETY: the caller's string data, `len` bytes long, alive for the call.
         .then(|| unsafe { std::slice::from_raw_parts(name, len as usize) });
+    if let Some(name) = asked.filter(|&name| name != LOOK_PROBE) {
+        super::sonda::class(name);
+    }
     if let Some(alternate) = asked.and_then(redirected) {
         // SAFETY: the title's arguments, with a name of ours that lives as
         // long as the process.
@@ -858,9 +914,9 @@ mod tests {
     use super::super::playstation::tests::title_like;
     use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
     use super::{
-        CLASS_LOOKUP, EXPORTED, InMemory, LARGEST_MOVIE_BYTES, Location, Request,
+        CLASS_LOOKUP, EXPORTED, FIRST_ICON, InMemory, LARGEST_MOVIE_BYTES, Location, Request,
         TEXT_BUFFER_BYTES, TITLE, Title, UiString, UiText, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS,
-        WANTED, address_text, class_lookup, holds_object, movie_address, redirected,
+        WANTED, address_text, class_lookup, first_icon_at, holds_object, lookups_seen, movie_address, note_lookup, redirected,
     };
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -1187,6 +1243,22 @@ mod tests {
             }
             assert_eq!(object(&out), expected, "answer {answer}");
         }
+    }
+
+    /// The start screen's sign: the first lookup of one of the icon movie's classes, and it alone.
+    #[test]
+    fn the_first_icon_looked_up_is_kept_and_nothing_else_counts() {
+        CLASS_LOOKUP.store(stand_in as *const () as usize, Ordering::Release);
+        assert!(lookups_seen());
+        if FIRST_ICON.get().is_none() {
+            note_lookup(LOOK_PROBE, true);
+            note_lookup(b"flash.display.MovieClip", false);
+            assert_eq!(first_icon_at(), None, "the live icons' probe and other classes are no icon on a screen");
+        }
+        note_lookup(b"platform_xbsx.input_icons.Main_Button_33", true);
+        let first = first_icon_at().expect("an icon class was looked up");
+        note_lookup(b"platform_xbsx.input_icons.Main_Button_30", true);
+        assert_eq!(first_icon_at(), Some(first), "the first one stays");
     }
 
     #[test]

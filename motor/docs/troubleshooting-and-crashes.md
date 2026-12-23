@@ -78,7 +78,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:**
   1. Open `Larp\data\7952987A\settings.ini` and **delete the `resolution = ...` line** so the game boots cleanly again.
   2. Keep Output Resolution at default (`3840x2160` on Series X, `1920x1080` on Series S) and use **`Upscaler Scale`** in the `F10` menu (`DLSS Quality` / `Balanced` / `Performance`) to adjust internal rendering resolution!
-  3. For **21:9 / 32:9 Ultrawide**, install the [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) mod rather than editing `settings.ini` alone.
+  3. This was the case of old versions: this engine sizes that pool for every resolution it offers. For **21:9, 32:9, 16:10, 3:2 and 4:3** choose the shape in the launcher or in `F10` > Tela e FPS > **Formato da tela**. Do not install the VI-Ultrawide mod (`dxgi.dll`) as well: its patches are already in the engine and both change the same places.
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`

@@ -1,8 +1,8 @@
 # Código-fonte do motor FAVELA / FAVELA engine source
 
-Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.26** (motor **FAVELA-42**), como exige a GPL-3.0. É a árvore do commit **c3c112a** (`c3c112ad266a0d3c048040407cd026b852a89112`) do ramo de integração do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders do jogo (nem corrigidos nem traduzidos) e sem arquivos de nenhum jogo.
+Esta pasta é o **código-fonte correspondente** ao `favela-motor.exe` do instalador **0.6.28** (motor **FAVELA-44**), como exige a GPL-3.0. É a árvore do commit **3b22a16** (`3b22a16fb7d3a860110e3c46820ac98e7053d657`) do ramo de integração do projeto (apenas os arquivos versionados), **sem** `target/`, sem tabelas BCPack, sem shaders do jogo (nem corrigidos nem traduzidos) e sem arquivos de nenhum jogo.
 
-This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.26** (engine **FAVELA-42**), as the GPL-3.0 requires: the tree of commit **c3c112a** (`c3c112ad266a0d3c048040407cd026b852a89112`) of the project's integration branch (tracked files only), **without** `target/`, BCPack tables, any of the game's shaders (corrected or translated) and any game file.
+This folder is the **corresponding source** of the `favela-motor.exe` in installer **0.6.28** (engine **FAVELA-44**), as the GPL-3.0 requires: the tree of commit **3b22a16** (`3b22a16fb7d3a860110e3c46820ac98e7053d657`) of the project's integration branch (tracked files only), **without** `target/`, BCPack tables, any of the game's shaders (corrected or translated) and any game file.
 
 Diferenças em relação ao commit (só textos, para não publicar caminhos do PC de desenvolvimento): os caminhos de desenvolvimento `D:\…` viraram `X:\favela…` (comentários, documentação e alguns testes), um texto de teste perdeu o nome de uma pasta de pacote do Windows, e os finais de linha estão em LF. O `perfis-qualidade.ini` entra no executável (`include_str!`): no binário, essa linha de comentário ainda traz o caminho original; os valores são os mesmos. Arquivos tocados:
 
@@ -20,15 +20,19 @@ Differences from the commit (text only, so that no development-PC paths are publ
 - `crates/larp-gpu/src/overlay.rs`: caminho de desenvolvimento -> X:\favela (2x)
 - `crates/larp-gpu/src/splash.rs`: caminho de desenvolvimento -> X:\favela (3x)
 - `crates/larp-hle/src/audio_watch/patience.rs`: caminho de desenvolvimento -> X:/favela (1x)
+- `crates/larp-hle/src/audio_watch/route.rs`: caminho de desenvolvimento -> X:/favela (1x)
 - `crates/larp-hle/src/modules/saveinfo.rs`: pasta de pacote do Windows -> App_x (1x)
+- `crates/larp-hle/src/settings/menu/desenho/tests.rs`: caminho de desenvolvimento -> X:\favela (1x)
 - `crates/larp-hle/src/settings/menu/inicio/tests.rs`: caminho de desenvolvimento -> X:\favela (2x)
 - `docs/dlss5-design.md`: caminho de desenvolvimento -> X:\favela (1x)
-- `tools/dlss5-prova/plano-1-streamline.json`: caminho de desenvolvimento -> X:\favela (9x)
-- `tools/dlss5-prova/plano-2-cor.json`: caminho de desenvolvimento -> X:\favela (9x)
-- `tools/dlss5-prova/plano-3-movimento-gente-noite.json`: caminho de desenvolvimento -> X:\favela (8x)
-- `tools/dlss5-prova/plano-4-tempo.json`: caminho de desenvolvimento -> X:\favela (6x)
-- `tools/dlss5-prova/plano-5-desligado.json`: caminho de desenvolvimento -> X:\favela (4x)
-- `tools/dlss5-prova/planos.py`: caminho de desenvolvimento -> X:\favela (3x)
+- `tools/dlss5-prova/plano-1a-streamline.json`: caminho de desenvolvimento -> X:\favela (6x)
+- `tools/dlss5-prova/plano-1b-pasta.json`: caminho de desenvolvimento -> X:\favela (4x)
+- `tools/dlss5-prova/plano-1c-ngx.json`: caminho de desenvolvimento -> X:\favela (3x)
+- `tools/dlss5-prova/plano-2-cor.json`: caminho de desenvolvimento -> X:\favela (27x)
+- `tools/dlss5-prova/plano-3-movimento-gente-noite.json`: caminho de desenvolvimento -> X:\favela (24x)
+- `tools/dlss5-prova/plano-4-tempo.json`: caminho de desenvolvimento -> X:\favela (16x)
+- `tools/dlss5-prova/plano-5-desligado.json`: caminho de desenvolvimento -> X:\favela (8x)
+- `tools/dlss5-prova/planos.py`: caminho de desenvolvimento -> X:\favela (4x)
 
 ## Compilar / Build
 

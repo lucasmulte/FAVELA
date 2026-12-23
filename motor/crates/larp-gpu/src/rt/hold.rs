@@ -90,6 +90,9 @@ unsafe impl Sync for Builds {}
 
 #[derive(Default)]
 struct Held {
+    /// The batch the title's calls join (`LARP_RT_TRAIL`), whose list runs right before this
+    /// one: sealed as it goes from here.
+    trail: Option<trail::Trail>,
     jobs: Vec<Job>,
     calls: u64,
     /// The scratch of `jobs`.
@@ -109,15 +112,31 @@ impl Builds {
             *self.held() = Held::default();
         }
     }
+
+    /// Whether a batch is open here of which `is` says yes, with no build held behind it.
+    pub(super) fn trail_is(&self, is: impl FnOnce(&trail::Trail) -> bool) -> bool {
+        let held = self.held();
+        held.jobs.is_empty() && held.trail.as_ref().is_some_and(is)
+    }
+
+    pub(super) fn trail_opened(&self, open: trail::Trail) {
+        self.held().trail = Some(open);
+    }
+
+    pub(super) fn with_trail(&self, f: impl FnOnce(&mut trail::Trail)) {
+        if let Some(open) = self.held().trail.as_mut() {
+            f(open);
+        }
+    }
 }
 
 /// The ranges of the title's scratch held builds use: none is given twice.
 #[derive(Default)]
-struct Taken(Vec<(u64, u64)>);
+pub(super) struct Taken(Vec<(u64, u64)>);
 
 impl Taken {
     /// Takes `[at, at + len)` if no range taken meets it.
-    fn take(&mut self, at: u64, len: u64) -> bool {
+    pub(super) fn take(&mut self, at: u64, len: u64) -> bool {
         let end = at + len;
         if self.0.iter().any(|&(a, e)| at < e && a < end) {
             return false;
@@ -166,6 +185,12 @@ fn takes(jobs: &[Job]) -> bool {
 /// Whether `s` takes the update `j` in place.
 fn stands(s: &Structure, j: &Job) -> bool {
     !s.top && s.updatable && s.gpu == j.dest && s.lease.is_none() && update_keeps_counts(j.cleared, s.cleared)
+}
+
+/// The updates of `jobs` whose structure is gone, or takes them no more, are left out.
+pub(super) fn keep_standing(jobs: &mut Vec<Job>) {
+    let m = map_read();
+    jobs.retain(|j| m.as_ref().and_then(|m| m.get(&j.dest)).is_some_and(|s| stands(s, j)));
 }
 
 /// The title's build call of `jobs` on its list `list`: held (`None`), or
@@ -218,7 +243,10 @@ pub(super) fn push(list: usize, mut jobs: Vec<Job>) -> Option<Vec<Job>> {
 /// Whether `list` holds builds.
 #[inline]
 pub(crate) fn holding(list: &HostList) -> bool {
-    on() && !list.waits().builds.held().jobs.is_empty()
+    on() && {
+        let held = list.waits().builds.held();
+        !held.jobs.is_empty() || held.trail.is_some()
+    }
 }
 
 /// Before a build call that is not held, a rehydrate or a structure copy on
@@ -249,13 +277,22 @@ pub(crate) fn before_textures(list: &HostList) {
 pub(crate) fn passed(list: &HostList, globals: &[Global]) {
     let mut held = list.waits().builds.held();
     count(PASSED, 1);
-    for g in globals {
-        join(&mut held.behind, *g);
+    if !held.jobs.is_empty() {
+        for g in globals {
+            join(&mut held.behind, *g);
+        }
+    }
+    // (The batch runs ahead of this list, where the barrier stands: what the builds of the
+    // calls after it are to wait for, it waits for too. A barrier of the title's older kind
+    // comes with nothing said: any before any.)
+    if let Some(open) = held.trail.as_mut() {
+        let globals = if globals.is_empty() { std::slice::from_ref(&crate::barriers::FULL) } else { globals };
+        open.barrier(globals.to_vec());
     }
 }
 
 /// Adds `g` to `all`, joined to one there if D3D12 takes one barrier for both.
-fn join(all: &mut Vec<Global>, g: Global) {
+pub(super) fn join(all: &mut Vec<Global>, g: Global) {
     for one in all.iter_mut() {
         if let Some(both) = merge::joined(one, &g) {
             *one = both;
@@ -272,17 +309,16 @@ pub(crate) fn flush(list: &HostList) {
     if !on() {
         return;
     }
-    let Held { mut jobs, calls, behind, .. } = std::mem::take(&mut *list.waits().builds.held());
+    let Held { trail, mut jobs, calls, behind, .. } = std::mem::take(&mut *list.waits().builds.held());
+    // (Sealed: work comes, which goes in this list, behind it.)
+    drop(trail);
     if jobs.is_empty() {
         return;
     }
     // (A structure whose memory the title took back meanwhile, on another thread, is gone:
     // nothing can name what its update would have written.)
     let all = jobs.len();
-    {
-        let m = map_read();
-        jobs.retain(|j| m.as_ref().and_then(|m| m.get(&j.dest)).is_some_and(|s| stands(s, j)));
-    }
+    keep_standing(&mut jobs);
     count(GONE, (all - jobs.len()) as u64);
     if !jobs.is_empty()
         && let Some(ready) = made()
@@ -299,7 +335,7 @@ pub(crate) fn flush(list: &HostList) {
             );
         }
         count(BATCHES, 1);
-        if record_jobs(ready, list, jobs, false) {
+        if repeats::timed(repeats::RECORD, || record_jobs(ready, list, jobs, false)) {
             // Our passes set the compute root signature and pipeline; the draw state is not at
             // hand here, so the next draw or dispatch sets all of it again.
             list.leave_pass_state();

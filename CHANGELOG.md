@@ -3,7 +3,7 @@
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
 ## 0.6.28
-Lançador 0.6.28 + motor <!--motor-0.6.28-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.28/motor)). 
+Lançador 0.6.28 + motor <!--motor-0.6.28-->**FAVELA-44** (commit [`3b22a16`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.28/motor)). 
 
 Quem está na 0.6.26, na 0.6.25 ou na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão. A 0.6.27 não foi publicada: tudo o que ela teria está aqui.
 

@@ -11,7 +11,7 @@ pub fn run(
     execute: bool,
     console: Option<Console>,
     stream_budget: Option<u64>,
-    card_budget: Option<u64>,
+    card_budget: Option<larp_hle::cardmem::CardBudget>,
     title_args: &[String],
 ) -> Result<()> {
     use std::sync::Arc;
@@ -62,6 +62,16 @@ pub fn run(
         tracing::info!(target: "larp_gpu::host", "experimento do F10 ligado: {var}={value} (em medição; settings.ini [experimentos])");
         println!("experiment     {var}={value}");
     }
+    // FAVELA (22/12): the card was lost in the last two runs (AMD's and Intel's cards): the ways of
+    // working those drivers have had trouble with are off for this start (`LARP_SAFE_START`).
+    for (var, value) in larp_hle::safestart::begin(title_data.join("favela-placa-quedas.txt")) {
+        tracing::warn!(target: "larp_gpu::host", "the card was lost in the last runs: a careful start sets {var}={value} (LARP_SAFE_START=0: never)");
+        println!("careful start  {var}={value}");
+    }
+    // After both, which set switches (the F10's may turn the PC's rules off), and before any of the
+    // title's code is there.
+    #[cfg(windows)]
+    larp_loader::configure_instructions();
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
     larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
@@ -99,6 +109,9 @@ pub fn run(
     } else {
         tracing::info!(target: "larp_gpu::host", "frame batch take: recovery off (LARP_BATCH_TAKE_WAIT=0)");
     }
+    // `LARP_FRAME_BATCH_POOL` (by itself on a processor of few threads): more of those contexts.
+    // SAFETY: the image is mapped and none of its code has run.
+    unsafe { crate::batch_contexts::install(&hash, image.base()) };
 
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -149,7 +162,7 @@ pub fn run(
         larp_hle::prep::console_word(larp_hle::console::current()),
     );
     println!("ray tracing    {}", if larp_hle::host_ray_tracing() { "by the card's RT cores" } else { "off" });
-    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    larp_hle::cardmem::ask(card_budget);
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -191,6 +204,8 @@ pub fn run(
     // Global illumination ultra's empty reflection ranges made finite (vodka #533, Nerr f73e22b;
     // LARP_GI_ULTRA_FIX=0: as shipped).
     // SAFETY: the verified image is mapped at its base and no title thread has started.
+    unsafe { crate::gi_ultra::full_reflections(image.base(), image.info().size_of_image as usize) };
+    // SAFETY: as above.
     unsafe { crate::gi_ultra::install(image.base(), image.info().size_of_image as usize) };
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
@@ -206,6 +221,10 @@ pub fn run(
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
         use larp_game::prompts::{self, hook::Wanted};
+        // (The probe of the title's controls page, before the hooks it reads through.)
+        if let Some(said) = prompts::sonda::start() {
+            println!("controls page  {said}");
+        }
         let named = std::env::var("LARP_PROMPTS").ok();
         let wanted: Option<(&str, Wanted)> = match named.as_deref().and_then(prompt_style) {
             Some(None) => None,
@@ -259,12 +278,19 @@ pub fn run(
     unsafe { larp_hle::pause_sair::probe_before_hooks(image.base()) };
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // FAVELA: off unless asked for (`LARP_RECORD_ORDER`).
+    crate::record_order::install(&hash, image.base());
+    // FAVELA: on unless switched off (`LARP_RT_LIST_PREFETCH=0`).
+    crate::list_prefetch::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     // FAVELA: both off unless asked for (`LARP_ALLOC16_RACE_FIX`, `LARP_ALLOC16_WATCH`).
     crate::alloc16::install(&hash, image.base());
+    // FAVELA: reads only, off unless asked for (`LARP_SCENE_QUEUE_WATCH`).
+    // SAFETY: the mapped title image, never unmapped.
+    unsafe { crate::scene_queue::install(image.base(), image.info().size_of_image as usize) };
     let pools_enlarged = crate::hooks::capacities(&hash, image.base());
     // 13/12, Series S DLAA (vodka bc10254c): the render pools and the back buffers' block all patched for
     // the output this run asks for, the upscaler may render natively there (larp_gpu::dlss::native_allowed).
@@ -286,10 +312,13 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
+    crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // FAVELA: off unless asked for (`LARP_RAIN_FIX`).
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::tex_jobs(&hash, image.base());
     #[cfg(feature = "diagnostics")]
@@ -320,6 +349,9 @@ pub fn run(
     // reads and logs; `LARP_MENU_JOGO_TEXT=1` wraps the title's lookup of texts; the row "Sair do jogo"
     // in Configurações > Tela > Motor FAVELA, with its texts, unless `LARP_MENU_JOGO_SAIR=0`.)
     unsafe { larp_hle::menu_jogo::install(image.base()) };
+    // SAFETY: as above. (FAVELA: the subtitles read aloud, `subtitle_reader` or `LARP_LEITOR`, and
+    // their probe, `LARP_LEGENDA_SONDA=1`; nothing is placed with the three off.)
+    unsafe { larp_hle::voz::instala_leitor(image.base()) };
     // SAFETY: as above. ("Sair do jogo" under Configurações in the pause menu's list, after the
     // options menu's probe saw the image as it was: `LARP_PAUSE_SAIR` unset or `probe` only logs,
     // `lista` adds the entry only at the builder `LARP_PAUSE_SAIR_RET` names, `loja` ends on Loja
@@ -532,6 +564,23 @@ pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<
 
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
     env.map_or(setting == Some("on"), |value| value == "1")
+}
+
+#[cfg(test)]
+mod order_tests {
+    /// FAVELA (22/12): the F10's line that turns the PC's rules off did nothing while something
+    /// asked for them before it was a variable: whatever is read first holds for the run.
+    #[test]
+    fn the_f10s_switches_are_variables_before_the_processors_are_read() {
+        let run = include_str!("run.rs");
+        let at = |what: &str| run.find(what).unwrap_or_else(|| panic!("{what}"));
+        let set = at("larp_hle::settings::apply_experiments(&settings)");
+        let read = at("larp_loader::configure_instructions();");
+        assert!(set < read && read < at("larp_loader::load(&prepared"));
+        assert!(!run[..set].contains("pc_rules") && !run[..set].contains("asked_by_pc"));
+        // What runs before both reads no switch of the instructions.
+        assert!(!include_str!("../../../crates/larp-loader/src/crash.rs").contains("configure("));
+    }
 }
 
 #[cfg(test)]

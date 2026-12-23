@@ -159,6 +159,9 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// FAVELA (22/12): the shape of the screen, a way to choose the size above by it: read from
+    /// the resolution and never kept (`larp_hle::settings` menu `formato`).
+    ScreenShape,
     /// FAVELA (19/12): a screen effect of the title's camera kept (1, the
     /// title's own) or left out (0), by [`CameraEffect`].
     Camera(CameraEffect),
@@ -168,6 +171,9 @@ pub enum Target {
     /// FAVELA (19/12): the layer's caches given up when the card's use passes
     /// the system's budget (`larp_gpu::cardmem::ask_trim`): 0 off, 1 on.
     VramTrim,
+    /// FAVELA (22/12): rain in the season's wet weathers that bring none in
+    /// the free roam (`larp_hle::rainfix`): 0 off, 1 on.
+    RainFix,
     /// FAVELA (16/12, build de teste do dono): an experiment in measurement: the variable `.0`
     /// (a `LARP_*` switch) given the value `.1` at the next start when the line is on
     /// (`larp_hle::settings::apply_experiments`, before the title and any translation read it),
@@ -206,6 +212,7 @@ impl Target {
             Target::Mechanic(Mechanic::Fov(_)) => Some("game"),
             Target::Mechanic(Mechanic::VehicleAutoCenter) => Some("on"),
             Target::Mechanic(Mechanic::NoLetterbox) => Some("off"),
+            Target::Mechanic(Mechanic::HudPlacement) => Some("edges"),
             Target::Language => Some("English"),
             Target::FpsCounter => Some("off"),
             Target::PrepCpuLimit => Some("100%"),
@@ -219,7 +226,8 @@ impl Target {
             Target::Overlay(OverlayPart::Position) => Some("top_left"),
             Target::Overlay(OverlayPart::Opacity | OverlayPart::Size) => Some("100%"),
             Target::Overlay(OverlayPart::Graph) => Some("12s"),
-            Target::VramTrim => Some("off"),
+            Target::VramTrim | Target::RainFix => Some("off"),
+            Target::ScreenShape => Some("auto"),
         }
     }
 
@@ -261,6 +269,8 @@ impl Target {
             | Target::Camera(_)
             | Target::Overlay(_)
             | Target::VramTrim
+            | Target::RainFix
+            | Target::ScreenShape
             | Target::Language => false,
         }
     }
@@ -322,6 +332,10 @@ pub enum Mechanic {
     /// The cinema bars of cutscenes and the idle camera (`larp_hle::mechanics::letterbox`, from
     /// skuza-oss/vodka #340): 0 kept (the game's), 1 removed. A code patch made once, at start.
     NoLetterbox,
+    /// FAVELA (22/12): where the HUD goes on a screen wider than 16:9
+    /// (`larp_hle::mechanics::hud_centro`): 0 at the edges (the game's), 1 inside the 16:9 in the
+    /// middle. A hook made once, at start; shown beside the resolution, not in Mecânicas.
+    HudPlacement,
 }
 
 /// FAVELA: the gameplay views that each have a field of view of their own (larpcity/larp
@@ -340,7 +354,55 @@ pub fn is_mechanic(key: &str) -> bool {
     SETTINGS
         .iter()
         .find(|s| s.key == key)
-        .is_some_and(|s| matches!(s.target, Target::FirstPerson | Target::Mechanic(_)))
+        .is_some_and(|s| s.key != HUD_PLACEMENT_KEY && matches!(s.target, Target::FirstPerson | Target::Mechanic(_)))
+}
+
+/// FAVELA (22/12): the shape of a screen, by the name the menus and the launcher give it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    Wide16x9,
+    Wide16x10,
+    Ultra21x9,
+    Ultra32x9,
+    Three2,
+    Four3,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 6] = [Shape::Wide16x9, Shape::Wide16x10, Shape::Ultra21x9, Shape::Ultra32x9, Shape::Three2, Shape::Four3];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Shape::Wide16x9 => "16:9",
+            Shape::Wide16x10 => "16:10",
+            Shape::Ultra21x9 => "21:9",
+            Shape::Ultra32x9 => "32:9",
+            Shape::Three2 => "3:2",
+            Shape::Four3 => "4:3",
+        }
+    }
+
+    /// The shape of a `width` x `height` screen: the nearest, and none more than 3% off (21:9
+    /// is sold as 64:27, 43:18 and 12:5, all of them it).
+    pub fn of(width: u32, height: u32) -> Option<Shape> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let aspect = f64::from(width) / f64::from(height);
+        let off = |s: Shape| {
+            let of = |a: f64| (aspect / a).max(a / aspect);
+            match s {
+                Shape::Wide16x9 => of(16.0 / 9.0),
+                Shape::Wide16x10 => of(1.6),
+                Shape::Ultra21x9 => of(64.0 / 27.0).min(of(43.0 / 18.0)).min(of(2.4)),
+                Shape::Ultra32x9 => of(32.0 / 9.0),
+                Shape::Three2 => of(1.5),
+                Shape::Four3 => of(4.0 / 3.0),
+            }
+        };
+        let near = Self::ALL.into_iter().min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
+        (off(near) <= 1.03).then_some(near)
+    }
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -540,6 +602,10 @@ pub const FOV_FIRST_ON_FOOT_KEY: &str = "fov_first_on_foot";
 pub const FOV_FIRST_VEHICLE_KEY: &str = "fov_first_vehicle";
 pub const VEHICLE_AUTO_CENTER_KEY: &str = "vehicle_auto_center";
 pub const NO_LETTERBOX_KEY: &str = "no_letterbox";
+/// FAVELA (22/12): the row "Formato da tela" ([`Target::ScreenShape`]); no line of the file.
+pub const SHAPE_KEY: &str = "screen_shape";
+/// FAVELA (22/12): `hud_placement = edges|center`; `LARP_HUD_PLACEMENT` wins over the file.
+pub const HUD_PLACEMENT_KEY: &str = "hud_placement";
 
 /// FAVELA: why the cinema bars' option waits for the next start: its patch of the game's code is
 /// made before the game runs, once (game code is not rewritten while it runs).
@@ -571,6 +637,10 @@ const fn fov(key: &'static str, label: &'static str, about: &'static str, view: 
         env: Some(env),
     }
 }
+
+/// FAVELA (22/12): why the rain of the wet weathers waits for a start where
+/// its hook is not in the game yet (`larp_hle::rainfix::available`).
+pub const RAIN_FIX_WHEN: &str = "the weather's hook goes into the game before it runs, once, at start";
 
 /// FAVELA (19/12): why the camera's effects wait for the next start: the
 /// title's programs are taken in with or without them once.
@@ -712,7 +782,16 @@ pub const HELD_WITHOUT_RAYS: &[(&str, &str)] = &[
     ("rt_dynamic_shadows", "off"),
     ("rt_local_shadows", "low"),
     ("rt_directional_shadows", "low"),
+    // (FAVELA 22/12: the layer makes no structure without them. The title still sizes and calls
+    // for them by this; that nothing else follows it is deduced, a photo is to show it. Until
+    // then only a processor of few threads holds it by itself: `bvh_held_on` in larp-hle.)
+    (BVH_QUALITY_KEY, "low"),
 ];
+
+/// The quality of the title's ray-tracing structures, and the variable that holds it at its
+/// least without the host's rays on any processor (`1`), or leaves it as chosen (`0`).
+pub const BVH_QUALITY_KEY: &str = "bvh_quality";
+pub const BVH_QUALITY_HELD_ENV: &str = "LARP_BVH_QUALITY_HELD";
 
 /// Those of [`HELD_WITHOUT_RAYS`] held at the same value with the host's rays too, because
 /// programs the title traces with above it do not translate, with ray queries or without: a
@@ -723,13 +802,13 @@ pub const HELD_WITHOUT_RAYS: &[(&str, &str)] = &[
 /// descriptor read only as data"). To be emptied when they translate.
 pub const HELD_WITH_RAYS_TOO: &[&str] = &["rt_local_shadows"];
 
-/// FAVELA (18/12): the global illumination's key, the value it is held at while its
-/// ultra shows blue artifacts on the owner's PC (speckles and bands of blue/purple on
-/// ceilings, wooden walls and glass; "high" is clean - report
-/// `noite-1712-gi-ultra-codigo-2026-12-18.md`), and the variable that releases the
-/// hold for the A/B captures that prove a fix. The hold itself is the settings
-/// layer's (`held_gi_option` in larp-hle): the file keeps what it says, the title
-/// is given [`GI_HELD_VALUE`]. To be dropped when ultra is clean.
+/// FAVELA (18/12): the global illumination's key, the value given where no level is
+/// asked for, and the variable of the hold: `1` gives [`GI_HELD_VALUE`] at most, as
+/// from 18/12 to 23/12, when ultra showed blue artifacts on the owner's PC (speckles
+/// and bands of blue/purple on ceilings, wooden walls and glass of a motel room;
+/// report `noite-1712-gi-ultra-codigo-2026-12-18.md`). Unset since 0.6.28: ultra asked
+/// for runs as ultra. The hold itself is the settings layer's (`held_gi_option` in
+/// larp-hle): the file keeps what it says.
 pub const GI_QUALITY_KEY: &str = "global_illumination_quality";
 pub const GI_HELD_VALUE: &str = "high";
 pub const GI_ULTRA_HELD_ENV: &str = "LARP_GI_ULTRA_HELD";
@@ -927,6 +1006,17 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: SHAPE_KEY,
+        page: Page::Picture,
+        label: "Screen shape",
+        about: "The shape of the picture: 16:9, 16:10, 21:9, 32:9, 3:2 or 4:3. Choosing one chooses the resolution of that shape that goes best with your monitor. In a shape that is not your monitor's the picture has black bars. Takes effect at the next start.",
+        target: Target::ScreenShape,
+        // (In the order of [`Shape::ALL`].)
+        choices: &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("3:2", 4.0), c("4:3", 5.0)],
+        when: When::Start("the title makes its window and back buffers at this size once, at start"),
+        env: None,
+    },
+    Setting {
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
@@ -938,28 +1028,49 @@ pub const SETTINGS: &[Setting] = &[
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size. Sizes past the five (FAVELA:
-        // the ultrawide ones, 13/12 the 16:10 ones and 1600x900) are put
+        // the ultrawide ones, 13/12 the 16:10 ones and 1600x900, 22/12
+        // 3:2, 4:3, 32:9 at 1080 and 5120x2160) are put
         // in that list's slot 1 by `apps/larp` (`ultrawide`, `hooks`
         // `ui_pool_for_resolution`) so the mode is the one asked for.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
-            c("3840x2160", size(3840, 2160)),
+            c("5120x2160", size(5120, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x2400", size(3840, 2400)),
+            c("3840x2160", size(3840, 2160)),
             c("3840x1600", size(3840, 1600)),
+            c("3840x1080", size(3840, 1080)),
             c("3440x1440", size(3440, 1440)),
+            c("2880x1920", size(2880, 1920)),
+            c("2880x1800", size(2880, 1800)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("2560x1080", size(2560, 1080)),
+            c("2160x1440", size(2160, 1440)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1600x1200", size(1600, 1200)),
             c("1600x900", size(1600, 900)),
+            c("1440x1080", size(1440, 1080)),
+            c("1440x900", size(1440, 900)),
+            c("1280x960", size(1280, 960)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
+    },
+    Setting {
+        key: HUD_PLACEMENT_KEY,
+        page: Page::Picture,
+        label: "HUD position",
+        about: "Where the HUD goes on a screen wider than 16:9 (21:9, 32:9). Edges: at the edges of the screen, the game's own. Center: inside the 16:9 in the middle, so it is not far from where you look. On 16:9 and narrower screens it changes nothing. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::Mechanic(Mechanic::HudPlacement),
+        choices: &[c("edges", 0.0), c("center", 1.0)],
+        when: NO_LETTERBOX_WHEN,
+        env: Some("LARP_HUD_PLACEMENT"),
     },
     Setting {
         key: "frame_rate",
@@ -1319,6 +1430,17 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_VRAM_TRIM"),
     },
+    // FAVELA (22/12)
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain in the season's wet weathers",
+        about: "In the free roam some of the season's wet weathers bring no falling rain: on, it falls in them too. Missions and cutscenes stay as they are. The game's version 1.0.2.1 only.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Start(RAIN_FIX_WHEN),
+        env: Some("LARP_RAIN_FIX"),
+    },
     Setting {
         key: "scaling_mode",
         page: Page::Picture,
@@ -1550,7 +1672,7 @@ pub const SETTINGS: &[Setting] = &[
     experiment("exp_list_word_root_off", "Experimento: desligar a T2 list word na raiz", "A T2 (LARP_LIST_WORD_ROOT: a list word lida em lugar fixo vira root constant, menos leituras de tabela) vem LIGADA nesta build. Ligar esta linha a DESLIGA (LARP_LIST_WORD_ROOT=0). Com INLINE_SHIFTS ligado ela já se desliga sozinha (as duas ainda não se juntam).", "LARP_LIST_WORD_ROOT", "0"),
     experiment("exp_inline_shifts", "Experimento: shifts embutidos", "Em medição. LARP_INLINE_SHIFTS (lote dos forks): o deslocamento da tabela vai na própria palavra, uma leitura a menos por recurso.", "LARP_INLINE_SHIFTS", "1"),
     experiment("exp_legacy_denom_floor", "Experimento: piso do denominador legado", "Em medição. LARP_LEGACY_DENOM_FLOOR (lote dos forks): divisão legada com piso no denominador, menos instruções.", "LARP_LEGACY_DENOM_FLOOR", "1"),
-    experiment("exp_discard_zero", "Experimento: descarte sem zerar", "Em medição. LARP_DISCARD_ZERO (lote dos forks): barreiras de textura que só descartam conteúdo deixam de zerar.", "LARP_DISCARD_ZERO", "1"),
+    experiment("exp_discard_zero", "Experimento: zerar o que o jogo descarta", "Correção de imagem, sem prova ainda. LARP_DISCARD_ZERO (lote dos forks): a textura que o jogo descarta inteira e depois só escreve em parte é zerada, como no console (quadradinhos brancos no vidro dos carros). Custa uma cópia por descarte.", "LARP_DISCARD_ZERO", "1"),
     experiment("exp_fast_commit", "Experimento: commit rápido de pipelines", "Em medição. LARP_FAST_COMMIT (lote dos forks): o carregamento do mundo para de consultar pipelines quando a resposta já não muda (menos CPU).", "LARP_FAST_COMMIT", "1"),
     experiment("exp_rq_branch", "Experimento: RayQuery com desvio", "Desligado nesta build: na pilha ele CUSTOU +2,2 ms (decomposição de 17/12), apesar de −1,23 ms sozinho. Fica de fora até a causa ser achada. Ligar esta linha o liga (LARP_RQ_BRANCH=1), só para comparar.", "LARP_RQ_BRANCH", "1"),
     experiment("exp_mesh_counts", "Experimento: contagens exatas dos mesh", "Em medição. LARP_MESH_COUNTS=exact: o mesh shader declara as contagens exatas de vértices e primitivas.", "LARP_MESH_COUNTS", "exact"),
@@ -1568,8 +1690,40 @@ pub const SETTINGS: &[Setting] = &[
     experiment("exp_dlss_mask_check", "Experimento: M4 máscara reativa do DLSS", "Correção de fidelidade, sem prova ainda. LARP_DLSS_MASK_CHECK (Kelvaroq M4): a máscara reativa só vai ao Ray Reconstruction quando o NGX consegue lê-la.", "LARP_DLSS_MASK_CHECK", "1"),
     experiment("exp_hdr_linear_ui", "Experimento: M1 interface em luz linear no HDR", "Correção de fidelidade, sem prova ainda. LARP_HDR_LINEAR_UI (Kelvaroq M1): no HDR10 com plano de interface, a interface é composta sobre a cena em luz linear.", "LARP_HDR_LINEAR_UI", "1"),
     experiment("exp_hdr_metadata", "Experimento: M2 metadados HDR do monitor", "Correção de fidelidade, sem prova ainda. LARP_HDR_METADATA (Kelvaroq M2): SetHDRMetaData(HDR10) e a saída do monitor depois de SetColorSpace1.", "LARP_HDR_METADATA", "1"),
+    experiment("exp_d16_bias", "Experimento: sombra dos faróis na escala certa", "Correção de fidelidade, sem prova ainda. LARP_D16_BIAS (Beer, larp-more-better 0.8.1): o desvio de profundidade das sombras de 16 bits do jogo multiplicado por 256, para valer o mesmo na nossa profundidade de 24 bits.", "LARP_D16_BIAS", "1"),
+    experiment("exp_frame_pacing", "Even frame intervals", "Option, not measured. LARP_FRAME_PACING=1 (VODKA 0.9.0, @MiB119): the title's blocking wait for the flip held to an even interval; stands aside with frame generation.", "LARP_FRAME_PACING", "1"),
+    experiment("exp_secondary_mip_bias", "Sharper textures with an upscaler", "Option, not measured. LARP_SECONDARY_MIP_BIAS=1 (VODKA 0.9.0, ilovetoscam): the texture level bias the title gives its upscaler.", "LARP_SECONDARY_MIP_BIAS", "1"),
+    experiment("exp_aniso_16", "Anisotropic filtering at 16x", "Option, not measured. LARP_ANISO_16=1 (VODKA 0.9.0, larp-more-better).", "LARP_ANISO_16", "1"),
+    experiment("exp_full_reflections", "Ray-traced reflections at full resolution", "Option, not measured. LARP_FULL_REFLECTIONS=1 (VODKA 0.9.0, larp-more-better): four times the rays.", "LARP_FULL_REFLECTIONS", "1"),
+    experiment("exp_pc_rules_off", "This PC's automatic rules off", "Not tested on every processor and card. LARP_PC_RULES=0: what the engine chooses by itself for this processor, card maker and card memory is not chosen. What guards against a lost card stays.", "LARP_PC_RULES", "0"),
     experiment("exp_sharpener_cas", "Experimento: afiador CAS no lugar do NIS", "Sem prova ainda (A/B visual pendente). LARP_SHARPENER=cas: AMD FidelityFX CAS (MIT) no lugar do NIS quando a nitidez for maior que 0. Sem esta linha, o NIS como na 0.6.17.", "LARP_SHARPENER", "cas"),
 ];
+
+#[cfg(test)]
+mod shape_tests {
+    use super::{SETTINGS, Shape, size_of};
+
+    #[test]
+    fn every_resolution_has_its_shape_and_every_shape_a_resolution() {
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert_eq!(def.choices.len(), 24);
+        let mut of = [0; 6];
+        for c in def.choices {
+            let (w, h) = size_of(c.value);
+            assert_eq!(c.text, format!("{w}x{h}"));
+            let shape = Shape::of(w, h).unwrap_or_else(|| panic!("{}", c.text));
+            of[Shape::ALL.iter().position(|&s| s == shape).unwrap()] += 1;
+        }
+        // 16:9, 16:10, 21:9, 32:9, 3:2, 4:3
+        let row = SETTINGS.iter().find(|s| s.key == super::SHAPE_KEY).unwrap();
+        assert!(row.choices.iter().map(|c| c.text).eq(Shape::ALL.map(Shape::name)));
+        assert_eq!(of, [6, 7, 4, 2, 2, 3]);
+        assert_eq!(Shape::of(1366, 768), Some(Shape::Wide16x9));
+        assert_eq!(Shape::of(1080, 1920), None);
+        assert_eq!(Shape::of(1280, 1024), None);
+        assert_eq!(Shape::of(0, 1080), None);
+    }
+}
 
 #[cfg(test)]
 mod mechanics_tests {

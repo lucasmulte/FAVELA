@@ -1,0 +1,43 @@
+{
+ "rota": "nenhuma",
+ "minutos": 8,
+ "aceite": "No registro (larp_gpu): ACEITO = 'DLSS 5: neural rendering feature made (NGX feature 18)' e depois 'first finished frame evaluated'; RECUSADO = 'the core refused the neural rendering feature (NGX feature 18)' com o codigo em result=. A linha 'DLSS 5 state: ... code=...' repete o resultado. S1 = ajustes do dono (Streamline, geracao dinamica e RR); S2 = o mesmo sem RR. Um aceito basta. Recusado: para, registra o codigo e nao tenta contornar. A DLL nao e copiada nem empacotada.",
+ "bracos": [
+  {
+   "id": "S1-dono",
+   "motor": "dlss5",
+   "save": "c33p",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1",
+    "LARP_DLSS5": "3",
+    "LARP_DLSS5_PROVA": "1",
+    "LARP_DLSS_LOG": "1",
+    "LARP_STREAMLINE_LOG": "X:\\favela\\integ\\cenas\\logs\\d5sl"
+   },
+   "ajustes": {}
+  },
+  {
+   "id": "S2-semRR",
+   "motor": "dlss5",
+   "save": "c33p",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1",
+    "LARP_DLSS5": "3",
+    "LARP_DLSS5_PROVA": "1",
+    "LARP_DLSS_LOG": "1",
+    "LARP_STREAMLINE_LOG": "X:\\favela\\integ\\cenas\\logs\\d5sl"
+   },
+   "ajustes": {
+    "ray_reconstruction": "off"
+   }
+  }
+ ]
+}

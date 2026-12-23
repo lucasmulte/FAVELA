@@ -108,6 +108,8 @@ const NO_LADDER: &[&str] = &[
     "overlay_position",
     "overlay_graph",
     "vehicle_auto_center",
+    "hud_placement",
+    "screen_shape",
     "upscaler",
     "display_mode",
     "frame_generator",
@@ -129,6 +131,12 @@ const OWN_NO_LADDER: &[&str] = &[
     "pad_look_curve",
     "pad_source",
     "mark_key",
+    "audio_device",
+    "audio_layout",
+    "subtitle_reader",
+    "subtitle_reader_voices",
+    "subtitle_reader_what",
+    "subtitle_reader_key",
 ];
 
 /// The mods that pick a value of a scale, and those that pick one of a list.
@@ -337,8 +345,8 @@ mod tests {
         assert_eq!(at("upscaler_mode", "native"), (8, Some(7)));
         assert_eq!(at("upscaler_mode", "ultra performance"), (8, Some(0)));
         assert_eq!(at("texture_detail", "full"), (3, Some(2)));
-        assert_eq!(at("resolution", "3840x2160"), (14, Some(13)));
-        assert_eq!(at("resolution", "1280x720"), (14, Some(0)));
+        assert_eq!(at("resolution", "3840x2160"), (24, Some(21)));
+        assert_eq!(at("resolution", "1280x720"), (24, Some(0)));
         assert_eq!(at("scaling_mode", "1/1"), (11, Some(10)));
         assert_eq!(at("anti_lag_max_fps", "off"), (11, Some(10)));
         assert_eq!(at("frame_generation", "6x"), (6, Some(5)));

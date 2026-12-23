@@ -337,6 +337,7 @@ mod tests {
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
                 promoted_cbvs: l.promoted_cbvs,
+                list_block: l.list_block,
             }
         }
 

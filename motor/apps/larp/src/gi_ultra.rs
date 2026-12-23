@@ -43,13 +43,27 @@
 //! result is first multiplied by a ramp of the roughness (from 0.01 to 0.015 as the image has it,
 //! from 0.2 to 0.25 for material kind 2), so a mirror-like surface (still water) keeps its rays with any of
 //! these ranges; and the constants take the lower of the row's range and one the title sets while
-//! it runs, not read here. The guard's values stay as they are by default; three
-//! switches tell the causes apart, each off unless set:
-//! `LARP_GI_ULTRA_FIX_WIDE=high` gives the two ranges high's values (`=0` leaves the shipped ones);
+//! it runs, not read here. Three switches tell the causes apart, each off unless set:
+//! `LARP_GI_ULTRA_FIX_WIDE=high` gives the two ranges high's values;
 //! `LARP_GI_ULTRA_REFLECT=half` gives the ultra row the other rows' shift of the reflections'
 //! size (+0x20, +0x24, +0x28: opaque, alpha, water; 1 for 0), half the screen's as the console
 //! runs them; `LARP_GI_ULTRA_TAPS=high` gives it high's counts of the reflection filters' taps
 //! (+0x2c, +0x30: 2 for 16, which the constants make 8 for 64 in the spatial filters).
+//!
+//! FAVELA (2026-12-22, from larp-more-better v0.8.1 82a3657a's `rtultra.rs`, GPL-3.0-or-later):
+//! two more switches to tell the blue of the motel's ceiling apart, each off unless set. Where that
+//! fork is asked for ultra it gives the row high's atlas of light probes (+0xF0: 16 for 32), for 32
+//! overflowed in pink and blue in mirrors indoors there, and high's spacing of them (+0x00, +0x04,
+//! +0x0C). `LARP_GI_ULTRA_ATLAS=high` is the first alone, `LARP_GI_ULTRA_PROBES=high` the second
+//! alone. That the blue here is that one is not known; high's spacing has fewer probes than
+//! ultra's: it is for finding the cause, not for playing.
+//!
+//! FAVELA (2026-12-23, s28-gicausa): the two further ranges are left as shipped again, so ultra
+//! keeps all its rays. The speckle the guard hid came from the reflections' temporal resolves,
+//! whose group memory is too small for a trace as wide as the screen: columns of colour every eight
+//! pixels, repaired since 20/12 (`LARP_GI_ULTRA_CACHE`). The same walk through the motel without the
+//! guard: 9 frames of 221 with strong points and 11 with weak ones on 18/12, none of 265 now.
+//! `LARP_GI_ULTRA_FIX_WIDE=1` puts the guard back.
 //!
 //! Every byte of the four rows' ranges is compared first; on any difference (another build)
 //! nothing is written. `LARP_GI_ULTRA_FIX=0` writes nothing.
@@ -77,7 +91,7 @@ const GUARDED: [f32; 4] = [0.75, 1.0, 0.75, 0.75];
 
 /// The two further range-shaped fields of a row (see the header): their offsets, each row's
 /// shipped value there (low to ultra, from the shipped image's bytes), and what the ultra row
-/// gets (medium's value at the same offset).
+/// gets where the guard is asked for (medium's value at the same offset).
 const RANGES_WIDE: [usize; 2] = [0x60, 0x70];
 const SHIPPED_WIDE: [[[f32; 4]; 2]; 4] = [
     [[0.5, 1.0, 0.5, 0.5], [0.25, 0.75, 0.25, 0.25]],
@@ -87,13 +101,14 @@ const SHIPPED_WIDE: [[[f32; 4]; 2]; 4] = [
 ];
 const GUARDED_WIDE: [[f32; 4]; 2] = [[0.5, 1.0, 0.5, 0.5], [0.25, 0.75, 0.25, 0.25]];
 
-/// The row the two further ranges take this run: medium's by default (test build 0.6.22, see the
-/// header), high's with `LARP_GI_ULTRA_FIX_WIDE=high`; none with `=0`/`off`, as shipped.
+/// The row the two further ranges take this run: none, as shipped, unless asked (since 23/12, see
+/// the header); medium's with `LARP_GI_ULTRA_FIX_WIDE=1` (`on`, `medium`: the default from the test
+/// build 0.6.22 until then), high's with `=high`.
 fn wide_asked() -> Option<(&'static str, [[f32; 4]; 2])> {
     match std::env::var("LARP_GI_ULTRA_FIX_WIDE").as_deref().map(str::trim) {
-        Ok("0" | "off") => None,
+        Ok("1" | "on" | "medium") => Some(("medium", GUARDED_WIDE)),
         Ok("high") => Some(("high", SHIPPED_WIDE[HIGH])),
-        _ => Some(("medium", GUARDED_WIDE)),
+        _ => None,
     }
 }
 
@@ -111,7 +126,7 @@ struct Counts {
     shipped: [u32; 4],
 }
 
-const COUNTS: [Counts; 2] = [
+const COUNTS: [Counts; 6] = [
     Counts {
         switch: "LARP_GI_ULTRA_REFLECT",
         value: "half",
@@ -125,6 +140,34 @@ const COUNTS: [Counts; 2] = [
         what: "the reflection filters' counts of taps",
         fields: &[0x2C, 0x30],
         shipped: [2, 2, 2, 16],
+    },
+    Counts {
+        switch: "LARP_GI_ULTRA_ATLAS",
+        value: "high",
+        what: "the probes' atlas",
+        fields: &[0xF0],
+        shipped: [16, 16, 16, 32],
+    },
+    Counts {
+        switch: "LARP_GI_ULTRA_PROBES",
+        value: "high",
+        what: "the probes' spacing",
+        fields: &[0x00],
+        shipped: [32, 32, 32, 8],
+    },
+    Counts {
+        switch: "LARP_GI_ULTRA_PROBES",
+        value: "high",
+        what: "the probes' multiple",
+        fields: &[0x04],
+        shipped: [2, 4, 4, 1],
+    },
+    Counts {
+        switch: "LARP_GI_ULTRA_PROBES",
+        value: "high",
+        what: "the probes' scale (bits of a float: 2.0 for 4.0)",
+        fields: &[0x0C],
+        shipped: [0x4000_0000, 0x4000_0000, 0x4000_0000, 0x4080_0000],
     },
 ];
 
@@ -158,6 +201,53 @@ unsafe fn take_counts(table: usize, counts: &Counts) -> bool {
         counts.switch, counts.value, counts.what, counts.shipped[HIGH], counts.shipped[ULTRA]
     );
     true
+}
+
+/// The three kinds of surface's shift of the reflections' size (opaque, alpha, water).
+const REFLECT: &[usize] = COUNTS[0].fields;
+
+/// `LARP_FULL_REFLECTIONS` (off by default): gives the rows below ultra the ultra row's shift of
+/// the reflections' size (0: traced at the screen's own size), when all four rows of `table` hold
+/// this build's; whether it did. From skuza-oss/vodka v0.9.0 `full_reflections` (GPL-3.0; Beer,
+/// larp-more-better, freyandere #5090).
+fn full_size(table: &mut [u8]) -> bool {
+    let at = |row: usize, field: usize| row * ROW + field..row * ROW + field + 4;
+    let as_shipped = COUNTS[0].shipped.iter().enumerate().all(|(row, shipped)| {
+        REFLECT.iter().all(|&field| table.get(at(row, field)) == Some(&shipped.to_le_bytes()[..]))
+    });
+    if as_shipped {
+        for row in 0..ULTRA {
+            for &field in REFLECT {
+                table[at(row, field)].copy_from_slice(&COUNTS[0].shipped[ULTRA].to_le_bytes());
+            }
+        }
+    }
+    as_shipped
+}
+
+/// [`full_size`] on the image mapped at `base` (`size` bytes), with the switch.
+///
+/// # Safety
+/// As [`install`]'s. Before it: `LARP_GI_ULTRA_REFLECT` changes the row this compares.
+pub unsafe fn full_reflections(base: usize, size: usize) {
+    if !larp_core::switch::on("LARP_FULL_REFLECTIONS") {
+        return;
+    }
+    if TABLE + 4 * ROW > size {
+        tracing::info!(target: "larp_gpu::host", "full reflections: the image is too small for this build's table; nothing written");
+        return;
+    }
+    // SAFETY: the table is inside the mapped image (checked above), writable, and nothing else
+    // reads or writes it before the title runs (by the caller).
+    let table = unsafe { std::slice::from_raw_parts_mut((base + TABLE) as *mut u8, 4 * ROW) };
+    if full_size(table) {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "full reflections: LARP_FULL_REFLECTIONS: the ray-traced reflections are traced at the screen's own size at every global illumination level"
+        );
+    } else {
+        tracing::warn!(target: "larp_gpu::host", "full reflections: the quality table is not this build's; nothing written");
+    }
 }
 
 /// Guards the ultra row of the image mapped at `base` (`size` bytes).
@@ -252,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn the_three_ranges_and_the_wide_ones_are_guarded_unless_wide_is_turned_off() {
+    fn the_three_ranges_are_guarded_and_the_wide_ones_only_when_asked() {
         // SAFETY: these tests are the only callers of `install` in this binary's test run.
         unsafe { std::env::remove_var("LARP_GI_ULTRA_FIX") };
         unsafe { std::env::remove_var("LARP_GI_ULTRA_FIX_WIDE") };
@@ -262,24 +352,26 @@ mod tests {
         for range in RANGES {
             assert_eq!(get(&img, ULTRA, range), GUARDED, "+{range:#x}");
         }
-        // By default the two further ranges are guarded too (test build 0.6.22).
-        for (i, range) in RANGES_WIDE.iter().enumerate() {
-            assert_eq!(get(&img, ULTRA, *range), GUARDED_WIDE[i], "+{range:#x}");
+        // By default the two further ranges stay as shipped (since 23/12: every ray ultra asks for).
+        for range in RANGES_WIDE {
+            assert_eq!(get(&img, ULTRA, range), [1.0, 1.0, 1.0, 1.0], "+{range:#x}");
         }
         // Other rows untouched.
         assert_eq!(get(&img, 2, 0x80), SHIPPED[2]);
 
-        unsafe { std::env::set_var("LARP_GI_ULTRA_FIX_WIDE", "0") };
-        let mut img = fake_image();
-        // SAFETY: as above.
-        unsafe { install(img.as_mut_ptr() as usize, img.len()) };
-        unsafe { std::env::remove_var("LARP_GI_ULTRA_FIX_WIDE") };
-        // Turned off: the two further ranges stay as shipped; the three proven ones do not.
-        for range in RANGES_WIDE {
-            assert_eq!(get(&img, ULTRA, range), [1.0, 1.0, 1.0, 1.0], "+{range:#x}");
-        }
-        for range in RANGES {
-            assert_eq!(get(&img, ULTRA, range), GUARDED, "+{range:#x}");
+        // The guard of the test build 0.6.22, where it is asked for; `0` is the default said aloud.
+        for (said, wide) in [("0", SHIPPED_WIDE[ULTRA]), ("off", SHIPPED_WIDE[ULTRA]), ("1", GUARDED_WIDE), (" medium ", GUARDED_WIDE)] {
+            unsafe { std::env::set_var("LARP_GI_ULTRA_FIX_WIDE", said) };
+            let mut img = fake_image();
+            // SAFETY: as above.
+            unsafe { install(img.as_mut_ptr() as usize, img.len()) };
+            unsafe { std::env::remove_var("LARP_GI_ULTRA_FIX_WIDE") };
+            for (i, range) in RANGES_WIDE.iter().enumerate() {
+                assert_eq!(get(&img, ULTRA, *range), wide[i], "{said:?}: +{range:#x}");
+            }
+            for range in RANGES {
+                assert_eq!(get(&img, ULTRA, range), GUARDED, "{said:?}: +{range:#x}");
+            }
         }
 
         unsafe { std::env::set_var("LARP_GI_ULTRA_FIX_WIDE", "high") };
@@ -360,8 +452,9 @@ mod tests {
             let before = table.clone();
             // SAFETY: `table` holds the four rows and outlives the call.
             assert!(unsafe { take_counts(table.as_mut_ptr() as usize, counts) });
-            for (at, (old, new)) in before.iter().zip(&table).enumerate() {
-                assert_eq!(old != new, counts.fields.iter().any(|f| ULTRA * ROW + f == at), "+{at:#x}");
+            // (By the word: a float's change is not in its first byte.)
+            for (n, (old, new)) in before.chunks_exact(4).zip(table.chunks_exact(4)).enumerate() {
+                assert_eq!(old != new, counts.fields.iter().any(|f| ULTRA * ROW + f == 4 * n), "+{:#x}", 4 * n);
             }
             // made once already: the row is no longer this build's, nothing is written
             let made = table.clone();
@@ -369,6 +462,35 @@ mod tests {
             assert!(!unsafe { take_counts(table.as_mut_ptr() as usize, counts) });
             assert_eq!(made, table);
         }
+    }
+
+    #[test]
+    fn the_levels_below_ultra_take_its_reflections_size_only_in_this_build() {
+        let shipped = || {
+            let mut table = vec![7u8; 4 * ROW];
+            for (row, v) in COUNTS[0].shipped.iter().enumerate() {
+                for field in REFLECT {
+                    table[row * ROW + field..row * ROW + field + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            table
+        };
+        let mut table = shipped();
+        assert!(full_size(&mut table));
+        for (at, (old, new)) in shipped().iter().zip(&table).enumerate() {
+            let field = at / ROW < ULTRA && REFLECT.contains(&(at % ROW));
+            assert_eq!((*old, *new), if field { (1, 0) } else { (*old, *old) }, "+{at:#x}");
+        }
+        // made once already, another build's, or cut short: nothing is written
+        let made = table.clone();
+        assert!(!full_size(&mut table));
+        assert_eq!(table, made);
+        let mut other = shipped();
+        other[2 * ROW + 0x24] = 2;
+        let before = other.clone();
+        assert!(!full_size(&mut other));
+        assert_eq!(other, before);
+        assert!(!full_size(&mut shipped()[..3 * ROW]));
     }
 
     #[test]

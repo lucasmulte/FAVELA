@@ -381,11 +381,12 @@ fn parse_compiler_guard(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Whether the guard is on for `asked` on a card of `vendor`: unset, on AMD only (the faults of
-/// `amdxc64.dll` it was made for: an RX 9070 XT played on, 9677 pipelines made after one); NVIDIA
-/// and Intel unchanged unless asked.
+/// Whether the guard is on for `asked` on a card of `vendor`: unset, on AMD (the faults of
+/// `amdxc64.dll` it was made for: an RX 9070 XT played on, 9677 pipelines made after one) and,
+/// since 22/12, on Intel (`igc64.dll`, UNTESTED there; larp-more-better guards it too); NVIDIA
+/// unchanged unless asked.
 fn compiler_guard_for(asked: Option<bool>, vendor: crate::amdgen::Vendor) -> bool {
-    asked.unwrap_or(vendor == crate::amdgen::Vendor::Amd)
+    asked.unwrap_or(matches!(vendor, crate::amdgen::Vendor::Amd | crate::amdgen::Vendor::Intel))
 }
 
 /// Whether `Create*PipelineState` calls run inside the SEH guard (`LARP_COMPILER_GUARD`).
@@ -398,7 +399,7 @@ fn compiler_guard_enabled() -> bool {
             target: "larp_gpu::host",
             on,
             vendor = vendor.name(),
-            "pipelines: SEH guard around host Create*PipelineState (LARP_COMPILER_GUARD: AMD on, others off unless set)"
+            "pipelines: SEH guard around host Create*PipelineState (LARP_COMPILER_GUARD: AMD and Intel on, others off unless set)"
         );
         on
     })
@@ -1791,9 +1792,11 @@ mod seh_tests {
     }
 
     #[test]
-    fn guard_is_on_for_amd_only_unless_set() {
+    fn guard_is_on_for_amd_and_intel_only_unless_set() {
         assert!(compiler_guard_for(parse_compiler_guard(None), Vendor::Amd));
-        for other in [Vendor::Nvidia, Vendor::Intel, Vendor::Other] {
+        assert!(compiler_guard_for(parse_compiler_guard(None), Vendor::Intel));
+        assert!(!compiler_guard_for(parse_compiler_guard(Some("0")), Vendor::Intel));
+        for other in [Vendor::Nvidia, Vendor::Other] {
             assert!(!compiler_guard_for(parse_compiler_guard(None), other), "{other:?}");
             assert!(!compiler_guard_for(parse_compiler_guard(Some("junk")), other), "{other:?}");
             // Forced on (the NVIDIA smoke test of the plan): on whatever the card.

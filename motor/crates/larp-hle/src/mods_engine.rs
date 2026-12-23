@@ -2962,12 +2962,67 @@ unsafe fn set_weather(base: usize, hash: u32) -> Result<i32, &'static str> {
         if kind < 0 || kind as u64 >= count {
             return Err("the title has no such weather");
         }
-        at::<extern "system" fn(u8)>(base, &sites::WEATHER_RESET_FORCED)(1);
-        at::<extern "system" fn(u32, u32)>(base, &sites::WEATHER_SET_NOW_PERSIST)(kind as u32, 0);
-        WEATHER_HELD.store(true, Ordering::Relaxed);
-        pending().weather = None;
+        hold_weather(base, kind as u32);
         Ok(kind)
     }
+}
+
+/// The weather of the title's kind `kind` set now and held.
+///
+/// # Safety
+/// As [`apply`]; `kind` is one of the title's.
+unsafe fn hold_weather(base: usize, kind: u32) {
+    // SAFETY: as the caller says.
+    unsafe {
+        at::<extern "system" fn(u8)>(base, &sites::WEATHER_RESET_FORCED)(1);
+        at::<extern "system" fn(u32, u32)>(base, &sites::WEATHER_SET_NOW_PERSIST)(kind, 0);
+    }
+    WEATHER_HELD.store(true, Ordering::Relaxed);
+    pending().weather = None;
+}
+
+/// The title's weather types: where their table is, a record's bytes, where
+/// in it the preset's and the kind's name's addresses are, the preset's rain,
+/// and the first type of the season's cycle (vodka's `rain.rs`, GPL-3.0).
+const WEATHER_TYPES: usize = 0x0AB4_5EB8;
+const WEATHER_TYPE_BYTES: usize = 0x38;
+const WEATHER_TYPE_PRESET: usize = 0x28;
+const WEATHER_TYPE_KIND: usize = 0x30;
+const WEATHER_PRESET_RAIN: usize = 0x18;
+const WEATHER_FIRST_SEASON: usize = 17;
+
+/// The scene's season weather, what its "weather_pick" presses take: its place
+/// in [`mods::SEASON_WEATHERS`], plus 1 (0: none, the press's own choice).
+static BENCH_SEASON: AtomicUsize = AtomicUsize::new(0);
+
+/// The type chosen for each of [`mods::SEASON_WEATHERS`], plus 1 (0: not yet):
+/// a scene that comes back gets the same one, whatever was done to its record.
+static SEASON_TYPES: [AtomicUsize; mods::SEASON_WEATHERS.len()] = [const { AtomicUsize::new(0) }; mods::SEASON_WEATHERS.len()];
+
+/// The benchmark's "weather_pick" presses take the season's weather `place` of
+/// [`mods::SEASON_WEATHERS`] from now on (none: the menu's own).
+pub fn bench_season(place: Option<usize>) {
+    BENCH_SEASON.store(place.map_or(0, |p| p + 1), Ordering::Relaxed);
+}
+
+/// The season's type of kind `hash` and the rain its data asks for now: the
+/// first that asks for none, else the first there is; then always that one.
+fn season_type(base: usize, hash: u32) -> Result<(u32, f32), &'static str> {
+    let count = peek::<4>(base + WEATHER_COUNT).filter(|c| (1..4096).contains(c)).ok_or("the title has no weather table yet")? as usize;
+    let table = peek::<8>(base + WEATHER_TYPES).filter(|&t| t != 0).ok_or("the title has no weather table yet")? as usize;
+    let field = |kind: usize, at: usize| peek::<8>(table + kind * WEATHER_TYPE_BYTES + at).map(|a| a as usize).filter(|&a| a != 0);
+    let rain = |kind: usize| field(kind, WEATHER_TYPE_PRESET).and_then(|p| peek::<4>(p + WEATHER_PRESET_RAIN)).map_or(0.0, |r| f32::from_bits(r as u32));
+    let kept = mods::SEASON_WEATHERS.iter().position(|w| w.1 == hash).map(|i| &SEASON_TYPES[i]);
+    let chosen = kept.map(|k| k.load(Ordering::Relaxed)).filter(|&k| k != 0).map(|k| k - 1).or_else(|| {
+        let mut all = (WEATHER_FIRST_SEASON..count).filter(|&k| field(k, WEATHER_TYPE_KIND).and_then(peek::<4>) == Some(u64::from(hash)));
+        let first = all.next()?;
+        Some(if rain(first) <= 0.0 { first } else { all.find(|&k| rain(k) <= 0.0).unwrap_or(first) })
+    });
+    let chosen = chosen.filter(|&k| k < count).ok_or("the title's season has no such weather")?;
+    if let Some(kept) = kept {
+        kept.store(chosen + 1, Ordering::Relaxed);
+    }
+    Ok((chosen as u32, rain(chosen)))
 }
 
 /// A teleport to (`x`, `y`) started: the player (or the vehicle it is in)
@@ -3060,6 +3115,16 @@ unsafe fn pick(base: usize, ped: Option<usize>, key: &str, value: u64) -> Result
                     return Err("never wanted is on");
                 }
                 at::<extern "system" fn(usize, i32, u8, u8, u8)>(base, &SET_WANTED)(ped, level, 1, 1, 1);
+            }
+            "weather_pick" if BENCH_SEASON.load(Ordering::Relaxed) != 0 => {
+                let place = BENCH_SEASON.load(Ordering::Relaxed) - 1;
+                let (name, hash) = mods::SEASON_WEATHERS[place.min(mods::SEASON_WEATHERS.len() - 1)];
+                let (kind, rain) = season_type(base, hash)?;
+                hold_weather(base, kind);
+                WEATHER_PICKED.store(kind as i32, Ordering::Relaxed);
+                // (What the title's own data asks for, read where it stands: 0 is
+                // a wet weather with no falling rain, `LARP_RAIN_FIX`.)
+                tracing::info!(target: "larp_gpu::host", "weather_pick: {name}: the title's kind {kind}, rain {rain} in its data now, held");
             }
             "weather_pick" => {
                 let (name, hash) = mods::WEATHERS[at_most(mods::WEATHERS.len())?];

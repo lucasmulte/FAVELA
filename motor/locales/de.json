@@ -357,8 +357,6 @@
     "setting.taa.label": "Temporales AA",
     "setting.tessellation.about": "Tessellation-Stufe.",
     "setting.tessellation.label": "Tessellation",
-    "setting.tex_lod_scale_all.about": "Texturdetail-Distanzskala für alle Texturen.",
-    "setting.tex_lod_scale_all.label": "Texturdistanz, alle",
     "setting.tex_lod_scale_buildings.about": "Texturdetail-Distanzskala für Gebäude.",
     "setting.tex_lod_scale_buildings.label": "Texturdistanz, Gebäude",
     "setting.tex_lod_scale_global.about": "Texturdetail-Distanzskala für alle Texturen.",

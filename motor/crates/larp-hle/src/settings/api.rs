@@ -161,6 +161,10 @@ fn change_in(s: &mut State, o: usize, to: Pick) -> Changed {
 fn changeable(s: &State, key: &str, to: Pick) -> Result<usize, Refused> {
     let o = s.opts.iter().position(|o| o.def.key == key).ok_or(Refused::NoSuchKey)?;
     let opt = &s.opts[o];
+    // FAVELA (22/12): the shape is the resolution's and is never written: the menu's row sets that one.
+    if opt.def.target == Target::ScreenShape {
+        return Err(Refused::NoSuchKey);
+    }
     if to.is_some_and(|i| i >= opt.def.choices.len()) {
         return Err(Refused::NoSuchChoice);
     }
@@ -428,7 +432,7 @@ pub struct BenchValue {
 fn not_of_the_picture(target: Target) -> bool {
     matches!(
         target,
-        Target::Language | Target::FpsCounter | Target::Overlay(_) | Target::PrepCpuLimit | Target::Mechanic(_) | Target::FirstPerson
+        Target::Language | Target::FpsCounter | Target::Overlay(_) | Target::PrepCpuLimit | Target::Mechanic(_) | Target::FirstPerson | Target::ScreenShape
     )
 }
 
@@ -436,7 +440,7 @@ fn bench_value(opt: &super::Opt) -> BenchValue {
     let key = opt.def.key;
     // (What an option is held at runs, whatever the file says of it.)
     let rays = larp_gpu::host_ray_tracing();
-    if let Some(held) = super::held_gi_option(opt.def).or_else(|| super::held_ray_option(opt.def, rays)) {
+    if let Some(held) = super::held_gi_option(opt.def, opt.written()).or_else(|| super::held_ray_option(opt.def, rays)) {
         return BenchValue { key, text: opt.number(held), title: None };
     }
     let text = match (&opt.env, opt.running) {
@@ -606,6 +610,16 @@ fn apply_lines_in<'a>(s: &mut State, lines: impl IntoIterator<Item = (&'a str, &
             Ok((o, pick)) => changed += usize::from(change_in(s, o, pick) != Changed::Same),
             Err(_) => left += 1,
         }
+    }
+    (changed, left)
+}
+
+/// FAVELA (22/12): `lines` (keys and words of the file) set as the F10 menu would, in ONE writing
+/// (a section back to its default, and its way back); how many changed and how many were left.
+pub(super) fn set_lines<'a>(s: &mut State, lines: impl IntoIterator<Item = (&'a str, &'a str)>, what: &str) -> (usize, usize) {
+    let (changed, left) = apply_lines_in(s, lines);
+    if changed > 0 {
+        write(s, &format!("{what}: {changed} options changed, {left} left as they are"));
     }
     (changed, left)
 }

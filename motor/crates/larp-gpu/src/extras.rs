@@ -496,30 +496,12 @@ fn sha256_file(_: &Path) -> Option<String> {
     None
 }
 
-/// The first hardware adapter by high-performance preference: the one the
-/// host device is made on (`crate::host::create_host_device` takes the
-/// first that has enhanced barriers, which every RTX card has).
+/// The card the host device is tried on first (`crate::cardpick`; the device
+/// takes the first that has enhanced barriers, which every RTX card has).
 #[cfg(windows)]
 fn first_card() -> Option<(u32, u32, String)> {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1,
-        IDXGIFactory6,
-    };
-    // SAFETY: plain DXGI queries that fill our structures.
-    unsafe {
-        let factory = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        let mut index = 0;
-        while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
-            index += 1;
-            let Ok(desc) = adapter.GetDesc1() else { continue };
-            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                continue;
-            }
-            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            return Some((desc.VendorId, desc.DeviceId, String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned()));
-        }
-        None
-    }
+    let desc = crate::cardpick::first()?;
+    Some((desc.VendorId, desc.DeviceId, crate::cardpick::name_of(&desc)))
 }
 
 #[cfg(not(windows))]

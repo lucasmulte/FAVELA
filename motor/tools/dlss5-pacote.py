@@ -6,16 +6,19 @@
   python -I tools/dlss5-pacote.py autoteste
 
 `dlss5=1`: o motor entende a chave `dlss5` e o lancador mostra a linha. `dlss5_imagem=1`: a imagem foi provada e a chave
-pode ser ligada; so sai com `PICTURE_PROVEN = true` em crates/larp-gpu/src/nr.rs.
+pode ser ligada; so sai com `PICTURE_PROVEN = true` em crates/larp-gpu/src/nr.rs. `dlss5_experimental=1`: pode ser ligada antes
+disso, chamada de experimental; so com `OFFERED_AS_EXPERIMENT = true` e a imagem ainda nao provada. As duas juntas, nunca.
 
 `confere` recusa a pasta (saida 1) se houver nela um arquivo do DLSS 5, com qualquer nome (pelo nome, pelos hashes
-conhecidos ou pelo nome interno da DLL), um motor compilado com `dlss5-experimento`, ou se o VERSAO.txt disser outra coisa que o codigo. Nenhuma rota de
+conhecidos ou pelo nome interno da DLL, tambem colada dentro de outro arquivo ou de um .zip), um motor compilado com `dlss5-experimento`, ou se o VERSAO.txt disser outra coisa que o codigo. Nenhuma rota de
 distribuicao esta aprovada: por isso nao ha excecao aqui.
 """
 import hashlib
+import io
 import re
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 CODIGO = Path(__file__).resolve().parent.parent / "crates/larp-gpu/src/nr.rs"
@@ -30,15 +33,16 @@ EXPERIMENTO = b"LARP_DLSS5_PROVA_CADA_S"
 INTERNOS = [f"{campo}\0".encode("utf-16-le") for campo in ("InternalName", "OriginalFilename", "FileDescription")]
 
 
-def provada(codigo):
-    m = re.search(r"^pub const PICTURE_PROVEN: bool = (true|false);", codigo, re.M)
+def constante(codigo, nome):
+    m = re.search(rf"^pub const {nome}: bool = (true|false);", codigo, re.M)
     if not m:
-        raise SystemExit("PICTURE_PROVEN nao achado em nr.rs")
+        raise SystemExit(f"{nome} nao achado em nr.rs")
     return m.group(1) == "true"
 
 
 def linhas(codigo):
-    return ["dlss5=1"] + (["dlss5_imagem=1"] if provada(codigo) else [])
+    provada, oferecida = constante(codigo, "PICTURE_PROVEN"), constante(codigo, "OFFERED_AS_EXPERIMENT")
+    return ["dlss5=1"] + (["dlss5_imagem=1"] if provada else ["dlss5_experimental=1"] if oferecida else [])
 
 
 def nome_interno(dados):
@@ -51,23 +55,39 @@ def nome_interno(dados):
     return False
 
 
+def dentro(dados, fundo=0):
+    """O que ha de errado no conteudo de um arquivo; um zip (qualquer nome) e aberto, tambem dentro de outro."""
+    if hashlib.sha256(dados).hexdigest() in HASHES:
+        return ["arquivo do DLSS 5 no pacote (hash)"]
+    if nome_interno(dados):
+        return ["arquivo do DLSS 5 no pacote (nome interno)"]
+    if EXPERIMENTO in dados:
+        return ["motor compilado com dlss5-experimento, que nunca vai no pacote"]
+    if dados[:4] != b"PK\x03\x04":
+        return []
+    if fundo == 3:
+        return ["zip dentro de zip demais: nao da para conferir"]
+    erros = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(dados)) as z:
+            for n in z.namelist():
+                erros += [f"{n}: arquivo do DLSS 5 no pacote (nome)"] if NOMES.search(n) else [f"{n}: {e}" for e in dentro(z.read(n), fundo + 1)]
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
+        erros.append(f"zip que nao abre ({e}): nao da para conferir")
+    return erros
+
+
 def confere(pasta, codigo):
     erros, versoes = [], []
     for f in sorted(p for p in pasta.rglob("*") if p.is_file()):
         rel = f.relative_to(pasta)
         if f.name.lower() == "versao.txt":
+            # (O nome nao o dispensa da conferencia do conteudo.)
             versoes.append((rel, f.read_text(encoding="utf-8-sig", errors="replace").splitlines()))
-            continue
         if NOMES.search(f.name):
             erros.append(f"{rel}: arquivo do DLSS 5 no pacote (nome)")
             continue
-        dados = f.read_bytes()
-        if hashlib.sha256(dados).hexdigest() in HASHES:
-            erros.append(f"{rel}: arquivo do DLSS 5 no pacote (hash)")
-        elif dados[:2] == b"MZ" and nome_interno(dados):
-            erros.append(f"{rel}: arquivo do DLSS 5 no pacote (nome interno)")
-        elif EXPERIMENTO in dados:
-            erros.append(f"{rel}: motor compilado com dlss5-experimento, que nunca vai no pacote")
+        erros += [f"{rel}: {e}" for e in dentro(f.read_bytes())]
     if not versoes:
         erros.append("sem VERSAO.txt")
     certas = set(linhas(codigo))
@@ -81,12 +101,27 @@ def confere(pasta, codigo):
 
 
 def autoteste():
-    nao, sim = "x\npub const PICTURE_PROVEN: bool = false;\n", "pub const PICTURE_PROVEN: bool = true;\n"
-    assert linhas(nao) == ["dlss5=1"] and linhas(sim) == ["dlss5=1", "dlss5_imagem=1"]
+    def fonte(provada, oferecida):
+        return f"x\npub const PICTURE_PROVEN: bool = {provada};\npub const OFFERED_AS_EXPERIMENT: bool = {oferecida};\n"
+    nao, sim, experimental = fonte("false", "false"), fonte("true", "false"), fonte("false", "true")
+    assert linhas(nao) == ["dlss5=1"] and linhas(sim) == linhas(fonte("true", "true")) == ["dlss5=1", "dlss5_imagem=1"]
+    assert linhas(experimental) == ["dlss5=1", "dlss5_experimental=1"]
     assert linhas(CODIGO.read_text(encoding="utf-8"))[0] == "dlss5=1"
     interno = b"MZ" + bytes(64) + INTERNOS[0] + "nvngx_dlssnr\0".encode("utf-16-le")
     outra = b"MZ" + bytes(64) + INTERNOS[0] + "nvngx_dlss\0".encode("utf-16-le")
+    def zipado(**arquivos):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+            for n, d in arquivos.items():
+                z.writestr(n, d)
+        return b.getvalue()
+
     casos = [
+        ("colado dentro de outro arquivo", {"VERSAO.txt": b"favela\n", "imagens.dat": b"figura" * 9 + interno}, nao, 1),
+        ("num zip, renomeado", {"VERSAO.txt": b"favela\n", "extras.zip": zipado(a=interno)}, nao, 1),
+        ("num zip dentro de um zip com outro nome", {"VERSAO.txt": b"favela\n", "extras.dat": zipado(b=zipado(nvngx_dlssnr=b"x"))}, nao, 1),
+        ("zip limpo", {"VERSAO.txt": b"favela\n", "extras.zip": zipado(a=b"a", b=outra)}, nao, 0),
+        ("zip que nao abre", {"VERSAO.txt": b"favela\n", "extras.zip": b"PK\x03\x04lixo"}, nao, 1),
         ("limpo", {"VERSAO.txt": b"favela\ndlss5=1\n", "emulador/nvngx.txt": b"a", "outra.dll": outra}, nao, 0),
         ("sem a linha", {"VERSAO.txt": b"favela\n"}, nao, 0),
         ("pelo nome", {"VERSAO.txt": b"favela\n", "emulador/nvngx_dlssnr.dll": b"MZ"}, nao, 1),
@@ -97,6 +132,9 @@ def autoteste():
         ("motor do experimento", {"VERSAO.txt": b"favela\n", "emulador/favela-motor.exe": b"MZ" + EXPERIMENTO}, nao, 1),
         ("prova sem a linha", {"VERSAO.txt": b"favela\ndlss5=1\n"}, sim, 1),
         ("provada", {"VERSAO.txt": b"favela\ndlss5=1\ndlss5_imagem=1\n"}, sim, 0),
+        ("experimental", {"VERSAO.txt": b"favela\ndlss5=1\ndlss5_experimental=1\n"}, experimental, 0),
+        ("experimental sem o codigo", {"VERSAO.txt": b"favela\ndlss5=1\ndlss5_experimental=1\n"}, nao, 1),
+        ("experimental dito como provado", {"VERSAO.txt": b"favela\ndlss5=1\ndlss5_imagem=1\n"}, experimental, 1),
         ("sem VERSAO", {"a.txt": b"a"}, nao, 1),
     ]
     for nome, arquivos, codigo, erros in casos:

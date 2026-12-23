@@ -1,0 +1,25 @@
+{
+ "rota": "nenhuma",
+ "minutos": 4,
+ "aceite": "No registro (larp_gpu): ACEITO = 'DLSS 5: neural rendering feature made (NGX feature 18)' e depois 'first finished frame evaluated'; RECUSADO = 'the core refused the neural rendering feature (NGX feature 18)' com o codigo em result=. A linha 'DLSS 5 state: ... code=...' repete o resultado. Roda sempre: o modelo lido da pasta indicada, sem copia ao lado do programa. Recusado: para, registra o codigo e nao tenta contornar. A DLL nao e copiada nem empacotada.",
+ "bracos": [
+  {
+   "id": "S3-pasta",
+   "motor": "dlss5b",
+   "save": "c33p",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1",
+    "LARP_DLSS5": "3",
+    "LARP_DLSS5_PROVA": "1",
+    "LARP_DLSS_LOG": "1",
+    "LARP_STREAMLINE_LOG": "X:\\favela\\integ\\cenas\\logs\\d5sl",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador"
+   },
+   "ajustes": {}
+  }
+ ]
+}

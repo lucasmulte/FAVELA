@@ -20,6 +20,7 @@
 pub(crate) mod draw;
 mod layout;
 mod look;
+pub mod desenho;
 pub(crate) mod notice_art;
 #[cfg(test)]
 mod render_check;
@@ -66,13 +67,16 @@ pub enum Icon {
     Home,
     Search,
     Experiments,
+    /// FAVELA (22/12): the player's own pad, drawn, its buttons changed one by one (the Controle tab
+    /// has [`Icon::Controle`]). The kit's plain pad, which is also a line's [`Pic::CtlGenerico`].
+    MyPad,
 }
 
 /// The icons' files without their size, in [`Icon`]'s order: the kit has
 /// each at 32 and 64 pixels (`ic-mods-32.png`, `ic-mods-64.png`; F10 art,
 /// item A: the one drawn is chosen by its size in pixels). One the folder
 /// does not have is looked for under its stand-in's name ([`ICON_STAND_IN`]).
-pub(crate) const ICONS: [&str; 21] = [
+pub(crate) const ICONS: [&str; 22] = [
     "ic-upscaling",
     "ic-imagem",
     "ic-motores",
@@ -97,6 +101,7 @@ pub(crate) const ICONS: [&str; 21] = [
     "ic-config",
     "ic-busca",
     "ic-aviso",
+    "ctl-generico",
 ];
 
 /// The kit's file drawn for an icon whose own file is not there (a
@@ -105,7 +110,7 @@ pub(crate) const ICONS: [&str; 21] = [
 /// the second; until then the pictures drawn before. C13's tabs fall back
 /// to the mods' (Mods extremos, Online), the speed's (Rede) and the gauges'
 /// (the keyboard and mouse, sound and keys pages), all in the oldest folder.
-pub(crate) const ICON_STAND_IN: [(Icon, &str); 12] = [
+pub(crate) const ICON_STAND_IN: [(Icon, &str); 13] = [
     (Icon::Controle, "ic-medidores"),
     (Icon::Mechanics, "ic-motores"),
     (Icon::Water, "ic-mods"),
@@ -118,6 +123,7 @@ pub(crate) const ICON_STAND_IN: [(Icon, &str); 12] = [
     (Icon::Home, "ic-medidores"),
     (Icon::Search, "ic-medidores"),
     (Icon::Experiments, "ic-desempenho"),
+    (Icon::MyPad, "ic-medidores"),
 ];
 
 /// Contract C13 (F10 art, 17/12): a picture of the launcher's kit other
@@ -226,11 +232,13 @@ pub enum Pic {
     TecladoApagar,
     TecladoEspaco,
     TecladoPronto,
+    // 22/12: leaving the game (F10's first page).
+    SairJogo,
 }
 
 impl Pic {
     /// Every picture, in its order (`Pic::ALL[p as usize] == p`).
-    pub const ALL: [Pic; 87] = {
+    pub const ALL: [Pic; 88] = {
         use Pic::*;
         [
             GrupoJogador, GrupoPolicia, GrupoVeiculo, GrupoGerar, GrupoArmas, GrupoMundo, GrupoTempo, GrupoLugares,
@@ -242,7 +250,7 @@ impl Pic {
             PadB, PadX, PadY, PadLb, PadRb, PadLt, PadRt, PadMenu, PadView, PadDpad, PadDpadCima, PadDpadBaixo,
             PadDpadEsq, PadDpadDir, PadAnalogicoEsq, PadAnalogicoDir, PadAnalogicoClique, PadAnalogicoL3, PadAnalogicoR3,
             PsCruz, PsCirculo, PsQuadrado, PsTriangulo, PsL1, PsR1, PsL2, PsR2, PsOptions, PsCreate, PsTouchpad, PsBotaoPs,
-            TecladoAcentos, TecladoApagar, TecladoEspaco, TecladoPronto,
+            TecladoAcentos, TecladoApagar, TecladoEspaco, TecladoPronto, SairJogo,
         ]
     };
 
@@ -339,6 +347,7 @@ impl Pic {
             TecladoApagar => ("teclado", "apagar"),
             TecladoEspaco => ("teclado", "espaco"),
             TecladoPronto => ("teclado", "pronto"),
+            SairJogo => ("", "ic-sair-jogo"),
         }
     }
 }
@@ -489,6 +498,9 @@ pub struct Line {
     pub field: Option<bool>,
     /// Where the option is kept, small after its label (a search's results).
     pub place: String,
+    /// FAVELA (22/12): the line does nothing as things are (or its value is
+    /// not the player's to choose): drawn quiet; `status` says why.
+    pub dim: bool,
 }
 
 /// FAVELA (20/12): a group of tabs: the bar over the menu has one name for
@@ -542,6 +554,9 @@ pub struct Screen {
     pub live: String,
     /// The keyboard under the search, for a pad ([`teclado`]).
     pub keyboard: Option<teclado::Keyboard>,
+    /// 22/12: the player's pad, or keyboard and mouse, drawn over the lines
+    /// ([`desenho`]); `None`: none, the menu as before.
+    pub drawing: Option<desenho::Drawing>,
 }
 
 impl Default for Screen {
@@ -565,6 +580,7 @@ impl Default for Screen {
             group_keys: None,
             live: String::new(),
             keyboard: None,
+            drawing: None,
         }
     }
 }
@@ -689,6 +705,8 @@ pub enum Hit {
     Group(usize),
     /// A key of the virtual keyboard, by its place in [`teclado::cells`].
     Key(usize),
+    /// A part of the drawing, by its place in [`desenho::Drawing::parts`].
+    Part(usize),
 }
 
 /// Contract C5: what of the small window is under the pointer.
@@ -741,7 +759,12 @@ fn same_content(a: &Shown, b: &Shown) -> bool {
                 (Some(x), Some(y)) if x.page == y.page => a.keyboard.clone(),
                 _ => b.keyboard.clone(),
             };
-            *a == Screen { hover, pressed, live: a.live.clone(), keyboard, ..b.clone() }
+            // (A button lit or let go on the drawing moves nothing.)
+            let drawing = match (&a.drawing, &b.drawing) {
+                (Some(x), Some(y)) if x.same_places(y) => a.drawing.clone(),
+                _ => b.drawing.clone(),
+            };
+            *a == Screen { hover, pressed, live: a.live.clone(), keyboard, drawing, ..b.clone() }
         }
         (Shown::Compact(a), Shown::Compact(b)) => *a == Compact { hover: a.hover, pressed: a.pressed, ..b.clone() },
         _ => a == b,
@@ -845,6 +868,8 @@ pub(crate) struct Toast {
     /// The achievement's own picture, or ours (`own` says which).
     art: notice_art::Art,
     own: bool,
+    /// FAVELA's platinum: in its own colour, with sparks, and longer.
+    special: bool,
     /// When it came and when it goes: where it is drawn.
     clock: slide::Clock,
     /// What is no achievement: a small pill with this badge and the two
@@ -1087,6 +1112,8 @@ pub mod toast {
     use super::{Badge, NUMBER, OVER, Panel, Row, SCREEN, Shown, Span, Toast, Tone, put};
 
     const STAYS: Duration = Duration::from_secs(5);
+    /// The platinum's, once in a player's life, stays longer.
+    const STAYS_SPECIAL: Duration = Duration::from_secs(9);
     /// What is not an achievement stays less: it answers the player's press.
     const STAYS_SHORT: Duration = Duration::from_millis(2500);
     /// Whole for at least this long, it was seen: cut short after it, it is
@@ -1173,19 +1200,25 @@ pub mod toast {
         /// What is shown of `n`, with its picture (`own`: the achievement's).
         pub(crate) fn of(n: &Notice, art: notice_art::Art, own: bool) -> Toast {
             use larp_core::i18n::text;
-            let mut says = text(if crate::achievements::from_save(&n.id) { "achievement.from_save" } else { "achievement.unlocked" }).to_owned();
+            let special = n.id == crate::achievements::PLATINUM;
+            let mut says = text(match () {
+                () if special => "achievement.platinum",
+                () if crate::achievements::from_save(&n.id) => "achievement.from_save",
+                () => "achievement.unlocked",
+            })
+            .to_owned();
             if let Some(points) = n.points {
                 says = format!("{says}  \u{b7}  {points} {}", text("achievement.points"));
             }
             if n.example {
                 says = format!("{}  \u{b7}  {says}", text("achievement.example"));
             }
-            Toast { says, title: n.title.clone(), about: n.about.clone(), art, own, clock: Clock::new(), badge: None }
+            Toast { says, title: n.title.clone(), about: n.about.clone(), art, own, special, clock: Clock::new(), badge: None }
         }
 
         /// What is shown of something that is no achievement.
         pub(crate) fn other(says: String, title: String, badge: Badge) -> Toast {
-            Toast { says, title, about: String::new(), art: notice_art::Art::none(), own: false, clock: Clock::new(), badge: Some(badge) }
+            Toast { says, title, about: String::new(), art: notice_art::Art::none(), own: false, special: false, clock: Clock::new(), badge: Some(badge) }
         }
     }
 
@@ -1351,7 +1384,7 @@ pub mod toast {
                     had = now;
                 }
                 // (Cut short by the menu: again, before the others.)
-                let whole = tell(&toast, over_small, STAYS, SEEN);
+                let whole = tell(&toast, over_small, if toast.special { STAYS_SPECIAL } else { STAYS }, SEEN);
                 std::thread::sleep(BETWEEN);
                 if whole {
                     break;
@@ -1379,7 +1412,9 @@ fn plain(screen: &Screen) -> Panel {
     let span = |column: u16, text: &str, tone: Tone| Span { column, text: text.to_owned(), tone };
     let row = |band: Band, spans: Vec<Span>| Row { band, spans };
     let tab = screen.tabs.get(screen.tab).map_or("", |t| t.name.as_str());
-    let head = format!("< {tab} >  {}/{}", screen.tab + 1, screen.tabs.len());
+    // (Those reached: a tab in no group is not.)
+    let n = if screen.groups.is_empty() { screen.tabs.len() } else { screen.groups.iter().map(|g| g.tabs.len()).sum() };
+    let head = format!("< {tab} >  {}/{n}", screen.tab + 1);
     let mut rows = vec![row(Band::Title, vec![span(1, &screen.title, Tone::Heading), span(40, &head, Tone::Value)])];
     let top = (screen.at + 1).saturating_sub(PLAIN_LINES);
     for slot in 0..PLAIN_LINES {
@@ -1464,6 +1499,7 @@ pub(crate) mod tests {
             about: "Jogou pela primeira vez no motor FAVELA.".into(),
             art: notice_art::scene(),
             own: false,
+            special: false,
             clock: slide::Clock::of(false),
             badge: None,
         }

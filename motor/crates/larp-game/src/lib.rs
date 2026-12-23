@@ -3,9 +3,11 @@
 //! offsets or byte-pattern signatures).
 
 pub mod hooks;
+pub mod list_prefetch;
 pub mod mips;
 pub mod profiles;
 pub mod prompts;
+pub mod record_order;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;

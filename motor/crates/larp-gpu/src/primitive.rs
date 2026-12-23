@@ -124,11 +124,35 @@ fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// `LARP_RECT_HALF_EVEN` (off): half floats made on the CPU as the card makes
+/// them, ties to even and a NaN kept. Read once.
+fn half_even() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_RECT_HALF_EVEN");
+        tracing::info!(
+            target: "larp_gpu::host",
+            "rectangle corners made on the CPU: half floats {} (LARP_RECT_HALF_EVEN)",
+            if on { "rounded as the card rounds them, ties to even, a NaN kept" } else { "rounded up on a tie, a NaN made infinity" }
+        );
+        on
+    })
+}
+
 fn f32_to_half(v: f32) -> u16 {
+    half_of(v, half_even())
+}
+
+/// `v` as a half float; `even`: a tie goes to the even one and a NaN stays
+/// one, as the card converts (skuza-oss/vodka 339b188, JAXE 735b23a27d).
+fn half_of(v: f32, even: bool) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    if even && (bits >> 23) & 0xff == 0xff && man != 0 {
+        return sign | 0x7e00; // NaN stays NaN (quiet)
+    }
     if exp >= 31 {
         return sign | 0x7c00; // too large: infinity
     }
@@ -150,5 +174,45 @@ fn f32_to_half(v: f32) -> u16 {
     // Rounded to nearest: a carry out of the mantissa is added into the
     // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
     let half = (exp as u32) << 10;
+    if even {
+        let (q, r) = (man >> 13, man & 0x1fff);
+        let up = u32::from(r > 0x1000 || (r == 0x1000 && q & 1 != 0));
+        return sign | (half + q + up) as u16;
+    }
     sign | (half + ((man + 0x1000) >> 13)) as u16
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::half_of;
+
+    #[test]
+    fn halves_round_to_nearest_even() {
+        assert_eq!(half_of(1.0 + 2f32.powi(-11), true), 0x3c00);
+        assert_eq!(half_of(1.0 + 3.0 * 2f32.powi(-11), true), 0x3c02);
+        assert_eq!(half_of(1.0 + 2f32.powi(-11) + 2f32.powi(-20), true), 0x3c01);
+        assert_eq!(half_of(2.0 - 2f32.powi(-12), true), 0x4000);
+        assert_eq!(half_of(65520.0, true), 0x7c00);
+        assert_eq!(half_of(65504.0, true), 0x7bff);
+        assert_eq!(half_of(-1.5, true), 0xbe00);
+    }
+
+    #[test]
+    fn a_nan_stays_a_nan() {
+        assert_eq!(half_of(f32::NAN, true) & 0x7e00, 0x7e00);
+        assert_eq!(half_of(-f32::NAN, true) & 0xfe00, 0xfe00);
+        assert_eq!(half_of(f32::INFINITY, true), 0x7c00);
+        assert_eq!(half_of(f32::NEG_INFINITY, true), 0xfc00);
+    }
+
+    #[test]
+    fn with_the_switch_off_a_half_is_as_before() {
+        assert_eq!(half_of(1.0 + 2f32.powi(-11), false), 0x3c01);
+        assert_eq!(half_of(f32::NAN, false), 0x7c00);
+        // The two ways differ at the ties alone.
+        for h in 0..=0x7bffu16 {
+            let v = super::half_to_f32(h);
+            assert_eq!((half_of(v, false), half_of(v, true)), (h, h));
+        }
+    }
 }

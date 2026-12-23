@@ -872,6 +872,15 @@ pub(crate) fn before_present() {
     }
 }
 
+/// The frames a present showed to each of the title's, as the menu and the meter say them, from
+/// the library's answer (`code`, `status`) with generation on or not; 0: it generated nothing.
+/// (FAVELA 22/12: before, a present that generated nothing left the last count standing. Adapted
+/// from skuza-oss/vodka 0.9.0, commit 0494fe7, its #4687 by justlacia, GPL-3.0-or-later.)
+fn shown_of(enabled: bool, code: i32, status: &PresentStatus) -> u32 {
+    let generated = enabled && code == SUCCESS && status.frame_gen_result >= 0 && status.frames_presented > 1;
+    if generated { status.frames_presented } else { 0 }
+}
+
 /// Right after the present call: what the present showed.
 pub(crate) fn after_present() {
     let mut running = held();
@@ -879,11 +888,18 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let code = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
     r.id = r.id.wrapping_add(1);
+    let shown = shown_of(r.enabled, code, &status);
+    SHOWN_EACH.store(shown, Relaxed);
+    if code != SUCCESS {
+        // (no answer: nothing of `status` is the library's)
+        sleep(api, r);
+        return;
+    }
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
@@ -896,11 +912,8 @@ pub(crate) fn after_present() {
         return;
     }
     crate::overlay::perf::reported_shown(status.frames_presented);
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(target: "larp_gpu::host", shown = status.frames_presented, "XeSS-FG: generating");
-        }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+    if shown > 1 && GENERATED.fetch_add(u64::from(shown - 1), Relaxed) == 0 {
+        tracing::info!(target: "larp_gpu::host", shown, "XeSS-FG: generating");
     }
 }
 
@@ -1099,5 +1112,19 @@ mod tests {
         assert_eq!(flat(m, false)[12], 13.0);
         assert_eq!(flat(m, true)[1], 5.0);
         assert_eq!(flat(m, true)[12], 4.0);
+    }
+
+    #[test]
+    fn a_present_that_generated_nothing_says_so() {
+        let of = |enabled, code, result, frames| {
+            shown_of(enabled, code, &PresentStatus { frames_presented: frames, frame_gen_result: result, ..Default::default() })
+        };
+        assert_eq!(of(true, SUCCESS, 0, 2), 2);
+        assert_eq!(of(true, SUCCESS, 0, 4), 4);
+        for (enabled, code, result, frames) in
+            [(true, SUCCESS, 0, 1), (true, SUCCESS, 0, 0), (true, -1, 0, 2), (true, SUCCESS, -1, 2), (false, SUCCESS, 0, 2)]
+        {
+            assert_eq!(of(enabled, code, result, frames), 0);
+        }
     }
 }

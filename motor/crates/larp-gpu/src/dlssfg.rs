@@ -123,6 +123,7 @@ use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
 mod dynamic;
+mod pacertimer;
 mod spans;
 
 pub(crate) use spans::line as spans_line;
@@ -660,6 +661,180 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `LARP_FG_CAMERA` (FAVELA, port of larp-more-better v0.8.1 82a3657a's "Synced (GPU)",
+/// GPL-3.0): whose camera frame generation through a proxy (Streamline, XeSS-FG) is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FgCamera {
+    /// The one the title's processor side has at the dispatch, as ever.
+    Title,
+    /// As `Title`, and how far it is from the card's is counted (a measure alone).
+    Watch,
+    /// The one in the constants of the frame's own reflection resolve, where the frame's
+    /// dispatch proves it (its jitter, field of view and shape); else the title's.
+    Synced,
+}
+
+fn fg_camera_named(word: Option<&str>) -> Result<FgCamera, String> {
+    match word.map(|w| w.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "title" | "real" | "0" | "off" | "false" | "no") => Ok(FgCamera::Title),
+        Some("watch") => Ok(FgCamera::Watch),
+        Some("synced" | "gpu" | "1" | "on" | "true" | "yes") => Ok(FgCamera::Synced),
+        Some(other) => Err(other.to_owned()),
+    }
+}
+
+fn fg_camera() -> FgCamera {
+    static ASKED: OnceLock<FgCamera> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = fg_camera_named(std::env::var("LARP_FG_CAMERA").ok().as_deref()).unwrap_or_else(|word| {
+            tracing::warn!(target: "larp_gpu::host", word, "LARP_FG_CAMERA is title, watch or synced: title");
+            FgCamera::Title
+        });
+        if asked != FgCamera::Title {
+            tracing::info!(target: "larp_gpu::host", ?asked, "frame generation: the camera of the card's own frame is read (LARP_FG_CAMERA)");
+        }
+        asked
+    })
+}
+
+/// Whether the reflection resolve's constants are to be shown to [`note_card_camera`].
+pub(crate) fn wants_card_camera() -> bool {
+    fg_camera() != FgCamera::Title && proxy_wants_inputs()
+}
+
+/// A camera out of the constants of the title's reflection resolve, `CardCamera::WORDS` words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardCamera {
+    /// The frame it was recorded in.
+    frame: u64,
+    /// Rows right, up, back and place in the world, as [`Camera::matrix`].
+    matrix: [[f32; 4]; 4],
+    /// The projection's two scales, and its jitter in clip space.
+    scale: [f32; 2],
+    jitter: [f32; 2],
+}
+
+impl CardCamera {
+    /// A rotation at word 0 and its inverse at 32, the projection at 16 (its jitter at 24 and
+    /// 25) and the eye at 48; none where the words are not that.
+    fn of_constants(words: &[u32], frame: u64) -> Option<CardCamera> {
+        let view = crate::rr::View::of_constants(words)?;
+        let w = |i: usize| f32::from_bits(words[i]);
+        let jitter = [w(24), w(25)];
+        // (The camera looks down its negative third axis.)
+        if w(27) != -1.0 || w(31) != 0.0 || view.scale.contains(&0.0) || !jitter.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut matrix = view.view_to_world;
+        matrix[3] = [view.position[0], view.position[1], view.position[2], 1.0];
+        Some(CardCamera { frame, matrix, scale: view.scale, jitter })
+    }
+
+    /// The camera as the frame's dispatch has it, where the dispatch is this camera's: the
+    /// same jitter in pixels (it is another at every frame), field of view and shape.
+    fn of_dispatch(&self, d: &DispatchLens) -> Option<Camera> {
+        let near = |a: f32, b: f32, by: f32| (a - b).abs() <= by;
+        let jitter = [self.jitter[0] * d.render[0] as f32 * -0.5, self.jitter[1] * d.render[1] as f32 * 0.5];
+        let aspect = self.scale[1] / self.scale[0];
+        let shape = d.render[0] as f32 / d.render[1] as f32;
+        let fov = 2.0 * (1.0 / self.scale[1]).atan();
+        // (The render size is rounded to whole pixels: 2224 x 1248 is not quite 16:9.)
+        if !(near(jitter[0], d.jitter[0], 0.015) && near(jitter[1], d.jitter[1], 0.015) && near(aspect, shape, 0.03 * shape) && near(fov, d.fov, 1e-3 * d.fov)) {
+            return None;
+        }
+        Some(Camera {
+            matrix: self.matrix,
+            near: d.planes[0].min(d.planes[1]),
+            far: d.planes[0].max(d.planes[1]),
+            fov_degrees: d.fov.to_degrees(),
+            aspect,
+        })
+    }
+}
+
+/// What of the title's upscaler dispatch says which camera it is of.
+struct DispatchLens {
+    render: [u32; 2],
+    jitter: [f32; 2],
+    planes: [f32; 2],
+    fov: f32,
+}
+
+/// The cameras of the last resolves recorded, the latest last.
+static CARD_CAMERAS: Mutex<Vec<CardCamera>> = Mutex::new(Vec::new());
+const CARD_CAMERAS_KEPT: usize = 8;
+
+/// The words [`note_card_camera`] takes.
+pub(crate) const CARD_CAMERA_WORDS: usize = 51;
+
+/// The constants of a dispatch of the title's reflection resolve about to be recorded.
+pub(crate) fn note_card_camera(words: &[u32]) {
+    let Some(camera) = CardCamera::of_constants(words, crate::frame::current()) else { return };
+    let mut kept = held(&CARD_CAMERAS);
+    if kept.len() == CARD_CAMERAS_KEPT {
+        kept.remove(0);
+    }
+    kept.push(camera);
+}
+
+/// The camera of `kept` that the dispatch `d` of frame `frame` is of, if one alone is.
+fn card_camera(kept: &[CardCamera], frame: u64, d: &DispatchLens) -> Option<Camera> {
+    let mut of_it = kept.iter().filter(|c| c.frame.abs_diff(frame) <= 1).filter_map(|c| c.of_dispatch(d));
+    let first = of_it.next()?;
+    // (Several resolves of one frame have one camera.)
+    of_it.all(|c| c.matrix == first.matrix).then_some(first)
+}
+
+/// How far the title's camera is from the card's: the turn between their forward axes in
+/// degrees, and the way between their places.
+fn camera_apart(title: &Camera, card: &Camera) -> (f32, f32) {
+    let row = |c: &Camera, i: usize| [c.matrix[i][0], c.matrix[i][1], c.matrix[i][2]];
+    let apart = |i: usize| {
+        let (a, b) = (row(title, i), row(card, i));
+        (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
+    };
+    // (The chord between two axes of length one.)
+    ((2.0 * (apart(2) / 2.0).min(1.0).asin()).to_degrees(), apart(3))
+}
+
+/// The proof: frames whose card camera was found and not, and of those found how many had
+/// another camera on the title's side, and by how much at most. Said at 1 and every 600.
+fn count_card_camera(title: Option<&Camera>, card: Option<&Camera>) {
+    #[derive(Default)]
+    struct Count {
+        found: u64,
+        missed: u64,
+        apart: u64,
+        most: (f32, f32),
+    }
+    static COUNT: Mutex<Option<Count>> = Mutex::new(None);
+    let mut slot = held(&COUNT);
+    let n = slot.get_or_insert_with(Count::default);
+    match card {
+        Some(card) => {
+            n.found += 1;
+            if let Some(title) = title {
+                let (turn, way) = camera_apart(title, card);
+                n.apart += u64::from(turn > 0.01 || way > 0.005);
+                n.most = (n.most.0.max(turn), n.most.1.max(way));
+            }
+        }
+        None => n.missed += 1,
+    }
+    let all = n.found + n.missed;
+    if all == 1 || all.is_multiple_of(600) {
+        tracing::info!(
+            target: "larp_gpu::host",
+            found = n.found,
+            missed = n.missed,
+            title_apart = n.apart,
+            most_degrees = n.most.0,
+            most_way = n.most.1,
+            "frame generation: the card's own camera of the frame (LARP_FG_CAMERA), and how often the title's side had another"
+        );
+    }
+}
+
 /// The title's camera for the frame it is drawing: its camera matrix (rows
 /// right, up, back and position in the world; a point of the camera's
 /// space times the matrix is the point in the world) and its projection's
@@ -818,6 +993,8 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    /// `LARP_FG_CAMERA=synced`: the camera of the card's own frame.
+    card_camera: Option<Camera>,
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -1126,6 +1303,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    let mut card = None;
+    if wants_card_camera() {
+        let lens = DispatchLens { render: d.render, jitter: d.jitter, planes: d.planes, fov: d.fov };
+        card = card_camera(&held(&CARD_CAMERAS), crate::frame::current(), &lens);
+        count_card_camera(camera.as_ref(), card.as_ref());
+        if fg_camera() != FgCamera::Synced {
+            card = None;
+        }
+    }
     let inputs = Inputs {
         copies,
         render: d.render,
@@ -1138,7 +1325,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
+        card_camera: card,
     };
     pending_input(title_list, Some(inputs));
 }
@@ -1273,6 +1461,8 @@ struct View {
     /// Radians.
     fov: f32,
     aspect: f32,
+    /// Of the card's own frame (`LARP_FG_CAMERA=synced`), not the title's side.
+    card: bool,
 }
 
 impl View {
@@ -1337,7 +1527,7 @@ impl View {
         };
         let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32, card: false })
     }
 
     /// This camera's clip space to `other`'s.
@@ -1879,6 +2069,7 @@ pub(crate) fn after_title_graphics_submit() {
         p.show_first(host, Shower::Title, FIRST_BY_SUBMISSION);
     }
     drop(presenting);
+    pacertimer::wake();
     WAITING.notify_one();
 }
 
@@ -3676,6 +3867,7 @@ pub(crate) fn present(
         let frame = OnCompute { wanted, pictures, inputs, view, earlier, reset, feature, each, hudless, now, bars, subrects, size: [size[0], size[1]] };
         let generated = generate_on_compute(p, host, shown, over, frame);
         drop(presenting);
+        pacertimer::wake();
         WAITING.notify_one();
         return generated;
     }
@@ -3918,6 +4110,7 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
+    pacertimer::wake();
     WAITING.notify_one();
     true
 }
@@ -3970,6 +4163,8 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // `LARP_FG_PACER_TIMER=1`: waits on a finer timer, with nothing held.
+    let clock = pacertimer::clock();
     let mut presenting = held(&PRESENTING);
     loop {
         spans::woke();
@@ -4002,6 +4197,11 @@ fn pacer() {
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
+            } else if let Some(clock) = clock {
+                drop(presenting);
+                clock.nap(Duration::from_micros(500));
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -4015,7 +4215,13 @@ fn pacer() {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
-                if at > now {
+                if at > now
+                    && let Some(clock) = clock
+                {
+                    drop(presenting);
+                    clock.wait_until(at);
+                    held(&PRESENTING)
+                } else if at > now {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else if presenting.as_ref().is_some_and(|p| p.first.is_some()) {
                     // FAVELA (`LARP_FG_COMPUTE`): due only since the look at
@@ -4447,6 +4653,52 @@ struct StreamlineCamera {
 /// before had no usable frame, `Some(None)` when its frame had no camera.
 static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
 
+/// With [`commit_on_present`]: the camera of the frame given for the present
+/// under way, [`SL_EARLIER`]'s once that present has shown it.
+static SL_CANDIDATE: Mutex<Option<Option<View>>> = Mutex::new(None);
+
+/// `LARP_SL_HISTORY_COMMIT=1` (FAVELA, port of larp-more-better v0.8.1 82a3657a, GPL-3.0; off
+/// unless set): the frame before, for DLSS-G's reprojection, is the last one a present showed
+/// with generation on, not the last one tagged. After a present that failed, or a frame whose
+/// tags or options were refused, the next frame starts anew instead of being reprojected from
+/// a picture nobody saw; and a frame that starts anew has identity transforms.
+fn commit_on_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SL_HISTORY_COMMIT");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "Streamline: the frame before is the last one shown, not the last one tagged (LARP_SL_HISTORY_COMMIT)"
+            );
+        }
+        on
+    })
+}
+
+/// Takes the camera of the frame before out of `earlier`, and notes `now` as the present's own
+/// in `candidate`: until [`settle`] there is no frame before.
+fn begin(earlier: &Mutex<Option<Option<View>>>, candidate: &Mutex<Option<Option<View>>>, now: Option<View>) -> Option<Option<View>> {
+    *held(candidate) = Some(now);
+    held(earlier).take()
+}
+
+/// The present [`begin`] was for is over: the frame it had is the frame before where it was `shown`.
+fn settle(earlier: &Mutex<Option<Option<View>>>, candidate: &Mutex<Option<Option<View>>>, shown: bool) {
+    let now = held(candidate).take();
+    if shown && now.is_some() {
+        *held(earlier) = now;
+    }
+}
+
+/// A present through Streamline is over; `shown`: it succeeded, with the frame's tags taken and
+/// generation on (`crate::slfg::settled`). Nothing without [`commit_on_present`].
+pub(crate) fn streamline_presented(shown: bool) {
+    if commit_on_present() {
+        settle(&SL_EARLIER, &SL_CANDIDATE, shown);
+    }
+}
+
 /// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
 /// clip-to-clip transforms and a camera at the origin, as from #590 to
 /// v1.3.0-rc.1, whatever the title's camera is.
@@ -4466,8 +4718,10 @@ fn streamline_without_camera() -> bool {
 /// history must start anew: the first frame, or a change between the title's
 /// camera and none.
 fn streamline_camera(previous: Option<Option<View>>, now: Option<View>) -> (Option<StreamlineCamera>, bool) {
-    let anew = previous.map(|earlier| earlier.is_some()) != Some(now.is_some());
-    (now.map(|view| StreamlineCamera { view, earlier: previous.flatten() }), anew)
+    let anew = previous.map(|earlier| earlier.map(|v| v.card)) != Some(now.map(|v| v.card));
+    // (The title's camera and the card's are not of one line: no way between them.)
+    let earlier = previous.flatten().filter(|v| now.is_some_and(|n| n.card == v.card));
+    (now.map(|view| StreamlineCamera { view, earlier }), anew)
 }
 
 /// The camera part of Streamline's constants: the projection and its
@@ -4626,6 +4880,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     if frame.is_none() {
         // No frame given: the next one has no earlier camera.
         *held(&SL_EARLIER) = None;
+        *held(&SL_CANDIDATE) = None;
     }
     frame
 }
@@ -4648,8 +4903,11 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         return None;
     };
     let without = streamline_without_camera();
-    let view = if without { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
-    let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
+    let card = || inputs.card_camera.as_ref().and_then(|c| View::of(c, &inputs)).map(|v| View { card: true, ..v });
+    let title = || inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    let view = if without { None } else { card().or_else(title) };
+    let previous = if commit_on_present() { begin(&SL_EARLIER, &SL_CANDIDATE, view) } else { held(&SL_EARLIER).replace(view) };
+    let (camera, anew) = streamline_camera(previous, view);
     // FAVELA: where `StreamlineCameraConstants::of` gives identities (no
     // camera read, or its constants not all finite).
     let camera_missing = !without && camera.as_ref().and_then(StreamlineCameraConstants::title).is_none();
@@ -4726,7 +4984,12 @@ impl ForStreamline {
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
+        let mut from = self.camera;
+        if commit_on_present() && (self.reset || reset_history) {
+            // (a frame that starts anew is reprojected from none)
+            from = from.map(|c| StreamlineCamera { earlier: None, ..c });
+        }
+        let camera = StreamlineCameraConstants::of(from.as_ref(), &self.projection);
         let [right, up, forward, at] = camera.axes;
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -4860,6 +5123,115 @@ mod streamline_camera_tests {
         // No camera on either frame: as before, nothing anew.
         let (camera, anew) = streamline_camera(Some(None), None);
         assert!(!anew && camera.is_none());
+    }
+
+    /// `LARP_SL_HISTORY_COMMIT`: a frame a present did not show is no frame's
+    /// earlier one, and nor is the one before it.
+    #[test]
+    fn only_a_frame_a_present_showed_is_the_frame_before() {
+        use super::{begin, settle};
+        use std::sync::Mutex;
+        let (earlier, candidate) = (Mutex::new(None), Mutex::new(None));
+        let at = |x: f32| Some(view([x, 0.0, 0.0], 0.0));
+        let place = |v: Option<Option<View>>| v.flatten().map(|v| v.axes()[3][0]);
+        assert!(begin(&earlier, &candidate, at(1.0)).is_none(), "the first frame");
+        settle(&earlier, &candidate, true);
+        assert_eq!(place(begin(&earlier, &candidate, at(2.0))), Some(1.0));
+        // Its present fails, or its tags are refused.
+        settle(&earlier, &candidate, false);
+        let after = begin(&earlier, &candidate, at(3.0));
+        assert!(after.is_none());
+        assert!(streamline_camera(after, at(3.0)).1, "the history starts anew");
+        settle(&earlier, &candidate, true);
+        assert_eq!(place(begin(&earlier, &candidate, at(4.0))), Some(3.0));
+        // A frame without the camera counts as one, and a present with no frame leaves none.
+        settle(&earlier, &candidate, true);
+        begin(&earlier, &candidate, None);
+        settle(&earlier, &candidate, true);
+        assert!(matches!(begin(&earlier, &candidate, None), Some(None)));
+        *candidate.lock().unwrap() = None;
+        settle(&earlier, &candidate, true);
+        assert!(begin(&earlier, &candidate, at(5.0)).is_none());
+    }
+
+    /// The resolve's constants for a camera at `at` turned by `yaw`, jittered by `jitter`
+    /// pixels at `render`.
+    fn card_words(at: [f32; 3], yaw: f32, jitter: [f32; 2], render: [u32; 2]) -> Vec<u32> {
+        let (s, c) = yaw.sin_cos();
+        let inverse = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let y = 1.0 / (FOV_DEGREES.to_radians() * 0.5).tan();
+        let mut words = vec![0.0f32; 120];
+        for (i, row) in inverse.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                words[32 + i * 4 + j] = v;
+                words[j * 4 + i] = v;
+            }
+        }
+        (words[16], words[21]) = (y * 9.0 / 16.0, y);
+        words[24] = jitter[0] / render[0] as f32 * -2.0;
+        words[25] = jitter[1] / render[1] as f32 * 2.0;
+        (words[27], words[30]) = (-1.0, NEAR);
+        words[48..51].copy_from_slice(&at);
+        words.into_iter().map(f32::to_bits).collect()
+    }
+
+    /// `LARP_FG_CAMERA=synced`: the camera of the frame the card draws is told by the
+    /// dispatch's own jitter, and is the one the title's side would have had for that frame.
+    #[test]
+    fn the_cards_camera_is_the_one_of_the_dispatchs_jitter() {
+        use super::{CardCamera, DispatchLens, camera_apart, card_camera};
+        let render = [2224, 1248];
+        let lens = |jitter| DispatchLens { render, jitter, planes: [FAR, NEAR], fov: FOV_DEGREES.to_radians() };
+        let kept: Vec<_> = [
+            CardCamera::of_constants(&card_words([10.0, 2.0, 5.0], 0.10, [0.25, -0.125], render), 7),
+            CardCamera::of_constants(&card_words([10.6, 2.0, 4.1], 0.14, [-0.375, 0.25], render), 8),
+        ]
+        .into_iter()
+        .map(|c| c.expect("a camera"))
+        .collect();
+        let found = card_camera(&kept, 8, &lens([-0.375, 0.25])).expect("the frame's camera");
+        let of = View::of_dispatch(&found, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a view");
+        let title = view([10.6, 2.0, 4.1], 0.14);
+        assert_eq!(of.axes(), title.axes());
+        for (a, b) in of.to_clip.iter().flatten().zip(title.to_clip.iter().flatten()) {
+            assert!((a - b).abs() < 1e-5, "{a} for {b}");
+        }
+        // The camera of the frame before is another, and said to be.
+        let before = card_camera(&kept, 8, &lens([0.25, -0.125])).expect("one frame before");
+        let (turn, way) = camera_apart(&before, &found);
+        assert!((turn - 0.04f32.to_degrees()).abs() < 1e-2 && (way - 1.0817).abs() < 1e-3, "{turn} {way}");
+        // No jitter of theirs, too old, another shape or lens: none.
+        assert!(card_camera(&kept, 8, &lens([0.0, 0.0])).is_none());
+        assert!(card_camera(&kept, 20, &lens([-0.375, 0.25])).is_none());
+        assert!(card_camera(&kept, 8, &DispatchLens { render: [1248, 1248], ..lens([-0.375, 0.25]) }).is_none());
+        assert!(card_camera(&kept, 8, &DispatchLens { fov: 1.2, ..lens([-0.375, 0.25]) }).is_none());
+        // Two resolves with one jitter and two cameras prove nothing.
+        let mut two = kept.clone();
+        two.push(CardCamera::of_constants(&card_words([0.0; 3], 0.9, [-0.375, 0.25], render), 8).unwrap());
+        assert!(card_camera(&two, 8, &lens([-0.375, 0.25])).is_none());
+        assert!(CardCamera::of_constants(&[0; 120], 1).is_none());
+    }
+
+    /// The card's camera and the title's are two lines: a change between them starts anew.
+    #[test]
+    fn a_change_between_the_cards_camera_and_the_titles_starts_anew() {
+        let title = view([1.0, 0.0, 0.0], 0.0);
+        let card = View { card: true, ..title };
+        let (camera, anew) = streamline_camera(Some(Some(title)), Some(card));
+        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
+        let (camera, anew) = streamline_camera(Some(Some(card)), Some(card));
+        assert!(!anew && camera.is_some_and(|c| c.earlier.is_some()));
+    }
+
+    #[test]
+    fn the_camera_asked_for_is_the_titles_unless_named() {
+        use super::{FgCamera, fg_camera_named};
+        for word in [None, Some(""), Some("0"), Some("title")] {
+            assert_eq!(fg_camera_named(word), Ok(FgCamera::Title));
+        }
+        assert_eq!(fg_camera_named(Some(" Synced ")), Ok(FgCamera::Synced));
+        assert_eq!(fg_camera_named(Some("watch")), Ok(FgCamera::Watch));
+        assert!(fg_camera_named(Some("projection")).is_err());
     }
 
     /// FAVELA: a camera whose constants are not all finite is not the

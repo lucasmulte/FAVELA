@@ -15,6 +15,8 @@
 //!   from Darner, GPL-3.0, TrustNo1). GPL-3.0.
 //! - [`letterbox`]: no cinema bars. From skuza-oss/vodka #340 (weedude12, GPL-3.0); the place in the
 //!   game's code was found by DriveLab (MIT).
+//! - [`hud_centro`]: the HUD in the middle of a wide screen (its row is beside the resolution's,
+//!   in Tela e FPS). The places in the game's code were found by outcome for VI-Ultrawide (MIT).
 //!
 //! What the mechanics read of the player (in play, the seat, getting in or out, a cutscene's
 //! camera) is [`player`]'s, mouse and keyboard on or off.
@@ -25,6 +27,7 @@
 pub mod autocenter;
 pub mod fov;
 pub mod aimvignette;
+pub mod hud_centro;
 pub mod letterbox;
 pub mod player;
 
@@ -69,6 +72,7 @@ pub fn set(mechanic: Mechanic, value: Option<f64>) {
         Mechanic::Fov(view) => fov::set(view, value.map(|v| v as f32)),
         Mechanic::VehicleAutoCenter => autocenter::set(autocenter::Mode::of_value(value)),
         Mechanic::NoLetterbox => letterbox::set(value == Some(1.0)),
+        Mechanic::HudPlacement => hud_centro::set(value == Some(1.0)),
     }
 }
 
@@ -78,6 +82,7 @@ pub fn status(mechanic: Mechanic) -> String {
         Mechanic::Fov(view) => fov::status(view),
         Mechanic::VehicleAutoCenter => autocenter::status(),
         Mechanic::NoLetterbox => letterbox::status(),
+        Mechanic::HudPlacement => hud_centro::status(),
     }
 }
 
@@ -92,6 +97,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         fov::refuse("not build 1.0.2.1");
         autocenter::refuse("not build 1.0.2.1");
         letterbox::refuse("not build 1.0.2.1");
+        hud_centro::refuse("not build 1.0.2.1");
         aimvignette::refuse("not build 1.0.2.1");
         tracing::warn!("mechanics: the game is not build 1.0.2.1: the FOV, auto-center and cinema bars options do nothing");
         return;
@@ -105,6 +111,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         fov::install(base);
         autocenter::install(base);
         letterbox::install(base);
+        hud_centro::install(base, crate::settings::requested_resolution());
         aimvignette::install(base);
     }
 }

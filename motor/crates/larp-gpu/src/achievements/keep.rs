@@ -86,6 +86,11 @@ impl Keeper {
         (keeper, state)
     }
 
+    /// Whether the file was read (or there is none).
+    pub(super) fn was_read(&self) -> bool {
+        self.read
+    }
+
     /// Takes in what the file has and the state does not, if another game
     /// wrote it since (or it could not be read before). Whether it did.
     pub(super) fn refresh(&mut self, state: &mut State) -> bool {

@@ -1,6 +1,6 @@
 //! FAVELA (19/12): the title's frame followed by its number from the game
 //! tick that makes it to its present (`LARP_FRAME_CHAIN=1`, or with
-//! `LARP_CARD_TIMES`/`_LITE`; nothing otherwise), where Reflex numbers the
+//! `LARP_CARD_TIMES`/`_LITE` or `LARP_HITCH_LEDGER`; nothing otherwise), where Reflex numbers the
 //! frames ([`crate::reflex`]).
 //!
 //! `crate::framewaits` tells when in the frame draws are recorded and
@@ -55,11 +55,21 @@ struct Sums {
     longest: [u64; PLACES - 1],
 }
 
+/// The steps of the last frame that passed every place, taken by
+/// [`last`].
+static LAST: Mutex<Option<[u64; PLACES - 1]>> = Mutex::new(None);
+
+/// The steps of the frame presented last, in nanoseconds; none if it missed
+/// a place, or they were taken already (`crate::hitch`).
+pub(crate) fn last() -> Option<[u64; PLACES - 1]> {
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 static SUMS: Mutex<Sums> = Mutex::new(Sums { frames: 0, steps: [0; PLACES - 1], longest: [0; PLACES - 1] });
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_FRAME_CHAIN") || crate::cardzones::times())
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FRAME_CHAIN") || crate::cardzones::times() || crate::hitch::on())
 }
 
 /// Nanoseconds since the first look at the clock here, never 0.
@@ -103,7 +113,9 @@ pub(crate) fn pass_at(frame: u64, at: At, when: u64) {
     }
     if let At::Present = at {
         let times = TIMES[row].each_ref().map(|t| t.load(Relaxed));
-        if let Some(steps) = steps(times) {
+        let steps = steps(times);
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = steps;
+        if let Some(steps) = steps {
             let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
             sums.frames += 1;
             for (i, step) in steps.into_iter().enumerate() {

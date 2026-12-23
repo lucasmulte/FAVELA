@@ -186,11 +186,12 @@ impl Reading {
     /// ours. Called on the notices' thread; the file is read on one of its
     /// own, so a slow disk delays the notice by `most` and no more.
     pub(super) fn ready(&mut self, folder: Option<PathBuf>, name: &str, most: Duration) -> (Art, Had) {
-        let Some(folder) = folder else { return (scene(), Had::Missing) };
+        let ours = if name == crate::achievements::PLATINUM { moonlit } else { scene };
+        let Some(folder) = folder else { return (ours(), Had::Missing) };
         let name = name.to_owned();
         match self.within(most, move || read(&folder, &name)) {
             Ok(art) => (art, Had::Own),
-            Err(why) => (scene(), why),
+            Err(why) => (ours(), why),
         }
     }
 
@@ -228,6 +229,25 @@ impl Reading {
 pub(super) fn scene() -> Art {
     static SCENE: OnceLock<Art> = OnceLock::new();
     SCENE.get_or_init(|| Art::of(&drawn())).clone()
+}
+
+/// Ours for the platinum with no picture beside: the same hillside by
+/// moonlight. Drawn once a run.
+pub(super) fn moonlit() -> Art {
+    static MOONLIT: OnceLock<Art> = OnceLock::new();
+    MOONLIT
+        .get_or_init(|| {
+            let mut p = drawn();
+            for c in p.rgba.chunks_exact_mut(4) {
+                let light = 0.3 * f32::from(c[0]) + 0.59 * f32::from(c[1]) + 0.11 * f32::from(c[2]);
+                // (From night blue to near white, by how light it was.)
+                for (to, (dark, bright)) in c.iter_mut().zip([(14.0, 226.0), (20.0, 236.0), (44.0, 252.0)]) {
+                    *to = (dark + (bright - dark) * (light / 215.0).powf(1.25)).clamp(0.0, 255.0) as u8;
+                }
+            }
+            Art::of(&p)
+        })
+        .clone()
 }
 
 /// [`scene`]'s picture, at level three.
@@ -325,6 +345,9 @@ pub(super) mod tests {
         assert_eq!(own.rgba().len(), (SHEET.0 * SHEET.1 * 4) as usize);
         assert!(own != scene());
         assert_eq!(get("favela.menu-do-motor").1, Had::Own);
+        // The platinum without its file: not the others' picture.
+        let (art, had) = get(crate::achievements::PLATINUM);
+        assert!(had == Had::Missing && art == moonlit() && art.rgba() != scene().rgba());
         // Never a hole: ours, and why.
         for (name, why) in [("13", Had::Missing), ("4", Had::Unreadable), ("../3", Had::Missing), ("", Had::Missing), ("a/b", Had::Missing)] {
             let (art, had) = get(name);

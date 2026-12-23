@@ -137,6 +137,8 @@ const SUCCESS: i32 = 0;
 const HIGH_RES_MV: u32 = 1 << 0;
 const INVERTED_DEPTH: u32 = 1 << 1;
 const EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
+/// `XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK`.
+const RESPONSIVE_PIXEL_MASK: u32 = 1 << 3;
 const LDR_INPUT_COLOR: u32 = 1 << 6;
 const JITTERED_MV: u32 = 1 << 7;
 const ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
@@ -615,7 +617,7 @@ pub(crate) fn create(desc: *const u8) -> Result<Context, String> {
     // the title's first frame needs them (blocking: the title makes its
     // context at its start or at a frame reset, behind the splash or a
     // black frame).
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0) | if reactive_wanted() { RESPONSIVE_PIXEL_MASK } else { 0 };
     let started = std::time::Instant::now();
     // SAFETY: a context the runtime made, no pipeline library.
     let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
@@ -655,6 +657,9 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    /// The host copy of the title's reactive mask, readable by shaders; null: none
+    /// ([`reactive_wanted`]).
+    pub reactive: *mut c_void,
     pub output: This,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
@@ -662,6 +667,20 @@ pub(crate) struct Dispatch {
     pub upscale: [u32; 2],
     pub pre_exposure: f32,
     pub reset: bool,
+}
+
+/// `LARP_XESS_REACTIVE=1`: the title's reactive mask is given to XeSS as its responsive pixel mask
+/// (it is given to DLSS and FSR already). Off unless asked: it changes the picture. Adapted from
+/// VIctory Bogdy 2.7.0 (`crates/bogdy-gpu/src/xess.rs`), GPL-3.0-only. FAVELA (22/12).
+pub(crate) fn reactive_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_XESS_REACTIVE") == Some(true);
+        if on {
+            tracing::info!(target: "larp_gpu::host", "XeSS: the title's reactive mask is given to it (LARP_XESS_REACTIVE)");
+        }
+        on
+    })
 }
 
 /// `LARP_XESS_JITTER=negate`: the jitter is flipped before it reaches XeSS.
@@ -752,7 +771,7 @@ pub(crate) fn dispatch(
     let flags = match s.initialised {
         Some(flags) => flags,
         None => {
-            let flags = init_flags(ctx.flags, exposure.is_some());
+            let flags = init_flags(ctx.flags, exposure.is_some()) | if d.reactive.is_null() { 0 } else { RESPONSIVE_PIXEL_MASK };
             let params = InitParams {
                 output: ctx.output,
                 quality: ctx.quality,
@@ -824,12 +843,26 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    // (a context initialised with the mask takes no dispatch without it, and the other way round)
+    let responsive_mask = if flags & RESPONSIVE_PIXEL_MASK == 0 { std::ptr::null_mut() } else { d.reactive };
+    if flags & RESPONSIVE_PIXEL_MASK != 0 && responsive_mask.is_null() {
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                target: "larp_gpu::host",
+                "XeSS: a dispatch without the reactive mask the context was initialised for recorded nothing \
+                 (LARP_XESS_REACTIVE=0 leaves the mask out; said once; counted)"
+            );
+        }
+        return Err(());
+    }
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
+        responsive_mask,
         output: output.as_raw(),
         jitter: passed_jitter(d.jitter, negate_jitter()),
         exposure: 1.0,

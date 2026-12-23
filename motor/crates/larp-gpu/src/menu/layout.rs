@@ -39,6 +39,9 @@ pub(crate) struct Layout {
     pub groups: Vec<Rect>,
     /// The virtual keyboard: its panel and its keys, each at its place.
     pub keyboard: Option<(Rect, Vec<Rect>)>,
+    /// 22/12: the drawing's labels and parts, by their place in it, the first
+    /// that has the pointer answering.
+    pub parts: Vec<(usize, Rect)>,
     pub rows: Vec<RowRects>,
     pub scroll: Option<ScrollRects>,
     pub dropdown: Option<DropRects>,
@@ -161,6 +164,9 @@ impl Layout {
         {
             return keys.iter().position(|k| k.contains(at)).map(Hit::Key);
         }
+        if let Some(&(n, _)) = self.parts.iter().find(|(_, r)| r.contains(at)) {
+            return Some(Hit::Part(n));
+        }
         for row in &self.rows {
             if row.left.is_some_and(|r| r.contains(at)) {
                 return Some(Hit::StepLeft(row.at));
@@ -255,6 +261,7 @@ mod tests {
             tabs: vec![TabRects { row: Rect::from_min_size(pos2(0.0, 0.0), vec2(90.0, 44.0)), icon: None, name: Rect::NOTHING, marks: Vec::new() }],
             groups: Vec::new(),
             keyboard: None,
+            parts: Vec::new(),
             rows: vec![row(0, 0.0, true), row(1, 46.0, false)],
             scroll: Some(scroll),
             dropdown: None,
@@ -268,6 +275,10 @@ mod tests {
         assert_eq!(l.hit(pos2(470.0, 60.0)), Some(Hit::StepRight(1)));
         assert_eq!(l.hit(pos2(512.0, 150.0)), Some(Hit::Scroll(ScrollPart::Thumb)));
         assert_eq!(l.hit(pos2(512.0, 300.0)), Some(Hit::Scroll(ScrollPart::Track)));
+        l.parts = vec![(4, Rect::from_min_size(pos2(200.0, 420.0), vec2(20.0, 20.0))), (2, Rect::from_min_size(pos2(190.0, 410.0), vec2(90.0, 90.0)))];
+        assert_eq!(l.hit(pos2(205.0, 425.0)), Some(Hit::Part(4)), "the first that has it");
+        assert_eq!(l.hit(pos2(260.0, 480.0)), Some(Hit::Part(2)));
+        l.parts.clear();
         l.dropdown = Some(DropRects {
             panel: Rect::from_min_max(pos2(300.0, 40.0), pos2(560.0, 300.0)),
             header: Rect::from_min_max(pos2(300.0, 40.0), pos2(560.0, 96.0)),

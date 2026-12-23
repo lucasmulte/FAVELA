@@ -722,7 +722,7 @@ const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FFX_MV_JITTERED: u32 = 1 << 2;
-const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+pub(crate) const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
@@ -1340,6 +1340,9 @@ struct Context {
     /// Whether [`Context::rr`] ever held a feature: what a dispatch with
     /// Ray Reconstruction off reads in place of taking its lock.
     rr_made: AtomicBool,
+    /// Dispatches Ray Reconstruction was wanted for, and the last picture it
+    /// made (`LARP_RR_HOLD_FRAMES`).
+    rr_last: Mutex<(u64, Option<RrPicture>)>,
     /// FAVELA: DLSS 5's neural rendering feature ([`neural_render`]),
     /// apart from Super Resolution's: none until `LARP_DLSS5` asks
     /// for its evaluation and a frame has been upscaled.
@@ -1349,6 +1352,49 @@ struct Context {
     /// could not be made) was recovered ([`recover`]): the next evaluation
     /// drops the history. Set at the failure, taken at the next dispatch.
     restart: AtomicBool,
+}
+
+/// `LARP_RR_HOLD_FRAMES` (0: never; 60 at most): the dispatches in a row a
+/// short miss of Ray Reconstruction may leave its last picture for, where
+/// Super Resolution's feature is not on the card ([`RrPicture::can_hold`]).
+/// From skuza-oss/vodka 8ba2f2c (#4202 by ryacos; GPL-3.0). Read once.
+fn rr_hold_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let frames = std::env::var("LARP_RR_HOLD_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(60);
+        if frames > 0 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "Ray Reconstruction: a miss of at most two presents keeps its last picture where Super Resolution is not \
+                 on the card (LARP_RR_HOLD_FRAMES={frames})"
+            );
+        }
+        frames
+    })
+}
+
+/// The last picture Ray Reconstruction made: at which of its dispatches,
+/// after how many presents, and into which output.
+#[derive(Clone, Copy)]
+struct RrPicture {
+    dispatch: u64,
+    presents: u64,
+    output: usize,
+}
+
+impl RrPicture {
+    /// Whether the output may keep it at dispatch `dispatch`, `hold` at most
+    /// after it. A load can present hundreds of frames with no dispatch: two
+    /// presents are the most either way. Never at a camera cut (`cut`; ours
+    /// over vodka's: it is the last shot's), never where Super Resolution's
+    /// feature is there to take the frame.
+    fn can_hold(self, hold: u64, (dispatch, presents): (u64, u64), output: usize, cut: bool, sr_resident: bool) -> bool {
+        !cut
+            && !sr_resident
+            && output == self.output
+            && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
+            && presents.checked_sub(self.presents).is_some_and(|gap| gap <= 2)
+    }
 }
 
 /// FAVELA: what a Ray Reconstruction feature is asked for.
@@ -1645,6 +1691,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         history: History::default(),
         rr: Mutex::new(RrSlot::default()),
         rr_made: AtomicBool::new(false),
+        rr_last: Mutex::new((0, None)),
         #[cfg(feature = "dlss5-experimento")]
         nr: Mutex::new(None),
         restart: AtomicBool::new(false),
@@ -1818,6 +1865,11 @@ fn recovery_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch_on(std::env::var("LARP_DLSS_RECOVERY").ok().as_deref()))
 }
+
+/// Where the title's upscaler description names its mask of transparency and
+/// composition: the resource after the reactive mask (0xD8).
+const TRANSPARENCY_MASK: usize = 0xD8 + std::mem::size_of::<crate::ffx::Resource>();
+const _: () = assert!(TRANSPARENCY_MASK == 0x108);
 
 /// `LARP_DLSS_MASK_CHECK`: the title's reactive mask checked before NGX
 /// reads it ([`checked_mask`]); off by default until its image proof. Read once.
@@ -2029,8 +2081,8 @@ impl Drop for CheckedMask<'_> {
 }
 
 /// The title's reactive mask (`title`; its host texture `given`, from
-/// [`input`]) checked for NGX's read at render size `render`, with
-/// `LARP_DLSS_MASK_CHECK` on: one that does not fit ([`mask_fits`]) or
+/// [`input`]) checked for NGX's read at render size `render`, where `check`
+/// (`LARP_DLSS_MASK_CHECK`) asks it: one that does not fit ([`mask_fits`]) or
 /// stands in a layout shaders cannot read is not given, as if the title gave
 /// none (counted, said once for each reason); one in unordered access is
 /// taken to the shader resource layout until the returned value goes. A mask
@@ -2040,10 +2092,11 @@ fn checked_mask<'a>(
     title: This,
     given: Option<*mut c_void>,
     render: [u32; 2],
+    check: bool,
 ) -> CheckedMask<'a> {
     let mut mask = CheckedMask { resource: given, list, back: None };
     let Some(raw) = given else { return mask };
-    if !mask_check_on() {
+    if !check {
         return mask;
     }
     // SAFETY: the mask's host texture, alive while the title's resource is,
@@ -2288,6 +2341,8 @@ struct Reconstructed {
     auto_exposure: bool,
     /// The title's reactive mask, where it gives one.
     reactive: Option<*mut c_void>,
+    /// Its transparency mask, to join to it ([`crate::rr::masks`]).
+    transparency: Option<*mut c_void>,
     /// The title asks the history dropped (or it is owed, [`History`]).
     reset: bool,
     planes: [f32; 2],
@@ -2321,11 +2376,28 @@ fn ray_reconstruct(
     // SAFETY: the colour's host texture, alive while the title's resource
     // is, through this call.
     let color = unsafe { ID3D12Resource::from_raw_borrowed(&e.color) };
-    let guides = crate::rr::gather(list, e.render, ctx.flags, color)?;
+    // SAFETY: as above, of the depth.
+    let depth = unsafe { ID3D12Resource::from_raw_borrowed(&e.depth) };
+    let guides = crate::rr::gather(list, e.render, ctx.flags, color, depth)?;
     if guides.converted {
         // The guides' pass left the list in a state of ours.
         state.after_foreign(list);
     }
+    let reactive = r.reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
+    let joined = match (&reactive, &r.transparency) {
+        // SAFETY: the host textures of the title's masks, or the guides'
+        // own, alive through this call.
+        (Some(given), Some(glass)) => unsafe {
+            ID3D12Resource::from_raw_borrowed(given)
+                .zip(ID3D12Resource::from_raw_borrowed(glass))
+                .and_then(|(given, glass)| crate::rr::masks::join(list, given, glass, e.render))
+        },
+        _ => None,
+    };
+    if joined.is_some() {
+        state.after_foreign(list);
+    }
+    let reactive = joined.as_ref().map(Interface::as_raw).or(reactive);
     let asked = RrRequest { render: r.wanted_render, output: r.upscale, auto_exposure: r.auto_exposure, packed: guides.packed };
     let raw = list.list.as_raw();
     let (feature, made_here) = {
@@ -2377,7 +2449,6 @@ fn ray_reconstruct(
     // The other feature evaluated the last frame: this one's history is of
     // frames ago.
     let reset = r.reset || crate::rr::switching(true);
-    let reactive = r.reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
     let null = std::ptr::null_mut();
     let result = {
         let _held = lock();
@@ -2809,8 +2880,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if rr_asked && asked {
         // The title's reset comes after this frame's bindings: they stay,
         // what was noted before goes.
-        crate::rr::reset_guides(Some(crate::queue::presented() + 1));
+        crate::rr::camera_cut();
     }
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): an upscaler's work ends a run of draws.
+    crate::prepparts::broke(title_list, crate::prepparts::Why::Layer);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -2848,8 +2921,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // FAVELA (16/12): only a mask NGX can read reaches it; one in
             // unordered access is taken out of it until this goes, after
             // the evaluation ([`checked_mask`], `LARP_DLSS_MASK_CHECK`).
-            let mask = checked_mask(list, resource(0xD8), reactive, render);
+            // (Joined to the transparency mask, both are read by a pass
+            // of ours: both are checked, `LARP_DLSS_MASK_COMBINE`.)
+            let glass = resource(TRANSPARENCY_MASK);
+            let join = crate::rr::masks::on() && !glass.is_null() && glass != resource(0xD8);
+            let mask = checked_mask(list, resource(0xD8), reactive, render, join || mask_check_on());
             let reactive = mask.resource;
+            let glass = join.then(|| checked_mask(list, glass, input(list, glass), render, true));
             ray_reconstruct(
                 ngx,
                 ctx,
@@ -2861,6 +2939,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     auto_exposure: ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none(),
                     reactive,
+                    transparency: glass.as_ref().and_then(|g| g.resource),
                     reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
@@ -2877,6 +2956,36 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::release_guides();
             }
             drop(idle);
+        }
+        if rr_let && rr_hold_frames() > 0 {
+            let presents = crate::queue::presented();
+            let mut held = ctx.rr_last.lock().unwrap_or_else(|e| e.into_inner());
+            held.0 += 1;
+            let dispatch = held.0;
+            if reconstructed.is_some() {
+                held.1 = Some(RrPicture { dispatch, presents, output: out as usize });
+            } else if let Some(last) = held.1
+                && crate::rr::ready()
+                && last.can_hold(
+                    rr_hold_frames(),
+                    (dispatch, presents),
+                    out as usize,
+                    reset,
+                    ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+                )
+            {
+                static HELD: AtomicU64 = AtomicU64::new(0);
+                let times = HELD.fetch_add(1, Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::info!(
+                        target: "larp_gpu::host",
+                        times,
+                        "Ray Reconstruction: its last picture kept for a short miss (LARP_RR_HOLD_FRAMES; said at 1, 2, 4, ... times)"
+                    );
+                }
+                // Nothing recorded: the output keeps what it had.
+                return;
+            }
         }
         let (result, reset) = if let Some(reset) = reconstructed {
             (NGX_SUCCESS, reset)
@@ -3046,11 +3155,12 @@ fn xess_dispatch(ctx: &Context, x: &crate::xess::Context, desc: *const u8, title
     let fov: f32 = read(desc, 0x1A4);
     let frame = crate::frame::current();
     let reset = if reset_after_gap() { ctx.history.drops(frame, asked) } else { asked };
-    let d = crate::xess::Dispatch {
+    let mut d = crate::xess::Dispatch {
         color,
         depth,
         vectors,
         exposure,
+        reactive: std::ptr::null_mut(),
         output: out,
         jitter,
         vectors_scale: scale,
@@ -3061,9 +3171,20 @@ fn xess_dispatch(ctx: &Context, x: &crate::xess::Context, desc: *const u8, title
     };
     let mut code = FFX_ERROR;
     let mut ran = false;
+    // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): an upscaler's work ends a run of draws.
+    crate::prepparts::broke(title_list, crate::prepparts::Why::Layer);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        if crate::xess::dispatch(x, list, state, &d).is_err() {
+        // The mask is taken to a layout XeSS can read until the dispatch is recorded
+        // ([`checked_mask`]), where it is asked for (`LARP_XESS_REACTIVE`).
+        let mask = crate::xess::reactive_wanted().then(|| {
+            let title = resource(0xD8);
+            checked_mask(list, title, input(list, title), render, true)
+        });
+        d.reactive = mask.as_ref().and_then(|m| m.resource).unwrap_or(std::ptr::null_mut());
+        let dispatched = crate::xess::dispatch(x, list, state, &d);
+        drop(mask);
+        if dispatched.is_err() {
             // (no inputs from an earlier dispatch on this list for its frame's generation)
             crate::dlssfg::missed_upscale(title_list);
             return;
@@ -3630,5 +3751,27 @@ mod kelvaroq_tests {
         assert_eq!(mask_access(None, false), MaskAccess::Unknown);
         assert_eq!(mask_access(Some(LAYOUT_UNORDERED_ACCESS), true), MaskAccess::Read);
         assert_eq!(mask_access(None, true), MaskAccess::Read);
+    }
+}
+
+#[cfg(test)]
+mod rr_hold_tests {
+    use super::RrPicture;
+
+    /// skuza-oss/vodka 8ba2f2c (GPL-3.0), and the camera cut of ours.
+    #[test]
+    fn only_a_short_miss_keeps_the_last_picture_and_only_without_super_resolution() {
+        let last = RrPicture { dispatch: 100, presents: 200, output: 1 };
+        assert!(last.can_hold(8, (101, 201), 1, false, false));
+        assert!(last.can_hold(8, (102, 202), 1, false, false));
+        assert!(!last.can_hold(8, (103, 203), 1, false, false));
+        // After a load the next dispatch is only one later.
+        assert!(!last.can_hold(60, (101, 410), 1, false, false));
+        assert!(!last.can_hold(8, (109, 201), 1, false, false));
+        assert!(!last.can_hold(8, (101, 201), 2, false, false), "another output");
+        assert!(!last.can_hold(8, (101, 201), 1, false, true), "Super Resolution is there");
+        assert!(!last.can_hold(8, (101, 201), 1, true, false), "a camera cut");
+        assert!(!last.can_hold(0, (101, 201), 1, false, false), "off");
+        assert!(!last.can_hold(8, (101, 199), 1, false, false));
     }
 }

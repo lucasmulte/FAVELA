@@ -199,6 +199,12 @@ pub(super) fn reset(keep: Option<u64>) {
     let _ = ring.last.take_if(|l| Some(l.frame) != keep);
 }
 
+/// The last copy forgotten, unless it is of frame `first` or later.
+pub(super) fn keep_from(first: Option<u64>) {
+    let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = ring.last.take_if(|l| first.is_none_or(|first| l.frame < first));
+}
+
 /// The textures let go (lists that name them hold them until they have run).
 pub(super) fn release() {
     let gone = std::mem::replace(&mut *RING.lock().unwrap_or_else(|e| e.into_inner()), Ring::new());

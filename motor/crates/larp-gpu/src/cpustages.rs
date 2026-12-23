@@ -224,6 +224,17 @@ impl Drop for Scope {
     }
 }
 
+/// Of the calling thread, by the time stamp counter: what the title's calls
+/// into our lists took so far (the `L*` stages), and now. The difference of
+/// two readings says how much of a stretch was such calls. `None` when off.
+pub fn list_calls() -> Option<(u64, u64)> {
+    if !on() {
+        return None;
+    }
+    let r = row();
+    Some((LIST_CALLS.map(|i| r.ticks[i].load(Relaxed)).fold(0, u64::wrapping_add), stamp()))
+}
+
 /// The counter's ticks a second, measured between two reports.
 fn ticks_per_second() -> f64 {
     static LAST: Mutex<Option<(u64, std::time::Instant, f64)>> = Mutex::new(None);

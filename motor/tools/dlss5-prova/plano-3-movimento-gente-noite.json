@@ -1,16 +1,19 @@
 {
  "rota": "nenhuma",
+ "minutos": 32,
  "bracos": [
   {
    "id": "M1-movimento-gente",
-   "motor": "dlss5",
+   "motor": "dlss5c",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\movimento.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
     "LARP_FRAME_CHAIN": "1",
     "LARP_DLSS5": "3",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador",
     "LARP_DLSS5_PROVA": "1",
     "LARP_DLSS5_INTENSIDADE": "1",
     "LARP_DLSS5_TOM": "0.3",
@@ -21,27 +24,40 @@
    "ajustes": {}
   },
   {
-   "id": "M2-movimento-sem",
-   "motor": "dlss5",
+   "id": "M2-filme-movimento",
+   "motor": "dlss5c",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\movimento.json",
-   "env": {
-    "LARP_BENCH_SEM_FOCO": "1",
-    "LARP_BENCH_CONTINUAR": "1",
-    "LARP_FRAME_CHAIN": "1"
-   },
-   "ajustes": {}
-  },
-  {
-   "id": "M3-pele",
-   "motor": "dlss5",
-   "save": "e1pele",
-   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
     "LARP_FRAME_CHAIN": "1",
     "LARP_DLSS5": "3",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador",
+    "LARP_DLSS5_PROVA": "1",
+    "LARP_DLSS5_INTENSIDADE": "1",
+    "LARP_DLSS5_TOM": "0.3",
+    "LARP_DLSS5_ESTRUTURA": "0.7",
+    "LARP_DLSS5_PELE": "0.5",
+    "LARP_DLSS5_PROVA_BLOCO": "64",
+    "LARP_DLSS5_PROVA_SEGUIDOS": "24",
+    "LARP_DLSS5_PROVA_PARES": "24"
+   },
+   "ajustes": {}
+  },
+  {
+   "id": "M3-pele",
+   "motor": "dlss5c",
+   "save": "e1pele",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1",
+    "LARP_DLSS5": "3",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador",
     "LARP_DLSS5_PROVA": "1",
     "LARP_DLSS5_INTENSIDADE": "1",
     "LARP_DLSS5_TOM": "0.3",
@@ -52,14 +68,16 @@
   },
   {
    "id": "M4-noite",
-   "motor": "dlss5",
+   "motor": "dlss5c",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaB.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
     "LARP_FRAME_CHAIN": "1",
     "LARP_DLSS5": "3",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador",
     "LARP_DLSS5_PROVA": "1",
     "LARP_DLSS5_INTENSIDADE": "1",
     "LARP_DLSS5_TOM": "0.3",
@@ -69,15 +87,40 @@
    "ajustes": {}
   },
   {
-   "id": "M5-cidade",
-   "motor": "dlss5",
+   "id": "M5-filme-noite",
+   "motor": "dlss5c",
+   "save": "c33p",
+   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaB.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
+   "env": {
+    "LARP_BENCH_SEM_FOCO": "1",
+    "LARP_BENCH_CONTINUAR": "1",
+    "LARP_FRAME_CHAIN": "1",
+    "LARP_DLSS5": "3",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador",
+    "LARP_DLSS5_PROVA": "1",
+    "LARP_DLSS5_INTENSIDADE": "1",
+    "LARP_DLSS5_TOM": "0.3",
+    "LARP_DLSS5_ESTRUTURA": "0.7",
+    "LARP_DLSS5_PELE": "0.5",
+    "LARP_DLSS5_PROVA_BLOCO": "64",
+    "LARP_DLSS5_PROVA_SEGUIDOS": "24",
+    "LARP_DLSS5_PROVA_PARES": "24"
+   },
+   "ajustes": {}
+  },
+  {
+   "id": "M6-cidade",
+   "motor": "dlss5c",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\favela-v2-fotos-cidade.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
     "LARP_FRAME_CHAIN": "1",
     "LARP_DLSS5": "3",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador",
     "LARP_DLSS5_PROVA": "1",
     "LARP_DLSS5_INTENSIDADE": "1",
     "LARP_DLSS5_TOM": "0.3",
@@ -87,15 +130,17 @@
    "ajustes": {}
   },
   {
-   "id": "M6-sdr",
-   "motor": "dlss5",
+   "id": "M7-sdr",
+   "motor": "dlss5c",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
     "LARP_FRAME_CHAIN": "1",
     "LARP_DLSS5": "3",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador",
     "LARP_DLSS5_PROVA": "1",
     "LARP_DLSS5_INTENSIDADE": "1",
     "LARP_DLSS5_TOM": "0.3",
@@ -107,15 +152,17 @@
    }
   },
   {
-   "id": "M7-1440p",
-   "motor": "dlss5",
+   "id": "M8-1440p",
+   "motor": "dlss5c",
    "save": "c33p",
    "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
+   "ini": "X:\\favela\\integ\\cenas\\perfis\\dlss5-dono-streamline-rr.ini",
    "env": {
     "LARP_BENCH_SEM_FOCO": "1",
     "LARP_BENCH_CONTINUAR": "1",
     "LARP_FRAME_CHAIN": "1",
     "LARP_DLSS5": "3",
+    "LARP_DLSS5_PASTA": "X:\\favela\\builds\\favela-0618-dlss5-payload\\emulador",
     "LARP_DLSS5_PROVA": "1",
     "LARP_DLSS5_INTENSIDADE": "1",
     "LARP_DLSS5_TOM": "0.3",
@@ -124,26 +171,6 @@
    },
    "ajustes": {
     "resolution": "2560x1440"
-   }
-  },
-  {
-   "id": "M8-4k-semFG",
-   "motor": "dlss5",
-   "save": "c33p",
-   "rota": "X:\\favela\\integ\\cenas\\rotas\\reguaA.json",
-   "env": {
-    "LARP_BENCH_SEM_FOCO": "1",
-    "LARP_BENCH_CONTINUAR": "1",
-    "LARP_FRAME_CHAIN": "1",
-    "LARP_DLSS5": "3",
-    "LARP_DLSS5_PROVA": "1",
-    "LARP_DLSS5_INTENSIDADE": "1",
-    "LARP_DLSS5_TOM": "0.3",
-    "LARP_DLSS5_ESTRUTURA": "0.7",
-    "LARP_DLSS5_PELE": "0.5"
-   },
-   "ajustes": {
-    "frame_generation": "off"
    }
   }
  ]

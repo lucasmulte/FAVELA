@@ -339,6 +339,12 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    crate::hitch::stage(match place {
+        Place::AskOnce => crate::hitch::Part::Asking,
+        Place::Steps => crate::hitch::Part::Steps,
+        Place::Execute => crate::hitch::Part::HostExecute,
+        _ => crate::hitch::Part::Execute,
+    });
     if stages_timed() {
         stage_to(Some(place as u8), Instant::now());
     }

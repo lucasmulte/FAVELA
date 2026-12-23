@@ -33,6 +33,8 @@ pub mod hook;
 mod playstation;
 #[cfg(test)]
 mod render_check;
+#[cfg(windows)]
+pub mod sonda;
 #[cfg(test)]
 mod svg;
 mod teclas;

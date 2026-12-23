@@ -225,6 +225,7 @@ fn build() -> &'static [u8; 32] {
             xchg_banks = larp_shader::emit::xchg_banks(),
             shader_opt = larp_shader::emit::shader_opt(),
             promote_table_cbv = larp_shader::emit::promote_table_cbv(),
+            user_zero = larp_shader::emit::user_zero(),
             rq_branch = larp_shader::emit::rq_branch(),
             // FAVELA (claude-lote 16/12): the batch of fork ideas, each off unless asked for.
             inline_shifts = larp_shader::emit::lote_switches() & larp_shader::emit::lote::INLINE_SHIFTS != 0,
@@ -232,6 +233,16 @@ fn build() -> &'static [u8; 32] {
             bvh_same_page = larp_shader::emit::lote_switches() & larp_shader::emit::lote::BVH_SAME_PAGE != 0,
             memory_fast_fault = larp_shader::emit::lote_switches() & larp_shader::emit::lote::MEMORY_FAST_FAULT != 0,
             list_word_root = larp_shader::emit::list_word_root(),
+            lds_join = ?larp_shader::emit::lds_join(),
+            pairs_over_split = ?larp_shader::emit::pairs_over_split(),
+            quad_exact = ?larp_shader::emit::quad_exact_asked(),
+            makeup = ?larp_shader::emit::makeup(),
+            cube_arrays = larp_shader::emit::cube_arrays(),
+            road_gradients = larp_shader::emit::road_gradients(),
+            water_fallback = larp_shader::emit::water_fallback(),
+            list_block = larp_shader::emit::lote_switches() & larp_shader::emit::lote::LIST_BLOCK != 0,
+            promote_room_exact = larp_shader::emit::promote_room_exact(),
+            promote_table_srv = larp_shader::emit::promote_table_srv(),
             "shader translator: unfused multiply-adds (LARP_FMA_SPLIT), fog tile bounds (LARP_FOG_TILE_BOUNDS), water resolve (LARP_WATER_RESOLVE), \
              rounded min/max mips, SSR pre-passes wave-wide, f16 to nearest even without the bit path, \
              mesh groups folded to one wave of 32"
@@ -349,6 +360,13 @@ fn build() -> &'static [u8; 32] {
             hash.update(value.as_bytes());
             hash.update(&[0]);
         }
+//~ ray tracing
+        // Mesh programs kept unfolded (a card of waves narrower than 32): nothing elsewhere.
+        if larp_shader::emit::mesh_fold_held() {
+            hash.update(b"MESH_FOLD_HELD=1\0");
+        }
+//~ was
+//~ end
         // FAVELA pilha (17/12, FILA-GPU 1n): the translator switches on by default, by their
         // EFFECTIVE value: the raw variables above are the same (unset) whether the default is on
         // or off, so without these an older cache would serve translations made with them off.
@@ -833,6 +851,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // The block of list words (`LARP_LIST_BLOCK`), as the promoted views.
+    word(&mut out, s.list_block.len() as u32);
+    for &(slot, entry) in &s.list_block {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
     out
 }
 
@@ -927,6 +951,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             r.word()?,
         ));
     }
+    let n = r.word()? as usize;
+    let mut list_block = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        list_block.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -943,6 +972,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
         promoted_cbvs,
+        list_block,
     })
 }
 
@@ -1023,6 +1053,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             promoted_cbvs: Vec::new(),
+            list_block: Vec::new(),
         }
     };
 
@@ -1095,7 +1126,20 @@ mod kept_tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             promoted_cbvs: Vec::new(),
+            list_block: Vec::new(),
         }
+    }
+
+    /// The block of list words (`LARP_LIST_BLOCK`) comes back as it was written, and an
+    /// entry cut before it is not taken for one without a block.
+    #[test]
+    fn the_block_of_list_words_is_kept() {
+        let mut shader = stub(7);
+        shader.root_cbvs = vec![larp_shader::emit::SLOT_LIST_BLOCK];
+        shader.list_block = vec![(1, 0), (1, 300), (4, 2)];
+        let bytes = encode(&shader);
+        assert_eq!(decode(&bytes).expect("decodes"), shader);
+        assert!(decode(&bytes[..bytes.len() - 4 * 7]).is_none());
     }
 
     fn kept() -> Made {

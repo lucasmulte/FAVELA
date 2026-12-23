@@ -23,21 +23,51 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The routes inside the program: their name and their text.
-const ROUTES: [(&str, &str); 2] =
-    [(SHORT, include_str!("../../../../docs/bench/favela-curta.json")), (LONG, include_str!("../../../../docs/bench/favela-completa.json"))];
+const ROUTES: [(&str, &str); 5] = [
+    (SHORT, include_str!("../../../../docs/bench/favela-curta.json")),
+    (LONG, include_str!("../../../../docs/bench/favela-completa.json")),
+    (SHORT_V3, include_str!("../../../../docs/bench/favela-curta-v3.json")),
+    (LONG_V3, include_str!("../../../../docs/bench/favela-completa-v3.json")),
+    (SPEED, include_str!("../../../../docs/bench/favela-velocidade-v1.json")),
+];
 /// The short route's name, and the long one's: the long one begins with the short one's scenes.
+/// Version 2 (20/12): the motel, the gas station, the bay, the highway; kept as they were, so that
+/// a result of theirs is compared with its own.
 pub const SHORT: &str = "favela-curta";
 pub const LONG: &str = "favela-completa";
+/// Version 3 (22/12): the city as it is played, dense downtown, shops, a street at night, the
+/// traffic, the beach and the country, with the camera moving and more than one angle of a place.
+pub const SHORT_V3: &str = "favela-curta-v3";
+pub const LONG_V3: &str = "favela-completa-v3";
+/// The speed route (22/12, FAVELA 0.6.28): 8.5 km at 180 km/h, day and night by turns, on the camera
+/// path of VIrage's `fast-drive` zone (GPL-3.0; docs/bench/gera-velocidade.py). On its own: neither a
+/// short route nor a long one.
+pub const SPEED: &str = "favela-velocidade-v1";
+/// Each pair: the short route and the long one that begins with its scenes.
+pub const PAIRS: [(&str, &str); 2] = [(SHORT, LONG), (SHORT_V3, LONG_V3)];
 
 /// The route inside the program named `name`.
 pub fn embedded(name: &str) -> Option<&'static str> {
     ROUTES.iter().find(|r| r.0 == name).map(|r| r.1)
 }
 
-/// How many scenes the short route has.
+/// The short route a long one begins with; none for a route that is not a long one.
+pub fn short_of(long: &str) -> Option<&'static str> {
+    PAIRS.iter().find(|p| p.1 == long).map(|p| p.0)
+}
+
+/// How many scenes a short route has (0: not one inside the program).
+pub fn scenes_of(short: &str) -> usize {
+    static COUNTS: std::sync::OnceLock<Vec<(&'static str, usize)>> = std::sync::OnceLock::new();
+    let counts = COUNTS.get_or_init(|| {
+        PAIRS.iter().map(|p| (p.0, embedded(p.0).and_then(|t| super::route::parse(t).ok()).map_or(0, |r| r.scenes.len()))).collect()
+    });
+    counts.iter().find(|c| c.0 == short).map_or(0, |c| c.1)
+}
+
+/// How many scenes the short route (version 2) has.
 pub fn short_scenes() -> usize {
-    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *COUNT.get_or_init(|| embedded(SHORT).and_then(|t| super::route::parse(t).ok()).map_or(0, |r| r.scenes.len()))
+    scenes_of(SHORT)
 }
 
 /// What identifies a route's text: its SHA-256 without a mark at its start nor carriage returns
@@ -79,7 +109,7 @@ const ENGINEERING: [&str; 15] = [
 /// And those that begin so: the captures, online play, and the DualSense's extras (its haptics
 /// shake the pad by sound, past the rumble's lock, and its speaker's mixing is work only a PC
 /// with that pad would do).
-const FAMILIES: [&str; 8] = ["LARP_PREVIEW_CAPTURE", "LARP_CARD_TIMES", "LARP_CAPTURE", "FAVELA_ONLINE", "LARP_DUALSENSE", "LARP_DS_", "LARP_HAPTICS", "LARP_SPEAKER"];
+const FAMILIES: [&str; 9] = ["LARP_BENCH_ALTERNA", "LARP_PREVIEW_CAPTURE", "LARP_CARD_TIMES", "LARP_CAPTURE", "FAVELA_ONLINE", "LARP_DUALSENSE", "LARP_DS_", "LARP_HAPTICS", "LARP_SPEAKER"];
 
 fn stripped(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
@@ -455,13 +485,84 @@ mod tests {
 
     #[test]
     fn the_routes_inside_are_the_contracts() {
-        let short = route::parse(embedded(SHORT).unwrap()).unwrap();
+        for (s, l) in PAIRS {
+            contract(s, l);
+        }
         let long = route::parse(embedded(LONG).unwrap()).unwrap();
+        let of = |w: &str| long.scenes.iter().filter(|s| s.gauges == w).count();
+        assert_eq!((of("geral"), of("placa"), of("cpu")), (9, 12, 9));
+        // (The wet ground of the rain would stay for the scene after it.)
+        assert!(long.scenes.iter().rposition(|s| s.rain.is_some()) == Some(29) && long.scenes.iter().filter(|s| s.rain.is_some()).count() == 1);
+        assert!(embedded("docs/bench/favela-curta.json").is_none() && embedded("").is_none());
+        assert_eq!(short_scenes(), 6);
+        assert_eq!((short_of(LONG), short_of(LONG_V3), short_of(SHORT), short_of("x")), (Some(SHORT), Some(SHORT_V3), None, None));
+        assert_eq!((scenes_of(SHORT_V3), scenes_of(LONG)), (6, 0));
+    }
+
+    /// Version 3 (22/12): new places only, the city's busiest; the camera moves in some, one place
+    /// is seen from more than one angle, day and night, and no scene of version 2 comes back.
+    #[test]
+    fn the_third_routes_cover_the_city() {
+        let short = route::parse(embedded(SHORT_V3).unwrap()).unwrap();
+        let long = route::parse(embedded(LONG_V3).unwrap()).unwrap();
+        let old = route::parse(embedded(LONG).unwrap()).unwrap();
+        let travels = |k: &[route::Key]| k.first().zip(k.last()).is_some_and(|(a, b)| (a.x - b.x).hypot(a.y - b.y) >= 20.0);
+        let moving = |r: &route::Route| r.scenes.iter().filter(|s| travels(&s.camera.keys)).count();
+        assert!(moving(&short) >= 2 && moving(&long) >= 8, "the camera moves: {} and {}", moving(&short), moving(&long));
+        let night = |r: &route::Route| r.scenes.iter().filter(|s| s.clock.is_some_and(|c| c.0 >= 20 || c.0 < 6)).count();
+        assert!(night(&short) >= 1 && night(&long) >= 6);
+        for w in ["geral", "placa", "cpu"] {
+            assert!(short.scenes.iter().any(|s| s.gauges == w) && long.scenes.iter().filter(|s| s.gauges == w).count() >= 6, "{w}");
+        }
+        // Places: the part of an id before its angle (`_a`, `_b`, `_c`, `_mov`, `_noite`).
+        let place = |id: &str| id.split('_').next().unwrap().to_owned();
+        let places: std::collections::BTreeSet<String> = long.scenes.iter().map(|s| place(&s.id)).collect();
+        assert!(places.len() >= 8, "{places:?}");
+        assert!(places.iter().any(|p| long.scenes.iter().filter(|s| place(&s.id) == *p).count() >= 2), "a place seen from more than one angle");
+        for s in &long.scenes {
+            assert!(!old.scenes.iter().any(|o| o.id == s.id), "{}: a scene of version 2", s.id);
+        }
+    }
+
+    /// The speed route: one flight cut in four, at 180 km/h all along, the clock by turns.
+    #[test]
+    fn the_speed_route_flies_at_180_km_h() {
+        let r = route::parse(embedded(SPEED).unwrap()).unwrap();
+        assert_eq!((r.id.as_str(), r.total_s(), r.scenes.len()), (SPEED, 171.0, 4));
+        assert_eq!((short_of(SPEED), scenes_of(SPEED)), (None, 0));
+        assert_eq!(r.scenes.iter().map(|s| s.clock.unwrap().0).collect::<Vec<_>>(), [12, 22, 12, 22]);
+        let mut end: Option<route::Pose> = None;
+        let mut metres = 0.0;
+        for s in &r.scenes {
+            assert!(s.weather.is_some() && s.rain.is_none() && s.captures == 0 && s.replaces.is_none() && s.anchor.is_none(), "{}", s.id);
+            assert_eq!(s.camera.focus, route::Focus::CameraAndPlayer);
+            // (Every height is absolute: nothing asked of the title's height map.)
+            let (keys, blind) = route::resolve(&s.camera, &mut |_, _| panic!("a height of the map"));
+            assert_eq!(blind, 0);
+            let begin = route::pose_at(&keys, 0.0);
+            if let Some(e) = end {
+                assert!((0..3).all(|c| (e.pos[c] - begin.pos[c]).abs() < 0.01), "{}: begins where the one before ends", s.id);
+            }
+            let mut last = begin;
+            for i in 1..=(s.duration_s * 10.0).round() as u32 {
+                let p = route::pose_at(&keys, f64::from(i) * 0.1);
+                let step = (0..3).map(|c| (p.pos[c] - last.pos[c]).powi(2)).sum::<f32>().sqrt();
+                assert!((4.5..=5.5).contains(&step), "{} at {:.1} s: {step} m in 0.1 s", s.id, f64::from(i) * 0.1);
+                metres += step;
+                last = p;
+            }
+            end = Some(last);
+        }
+        assert!((8500.0..8600.0).contains(&metres), "{metres} m");
+    }
+
+    fn contract(short: &str, long: &str) {
+        let (short, long) = (route::parse(embedded(short).unwrap()).unwrap(), route::parse(embedded(long).unwrap()).unwrap());
         assert_eq!((short.total_s(), short.scenes.len()), (120.0, 6));
         assert_eq!((long.total_s(), long.scenes.len()), (600.0, 30));
         assert_eq!(short.scenes[..], long.scenes[..6], "the long one begins with the short one, the same");
-        assert_eq!(short_scenes(), 6);
-        assert_eq!((short.id.as_str(), long.id.as_str()), (SHORT, LONG));
+        assert_eq!(scenes_of(&short.id), 6);
+        assert!(PAIRS.contains(&(short.id.as_str(), long.id.as_str())));
         assert_eq!(short.revision, long.revision);
         for s in &long.scenes {
             assert_eq!((s.duration_s, s.captures), (20.0, 0), "{}", s.id);
@@ -478,12 +579,10 @@ mod tests {
                 assert!(a.tolerance_m == 1.0 && !a.show, "{}", s.id);
             }
         }
-        let of = |w: &str| long.scenes.iter().filter(|s| s.gauges == w).count();
-        assert_eq!((of("geral"), of("placa"), of("cpu")), (9, 12, 9));
         assert!(short.start.is_none() && !short.game_view && long.world_wait_s == 20.0);
-        // (The wet ground of the rain would stay for the scene after it.)
-        assert!(long.scenes.iter().rposition(|s| s.rain.is_some()) == Some(29) && long.scenes.iter().filter(|s| s.rain.is_some()).count() == 1);
-        assert!(embedded("docs/bench/favela-curta.json").is_none() && embedded("").is_none());
+        // (The wet ground of the rain would stay for the scene after it: rain only last.)
+        let rain = long.scenes.iter().filter(|s| s.rain.is_some()).count();
+        assert!(rain == 0 || long.scenes.iter().rposition(|s| s.rain.is_some()) == Some(29) && rain == 1);
     }
 
     #[test]
@@ -574,7 +673,7 @@ mod tests {
 
     #[test]
     fn the_engineering_switches_are_taken_out_and_the_players_stay() {
-        for name in ["LARP_BENCH_SEM_FOCO", "larp_bench_rot", "LARP_CARD_TIMES_LITE", "LARP_CAPTURE_WORLD", "LARP_PREVIEW_CAPTURE_DIR", "LARP_INPUT_SCRIPT", "FAVELA_ONLINE_HOST", "larp_ds_haptics", "LARP_DS_SPEAKER", "LARP_DUALSENSE"] {
+        for name in ["LARP_BENCH_ALTERNA", "LARP_BENCH_ALTERNA_SEMENTE", "LARP_BENCH_SEM_FOCO", "larp_bench_rot", "LARP_CARD_TIMES_LITE", "LARP_CAPTURE_WORLD", "LARP_PREVIEW_CAPTURE_DIR", "LARP_INPUT_SCRIPT", "FAVELA_ONLINE_HOST", "larp_ds_haptics", "LARP_DS_SPEAKER", "LARP_DUALSENSE"] {
             assert!(stripped(name), "{name}");
         }
         for name in ["LARP_BENCH_ROUTE", "LARP_BENCH_OUT", "LARP_BENCH_PRODUTO", "LARP_BENCH_PAINEL", "LARP_BENCH_RODADA", "LARP_DATA_DIR", "LARP_HOST_RT", "FAVELA_FOTOS_DIR"] {

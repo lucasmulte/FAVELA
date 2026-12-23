@@ -48,6 +48,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
+mod waves;
+
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
@@ -555,7 +557,18 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    static RAISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    waves::frame_begins();
+    let result = if crate::few_cores::raises() && !RAISED.swap(true, Ordering::Relaxed) {
+        // The threads this first call makes are the recording threads.
+        let (result, made) = larp_hle::modules::placement::threads_made(|| original(list, b, c, d));
+        crate::few_cores::raise(&made, BUILT + LIVE.get().map_or(0, |live| live.added.len()));
+        result
+    } else {
+        original(list, b, c, d)
+    };
+    waves::frame_ends();
+    result
 }
 
 /// The function of `reset` as it was.
@@ -739,10 +752,11 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most`, or fewer on a processor
+/// of few cores with `LARP_FEW_CORES` ([`crate::few_cores`]).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        return (most > BUILT).then(|| crate::few_cores::workers(most));
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -802,10 +816,13 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     let cache = cache_asked();
     CACHE.store(cache, Ordering::Relaxed);
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off; added threads' lookups: {} (LARP_SUBRENDER_CACHE)",
-            if cache { "per-thread cache, 64 shards" } else { "one lock" }
-        ),
+        Ok(replayed) => {
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off; added threads' lookups: {} (LARP_SUBRENDER_CACHE)",
+                if cache { "per-thread cache, 64 shards" } else { "one lock" }
+            );
+            waves::install(blake3_hex, base, s.run_phases);
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }

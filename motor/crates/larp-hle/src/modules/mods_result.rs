@@ -41,6 +41,9 @@
 //!   (the loader ran; `arquivos` may be empty) or `desligado` (`LARP_NO_MODS=1`,
 //!   `arquivos` empty). `resultado` is `carregado`, `falhou` (with `erro`, the
 //!   Windows error), `deixado_ao_host` or `duplicado`.
+//! - `carregando` in `codigo` (22/12, only with `LARP_MODS_MARK=1`): the file whose
+//!   `LoadLibraryW` is running right now, written before the call and taken out
+//!   after it. Still there once the engine is gone: that mod took it down.
 //!
 //! FAVELA (17/12/2026), our own code (GPL-3.0-or-later, as the rest of the
 //! engine).
@@ -140,6 +143,8 @@ enum Dados {
 struct Codigo {
     desligado: bool,
     arquivos: Vec<(String, CodeResult)>,
+    /// The file being loaded now ([`codigo_carregando`]).
+    carregando: Option<String>,
 }
 
 /// What a report asks of the file.
@@ -179,18 +184,24 @@ impl Sections {
     }
 
     fn codigo_desligado(&mut self) {
-        self.codigo = Some(Codigo { desligado: true, arquivos: Vec::new() });
+        self.codigo = Some(Codigo { desligado: true, ..Codigo::default() });
     }
 
     /// [`Change::None`] when the file was not added (the list is full).
     fn codigo_arquivo(&mut self, caminho: &Path, resultado: CodeResult) -> Change {
         let c = self.codigo.get_or_insert_with(Codigo::default);
+        // A mark still in the file must not outlive its load: written now.
+        let marked = c.carregando.take().is_some();
         if c.arquivos.len() >= MOST_FILES {
-            return Change::None;
+            return if marked { Change::Now } else { Change::None };
         }
         c.arquivos.push((caminho.display().to_string(), resultado));
         let n = c.arquivos.len();
-        if n <= WRITE_EVERY || n % WRITE_EVERY == 0 { Change::Now } else { Change::Later }
+        if marked || n <= WRITE_EVERY || n % WRITE_EVERY == 0 { Change::Now } else { Change::Later }
+    }
+
+    fn codigo_carregando(&mut self, caminho: &Path) {
+        self.codigo.get_or_insert_with(Codigo::default).carregando = Some(caminho.display().to_string());
     }
 
     fn to_json(&self) -> String {
@@ -236,7 +247,11 @@ fn to_json(dados: Option<&Dados>, codigo: Option<&Codigo>) -> String {
                 r.word()
             ));
         }
-        out.push_str("]}");
+        out.push(']');
+        if let Some(path) = &c.carregando {
+            out.push_str(&format!(",\"carregando\":{}", quote(path)));
+        }
+        out.push('}');
     }
     out.push_str("}\n");
     out
@@ -295,7 +310,8 @@ fn sections_from(text: &str) -> Sections {
                 }
             }
         }
-        s.codigo = Some(Codigo { desligado, arquivos });
+        // (A replaced process's mark is not kept: it ended by its own restart.)
+        s.codigo = Some(Codigo { desligado, arquivos, carregando: None });
     }
     s
 }
@@ -463,6 +479,15 @@ pub fn codigo_arquivo(caminho: &Path, resultado: CodeResult) {
     update(|s| s.codigo_arquivo(caminho, resultado));
 }
 
+/// This native mod file is about to be loaded: written before the load, so that an engine
+/// taken down by it leaves its name (`LARP_MODS_MARK=1` only; [`codigo_arquivo`] takes it out).
+pub fn codigo_carregando(caminho: &Path) {
+    update(|s| {
+        s.codigo_carregando(caminho);
+        Change::Now
+    });
+}
+
 /// The native loader is done: what waits of its files is written.
 pub fn codigo_fim() {
     update(|_| Change::Flush);
@@ -499,6 +524,27 @@ mod tests {
         let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_marca_sai_com_o_resultado_do_arquivo() {
+        let mut s = Sections::default();
+        s.codigo_inicio();
+        let before = s.to_json();
+        s.codigo_carregando(Path::new(r"C:\m\a.dll"));
+        let during = s.to_json();
+        assert!(during.contains(r#""arquivos":[],"carregando":"C:\\m\\a.dll"}"#), "{during}");
+        assert!(json::parse(&during).is_some(), "{during}");
+        // A relaunched engine does not inherit the mark.
+        assert_eq!(sections_from(&during).codigo.unwrap().carregando, None);
+        // With a mark, the result is written at once, whatever the batch.
+        for i in 0..WRITE_EVERY + 3 {
+            s.codigo_arquivo(Path::new(&format!("x{i}.dll")), CodeResult::Carregado);
+        }
+        s.codigo_carregando(Path::new("b.dll"));
+        assert_eq!(s.codigo_arquivo(Path::new("b.dll"), CodeResult::Falhou(126)), Change::Now);
+        assert!(!s.to_json().contains("\"carregando\":\""), "{}", s.to_json());
+        assert!(!before.contains("\"carregando\":"), "no mark, the format is the old one: {before}");
     }
 
     #[test]

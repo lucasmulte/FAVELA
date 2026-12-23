@@ -63,8 +63,8 @@ use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADDLE_L1, PADDLE_L2,
+    PADDLE_R1, PADDLE_R2, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
 };
 use crate::mousehook::{self, VehicleSeat};
 
@@ -655,7 +655,63 @@ struct Bindings {
     car: Option<SeatKeys>,
     aircraft: Option<SeatKeys>,
     /// `[pad]`: a control of the game and what presses it on the pad.
-    pad: Vec<(PadControl, Vec<PadControl>)>,
+    pad: PadMap,
+    /// 22/12: `[pad]` in a car and in an aircraft (its lines `Car.` and
+    /// `Aircraft.`), made whole by [`pad_seat`]; `None` without such a line.
+    pad_car: Option<PadMap>,
+    pad_aircraft: Option<PadMap>,
+}
+
+/// What presses a control on the host's pad: one of its own buttons, or one
+/// at the back ([`BACK_NAMES`]), which the title has no name for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    Control(PadControl),
+    Back(u32),
+}
+
+/// The pad's part of the file, for one seat.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PadMap {
+    buttons: Vec<(PadControl, Vec<Press>)>,
+    /// `Sticks = swapped`: the left stick does the right one's work and the
+    /// right one the left's (their clicks are buttons, with lines of their own).
+    swapped: Option<bool>,
+}
+
+impl PadMap {
+    fn is_empty(&self) -> bool {
+        self.buttons.is_empty() && self.swapped.is_none()
+    }
+}
+
+/// The back buttons' names in the file: `LP1`, `RP1` (the paddles of the
+/// DualSense Edge and the first ones of the Elite), `LP2`, `RP2` (the Edge's
+/// function buttons, the Elite's second paddles).
+const BACK_NAMES: [(&str, u32); 4] = [("lp1", PADDLE_L1), ("rp1", PADDLE_R1), ("lp2", PADDLE_L2), ("rp2", PADDLE_R2)];
+
+/// What a name on the right side of a `[pad]` line presses.
+fn press(name: &str) -> Option<Press> {
+    let name = name.trim();
+    if let Some(&(_, bit)) = BACK_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        return Some(Press::Back(bit));
+    }
+    control(name).filter(|&c| on_a_pad(c)).map(Press::Control)
+}
+
+/// `[pad]`'s map in a seat with lines of its own: `own` over `base`. A
+/// control it names is pressed by what it says alone, and those buttons press
+/// nothing else in that seat; the rest is as `base` has it. Pure.
+fn pad_seat(base: &PadMap, own: PadMap) -> PadMap {
+    let taken: Vec<Press> = own.buttons.iter().flat_map(|(_, from)| from.iter().copied()).collect();
+    let mut buttons: Vec<(PadControl, Vec<Press>)> = base
+        .buttons
+        .iter()
+        .filter(|(to, _)| !own.buttons.iter().any(|(c, _)| c == to))
+        .map(|(to, from)| (*to, from.iter().copied().filter(|f| !taken.contains(f)).collect()))
+        .collect();
+    buttons.extend(own.buttons);
+    PadMap { buttons, swapped: own.swapped.or(base.swapped) }
 }
 
 /// The keys of each control in a seat.
@@ -721,12 +777,12 @@ fn button_of(control: PadControl) -> Option<u32> {
 
 /// Keys of the layer's own a file may not take (B22): F6 (the mouse), F9
 /// (the performance panel), F10 (the menu), F12 (the menu's restart).
-const RESERVED_KEYS: [u8; 4] = [0x75, 0x78, 0x79, 0x7B];
+pub(crate) const RESERVED_KEYS: [u8; 4] = [0x75, 0x78, 0x79, 0x7B];
 
 /// The virtual key a `bindings.ini` name stands for (B22, M-K6: also F1 to
 /// F12, the numpad, the left and right modifiers, Ç and ABNT2's extra
 /// keys); `None` for a name it does not know. Any case; `ç` too.
-fn key(name: &str) -> Option<u8> {
+pub(crate) fn key(name: &str) -> Option<u8> {
     let name = name.trim().to_uppercase();
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.clone().next()) {
@@ -823,6 +879,7 @@ fn parse(file: &str) -> (Bindings, Vec<String>) {
     let mut wrong = Vec::new();
     let mut now = Section::Foot;
     let (mut car, mut aircraft) = (SeatKeys::new(), SeatKeys::new());
+    let (mut pad_car, mut pad_aircraft) = (PadMap::default(), PadMap::default());
     for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -845,9 +902,28 @@ fn parse(file: &str) -> (Bindings, Vec<String>) {
         }
         let none = input.trim().eq_ignore_ascii_case("none");
         if now == Section::Pad {
-            let from: Option<Vec<PadControl>> = if none { Some(Vec::new()) } else { input.split(',').map(control).collect() };
+            // 22/12: a line of one seat alone has its name before the control's (`Car.A = B`). Not
+            // a section of its own: an engine from before it would read that one as keys on foot.
+            let (map, out) = match out.split_once('.') {
+                Some((seat, out)) if seat.trim().eq_ignore_ascii_case("car") => (&mut pad_car, out.trim()),
+                Some((seat, out)) if seat.trim().eq_ignore_ascii_case("aircraft") => (&mut pad_aircraft, out.trim()),
+                Some(_) => {
+                    bad("");
+                    continue;
+                }
+                None => (&mut b.pad, out),
+            };
+            if out.eq_ignore_ascii_case("Sticks") {
+                match input.trim().to_ascii_lowercase().as_str() {
+                    "swapped" => map.swapped = Some(true),
+                    "normal" => map.swapped = Some(false),
+                    _ => bad(""),
+                }
+                continue;
+            }
+            let from: Option<Vec<Press>> = if none { Some(Vec::new()) } else { input.split(',').map(press).collect() };
             match (control(out), from) {
-                (Some(to), Some(from)) if std::iter::once(&to).chain(&from).all(|&c| on_a_pad(c)) => put(&mut b.pad, to, from),
+                (Some(to), Some(from)) if on_a_pad(to) => put(&mut map.buttons, to, from),
                 _ => bad(""),
             }
             continue;
@@ -881,12 +957,16 @@ fn parse(file: &str) -> (Bindings, Vec<String>) {
         }
     }
     // (A file of seats or of the pad alone: on foot the defaults.)
-    if b.buttons.is_empty() && b.axes.iter().all(Vec::is_empty) && (b.pad.len() + car.len() + aircraft.len()) != 0 {
+    if b.buttons.is_empty() && b.axes.iter().all(Vec::is_empty)
+        && !(b.pad.is_empty() && pad_car.is_empty() && pad_aircraft.is_empty() && car.is_empty() && aircraft.is_empty())
+    {
         let defaults = parse(DEFAULT_BINDINGS).0;
         (b.buttons, b.axes, b.whole) = (defaults.buttons, defaults.axes, false);
     }
     b.car = (!car.is_empty()).then(|| seat_whole(&b, VehicleSeat::Driver, car));
     b.aircraft = (!aircraft.is_empty()).then(|| seat_whole(&b, VehicleSeat::AircraftPilot, aircraft));
+    b.pad_car = (!pad_car.is_empty()).then(|| pad_seat(&b.pad, pad_car));
+    b.pad_aircraft = (!pad_aircraft.is_empty()).then(|| pad_seat(&b.pad, pad_aircraft));
     (b, wrong)
 }
 
@@ -911,15 +991,42 @@ fn seat_whole(b: &Bindings, seat: VehicleSeat, own: SeatKeys) -> SeatKeys {
     let [_, car, pilot, _] = seat_tables(&Bindings { buttons: b.buttons.clone(), axes: b.axes.clone(), ..Default::default() });
     let driving = seat == VehicleSeat::Driver;
     let mut table = if driving { car } else { pilot };
-    let axis_or = |axis: usize, key: u8| if b.axes[axis].is_empty() { vec![key] } else { b.axes[axis].clone() };
-    // The seat's own keys, which its buttons taken over from the feet give up
-    // ([`stand_in_pad_with`]'s `driving_own`, [`pilot_own`]).
+    // (As [`stand_in_pad_with`]'s `way`: a way left without a key has none
+    // here either, nor its letter while the file gives that to something else.)
+    let bound = |vk: u8| b.buttons.iter().any(|&(k, _)| same_key(k, vk)) || b.axes.iter().flatten().any(|&k| same_key(k, vk));
+    let axis_or = |axis: usize, key: u8| match &b.axes[axis] {
+        keys if !keys.is_empty() => keys.clone(),
+        _ if b.still[axis] || bound(key) => Vec::new(),
+        _ => vec![key],
+    };
+    let lean_or = |axis: usize, key: u8| if b.axes[axis].is_empty() { vec![key] } else { b.axes[axis].clone() };
+    // 22/12: a button has the seat's own keys and, as without a section
+    // ([`stand_in_pad_with`]'s `driving_own`, [`pilot_own`]), those it has on
+    // foot, less the ones the seat keeps: a section adds nothing it does not
+    // say and takes nothing it does not name (Tab was LB in a car until the
+    // file had a line for the horn).
     for (c, keys) in &mut table {
-        let set_by_seat = matches!(c, PadControl::RightTrigger | PadControl::LeftTrigger | PadControl::RightShoulder | PadControl::LeftShoulder)
-            || (driving && matches!(c, PadControl::LeftStick | PadControl::Left))
-            || (!driving && matches!(c, PadControl::X | PadControl::B));
-        if button_of(*c).is_some() && !set_by_seat {
-            keys.retain(|&k| if driving { !matches!(k, 0x10 | 0x11 | 0xA0..=0xA3 | b'Q' | b'E') } else { !pilot_own(k) && !matches!(k, 1 | 2) });
+        let Some(bit) = button_of(*c) else { continue };
+        let own: &[u8] = match (*c, driving) {
+            (PadControl::RightShoulder, true) => &[1],
+            (PadControl::RightShoulder, false) => &[0x20, 1],
+            (PadControl::LeftShoulder, _) => &[2],
+            (PadControl::LeftStick, true) => b"E",
+            (PadControl::Left, true) => b"Q",
+            (PadControl::X, false) => b"A",
+            (PadControl::B, false) => b"D",
+            _ => &[],
+        };
+        let kept = |k: u8| if driving { !matches!(k, 0x10 | 0x11 | 0xA0..=0xA3 | b'Q' | b'E') } else { !pilot_own(k) && !matches!(k, 1 | 2) };
+        *keys = own.to_vec();
+        for &(k, _) in b.buttons.iter().filter(|&&(k, on)| on == bit && kept(k)) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        // (The pause is never lost by what the file leaves out: as on foot.)
+        if bit == MENU && keys.is_empty() && !bound(VK_ESCAPE) {
+            keys.push(VK_ESCAPE);
         }
     }
     let mut set = |control: PadControl, keys: Vec<u8>| match table.iter_mut().find(|(c, _)| *c == control) {
@@ -929,8 +1036,10 @@ fn seat_whole(b: &Bindings, seat: VehicleSeat, own: SeatKeys) -> SeatKeys {
     if driving {
         set(PadControl::LeftStickLeft, axis_or(AXIS_MOVE_LEFT, KEY_MOVE_LEFT));
         set(PadControl::LeftStickRight, axis_or(AXIS_MOVE_RIGHT, KEY_MOVE_RIGHT));
-        set(PadControl::LeftStickUp, axis_or(AXIS_LEAN_FORWARD, 0x10));
-        set(PadControl::LeftStickDown, axis_or(AXIS_LEAN_BACK, 0x11));
+        set(PadControl::RightTrigger, axis_or(AXIS_MOVE_UP, KEY_MOVE_UP));
+        set(PadControl::LeftTrigger, axis_or(AXIS_MOVE_DOWN, KEY_MOVE_DOWN));
+        set(PadControl::LeftStickUp, lean_or(AXIS_LEAN_FORWARD, 0x10));
+        set(PadControl::LeftStickDown, lean_or(AXIS_LEAN_BACK, 0x11));
         set(PadControl::RightStickLeft, axis_or(AXIS_LOOK_LEFT, KEY_LOOK_LEFT));
         set(PadControl::RightStickRight, axis_or(AXIS_LOOK_RIGHT, KEY_LOOK_RIGHT));
         set(PadControl::RightStickUp, axis_or(AXIS_LOOK_UP, KEY_LOOK_UP));
@@ -972,12 +1081,92 @@ fn seat_pad(keys: &[KeyState], table: &[(PadControl, Vec<u8>)], wheel: bool) -> 
 
 /// 19/12, `[pad]`: the host's pad as the title gets it: the controls the
 /// section names pressed by what it says, what it took pressing nothing
-/// else; the others, the sticks and the Guide button as they are.
-pub(super) fn remapped(pad: PadState) -> PadState {
-    remap(pad, &bindings().pad)
+/// else; the others and the Guide button as they are, and the sticks unless
+/// it changes them over. 22/12: in a car or an aircraft by the lines of that
+/// seat (`seat`: none in the title's menus, so that A and B there are always
+/// [pad]'s own). `None` for a pad that is not there.
+pub(super) fn remapped(slot: usize, pad: Option<PadState>, seat: VehicleSeat) -> Option<PadState> {
+    static HELD: Mutex<[SeatHeld; super::PADS]> = Mutex::new([SeatHeld::NEW; super::PADS]);
+    let mut held = lock(&HELD);
+    let held = &mut held[slot];
+    let Some(pad) = pad else {
+        *held = SeatHeld::NEW;
+        return None;
+    };
+    Some(held.step(pad, bindings(), seat))
 }
 
-fn remap(pad: PadState, map: &[(PadControl, Vec<PadControl>)]) -> PadState {
+/// The map of the pad in `seat`.
+fn pad_map(b: &Bindings, seat: VehicleSeat) -> &PadMap {
+    match seat {
+        VehicleSeat::Driver => b.pad_car.as_ref(),
+        VehicleSeat::AircraftPilot => b.pad_aircraft.as_ref(),
+        VehicleSeat::None | VehicleSeat::Passenger => None,
+    }
+    .unwrap_or(&b.pad)
+}
+
+/// A pad across a change of seat: what was down when it changed goes on
+/// pressing what it pressed until it is let go (the button that got the
+/// player into the car is not another action there).
+#[derive(Clone, Copy)]
+struct SeatHeld {
+    seat: VehicleSeat,
+    /// The seat before, and the inputs still down from it: button bits, and
+    /// [`HELD_LT`] and [`HELD_RT`].
+    before: VehicleSeat,
+    down: u32,
+}
+
+const HELD_LT: u32 = 0x4000_0000;
+const HELD_RT: u32 = 0x8000_0000;
+
+impl SeatHeld {
+    const NEW: SeatHeld = SeatHeld { seat: VehicleSeat::None, before: VehicleSeat::None, down: 0 };
+
+    fn step(&mut self, pad: PadState, b: &Bindings, seat: VehicleSeat) -> PadState {
+        if b.pad_car.is_none() && b.pad_aircraft.is_none() {
+            // One map everywhere: nothing to keep.
+            *self = SeatHeld { seat, before: seat, down: 0 };
+            return remap(pad, &b.pad);
+        }
+        /// Further than a trigger's rest.
+        const TOUCHED: f32 = 0.05;
+        let now = pad.buttons
+            | if pad.left_trigger > TOUCHED { HELD_LT } else { 0 }
+            | if pad.right_trigger > TOUCHED { HELD_RT } else { 0 };
+        if seat != self.seat {
+            *self = SeatHeld { seat, before: self.seat, down: now };
+        }
+        self.down &= now;
+        let map = pad_map(b, seat);
+        if self.down == 0 {
+            return remap(pad, map);
+        }
+        let part = |keep: u32| PadState {
+            buttons: pad.buttons & keep,
+            left_trigger: if keep & HELD_LT != 0 { pad.left_trigger } else { 0.0 },
+            right_trigger: if keep & HELD_RT != 0 { pad.right_trigger } else { 0.0 },
+            ..pad
+        };
+        let old = remap(part(self.down), pad_map(b, self.before));
+        let new = remap(part(!self.down), map);
+        PadState {
+            buttons: old.buttons | new.buttons,
+            left_trigger: old.left_trigger.max(new.left_trigger),
+            right_trigger: old.right_trigger.max(new.right_trigger),
+            ..new
+        }
+    }
+}
+
+fn remap(pad: PadState, map: &PadMap) -> PadState {
+    let pad = if map.swapped == Some(true) {
+        PadState { left_x: pad.right_x, left_y: pad.right_y, right_x: pad.left_x, right_y: pad.left_y, ..pad }
+    } else {
+        pad
+    };
+    let map = &map.buttons;
     if map.is_empty() {
         return pad;
     }
@@ -992,8 +1181,14 @@ fn remap(pad: PadState, map: &[(PadControl, Vec<PadControl>)]) -> PadState {
     };
     let now = |c: PadControl| -> f32 {
         match map.iter().find(|(to, _)| *to == c) {
-            Some((_, from)) => from.iter().map(|&f| value(f)).fold(0.0, f32::max),
-            None if map.iter().any(|(_, from)| from.contains(&c)) => 0.0,
+            Some((_, from)) => from
+                .iter()
+                .map(|&f| match f {
+                    Press::Control(c) => value(c),
+                    Press::Back(bit) => if pad.buttons & bit != 0 { 1.0 } else { 0.0 },
+                })
+                .fold(0.0, f32::max),
+            None if map.iter().any(|(_, from)| from.contains(&Press::Control(c))) => 0.0,
             None => value(c),
         }
     };
@@ -1058,7 +1253,10 @@ fn bindings_of(from: Option<&std::path::Path>, text: Option<&str>) -> &'static B
         foot = b.whole,
         car = b.car.is_some(),
         aircraft = b.aircraft.is_some(),
-        pad = b.pad.len(),
+        pad = b.pad.buttons.len(),
+        pad_car = b.pad_car.is_some(),
+        pad_aircraft = b.pad_aircraft.is_some(),
+        sticks_swapped = b.pad.swapped == Some(true),
         bindings_only = *BINDINGS_ONLY,
         "mouse and keyboard: key bindings"
     );
@@ -1080,6 +1278,154 @@ static BINDINGS: LazyLock<Mutex<Read>> = LazyLock::new(|| {
     let text = file.as_deref().and_then(|f| std::fs::read_to_string(f).ok());
     Mutex::new(Read { now: bindings_of(file.as_deref(), text.as_deref()), text, unsettled: None })
 });
+
+/// 22/12: the file the F10 menu writes the player's buttons to: the one the
+/// launcher names, there or not yet; without one, the package's.
+pub(crate) fn bindings_to_write() -> Option<std::path::PathBuf> {
+    let named = std::env::var_os("LARP_MNK_BINDINGS").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    named.or_else(bindings_file).or_else(|| Some(std::env::current_exe().ok()?.parent()?.join("bindings.ini")))
+}
+
+/// The text in force now ([`bindings_file`]'s), empty with no file there.
+pub(crate) fn bindings_text() -> std::io::Result<String> {
+    match bindings_file().map(std::fs::read_to_string) {
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        Some(Ok(text)) => Ok(text),
+        _ => Ok(String::new()),
+    }
+}
+
+/// What is held down now, for the drawing of the F10 menu: the pads' buttons
+/// by the file's names (as they are, before `[pad]`), and the keys and the
+/// mouse's buttons by their codes there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Down {
+    pub pad: Vec<&'static str>,
+    pub keys: Vec<u8>,
+}
+
+pub(super) fn down_now(pads: &[Option<PadState>], keys: &[KeyState]) -> Down {
+    /// Pulled this far a trigger is held.
+    const PULLED: f32 = 0.3;
+    let mut down = Down::default();
+    for pad in pads.iter().flatten() {
+        let backs = [("LP1", PADDLE_L1), ("RP1", PADDLE_R1), ("LP2", PADDLE_L2), ("RP2", PADDLE_R2)];
+        let buttons = BUTTON_NAMES.iter().copied().chain(backs).filter(|(_, bit)| pad.buttons & bit != 0).map(|(name, _)| name);
+        let triggers = [("LT", pad.left_trigger), ("RT", pad.right_trigger)].into_iter().filter(|(_, v)| *v > PULLED).map(|(name, _)| name);
+        down.pad.extend(buttons.chain(triggers));
+    }
+    down.pad.sort_unstable();
+    down.pad.dedup();
+    let mouse = if focused() { buttons_held() } else { 0 };
+    // (A letter without a place in the table is by its virtual key, as a
+    // binding to it is held: N, O, U.)
+    down.keys.extend(keys.iter().map(|k| match pad_key(k) {
+        0 if LETTER_POSITIONS.iter().all(|&(_, letter)| letter != k.virtual_key) => k.virtual_key,
+        key => key,
+    }).filter(|&k| k != 0));
+    down.keys.extend(mouse_keys(mouse, 0).map(|k| k.virtual_key));
+    down.keys.sort_unstable();
+    down.keys.dedup();
+    down
+}
+
+/// Whether the key the file calls `name` is held in `down`.
+pub(crate) fn key_down(down: &Down, name: &str) -> bool {
+    key(name).is_some_and(|code| down.keys.iter().any(|&held| same_key(code, held) || same_key(held, code)))
+}
+
+/// What is wrong in a file's text, for the tests of who writes it.
+#[cfg(test)]
+pub(crate) fn parse_faults(text: &str) -> Vec<String> {
+    parse(text).1
+}
+
+/// Whether `text` gives on foot the keys there are without a file (the right
+/// stick's letters aside: those are the table's, not the file's).
+#[cfg(test)]
+pub(crate) fn same_as_default(text: &str) -> bool {
+    let sorted = |b: Bindings| {
+        let mut buttons = b.buttons;
+        buttons.sort_unstable();
+        (buttons, b.axes[..AXIS_LOOK_LEFT].to_vec())
+    };
+    sorted(parse(text).0) == sorted(parse(DEFAULT_BINDINGS).0)
+}
+
+/// What the key (or mouse button, or notch) the file calls `name` presses with
+/// `text` in a seat (on foot, in a car, in an aircraft), by the drawn page's
+/// names of the controls, in their order.
+#[cfg(test)]
+pub(crate) fn pressed_by_key(text: &str, seat: usize, name: &str) -> Vec<&'static str> {
+    let b = if text.is_empty() { parse(DEFAULT_BINDINGS).0 } else { parse(text).0 };
+    let b = if b.buttons.is_empty() && b.axes.iter().all(Vec::is_empty) { parse(DEFAULT_BINDINGS).0 } else { b };
+    let at = [VehicleSeat::None, VehicleSeat::Driver, VehicleSeat::AircraftPilot][seat];
+    let vk = key(name).expect("a key's name");
+    let scan_code = LETTER_POSITIONS.iter().find(|(_, letter)| *letter == vk).map_or(0, |&(scan, _)| scan);
+    let held = [KeyState { virtual_key: vk, scan_code, ..Default::default() }];
+    let pad = stand_in_pad_with(&held, at, &b, false, true);
+    let (left, right) = mouse_triggers(&b, at);
+    let (left, right) = (left && vk == 1, right && vk == 2);
+    let foot = seat == 0;
+    let mut all: Vec<&'static str> = BUTTON_NAMES.iter().filter(|(_, bit)| pad.buttons & bit != 0).map(|&(name, _)| name).collect();
+    let up = if seat == 1 { ("LeanForward", "LeanBack") } else { ("MoveUp", "MoveDown") };
+    for (on, name) in [
+        (pad.right_trigger > 0.9 || left && foot, "RT"),
+        (pad.left_trigger > 0.9 || right && foot, "LT"),
+        ((0.1..0.9).contains(&pad.right_trigger), "RTHalf"),
+        ((0.1..0.9).contains(&pad.left_trigger), "LTHalf"),
+        (left && !foot, "RB"),
+        (right && !foot, "LB"),
+        (pad.left_y > 0.5, up.0),
+        (pad.left_y < -0.5, up.1),
+        (pad.left_x < -0.5, "MoveLeft"),
+        (pad.left_x > 0.5, "MoveRight"),
+        (pad.right_y > 0.5, "LookUp"),
+        (pad.right_y < -0.5, "LookDown"),
+        (pad.right_x < -0.5, "LookLeft"),
+        (pad.right_x > 0.5, "LookRight"),
+    ] {
+        if on {
+            all.push(name);
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// What each button of a pad presses with `text`, in each seat (on foot, in a
+/// car, in an aircraft), as the title gets it.
+#[cfg(test)]
+pub(crate) fn pressed_by(text: &str) -> Vec<(usize, &'static str, Vec<&'static str>)> {
+    const ORDER: [&str; 16] =
+        ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "Menu", "View", "DpadUp", "DpadDown", "DpadLeft", "DpadRight"];
+    let b = parse(text).0;
+    let bit = |name: &str| BUTTON_NAMES.iter().find(|(n, _)| *n == name).map(|&(_, bit)| bit);
+    let mut all = Vec::new();
+    for (seat, at) in [VehicleSeat::None, VehicleSeat::Driver, VehicleSeat::AircraftPilot].into_iter().enumerate() {
+        for name in ORDER.into_iter().chain(["LP1", "RP1", "LP2", "RP2"]) {
+            let mut pad = PadState::default();
+            match name {
+                "LT" => pad.left_trigger = 1.0,
+                "RT" => pad.right_trigger = 1.0,
+                "LP1" => pad.buttons = PADDLE_L1,
+                "RP1" => pad.buttons = PADDLE_R1,
+                "LP2" => pad.buttons = PADDLE_L2,
+                "RP2" => pad.buttons = PADDLE_R2,
+                _ => pad.buttons = bit(name).unwrap(),
+            }
+            let out = remap(pad, pad_map(&b, at));
+            let pressed = |c: &&str| match *c {
+                "LT" => out.left_trigger > 0.5,
+                "RT" => out.right_trigger > 0.5,
+                c => out.buttons & bit(c).unwrap() != 0,
+            };
+            all.push((seat, name, ORDER.into_iter().filter(pressed).collect()));
+        }
+    }
+    all
+}
 
 fn bindings() -> &'static Bindings {
     lock(&BINDINGS).now
@@ -1323,6 +1669,8 @@ fn pilot_pad(keys: &[KeyState], b: &Bindings) -> PadState {
     let rebound = |vk: u8| b.buttons.iter().any(|&(key, _)| same_key(key, vk));
     let buttons = FALLBACK_BUTTONS
         .iter()
+        // (22/12: as on foot, a whole scheme of the file's own adds nothing.)
+        .filter(|&&(vk, bit)| !b.whole || (vk == VK_ESCAPE && !b.buttons.iter().any(|&(_, on)| on == bit)))
         .filter(|&&(vk, _)| !pilot_own(vk) && !rebound(vk) && on(vk) != 0.0)
         .fold(0, |all, (_, bit)| all | bit);
     let buttons = b.buttons.iter().fold(buttons, |all, &(vk, bit)| {
@@ -2937,8 +3285,56 @@ mod p1_tests {
         assert_eq!((trigger.buttons, trigger.left_trigger, trigger.left_x), (LEFT_SHOULDER, 0.0, 0.5), "L2: LB, and no more LT");
         assert_eq!(pad(LEFT_SHOULDER, 0.0).buttons, 0, "LB is pressed by L2 alone");
         let same = PadState { buttons: A, right_trigger: 0.3, ..Default::default() };
-        assert_eq!(remap(same, &[]).buttons, A);
+        assert_eq!(remap(same, &PadMap::default()), same);
         assert_eq!(parse("[pad]\nMoveUp = A\nA = Space\n").1.len(), 2, "no stick's way, no key");
+    }
+
+    /// 22/12: the back buttons press what the file says, and nothing without
+    /// a line; the sticks changed over.
+    #[test]
+    fn palhetas_e_analogicos() {
+        let (b, wrong) = parse("[pad]\nA = A, LP1\nRT = RP2\nSticks = swapped\n");
+        assert!(wrong.is_empty(), "{wrong:?}");
+        let sticks = PadState { left_x: 0.1, left_y: 0.2, right_x: 0.3, right_y: 0.4, ..Default::default() };
+        let out = |buttons: u32| super::super::for_title(remap(PadState { buttons, ..sticks }, &b.pad));
+        assert_eq!(out(PADDLE_L1).buttons, A);
+        assert_eq!(out(A).buttons, A, "the button itself too");
+        assert_eq!(out(PADDLE_R1 | PADDLE_L2).buttons, 0, "without a line: nothing, and no bit of theirs is given");
+        assert_eq!(out(PADDLE_R2).right_trigger, 1.0);
+        let s = out(0);
+        assert_eq!((s.left_x, s.left_y, s.right_x, s.right_y), (0.3, 0.4, 0.1, 0.2));
+        assert_eq!(super::super::for_title(PadState { buttons: super::super::PADDLES | B, ..Default::default() }).buttons, B);
+        assert_eq!(parse("[pad]\nSticks = left\nLP1 = A\nBoat.A = B\n").1.len(), 3, "no such value, no control, no seat");
+    }
+
+    /// 22/12: `Car.` and `Aircraft.`: over `[pad]`, in that seat alone; what
+    /// is held when the seat changes goes on as it was until let go.
+    #[test]
+    fn controle_por_situacao() {
+        let (b, wrong) = parse("[pad]\nX = Y\nY = X\nCar.A = RB\nCar.RB = A\nCar.Sticks = swapped\nAircraft.LT = RT\nAircraft.RT = LT\n");
+        assert!(wrong.is_empty(), "{wrong:?}");
+        let press = |buttons: u32| PadState { buttons, left_x: 0.5, ..Default::default() };
+        let at = |seat: VehicleSeat, pad: PadState| SeatHeld { seat, ..SeatHeld::NEW }.step(pad, &b, seat);
+        assert_eq!(at(VehicleSeat::None, press(A)).buttons, A);
+        assert_eq!(at(VehicleSeat::Driver, press(A)).buttons, RIGHT_SHOULDER);
+        assert_eq!(at(VehicleSeat::Driver, press(X)).buttons, Y, "not named in the car: as [pad]");
+        assert_eq!(at(VehicleSeat::Driver, press(0)).right_x, 0.5);
+        assert_eq!(at(VehicleSeat::Passenger, press(A)).buttons, A);
+        let climb = at(VehicleSeat::AircraftPilot, PadState { right_trigger: 0.4, ..Default::default() });
+        assert_eq!((climb.left_trigger, climb.right_trigger, climb.right_x), (0.4, 0.0, 0.0), "half a pull is half a pull");
+        // Into the car with A down: still A, and the button pressed after it by the car's map.
+        let mut held = SeatHeld::NEW;
+        assert_eq!(held.step(press(A), &b, VehicleSeat::None).buttons, A);
+        assert_eq!(held.step(press(A), &b, VehicleSeat::Driver).buttons, A);
+        assert_eq!(held.step(press(A | RIGHT_SHOULDER), &b, VehicleSeat::Driver).buttons, A, "RB is A in the car");
+        assert_eq!(held.step(press(0), &b, VehicleSeat::Driver).buttons, 0);
+        assert_eq!(held.step(press(A), &b, VehicleSeat::Driver).buttons, RIGHT_SHOULDER);
+        // A button a seat's line takes presses nothing of [pad]'s there.
+        let (b, _) = parse("[pad]\nA = LB\nCar.B = LB\n");
+        let pad = SeatHeld { seat: VehicleSeat::Driver, ..SeatHeld::NEW }.step(press(LEFT_SHOULDER), &b, VehicleSeat::Driver);
+        assert_eq!(pad.buttons, B);
+        // The seats' lines alone leave the keys on foot at their defaults.
+        assert!(!parse("[pad]\nCar.A = B\n").0.buttons.is_empty());
     }
 
     #[test]

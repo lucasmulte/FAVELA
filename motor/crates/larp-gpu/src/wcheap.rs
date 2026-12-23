@@ -649,6 +649,21 @@ fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
 /// but read) over the heap ends what is final there before the title has
 /// its pointer, and is noted open.
 pub fn locked(lock: Lock) {
+    lock_noted(lock);
+    // LARP_UPLOAD_COPY_ASIDE: the title may write from here on, so no copy
+    // of these bytes to upload memory is under way (asked once the lock is
+    // noted open: `unlocking` asks the other way round).
+    if lock.mode != 1 && crate::uploadaside::on() {
+        use crate::uploadaside::{Why, settle};
+        settle(lock.ptr, lock.size, Why::LockOpened);
+        if let Some(resource) = lock.resource {
+            settle(resource.memory, resource.len, Why::LockOpened);
+        }
+    }
+}
+
+/// [`locked`]: what is final under the lock ends, and it is noted open.
+fn lock_noted(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
@@ -724,6 +739,20 @@ fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
     object.in_class().then_some(object)
 }
 
+/// Whether a write lock noted open meets `[from, to)`.
+fn open_over(from: usize, to: usize) -> bool {
+    open().range(..to).any(|(_, o)| o.end > from)
+}
+
+/// LARP_UPLOAD_COPY_ASIDE: whether every write of the title's to the
+/// buffer `resource`, registered at `start`, is told before it begins once
+/// no lock on it is open: its creation allocated its memory, so its release
+/// names it ([`released`]); on borrowed memory the owner may write or give
+/// the bytes back first.
+fn writes_told(resource: &Resource, start: usize) -> bool {
+    resource.mem_flags & 4 != 0 && resource.memory == start
+}
+
 /// Why an unlock in the heap made nothing final (diagnostics).
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -762,8 +791,18 @@ pub fn unlocking(lock: Lock) {
     if lock.mode != 1
         && let Some(object) = lock_object(&lock)
     {
-        crate::bufobj::lock_closing(&object);
-        let how = crate::shadow::object_written(&object);
+        let seen = crate::bufobj::lock_closing(&object);
+        // LARP_UPLOAD_COPY_ASIDE: the copy may be left to a thread of ours
+        // where this was the last lock open and the next one is seen.
+        let aside = crate::uploadaside::on()
+            && seen
+            && !object.lock_open()
+            && lock.resource.is_some_and(|r| writes_told(&r, object.start));
+        let how = crate::shadow::object_written(&object, aside);
+        // A lock another thread opened meanwhile may not have found it.
+        if aside && object.lock_open() {
+            crate::uploadaside::settle(object.start, object.len, crate::uploadaside::Why::LockMet);
+        }
         crate::bufobj::closed(&object, how);
         return;
     }
@@ -793,7 +832,16 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
-        let now = crate::shadow::taken_written(resource.memory as u64);
+        // LARP_UPLOAD_COPY_ASIDE: as for a buffer object above.
+        let end = resource.memory.saturating_add(resource.len);
+        let aside = crate::uploadaside::on()
+            && seen == Some(true)
+            && writes_told(&resource, resource.memory)
+            && !open_over(resource.memory, end);
+        let now = crate::shadow::taken_written(resource.memory as u64, aside);
+        if aside && open_over(resource.memory, end) {
+            crate::uploadaside::settle(resource.memory, resource.len, crate::uploadaside::Why::LockMet);
+        }
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {
@@ -916,6 +964,9 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if memory == 0 {
         return;
     }
+    // LARP_UPLOAD_COPY_ASIDE: no copy reads it once the title's allocator
+    // has it back.
+    crate::uploadaside::settle(memory, 0, crate::uploadaside::Why::Released);
     // A buffer object of `crate::bufobj` (either heap, in the class or
     // not): its entry goes, however it was registered.
     if let Some(object) = crate::bufobj::released(memory) {

@@ -34,6 +34,7 @@ pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub mod xgamesave_zero;
 pub mod xgameui;
 pub mod xmem;
 pub mod xnetworking;

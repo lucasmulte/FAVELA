@@ -349,6 +349,21 @@ fn update_files() -> Vec<PathBuf> {
     out
 }
 
+/// Streamline's plugins (`sl.*.dll`) in `folder`: a folder given to NGX is
+/// also in Streamline's list of plugins.
+fn streamline_neighbours(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let named = |p: &PathBuf| p.file_name().is_some_and(|n| streamline_named(&n.to_string_lossy()));
+    let mut out: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && named(p)).collect();
+    out.sort();
+    out
+}
+
+fn streamline_named(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("sl.") && name.ends_with(".dll")
+}
+
 /// The NGX components (`nvngx_*.dll`) in `folder`, other than Frame Warp's.
 fn ngx_neighbours(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
@@ -515,13 +530,15 @@ pub(crate) fn version(path: &Path) -> Option<String> {
 
 /// Whether `folder` may be given to NGX for its `file` (DLSS 5's model,
 /// `crate::nr_final`): the file is there, and every NGX component of the
-/// folder, Frame Warp's too, has NVIDIA's valid signature. Only read.
+/// folder, Frame Warp's and Streamline's plugins too, has NVIDIA's valid
+/// signature. Only read.
 pub(crate) fn nvidia_folder(folder: &Path, file: &str) -> Result<(), String> {
     if !folder.join(file).is_file() {
         return Err(format!("no {file} in {}", folder.display()));
     }
     let found: Vec<Found> = ngx_neighbours(folder)
         .into_iter()
+        .chain(streamline_neighbours(folder))
         .chain(Some(folder.join(FILE)).filter(|f| f.is_file()))
         .map(|path| Found { trust: check(&path), path, source: Source::Pointed })
         .collect();
@@ -1442,6 +1459,12 @@ mod tests {
             assert_eq!(check(&sample), Trust::Nvidia, "{}", sample.display());
             assert!(version(&sample).is_some());
         }
+    }
+
+    #[test]
+    fn streamlines_plugins_are_told_by_name() {
+        assert!(["sl.dlss_nr.dll", "SL.Common.DLL"].iter().all(|n| streamline_named(n)));
+        assert!(!["sl.txt", "slow.dll", "nvngx_dlss.dll", "sl.common.dll.bak"].iter().any(|n| streamline_named(n)));
     }
 
     #[test]

@@ -187,26 +187,76 @@ pub fn title() -> Title {
 /// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
 /// and Windows 11 drops that request while the window is hidden unless the
 /// process opts out. Process-wide, for the whole run.
+///
+/// With [`full_speed`], the process also opts out of Windows' execution
+/// speed throttling (EcoQoS), which on a hybrid moves a throttled thread to
+/// an efficient core. Our own process only; the power plan is not touched.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    let full_speed = full_speed(larp_core::switch::asked_by_pc("LARP_NO_ECOQOS"), larp_core::processor::this());
+    let taken = keep_from_throttling(if full_speed { SPEED | TIMER } else { TIMER });
+    if full_speed && !taken {
+        // The timers were never to be lost for the other.
+        keep_from_throttling(TIMER);
+    }
+    if full_speed {
+        tracing::info!(target: "larp_gpu::host", taken, "process: no execution speed throttling (LARP_NO_ECOQOS); UNTESTED on such a processor");
+    }
+    // SAFETY: a plain process setting.
+    unsafe { timeBeginPeriod(1) };
+}
+
+/// Whether the process opts out of execution speed throttling: as `asked`
+/// (`LARP_NO_ECOQOS`), else on a `processor` of more than one kind of core,
+/// but not the one whose defaults wait for a measure. After skuza-oss/vodka
+/// (GPL-3.0-or-later), which does on every processor.
+fn full_speed(asked: Option<bool>, processor: Option<&larp_core::processor::Processor>) -> bool {
+    asked.unwrap_or_else(|| processor.is_some_and(|p| p.hybrid() && !p.awaits_measure()))
+}
+
+/// Opts the process out of the power throttling `what` names. Whether
+/// Windows took it (an older one refuses what it does not know).
+fn keep_from_throttling(what: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: what,
         StateMask: 0,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    // SAFETY: a plain process setting; `keep` outlives the call.
     unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+        ) != 0
+    }
+}
+
+#[cfg(test)]
+mod throttling_tests {
+    use larp_core::processor::simulated;
+
+    use super::full_speed;
+
+    /// The part it is for, its neighbours, and the owner's PC.
+    #[test]
+    fn by_default_a_hybrid_opts_out_and_the_owners_pc_waits() {
+        for on in [simulated::core_14900k(), simulated::core_12700k(), simulated::core_ultra_155h(), simulated::core_ultra_285k()] {
+            assert!(full_speed(None, Some(&on)), "{}", on.name);
+        }
+        for off in [simulated::core_12400f(), simulated::ryzen_7950x3d(), simulated::owner()] {
+            assert!(!full_speed(None, Some(&off)), "{}", off.name);
+        }
+        assert!(!full_speed(None, None));
+        assert!(full_speed(Some(true), Some(&simulated::owner())));
+        assert!(!full_speed(Some(false), Some(&simulated::core_14900k())));
     }
 }

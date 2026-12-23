@@ -36,8 +36,10 @@
 //! #1252 by startRED; GPL-3.0-or-later). With `LARP_PATCH_INSERTQ=1`, an
 //! `insertq` with immediates becomes, where it first faults, a call to native
 //! SSE2 code ([`insertq_thunk`]; larpcity/larp #5559, Noologos, and #5616,
-//! kdima8398-ctrl). Both are off unless asked for here (upstream defaults
-//! them on): off, every execution is emulated as before.
+//! kdima8398-ctrl). Off, every execution is emulated.
+//!
+//! The three patches are on by default on an Intel processor, as upstream,
+//! but one ([`patched_by_default`]).
 //!
 //! The decoding, the bit-field arithmetic, the loop's arithmetic and the
 //! patch's bytes touch no Windows interface; the rest is compiled for Windows
@@ -913,12 +915,14 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 /// Decides, once and before any title code runs, whether `monitorx` and
 /// `mwaitx` are patched where they fault: when the host lacks them (on one
 /// that has them they never fault) and [`PATCH_WAITS`] is on; and reads
-/// `insertq`'s switch ([`insertq_thunk`]).
+/// `insertq`'s switch ([`insertq_thunk`]). Called once the F10 menu's switches are variables: it
+/// is the first to ask whether the PC's rules are on (`larp_core::switch::pc_rules`), and what is
+/// read then holds for the run.
 #[cfg(windows)]
-pub(crate) fn configure() {
+pub fn configure() {
     insertq_thunk::configure();
     use std::arch::x86_64::__cpuid;
-    let asked = env_on(PATCH_WAITS);
+    let asked = patch_on(PATCH_WAITS);
     // CPUID 8000_0001h ECX bit 29: MONITORX and MWAITX; the extended leaf is
     // read only when the processor says it has it.
     let has_monitorx =
@@ -2044,6 +2048,38 @@ fn env_off(name: &str) -> bool {
     })
 }
 
+/// Whether the patch `name` switches is on: as it says, else by
+/// [`patched_by_default`].
+#[cfg(windows)]
+fn patch_on(name: &str) -> bool {
+    use larp_core::processor;
+    larp_core::switch::asked_by_pc(name).unwrap_or_else(|| processor::this().is_some_and(patched_by_default))
+}
+
+/// Whether the console's instructions are patched on `processor` unless the
+/// user says otherwise: on every Intel (none has them, and each execution is
+/// an exception), as skuza-oss/vodka has it, but the one whose defaults wait
+/// for a measure.
+fn patched_by_default(processor: &larp_core::processor::Processor) -> bool {
+    processor.brand == larp_core::processor::Brand::Intel && !processor.awaits_measure()
+}
+
+#[cfg(test)]
+mod patched_by_default_tests {
+    use larp_core::processor::simulated;
+
+    /// The part it is for, its neighbours, and the owner's PC.
+    #[test]
+    fn every_intel_but_the_owners_pc() {
+        for on in [simulated::core_14900k(), simulated::core_12400f(), simulated::core_ultra_258v(), simulated::core_ultra_285k()] {
+            assert!(super::patched_by_default(&on), "{}", on.name);
+        }
+        for off in [simulated::ryzen_7600(), simulated::ryzen_7950x3d(), simulated::owner()] {
+            assert!(!super::patched_by_default(&off), "{}", off.name);
+        }
+    }
+}
+
 /// Whether the environment variable says 1, on, true or yes.
 #[cfg(windows)]
 fn env_on(name: &str) -> bool {
@@ -2200,7 +2236,7 @@ unsafe fn emit_thunks(block: *mut u8, slots: ThunkSlots, stats: bool) -> anyhow:
     Ok(())
 }
 
-/// With `LARP_PATCH_CLZERO=1` (off by default, for the A/B) on a processor
+/// With `LARP_PATCH_CLZERO` on ([`patch_on`]) and a processor
 /// without `clzero`, turns each zeroing loop of the image's executable
 /// sections into a call to a thunk of ours ([`build_zero_thunk`]), so that
 /// the loops stop faulting into [`emulate`]. Each site patched or refused is
@@ -2214,7 +2250,7 @@ pub(crate) unsafe fn patch_clzero_loops(base: usize, info: &larp_pe::ImageInfo) 
     shared_regions_on();
     start_refresher();
     start_stats_reporter();
-    if !env_on("LARP_PATCH_CLZERO") {
+    if !patch_on("LARP_PATCH_CLZERO") {
         return 0;
     }
     if host_has_clzero() {

@@ -774,6 +774,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         promoted_cbvs: Vec::new(),
+        list_block: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

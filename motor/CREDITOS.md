@@ -8,6 +8,13 @@ Copyright (C) os autores da vodka (skuzadev e colaboradores). Portado sob a GPL-
 
 - `LARP_VODKA_STRIPES`: 4096 listras com hash para os registros de descritor, leitor que estaciona em `WaitOnAddress` e listras com hash para os locks de make-slot. Origem: 8a34cee8 ("hashed 4096 stripes") e o protocolo de `read_striped`/`wait_for_writer` da v0.7.7 (`crates/larp-gpu/src/descriptor.rs`, `renderopt.rs`).
 - `LARP_VODKA_SAFECOPY`: cópia de memória do título em SSE sem estado AVX (<64 B) e AVX2 (≥64 B), com o handler cobrindo as faixas de instrução. Origem: 8a34cee8 B7 ("zero-vzeroupper safecopy") (`crates/larp-gpu/src/safecopy.rs`).
+- `LARP_FEED_AHEAD_BRIDGE` (22/12/2026): a ideia de o juntador do heap alimentado unir trechos com buraco de até 2048 bytes, lendo o buraco da memória do título só onde a CPU é dona, e de um plano de cópias próprio em vez de reordenar tudo no envio (`LARP_FEED_AHEAD_RECORD`). Origem: 7fc1ea06, `heapfeed.rs` e `host/copy_stream.rs`, pelo estudo `muse/relatorios/re-preparo-anexo-vodka-2026-12-22.md`. Só a ideia e o limite; o código é nosso (`crates/larp-gpu/src/heapfeed.rs`, `host.rs`, `feedahead.rs`), sobre a ponte que já tínhamos de larpcity/larp#6315.
+
+## Kelvaroq (GPL-3.0-or-later): contagem da malha tirada dos escalares do programa, 17/12 e 22/12/2026
+
+Portado de `kelvaroq-shader`, `emit/mesh_counts.rs`: a caminhada que lê a contagem dos dois escalares do pedido de alocação (sem memória de grupo e sem barreira) e a subida até o bloco por onde toda linha passa. Sem a prova de uniformidade deles. A dobra por baixo, a parada das voltas vazias e a leitura única são nossas.
+
+- `LARP_MESH_COUNTS_FOLD` (`on` e `lean`): `crates/larp-shader/src/emit/lower.rs` e `crates/larp-shader/src/emit/bitcode.rs`.
 
 ## Darner (TrustNo1, GPL-3.0), como publicado na skuza-oss/vodka (GPL-3.0): efeitos de câmera, 19/12/2026
 
@@ -32,6 +39,15 @@ Só coordenadas de lugares; as rotas (`docs/bench/favela-curta.json`, `favela-co
 - `kylepelham/El1xr`, `docs/trainer-script.md` (GPL-3.0): `lanchonete`, `bairro`.
 - gtadb.org and contributors e Open GTA 6 Map (fbritoferreira), CC BY 4.0: `centro`, `centro_noite`, `via_expressa`, `rua_densa`, `praia`, `sobrevoo`, `pantano`.
 
+Rotas da terceira versão (`docs/bench/favela-curta-v3.json`, `favela-completa-v3.json`), 22/12/2026:
+
+- Open GTA 6 Map (`fbritoferreira/gta6` @e3fea66), CC BY 4.0: os lugares das 30 cenas, convertidos para metros do mundo por nós.
+- `AvixWinner/open-all-interiors` @f7cbb49 (GPL-3.0): interiores usados para conferir a conversão e as cotas.
+
+Rota de velocidade (`docs/bench/favela-velocidade-v1.json`), 22/12/2026:
+
+- VIrage (`VIrage-bench/VIrage`, GPL-3.0), `tracks/zones/fast-drive.toml`: o caminho da câmera, dividido em quatro lugares e reduzido por `docs/bench/gera-velocidade.py`.
+
 ## Iluminação global em Ultra, 20/12/2026
 
 - Cache de reflexos do GI em Ultra (`LARP_GI_ULTRA_CACHE`): o defeito e o desenho do conserto são de zeldapkmn, larpcity/larp PR #5225, como também em skuza-oss/vodka #902 (GPL-3.0); a regra no tradutor é nossa (`crates/larp-shader/src/emit/by_hash/gi_ultra_cache.rs`).
@@ -44,3 +60,286 @@ Só coordenadas de lugares; as rotas (`docs/bench/favela-curta.json`, `favela-co
 ## Saves de outros motores, 20/12/2026
 
 - Conversão segura dos saves no formato antigo (um arquivo por blob): skuza-oss/vodka (GPL-3.0-or-later), `crates/larp-hle/src/modules/xgamesave.rs` e `xgamesave/layout.rs` (`crates/larp-hle/src/modules/xgamesave.rs`).
+
+## larp-more-better v0.8.1 (GPL-3.0), Beer: escala do depth bias do D16_S8, 22/12/2026
+
+Copyright (C) os autores do larp-more-better e Beer. Portado sob a GPL-3.0 do commit 82a3657 (`crates/larp-gpu/src/pipeline/host.rs`: `D16_S8`, `d16_bias`, `scale_bias`), adaptado ao nosso motor e desligado por padrão.
+
+- `LARP_D16_BIAS`: o depth bias constante de um pipeline do jogo com a profundidade de 16 bits do console (formato 118, que hospedamos em 24 bits) é multiplicado por 256. Origem: larp-more-better v0.8.1, "Beer's `D16_S8` depth-bias scaling" (correção do tremor da sombra dos faróis).
+
+## Menu F10 em seções, 22/12/2026
+
+- `LARP_F10_SECOES`: os títulos dentro de cada aba e a linha apagada quando depende de outra são ideias vistas no menu da skuza-oss/vodka v0.9.0 (GPL-3.0-or-later, `crates/larp-hle/src/settings/menu/catalog.rs`). Nenhum código nem texto de lá: a regra e as frases são nossas (`crates/larp-hle/src/settings/menu/secoes.rs`).
+
+## skuza-oss/vodka v0.9.0 (GPL-3.0-or-later): consertos de imagem, 22/12/2026
+
+Copyright (C) os autores do VODKA e dos projetos que ele credita. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor; tudo desligado por padrão. Nenhum shader de substituição do VODKA (`shaders/replace`) foi lido para o porte nem copiado.
+
+- `LARP_SECONDARY_MIP_BIAS`: a nitidez que o jogo define para o upscaler (palavra 12 dos samplers). Origem: 951d032, PR #1099 de ilovetoscam; o modo `soft` vem do relato de PowerGame2002 (#3853) (`crates/larp-gpu/src/sampler.rs`).
+- `LARP_ANISO_16`: filtro anisotrópico em 16x. Origem: larp-more-better, como está no VODKA v0.9.0; pedidos de xdNevermore (#1415) e hodenbaer (#1578) (`crates/larp-gpu/src/sampler.rs`).
+- `LARP_HAIR_TABLES`: as tabelas de cor do cabelo lidas na gravação da cópia. Origem: 31c12b6 e 2d2073b (#1881, #4932; larpcity/larp #3450), de sanleesam, pedrovl97-netizen, fromthemoonx e 1tsethan, como o VODKA os credita (`crates/larp-gpu/src/hairtables.rs`).
+- `LARP_MAKEUP`: o rosto escuro e brilhante com a maquiagem do espelho. Origem: larpcity/larp #3260 e #3261, de iPixzl (problema #3259), como está no VODKA `cde79c7` (`crates/larp-shader/src/emit/by_hash.rs`, `by_hash/bounded_scalar_reads.rs`, `lower.rs`, `native.rs`).
+- `LARP_CUBE_ARRAYS`: o perfil das lâmpadas distantes lido como arranjo de cubos. Origem: larp #1221, de PandaChanMan, como está no VODKA v0.9.0 (`crates/larp-shader/src/emit/by_hash/cube_arrays.rs`, `lower.rs`).
+- `LARP_ROAD_GRADIENTS`: os gradientes das normais do asfalto feitos acima dos desvios. Origem: 338c552 e 643a8c3, a partir do #1566 de rison1337 (`crates/larp-shader/src/emit/bitcode/opt.rs`).
+- `LARP_FULL_REFLECTIONS` (opção): reflexos traçados no tamanho em que a cena é desenhada em todos os níveis. Origem: `full_reflections` do VODKA v0.9.0, com o trabalho de Beer, larp-more-better e freyandere (#5090) (`apps/larp/src/gi_ultra.rs`).
+- `LARP_WATER_FALLBACK`: o resolve temporal dos reflexos da água confere o número do raio antes de usar a cor de reserva. Origem: 0585b40 (v0.7.1), a partir do iceboerg00/larp-amd #720 de TibixDev (`crates/larp-shader/src/emit/{by_hash,lower}.rs`).
+- `LARP_GI_ULTRA_RETURN`: as listas de ladrilhos dos reflexos e as sondas voltam ao tamanho do nível atual depois do Ultra. Origem: f00685b (#5188, #5189) (`apps/larp/src/hooks.rs`, `crates/larp-game/src/hooks.rs`).
+- `LARP_WINDOW_FENCE`: a espera entre o recorte das janelas distantes e o desenho delas. Origem: ae22008, PR #4360 de BUZZARDGTA, desenho da barreira de Obuk0 (`crates/larp-gpu/src/{barriers,draw}.rs`).
+- `LARP_RECT_HALF_EVEN`: os cantos dos retângulos feitos na CPU arredondam como a placa. Origem: 339b188, PR #4879 de notgoodatstocks, a partir do JAXE 735b23a27d (`crates/larp-gpu/src/primitive.rs`).
+- `LARP_PIECES_ZERO_UNREAD`: uma peça cuja cópia do sistema não pôde ser lida sobe em zeros. Origem: a9ddea7 (`crates/larp-gpu/src/pieces.rs`).
+- `LARP_FEED_RETAKE`: o que não subiu do heap gráfico por falta de memória de envio sobe no envio seguinte. Origem: 259f05c (`crates/larp-gpu/src/heapfeed.rs`).
+- `LARP_FED_CBV_CARD` (teste, nunca padrão): as constantes desalinhadas do heap gráfico copiadas na placa. Origem: ideia de c29e142; a forma em lote de 85f9322 não foi portada (`crates/larp-gpu/src/{draw,heapfeed}.rs`).
+- `LARP_RR_CUT_KEEP`: os guias do Ray Reconstruction ficam no corte de câmera. Origem: 5f2120c, PR #4251 de Rohan03x (`crates/larp-gpu/src/rr.rs`, `rr/{gbuffer,hit}.rs`).
+- `LARP_RR_HOLD_FRAMES`: a última imagem do Ray Reconstruction fica numa falha curta. Origem: 8ba2f2c, PR #4202 de ryacos (`crates/larp-gpu/src/dlss.rs`).
+- `LARP_DLSS_MASK_COMBINE`: a máscara de transparência do jogo junta-se à que o Ray Reconstruction recebe. Origem: 2d46a581 e 72a165b4, PR #4265 de Finesse9x (larpcity/larp), e recompdev/tequila 531b151 (`crates/larp-gpu/src/dlss.rs`, `rr/convert.rs`).
+- `LARP_RR_WATER`: a superfície da água entra nas guias do Ray Reconstruction. Origem: a7faaf5 (`crates/larp-gpu/src/rr/water.rs`, `rr/convert.rs`); a ideia é do larp-more-better.
+
+## Chuva do passeio livre (`LARP_RAIN_FIX`), 22/12/2026
+
+- Portado do VODKA 0.9.0, skuza-oss/vodka `e71f45a` (GPL-3.0-or-later): `apps/larp/src/rain.rs` e a escolha em `crates/larp-hle/src/settings.rs`, commits `e8e1a6c`, `17b0a51` (a parte de `rain.rs`), `2ee84de`, `bc03b22`, `3f8b7d7`, `3bfdc0f`, `50a5827` e `6cbc42c`. Aqui: `apps/larp/src/rain.rs` e `crates/larp-hle/src/rainfix.rs`, desligado por padrão.
+- Autoria que o VODKA declara: Enlil e @kGierek (PRs #1652 e #2326, GPL-3.0-or-later), o céu e a força da chuva por CUWF (PR #4407), sobre o Larp Universal Rain Fix de KetcappDev (MIT, https://github.com/KetcappDev/Larp-Universal-Rain-Fix), cuja licença segue:
+
+```
+MIT License
+
+Copyright (c) 2026 Larp-Universal-Rain-Fix contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+## larp-more-better v0.8.1 (GPL-3.0), Vodka #4020: reparo de textura incompleta, 22/12/2026
+
+Copyright (C) os autores do larp-more-better e da vodka. Portado sob a GPL-3.0 do commit 82a3657 (`crates/larp-gpu/src/mips.rs`: `read_levels`, `record_pieces`, com os testes), adaptado e desligado por padrão.
+
+- `LARP_MIPS_REPAIR`: uma leitura que traz a textura 2D inteira conserta a textura mostrada com pedaços faltando ou grossa demais. A outra metade (`LARP_MIPS_KEEP_WHOLE`) já tinha vindo da vodka v0.7.1.
+
+## larp-more-better v0.8.1 (GPL-3.0): histórico da geração de quadros só depois do Present, 22/12/2026
+
+Copyright (C) os autores do larp-more-better. A regra é do commit 82a3657 (`crates/larp-gpu/src/dlssfg.rs`: `StreamlineHistory`; `host.rs`: `commit` depois do Present); o código é nosso, desligado por padrão.
+
+- `LARP_SL_HISTORY_COMMIT`: o quadro anterior do DLSS-G é o último que um Present mostrou com a geração ligada, e não o último marcado.
+
+## larp-more-better v0.8.1 (GPL-3.0): câmera da placa para a geração de quadros, 22/12/2026
+
+Copyright (C) os autores do larp-more-better. A ideia, o lugar da câmera nas constantes do resolve dos reflexos e as conferências (jitter, campo de visão, formato) são do commit 82a3657 (`crates/larp-gpu/src/dlssfg.rs`: `View::synced`; `rrhit.rs`: `read_cbv_camera`); o código é nosso, com um modo que só mede.
+
+- `LARP_FG_CAMERA`: `synced` usa a câmera do quadro que a placa desenha; `watch` só conta quantas vezes a do jogo é outra.
+
+## larp-more-better v0.8.1 (GPL-3.0): limite da memória dividida entre texturas, 22/12/2026
+
+Copyright (C) os autores do larp-more-better. Portado sob a GPL-3.0 do commit 82a3657 (`crates/larp-gpu/src/poolheap.rs`: `common_bytes`, `allowed_overlap`), adaptado ao nosso empacotador. Liga sozinho só em placa de pouca memória, quando há espaço livre para ele.
+
+- `LARP_ALIAS_OVERLAP_LIMIT`: duas texturas do pool do jogo só se sobrepõem na placa até o tanto de bytes que dividem no jogo.
+
+## larp-more-better v0.8.1 (GPL-3.0): atlas e espaçamento das sondas do GI Ultra, 22/12/2026
+
+Copyright (C) os autores do larp-more-better. Os campos e os valores vêm do commit 82a3657 (`crates/larp-hle/src/rtultra.rs`); a conferência dos bytes e o código são nossos, desligados por padrão.
+
+- `LARP_GI_ULTRA_ATLAS`, `LARP_GI_ULTRA_PROBES`: só para achar a causa do azul do motel no GI Ultra.
+
+## PengVIn (GPL-3.0-or-later): a fila de cenas do jogo, 22/12/2026
+
+O defeito foi achado por alien, no patch 973e0a6 do PengVIn. Conferimos os endereços no nosso executável do jogo; o código é nosso e só lê.
+
+- `LARP_SCENE_QUEUE_WATCH`: diz quantos objetos a fila chega a ter, de 47.500 lugares.
+
+## PengVIn (GPL-3.0-or-later): o som seco junto com a convolução, 22/12/2026
+
+A ideia é da issue b666414 do PengVIn, com o teste de quem a relatou; o código é nosso, desligado por padrão.
+
+- `LARP_DSP_DRY`: a saída da convolução leva também o som de entrada.
+## Processador por marca, 22/12/2026
+
+Escrito para o FAVELA; as ideias e os limites vieram dos projetos abaixo, todos sob a GPL-3.0. Nada foi copiado linha a linha.
+
+- Reconhecer o processador (`crates/larp-core/src/processor.rs`): skuza-oss/vodka 6c64949 e 0.9.0 (contar por tipo de núcleo), larp-more-better (núcleo sem cache L3 é o de baixo consumo; o bloco precisa dos 14 fios do console) e Victory Bogdy (cache de cada bloco lido com os núcleos embaixo dele).
+- `LARP_CORES=auto` (`crates/larp-hle/src/modules/placement.rs`): larp-more-better (o bloco de cache maior do X3D duplo; os de baixo consumo fora, por preferência).
+- `LARP_BG_ECORES` (`crates/larp-gpu/src/pipeline/bgcores.rs`): skuza-oss/vodka 360e65a (trabalho de fundo nos núcleos econômicos); aqui por preferência, e o que o quadro espera volta a todos os núcleos.
+- `LARP_TITLE_PRIORITY_MAX` sozinho em 1 até 12 fios (`crates/larp-hle/src/modules/kernel.rs`): o limite é do skuza-oss/vodka 0.9.0.
+- `LARP_PRIORITY_BOOST` (`crates/larp-hle/src/modules/kernel.rs`): skuza-oss/vodka e larp-more-better (manter o impulso do Windows).
+- `LARP_NO_ECOQOS` (`crates/larp-hle/src/runtime.rs`): skuza-oss/vodka (`configure_throttling`).
+- Remendos de instrução ligados em todo Intel (`crates/larp-loader/src/console_insn.rs`): o padrão é o do skuza-oss/vodka; os remendos já tinham crédito.
+- Leitores de disco: 4 até 12 fios, e `LARP_DSTORAGE_STAGING_MB=auto` pela memória (`crates/larp-hle/src/modules/dstorage.rs`): skuza-oss/vodka 0.9.0 (`worker_pool`, `staging_floor`).
+## Reconhecer e escolher a placa de vídeo, 22/12/2026
+
+O código é nosso; as ideias são dos projetos abaixo.
+
+- Placa dedicada na frente da integrada: skuza-oss/vodka 0.9.0 (GPL-3.0-or-later), `crates/larp-gpu/src/host.rs` (`crates/larp-gpu/src/cardpick.rs`). O código `0x73f0` da RX 7600M XT: o mesmo projeto, `crates/larp-gpu/src/vendor.rs` (`crates/larp-gpu/src/amdgen.rs`).
+- Placa escolhida por uma chave, fabricante pelo núcleo do Windows, geração das placas Intel pelo código e a linha com o que a placa oferece: VIctory Bogdy 2.7.0 (GPL-3.0-only), `crates/bogdy-gpu/src/adapter.rs`, `vendor.rs`, `intel.rs` e `caps.rs` (`crates/larp-gpu/src/cardpick.rs`, `intelgen.rs`, `cardcaps.rs`).
+- Chave de teste da memória dividida (`LARP_UMA`): larp-more-better (GPL-3.0-or-later), `crates/larp-gpu/src/host.rs`.
+- Códigos das placas: listas públicas dos drivers de Linux da AMD e da Intel (MIT).
+
+## Memória das placas menores, 22/12/2026
+
+- Fingir uma placa menor nos testes (`LARP_CARD_MB_AS`), memória das integradas e teto em porcentagem (`--card-budget 75%`): ideias de larp-more-better (GPL-3.0-or-later), `crates/larp-gpu/src/cardmem.rs`; o código é nosso.
+- Partilhar o bloco conforme a necessidade (`LARP_ALIAS_SHARE=need`) e segurar as texturas soltas há pouco (`LARP_TEX_KEEP_RECENT`): adaptados de VIctory Bogdy 2.7.0 (GPL-3.0-only), `crates/bogdy-gpu/src/cardmem.rs` e `mips.rs`.
+- Prioridade do bloco partilhado (`LARP_RESIDENCY_ALIAS_POOL`): ideia de skuza-oss/vodka 0.9.0 (GPL-3.0-or-later), `crates/larp-gpu/src/poolheap.rs`; escrito por nós a partir da documentação do D3D12.
+
+## Raios nas placas AMD e Intel, 22/12/2026
+
+- Pular o que percorre estrutura nunca montada (`LARP_DROP_UNBUILT_RT`) e o caminho da RX 6000 (`LARP_RDNA2_RT`): adaptados de skuza-oss/vodka 0.9.0 (GPL-3.0-or-later), commits `8c73a03` e `d3f3e83`.
+- Espera depois da estrutura vazia na Intel (`LARP_RT_EMPTY_WAIT`): a partir de uma nota de VIctory Bogdy 2.7.0 (GPL-3.0-only); o código é nosso.
+- `LARP_RT_FULL_TLAS` e `LARP_RT_UPDATE_FLAGS`: escritos por nós a partir da especificação pública do DXR.
+
+## Ampliação e geração de quadros por placa, 22/12/2026
+
+- Aceitar o aviso de memória cheia do DLSS-G (`LARP_SL_VRAM_WARNING`) e zerar o contador do XeSS-FG: adaptados de skuza-oss/vodka 0.9.0 (GPL-3.0-or-later), `streamline.rs` e commit `0494fe7` (#4687, justlacia).
+- Máscara reativa no XeSS (`LARP_XESS_REACTIVE`): adaptada de VIctory Bogdy 2.7.0 (GPL-3.0-only), `crates/bogdy-gpu/src/xess.rs`.
+
+## Queda da placa, 22/12/2026
+
+- Memória dos últimos dois minutos no relatório (`LARP_MEMORY_TRAIL`) e partida cuidadosa depois de duas quedas (`LARP_SAFE_START`): ideias de VIctory Bogdy 2.7.0 (GPL-3.0-only); o código é nosso.
+
+## Guarda dos pedidos indiretos dos raios, 22/12/2026
+
+- `LARP_GUARD_RT_DISPATCH`: portado de skuza-oss/vodka 0.9.0 (GPL-3.0-or-later), `crates/larp-gpu/src/indirect.rs`, que o adaptou do trabalho de shadow9owo na larp-amd (#873).
+
+## Compilação de shaders por placa, 22/12/2026
+
+- Vidro quebrável só na RX 7000 (`LARP_AMD_GLASS_PREPASS`): regra de skuza-oss/vodka 0.9.0 (GPL-3.0-or-later), `crates/larp-gpu/src/vendor.rs`.
+- Proteção do compilador também na Intel (`LARP_COMPILER_GUARD`): ideia de larp-more-better (GPL-3.0-or-later).
+- Quantos compiladores ao mesmo tempo na Intel: números de VIctory Bogdy 2.7.0 (GPL-3.0-only); o código é nosso.
+## Saves gravados sob o ID zero, 22/12/2026
+
+- Trazer para o ID do título, por cópia, o que ficou em `00000000` quando o `MicrosoftGame.config` não foi lido: a ideia é de skuza-oss/vodka 14ba971 (GPL-3.0); a cópia em pasta própria, conferida arquivo por arquivo e só então renomeada, e as regras (nunca mesclar, nunca escrever por cima, original intocado) são nossas (`crates/larp-hle/src/modules/xgamesave_zero.rs`; só desenho e testes, ainda sem chamada).
+
+## Tradução de shaders por placa, 22/12/2026
+
+- Um vidro a mais na lista da RX 7000 e RX 9000 (`LARP_NO_LIVE_QUADS`): skuza-oss/vodka 0.9.0 (GPL-3.0-or-later), `crates/larp-gpu/src/vendor.rs`, `kill_exclusions` (#1928 e VGLALALA, vodka-rdna #87) (`crates/larp-shader/src/emit/mod.rs`).
+- `LARP_RQ_BRANCH=auto` e os programas de malha sem dobra nas placas Intel (`LARP_MESH_FOLD_ANY_WAVE`): código nosso.
+
+## skuza-oss/vodka v0.9.0 (GPL-3.0-or-later): threads de gravação do jogo, 22/12/2026
+
+Copyright (C) skuzadev e os colaboradores do VODKA. Portado sob a GPL-3.0 de `apps/larp/src/subrender.rs` e `crates/larp-hle/src/modules/waits.rs`, reescrito para o nosso motor e desligado por padrão.
+
+- `LARP_SUBRENDER_DEFER_WAKE`: as threads de gravação só são acordadas quando a onda inteira está na fila. Origem: 0f7180a (`apps/larp/src/subrender/waves.rs`).
+- `LARP_SUBRENDER_SKIP_YIELD`: a cessão no meio de uma fase volta na hora. Origem: d16acab (`crates/larp-hle/src/modules/waits.rs`, `apps/larp/src/subrender/waves.rs`).
+- O medidor `LARP_SUBRENDER_TIMES` é nosso.
+
+## Poucos núcleos, 22/12/2026
+
+- `LARP_FEW_CORES`: a ideia de abrir menos threads de gravação em processador pequeno é de skuza-oss/vodka 8ae22b0 (skuzadev, GPL-3.0-or-later, `apps/larp/src/subrender.rs`, `default_workers`). A regra (núcleos físicos rápidos, e não metade das threads), o reforço de prioridade e o código são nossos (`apps/larp/src/few_cores.rs`, `crates/larp-hle/src/modules/placement.rs`).
+
+## skuza-oss/vodka v0.9.0 (GPL-3.0), linhas de constantes que o driver não pode conhecer, 22/12/2026
+
+Copyright (C) os autores do VODKA. Portado sob a GPL-3.0, adaptado ao nosso motor e desligado por padrão.
+
+- `LARP_USER_ZERO` nas vistas de constantes promovidas: b66448f, PR #3894 de subbon, a partir do #3213 de shiroaki193.
+- `LARP_USER_ZERO` no estágio de pixel da máscara de quad: 1b022a5, a partir do #3920 de Cheetostain.
+
+## skuza-oss/vodka (GPL-3.0): pasta própria para os mods, 22/12/2026
+
+- `LARP_MODS_DIR` (`apps/larp/src/mods.rs`): a ideia de uma variável com a pasta dos mods é da vodka. O código, a ordem de carga (`ordem-mods.txt`), `LARP_MODS_DIR_ONLY` e a marca do arquivo sendo carregado (`LARP_MODS_MARK`) são nossos. Desligado de fábrica.
+
+## VODKA 0.9.0 (GPL-3.0-or-later): constância do quadro e estabilidade, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a (22/12/2026), adaptado ao nosso motor e desligado por padrão.
+
+- `LARP_FRAME_PACING`: o controlador que segura a espera do flip num intervalo parejo. Origem: @MiB119, skuza-oss/vodka PR #2566 (a310a04f), como está em `crates/larp-gpu/src/frame/framepace.rs` do VODKA 0.9.0, com os testes; ceder à geração de quadros vem de `aaca4bf` (#4946, #4954), e marcar o fim do envio antes da espera, do `reflex.rs` deles. O modo `2`, a conta do que a espera acrescenta e a régua sobre quadros medidos são nossos.
+- `LARP_SL_RESET_ON_HITCH`: largar o histórico da DLSS-G depois de um engasgo. Origem: larp-more-better v0.8.0 (b72e757d06), adaptado no VODKA em `a73b329` (`history_gap`, `crates/larp-gpu/src/dlssfg.rs`), com o teste.
+- `LARP_HEAP_RETRY`: pedir de novo um heap de descritores que falhou, com as escritas guardadas. Origem: @harkis123, skuza-oss/vodka PR #4842 (7728ad86), no VODKA em `3bf6b12` (`crates/larp-gpu/src/descriptor.rs`), com os testes. Não trouxemos a parte dele que pula binds incompletos nem a que recusa um heap cujos slots não foram zerados.
+
+## VODKA 0.9.0 (GPL-3.0-or-later), o laço de clwb do jogo, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor. Liga sozinho só em processador AMD que tem `clwb`.
+
+- `LARP_SKIP_TITLE_CLWB`: não rodar o laço de `clwb` do jogo sobre a faixa que a alimentação do heap acabou de ouvir. Origem: skuza-oss/vodka `34f5be7` (`apps/larp/src/heap_events.rs`), com o teste do retorno. Lá vem ligado.
+
+## VODKA 0.9.0 (GPL-3.0-or-later), o modelo do DLSS por placa e modo, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor e desligado por padrão.
+
+- `LARP_DLSS_PRESET=card`: o modelo que a NVIDIA indica para cada modo, e o K em todos os modos nas RTX 20 e 30. Origem: o "Auto" do VODKA 0.9.0 (`crates/larp-gpu/src/dlss.rs`, `sr_preset`). A escolha do K nas RTX 20/30 já tinha vindo do larpcity/larp #6611.
+
+## VODKA 0.9.0 (GPL-3.0-or-later), reserva de vídeo para a geração de quadros, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor e ligado por padrão.
+
+- `LARP_FG_VRAM_RESERVE`: folga de memória de vídeo para as rajadas do gerador, só onde a nossa margem é menor. Origem: skuza-oss/vodka `2d9c4a5`, `635b010` e `efeaa2a` (`crates/larp-gpu/src/cardmem.rs`), adaptado de @lixonik (#3351). Lá vem ligado.
+
+## VODKA 0.9.0 (GPL-3.0-or-later), orçamento da placa num quadro longo, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor e desligado por padrão.
+
+- `LARP_KEPT_MIPS_RESAMPLE`: o cache de texturas segue o orçamento também dentro de um quadro longo, e orçamento zero vale como nenhum. Origem: skuza-oss/vodka `7b6aca2`, de @justlacia (#4378 e #4381). Lá é sempre assim.
+
+## VODKA 0.9.0 (GPL-3.0-or-later), pool de contextos dos lotes do quadro, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor. Liga sozinho só em processador de até 16 threads.
+
+- `LARP_FRAME_BATCH_POOL`: mais contextos para os lotes de tarefas do quadro. Origem: skuza-oss/vodka `d0f2baa` e `7ed0c86` (`apps/larp/src/batch_contexts.rs`), de @notgoodatstocks (#4882), original da Vilocity `85e8db98`. Lá vem ligado.
+
+## VODKA 0.9.0 (GPL-3.0-or-later), ritmo do gerador próprio (FSR), 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor. Liga sozinho só com placa AMD ou Intel.
+
+- `LARP_FG_PACER_TIMER` e `LARP_FG_PACER_SPIN_US`: a linha que mostra os quadros gerados espera num temporizador de alta resolução, sem segurar trava. Origem: skuza-oss/vodka `eb7f416` (`crates/larp-gpu/src/dlssfg.rs`). Lá vem ligado.
+
+## VODKA 0.9.0 (GPL-3.0-or-later), cache de shaders da NVIDIA aberto na carga, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor e desligado por padrão.
+
+- `LARP_DXCACHE_WARM`: um pipeline próprio, novo a cada partida, faz o driver abrir o DXCache durante a carga. Origem: skuza-oss/vodka `b968b0a` e `0a38d9b` (`crates/larp-gpu/src/drivercache.rs`), de @fromthemoonx (#4984); só a sonda e a conta de memória, sem o aparador. Lá vem no automático.
+
+## VODKA 0.9.0 (GPL-3.0-or-later), VSync em divisor exato da tela, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob a GPL-3.0 do commit e71f45a, adaptado ao nosso motor e desligado por padrão.
+
+- `LARP_VSYNC_DIVISOR`: com VSync e limite que divide a taxa da tela, cada quadro fica o mesmo número de varreduras. Origem: skuza-oss/vodka `6d9a5d5` (`crates/larp-gpu/src/outputrate.rs` e `host/vblanks.rs`, com os testes), que o tomou do larp-more-better v0.8.0 (`b72e757d06`, GPL-3.0). Lá vem ligado.
+
+## VGLALALA/vodka-rdna (GPL-3.0) e skuza-oss/vodka (GPL-3.0-or-later): duas ideias para placas AMD e de pouca memória, 22/12/2026
+
+Lidas pela internet, código nosso.
+
+- `LARP_ALIAS_HEAP_MAX_MB`: o conjunto partilhado em blocos de até 512 MB. Ideia e nome da chave: VGLALALA/vodka-rdna `c020da70` (`crates/larp-gpu/src/poolheap.rs`).
+- `LARP_RT_EMPTY_TRIANGLE`: a estrutura vazia do topo com um triângulo que raio nenhum acerta. Achado e ideia: skuza-oss/vodka, PR #3699, `585c9b7c` (só a parte de `rt.rs`; nada dos programas de troca).
+
+## VISE (letilav0, MIT): onde o jogo mostra as legendas, 22/12/2026
+
+Só o conhecimento de onde estão o desenhista das legendas, o objetivo e as caixas de ajuda (nomes, assinaturas e campos); cada lugar foi conferido por nós nas instruções do jogo e o código é nosso.
+
+- `subtitle_reader` (`LARP_LEITOR`), `LARP_LEGENDA_SONDA`: `crates/larp-hle/src/voz/legenda.rs`.
+
+## VI-Ultrawide (outcome, MIT) e skuza-oss/vodka (GPL-3.0): qualquer formato de tela, 22/12/2026
+
+- `LARP_ULTRAWIDE_PATCHES` e os tamanhos 21:9, 32:9, 16:10, 3:2 e 4:3 novos: os endereços e o código de máquina são do VI-Ultrawide de outcome (<https://github.com/outcome/VI-Ultrawide>, commit 9f5c60f), com a licença dele abaixo (`apps/larp/src/ultrawide_vi.rs`). O jeito de rodá-lo dentro do motor (a memória fica com o motor, o plano da interface ligado) e a lista de 24 tamanhos por formato vêm da skuza-oss/vodka 0.9.0 (GPL-3.0-or-later, `crates/larp-ultrawide`, `crates/larp-game/src/settings.rs`).
+- `hud_placement` (`LARP_HUD_PLACEMENT`): os dois lugares do código do jogo são do `safezone_min_x` do VI-Ultrawide; o jeito de centralizar é nosso (`crates/larp-hle/src/mechanics/hud_centro.rs`).
+
+```text
+MIT License
+
+Copyright (c) 2026 PicaroDL
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

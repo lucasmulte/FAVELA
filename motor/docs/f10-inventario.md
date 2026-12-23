@@ -6,12 +6,16 @@ Como cada opção do menu F10 (e da aba Gráficos do menu do próprio jogo) pega
 - **recarrega (refaz a imagem)**: muda sem reiniciar o jogo, pelo "frame reset" do próprio jogo (refaz alvos e passes; a imagem pode segurar por um instante). No F10 aplica sozinha 0,4 s depois de soltar a seta (uma recarga só ao passar por vários valores); Enter aplica já, Esc antes disso desfaz.
 - **reinício**: vai para o settings.ini na hora; a linha diz "Precisa reiniciar" e o que esta abertura tem, e o aviso do F10 conta quantas esperam. F12 ou △ (duas vezes) reinicia o jogo com todas elas: o jogo fecha do jeito seguro (espera o salvamento) e reabre sozinho pelo que o abriu, no último salvamento.
 
-**Experimentos** (16/12/2026, build de teste do dono; seção `[experimentos]` do settings.ini, linhas `exp_*` na aba Experimentos desde 20/12; antes, Desempenho; o `exp_sharpener_cas` fica em NVIDIA e DLSS, junto da nitidez, cada uma desligada por padrão): chaves em medição, sem veredito. Uma linha ligada pega como **reinício**: no início da próxima abertura, antes do jogo e de qualquer tradução de shader, `larp run` (`larp_hle::settings::apply_experiments`) põe a variável `LARP_*` dela com o valor dela, a menos que a variável já esteja no ambiente (a do ambiente vence). `exp_list_word_root` não é aplicada junto com `LARP_INLINE_SHIFTS` (as duas ainda não se juntam). Linhas que invertem um padrão (17/12, pilha, ordem do dono: ligados por padrão sem chave no ambiente): `exp_fp16_off` (FP16 por programa), `exp_blas_tlas_barrier_off` (barreira BLAS→TLAS), `exp_list_word_root_off` (T2), `exp_tlas_fast_trace_off` e `exp_blas_static_fast_trace_off` (fast trace do RT). `LARP_MESH_COUNTS=exact` segue fora na NVIDIA (padrão por fornecedor: só na AMD).
+**Seções** (22/12/2026, ligadas de fábrica por decisão do dono; `LARP_F10_SECOES=0` volta às listas de antes): as abas de opções ganham títulos, ordem por assunto, linha apagada com o motivo, "ao reabrir" na própria linha e volta ao padrão por seção (X duas vezes) e por aba (última linha). As quatro opções que o jogo não lê (`desired_fps`, `graphics_quality_preset`, `sharpen_intensity`, `texture_quality`) e o passo "Emulado" do Ray Tracing só aparecem se o settings.ini já tiver valor deles, com a chave ligada ou desligada; a linha do arquivo nunca é apagada. Nenhuma chave, valor ou padrão muda. A lista está em `crates/larp-hle/src/settings/menu/secoes.rs` (`SECTIONS`); opção nova sem lugar lá cai em "Outras".
+
+**Sair do jogo** (22/12/2026, pedido do dono em 17/12; aba Início, não é uma opção de `SETTINGS` e por isso não está na tabela): o primeiro A (Enter, ✕ ou clique na linha já escolhida) só pergunta e avisa que o que não foi salvo se perde; o segundo, em até 3 s, fecha o jogo pelo mesmo caminho seguro do fechar da janela (`lifecycle::end_title`, código 0). Qualquer outra tecla, trocar de aba ou passar o tempo cancela.
+
+**Experimentos** (16/12/2026, build de teste do dono; seção `[experimentos]` do settings.ini, linhas `exp_*` na aba Experimentos desde 20/12; antes, Desempenho; o `exp_sharpener_cas` fica em DLSS, FSR e XeSS, junto da nitidez, cada uma desligada por padrão): chaves em medição, sem veredito. Uma linha ligada pega como **reinício**: no início da próxima abertura, antes do jogo e de qualquer tradução de shader, `larp run` (`larp_hle::settings::apply_experiments`) põe a variável `LARP_*` dela com o valor dela, a menos que a variável já esteja no ambiente (a do ambiente vence). `exp_list_word_root` não é aplicada junto com `LARP_INLINE_SHIFTS` (as duas ainda não se juntam). Linhas que invertem um padrão (17/12, pilha, ordem do dono: ligados por padrão sem chave no ambiente): `exp_fp16_off` (FP16 por programa), `exp_blas_tlas_barrier_off` (barreira BLAS→TLAS), `exp_list_word_root_off` (T2), `exp_tlas_fast_trace_off` e `exp_blas_static_fast_trace_off` (fast trace do RT). `LARP_MESH_COUNTS=exact` segue fora na NVIDIA (padrão por fornecedor: só na AMD).
 
 - `exp_list_word_root_off` → `LARP_LIST_WORD_ROOT=0`: a T2 vem LIGADA na pilha; a linha a desliga. Com INLINE_SHIFTS ligado ela já se desliga sozinha.
 - `exp_inline_shifts` → `LARP_INLINE_SHIFTS=1`: Em medição. LARP_INLINE_SHIFTS (lote dos forks): o deslocamento da tabela vai na própria palavra, uma leitura a menos por recurso.
 - `exp_legacy_denom_floor` → `LARP_LEGACY_DENOM_FLOOR=1`: Em medição. LARP_LEGACY_DENOM_FLOOR (lote dos forks): divisão legada com piso no denominador, menos instruções.
-- `exp_discard_zero` → `LARP_DISCARD_ZERO=1`: Em medição. LARP_DISCARD_ZERO (lote dos forks): barreiras de textura que só descartam conteúdo deixam de zerar.
+- `exp_discard_zero` → `LARP_DISCARD_ZERO=1`: Correção de imagem, sem prova ainda. LARP_DISCARD_ZERO (lote dos forks): a textura que o jogo descarta inteira e depois só escreve em parte é zerada, como no console (quadradinhos brancos no vidro dos carros). Custa uma cópia por descarte.
 - `exp_fast_commit` → `LARP_FAST_COMMIT=1`: Em medição. LARP_FAST_COMMIT (lote dos forks): o carregamento do mundo para de consultar pipelines quando a resposta já não muda (menos CPU).
 - `exp_rq_branch` → `LARP_RQ_BRANCH=1`: DESLIGADO na build final (na pilha custou +2,2 ms, decomposição de 17/12; sozinho −1,23 ms). A linha o liga, só para comparar.
 - `exp_mesh_counts` → `LARP_MESH_COUNTS=exact`: Em medição. LARP_MESH_COUNTS=exact: o mesh shader declara as contagens exatas de vértices e primitivas.
@@ -29,6 +33,12 @@ Como cada opção do menu F10 (e da aba Gráficos do menu do próprio jogo) pega
 - `exp_dlss_mask_check` → `LARP_DLSS_MASK_CHECK=1`: Correção de fidelidade, sem prova ainda. LARP_DLSS_MASK_CHECK (Kelvaroq M4): a máscara reativa só vai ao Ray Reconstruction quando o NGX consegue lê-la.
 - `exp_hdr_linear_ui` → `LARP_HDR_LINEAR_UI=1`: Correção de fidelidade, sem prova ainda. LARP_HDR_LINEAR_UI (Kelvaroq M1): no HDR10 com plano de interface, a interface é composta sobre a cena em luz linear.
 - `exp_hdr_metadata` → `LARP_HDR_METADATA=1`: Correção de fidelidade, sem prova ainda. LARP_HDR_METADATA (Kelvaroq M2): SetHDRMetaData(HDR10) e a saída do monitor depois de SetColorSpace1.
+- `exp_d16_bias` → `LARP_D16_BIAS=1`: Correção de fidelidade, sem prova ainda. LARP_D16_BIAS (Beer, larp-more-better 0.8.1): o desvio de profundidade das sombras de 16 bits do jogo multiplicado por 256, para valer o mesmo na nossa profundidade de 24 bits.
+- `exp_frame_pacing` → `LARP_FRAME_PACING=1`: Option, not measured. LARP_FRAME_PACING=1 (VODKA 0.9.0, @MiB119): the title's blocking wait for the flip held to an even interval; stands aside with frame generation.
+- `exp_secondary_mip_bias` → `LARP_SECONDARY_MIP_BIAS=1`: Option, not measured. LARP_SECONDARY_MIP_BIAS=1 (VODKA 0.9.0, ilovetoscam): the texture level bias the title gives its upscaler.
+- `exp_aniso_16` → `LARP_ANISO_16=1`: Option, not measured. LARP_ANISO_16=1 (VODKA 0.9.0, larp-more-better).
+- `exp_full_reflections` → `LARP_FULL_REFLECTIONS=1`: Option, not measured. LARP_FULL_REFLECTIONS=1 (VODKA 0.9.0, larp-more-better): four times the rays.
+- `exp_pc_rules_off` → `LARP_PC_RULES=0`: desliga de uma vez o que o motor escolhe sozinho pelo processador, pela marca e pela memória da placa (22/12). As proteções contra queda da placa ficam.
 - `exp_sharpener_cas` → `LARP_SHARPENER=cas`: Sem prova ainda (A/B visual pendente). LARP_SHARPENER=cas: AMD FidelityFX CAS (MIT) no lugar do NIS quando a nitidez for maior que 0. Sem esta linha, o NIS como na 0.6.17.
 
 **Chaves de ao vivo** (13/12/2026, cada uma desligada por padrão; com a chave desligada a opção fica **reinício**, como na tabela): `LARP_FG_BACKEND_LIVE=1` faz `frame_generation_backend` pegar **ao vivo**: o Streamline é carregado no início e recebe o dispositivo seja qual for o caminho escolhido (placa NVIDIA e os arquivos do Streamline presentes), e uma troca refaz a cadeia de troca entre dois quadros (sem apresentação nossa em andamento, DLSS-G desligado e apresentado uma vez, a nossa geração de quadros solta), pelo proxy de fábrica do Streamline ou sem ele; sem o Streamline carregado (outra placa, arquivos ausentes, falha ao entregar o dispositivo ou ao fazer a cadeia pelo proxy) a opção volta a **reinício**. `LARP_REFLECTION_LIVE=1` faz `reflection_quality` pegar como **recarrega (refaz a imagem)**, pelo "frame reset" do próprio jogo, como as outras qualidades que o jogo separa (a larpcity faz assim); desligada, só na próxima abertura (vodka #931: um travamento relatado ao ir de baixo para ultra durante o jogo). As duas aparecem em `LARP_*_LIVE` na lista `LIVE_SWITCHES` (`crates/larp-hle/src/settings.rs`), e o teste da tabela confere que cada uma está neste parágrafo.
@@ -62,31 +72,34 @@ As abas Mods (ações, não opções) e Controle (o atalho do controle e os "Ata
 | `crowd_density` | Geometria | Crowd density | ao vivo |
 | `traffic_density` | Geometria | Traffic density | ao vivo |
 | `draw_scale` | Geometria | Draw distance scale | ao vivo |
+| `screen_shape` | Tela e FPS | Screen shape | reinício |
 | `resolution` | Tela e FPS | Resolution | reinício |
+| `hud_placement` | Tela e FPS | HUD position | reinício |
 | `frame_rate` | Desempenho | Frame-rate cap | ao vivo |
-| `upscaler` | NVIDIA e DLSS | Upscaler | recarrega (refaz a imagem) |
-| `upscaler_mode` | NVIDIA e DLSS | Upscaler mode | recarrega (refaz a imagem) |
-| `upscaler_sharpening` | NVIDIA e DLSS | Upscaler sharpening | ao vivo |
-| `ray_reconstruction` | NVIDIA e DLSS | Ray Reconstruction (experimental) | ao vivo |
+| `upscaler` | DLSS, FSR e XeSS | Upscaler | recarrega (refaz a imagem) |
+| `upscaler_mode` | DLSS, FSR e XeSS | Upscaler mode | recarrega (refaz a imagem) |
+| `upscaler_sharpening` | DLSS, FSR e XeSS | Upscaler sharpening | ao vivo |
+| `ray_reconstruction` | DLSS, FSR e XeSS | Ray Reconstruction (experimental) | ao vivo |
 | `exposure` | Imagem | Exposure (EV) | ao vivo |
 | `ambient_light` | Luz e sombras | FAVELA ambient light | ao vivo |
 | `display_mode` | Tela e FPS | Display mode | ao vivo |
 | `hdr` | Tela e FPS | HDR | reinício |
 | `hdr_max_nits` | Tela e FPS | HDR peak brightness (nits) | reinício |
 | `hdr_paper_white` | Tela e FPS | HDR interface brightness (nits) | reinício |
-| `frame_generation` | NVIDIA e DLSS | Frame generation | ao vivo |
-| `frame_generation_target` | NVIDIA e DLSS | Dynamic target | ao vivo |
-| `frame_generator` | NVIDIA e DLSS | Frame generator | ao vivo |
-| `frame_generation_backend` | NVIDIA e DLSS | Frame generation backend | reinício |
-| `dlss5` | NVIDIA e DLSS | DLSS 5 | reinício |
-| `reflex` | NVIDIA e DLSS | NVIDIA Reflex | ao vivo |
-| `reflex_sleep_limit` | NVIDIA e DLSS | Reflex wait limit | ao vivo |
-| `frame_warp` | NVIDIA e DLSS | Reflex 2 (Frame Warp, experimental) | ao vivo |
-| `xell` | NVIDIA e DLSS | Intel XeLL (low latency) | ao vivo |
-| `anti_lag` | NVIDIA e DLSS | AMD Anti-Lag 2 | ao vivo |
-| `anti_lag_max_fps` | NVIDIA e DLSS | Anti-Lag 2 frame limit | ao vivo |
+| `frame_generation` | DLSS, FSR e XeSS | Frame generation | ao vivo |
+| `frame_generation_target` | DLSS, FSR e XeSS | Dynamic target | ao vivo |
+| `frame_generator` | DLSS, FSR e XeSS | Frame generator | ao vivo |
+| `frame_generation_backend` | DLSS, FSR e XeSS | Frame generation backend | reinício |
+| `dlss5` | DLSS, FSR e XeSS | DLSS 5 | reinício |
+| `reflex` | DLSS, FSR e XeSS | NVIDIA Reflex | ao vivo |
+| `reflex_sleep_limit` | DLSS, FSR e XeSS | Reflex wait limit | ao vivo |
+| `frame_warp` | DLSS, FSR e XeSS | Reflex 2 (Frame Warp, experimental) | ao vivo |
+| `xell` | DLSS, FSR e XeSS | Intel XeLL (low latency) | ao vivo |
+| `anti_lag` | DLSS, FSR e XeSS | AMD Anti-Lag 2 | ao vivo |
+| `anti_lag_max_fps` | DLSS, FSR e XeSS | Anti-Lag 2 frame limit | ao vivo |
 | `texture_detail` | Texturas | Texture detail | ao vivo |
 | `vram_trim` | Texturas | Trim the card's memory | ao vivo |
+| `rain_fix` | Água e efeitos | Rain in the season's wet weathers | reinício |
 | `scaling_mode` | Imagem | Render scale (title's) | recarrega (refaz a imagem) |
 | `taa` | Imagem | Temporal anti-aliasing | recarrega (refaz a imagem) |
 | `motion_blur` | Imagem | Motion blur | recarrega (refaz a imagem) |
@@ -183,7 +196,7 @@ As abas Mods (ações, não opções) e Controle (o atalho do controle e os "Ata
 | `exp_list_word_root_off` | Experimentos | Experimento: desligar a T2 list word na raiz | reinício |
 | `exp_inline_shifts` | Experimentos | Experimento: shifts embutidos | reinício |
 | `exp_legacy_denom_floor` | Experimentos | Experimento: piso do denominador legado | reinício |
-| `exp_discard_zero` | Experimentos | Experimento: descarte sem zerar | reinício |
+| `exp_discard_zero` | Experimentos | Experimento: zerar o que o jogo descarta | reinício |
 | `exp_fast_commit` | Experimentos | Experimento: commit rápido de pipelines | reinício |
 | `exp_rq_branch` | Experimentos | Experimento: RayQuery com desvio | reinício |
 | `exp_mesh_counts` | Experimentos | Experimento: contagens exatas dos mesh | reinício |
@@ -201,7 +214,13 @@ As abas Mods (ações, não opções) e Controle (o atalho do controle e os "Ata
 | `exp_dlss_mask_check` | Experimentos | Experimento: M4 máscara reativa do DLSS | reinício |
 | `exp_hdr_linear_ui` | Experimentos | Experimento: M1 interface em luz linear no HDR | reinício |
 | `exp_hdr_metadata` | Experimentos | Experimento: M2 metadados HDR do monitor | reinício |
-| `exp_sharpener_cas` | NVIDIA e DLSS | Experimento: afiador CAS no lugar do NIS | reinício |
+| `exp_d16_bias` | Experimentos | Experimento: sombra dos faróis na escala certa | reinício |
+| `exp_frame_pacing` | Desempenho | Even frame intervals | reinício |
+| `exp_secondary_mip_bias` | Texturas | Sharper textures with an upscaler | reinício |
+| `exp_aniso_16` | Texturas | Anisotropic filtering at 16x | reinício |
+| `exp_full_reflections` | Luz e sombras | Ray-traced reflections at full resolution | reinício |
+| `exp_pc_rules_off` | Experimentos | This PC's automatic rules off | reinício |
+| `exp_sharpener_cas` | DLSS, FSR e XeSS | Experimento: afiador CAS no lugar do NIS | reinício |
 
 ## Arte do F10 e da janelinha (pasta `menu-arte`, 17/12/2026)
 

@@ -2,6 +2,10 @@
 //!
 //! The containers are the title's and are not in the repository: the tests read them from the
 //! folder `LARP_DEFRAG_DIR` and pass without them.
+//!
+//! They run the translation as the title gets it: with `LARP_PROMOTE_TABLE_CBV` and
+//! `LARP_LIST_WORD_ROOT` as they are set (both on by default), the constants bound as a root
+//! view of their own and the list's words given as root constants.
 
 use super::HostShader;
 
@@ -29,6 +33,7 @@ pub(super) fn translated(hash: &str) -> Option<HostShader> {
 fn defrag_programs_are_pairs_of_waves_of_32() {
     for hash in ["02384a60fda6f2d0", "22338086ea4c5364"] {
         let Some(s) = translated(hash) else { continue };
+        assert!(super::form_taken().starts_with("lane pairs"), "{hash}: {}", super::form_taken());
         eprintln!(
             "{hash}: user_data {:?} cbvs {:?} srvs {:?} uavs {:?} slot_views {:?} indexed {:?}",
             s.user_data, s.root_cbvs, s.root_srvs, s.root_uavs, s.slot_views, s.root_indexed_views
@@ -134,7 +139,8 @@ mod on_gpu {
                 })
                 .collect();
             list.ResourceBarrier(&barriers);
-            let table = upload(&[1, 2, 3, 4], 256)?; // t252: u6, u9, u8, b5
+            let words = [1u32, 2, 3, 4]; // the host views of u6, u9, u8 and b5
+            let table = upload(&words, 256)?; // t252
             let shifts = upload(&[], 1 << 16)?; // t253: no shift
             let heap_desc: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -192,6 +198,10 @@ mod on_gpu {
                     (253, 1) => {
                         list.SetComputeRootShaderResourceView(param, shifts.GetGPUVirtualAddress())
                     }
+                    // (b5, the table's fourth entry, bound as the title's bind does: its bytes)
+                    (reg, 0) if shader.promoted_cbvs.contains(&(reg, 1, 24)) => {
+                        list.SetComputeRootConstantBufferView(param, sources[3].GetGPUVirtualAddress())
+                    }
                     other => return Err(format!("a root view the test does not give: {other:?}")),
                 }
             }
@@ -199,6 +209,10 @@ mod on_gpu {
             for u in &shader.user_data {
                 match (u.root, u.slot) {
                     (crate::native::RootType::Table, 1) => ud[u.index as usize] = 0,
+                    (crate::native::RootType::Other(super::super::USER_LIST_WORD), 1) => {
+                        ud[u.index as usize] =
+                            *words.get(u.dword as usize / 8).ok_or_else(|| format!("list word {}", u.dword))?;
+                    }
                     other => return Err(format!("unexpected user data {other:?}")),
                 }
             }

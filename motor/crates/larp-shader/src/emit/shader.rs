@@ -21,6 +21,15 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// (60e4ffd2, Whiskey promoted bindings, GPL-3.0).
 pub const PROMOTED_CBV_BASE: u8 = 128;
 
+/// The bit of a dword of [`super::HostShader::promoted_cbvs`] that says
+/// the promoted place holds a table shader resource view (a buffer the
+/// program reads only with scalar buffer loads at fixed offsets,
+/// `LARP_PROMOTE_TABLE_SRV_CB`), not a constant view: the host binds that
+/// view's bytes, with zeros past its end ([`super::promoted_srv_fill`]).
+/// The low bits are the dword of the view in its table, as for a constant
+/// view; a table's dwords stay far below it.
+pub const PROMOTED_SRV: u32 = 1 << 31;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -102,6 +111,22 @@ const _: () = assert!(SHIFT_IN_WORD & CONSTANTS_IN_HEAP == 0);
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
+
+/// The root CBV `b<SLOT_LIST_BLOCK>` in [`ROOT_CBV_SPACE`] of a shader whose
+/// table list words at fixed places are read as constants (`LARP_LIST_BLOCK`,
+/// `lower.rs` `lote::LIST_BLOCK`): dword `k` is the word the stage's lists
+/// ([`SLOT_TABLES`]) hold at this bind for entry `k` of
+/// `HostShader::list_block`. The host writes the block at each bind, whole, in
+/// one allocation of its scratch memory on 256 bytes: at most
+/// [`LIST_BLOCK_MOST`] words, so it never meets the 64 KiB a constant view
+/// may show, wherever the lists themselves lie. (Above the promoted views'
+/// registers, below the host's own slots.)
+pub const SLOT_LIST_BLOCK: u8 = 247;
+/// The most words of a [`SLOT_LIST_BLOCK`] block; an entry past them is read
+/// from the stage's lists, as with the switch off.
+pub const LIST_BLOCK_MOST: usize = 1024;
+const _: () = assert!(LIST_BLOCK_MOST * 4 <= 1 << 16);
+const _: () = assert!(SLOT_LIST_BLOCK > PROMOTED_CBV_BASE + 14);
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
@@ -361,9 +386,17 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Mesh, `LARP_MESH_COUNTS_FOLD`: the lowering put the program's own counts where every
+    /// thread passes (`Lower::mesh_counts_fold_now`), for the wave-32 fold to call them once
+    /// ahead of its loop ([`super::bitcode::Module::fold_mesh_wave32_with`]). Such code is
+    /// kept only folded: [`Shader::finish`] tells the lowering when the fold refused it.
+    pub counts_dynamic: bool,
     /// Lane pairs of a group with group memory of its own: the dword past it that the host
     /// waves count themselves with ([`Shader::pair_lanes`]).
     pub pair_slot: Option<u32>,
+    /// FAVELA (`LARP_LDS_JOIN`): the group barriers the lowering made for the host waves of a
+    /// split console wave to meet at (instructions of the module), not the title's own.
+    pub meetings: Vec<u32>,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -464,7 +497,9 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            counts_dynamic: false,
             pair_slot: None,
+            meetings: Vec::new(),
             lds: None,
             main,
             entry,
@@ -911,6 +946,85 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// The passes of the wave-32 fold ([`Self::try_fold_mesh_wave32`]) when this program's shape
+    /// is one it takes: a host of waves of 32, a triangle mesh program of 64, 96 or 128 lanes,
+    /// no group memory, no wave size but 32. (The fold still needs its code to qualify: no
+    /// barrier, no exchanges, counts set once.) Asked by the lowering too, for
+    /// `LARP_MESH_COUNTS_FOLD`.
+    pub(crate) fn mesh_fold_shape(&self) -> Option<u32> {
+        if !super::host_uses_wave32() {
+            return None;
+        }
+        if super::mesh_fold_held() {
+            return None;
+        }
+        // FAVELA (22/12, s27-malha): programs left with their own group (`LARP_MESH_FOLD_SKIP`).
+        if super::mesh_fold_skip_for(super::by_hash::current_hash()) {
+            return None;
+        }
+        let mesh = self.mesh?;
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return None;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return None;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return None;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return None;
+        }
+        Some(threads / 32)
+    }
+
+    /// FAVELA (22/12, s28-jam; `LARP_MESH_FOLD_JAM`, off by default): two passes of the fold side
+    /// by side in the same thread ([`super::bitcode::jam`]), so that their memory reads are
+    /// waited for together; all four of a program of 128 lanes with `x4` in the switch. Returns
+    /// the passes the fold still has to make: `passes` where the program is not asked for or not
+    /// one that can be written so (it is then what it was).
+    fn jam_mesh_passes(&mut self, passes: u32) -> u32 {
+        #[cfg(test)]
+        super::bitcode::jam::seen(&self.m, passes, self.counts_dynamic);
+        if passes % 2 != 0 || !super::mesh_fold_jam_for(super::by_hash::current_hash()) {
+            return passes;
+        }
+        let mut left = passes;
+        for again in [false, true] {
+            if left % 2 != 0 || (again && !super::mesh_fold_jam_four()) {
+                break;
+            }
+            let done = self.m.jam_mesh_lanes(left * 32, self.counts_dynamic);
+            super::note_mesh_fold_jam(again, &done);
+            if done.is_err() {
+                break;
+            }
+            left /= 2;
+            self.threads = Some([left * 32, 1, 1]);
+            self.drop_unused_flags();
+        }
+        left
+    }
+
+    /// The features declared so far that the code no longer uses, dropped (the validator compares
+    /// the two).
+    fn drop_unused_flags(&mut self) {
+        let used = self.m.usage();
+        for (flag, used) in [
+            (flags::WAVE_OPS, used.wave_ops),
+            (flags::INT64, used.int64),
+            (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+            (flags::RESOURCE_HEAP, used.heap_views),
+            (flags::SAMPLER_HEAP, used.heap_samplers),
+            (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+            (flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION, used.low_precision),
+        ] {
+            if !used {
+                self.flags &= !flag;
+            }
+        }
+    }
+
     /// larpcity/larp #5449 (GPL-3.0-or-later). On waves of 32 (NVIDIA, Intel): a mesh shader of 64, 96 or 128 lanes
     /// whose lanes never meet (no LDS, barriers, quad or wave exchanges but
     /// `waveReadLaneFirst`, no memory writes) runs as one wave of 32 that
@@ -919,31 +1033,23 @@ impl Shader {
     /// wave, not four: on an RTX 4080 at the marina, -0.8 ms a frame on main
     /// (-0.3 ms with other open performance changes applied).
     pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
-        if !super::host_uses_wave32() {
-            return false;
-        }
-        let Some(mesh) = self.mesh else {
+        let Some(passes) = self.mesh_fold_shape() else {
             return false;
         };
-        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
-            return false;
+        let passes = self.jam_mesh_passes(passes);
+        if passes == 1 && !self.counts_dynamic {
+            // (two lanes to a thread: the whole group is one wave already)
+            return true;
         }
-        if self.wave_size.is_some_and(|w| w != 32) {
-            return false;
-        }
-        let Some([threads, 1, 1]) = self.threads else {
-            return false;
-        };
-        if threads <= 32 || threads % 32 != 0 || threads > 128 {
-            return false;
-        }
-        let passes = threads / 32;
-        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+        let lean = self.counts_dynamic && super::mesh_counts_lean();
+        if self.m.fold_mesh_wave32_how(passes, self.t.i32, self.counts_dynamic, lean) {
             self.threads = Some([32, 1, 1]);
             // FAVELA (16/12, fa-vegetacao): the uniform cache, for the programs asked
             // (`LARP_FOLD_CACHE_PROGRAMS`); the shared memory it makes is the group's
-            // (the PSV0 names its bytes).
-            if super::fold_cache_for(super::by_hash::current_hash())
+            // (the PSV0 names its bytes). Not under a prologue of counts
+            // (`LARP_MESH_COUNTS_FOLD`): the cache takes the plain fold's shape.
+            if !self.counts_dynamic
+                && super::fold_cache_for(super::by_hash::current_hash())
                 && let Some((lds, made)) = self.m.cache_fold_uniforms()
             {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -976,24 +1082,35 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
-            let used = self.m.usage();
-            for (flag, used) in [
-                (flags::WAVE_OPS, used.wave_ops),
-                (flags::INT64, used.int64),
-                (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
-                (flags::RESOURCE_HEAP, used.heap_views),
-                (flags::SAMPLER_HEAP, used.heap_samplers),
-                (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
-                (flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION, used.low_precision),
-            ] {
-                if !used {
-                    self.flags &= !flag;
-                }
-            }
+            self.drop_unused_flags();
         }
+        // FAVELA (`LARP_ROAD_GRADIENTS`, off by default): after every pass that moves or merges
+        // a value, so that the gradients stay at the join they are made in.
+        if self.pixel
+            && super::by_hash::current_hash() == super::by_hash::ROAD_MATERIAL
+            && super::by_hash::road_gradients()
+        {
+            self.m.road_normal_gradients();
+        }
+        // FAVELA (`LARP_LDS_JOIN`): the meetings that order nothing left out, once the clean-up
+        // has made the values stored plain.
+        if super::lds_join_for(super::by_hash::current_hash()) && !self.meetings.is_empty() {
+            // (the waves of a group of several may go different ways, and must still pass as many
+            // barriers as each other: `Module::steady_meetings`)
+            let several = self.threads.is_none_or(|t| t.iter().product::<u32>() > 64);
+            let candidates = if several { self.m.steady_meetings(&self.meetings) } else { std::mem::take(&mut self.meetings) };
+            self.m.drop_idle_meetings(&candidates);
+        }
+        super::note_waits(self.m.waits());
         // After the clean-up passes and before the metadata and PSV0, which
         // name the group size the fold may change.
-        self.try_fold_mesh_wave32();
+        let folded = self.try_fold_mesh_wave32();
+        if self.counts_dynamic {
+            // `LARP_MESH_COUNTS_FOLD`: counts that are not constants are for the fold alone
+            // (unfolded, each thread would call with its own); refused, the lowering makes
+            // the program again with the maxima.
+            super::lower::mesh_counts_fold_done(folded);
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1312,6 +1429,7 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        super::listing_capture(&self.m);
         let bitcode = self.m.write_with_16bit(self.flags & flags::NATIVE_16BIT_OPS != 0);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

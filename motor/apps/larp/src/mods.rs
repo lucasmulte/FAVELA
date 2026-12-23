@@ -11,6 +11,11 @@
 //! - FAVELA (17/12): the same, per file, goes to the launcher's result file (`FAVELA_MODS_RESULT`,
 //!   section `codigo`, `larp_hle::modules::mods_result`) for its "last game" badges; with
 //!   `LARP_NO_MODS=1` the section says `desligado`. The log lines did not change.
+//! - FAVELA (22/12), all off by default: `LARP_MODS_DIR` adds one more folder, read first (the
+//!   launcher's own layer, so that nothing goes into the engine's or the game's folders);
+//!   `LARP_MODS_DIR_ONLY=1` reads only that one; [`ORDER_FILE`] in it gives the load order;
+//!   `LARP_MODS_MARK=1` names the file being loaded in the result file, so that a mod that takes
+//!   the engine down while loading is known by name.
 //!
 //! FAVELA: the inherited MFG Unlocker loader (`LARP_MFG_UNLOCKER`, `LARP_MFG_UNLOCKER_DLL`) is
 //! gone from here. Since 13/12 `LARP_MFG_UNLOCKER` is read only by `larp_gpu`'s `extras` module: the
@@ -23,6 +28,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use larp_hle::modules::mods_result::{self, CodeResult};
+
+/// In the `LARP_MODS_DIR` folder: file names, one a line, in the order they load.
+/// The files it does not name come after, by name.
+const ORDER_FILE: &str = "ordem-mods.txt";
+/// A larger order file is not read.
+const ORDER_MOST: u64 = 1 << 20;
 
 /// The log target of the loader's lines: the product filter shows it.
 const LOG: &str = "larp_gpu::host";
@@ -87,6 +98,17 @@ fn file_stem(path: &Path) -> String {
 /// larp after it, as without a host.
 fn load_folders(
     folders: Vec<Vec<PathBuf>>,
+    load: impl FnMut(&Path) -> Result<(), u32>,
+    event: impl FnMut(ModEvent),
+) {
+    load_folders_in_order(folders, &[], load, event);
+}
+
+/// [`load_folders`], the first folder's files in `order` (lowercase file names)
+/// before its other ones.
+fn load_folders_in_order(
+    folders: Vec<Vec<PathBuf>>,
+    order: &[String],
     mut load: impl FnMut(&Path) -> Result<(), u32>,
     mut event: impl FnMut(ModEvent),
 ) {
@@ -105,8 +127,12 @@ fn load_folders(
             }
         }
     };
-    for mut files in folders {
+    for (index, mut files) in folders.into_iter().enumerate() {
         files.sort();
+        if index == 0 && !order.is_empty() {
+            // Stable: the files not in the list keep their name order, after.
+            files.sort_by_key(|p| lower(p).and_then(|n| order.iter().position(|o| *o == n)).unwrap_or(usize::MAX));
+        }
         let host = files
             .iter()
             .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains_key(&n)))
@@ -206,6 +232,33 @@ fn folder_key(dir: &Path) -> Vec<String> {
     dir.components().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase()).collect()
 }
 
+/// The mods folders to read, in order, from the variables' values: `extra` (`LARP_MODS_DIR`)
+/// first, then `usual` unless `only` (`LARP_MODS_DIR_ONLY=1`). The flag says that `extra` is
+/// the first folder. A relative `extra` is refused (`Err`), and with `only` nothing is read
+/// then: the caller asked that the usual folders be left alone.
+fn mod_dirs(extra: Option<PathBuf>, only: bool, usual: Vec<PathBuf>) -> (Vec<PathBuf>, bool, Result<(), PathBuf>) {
+    let extra = extra.filter(|d| !d.as_os_str().is_empty());
+    let (mut dirs, first, told) = match extra {
+        Some(d) if d.is_absolute() => (vec![d], true, Ok(())),
+        Some(d) => (Vec::new(), false, Err(d)),
+        None => (Vec::new(), false, Ok(())),
+    };
+    if !only {
+        dirs.extend(usual);
+    }
+    (dirs, first, told)
+}
+
+/// The lowercase file names of an order file's text: no path, no blank or `#` line.
+fn read_order(text: &str) -> Vec<String> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains(['\\', '/', ':']))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
 /// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
 pub fn load_mods() {
@@ -228,15 +281,34 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
+    let on = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+    let only = on("LARP_MODS_DIR_ONLY");
+    let (dirs, layer, told) = mod_dirs(std::env::var_os("LARP_MODS_DIR").map(PathBuf::from), only, dirs);
+    if let Err(dir) = told {
+        tracing::warn!(target: LOG, path = %dir.display(), "mods: LARP_MODS_DIR refused: not an absolute path");
+    }
+    let mut order = Vec::new();
+    if layer {
+        let file = dirs[0].join(ORDER_FILE);
+        if std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= ORDER_MOST) {
+            order = read_order(&std::fs::read_to_string(&file).unwrap_or_default());
+        }
+        tracing::info!(target: LOG, path = %dirs[0].display(), only, in_order = order.len(), "mods: own mods folder (LARP_MODS_DIR)");
+    }
+    let mark = on("LARP_MODS_MARK");
+
     // The same folder reached twice (the engine installed in `%LOCALAPPDATA%\larp\<dir>`, so its
     // root's `mods` is the user's folder too) is read once, case aside, as Windows names it.
     let mut read: HashSet<Vec<String>> = HashSet::new();
     let folders: Vec<Vec<PathBuf>> = dirs
         .iter()
         .filter(|dir| read.insert(folder_key(dir)))
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        // (A folder that cannot be read keeps its place, empty: the order is the first one's.)
+        .map(|dir| std::fs::read_dir(dir).ok())
         .map(|entries| {
             entries
+                .into_iter()
+                .flatten()
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
@@ -244,7 +316,18 @@ pub fn load_mods() {
         })
         .collect();
 
-    load_folders(folders, load_library, |e| {
+    let order: &[String] = if layer { &order } else { &[] };
+    let load = |path: &Path| {
+        if mark {
+            mods_result::codigo_carregando(path);
+        }
+        load_library(path)
+    };
+    load_folders_in_order(folders, order, load, |e| {
+        // FAVELA: a network mod makes this an online session (`LARP_RAIN_FIX` stays out of one).
+        if let ModEvent::Loaded(path) = &e {
+            larp_hle::rainfix::mod_loaded(&path.file_name().unwrap_or_default().to_string_lossy());
+        }
         registrar(&e);
         report(e)
     });
@@ -294,6 +377,53 @@ mod load_folders_tests {
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn the_order_file_orders_the_first_folder_only() {
+        let layer = folder(r"C:\F\mods-camada", &["a.dll", "b.dll", "ViceHook.dll", "z.asi", "c.dll"]);
+        let other = folder(r"C:\Larp\mods", &["y.dll", "x.dll"]);
+        let order = read_order("\u{feff}vicehook.DLL\r\n# note\r\n\r\nC.dll\r\n..\\evil.dll\r\nx.dll\r\nmissing.dll\r\nb.dll\r\n");
+        assert_eq!(order, ["vicehook.dll", "c.dll", "x.dll", "missing.dll", "b.dll"]);
+        let mut asked = Vec::new();
+        load_folders_in_order(
+            vec![layer, other],
+            &order,
+            |p| {
+                asked.push(p.to_path_buf());
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(
+            asked,
+            paths(&[
+                r"C:\F\mods-camada\ViceHook.dll",
+                r"C:\F\mods-camada\c.dll",
+                r"C:\F\mods-camada\b.dll",
+                r"C:\F\mods-camada\a.dll",
+                r"C:\Larp\mods\x.dll",
+                r"C:\Larp\mods\y.dll",
+            ])
+        );
+    }
+
+    #[test]
+    fn without_the_new_variables_the_folders_are_the_usual_ones() {
+        let usual = paths(&[r"C:\Larp\mods", r"C:\Larp\bin\mods"]);
+        assert_eq!(mod_dirs(None, false, usual.clone()), (usual.clone(), false, Ok(())));
+        assert_eq!(mod_dirs(Some(PathBuf::new()), false, usual.clone()), (usual.clone(), false, Ok(())));
+        let layer = PathBuf::from(r"C:\F\mods-camada");
+        assert_eq!(
+            mod_dirs(Some(layer.clone()), false, usual.clone()),
+            (vec![layer.clone(), usual[0].clone(), usual[1].clone()], true, Ok(()))
+        );
+        assert_eq!(mod_dirs(Some(layer.clone()), true, usual.clone()), (vec![layer], true, Ok(())));
+        // Refused or missing with ONLY: nothing is loaded, never the usual folders.
+        let relative = PathBuf::from("mods-camada");
+        assert_eq!(mod_dirs(Some(relative.clone()), true, usual.clone()), (vec![], false, Err(relative.clone())));
+        assert_eq!(mod_dirs(None, true, usual.clone()), (vec![], false, Ok(())));
+        assert_eq!(mod_dirs(Some(relative.clone()), false, usual.clone()), (usual, false, Err(relative)));
     }
 
     #[test]

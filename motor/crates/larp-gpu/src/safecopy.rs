@@ -478,6 +478,82 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
+/// `LARP_BUILD_READS_DIRECT` (read once, on by default since 0.6.28).
+fn build_reads_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_BUILD_READS_DIRECT").unwrap_or(true);
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "host ray tracing: the structure builds read the title's descriptions in place, the kernel only after a fault \
+                 (LARP_BUILD_READS_DIRECT)"
+            );
+        }
+        on
+    })
+}
+
+/// The structure builds' reads tried in place, and those of them that faulted
+/// (the kernel then read, or refused, the range).
+static BUILD_READS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The structure builds' reads a thread counts before it tells them
+/// (`LARP_TAKEN_GAP`).
+const READS_TOLD: u64 = 1024;
+
+/// How many of the structure builds' reads were tried in place so far.
+pub(crate) fn build_reads() -> u64 {
+    BUILD_READS[0].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// With `LARP_BUILD_READS_DIRECT`, a structure build's read of title memory
+/// ([`copy_known`]: nothing asked first); false without it, or if a page
+/// faulted: the caller then reads through the kernel, as before. The reads are
+/// a few bytes each of memory no note of ours covers (the title's own
+/// allocations), so each was a system call: 3.8-4.2 ms of CPU a frame of the
+/// recording threads, which build one at a time (PM4, 20/12). `dst` is mapped
+/// writable memory of ours of `len` bytes.
+pub(crate) fn build_read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // (Held on or off block by block only while a benchmark alternates it: `crate::alternate`.)
+    crate::alternate::build_reads_direct().unwrap_or_else(build_reads_direct) && build_read_now(src, dst, len)
+}
+
+/// [`build_read`] with the switch on.
+fn build_read_now(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let done = copy_known(src, dst, len);
+    if !done {
+        BUILD_READS[1].fetch_add(1, Relaxed);
+    }
+    // With `LARP_TAKEN_GAP` each thread counts its own and tells them
+    // [`READS_TOLD`] at a time (the total is short of what they still hold).
+    let by = if crate::regions::taken_gap() {
+        thread_local! {
+            static MINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let mine = MINE.get() + 1;
+        if mine < READS_TOLD {
+            MINE.set(mine);
+            return done;
+        }
+        MINE.set(0);
+        mine
+    } else {
+        1
+    };
+    let n = BUILD_READS[0].fetch_add(by, Relaxed) + by;
+    if n >> 20 != (n - by) >> 20 {
+        tracing::info!(
+            target: "larp_gpu::host",
+            reads = n,
+            faulted = BUILD_READS[1].load(Relaxed),
+            "host ray tracing: the structure builds' reads in place so far (LARP_BUILD_READS_DIRECT)"
+        );
+    }
+    done
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
 /// it did not (the source is not known readable, the runtime is changing
 /// the range's mapping, or reads in place are off): the caller then reads
@@ -609,6 +685,43 @@ mod vodka_safecopy_tests {
                     assert_eq!(larp_read_in_place_avx2(dst.as_mut_ptr(), src, len), 1);
                 }
                 assert!(!copy_known(src, dst.as_mut_ptr(), len));
+            }
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// `LARP_BUILD_READS_DIRECT`: what a structure build reads in place is what
+    /// the kernel reads, and where a page is missing both refuse.
+    #[test]
+    fn a_builds_read_in_place_answers_as_the_kernel_does() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: a private reservation of two pages, the first committed.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!base.is_null());
+            assert!(!VirtualAlloc(base.cast(), 4096, MEM_COMMIT, PAGE_READWRITE).is_null());
+            for i in 0..4096 {
+                base.add(i).write((i * 13 + 5) as u8);
+            }
+            // What the builds read: 4, 8, 32, 48 and 80 bytes, and index records.
+            for len in [4usize, 8, 32, 48, 80, 1600] {
+                for at in [0usize, 4, 100, 4096 - len, 4096 - len / 2, 4096] {
+                    let src = base.add(at).cast_const();
+                    let (mut direct, mut kernel) = (vec![0u8; len], vec![0u8; len]);
+                    let d = build_read_now(src, direct.as_mut_ptr(), len);
+                    let k = crate::host::read_title(src, &mut kernel);
+                    assert_eq!(d, k, "len {len} at {at}");
+                    assert_eq!(d, at + len <= 4096, "len {len} at {at}");
+                    if d {
+                        assert_eq!(direct, kernel, "len {len} at {at}");
+                    }
+                    // And as the builds call it, whatever the switch says.
+                    let mut asked = vec![0u8; len];
+                    assert_eq!(crate::host::read_build(src, &mut asked), k);
+                    if k {
+                        assert_eq!(asked, kernel);
+                    }
+                }
             }
             VirtualFree(base.cast(), 0, MEM_RELEASE);
         }

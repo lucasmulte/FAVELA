@@ -10,10 +10,10 @@ use windows_sys::core::GUID;
 use super::DEVICE_CHANGES;
 use super::judge::Meter;
 
-const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
-const IID_IMM_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
+pub(super) const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
+pub(super) const IID_IMM_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
 const IID_IMM_NOTIFICATION_CLIENT: GUID = GUID::from_u128(0x7991eec9_7e89_4d85_8390_6c703cec60c0);
-const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+pub(super) const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 const IID_IAUDIO_SESSION_MANAGER2: GUID = GUID::from_u128(0x77aa99a0_1bd6_484f_8bc7_2c654c9a9b6f);
 const IID_IAUDIO_SESSION_CONTROL2: GUID = GUID::from_u128(0xbfb7ff88_7239_4fc9_8fa2_07c950be9c6d);
 const IID_IAUDIO_METER_INFORMATION: GUID = GUID::from_u128(0xc02216f6_8c67_4b5b_9d00_d008e73e0064);
@@ -26,23 +26,44 @@ const LIST_MS: u64 = 10_000;
 
 type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
 /// A method whose only argument is where to put what it gives.
-type Get<T> = unsafe extern "system" fn(*mut c_void, *mut T) -> i32;
+pub(super) type Get<T> = unsafe extern "system" fn(*mut c_void, *mut T) -> i32;
+
+/// Entry `index` of the table of methods of `object`.
+///
+/// # Safety
+/// `object` is a live COM interface, and `F` the signature of that entry.
+pub(super) unsafe fn method<F: Copy>(object: *mut c_void, index: usize) -> F {
+    // SAFETY: a live interface starts with its table.
+    unsafe { std::mem::transmute_copy(&*(*(object as *const *const usize)).add(index)) }
+}
+
+/// Whether two ids are the same.
+pub(super) fn same(a: &GUID, b: &GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+}
 
 /// A COM interface pointer we own one reference of; never null.
-struct Com(*mut c_void);
+pub(super) struct Com(pub(super) *mut c_void);
 
 impl Com {
     /// # Safety
     /// `F` is the signature of entry `index` of the object's table.
-    unsafe fn method<F: Copy>(&self, index: usize) -> F {
-        // SAFETY: a live interface starts with its table.
-        unsafe { std::mem::transmute_copy(&*(*(self.0 as *const *const usize)).add(index)) }
+    pub(super) unsafe fn method<F: Copy>(&self, index: usize) -> F {
+        // SAFETY: the caller's.
+        unsafe { method(self.0, index) }
     }
 
     /// The interface a call gives through its last argument.
-    fn given(call: impl FnOnce(*mut *mut c_void) -> i32) -> Option<Com> {
+    pub(super) fn given(call: impl FnOnce(*mut *mut c_void) -> i32) -> Option<Com> {
         let mut p = std::ptr::null_mut();
         (call(&mut p) >= 0 && !p.is_null()).then(|| Com(p))
+    }
+
+    /// The pointer, with our reference of it.
+    pub(super) fn into_raw(self) -> *mut c_void {
+        let p = self.0;
+        std::mem::forget(self);
+        p
     }
 
     fn query(&self, iid: &GUID) -> Option<Com> {
@@ -90,7 +111,6 @@ static CLIENT: Client = Client {
 };
 
 unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> i32 {
-    let same = |a: &GUID, b: &GUID| (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4);
     // SAFETY: COM's own arguments.
     unsafe {
         if same(&*iid, &IID_IUNKNOWN) || same(&*iid, &IID_IMM_NOTIFICATION_CLIENT) {
@@ -179,10 +199,18 @@ impl Watch {
         }
     }
 
-    /// Whether the device the title has open (its id's pointer at `at`) is the default;
-    /// `None` when either is not known.
+    /// Whether the device the title has open (its id's pointer at `at`) is the one it should
+    /// have: Windows' default, or the one chosen in its place (`super::route`); `None` when
+    /// either is not known.
     pub fn title_on_default(&self, at: usize) -> Option<bool> {
-        Some(title_id(at)? == self.default_id()?)
+        let title = String::from_utf16_lossy(&title_id(at)?);
+        // SAFETY: Windows' own enumerator, live while `self` is.
+        let chosen = self.devices.as_ref().and_then(|d| unsafe { super::route::wanted_id(d.0) });
+        let wanted = match chosen {
+            Some(id) => id,
+            None => String::from_utf16_lossy(&self.default_id()?),
+        };
+        Some(title.eq_ignore_ascii_case(&wanted))
     }
 
     /// The loudest of this process' sessions on the title's device.

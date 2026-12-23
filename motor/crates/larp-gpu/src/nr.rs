@@ -30,6 +30,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 /// reads this very line for the package's `dlss5_imagem=1`.
 pub const PICTURE_PROVEN: bool = false;
 
+/// Whether it is offered before that, off and called experimental in every
+/// text (the owner's word of 2026-12-22, for when NVIDIA takes it in the
+/// game). It turns `true` only in the commit that brings that run's
+/// `DLSS 5 state: running`. `tools/dlss5-pacote.py` reads this very line for
+/// the package's `dlss5_experimental=1`.
+pub const OFFERED_AS_EXPERIMENT: bool = true;
+
+/// Whether the setting's `on` is taken.
+const OFFERED: bool = PICTURE_PROVEN || OFFERED_AS_EXPERIMENT;
+
 /// The setting's word, as the settings file's apply gives it ([`ask`]): 0
 /// not asked, 1 off, 2 on.
 static ASKED: AtomicU8 = AtomicU8::new(0);
@@ -79,8 +89,8 @@ fn card() -> Card {
 /// The stage the setting's word asks for, under its holds: the finished
 /// frame's (3) or nothing, never the upscaler's output's (2). `card` is
 /// asked only where the rest lets it run.
-fn stage_of_setting(asked: bool, proven: bool, card: impl FnOnce() -> Card) -> u8 {
-    if asked && proven && card() == Card::Rtx50 { 3 } else { 0 }
+fn stage_of_setting(asked: bool, offered: bool, card: impl FnOnce() -> Card) -> u8 {
+    if asked && offered && card() == Card::Rtx50 { 3 } else { 0 }
 }
 
 /// The stage of this run, read once, after the settings file was.
@@ -92,9 +102,9 @@ pub(crate) fn stage() -> u8 {
             tracing::info!(target: "larp_gpu::host", "DLSS 5: stage {stage} asked by LARP_DLSS5 (an experiment's build; its picture is not proven)");
             return stage;
         }
-        let stage = stage_of_setting(setting_asks(), PICTURE_PROVEN, card);
+        let stage = stage_of_setting(setting_asks(), OFFERED, card);
         if setting_asks() && stage == 0 {
-            state_line(if PICTURE_PROVEN { "card" } else { "picture-not-proven" }, None);
+            state_line(if OFFERED { "card" } else { "picture-not-proven" }, None);
         }
         stage
     })
@@ -232,7 +242,9 @@ pub(crate) fn cost(ms: f64) {
 /// What the menu's line is made of.
 struct Stand<'a> {
     card: Card,
-    proven: bool,
+    offered: bool,
+    /// Offered with its picture not proven.
+    experiment: bool,
     model: bool,
     dlss: bool,
     /// The setting now, and whether this run started with it.
@@ -272,7 +284,7 @@ fn line(s: &Stand) -> (&'static str, Option<String>) {
         match s.card {
             Card::NotNvidia => return ("status.dlss5_only_nvidia", None),
             Card::Older => return ("status.dlss5_rtx50", None),
-            Card::Rtx50 if !s.proven => return ("status.dlss5_not_proven", None),
+            Card::Rtx50 if !s.offered => return ("status.dlss5_not_proven", None),
             Card::Rtx50 if !s.model => return ("status.dlss5_no_model", None),
             Card::Rtx50 => {}
         }
@@ -283,6 +295,7 @@ fn line(s: &Stand) -> (&'static str, Option<String>) {
     match (s.started, s.asked) {
         (true, _) => ("status.dlss5_waiting", None),
         (false, true) => ("status.dlss5_next_start", None),
+        (false, false) if s.experiment => ("status.dlss5_experimental", None),
         (false, false) => ("status.dlss5_off", None),
     }
 }
@@ -292,7 +305,8 @@ fn line(s: &Stand) -> (&'static str, Option<String>) {
 pub fn status() -> String {
     let (key, with) = line(&Stand {
         card: card(),
-        proven: PICTURE_PROVEN,
+        offered: OFFERED,
+        experiment: !PICTURE_PROVEN,
         model: crate::nr_final::model_there(),
         dlss: crate::dlss::dlss_asked_for(),
         asked: setting_asks() || variable("LARP_DLSS5").is_some(),
@@ -440,7 +454,8 @@ mod tests {
     fn the_menu_says_the_first_thing_missing() {
         let all = || Stand {
             card: Card::Rtx50,
-            proven: true,
+            offered: true,
+            experiment: false,
             model: true,
             dlss: true,
             asked: true,
@@ -460,17 +475,19 @@ mod tests {
         let idle = || Stand { started: false, ran: false, cost_us: 0, ..all() };
         assert_eq!(key(idle()), "status.dlss5_next_start");
         assert_eq!(key(Stand { asked: false, ..idle() }), "status.dlss5_off");
+        assert_eq!(key(Stand { asked: false, experiment: true, ..idle() }), "status.dlss5_experimental");
+        assert_eq!(key(Stand { asked: false, experiment: true, model: false, ..idle() }), "status.dlss5_no_model");
         assert_eq!(key(Stand { dlss: false, ..idle() }), "status.dlss5_needs_dlss");
         assert_eq!(key(Stand { model: false, dlss: false, ..idle() }), "status.dlss5_no_model");
-        assert_eq!(key(Stand { proven: false, model: false, ..idle() }), "status.dlss5_not_proven");
-        assert_eq!(key(Stand { card: Card::Older, proven: false, ..idle() }), "status.dlss5_rtx50");
-        assert_eq!(key(Stand { card: Card::NotNvidia, proven: false, ..idle() }), "status.dlss5_only_nvidia");
+        assert_eq!(key(Stand { offered: false, experiment: true, model: false, asked: false, ..idle() }), "status.dlss5_not_proven");
+        assert_eq!(key(Stand { card: Card::Older, offered: false, ..idle() }), "status.dlss5_rtx50");
+        assert_eq!(key(Stand { card: Card::NotNvidia, offered: false, ..idle() }), "status.dlss5_only_nvidia");
         let ended = |end: End| line(&Stand { end: Some(&end), ran: false, ..all() });
         assert_eq!(ended(End::Refused(0xBAD0_000B)), ("status.dlss5_refused", Some("0xbad0000b".into())));
         assert_eq!(ended(End::Refused(OUT_OF_DATE)).0, "status.dlss5_driver");
         assert_eq!(ended(End::NoModel).0, "status.dlss5_no_model");
         for key in [
-            "cost", "running", "waiting", "interface", "off_next", "next_start", "off", "needs_dlss", "no_model", "not_proven", "rtx50",
+            "cost", "running", "waiting", "interface", "off_next", "next_start", "off", "experimental", "needs_dlss", "no_model", "not_proven", "rtx50",
             "only_nvidia", "refused", "driver", "not_taken", "unfit",
         ] {
             assert!(larp_core::i18n::lookup(&format!("status.dlss5_{key}")).is_some(), "{key}");

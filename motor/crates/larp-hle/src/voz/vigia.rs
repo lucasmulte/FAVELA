@@ -9,7 +9,7 @@ use larp_gpu::achievements::json::quote;
 
 use super::mesa::{COMECO_MS, Pede};
 use super::pacote::{Audio, sha256};
-use super::{FalaVista, MORTO, chaves};
+use super::{FalaVista, Falante, MORTO, chaves};
 
 /// A line whose end is not seen is let go after this.
 const VIDA_MS: u64 = 120_000;
@@ -28,17 +28,20 @@ pub struct Pedido {
     pub id: String,
     pub rotulo: String,
     pub texto: String,
+    /// Who says it (`super::Falante::personagem`); empty: not known.
+    pub personagem: String,
     pub original_ms: u64,
 }
 
 impl Pedido {
-    /// The line of `falas.jsonl` (`super::lista`); who speaks is not known.
+    /// The line of `falas.jsonl` (`super::lista`).
     pub fn json(&self) -> String {
         format!(
-            r#"{{"id":{},"rotulo":{},"texto":{},"personagem":"","duracao_original_ms":{}}}"#,
+            r#"{{"id":{},"rotulo":{},"texto":{},"personagem":{},"duracao_original_ms":{}}}"#,
             quote(&self.id),
             quote(&self.rotulo),
             quote(&self.texto),
+            quote(&self.personagem),
             self.original_ms
         )
     }
@@ -92,6 +95,7 @@ struct Viva {
     parada: bool,
     tocou: bool,
     rota: u32,
+    falante: Falante,
     campos: [u32; 24],
     texto_antes: Option<u64>,
 }
@@ -150,6 +154,7 @@ impl Vigia {
             parada: false,
             tocou: false,
             rota: f.rota,
+            falante: f.falante,
             campos: f.campos,
             texto_antes: f.texto_antes,
         });
@@ -252,7 +257,7 @@ impl Vigia {
             if let (Some(original_ms), Some(texto)) = (v.duracao(), v.texto.take())
                 && self.pedidas.insert((v.id.clone(), v.rotulo.clone()))
             {
-                pedidos.push(Pedido { id: v.id.clone(), rotulo: v.rotulo.clone(), texto, original_ms });
+                pedidos.push(Pedido { id: v.id.clone(), rotulo: v.rotulo.clone(), texto, personagem: v.falante.personagem(), original_ms });
             }
         }
         let sonda = self.sonda && self.linhas < LINHAS;
@@ -282,11 +287,15 @@ const CHAVES: [&str; 4] = ["nome1", "nome1 minusculo", "nome2", "nome2 minusculo
 
 /// The probe's line: never the text, only its length.
 fn registra(v: &Viva, ms: u64) {
+    let personagem = if v.falante.voz().is_some() { v.falante.personagem() } else { "desconhecido".to_owned() };
     tracing::info!(
         target: "larp_gpu::host",
         id = %v.id,
         rotulo = %v.rotulo,
-        personagem = "desconhecido",
+        personagem = %personagem,
+        entidade = format_args!("{:#x}", v.falante.entidade),
+        vozes = format_args!("{:08x?}", v.falante.vozes),
+        voz_usada = format_args!("{:08x}", v.falante.usada),
         duracao_ms = ?v.duracao(),
         vida_ms = ms.saturating_sub(v.nasceu),
         som_apos_ms = ?v.ouvida.map(|(de, _)| de as i64 - v.nasceu as i64),

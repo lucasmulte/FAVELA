@@ -327,6 +327,33 @@ pub const WEATHERS: [(&str, u32); 15] = [
     ("hurricane", joaat("hurricane")),
 ];
 
+/// The wet kinds of the title's own weather cycle, by the name the benchmark's
+/// routes write after `estacao:` (`"clima": "estacao:shower"`). [`WEATHERS`]
+/// are the base weathers, which rain by themselves; these are the season's,
+/// what the free roam brings (`LARP_RAIN_FIX`, `apps/larp/src/rain.rs`).
+pub const SEASON_WEATHERS: [(&str, u32); 9] = [
+    ("estacao:rain", joaat("rain")),
+    ("estacao:heavyrain", joaat("heavyrain")),
+    ("estacao:shower", joaat("shower")),
+    ("estacao:heavyshower", joaat("heavyshower")),
+    ("estacao:drizzle", joaat("drizzle")),
+    ("estacao:thunderstorm", joaat("thunderstorm")),
+    ("estacao:tropicalstorm", joaat("tropicalstorm")),
+    ("estacao:thunder", joaat("thunder")),
+    ("estacao:thunderlightning", joaat("thunderlightning")),
+];
+
+/// The place of weather `name` as a route writes it: in [`WEATHERS`], or past
+/// them in [`SEASON_WEATHERS`].
+pub fn weather_place(name: &str) -> Option<usize> {
+    WEATHERS.iter().chain(&SEASON_WEATHERS).position(|(n, _)| n.eq_ignore_ascii_case(name))
+}
+
+/// The name of the weather at `place` of [`weather_place`].
+pub fn weather_name(place: usize) -> &'static str {
+    WEATHERS.iter().chain(&SEASON_WEATHERS).nth(place).map_or("?", |w| w.0)
+}
+
 /// The weathers' names in the locales.
 const WEATHER_TEXTS: &[&str] = &[
     "mods.weather.sunny",
@@ -1715,6 +1742,18 @@ mod tests {
         for (name, hash) in WEATHERS {
             assert_eq!(joaat(name), hash);
             assert!(seen.insert(hash), "{name} twice");
+        }
+    }
+
+    #[test]
+    fn the_seasons_weathers_come_after_the_menus() {
+        assert_eq!(weather_place("Rain"), Some(9));
+        assert_eq!(weather_place("estacao:rain"), Some(WEATHERS.len()));
+        assert_eq!(weather_name(WEATHERS.len()), "estacao:rain");
+        assert_eq!(weather_place("estacao:sunny"), None);
+        for (name, hash) in SEASON_WEATHERS {
+            assert_eq!(joaat(name.strip_prefix("estacao:").unwrap()), hash);
+            assert_eq!(weather_name(weather_place(name).unwrap()), name);
         }
     }
 

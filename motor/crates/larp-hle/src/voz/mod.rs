@@ -13,24 +13,48 @@
 //!   English, and is noted for the launcher in that folder ([`lista`]).
 //!   No sound of the game's leaves this process; no key is ever seen here.
 //!
+//! FAVELA (22/12): who speaks. The title's conversation gives each line a
+//! speaker ([`Falante`]): its entity and the hashes of its voice's name, read
+//! from the line in front of its play, and the voice the play settled on,
+//! read from the play's parameters after it. A line is noted with
+//! `voz_<hash>` as its character: the same in every run, one per voice of
+//! the title's, so the launcher gives each its own voice. The name behind
+//! the hash is not known here (a hash is not undone), and the player names
+//! the character in the launcher, by its lines.
+//!
+//! The settings' `voice_language = pt-BR-ia` (the launcher writes it for an
+//! engine that says `voz_ia=1`) turns the voice on as `LARP_VOZ_IA=1` does;
+//! `LARP_VOZ_IA=0` keeps it off whatever the settings say.
+//!
 //! **Not proved in the game** (hence no `voz_ia=1` in `VERSAO.txt`): that
-//! the key of a line's subtitle is the hash of one of its names; which state
-//! of the sound is "playing" (`LARP_VOZ_TOCANDO=<state>`, once the probe has
-//! said it); who speaks (every line is noted with no character, so all of them
-//! get one voice). The settings' `voice_language` is not read yet either: only
-//! the variable turns this on. Until the state is known a voice plays only
-//! while one line alone is alive, since conversations are queued several
-//! lines at once; anything uncertain is left in English.
+//! the key of a line's subtitle is the hash of one of its names (the title's
+//! play hashes the second name into its sound's parameters: read in its
+//! code, not seen in a run); that the sound plays in state 4 (read in the
+//! title's code: 2 prepares, 3 is prepared, 4 plays, 5 stops, 6 is dead;
+//! `LARP_VOZ_TOCANDO=<state>` says another, `0` any living one); that the
+//! speaker's fields are what the code reads them to be. The probe's line has
+//! each of them. Cutscenes do not come through this play at all (the run of
+//! 20/12): their voices are one stream, and stay in English. Anything
+//! uncertain is left in English.
+//!
+//! FAVELA (22/12): beside it, and with no part of it, the subtitle read aloud
+//! ([`leitor`], [`legenda`], [`abaixa`]): the mode for who cannot read while
+//! playing. It has its own setting and needs no file made before.
 //!
 //! The title's threads only copy a few bytes and `try_send` them; the files,
 //! the list and the decisions are on threads of ours. The mixer's step
 //! ([`mesa`]) takes no lock it could wait for.
 
+mod abaixa;
+mod legenda;
+pub mod leitor;
 mod lista;
 mod mesa;
 mod pacote;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_leitor;
 mod vigia;
 
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -48,6 +72,26 @@ use crate::modules::gameinput::haptics::speech_group;
 const SOM_ESTADO: usize = 532;
 const SOM_DONO: usize = 456;
 const MORTO: u32 = 6;
+/// The state in which the sound plays, as the title's code has it (its play
+/// of a prepared sound, title+0xE129C0, writes it; not seen in a run).
+const TOCA: u32 = 4;
+/// The line's conversation line (`line+40`), that one's speaker (`+168`), and
+/// in the speaker its entity (`+88`; the low 17 bits all set: none) and the
+/// hashes of its voice's two names (`+104`, `+108`: the title's caller of the
+/// play, title+0x1AA94C0, takes the second, or the first for a line that
+/// asks for it, as the voice; for six voices that only stand for "the
+/// entity's own" it takes the entity's instead). The voice it took is in the
+/// play's parameters (`params+280`).
+const LINHA_CONVERSA: usize = 40;
+const CONVERSA_FALANTE: usize = 168;
+const FALANTE_ENTIDADE: usize = 88;
+const FALANTE_VOZES: usize = 104;
+const PARAMS_VOZ: usize = 280;
+/// No entity.
+const NENHUMA: u32 = 0x1_ffff;
+/// The settings' key the launcher writes, and its value for this voice.
+pub const CHAVE: &str = "voice_language";
+const VALOR: &str = "pt-BR-ia";
 /// The longest name kept.
 const NOME: usize = 96;
 /// The longest subtitle taken, in bytes.
@@ -65,16 +109,28 @@ struct Ajustes {
 }
 
 impl Ajustes {
-    fn de(var: impl Fn(&str) -> Option<String>) -> Self {
+    /// `var`: the environment; `ajuste`: the settings file's `voice_language`.
+    fn de(var: impl Fn(&str) -> Option<String>, ajuste: Option<&str>) -> Self {
         let um = |k: &str| var(k).is_some_and(|v| v.trim() == "1");
+        // (The variable, either way, wins over the settings.)
+        let ia = match var("LARP_VOZ_IA").as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => ajuste.is_some_and(|v| v.trim().eq_ignore_ascii_case(VALOR)),
+        };
         let db = |k: &str, padrao: f32| {
             let db = var(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|d| d.is_finite()).unwrap_or(padrao);
             10f32.powf(db.clamp(-60.0, 12.0) / 20.0)
         };
         Self {
             sonda: um("LARP_VOZ_SONDA"),
-            ia: um("LARP_VOZ_IA"),
-            tocando: var("LARP_VOZ_TOCANDO").and_then(|v| v.trim().parse().ok()).filter(|&e| e != MORTO),
+            ia,
+            // (None: any living state, as before the state was read in the code.)
+            tocando: match var("LARP_VOZ_TOCANDO").and_then(|v| v.trim().parse::<u32>().ok()) {
+                Some(0) => None,
+                Some(e) if e != MORTO => Some(e),
+                _ => Some(TOCA),
+            },
             fundo: db("LARP_VOZ_FUNDO_DB", -24.0).min(1.0),
             ganho: db("LARP_VOZ_GANHO_DB", 0.0),
             pasta: var("LARP_VOZ_PASTA")
@@ -93,7 +149,7 @@ fn neste_pc(p: &Path) -> bool {
 
 fn ajustes() -> &'static Ajustes {
     static A: OnceLock<Ajustes> = OnceLock::new();
-    A.get_or_init(|| Ajustes::de(|k| std::env::var(k).ok()))
+    A.get_or_init(|| Ajustes::de(|k| std::env::var(k).ok(), crate::settings::own_get(CHAVE).as_deref()))
 }
 
 /// Whether the probe or the voice was asked for: without either no hook is placed.
@@ -102,12 +158,40 @@ pub fn ligada() -> bool {
     a.sonda || a.ia
 }
 
+/// Who says a line, as the title has it: the entity, the hashes of its
+/// voice's two names, and the voice the play took (0: not read).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Falante {
+    pub entidade: u32,
+    pub vozes: [u32; 2],
+    pub usada: u32,
+}
+
+impl Falante {
+    /// The voice that tells this speaker from the others: the one the play
+    /// took, but the speaker's own second name where the play took the first
+    /// (one character is then one voice, whichever of its two a line asks
+    /// for). None: not known.
+    pub fn voz(&self) -> Option<u32> {
+        let [primeira, segunda] = self.vozes;
+        let voz = if self.usada == 0 || (self.usada == primeira && segunda != 0) { segunda } else { self.usada };
+        (voz != 0 && voz != u32::MAX).then_some(voz)
+    }
+
+    /// The character's name in the list: `voz_` and the voice's hash; empty
+    /// when it is not known (the launcher then gives all such lines one voice).
+    pub fn personagem(&self) -> String {
+        self.voz().map(|v| format!("voz_{v:08x}")).unwrap_or_default()
+    }
+}
+
 /// A line as the title's thread saw it, with no allocation.
 #[derive(Clone, Copy)]
 pub struct Nomes {
     linha: usize,
     descricao: usize,
     nomes: [[u8; NOME]; 2],
+    falante: Falante,
 }
 
 struct FalaVista {
@@ -115,6 +199,7 @@ struct FalaVista {
     som: usize,
     dono: usize,
     rota: u32,
+    falante: Falante,
     /// The description from +16 and the line from +56, as numbers.
     campos: [u32; 24],
     ms: u64,
@@ -130,6 +215,12 @@ enum Evento {
 static FILA: OnceLock<SyncSender<Evento>> = OnceLock::new();
 /// Events that found the queue full.
 static PERDIDOS: AtomicU32 = AtomicU32::new(0);
+/// The probe's count: plays of a line the title asked for, those it said
+/// were played, and texts of the title's seen. A run with no line in its log
+/// tells by these whether the title never came this way.
+static CHAMADAS: AtomicU32 = AtomicU32::new(0);
+static TOCADAS: AtomicU32 = AtomicU32::new(0);
+static TEXTOS: AtomicU32 = AtomicU32::new(0);
 
 /// The keys of the texts waited for (0: none), each at its low bits.
 static ESPERADAS: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
@@ -184,7 +275,8 @@ fn chaves(nomes: [&str; 2]) -> [u32; 4] {
 pub fn antes(linha: usize) -> Nomes {
     let descricao = numero(linha + 48).unwrap_or(0);
     let nome = |em: usize| nome_em(if descricao == 0 { 0 } else { numero(descricao + em).unwrap_or(0) });
-    let nomes = Nomes { linha, descricao, nomes: [nome(0), nome(8)] };
+    CHAMADAS.fetch_add(1, Ordering::Relaxed);
+    let nomes = Nomes { linha, descricao, nomes: [nome(0), nome(8)], falante: falante_de(linha) };
     let [a, b] = nomes.nomes.each_ref().map(texto_do_nome);
     for chave in chaves([&a, &b]).into_iter().filter(|&c| c != 0) {
         lugar(&ESPERADAS, chave).store(chave, Ordering::Relaxed);
@@ -192,11 +284,27 @@ pub fn antes(linha: usize) -> Nomes {
     nomes
 }
 
+/// The speaker of `linha`, as the title's play reads it: through the line's
+/// conversation line. Zeros where a pointer is not there.
+fn falante_de(linha: usize) -> Falante {
+    let falante = numero(linha + LINHA_CONVERSA).and_then(|conversa| numero(conversa + CONVERSA_FALANTE)).unwrap_or(0);
+    let mut vozes = [0u8; 8];
+    if falante == 0 || !here(falante + FALANTE_VOZES, &mut vozes) {
+        return Falante::default();
+    }
+    let de = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    Falante { entidade: numero32(falante + FALANTE_ENTIDADE).unwrap_or(NENHUMA), vozes: [de(&vozes[..4]), de(&vozes[4..])], usada: 0 }
+}
+
 /// After the title's play of that line: the sound it made, for the watcher.
-pub fn depois(nomes: Nomes, params: usize, tocou: bool) {
+pub fn depois(mut nomes: Nomes, params: usize, tocou: bool) {
+    if tocou {
+        TOCADAS.fetch_add(1, Ordering::Relaxed);
+    }
     let Some(fila) = FILA.get().filter(|_| tocou) else {
         return;
     };
+    nomes.falante.usada = numero32(params + PARAMS_VOZ).unwrap_or(0);
     let Some(som) = numero(nomes.linha + 24).filter(|&s| s != 0) else {
         return;
     };
@@ -225,6 +333,7 @@ pub fn depois(nomes: Nomes, params: usize, tocou: bool) {
         som,
         dono: numero(som + SOM_DONO).unwrap_or(0),
         rota: numero32(params + 96).unwrap_or(0),
+        falante: nomes.falante,
         campos,
         ms,
         texto_antes,
@@ -250,6 +359,7 @@ pub(crate) unsafe fn texto_visto(chave: u32, achado: *const u8) {
     };
     let a = ajustes();
     if a.sonda {
+        TEXTOS.fetch_add(1, Ordering::Relaxed);
         lugar(&RECENTES, chave).store((u64::from(chave) << 32) | (agora() & 0xffff_ffff), Ordering::Relaxed);
     }
     let espera = lugar(&ESPERADAS, chave);
@@ -268,11 +378,36 @@ pub(crate) unsafe fn texto_visto(chave: u32, achado: *const u8) {
 }
 
 /// The frame of mix group `hash`, in front of the mixer's output step: its
-/// loudness, and our voice over it (`crate::modules::gameinput::haptics`).
+/// loudness, and our voice over it (`crate::modules::gameinput::haptics`);
+/// and turned down while a subtitle is read aloud ([`leitor`]).
 pub(crate) fn bloco(hash: u32, canais: &mut [&mut [f32]]) {
-    if let Some(grupo) = speech_group(hash) {
-        mesa::bloco(grupo, agora(), canais);
+    if leitor::sonda() {
+        leitor::sonda_grupo(hash, canais);
     }
+    if let Some(grupo) = speech_group(hash) {
+        let ms = agora();
+        if ligada() {
+            mesa::bloco(grupo, ms, canais);
+        }
+        if leitor::no_som() {
+            abaixa::bloco(grupo, ms, canais);
+        }
+    }
+}
+
+/// Whether the mixer's frames are wanted, before the hooks are placed: by the
+/// voice by AI, by the reader of subtitles or by their probes.
+pub fn quer_som() -> bool {
+    ligada() || leitor::no_inicio()
+}
+
+/// The reader's hooks, if it was asked for (`apps/larp`).
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+pub unsafe fn instala_leitor(base: usize) {
+    // SAFETY: the caller's.
+    unsafe { legenda::install(base) };
 }
 
 /// The line hook is in: starts the watcher. `imagem` is the title's hash,
@@ -291,7 +426,7 @@ pub fn comeca(imagem: &str) {
                 voz_ia = a.ia,
                 estado_tocando = ?a.tocando,
                 pasta = a.pasta.is_some(),
-                "voz: gancho das falas posto (LARP_VOZ_SONDA, LARP_VOZ_IA)"
+                "voz: gancho das falas posto (LARP_VOZ_SONDA, LARP_VOZ_IA ou voice_language = pt-BR-ia)"
             );
         }
         Err(e) => tracing::warn!(target: "larp_gpu::host", "voz: a thread nao abriu ({e}): falas em ingles"),
@@ -311,6 +446,7 @@ fn trabalha(recebe: &Receiver<Evento>, motor: String) {
     let mut pacote = pasta.map(|p| pacote::Pacote::novo(p.to_owned(), motor.clone()));
     let mut vigia = vigia::Vigia::novo(a.tocando, a.sonda);
     let (mut conferido, mut perdidos) = (None::<u64>, 0);
+    let (mut contado, mut contas) = (agora(), [0u32; 3]);
     if a.ia && !texto_em_portugues() {
         tracing::warn!(target: "larp_gpu::host", "voz por IA: os textos do jogo nao estao em pt-BR: nenhuma fala sera pedida");
     }
@@ -343,6 +479,17 @@ fn trabalha(recebe: &Receiver<Evento>, motor: String) {
         let pedidos = vigia.tique(agora(), mesa::alto_em(), &le, &mesa::Real);
         if let Some(l) = lista.as_ref().filter(|_| !pedidos.is_empty() && texto_em_portugues()) {
             pedidos.into_iter().for_each(|p| l.pede(p));
+        }
+        // (Every 10 s in which the title came this way at all.)
+        let ms = agora();
+        if a.sonda && ms.saturating_sub(contado) >= 10_000 {
+            contado = ms;
+            let agora_sao = [&CHAMADAS, &TOCADAS, &TEXTOS].map(|c| c.load(Ordering::Relaxed));
+            if agora_sao != contas {
+                contas = agora_sao;
+                let [chamadas, tocadas, textos] = contas;
+                tracing::info!(target: "larp_gpu::host", chamadas, tocadas, textos, "voz sonda: contagem (falas pedidas ao jogo, tocadas, textos vistos)");
+            }
         }
         let n = PERDIDOS.load(Ordering::Relaxed);
         if n != perdidos {

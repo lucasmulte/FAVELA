@@ -126,6 +126,83 @@ fn the_switches_are_among_the_cache_keys() {
     assert_eq!(lower::with_lote_switches(0, lower::lote_switches), 0);
 }
 
+/// `LARP_MESH_COUNTS_FOLD` (FAVELA 17/12, kel-dobra) over the mesh containers of the folder
+/// `LARP_TEST_MESH`, as on a host of 32-lane waves that is not AMD: each one translated with
+/// the switch off (twice: the same bytes) and on. With the switch on a program either comes
+/// out folded with its own counts or is made again with the maxima, and then its bytes are
+/// those of the switch off. Every translation is validated where `dxil.dll` is. Says, per
+/// program, which of the two it was. `LARP_TEST_MESH_LEAN=1`: the switch at `lean`.
+#[test]
+#[ignore = "reads the title's mesh shaders from LARP_TEST_MESH"]
+fn mesh_counts_fold_of_a_folder() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = std::env::var("LARP_TEST_MESH").expect("LARP_TEST_MESH: a folder of mesh containers");
+    crate::emit::set_host_max_wave(32);
+    crate::emit::set_host_amd(false);
+    let lean = std::env::var("LARP_TEST_MESH_LEAN").is_ok_and(|v| v == "1");
+    let mut files: Vec<_> = std::fs::read_dir(dir).expect("the folder").flatten().map(|e| e.path()).collect();
+    files.sort();
+    let mut validator =
+        crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()).ok();
+    let translated = |bytes: &[u8], on: bool| {
+        lower::TEST_MESH_COUNTS_FOLD.set(Some(on));
+        lower::TEST_MESH_COUNTS_LEAN.set(Some(on && lean));
+        let made = crate::emit::translate(bytes);
+        lower::TEST_MESH_COUNTS_LEAN.set(None);
+        lower::TEST_MESH_COUNTS_FOLD.set(None);
+        made
+    };
+    let (mut programs, mut folded, mut back, mut invalid) = (0u32, 0u32, 0u32, 0u32);
+    for path in files {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(off) = translated(&bytes, false) else { continue };
+        if off.stage != crate::native::HwStage::Ms {
+            continue;
+        }
+        programs += 1;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let again = translated(&bytes, false).expect("translated once already");
+        assert_eq!(off.dxil, again.dxil, "{name}: two translations with the switch off differ");
+        let (folded_before, back_before) = (lower::MESH_COUNTS_FOLDED.load(Relaxed), lower::MESH_COUNTS_FOLD_BACK.load(Relaxed));
+        let reads = || (crate::emit::bitcode::FOLD_LEAN_READS.load(Relaxed), crate::emit::bitcode::FOLD_LEAN_ONCE.load(Relaxed));
+        let reads_before = reads();
+        let on = translated(&bytes, true).unwrap_or_else(|e| panic!("{name}: not translated with the switch on: {e}"));
+        let went_back = lower::MESH_COUNTS_FOLD_BACK.load(Relaxed) != back_before;
+        let took = !went_back && lower::MESH_COUNTS_FOLDED.load(Relaxed) != folded_before;
+        if took {
+            folded += 1;
+            assert_ne!(on.dxil, off.dxil, "{name}: folded with its own counts, and the bytes of the maxima");
+        } else {
+            back += u32::from(went_back);
+            assert_eq!(on.dxil, off.dxil, "{name}: not folded with its own counts, and not the bytes of the switch off");
+        }
+        let mut valid = String::new();
+        if let Some(v) = validator.as_mut() {
+            for (what, shader) in [("off", &off), ("on", &on)] {
+                match v.validate(&mut shader.dxil.clone()) {
+                    Ok(_) => valid.push_str(&format!(", {what} valid")),
+                    Err(e) => {
+                        invalid += 1;
+                        valid.push_str(&format!(", {what} NOT VALID: {e}"));
+                    }
+                }
+            }
+        }
+        let said = if took {
+            "folded with its own counts"
+        } else if went_back {
+            "made again with the maxima"
+        } else {
+            "not planned (the maxima)"
+        };
+        let (all, once) = (reads().0 - reads_before.0, reads().1 - reads_before.1);
+        println!("{name}: {said}; {} bytes off, {} on; {once} of {all} reads once{valid}", off.dxil.len(), on.dxil.len());
+    }
+    println!("{programs} mesh programs: {folded} folded with their own counts, {back} made again with the maxima, {invalid} not valid");
+    assert!(programs > 0, "no mesh program in the folder");
+    assert_eq!(invalid, 0, "translations the validator refuses");
+}
+
 #[cfg(windows)]
 mod warp {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -134,7 +211,7 @@ mod warp {
 
     use super::super::buffer_tests::gpu::{buffer, device, run, transition};
     use super::super::host::Host;
-    use super::super::{HostShader, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, lower, validator};
+    use super::super::{HostShader, SLOT_LIST_BLOCK, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, lower, validator};
     use super::lote;
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{io, ir, resource, structure};
@@ -240,6 +317,7 @@ mod warp {
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
                 promoted_cbvs: l.promoted_cbvs,
+                list_block: l.list_block,
             };
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
@@ -338,7 +416,47 @@ mod warp {
         256 + shift
     }
 
-    /// Runs `shader` (of [`raw_read_code`]) for each case `(shift, offset)`: the table's
+    /// [`translate`] with the table entries' list words read as root constants
+    /// (`LARP_LIST_WORD_ROOT`) or not, `words`, for this thread only.
+    fn translate_list_words(code: &[u32], mask: u8, words: bool) -> HostShader {
+        lower::TEST_LIST_WORD_ROOT.set(Some(words));
+        let shader = std::panic::catch_unwind(|| translate(code, true, mask));
+        lower::TEST_LIST_WORD_ROOT.set(None);
+        shader.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// [`raw_read_code`], and one more raw SRV whose table place the program computes: the
+    /// entry 1 plus the bytes in s1 (32: entry 2), as they are or, `lane`, taken back from
+    /// the first lane of a vector register; the sum of the two dwords read is stored.
+    fn computed_place_code(lane: bool) -> Vec<u32> {
+        let mut w = vec![s_mov(5, 0x80)];
+        w.extend(load_x4(8, 4, 0));
+        w.extend(load_x4(12, 4, 32));
+        w.push(vop1(0x01, 1, 0)); // v_mov_b32 v1, s0
+        let place = if lane {
+            w.push(vop1(0x01, 3, 1)); // v_mov_b32 v3, s1
+            w.push(vop1(0x02, 2, v(3))); // v_readfirstlane_b32 s2, v3
+            2
+        } else {
+            1
+        };
+        // s_load_dwordx4 s[16:19], s[4:5], 32 + s<place>
+        w.extend([0xF408_0000 | 16 << 6 | 4 >> 1, place << 25 | 32]);
+        w.push(WAIT);
+        w.extend(mubuf(0x0C, 0, 1, 12, true)); // buffer_load_dword v0, v1, s[12:15] offen
+        w.extend(mubuf(0x0C, 2, 1, 16, true)); // buffer_load_dword v2, v1, s[16:19] offen
+        w.push(WAIT);
+        w.push(vop2(0x25, 0, v(2), 0)); // v_add_nc_u32 v0, v2, v0
+        w.extend(mubuf(0x1C, 0, 0, 8, false)); // buffer_store_dword v0, s[8:11]
+        w.push(END);
+        w
+    }
+
+    /// Where the cases' lists begin in their buffer: the fourth lies across its 64 KiB, its
+    /// entry 0 below and entry 1 past them.
+    const LISTS_AT: u32 = (1 << 16) - 4 - 3 * 64;
+
+    /// Runs `shader` (of [`raw_read_code`] or [`computed_place_code`]) for each case `(shift, offset)`: the table's
     /// list names, at entry 1, heap slot `1 + shift / 4`, a raw SRV of the source that
     /// begins `shift` bytes before the console's view; with `packed`, that word carries
     /// the shift in bits 29-30 and `shifts` is the host's table of shifts by slot (both runs: `shifts[slot]`).
@@ -371,9 +489,29 @@ mod warp {
             let mut list_words = vec![0u32; 16 * cases.len()];
             for (c, &(shift, _)) in cases.iter().enumerate() {
                 let slot = 1 + shift / 4;
+                // (entry 2, which only a computed place reaches: the view without a shift)
+                list_words[16 * c + 2] = 1;
                 list_words[16 * c + 1] = if packed { slot | (shift / 4) << super::super::SHIFT_IN_WORD_AT } else { slot };
             }
-            let lists = upload(&list_words, (64 * cases.len() as u64).max(256));
+            let mut placed = vec![0u32; LISTS_AT as usize / 4];
+            placed.extend(&list_words);
+            let lists = upload(&placed, (4 * placed.len() as u64).next_multiple_of(256));
+            // A block of list words per case, on 256 bytes (`LARP_LIST_BLOCK`), as
+            // `larp-gpu`'s `State::list_block` writes it.
+            let block_step = (shader.list_block.len() * 4).next_multiple_of(256).max(256);
+            let mut blocks = vec![0u32; block_step / 4 * cases.len()];
+            for c in 0..cases.len() {
+                for (k, &(slot, entry)) in shader.list_block.iter().enumerate() {
+                    assert_eq!(slot, 1);
+                    blocks[block_step / 4 * c + k] = list_words[16 * c + entry as usize];
+                }
+            }
+            let blocks = upload(&blocks, (block_step * cases.len()) as u64);
+            let block_param = shader.list_block.first().map(|_| {
+                assert!(shader.root_cbvs.contains(&SLOT_LIST_BLOCK));
+                1 + shader.root_cbvs.iter().filter(|&&r| r < SLOT_LIST_BLOCK).count() as u32
+                    + shader.root_srvs.iter().chain(&shader.root_uavs).filter(|&&r| r < SLOT_LIST_BLOCK).count() as u32
+            });
             let shift_table = upload(&shifts, 1 << 16);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -445,9 +583,10 @@ mod warp {
                 let mut ud = vec![0u32; dwords];
                 for u in &shader.user_data {
                     ud[u.index as usize] = match (u.root, u.slot) {
-                        (RootType::Constants, 0) => [offset, 0, 0, 0][u.dword as usize],
+                        // (s1: the bytes a computed place adds, `computed_place_code`)
+                        (RootType::Constants, 0) => [offset, 32, 0, 0][u.dword as usize],
                         // The list's byte offset times 8.
-                        (RootType::Table, 1) => 64 * i as u32 * 8,
+                        (RootType::Table, 1) => (LISTS_AT + 64 * i as u32) * 8,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                         // (a list word read as a root constant, `LARP_LIST_WORD_ROOT` on by default:
                         // the word this case's list holds at entry `dword / 8`, as the host's bind
@@ -459,6 +598,9 @@ mod warp {
                     };
                 }
                 list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                if let Some(param) = block_param {
+                    list.SetComputeRootConstantBufferView(param, blocks.GetGPUVirtualAddress() + (block_step * i) as u64);
+                }
                 list.Dispatch(1, 1, 1);
                 list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
@@ -519,5 +661,116 @@ mod warp {
             assert_eq!(c[i], a[i], "on, host table of shifts wrong: shift {shift} offset {offset:#x}");
         }
         eprintln!("LARP_INLINE_SHIFTS: {} cases equal on WARP (shifts 0, 4, 8, 12; t253 not read)", cases.len());
+    }
+
+    /// `LARP_LIST_WORD_ROOT` with `LARP_INLINE_SHIFTS`: the raw view's word read as a root
+    /// constant, given by the host as the list holds it (the shift in bits 29-30), reads
+    /// the same bytes as both switches off, as the list word alone, and as the shifts
+    /// alone; with the host's table of shifts wrong, too (t253 not read).
+    #[test]
+    fn list_words_as_root_constants_carry_inline_shifts_on_warp() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = warp();
+        let code = raw_read_code();
+        let off = translate_list_words(&code, 0, false);
+        let words = translate_list_words(&code, 0, true);
+        let both = translate_list_words(&code, lote::INLINE_SHIFTS, true);
+        let is_word = |u: &&crate::emit::UserData| u.root == RootType::Other(crate::emit::USER_LIST_WORD);
+        for (name, s) in [("list words", &words), ("both", &both)] {
+            assert!(s.user_data.iter().filter(is_word).any(|u| u.dword == 8), "{name}: entry 1 not a root constant: {:?}", s.user_data);
+        }
+        assert!(off.user_data.iter().filter(is_word).next().is_none());
+        assert!(words.root_srvs.contains(&SLOT_SHIFTS), "{:?}", words.root_srvs);
+        assert!(!both.root_srvs.contains(&SLOT_SHIFTS), "both: the table of shifts still read: {:?}", both.root_srvs);
+        let mut cases = Vec::new();
+        for shift in [0, 4, 8, 12] {
+            for offset in [0, 4, 8, 12, 16, 60, 252, 400, 0xFFFF_FFFC, 0xFFFF_FFF4, 0xFFFF_FFF0] {
+                cases.push((shift, offset));
+            }
+        }
+        let good = [0, 0, 4, 8, 12];
+        let wrong = [0, 12, 8, 4, 0];
+        let a = run_raw(&host, &off, &cases, false, good);
+        let b = run_raw(&host, &words, &cases, false, good);
+        let c = run_raw(&host, &both, &cases, true, good);
+        let d = run_raw(&host, &both, &cases, true, wrong);
+        for (i, &(shift, offset)) in cases.iter().enumerate() {
+            assert_eq!(b[i], a[i], "list words: shift {shift} offset {offset:#x}");
+            assert_eq!(c[i], a[i], "both: shift {shift} offset {offset:#x}");
+            assert_eq!(d[i], a[i], "both, host table of shifts wrong: shift {shift} offset {offset:#x}");
+        }
+        // The word given without its shift (the host before this change) reads other bytes.
+        let unpacked = run_raw(&host, &both, &cases, false, good);
+        assert!(cases.iter().zip(&unpacked).zip(&a).any(|((&(s, _), u), a)| s != 0 && u != a), "the shift did not matter");
+        eprintln!("LARP_LIST_WORD_ROOT + LARP_INLINE_SHIFTS: {} cases equal on WARP (shifts 0, 4, 8, 12)", cases.len());
+    }
+
+    /// `LARP_LIST_BLOCK`: the views' words read from the block of constants give the same
+    /// bytes as the lists do, alone and with the shifts in the words, wherever the lists lie
+    /// (one across the 64 KiB a constant view may show: the block is its own copy, on its
+    /// own 256 bytes); neither the lists nor the table of shifts are read.
+    #[test]
+    fn a_block_of_list_words_reads_the_same_bytes_on_warp() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = warp();
+        let code = raw_read_code();
+        let off = translate_list_words(&code, 0, false);
+        let block = translate_list_words(&code, lote::LIST_BLOCK, false);
+        let both = translate_list_words(&code, lote::LIST_BLOCK | lote::INLINE_SHIFTS, false);
+        assert!(off.list_block.is_empty() && !off.root_cbvs.contains(&SLOT_LIST_BLOCK));
+        for (name, s) in [("block", &block), ("both", &both)] {
+            let mut entries = s.list_block.clone();
+            entries.sort_unstable();
+            assert_eq!(entries, [(1, 0), (1, 1)], "{name}");
+            assert!(!s.root_srvs.contains(&SLOT_TABLES), "{name}: the lists still read: {:?}", s.root_srvs);
+        }
+        assert!(!both.root_srvs.contains(&SLOT_SHIFTS), "{:?}", both.root_srvs);
+        let mut cases = Vec::new();
+        for shift in [0, 4, 8, 12] {
+            for offset in [0, 4, 8, 12, 16, 60, 252, 400, 0xFFFF_FFFC, 0xFFFF_FFF4, 0xFFFF_FFF0] {
+                cases.push((shift, offset));
+            }
+        }
+        // (the case whose list lies across 64 KiB is one of them)
+        assert!((0..cases.len() as u32).any(|i| LISTS_AT + 64 * i < 1 << 16 && LISTS_AT + 64 * i + 4 >= 1 << 16));
+        let good = [0, 0, 4, 8, 12];
+        let a = run_raw(&host, &off, &cases, false, good);
+        let b = run_raw(&host, &block, &cases, false, good);
+        let c = run_raw(&host, &both, &cases, true, good);
+        for (i, &(shift, offset)) in cases.iter().enumerate() {
+            if offset < 256 {
+                assert_eq!(a[i], 0xA000_0000 + (view_start(shift) + offset) / 4, "off: shift {shift} offset {offset:#x}");
+            }
+            assert_eq!(b[i], a[i], "block: shift {shift} offset {offset:#x}");
+            assert_eq!(c[i], a[i], "both: shift {shift} offset {offset:#x}");
+        }
+        eprintln!("LARP_LIST_BLOCK: {} cases equal on WARP, alone and with LARP_INLINE_SHIFTS", cases.len());
+    }
+
+    /// A table place the program computes, from a root constant or from a lane, is no word
+    /// of the block: it is read from the lists as before, beside the fixed ones, and finds
+    /// the same view.
+    #[test]
+    fn a_computed_table_place_still_reads_the_lists_on_warp() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = warp();
+        let cases: Vec<(u32, u32)> = [0, 4, 8, 12].into_iter().flat_map(|s| [0, 4, 60, 252].map(|o| (s, o))).collect();
+        let good = [0, 0, 4, 8, 12];
+        for lane in [false, true] {
+            let code = computed_place_code(lane);
+            let off = translate_list_words(&code, 0, false);
+            let on = translate_list_words(&code, lote::LIST_BLOCK | lote::INLINE_SHIFTS, false);
+            let mut entries = on.list_block.clone();
+            entries.sort_unstable();
+            assert_eq!(entries, [(1, 0), (1, 1)], "lane {lane}: a computed place in the block, or a fixed one out of it");
+            assert!(on.root_srvs.contains(&SLOT_TABLES), "lane {lane}: {:?}", on.root_srvs);
+            let a = run_raw(&host, &off, &cases, false, good);
+            let b = run_raw(&host, &on, &cases, true, good);
+            for (i, &(shift, offset)) in cases.iter().enumerate() {
+                let read = |shift| 0xA000_0000u32 + (view_start(shift) + offset) / 4;
+                assert_eq!(a[i], read(shift).wrapping_add(read(0)), "lane {lane} off: shift {shift} offset {offset:#x}");
+                assert_eq!(b[i], a[i], "lane {lane} on: shift {shift} offset {offset:#x}");
+            }
+        }
     }
 }

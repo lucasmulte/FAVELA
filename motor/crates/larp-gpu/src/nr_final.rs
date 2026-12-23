@@ -41,6 +41,16 @@
 //! the shoulder compresses, so a small change there is a large one in nits.
 //! `LARP_DLSS5_ALTAS_LUZES` gives the original back above a range of nits
 //! (the experiment's; off).
+//!
+//! **The anchor** ([`Asked::anchor`]). What our pictures of 2026-12-20 came
+//! back with was a tone curve over the whole frame: the highlights pressed
+//! down (up to -40 % of their light), the shadows lifted, the colour cooler.
+//! That is not what the model is asked for. So the MEAN change it makes at
+//! each brightness of the picture, by channel, over the whole frame
+//! ([`BINS`] of them, gathered from one pixel in [`STRIDE`] squared and
+//! followed over the frames), is taken out of its answer, by the anchor's
+//! strength; what differs from place to place (light, texture, skin) stays.
+//! A model that changes nothing has a mean of nothing: the same bits still.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -125,6 +135,37 @@ fn version_refused(version: Option<&str>) -> Option<String> {
     }
 }
 
+/// A reason without the folder it names: that folder is another program's of
+/// the player's, and the log may go in a report.
+fn without_folder(why: &str, folder: &Path) -> String {
+    let shown = folder.display().to_string();
+    let shown = shown.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    if shown.is_empty() {
+        return why.to_owned();
+    }
+    // (No matter the case: NGX and Windows write a path in their own. ASCII
+    // only, so that the places are the same in both texts.)
+    let (low, mut out, mut from) = (why.to_ascii_lowercase(), String::new(), 0);
+    while let Some(at) = low[from..].find(&shown) {
+        out.push_str(&why[from..from + at]);
+        out.push_str("<its folder>");
+        from += at + shown.len();
+    }
+    out + &why[from..]
+}
+
+/// The model's folder once taken; the texts that others write (NGX's loaded
+/// files, Streamline's own lines) go to the log without it.
+static TAKEN: OnceLock<PathBuf> = OnceLock::new();
+
+/// `text` without the player's folder, for the log.
+pub(crate) fn for_the_log(text: &str) -> std::borrow::Cow<'_, str> {
+    match TAKEN.get() {
+        Some(folder) => without_folder(text, folder).into(),
+        None => text.into(),
+    }
+}
+
 /// The folder of the model, to give NGX beside the others it searches, an
 /// ordinary entry of its path list (ours, `crate::dlss`, and Streamline's,
 /// `crate::slfg`). Looked for and checked once; read in place, never
@@ -142,15 +183,17 @@ pub(crate) fn folder() -> Option<&'static Path> {
             };
             let version = crate::framewarp::version(&folder.join(MODEL));
             let checked = crate::framewarp::nvidia_folder(&folder, MODEL).err().or_else(|| version_refused(version.as_deref()));
-            if let Some(why) = checked {
+            if let Some(why) = checked.map(|why| without_folder(&why, &folder)) {
                 crate::nr::end(crate::nr::End::NotTaken(why));
                 return None;
             }
             let version = version.unwrap_or_default();
             crate::nr::model_taken(&version);
+            let _ = TAKEN.set(folder.clone());
+            // (Not which folder: it is another program's of the player's, and
+            // the log may go in a report.)
             tracing::info!(
                 target: "larp_gpu::host",
-                folder = %folder.display(),
                 "DLSS 5: {MODEL} {version} found with NVIDIA's valid signature; its folder is given to NGX's search (read in place)"
             );
             Some(folder)
@@ -218,6 +261,14 @@ impl Curve {
 struct Asked {
     encoding: Encoding,
     curve: Curve,
+    /// How much of the model's mean change at each brightness is taken out
+    /// (module comment, "The anchor"): 0 none, 1 all of it.
+    anchor: f32,
+}
+
+/// `LARP_DLSS5_ANCORA`: a strength from 0 to 1; any other word is none.
+fn anchored(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|a| (0.0..=1.0).contains(a)).unwrap_or(0.0)
 }
 
 fn asked() -> &'static Asked {
@@ -235,8 +286,12 @@ fn asked() -> &'static Asked {
             var("LARP_DLSS5_JOELHO").as_deref(),
         );
         curve.spare = spared(var("LARP_DLSS5_ALTAS_LUZES").as_deref());
-        tracing::info!(target: "larp_gpu::host", "DLSS 5: the model reads the picture as {} with {curve:?}", encoding.name());
-        Asked { encoding, curve }
+        let anchor = anchored(var("LARP_DLSS5_ANCORA").as_deref());
+        tracing::info!(
+            target: "larp_gpu::host",
+            "DLSS 5: the model reads the picture as {} with {curve:?}, anchor {anchor}", encoding.name()
+        );
+        Asked { encoding, curve, anchor }
     })
 }
 
@@ -393,12 +448,38 @@ pub(crate) fn dispatched(
 // ---- the colour passes ----------------------------------------------------
 
 /// The root constants of both passes.
-const WORDS: u32 = 10;
+const WORDS: u32 = 12;
 
-/// The shader of both passes: `back` 0 makes the proxy, 1 carries the
-/// model's change onto the picture (module comment, "Colour").
+/// The brightnesses the anchor's mean is kept at, and the pixels apart, each
+/// way, it is gathered from (480x270 of them at 4K). The shader's own.
+const BINS: u32 = 64;
+const STRIDE: u32 = 8;
+/// The anchor's buffer: for each brightness, four integers summed over the
+/// frame (its weight and the change of the three channels, times 4096), and
+/// after them four floats, the mean followed over the frames.
+const ANCHOR_BYTES: u64 = BINS as u64 * 32;
+
+/// What a dispatch of the shader does (`back`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The picture's proxy, for the model.
+    Proxy = 0,
+    /// The model's change carried onto the picture (module comment, "Colour").
+    Back = 1,
+    /// The anchor's sums, emptied.
+    Empty = 2,
+    /// The anchor's sums, over the frame.
+    Gather = 3,
+    /// The anchor's mean, followed from the sums.
+    Follow = 4,
+}
+
+/// The shader of every pass ([`Step`]).
 const SHADER: &str = r#"
-cbuffer c : register(b0) { uint2 size; uint hdr; uint encoding; float white; float peak; float knee; uint back; float2 spare; };
+#define BINS 64
+#define STRIDE 8
+cbuffer c : register(b0) { uint2 size; uint hdr; uint encoding; float white; float peak; float knee; uint back; float2 spare; float anchor; uint fresh; };
+RWByteAddressBuffer mean : register(u1);
 Texture2D<float4> picture : register(t0);
 Texture2D<float4> proxy : register(t1);
 Texture2D<float4> model : register(t2);
@@ -456,17 +537,74 @@ float3 carried(float3 v, float3 p, float3 m) {
     return nits_to_pq(clamp(changed, 0.0, max(nits, peak)));
 }
 
+// The model's answer at a pixel, or the proxy where it is none (not a number
+// or infinite: the picture keeps its own).
+float3 answer(int3 p, float3 from) {
+    float3 m = model.Load(p).rgb;
+    if (any((asuint(m) & 0x7f800000u) == 0x7f800000u)) return from;
+    return all(m == from) ? from : saturate(m);
+}
+// Where a colour of the proxy stands among the anchor's brightnesses.
+float brightness(float3 p) { return saturate(dot(p, float3(0.2126, 0.7152, 0.0722))) * (BINS - 1); }
+
+void gather(uint2 cell) {
+    uint2 xy = cell * STRIDE + STRIDE / 2;
+    if (any(xy >= size)) return;
+    int3 p = int3(xy, 0);
+    float3 from = proxy.Load(p).rgb;
+    float3 change = answer(p, from) - from;
+    float b = brightness(from);
+    uint low = min((uint)b, BINS - 2);
+    for (uint i = 0; i < 2; i++) {
+        float w = i == 0 ? 1.0 - (b - low) : b - low;
+        int4 sums = int4(round(float4(1.0, change) * w * 4096.0));
+        uint to = (low + i) * 16;
+        mean.InterlockedAdd(to, sums.x);
+        mean.InterlockedAdd(to + 4, sums.y);
+        mean.InterlockedAdd(to + 8, sums.z);
+        mean.InterlockedAdd(to + 12, sums.w);
+    }
+}
+// The sums of a brightness and of its neighbours, the nearer the more: a
+// smooth curve, and an answer where few pixels stand.
+void follow(uint bin) {
+    float4 sum = 0.0;
+    for (int d = -6; d <= 6; d++) {
+        int b = (int)bin + d;
+        if (b < 0 || b >= BINS) continue;
+        sum += float4(asint(mean.Load4(b * 16))) / 4096.0 * exp(-d * d / 8.0);
+    }
+    float3 now = sum.yzw / max(sum.x, 1e-3);
+    float3 was = asfloat(mean.Load3(BINS * 16 + bin * 16));
+    // (Few pixels: little said of this brightness, and it moves slowly.)
+    float sure = sum.x / (sum.x + 1.0);
+    mean.Store3(BINS * 16 + bin * 16, asuint(fresh ? now * sure : lerp(was, now, 0.1 * sure)));
+}
+float3 anchored(float3 from) {
+    float b = brightness(from);
+    uint low = min((uint)b, BINS - 2);
+    float3 a = asfloat(mean.Load3(BINS * 16 + low * 16));
+    float3 z = asfloat(mean.Load3(BINS * 16 + low * 16 + 16));
+    return anchor * lerp(a, z, b - low);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
+    if (back == 2) { mean.Store4((at.y * 8 + at.x) * 16, uint4(0, 0, 0, 0)); return; }
+    if (back == 3) { gather(at.xy); return; }
+    if (back == 4) { follow(at.y * 8 + at.x); return; }
     if (any(at.xy >= size)) return;
     int3 p = int3(at.xy, 0);
     float4 v = picture.Load(p);
     if (back == 0) { result[at.xy] = float4(to_proxy(v.rgb), 1.0); return; }
     float3 from = proxy.Load(p).rgb;
-    float3 m = model.Load(p).rgb;
-    // (Not a number or infinite: the picture keeps its own.)
-    if (any((asuint(m) & 0x7f800000u) == 0x7f800000u)) m = from;
-    else m = all(m == from) ? from : saturate(m);
+    float3 m = answer(p, from);
+    // (A pixel the model leaves alone in a frame it changes is anchored too:
+    // without it the mean would show there as a change of its own.)
+    if (anchor > 0.0) {
+        float3 less = anchored(from);
+        if (any(less != 0.0)) m = saturate(m - less);
+    }
     result[at.xy] = float4(carried(v.rgb, from, m), v.a);
 }
 "#;
@@ -487,6 +625,9 @@ struct Pass {
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
     stamps: ID3D12QueryHeap,
+    /// The anchor's sums and means ([`ANCHOR_BYTES`]), always an unordered
+    /// access buffer.
+    mean: ID3D12Resource,
     read: ID3D12Resource,
     /// `read`, mapped for the run.
     ticks: usize,
@@ -546,6 +687,11 @@ impl Pass {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
         ];
         let desc = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: params.len() as u32,
@@ -556,6 +702,7 @@ impl Pass {
         let code = crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
         let bytes = u64::from(SLOTS * STAMPS) * 8;
         let read = read_back_buffer(device, bytes)?;
+        let mean = written_buffer(device, ANCHOR_BYTES)?;
         // SAFETY: descriptions that point at live values through each call;
         // the blob's bytes are used before it goes; the buffer stays mapped
         // as long as it lives, and is zeroed over its own size.
@@ -592,6 +739,7 @@ impl Pass {
                 root,
                 pipeline,
                 stamps: stamps.ok_or_else(windows::core::Error::empty)?,
+                mean,
                 read,
                 ticks: ticks as usize,
                 next: AtomicU64::new(0),
@@ -599,7 +747,7 @@ impl Pass {
         }
     }
 
-    /// Records one of the two passes, with the views at `at`.
+    /// Records a dispatch of `groups`, with the views at `at`.
     ///
     /// # Safety
     /// An open list, live textures in the states the passes read and write
@@ -612,6 +760,7 @@ impl Pass {
         reads: [(&ID3D12Resource, DXGI_FORMAT); 3],
         write: (&ID3D12Resource, DXGI_FORMAT),
         words: &[u32; WORDS as usize],
+        groups: [u32; 2],
     ) {
         let cpu = |n: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + ((at + n) * self.step) as usize };
         // SAFETY: the caller's word; slots of our own heap, constants of the
@@ -641,9 +790,65 @@ impl Pass {
             list.SetPipelineState(&self.pipeline);
             list.SetComputeRoot32BitConstants(0, WORDS, words.as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(at * self.step) });
-            list.Dispatch(words[0].div_ceil(8), words[1].div_ceil(8), 1);
+            list.SetComputeRootUnorderedAccessView(2, self.mean.GetGPUVirtualAddress());
+            list.Dispatch(groups[0], groups[1], 1);
         }
     }
+
+    /// The way back: the model's change onto the picture, and ahead of it,
+    /// with an anchor, its mean over the frame (`words` gives each step's).
+    ///
+    /// # Safety
+    /// As [`Pass::run`]'s.
+    unsafe fn way_back(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        at: u32,
+        reads: [(&ID3D12Resource, DXGI_FORMAT); 3],
+        write: (&ID3D12Resource, DXGI_FORMAT),
+        words: &dyn Fn(Step) -> [u32; WORDS as usize],
+        (size, anchor): ([u32; 2], f32),
+    ) {
+        let whole = size.map(|s| s.div_ceil(8));
+        // SAFETY: the caller's word; every step writes the buffer or reads
+        // what the one before wrote, past a barrier.
+        unsafe {
+            if anchor > 0.0 {
+                // (No resource named: every unordered access before it.)
+                let wait = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+                list.ResourceBarrier(&wait);
+                for (step, groups) in
+                    [(Step::Empty, [1, 1]), (Step::Gather, size.map(|s| s.div_ceil(STRIDE * 8))), (Step::Follow, [1, 1])]
+                {
+                    self.run(device, list, at, reads, write, &words(step), groups);
+                    list.ResourceBarrier(&wait);
+                }
+            }
+            self.run(device, list, at, reads, write, &words(Step::Back), whole);
+        }
+    }
+}
+
+/// A buffer the shaders write, emptied by the runtime.
+fn written_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made = None;
+    // SAFETY: plain creation. (A buffer is made COMMON whatever is asked, and
+    // its first use as an unordered access view promotes it.)
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)? };
+    made.ok_or_else(windows::core::Error::empty)
 }
 
 /// Our textures for a picture's size and format: the picture as it was,
@@ -883,7 +1088,7 @@ pub(crate) fn record(list: &HostList, texture: &ID3D12Resource, layout: u32, int
     let slot = (pass.next.fetch_add(1, Relaxed) % u64::from(SLOTS)) as u32;
     let view = slot * VIEWS * 2;
     let c = asked.curve;
-    let words = |back: u32| -> [u32; WORDS as usize] {
+    let words = |step: Step| -> [u32; WORDS as usize] {
         [
             size[0],
             size[1],
@@ -892,9 +1097,11 @@ pub(crate) fn record(list: &HostList, texture: &ID3D12Resource, layout: u32, int
             c.white.to_bits(),
             c.peak.to_bits(),
             c.knee.to_bits(),
-            back,
+            step as u32,
             c.spare[0].to_bits(),
             c.spare[1].to_bits(),
+            asked.anchor.to_bits(),
+            u32::from(reset),
         ]
     };
     use D3D12_RESOURCE_STATE_COPY_DEST as DEST;
@@ -924,7 +1131,7 @@ pub(crate) fn record(list: &HostList, texture: &ID3D12Resource, layout: u32, int
         // (The first pass reads the picture alone: the other two names are
         // it too, in the one state.)
         let before = (&p.before, format);
-        pass.run(&host.device, l, view, [before; 3], (&p.proxy, PROXY), &words(0));
+        pass.run(&host.device, l, view, [before; 3], (&p.proxy, PROXY), &words(Step::Proxy), size.map(|s| s.div_ceil(8)));
         l.ResourceBarrier(&[transition(&p.proxy, WRITTEN, REST)]);
         stamp(1);
         let ran = crate::dlss::evaluate_nr_final(
@@ -945,13 +1152,14 @@ pub(crate) fn record(list: &HostList, texture: &ID3D12Resource, layout: u32, int
         stamp(2);
         if ran {
             l.ResourceBarrier(&[transition(&p.model, WRITTEN, REST)]);
-            pass.run(
+            pass.way_back(
                 &host.device,
                 l,
                 view + VIEWS,
                 [before, (&p.proxy, PROXY), (&p.model, PROXY)],
                 (&p.after, format),
-                &words(1),
+                &words,
+                (size, asked.anchor),
             );
             l.ResourceBarrier(&[transition(&p.model, REST, WRITTEN), transition(&p.after, WRITTEN, SOURCE)]);
             crate::barriers::record_textures(l, &[to_dest]);
@@ -1068,7 +1276,7 @@ fn noted(ms: [f64; 3]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Curve, Encoding, Once, WITH_IT_INSIDE, interface_at_present, spans, spared, version_refused};
+    use super::{Curve, Encoding, MODEL, Once, Path, WITH_IT_INSIDE, interface_at_present, spans, spared, version_refused, without_folder};
 
     #[test]
     fn a_picture_goes_through_the_model_once() {
@@ -1175,7 +1383,7 @@ mod tests {
                 .collect()
         };
         // `was` and, as the model's answer, the proxy of `other`: what is shown.
-        let shown = |was: &[u32], other: &[u32], hdr: u32, encoding: Encoding, spare: [f32; 2]| -> Vec<u32> {
+        let shown_with = |was: &[u32], other: &[u32], hdr: u32, encoding: Encoding, spare: [f32; 2], anchor: f32| -> Vec<u32> {
             let pitch = SIZE[0] as usize * 4;
             let bytes = (pitch * SIZE[1] as usize) as u64;
             let format = DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -1189,10 +1397,12 @@ mod tests {
                     RowPitch: pitch as u32,
                 },
             };
-            let words = |back: u32| {
+            let words = |step: Step| {
                 let light = [203f32, 1000.0, 0.5].map(f32::to_bits);
-                [SIZE[0], SIZE[1], hdr, encoding as u32, light[0], light[1], light[2], back, spare[0].to_bits(), spare[1].to_bits()]
+                let [from, to] = spare.map(f32::to_bits);
+                [SIZE[0], SIZE[1], hdr, encoding as u32, light[0], light[1], light[2], step as u32, from, to, anchor.to_bits(), 1]
             };
+            let whole_picture = SIZE.map(|s| s.div_ceil(8));
             // SAFETY: the software device's own objects, each in the state
             // its use asks, alive past the wait for the fence below.
             unsafe {
@@ -1225,11 +1435,11 @@ mod tests {
                     list.CopyTextureRegion(&whole(&pictures[i]), 0, 0, 0, &placed(&up[i]), None);
                     list.ResourceBarrier(&[transition(&pictures[i], D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
                     let read = (&pictures[i], format);
-                    pass.run(&device, &list, i as u32 * VIEWS, [read; 3], (&proxies[i], PROXY), &words(0));
+                    pass.run(&device, &list, i as u32 * VIEWS, [read; 3], (&proxies[i], PROXY), &words(Step::Proxy), whole_picture);
                     list.ResourceBarrier(&[transition(&proxies[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]);
                 }
                 let reads = [(&pictures[0], format), (&proxies[0], PROXY), (&proxies[1], PROXY)];
-                pass.run(&device, &list, 2 * VIEWS, reads, (&after, format), &words(1));
+                pass.way_back(&device, &list, 2 * VIEWS, reads, (&after, format), &words, (SIZE, anchor));
                 list.ResourceBarrier(&[transition(
                     &after,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1245,6 +1455,9 @@ mod tests {
                 down.Map(0, None, Some(&mut at)).unwrap();
                 std::slice::from_raw_parts(at.cast::<u32>(), was.len()).to_vec()
             }
+        };
+        let shown = |was: &[u32], other: &[u32], hdr: u32, encoding: Encoding, spare: [f32; 2]| {
+            shown_with(was, other, hdr, encoding, spare, 0.0)
         };
         let apart = |a: &[u32], b: &[u32]| {
             let code = |v: u32, by: u32| (v >> by & 1023) as i32;
@@ -1273,6 +1486,56 @@ mod tests {
         assert!((moved(400) - 12).abs() <= 1, "{}", moved(400));
         assert!((2..=10).contains(&moved(580)), "{}", moved(580));
         assert_eq!(moved(660), 0);
+        // The anchor. A model that changes nothing: not a bit still. One that
+        // only moves every brightness alike (12 codes up, the whole picture):
+        // the picture as it was, but for what the curve's bins round.
+        let all = picture(0, 1023);
+        for encoding in [Encoding::Srgb, Encoding::Linear, Encoding::Raw] {
+            assert_eq!(shown_with(&all, &all, 1, encoding, [0.0; 2], 1.0), all, "{encoding:?}");
+        }
+        let grey = |x: u32| x | x << 10 | x << 20 | 3 << 30;
+        let row = |of: &dyn Fn(u32, u32) -> u32| -> Vec<u32> { (0..SIZE[0] * SIZE[1]).map(|i| grey(of(i % SIZE[0], i / SIZE[0]))).collect() };
+        let flat = row(&|x, _| 200 + x / 3);
+        let lifted = row(&|x, _| 212 + x / 3);
+        let whole = apart(&shown_with(&flat, &lifted, 1, Encoding::Srgb, [0.0; 2], 0.0), &flat);
+        let none = apart(&shown_with(&flat, &lifted, 1, Encoding::Srgb, [0.0; 2], 1.0), &flat);
+        let half = apart(&shown_with(&flat, &lifted, 1, Encoding::Srgb, [0.0; 2], 0.5), &flat);
+        println!("anchor: a change of the whole picture shows {whole} codes at 0, {half} at 0.5, {none} at 1");
+        assert!((11..=13).contains(&whole) && (4..=8).contains(&half) && none <= 2, "{whole} {half} {none}");
+        // What differs from place to place stays: up in one column in two,
+        // down in the other (their mean is nothing), at every brightness.
+        // (The columns are STRIDE wide, and each is gathered once.)
+        let wave = |x: u32| if x / STRIDE % 2 == 0 { 12 } else { 0 };
+        let (was, moved) = (row(&|x, _| 206 + x / 3), row(&|x, _| 200 + x / 3 + wave(x)));
+        let kept = shown_with(&was, &moved, 1, Encoding::Srgb, [0.0; 2], 1.0);
+        let off = apart(&kept, &moved);
+        println!("anchor: a change with no mean is kept to {off} codes of 12");
+        assert!(off <= 3, "{off}");
+    }
+
+    #[test]
+    fn a_reason_never_names_the_players_folder() {
+        let folder = Path::new(r"X:\Games\Some Title\bin");
+        for why in [r"no nvngx_dlssnr.dll in X:\Games\Some Title\bin", r"X:\Games\Some Title\bin\nvngx_dlssnr.dll: not signed"] {
+            let said = without_folder(why, folder);
+            assert!(!said.contains("Some Title") && said.contains("<its folder>") && said.contains(MODEL), "{said}");
+        }
+        assert_eq!(without_folder(r"é x:\games\SOME title\BIN\a.dll, X:\Games\Some Title\bin", folder), r"é <its folder>\a.dll, <its folder>");
+        assert_eq!(without_folder("nothing of it", folder), "nothing of it");
+        assert!(!without_folder(r"X:\Games\Some Title\bin\a.dll: x", Path::new(r"X:\Games\Some Title\bin\")).contains("Some Title"));
+    }
+
+    #[test]
+    fn the_anchors_word_and_its_shaders_numbers() {
+        use super::*;
+        assert_eq!([None, Some("0"), Some("2"), Some("-1"), Some("nan"), Some("sim")].map(anchored), [0.0; 6]);
+        assert_eq!(anchored(Some(" 0.8 ")), 0.8);
+        assert!(SHADER.contains(&format!("#define BINS {BINS}\n")) && SHADER.contains(&format!("#define STRIDE {STRIDE}\n")));
+        // One group empties and follows them all; no sum of a 4K frame's
+        // pixels, each a whole change, goes past an integer.
+        assert_eq!(BINS, 64);
+        assert!(u64::from((3840 / STRIDE) * (2160 / STRIDE)) * 4096 < i32::MAX as u64);
+        assert_eq!([Step::Proxy, Step::Back, Step::Empty, Step::Gather, Step::Follow].map(|s| s as u32), [0, 1, 2, 3, 4]);
     }
 
     /// The three ways the title shows its interface.

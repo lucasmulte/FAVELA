@@ -1713,6 +1713,16 @@ pub(crate) fn fg_compute_ms() -> [Option<f64>; 2] {
 /// run no pass). Said only when one of them is asked for.
 fn shader_passes() {
     const LICM_OR_BARRIERS: u32 = 128 | 256;
+    let (all, list) = larp_shader::emit::mesh_fold_jam();
+    if *all || !list.is_empty() {
+        let j = larp_shader::emit::mesh_fold_jams();
+        tracing::info!(
+            "the meshes whose passes run in pairs (LARP_MESH_FOLD_JAM; LARP_CARD_TIMES), in the translations made in this run: \
+             {} programs ({} of them four at a time), {} reads made once for both lanes and {} once for each, {} first-lane loops \
+             run once; left as they were: {:?}",
+            j.programs, j.four, j.once, j.each, j.loops_once, j.refused
+        );
+    }
     let hits = larp_shader::emit::opt_hits();
     let movrel = std::env::var_os("LARP_MOVREL_WATERFALL").is_some_and(|v| v == "1");
     if larp_shader::emit::shader_opt() & LICM_OR_BARRIERS == 0 && !movrel {

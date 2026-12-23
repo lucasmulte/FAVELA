@@ -738,6 +738,100 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// ec74bad9 (GPL-3.0-or-later).
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower::array_kind`). As a 2D array the coordinates name another texel, or none. What each
+/// reads: with the entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+/// Whether a switch that is off unless asked for says yes.
+fn switched_on(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+/// FAVELA (`LARP_CUBE_ARRAYS`, off by default, 22/12): whether [`CUBE_ARRAYS`] applies.
+pub fn cube_arrays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switched_on(std::env::var("LARP_CUBE_ARRAYS").ok().as_deref()))
+}
+
+/// The water reflections' temporal resolve (`sr_denoising` `CS_TemporalResolve2_Water`), and the
+/// byte offsets of the ten loads of its two five-tap searches for a colour to fall back on.
+/// Every other tap of the program checks the ray's ID first; these do not, and a ray that hit
+/// nothing leaves its texel of colour unwritten, in memory another pass used before.
+const WATER_FALLBACK: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] =
+    &[0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c, 0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594];
+/// The rays' colour and their IDs, by root table slot and dword in the table.
+pub(super) const WATER_COLOUR: (u8, u32) = (1, 104);
+pub(super) const WATER_RAY_ID: (u8, u32) = (1, 48);
+/// The bit of an ID that says there is no colour (what the program's other taps test).
+pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
+
+/// FAVELA (`LARP_WATER_FALLBACK`, off by default, 22/12): whether the loads of
+/// [`WATER_FALLBACK_LOADS`] check the ray's ID. From skuza-oss/vodka v0.7.1 0585b40 (GPL-3.0),
+/// after TibixDev's iceboerg00/larp-amd #720.
+pub fn water_fallback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switched_on(std::env::var("LARP_WATER_FALLBACK").ok().as_deref()))
+}
+
+/// Whether the texel load at `offset` of the program being emitted is one that checks the ID.
+pub(super) fn water_fallback_load(offset: usize) -> bool {
+    current_lowering().water_fallback.contains(&offset)
+}
+
+/// The road's material, whose normals are read each in a branch of its own
+/// (`bitcode::opt`, `Module::road_normal_gradients`).
+pub(super) const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
+
+/// FAVELA (`LARP_ROAD_GRADIENTS`, off by default, 22/12): whether the normals of
+/// [`ROAD_MATERIAL`] take gradients made above their branches.
+pub fn road_gradients() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switched_on(std::env::var("LARP_ROAD_GRADIENTS").ok().as_deref()))
+}
+
+/// FAVELA (`LARP_MAKEUP`, off by default, 22/12): the two halves of the fix of a face that
+/// turns dark and glossy with the mirror's makeup (larpcity/larp #3260 and #3261 by iPixzl, by
+/// way of skuza-oss/vodka cde79c7, GPL-3.0): the decoration blur's bounded reads
+/// ([`BOUNDED_SCALAR_READS`]), and the colour exports numbered over the enabled targets
+/// (`lower::color_outputs`).
+pub fn makeup() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| makeup_said(std::env::var("LARP_MAKEUP").ok().as_deref()))
+}
+
+/// [`makeup`]'s value: (the bounded reads, the exports).
+fn makeup_said(value: Option<&str>) -> (bool, bool) {
+    match value.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => (true, true),
+        "blur" => (true, false),
+        "exports" => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// Whether the enabled targets of a pixel program (`CB_SHADER_MASK`, four channel bits each)
+/// leave one out below another: only there can an export's number mean two targets.
+fn mask_has_gap(mask: u32) -> bool {
+    let on = (0..8).fold(0u32, |m, n| m | u32::from(mask >> (4 * n) & 0xF != 0) << n);
+    on & (on + 1) != 0
+}
+
+/// Whether `p`'s colour exports are looked at (`lower::color_outputs`) with [`makeup`].
+fn exports_routed(p: &crate::native::NativeProgram) -> bool {
+    matches!(p.io, crate::native::StageIo::Ps { cb_shader_mask, .. } if mask_has_gap(cb_shader_mask))
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -759,6 +853,12 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`BOUNDED_SCALAR_READS`], with [`makeup`].
+    pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`], with [`cube_arrays`]: the byte offset of the sample.
+    pub cube_array_sample: Option<usize>,
+    /// [`WATER_FALLBACK_LOADS`], with [`water_fallback`].
+    pub water_fallback: &'static [usize],
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -779,6 +879,9 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        bounded_scalar_reads: makeup().0 && BOUNDED_SCALAR_READS.contains(&h),
+        water_fallback: if h == WATER_FALLBACK && water_fallback() { WATER_FALLBACK_LOADS } else { &[] },
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays()).map(|e| e.1),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
 //~ ray tracing
         uint_buffer: tile_flags_uint(h).then_some((4, 480)),
@@ -802,6 +905,9 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             rounded_points: false,
+            bounded_scalar_reads: false,
+            cube_array_sample: None,
+            water_fallback: &[],
             uint_buffer: None,
         }) };
 }
@@ -1334,7 +1440,7 @@ fn rules_digest(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            rounded_points, uint_buffer,
+            rounded_points, bounded_scalar_reads, cube_array_sample, water_fallback, uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1358,6 +1464,19 @@ fn rules_digest(
         // as it was (vodka #1246 calls it tag 10).
         if rounded_points {
             f.u64(10);
+        }
+        if bounded_scalar_reads {
+            f.u64(23);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(25);
+            f.usize(offset);
+        }
+        if !water_fallback.is_empty() {
+            f.u64(27);
+            for &offset in water_fallback {
+                f.usize(offset);
+            }
         }
         any = true;
     }
@@ -1397,6 +1516,30 @@ fn rules_digest(
         any = true;
     }
 //~ end
+    // FAVELA s27-shader: `LARP_LDS_JOIN` and `LARP_PAIRS_OVER_SPLIT`, only where they are on
+    if super::lds_join_for(h) {
+        push_tag!(20);
+        any = true;
+    }
+    if super::pairs_over_split_for(h) {
+        push_tag!(21);
+        any = true;
+    }
+    // FAVELA: `LARP_ROAD_GRADIENTS`, only where it is on
+    if h == ROAD_MATERIAL && road_gradients() {
+        push_tag!(26);
+        any = true;
+    }
+    // FAVELA: `LARP_MAKEUP`'s exports, only where it is on
+    if makeup().1 && program.is_some_and(exports_routed) {
+        push_tag!(24);
+        any = true;
+    }
+    // FAVELA: `LARP_QUAD_EXACT`, only where it is on
+    if program.is_some_and(|p| p.stage == crate::native::HwStage::Cs) && super::quad_exact_for(h) {
+        push_tag!(22);
+        any = true;
+    }
     // (tags 12 and 13: the sources of the parts only these programs reach)
     if l.alike {
         push_tag!(12);
@@ -1480,7 +1623,7 @@ mod tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("DEFRAG_PAIRS", DEFRAG_PAIRS.to_vec()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
@@ -1495,6 +1638,8 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1507,6 +1652,45 @@ mod tests {
         }
     }
 
+    /// `LARP_CUBE_ARRAYS`: the six far lamps reach the lowering with it and only with it.
+    #[test]
+    fn the_far_lamps_are_as_before_unless_asked_for() {
+        assert!([None, Some(""), Some("0"), Some("off"), Some("x")].into_iter().all(|v| !switched_on(v)));
+        assert!([Some("1"), Some(" On "), Some("yes"), Some("true")].into_iter().all(switched_on));
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        // two searches of five taps, laid out alike; nothing without the switch
+        for (a, b) in WATER_FALLBACK_LOADS[..5].iter().zip(&WATER_FALLBACK_LOADS[5..]) {
+            assert_eq!(b - a, 0x228);
+        }
+        assert_eq!(lowering_of(WATER_FALLBACK).water_fallback.len(), if water_fallback() { 10 } else { 0 });
+        assert!(lowering_of(WATER_FALLBACK ^ 1).water_fallback.is_empty());
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array_sample, cube_arrays().then_some(offset), "{h:016x}");
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
+    }
+
+    /// `LARP_MAKEUP`: off unless asked for, the blur's two programs and no other, and a target
+    /// left out below another is what makes an export's number ambiguous.
+    #[test]
+    fn the_makeup_is_as_before_unless_asked_for() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("x")] {
+            assert_eq!(makeup_said(off), (false, false), "{off:?}");
+        }
+        assert_eq!(makeup_said(Some(" 1 ")), (true, true));
+        assert_eq!(makeup_said(Some("blur")), (true, false));
+        assert_eq!(makeup_said(Some("Exports")), (false, true));
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            assert!(BOUNDED_SCALAR_READS.contains(&h), "{h:016x}");
+            if !makeup().0 {
+                assert_eq!(lowering_of(h), Lowering::default(), "{h:016x}");
+            }
+        }
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+        assert!(![0, 0xF, 0xFF, 0xFFF, 0x137, 0xFFFF_FFFF].into_iter().any(mask_has_gap));
+        assert!([0xF0, 0xF0F, 0x1_0000, 0xF00F].into_iter().all(mask_has_gap));
+    }
+
     // Porte de larpcity/larp 6a792ee e 29ca0f9 (GPL-3.0-or-later), adaptado em 2026-12-09
     // para FAVELA: os testes dos escopos de `alike.rs` e `own_bits.rs`.
     #[test]
@@ -1516,7 +1700,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 5);
-        assert_eq!(aux.len(), 14);
+        assert_eq!(aux.len(), 18);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");

@@ -79,14 +79,174 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
+/// The lock of a save operation, taken once every update handed to a thread
+/// of ours before this was asked for is written ([`LINE`]): an operation
+/// never runs ahead of a save the title submitted before it. (Nothing waits
+/// there without `LARP_SAVE_ASYNC`.)
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    LINE.settle();
+    saves_lock_now()
+}
+
+/// The lock alone: for the thread that writes an update whose turn it is.
+fn saves_lock_now() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether no save operation runs now (`lifecycle` waits for this before it
-/// ends the title: a save being written is not cut).
+/// ends the title: a save being written is not cut), and none handed to a
+/// thread of ours still waits to be written.
 pub(crate) fn idle() -> bool {
-    !matches!(SAVES.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    LINE.idle() && !matches!(SAVES.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// FAVELA (22/12, `LARP_SAVE_ASYNC`, off by default): the title's
+/// `XGameSaveSubmitUpdateAsync` returns at once and the update is written by
+/// a thread of ours ([`deferred`]), the call completing when its files are
+/// flushed and in place, as the console's does. Without it the whole update
+/// is applied on the title's thread that called. Read once.
+fn later() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = later_in(std::env::var_os("LARP_SAVE_ASYNC").as_deref());
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_SAVE_ASYNC=1: a save is written by a thread of ours, in the order the title asked; the title's call \
+                 returns at once and completes when the save's files are flushed and in place"
+            );
+        }
+        on
+    })
+}
+
+/// [`later`] of the variable's value: on only for an on word.
+fn later_in(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_SAVE_ASYNC", value).unwrap_or(false)
+}
+
+/// The order of the updates handed to threads of ours ([`deferred`]): each
+/// takes a number when the title submits it, on the title's thread, and is
+/// written when every one before it has ended (written, failed, or let go
+/// unwritten). What is not such an update waits for those numbered before
+/// it came ([`Line::settle`]).
+struct Line {
+    state: Mutex<Order>,
+    moved: std::sync::Condvar,
+}
+
+struct Order {
+    /// The numbers given out so far (the first is 1).
+    issued: u64,
+    /// Every number up to this one has ended.
+    ended: u64,
+    /// Numbers past `ended` that ended ahead of one before them (let go unwritten).
+    ahead: std::collections::BTreeSet<u64>,
+}
+
+static LINE: Line = Line::new();
+
+impl Line {
+    const fn new() -> Line {
+        Line { state: Mutex::new(Order { issued: 0, ended: 0, ahead: std::collections::BTreeSet::new() }), moved: std::sync::Condvar::new() }
+    }
+
+    fn order(&self) -> std::sync::MutexGuard<'_, Order> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next number: its holder's turn comes when all before it ended.
+    fn issue(&'static self) -> Turn {
+        let mut order = self.order();
+        order.issued += 1;
+        Turn { line: self, number: order.issued }
+    }
+
+    /// Returns when every number before `number` has ended.
+    fn wait_for(&self, number: u64) {
+        let mut order = self.order();
+        while order.ended + 1 < number {
+            order = self.moved.wait(order).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// `number` has ended.
+    fn end(&self, number: u64) {
+        let mut order = self.order();
+        order.ahead.insert(number);
+        loop {
+            let next = order.ended + 1;
+            if !order.ahead.remove(&next) {
+                break;
+            }
+            order.ended = next;
+        }
+        drop(order);
+        self.moved.notify_all();
+    }
+
+    /// Returns when every number given out before this call has ended.
+    fn settle(&self) {
+        let mut order = self.order();
+        let before = order.issued;
+        while order.ended < before {
+            order = self.moved.wait(order).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Whether every number given out has ended.
+    fn idle(&self) -> bool {
+        let order = self.order();
+        order.ended == order.issued
+    }
+}
+
+/// A number of [`Line`]: ended when dropped, written or not, so that one let
+/// go (a call refused, a thread that never ran) holds no one behind it.
+struct Turn {
+    line: &'static Line,
+    number: u64,
+}
+
+impl Turn {
+    fn wait(&self) {
+        self.line.wait_for(self.number);
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.line.end(self.number);
+    }
+}
+
+/// `update` as work for a thread of ours (`LARP_SAVE_ASYNC`): a copy of it
+/// (the title may close its handle once its call returns) with its place in
+/// the order of the saves, taken here, on the title's thread. The work waits
+/// for its turn, applies the update exactly as [`Update::submit`] does (the
+/// same files, flushes and rename, the old version put away, the same
+/// result) and only then returns. Let go without being run, it writes
+/// nothing and gives its turn up.
+fn deferred(update: &Update) -> impl FnOnce() -> HRESULT + Send + 'static + use<> {
+    let owned = Update { name: update.name.clone(), dir: update.dir.clone(), display: update.display.clone(), changes: update.changes.clone() };
+    let turn = LINE.issue();
+    let asked = std::time::Instant::now();
+    move || {
+        turn.wait();
+        let waited = asked.elapsed();
+        let hr = owned.submit_under(saves_lock_now());
+        tracing::info!(
+            target: "larp_gpu::host",
+            container = %owned.name,
+            result = hr,
+            waited_us = waited.as_micros() as u64,
+            took_us = asked.elapsed().saturating_sub(waited).as_micros() as u64,
+            "game save: written off the title's thread (LARP_SAVE_ASYNC=1)"
+        );
+        // The turn ends here, the save whole on the disk: what waited for it goes on.
+        drop(turn);
+        hr
+    }
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -573,6 +733,8 @@ fn commit(
     }
     retry_transient_fs(|| std::fs::create_dir_all(&staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
+        #[cfg(test)]
+        later_tests::write_fails()?;
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
         file.sync_all()
@@ -834,7 +996,11 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        self.submit_under(saves_lock())
+    }
+
+    /// [`Update::submit`] with the saves' lock in hand.
+    fn submit_under(&self, _saves: std::sync::MutexGuard<'static, ()>) -> HRESULT {
         let mut current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -897,9 +1063,12 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        // FAVELA (22/12): the stages' times, for the line below.
+        let from = std::time::Instant::now();
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        let committed = from.elapsed();
         // The old version is put away (FAVELA: never removed); a crash here leaves it for later.
         if let Some(old) = &current {
             put_away(&old.dir, &format!("replaced by v{number}"), "");
@@ -920,6 +1089,13 @@ impl Update {
             #[cfg(test)]
             let _ = by_hand;
         }
+        tracing::info!(
+            container = %self.name,
+            version = number,
+            commit_us = committed.as_micros() as u64,
+            after_us = from.elapsed().saturating_sub(committed).as_micros() as u64,
+            "game save: the update's stages (written and flushed; then put away, said, state file, restore point)"
+        );
         S_OK
     }
 }
@@ -1953,8 +2129,47 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+    // FAVELA (22/12, the long frame at a save): the whole update is applied
+    // here, on the title's thread that called; how long it held that thread
+    // is said, apart from what the completion took (the title's own callback,
+    // where the block's port runs it at once).
+    let from = std::time::Instant::now();
+    // FAVELA (22/12, `LARP_SAVE_ASYNC=1`): written by a thread of ours, the
+    // call pending until the save is whole on the disk ([`deferred`]).
+    if later() && let Some(update) = get(update) {
+        let work = std::sync::Arc::new(Mutex::new(Some(deferred(update))));
+        let theirs = work.clone();
+        let taken = move || theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let done = xasync::pending_with(block, (&raw const SUBMIT).cast(), {
+            let taken = taken.clone();
+            move || match taken().map(|work| work()) {
+                Some(hr) if hr >= 0 => Ok(Vec::new()),
+                Some(hr) => Err(hr),
+                None => Err(xasync::E_ABORT),
+            }
+        });
+        // The call refused before it began (no thread of ours will run):
+        // the update is applied here all the same, as without the switch.
+        if done < 0 && let Some(work) = taken() {
+            let _ = work();
+        }
+        tracing::info!(
+            ours_us = from.elapsed().as_micros() as u64,
+            thread = ?std::thread::current().id(),
+            "game save: the title's call to submit an update returned (the save is written by a thread of ours)"
+        );
+        return done;
+    }
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let ours = from.elapsed();
+    let done = xasync::finished(block, (&raw const SUBMIT).cast(), hr);
+    tracing::info!(
+        ours_us = ours.as_micros() as u64,
+        completion_us = from.elapsed().saturating_sub(ours).as_micros() as u64,
+        thread = ?std::thread::current().id(),
+        "game save: the title's call to submit an update returned"
+    );
+    done
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -2172,6 +2387,32 @@ mod crash_tests {
         let root = PathBuf::from(root);
         let hr = if op == "update" {
             update(&root, "two", &[("a", Some("new a")), ("b", None), ("c", Some("new c"))])
+        } else if op == "update-later" {
+            // FAVELA (`LARP_SAVE_ASYNC`): the same update, written by another thread ([`deferred`]).
+            let change = |n: &str, d: Option<&str>| (n.to_string(), d.map(|d| d.as_bytes().to_vec()));
+            let update = Update {
+                name: "Slot".into(),
+                dir: container_dir(&root, "Slot"),
+                display: Some("two".into()),
+                changes: vec![change("a", Some("new a")), change("b", None), change("c", Some("new c"))],
+            };
+            let work = deferred(&update);
+            drop(update);
+            std::thread::spawn(work).join().unwrap()
+        } else if op == "row-later" {
+            // FAVELA: three saves submitted one after another, their threads started last to first.
+            let works: Vec<_> = (1..=3)
+                .map(|i| {
+                    deferred(&Update {
+                        name: "Slot".into(),
+                        dir: container_dir(&root, "Slot"),
+                        display: Some(format!("row {i}")),
+                        changes: vec![("a".into(), Some(format!("row a {i}").into_bytes())), ("b".into(), Some(format!("row b {i}").into_bytes()))],
+                    })
+                })
+                .collect();
+            let threads: Vec<_> = works.into_iter().rev().map(std::thread::spawn).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).fold(S_OK, |all, hr| if hr < 0 { hr } else { all })
         } else {
             delete(&root, "Slot")
         };
@@ -2185,7 +2426,7 @@ mod crash_tests {
     #[test]
     fn a_kill_at_any_step_leaves_old_or_new() {
         let new = Some(("two".into(), vec![("a".into(), "new a".into()), ("c".into(), "new c".into())]));
-        for (op, after) in [("update", new), ("delete", None)] {
+        for (op, after) in [("update", new.clone()), ("update-later", new), ("delete", None)] {
             let mut seen = (0, 0);
             for stop in 1.. {
                 assert!(stop < 100, "{op}: never finished");
@@ -2227,6 +2468,56 @@ mod crash_tests {
         }
     }
 
+    /// FAVELA (`LARP_SAVE_ASYNC`): kills a process at every step of three
+    /// saves submitted in a row and written by threads of ours: what is left
+    /// is one whole save, the old one or one of the three, and never an
+    /// earlier one after a later one was reached.
+    #[test]
+    fn a_kill_in_a_row_of_saves_written_later_leaves_one_whole_save_in_order() {
+        let row = |i: usize| Some((format!("row {i}"), vec![("a".to_string(), format!("row a {i}")), ("b".to_string(), format!("row b {i}"))]));
+        let (mut reached, mut seen) = (0, [0; 4]);
+        for stop in 1.. {
+            assert!(stop < 200, "never finished");
+            let root = scratch("crash-row");
+            assert_eq!(update(&root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xgamesave::crash_tests::crash_child", "--nocapture"])
+                .args(["--test-threads=1"])
+                .env("XGAMESAVE_TEST_CHILD", &root)
+                .env("XGAMESAVE_TEST_OP", "row-later")
+                .env("XGAMESAVE_TEST_STOP", stop.to_string())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let out = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut finished = false;
+            for line in out.lines() {
+                let line = line.unwrap();
+                if line.contains("STOPPED") {
+                    break;
+                }
+                finished |= line.contains("FINISHED");
+            }
+            let _ = child.kill();
+            child.wait().unwrap();
+            let left = state(&root);
+            let _ = std::fs::remove_dir_all(&root);
+            let at = if left == old_state() {
+                0
+            } else {
+                (1..=3).find(|&i| left == row(i)).unwrap_or_else(|| panic!("killed at step {stop}: not a whole save: {left:?}"))
+            };
+            assert!(at >= reached, "killed at step {stop}: save {at} left after save {reached} was reached at an earlier step");
+            reached = at;
+            seen[at] += 1;
+            if finished {
+                assert_eq!(at, 3, "all three written when the calls completed");
+                break;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 0), "every stage seen: {seen:?}");
+    }
+
     /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
     /// file) is copied into the new version with its exact bytes.
     #[cfg(windows)]
@@ -2255,5 +2546,500 @@ mod crash_tests {
         assert_eq!(left, Some(new));
         assert!(old_gone);
         assert_eq!(kept, b"old b");
+    }
+}
+
+/// FAVELA (22/12, `LARP_SAVE_ASYNC`): an update written by a thread of ours
+/// ([`deferred`]) against the same update applied by the call itself. Every
+/// folder is one of the test's own under the temp folder.
+#[cfg(test)]
+mod later_tests {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+
+    use super::*;
+
+    thread_local! {
+        /// A failure for this thread's writes of a version's files: the kind,
+        /// and how many writes go through before it.
+        static FAILS: Cell<Option<(std::io::ErrorKind, u32)>> = const { Cell::new(None) };
+    }
+
+    /// The kind that stands for the death of the thread that writes (a panic), not an error.
+    const PANIC: std::io::ErrorKind = std::io::ErrorKind::Interrupted;
+
+    /// Called at each write of a version's file ([`commit`]).
+    pub(super) fn write_fails() -> std::io::Result<()> {
+        FAILS.with(|f| match f.get() {
+            Some((kind, 0)) => {
+                f.set(None);
+                assert!(kind != PANIC, "the writer dies here, as the test asked");
+                Err(std::io::Error::new(kind, "a failure the test asked for"))
+            }
+            Some((kind, n)) => {
+                f.set(Some((kind, n - 1)));
+                Ok(())
+            }
+            None => Ok(()),
+        })
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-save-later-{name}-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> Update {
+        Update {
+            name: "Slot".into(),
+            dir: container_dir(root, "Slot"),
+            display: Some(display.into()),
+            changes: changes.iter().map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec()))).collect(),
+        }
+    }
+
+    /// The update written as the switch writes it: handed over on this
+    /// thread, written by another.
+    fn later_now(update: Update) -> HRESULT {
+        let work = deferred(&update);
+        // The title may close its handle as soon as its call returns.
+        drop(update);
+        std::thread::spawn(work).join().unwrap()
+    }
+
+    /// The container `Slot`: display name and blobs, none if it has no
+    /// version. One operation, as the title's reads are: under the saves'
+    /// lock, behind every save submitted before it.
+    fn state(root: &Path) -> Option<(String, Vec<(String, String)>)> {
+        let _saves = saves_lock();
+        let version = current_named(&container_dir(root, "Slot"), "Slot").unwrap()?;
+        let blobs = version.blobs.iter().enumerate().map(|(i, name)| (name.clone(), String::from_utf8(std::fs::read(version.blob(i)).unwrap()).unwrap()));
+        Some((version.display.clone(), blobs.collect()))
+    }
+
+    fn blobs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(n, d)| (n.to_string(), d.to_string())).collect()
+    }
+
+    /// Every file under `root`: its path from there (the minute an old
+    /// version was put away at left out of its folder's name) and its bytes.
+    fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else {
+                    let parts: Vec<String> = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .components()
+                        .map(|c| {
+                            let part = c.as_os_str().to_string_lossy().into_owned();
+                            // `v3-20261222-0735` (and one more put away in the same minute, `...-2`).
+                            match part.split_once('-') {
+                                Some((version, _)) if version.starts_with('v') => version.to_owned(),
+                                _ => part,
+                            }
+                        })
+                        .collect();
+                    out.push((parts.join("/"), std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_asked_for() {
+        use std::ffi::OsStr;
+        assert!(!later_in(None), "off by default");
+        assert!(!later_in(Some(OsStr::new(""))));
+        assert!(!later_in(Some(OsStr::new("0"))));
+        assert!(later_in(Some(OsStr::new("1"))));
+    }
+
+    /// A line of the test's own (the saves' own is every test's).
+    fn line() -> &'static Line {
+        Box::leak(Box::new(Line::new()))
+    }
+
+    #[test]
+    fn turns_come_in_the_order_they_were_given_whatever_thread_runs_first() {
+        let line = line();
+        let served = Arc::new(StdMutex::new(Vec::new()));
+        let turns: Vec<Turn> = (0..8).map(|_| line.issue()).collect();
+        assert!(!line.idle());
+        // Started last to first, the later ones well ahead.
+        let threads: Vec<_> = turns
+            .into_iter()
+            .rev()
+            .map(|turn| {
+                let served = served.clone();
+                let thread = std::thread::spawn(move || {
+                    turn.wait();
+                    served.lock().unwrap().push(turn.number);
+                });
+                std::thread::sleep(Duration::from_millis(5));
+                thread
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*served.lock().unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(line.idle());
+    }
+
+    #[test]
+    fn a_turn_let_go_unwritten_holds_no_one_behind_it() {
+        let line = line();
+        let (first, second, third) = (line.issue(), line.issue(), line.issue());
+        // The second is let go while the first has not ended: the third still waits for the first.
+        drop(second);
+        let reached = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let reached = reached.clone();
+            std::thread::spawn(move || {
+                third.wait();
+                reached.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!reached.load(Ordering::SeqCst), "the first has not ended");
+        assert!(!line.idle());
+        drop(first);
+        thread.join().unwrap();
+        assert!(reached.load(Ordering::SeqCst));
+        assert!(line.idle());
+    }
+
+    #[test]
+    fn what_comes_after_a_save_waits_for_it_and_not_for_a_later_one() {
+        let line = line();
+        line.settle(); // nothing given out: returns at once
+        let before = line.issue();
+        let settled = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let settled = settled.clone();
+            std::thread::spawn(move || {
+                line.settle();
+                settled.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!settled.load(Ordering::SeqCst), "the save before it is not written yet");
+        // A save submitted after it came does not hold it.
+        let after = line.issue();
+        drop(before);
+        thread.join().unwrap();
+        assert!(settled.load(Ordering::SeqCst));
+        assert!(!line.idle(), "the later save still waits");
+        drop(after);
+        assert!(line.idle());
+    }
+
+    #[test]
+    fn the_same_updates_leave_the_same_files_either_way() {
+        let (here, there) = (scratch("same-here"), scratch("same-there"));
+        let large = "d4".repeat(40_000);
+        let steps: [(&str, Vec<(&str, Option<&str>)>); 4] = [
+            ("one", vec![("a", Some("a1")), ("b", Some("b1"))]),
+            ("two", vec![("a", Some("a2")), ("c", Some("c2"))]),
+            ("two", vec![("b", None)]),
+            ("three", vec![("d", Some(&large))]),
+        ];
+        for (display, changes) in &steps {
+            assert_eq!(update(&here, display, changes).submit(), S_OK);
+            assert_eq!(later_now(update(&there, display, changes)), S_OK);
+            assert_eq!(state(&here), state(&there));
+        }
+        // File by file: the versions, their blobs, counts and manifests, and the old versions put away.
+        let (here_files, there_files) = (tree(&here), tree(&there));
+        assert!(here_files.len() >= 12, "{}", here_files.len());
+        assert_eq!(here_files, there_files);
+        let _ = (std::fs::remove_dir_all(here), std::fs::remove_dir_all(there));
+    }
+
+    #[test]
+    fn saves_in_a_row_are_written_in_the_order_they_were_asked() {
+        let root = scratch("row");
+        // Handed over in order, on this thread, as the title's calls are.
+        const ROW: usize = 9; // (v1 to v8 put away: within the ten old versions kept)
+        let works: Vec<_> = (1..=ROW).map(|i| deferred(&update(&root, &format!("save {i}"), &[("a", Some(&format!("data {i}")))]))).collect();
+        // Their threads start last to first.
+        let threads: Vec<_> = works
+            .into_iter()
+            .rev()
+            .map(|work| {
+                let thread = std::thread::spawn(work);
+                std::thread::sleep(Duration::from_millis(3));
+                thread
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), S_OK);
+        }
+        assert_eq!(state(&root), Some(("save 9".into(), blobs(&[("a", "data 9")]))));
+        // Each save is the version of its number: v9 current, v1 to v8 put away with their own data.
+        let files = tree(&root);
+        for i in 1..=ROW {
+            let wanted = format!("v{i}/0");
+            let data: Vec<&Vec<u8>> = files.iter().filter(|(path, _)| path.ends_with(&wanted)).map(|(_, d)| d).collect();
+            assert_eq!(data, [&format!("data {i}").into_bytes()], "version {i}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_read_right_after_the_call_sees_the_save() {
+        let root = scratch("read");
+        assert_eq!(update(&root, "one", &[("a", Some("old"))]).submit(), S_OK);
+        let work = deferred(&update(&root, "two", &[("a", Some("new"))]));
+        // The call has returned; the thread that writes is slow to start.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            work()
+        });
+        // What the title does next waits for the save and sees it: never the old one.
+        assert_eq!(state(&root), Some(("two".into(), blobs(&[("a", "new")]))));
+        assert_eq!(writer.join().unwrap(), S_OK);
+        // A deletion asked right after a save does not run ahead of it either.
+        let work = deferred(&update(&root, "three", &[("a", Some("newer"))]));
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            work()
+        });
+        assert_eq!(delete(&root, "Slot"), S_OK);
+        assert_eq!(writer.join().unwrap(), S_OK);
+        assert_eq!(state(&root), None, "saved, then deleted: not deleted, then saved");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_work_returns_only_with_the_save_whole_on_the_disk() {
+        let root = scratch("whole");
+        assert_eq!(update(&root, "one", &[("a", Some("old"))]).submit(), S_OK);
+        let dir = container_dir(&root, "Slot");
+        let work = deferred(&update(&root, "two", &[("a", Some("new")), ("b", Some("more"))]));
+        let done = Arc::new(AtomicBool::new(false));
+        // Another operation is under way: the save can be neither written nor said done.
+        let held = saves_lock_now();
+        let writer = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let hr = work();
+                done.store(true, Ordering::SeqCst);
+                hr
+            })
+        };
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!done.load(Ordering::SeqCst), "not said done before it is written");
+        assert!(!idle(), "the end of the title waits for it");
+        assert!(dir.join("v1").is_dir() && !dir.join("v2").exists());
+        drop(held);
+        assert_eq!(writer.join().unwrap(), S_OK);
+        // Done: the version in place under its final name, every file of it there, the old one put away.
+        let v2 = dir.join("v2");
+        assert_eq!(std::fs::read(v2.join("0")).unwrap(), b"new");
+        assert_eq!(std::fs::read(v2.join("1")).unwrap(), b"more");
+        assert!(v2.join(MANIFEST).is_file() && v2.join(BLOB_COUNT).is_file());
+        assert!(!dir.join("v2.new").exists() && !dir.join("v1").exists());
+        assert_eq!(state(&root), Some(("two".into(), blobs(&[("a", "new"), ("b", "more")]))));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_save_let_go_unwritten_writes_nothing_and_the_next_goes_through() {
+        let root = scratch("let-go");
+        assert_eq!(update(&root, "one", &[("a", Some("old"))]).submit(), S_OK);
+        // Handed over and never run (the title ended, or its call was refused).
+        let never = deferred(&update(&root, "lost", &[("a", Some("lost"))]));
+        let next = deferred(&update(&root, "two", &[("a", Some("new"))]));
+        drop(never);
+        assert_eq!(std::thread::spawn(next).join().unwrap(), S_OK);
+        assert_eq!(state(&root), Some(("two".into(), blobs(&[("a", "new")]))));
+        let files = tree(&root);
+        assert!(!files.iter().any(|(_, data)| data == b"lost"), "nothing of the save let go");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The update of the test with a write that fails `after` writes with
+    /// `kind`: by the call itself and by a thread of ours. What each
+    /// returned and what each left.
+    #[allow(clippy::type_complexity)]
+    fn failing(kind: std::io::ErrorKind, after: u32) -> [(HRESULT, Option<(String, Vec<(String, String)>)>, PathBuf); 2] {
+        [false, true].map(|later| {
+            let root = scratch("fails");
+            assert_eq!(update(&root, "one", &[("a", Some("old a")), ("b", Some("old b"))]).submit(), S_OK);
+            let new = update(&root, "two", &[("a", Some("new a")), ("c", Some("new c"))]);
+            let hr = if later {
+                let work = deferred(&new);
+                std::thread::spawn(move || {
+                    FAILS.with(|f| f.set(Some((kind, after))));
+                    work()
+                })
+                .join()
+                .unwrap()
+            } else {
+                FAILS.with(|f| f.set(Some((kind, after))));
+                let hr = new.submit();
+                FAILS.with(|f| f.set(None));
+                hr
+            };
+            (hr, state(&root), root)
+        })
+    }
+
+    #[test]
+    fn a_full_disk_reaches_the_title_as_before_and_the_old_save_stays() {
+        // At the first file of the new version, and with one of its files already written.
+        for after in [0, 1, 3] {
+            let [(here, left_here, root_here), (there, left_there, root_there)] = failing(std::io::ErrorKind::StorageFull, after);
+            assert_eq!(here, OUT_OF_LOCAL_STORAGE);
+            assert_eq!(there, here, "the same result to the title");
+            let old = Some(("one".into(), blobs(&[("a", "old a"), ("b", "old b")])));
+            assert_eq!(left_here, old);
+            assert_eq!(left_there, old, "the save before it whole");
+            // With room again the same save goes through, over what the failed one left.
+            assert_eq!(later_now(update(&root_there, "two", &[("a", Some("new a"))])), S_OK);
+            assert_eq!(state(&root_there), Some(("two".into(), blobs(&[("a", "new a"), ("b", "old b")]))));
+            let _ = (std::fs::remove_dir_all(root_here), std::fs::remove_dir_all(root_there));
+        }
+    }
+
+    #[test]
+    fn a_write_error_reaches_the_title_as_before_and_the_old_save_stays() {
+        for after in [0, 2] {
+            let [(here, left_here, root_here), (there, left_there, root_there)] = failing(std::io::ErrorKind::PermissionDenied, after);
+            assert_eq!(here, NO_ACCESS);
+            assert_eq!(there, here, "the same result to the title");
+            let old = Some(("one".into(), blobs(&[("a", "old a"), ("b", "old b")])));
+            assert_eq!(left_here, old);
+            assert_eq!(left_there, old, "the save before it whole");
+            let _ = (std::fs::remove_dir_all(root_here), std::fs::remove_dir_all(root_there));
+        }
+        // An update too large is refused the same way, nothing written.
+        let root = scratch("too-big");
+        let big = "x".repeat(MAX_UPDATE + 1);
+        assert_eq!(update(&root, "big", &[("a", Some(&big))]).submit(), UPDATE_TOO_BIG);
+        assert_eq!(later_now(update(&root, "big", &[("a", Some(&big))])), UPDATE_TOO_BIG);
+        assert_eq!(state(&root), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ---- Attempts to make the new path lose or spoil a save (22/12).
+
+    #[test]
+    fn attack_the_title_changes_or_closes_its_update_after_the_call() {
+        let root = scratch("attack-handle");
+        let mut mine = update(&root, "one", &[("a", Some("as submitted"))]);
+        let work = deferred(&mine);
+        // The title writes more into the handle, then closes it, before our thread runs.
+        mine.changes.push(("a".into(), Some(b"written after the call".to_vec())));
+        mine.display = Some("changed".into());
+        drop(mine);
+        assert_eq!(std::thread::spawn(work).join().unwrap(), S_OK);
+        assert_eq!(state(&root), Some(("one".into(), blobs(&[("a", "as submitted")]))));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn attack_a_writer_that_dies_in_the_middle_of_a_save() {
+        let root = scratch("attack-panic");
+        assert_eq!(update(&root, "one", &[("a", Some("old a")), ("b", Some("old b"))]).submit(), S_OK);
+        // The thread that writes panics with one file of the new version written, the lock in hand.
+        let work = deferred(&update(&root, "two", &[("a", Some("new a")), ("c", Some("new c"))]));
+        let next = deferred(&update(&root, "three", &[("a", Some("newest a"))]));
+        let died = std::thread::spawn(move || {
+            FAILS.with(|f| f.set(Some((PANIC, 1))));
+            work()
+        })
+        .join();
+        assert!(died.is_err(), "the writer died");
+        // The save before it is whole; what was submitted after it is written, in its turn, over the old one.
+        assert_eq!(std::thread::spawn(next).join().unwrap(), S_OK);
+        assert_eq!(state(&root), Some(("three".into(), blobs(&[("a", "newest a"), ("b", "old b")]))));
+        let files = tree(&root);
+        assert!(!files.iter().any(|(_, data)| data == b"new a" || data == b"new c"), "nothing of the half-written save is left");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn attack_many_threads_save_read_and_delete_at_once() {
+        let root = scratch("attack-race");
+        let issue = Arc::new(StdMutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        // Readers: every read is one whole save (its two blobs carry the same mark), never a mix.
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (root, stop) = (root.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut seen = 0u32;
+                    while !stop.load(Ordering::SeqCst) {
+                        if let Some((display, blobs)) = state(&root) {
+                            assert_eq!(blobs.len(), 2, "{display}: {blobs:?}");
+                            assert_eq!(blobs[0].1, blobs[1].1, "a mix of two saves under {display}");
+                            assert_eq!(blobs[0].1, display);
+                            seen += 1;
+                        }
+                    }
+                    seen
+                })
+            })
+            .collect();
+        // Four of the title's threads submit at once; each call's place in the order is the one it took.
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                let (root, issue) = (root.clone(), issue.clone());
+                std::thread::spawn(move || {
+                    let mut threads = Vec::new();
+                    for i in 0..25 {
+                        let mark = format!("t{t}-{i}");
+                        let work = {
+                            // (The order of the calls, as the title's own lock would give it.)
+                            let mut order = issue.lock().unwrap();
+                            let work = deferred(&update(&root, &mark, &[("a", Some(&mark)), ("b", Some(&mark))]));
+                            order.push(mark);
+                            work
+                        };
+                        threads.push(std::thread::spawn(work));
+                        if i % 7 == 3 {
+                            // A deletion now and then, between two saves.
+                            let mut order = issue.lock().unwrap();
+                            let hr = delete(&root, "Slot");
+                            assert!(hr == S_OK || hr < 0, "{hr:#x}");
+                            order.push(String::new());
+                        }
+                    }
+                    for thread in threads {
+                        assert_eq!(thread.join().unwrap(), S_OK);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        let read: u32 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(read > 0);
+        // What is left is the last thing asked for: the last save, or nothing after a last deletion.
+        let order = issue.lock().unwrap();
+        let last = order.last().unwrap();
+        let left = state(&root);
+        if last.is_empty() {
+            assert_eq!(left, None);
+        } else {
+            assert_eq!(left, Some((last.clone(), blobs(&[("a", last), ("b", last)]))));
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

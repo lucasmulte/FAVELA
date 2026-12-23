@@ -554,6 +554,11 @@ pub(crate) struct State {
     scratch: Scratch,
     /// `LARP_INLINE_SHIFTS`: how [`State::put`] writes words ([`ShiftPack`]).
     shift_pack: ShiftPack,
+    /// `LARP_LIST_BLOCK`: the last block of list words each kind of stage was
+    /// bound (compute, pixel, the first graphics stage).
+    list_blocks: [ListBlock; 3],
+    /// Binds of a block since [`LIST_BLOCKS`] was told: written, found standing.
+    list_block_binds: [u32; 2],
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
     /// What the host list's vertex buffers and its index buffer were recorded
@@ -631,6 +636,114 @@ impl Asker {
     }
 }
 
+/// `LARP_BORROW_COPIES` (read once, on by default since 0.6.28).
+fn borrow_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_BORROW_COPIES").unwrap_or(true);
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "draws: the fed heap's copy, kept promoted views and indirect signatures used without counting \
+                 references (LARP_BORROW_COPIES)"
+            );
+        }
+        on
+    })
+}
+
+/// A counted reference the bind path uses: its own, or with
+/// `LARP_BORROW_COPIES` one that lives for the run, lent. Every recording
+/// thread counts up and down on the same few of those (the fed heap's copy,
+/// the indirect signatures) at every draw, for things never let go. Whoever
+/// keeps it past the call takes a count of its own ([`Lent::into_own`]).
+enum Lent<A: 'static> {
+    ForTheRun(&'static A),
+    Own(A),
+}
+
+impl<A: Clone + 'static> Lent<A> {
+    /// `kept`, which lives for the run: lent if `borrow`, else counted.
+    fn of(kept: &'static A, borrow: bool) -> Self {
+        if borrow { Lent::ForTheRun(kept) } else { Lent::Own(kept.clone()) }
+    }
+
+    fn into_own(self) -> A {
+        match self {
+            Lent::ForTheRun(kept) => kept.clone(),
+            Lent::Own(own) => own,
+        }
+    }
+}
+
+impl<A: 'static> std::ops::Deref for Lent<A> {
+    type Target = A;
+    fn deref(&self) -> &A {
+        match self {
+            Lent::ForTheRun(kept) => kept,
+            Lent::Own(own) => own,
+        }
+    }
+}
+
+/// A host copy as [`Memo::find`] answers it.
+type LentCopy = Lent<std::sync::Arc<crate::shadow::Shadow>>;
+
+/// Counts a table's constant view read in the fed heap where it is
+/// (`crate::host::CONSTANTS_IN_PLACE`): with `LARP_BORROW_COPIES` each
+/// thread its own, told 256 at a time.
+fn constants_in_place() {
+    if !borrow_copies() {
+        crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    thread_local! {
+        static MINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let mine = MINE.get() + 1;
+    if mine < 256 {
+        MINE.set(mine);
+        return;
+    }
+    MINE.set(0);
+    crate::host::CONSTANTS_IN_PLACE.fetch_add(mine, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod lent_tests {
+    use super::Lent;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_lent_copy_counts_nothing_until_it_is_kept() {
+        let kept: &'static Arc<u32> = Box::leak(Box::new(Arc::new(7)));
+        for _ in 0..1000 {
+            let lent = Lent::of(kept, true);
+            assert_eq!((**lent, Arc::strong_count(kept)), (7, 1));
+            assert!(Arc::ptr_eq(&lent, kept));
+        }
+        assert_eq!(Arc::strong_count(kept), 1);
+        let own = Lent::of(kept, true).into_own();
+        assert!(Arc::ptr_eq(&own, kept));
+        assert_eq!(Arc::strong_count(kept), 2);
+        drop(own);
+        assert_eq!(Arc::strong_count(kept), 1);
+    }
+
+    #[test]
+    fn without_the_switch_every_use_counts() {
+        let kept: &'static Arc<u32> = Box::leak(Box::new(Arc::new(7)));
+        let own = Lent::of(kept, false);
+        assert!(Arc::ptr_eq(&own, kept));
+        assert_eq!(Arc::strong_count(kept), 2);
+        // Kept: the count it has, no other.
+        let own = own.into_own();
+        assert_eq!(Arc::strong_count(kept), 2);
+        drop(own);
+        assert_eq!(Arc::strong_count(kept), 1);
+    }
+}
+
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
@@ -659,7 +772,15 @@ struct Memo {
     /// for a fill of the list's scratch memory the count of shader writes
     /// the list had noted when it was checked last
     /// ([`HostList::gpu_writes_noted`]).
-    promoted: crate::host::FastMap<(u64, u32), (u64, std::sync::Arc<crate::shadow::Shadow>, Option<u64>)>,
+    promoted: crate::host::FastMap<(u64, u32), (u64, LentCopy, Option<u64>)>,
+    /// Promoted table shader resource views copied into the list's
+    /// scratch memory, filled at submission ([`promoted_srv_filled`]: with
+    /// zeros past the view's end, or a view in a block the list handed out
+    /// not on 256 bytes): by (address, bytes shown, reach), the host
+    /// address bound and the count of shader writes the list had noted
+    /// when it was checked last, as [`Memo::promoted`] keeps fills, under
+    /// the same stamp ([`Memo::promoted_stamp`]).
+    promoted_srv: crate::host::FastMap<(u64, u32, u32), (u64, u64)>,
     /// What the promoted answers rest on: the host list and its refreshes
     /// ([`HostList::refresh_key`]), the count of changes and the frame.
     /// While it stands, a refresh the list asked for is still asked, and
@@ -679,12 +800,13 @@ impl Memo {
             self.filled = 0;
         }
         self.promoted.clear();
+        self.promoted_srv.clear();
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<LentCopy> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -709,7 +831,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(Lent::of(fed, borrow_copies()));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -744,7 +866,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(Lent::Own(shadow.clone()));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -761,7 +883,7 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(Lent::Own)
     }
 }
 
@@ -910,29 +1032,113 @@ struct ShiftPack {
     epoch: u64,
 }
 
+/// A block of list words as last written (`LARP_LIST_BLOCK`): in the scratch
+/// memory of the host list `list` ([`HostList::id`], a number of its own from
+/// each reset to the next), at `gpu`.
+#[derive(Default)]
+struct ListBlock {
+    list: u64,
+    gpu: u64,
+    words: Vec<u32>,
+}
+
+impl ListBlock {
+    /// Where the block lies, if a bind of `words` on host list `list` may be
+    /// given it as it stands. Only on the same list since the same reset: the
+    /// list holds its scratch chunks until its reset, done after its
+    /// submissions ran, and then other lists write them. A block is never
+    /// written again: other words take a new place.
+    fn stands(&self, list: u64, words: &[u32]) -> Option<u64> {
+        (self.gpu != 0 && self.list == list && self.words == words).then_some(self.gpu)
+    }
+}
+
+/// `LARP_LIST_BLOCK`: binds that wrote a block of list words, and binds that
+/// found theirs standing, since the start (told each [`LIST_BLOCKS_TOLD`] of a
+/// list state's binds).
+static LIST_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const LIST_BLOCKS_TOLD: u32 = 1024;
+
+/// Adds a list state's `binds` to [`LIST_BLOCKS`]; said at the first, and
+/// again each time their sum doubles from 2^20 on (what the switch costs the
+/// recording threads: one root view set and one scratch write per block).
+#[cold]
+fn list_blocks_told(binds: [u32; 2]) {
+    let mut now = [0u64; 2];
+    for (k, n) in binds.into_iter().enumerate() {
+        now[k] = LIST_BLOCKS[k].fetch_add(u64::from(n), Ordering::Relaxed) + u64::from(n);
+    }
+    let (sum, more) = (now[0] + now[1], u64::from(binds[0]) + u64::from(binds[1]));
+    let before = sum.saturating_sub(more);
+    if sum >= 1 << 20 && (before < 1 << 20 || sum.ilog2() != before.ilog2()) {
+        tracing::info!(
+            target: "larp_gpu::host",
+            written = now[0],
+            standing = now[1],
+            frame = crate::queue::presented(),
+            "LARP_LIST_BLOCK: blocks of list words written, and binds that found theirs standing, since the start"
+        );
+    }
+}
+
 /// The shift over 4 that a list's `word` carries (`LARP_INLINE_SHIFTS`): its
 /// host slot's ([`crate::descriptor::host::HostHeap::shift_of`]: 0, 4, 8 or
 /// 12 bytes, `raw_window`); none for a word that names a place of bytes (bit
-/// 31, `larp_shader::emit::CONSTANTS_IN_HEAP`).
-fn shift_code(host: &crate::descriptor::host::HostHeap, word: u32) -> u8 {
+/// 31, `larp_shader::emit::CONSTANTS_IN_HEAP`). None for a shift the two
+/// bits cannot say ([`code_of`]).
+fn shift_code(host: &crate::descriptor::host::HostHeap, word: u32) -> Option<u8> {
     if word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
-        return 0;
+        return Some(0);
     }
-    let shift = host.shift_of(word);
-    debug_assert!(shift % 4 == 0 && shift <= 12, "a raw view's shift of {shift} bytes");
-    (shift / 4 & 3) as u8
+    code_of(host.shift_of(word))
+}
+
+/// The two bits that say a raw view's `shift` of 0, 4, 8 or 12 bytes; None
+/// for any other. FAVELA 22/12: refused, not cut to two bits: the shader has
+/// no other way to the shift, and would read the buffer at a wrong address.
+fn code_of(shift: u32) -> Option<u8> {
+    (shift.is_multiple_of(4) && shift <= 12).then_some((shift / 4) as u8)
+}
+
+/// Whether a list written with the shift `codes` still says what its
+/// `words`' slots hold now (`now`, [`shift_code`]).
+fn carries_shifts(words: &[u32], codes: &[u8], now: impl Fn(u32) -> Option<u8>) -> bool {
+    codes.len() == words.len() && words.iter().zip(codes).all(|(&w, &c)| now(w) == Some(c))
+}
+
+/// A list's word could not carry its shift: the draw is dropped, and said.
+#[cold]
+fn shift_refused(word: u32) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            target: "larp_gpu::host",
+            word = format_args!("{word:#x}"),
+            "LARP_INLINE_SHIFTS: a word that cannot carry its view's shift (bits 29-30 in use, or a shift other than 0, 4, 8 or 12): its draws are dropped"
+        );
+    });
+}
+
+/// The word of table entry `entry` of a list, of its words and the shifts it
+/// carries ([`State::placed_words`]): with `packs`, its slot's shift in bits
+/// 29-30, the one the list carries or else the slot's now. None past the
+/// list's words, or for a slot whose shift does not fit.
+fn word_at(words: &[u32], codes: &[u8], entry: u32, packs: Option<&crate::descriptor::host::HostHeap>) -> Option<u32> {
+    let k = entry as usize;
+    let word = *words.get(k)?;
+    match packs {
+        Some(host) => packed_word(word, codes.get(k).copied().or_else(|| shift_code(host, word))?),
+        None => Some(word),
+    }
 }
 
 /// `word` with the shift `code` in its bits 29-30
 /// (`larp_shader::emit::SHIFT_IN_WORD`). Those bits of a word are free (a
 /// slot below 2^21, a place's offset below 2^27: `shader.rs`'s checks); a
-/// word that had them would not be read back as its slot, and is said.
-fn packed_word(word: u32, code: u8) -> u32 {
-    if word & larp_shader::emit::SHIFT_IN_WORD != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(word = format_args!("{word:#x}"), "LARP_INLINE_SHIFTS: a table list's word uses bits 29-30"));
-    }
-    word | u32::from(code) << larp_shader::emit::SHIFT_IN_WORD_AT
+/// word that has them would not be read back as its slot: None.
+fn packed_word(word: u32, code: u8) -> Option<u32> {
+    (word & larp_shader::emit::SHIFT_IN_WORD == 0 && code <= 3)
+        .then_some(word | u32::from(code) << larp_shader::emit::SHIFT_IN_WORD_AT)
 }
 
 /// The temporaries of a bind, kept with the list's state so that a bind
@@ -961,12 +1167,14 @@ struct Scratch {
     starts: Vec<Placed>,
     selected: Vec<u32>,
     viewed: Vec<(u32, ResourceType)>,
+    /// [`State::list_block`]: the words of a stage's block.
+    block: Vec<u32>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, resolved_rtvs, words, starts, selected, viewed } = self;
+        let Scratch { values, made, addresses, constants, rtvs, resolved_rtvs, words, starts, selected, viewed, block } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -977,6 +1185,7 @@ impl Scratch {
         starts.reuse();
         selected.reuse();
         viewed.reuse();
+        block.reuse();
     }
 }
 
@@ -1742,7 +1951,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            constants_in_place();
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -2855,11 +3064,7 @@ fn promoted_view(list: &HostList, memo: &mut Memo, address: u64, size: u32) -> O
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
-    let stamp = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
-    if memo.promoted_stamp != stamp {
-        memo.promoted.clear();
-        memo.promoted_stamp = stamp;
-    }
+    promoted_stand(list, memo);
     let ask = Ask::sized(Who::RootCbv, u64::from(size));
     if let Some((gpu, shadow, filled)) = memo.promoted.get_mut(&(address, size)) {
         // A fill kept from before a shader of the list wrote its bytes:
@@ -2880,7 +3085,16 @@ fn promoted_view(list: &HostList, memo: &mut Memo, address: u64, size: u32) -> O
             _ => false,
         };
         if !stale {
-            let (gpu, shadow) = (*gpu, shadow.clone());
+            // (the map keeps it through this use; without the switch it is
+            // counted for the use, as before)
+            let counted;
+            let shadow: &std::sync::Arc<crate::shadow::Shadow> = if borrow_copies() {
+                shadow
+            } else {
+                counted = std::sync::Arc::clone(shadow);
+                &counted
+            };
+            let gpu = *gpu;
             if shadow.only_held() {
                 shadow.owned_use(list, address, promoted_len(size), ask);
             } else {
@@ -2938,6 +3152,18 @@ fn promoted_view(list: &HostList, memo: &mut Memo, address: u64, size: u32) -> O
         }
         crate::host::GPU_WRITTEN_CONSTANTS[2].fetch_add(1, Ordering::Relaxed);
     }
+    // Frame memory of the fed heap: from its copy, where the list stands,
+    // and not by a read of title memory at submission, by when the title may
+    // have put another frame's constants there (`LARP_FED_CBV_CARD`).
+    if fed_cbv_card() && crate::heapfeed::frame_memory(address, len) {
+        shadow.refresh(list, address, len, ask);
+        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+            if !crate::host::copy_keeps_refreshes() {
+                memo.promoted.insert((address, size), (gpu, shadow, Some(noted)));
+            }
+            return Some(gpu);
+        }
+    }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
     // (not kept where a title copy moves the refreshes' count only when it
@@ -2947,6 +3173,23 @@ fn promoted_view(list: &HostList, memo: &mut Memo, address: u64, size: u32) -> O
         memo.promoted.insert((address, size), (gpu, shadow, Some(noted)));
     }
     Some(gpu)
+}
+
+/// `LARP_FED_CBV_CARD` (off, for finding a fault: a copy and two barriers for
+/// each such buffer): constants of the graphics heap that are not on 256 bytes
+/// come from the heap's card copy. The idea is skuza-oss/vodka c29e142's
+/// (GPL-3.0), which their 85f9322 found to cost 2.7 times the frame inline.
+fn fed_cbv_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FED_CBV_CARD");
+        tracing::info!(
+            target: "larp_gpu::host",
+            "the graphics heap's constants off 256 bytes: {} (LARP_FED_CBV_CARD)",
+            if on { "copied on the card from the heap's copy" } else { "read from title memory at submission" }
+        );
+        on
+    })
 }
 
 /// The log's proof that list words are read as root constants
@@ -2971,6 +3214,266 @@ fn list_words_noted(program: &str, host: &larp_shader::emit::HostShader) {
     );
 }
 
+/// The log's proof that list words are read from a block of constants
+/// (`LARP_LIST_BLOCK`): said once, at the first bind of one.
+fn list_block_noted(program: &str, host: &larp_shader::emit::HostShader) {
+    static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if NOTED.load(Ordering::Relaxed) || NOTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!(
+        target: "larp_gpu::host",
+        program,
+        words = host.list_block.len(),
+        root_dwords = host.root_dwords(),
+        "LARP_LIST_BLOCK: the first bind of a block of list words; the shader reads those table entries' list words \
+         from b247, not from t252"
+    );
+}
+
+/// The promoted answers of `memo` ([`Memo::promoted`],
+/// [`Memo::promoted_srv`]) let go when what they rest on moved
+/// ([`Memo::promoted_stamp`]: the host list and its refreshes, the count
+/// of changes, the frame).
+fn promoted_stand(list: &HostList, memo: &mut Memo) {
+    let stamp = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+    if memo.promoted_stamp != stamp {
+        memo.promoted.clear();
+        memo.promoted_srv.clear();
+        memo.promoted_stamp = stamp;
+    }
+}
+
+/// Since the last frame-rate line, the binds of promoted table shader
+/// resource views (`LARP_PROMOTE_TABLE_SRV_CB`, [`promoted_srv`]): bound in
+/// place (the view's address on 256 bytes of its copy, all the program
+/// reads within the view), bound from a copy for not lying on 256 bytes,
+/// copied with zeros past the view's end (the program reads past it), the
+/// buffer of zeros (no view, a view of no bytes, or none of its bytes in a
+/// copy), and of the copies with zeros those made on the card (memory the
+/// GPU writes), and of the copies (from a copy or with zeros) those served
+/// by a fill kept from an earlier bind of the recording
+/// ([`promoted_srv_kept`]); and last, of those from a copy for not lying
+/// on 256 bytes, the ones made on the card, which are not kept: each is a
+/// copy between two draws with its barriers, the first thing to look at
+/// if the switch costs time on the card.
+pub(crate) static PROMOTED_SRVS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const SRV_IN_PLACE: usize = 0;
+const SRV_COPIED: usize = 1;
+const SRV_ZERO_TAIL: usize = 2;
+const SRV_ZEROS: usize = 3;
+const SRV_ZERO_TAIL_CARD: usize = 4;
+const SRV_KEPT: usize = 5;
+const SRV_COPIED_CARD: usize = 6;
+
+/// For the frame-rate line, with `LARP_PROMOTE_TABLE_SRV_CB` or
+/// `LARP_PROMOTE_ROOM_EXACT` on: the binds of promoted table shader
+/// resource views per frame ([`PROMOTED_SRVS`]) and the promotions of the
+/// programs translated since the start
+/// (`larp_shader::emit::promotion_counts`). The proof that the switches
+/// took.
+pub(crate) fn promoted_srv_line(frames: f64) {
+    if !larp_shader::emit::promote_table_srv() && !larp_shader::emit::promote_room_exact() {
+        return;
+    }
+    let b: Vec<f64> = PROMOTED_SRVS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let [programs, cbvs, srvs, cbvs_left, srvs_left] = larp_shader::emit::promotion_counts();
+    tracing::info!(
+        target: "larp_gpu::host",
+        room_exact = larp_shader::emit::promote_room_exact(),
+        table_srv = larp_shader::emit::promote_table_srv(),
+        "promoted table views: translated here since the start {programs} programs with promotions, {cbvs} constant \
+         views and {srvs} shader resource views promoted, {cbvs_left} constant views and {srvs_left} shader resource \
+         views left to their tables for the stage's room; shader resource views bound per frame: {:.1} in place, \
+         {:.1} from a copy (not on 256 bytes; {:.1} of them on the card), {:.1} copied with zeros past the view's end ({:.1} of them on the \
+         card), {:.1} zeros; of the copies {:.1} served by a fill kept from an earlier bind of the list \
+         (LARP_PROMOTE_TABLE_SRV_CB, LARP_PROMOTE_ROOM_EXACT)",
+        b[SRV_IN_PLACE],
+        b[SRV_COPIED],
+        b[SRV_COPIED_CARD],
+        b[SRV_ZERO_TAIL],
+        b[SRV_ZERO_TAIL_CARD],
+        b[SRV_ZEROS],
+        b[SRV_KEPT],
+    );
+}
+
+/// A promoted table shader resource view (`LARP_PROMOTE_TABLE_SRV_CB`):
+/// the `bytes` bytes at `address` a buffer view reads, bound as a root CBV
+/// of their own for a program that reads `reach` bytes of it at offsets
+/// fixed in its code (`larp_shader::emit::HostShader::constant_reads`).
+/// `block`: the view's address in a block the list handed out (its GPU
+/// address and the block's bytes from there), if it lies in one.
+///
+/// Through the table's raw view the program read the view's bytes, and
+/// zeros at and past the view's end and the end of its host copy
+/// (`descriptor/host.rs` `raw_window`, cut at the buffer's end). A root
+/// CBV has no end, so the bytes bound show the same:
+/// `larp_shader::emit::promoted_srv_fill` says how many of the view's
+/// bytes the program can read and how many zeros follow. With no zeros
+/// to show, the view is bound as a promoted constant view is
+/// ([`promoted_view`]: in place on 256 bytes, else copied, on the card
+/// for memory the GPU writes); with zeros, copied with them after it
+/// ([`promoted_srv_zeroed`]); with no bytes, the buffer of zeros. The
+/// copies filled at submission are kept for the recording as a promoted
+/// constant view's are ([`promoted_srv_kept`]): hundreds of draws binding
+/// one small view a program reads past copy it once. A
+/// constant view's bind reads past the view (`promoted_reach`); a shader
+/// resource view's never does.
+///
+/// The constant cache the root CBV is read through sees the shaders'
+/// writes before the draw: the title's barriers name shader resource or
+/// unordered access for such buffers, and with the switch on every global
+/// barrier that gives access to shader resources or unordered access after
+/// it gives it to constant buffers too (`crate::barriers` `Read::constants`),
+/// and the legacy UAV barriers on every resource of the title's legacy
+/// barrier calls become a global barrier that does
+/// (`crate::barriers::UAV_TO_CONSTANTS`).
+/// A copy on the card is in the constant buffer state behind its own
+/// barrier ([`HostList::card_constants_zeroed_gpu`]).
+fn promoted_srv(
+    list: &HostList,
+    memo: &mut Memo,
+    block: Option<(u64, u64)>,
+    address: u64,
+    bytes: u64,
+    reach: u32,
+) -> Option<u64> {
+    let reach = reach.max(4);
+    if address == 0 || crate::shadow::in_null_page(address) {
+        PROMOTED_SRVS[SRV_ZEROS].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    // In a block the list handed out that holds what the program reads of
+    // the view: its bytes are title memory's.
+    if let Some((gpu, left)) = block.filter(|&(_, left)| left >= bytes.min(u64::from(reach))) {
+        let (have, tail) = larp_shader::emit::promoted_srv_fill(bytes, left, reach);
+        if have > 0 && tail == 0 && gpu % 256 == 0 {
+            PROMOTED_SRVS[SRV_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+            return Some(gpu);
+        }
+        if have == 0 {
+            PROMOTED_SRVS[SRV_ZEROS].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        PROMOTED_SRVS[if tail == 0 { SRV_COPIED } else { SRV_ZERO_TAIL }].fetch_add(1, Ordering::Relaxed);
+        if let Some(gpu) = promoted_srv_kept(list, memo, address, have, reach) {
+            return Some(gpu);
+        }
+        return promoted_srv_filled(list, memo, address, have, reach, true);
+    }
+    let shadow = memo.find(address, 1, Asker::RootCbv);
+    let left = shadow.as_ref().map_or(0, |s| s.left(address));
+    let (have, tail) = larp_shader::emit::promoted_srv_fill(bytes, left, reach);
+    let Some(shadow) = shadow.filter(|_| have > 0) else {
+        PROMOTED_SRVS[SRV_ZEROS].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if tail == 0 {
+        let in_place = shadow.gpu(address) % 256 == 0;
+        PROMOTED_SRVS[if in_place { SRV_IN_PLACE } else { SRV_COPIED }].fetch_add(1, Ordering::Relaxed);
+        let gpu = promoted_view(list, memo, address, reach);
+        // (A fill is kept by [`promoted_view`]; a copy on the card never is.)
+        if !in_place && !crate::host::copy_keeps_refreshes() && !memo.promoted.contains_key(&(address, reach)) {
+            PROMOTED_SRVS[SRV_COPIED_CARD].fetch_add(1, Ordering::Relaxed);
+        }
+        return gpu;
+    }
+    PROMOTED_SRVS[SRV_ZERO_TAIL].fetch_add(1, Ordering::Relaxed);
+    if let Some(gpu) = promoted_srv_kept(list, memo, address, have, reach) {
+        return Some(gpu);
+    }
+    promoted_srv_zeroed(list, memo, &shadow, address, have, reach)
+}
+
+/// A copy [`promoted_srv_filled`] made earlier in the recording of the
+/// `have` bytes at `address` with zeros up to `reach`, still standing
+/// ([`Memo::promoted_srv`]): let go, and `None`, when a shader recorded in
+/// the list since writes its bytes (filled at submission, the copy holds
+/// them from before that write, which this bind comes after), as a kept
+/// fill of [`promoted_view`] is.
+fn promoted_srv_kept(list: &HostList, memo: &mut Memo, address: u64, have: u32, reach: u32) -> Option<u64> {
+    promoted_stand(list, memo);
+    let key = (address, have, reach);
+    let &(gpu, noted) = memo.promoted_srv.get(&key)?;
+    let now = list.gpu_writes_noted();
+    if noted != now {
+        if list.defers_gpu_write(address as usize, have as usize) {
+            memo.promoted_srv.remove(&key);
+            crate::host::GPU_WRITTEN_CONSTANTS[1].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        memo.promoted_srv.insert(key, (gpu, now));
+    }
+    PROMOTED_SRVS[SRV_KEPT].fetch_add(1, Ordering::Relaxed);
+    Some(gpu)
+}
+
+/// [`promoted_srv`] for a view whose program reads past what it shows:
+/// the `have` bytes at `address` of the host copy `shadow`, then zeros up
+/// to `reach`. Memory the GPU writes (a flight's shaders, memory it owns,
+/// a shader recorded before in this list), as [`promoted_view`] tells it:
+/// copied on the card where the list stands, with the zeros copied after
+/// it, and not kept (a shader may write the bytes between two draws of
+/// the list, as for [`promoted_view`]); otherwise filled at submission and
+/// kept ([`promoted_srv_filled`]), or with no room on the card filled and
+/// not kept.
+fn promoted_srv_zeroed(
+    list: &HostList,
+    memo: &mut Memo,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    have: u32,
+    reach: u32,
+) -> Option<u64> {
+    let len = u64::from(have);
+    let ask = Ask::sized(Who::RootCbv, len);
+    let (from, to) = (address as usize, (address + len) as usize);
+    let gpu_writes = (crate::host::late()
+        && crate::host::flights_write(from, to)
+        && !shadow.writes_stay()
+        && crate::host::flights_write_only(shadow, from, to))
+        || shadow.owned()
+        || list.defers_gpu_write(from, len as usize);
+    // Frame memory of the fed heap with `LARP_FED_CBV_CARD`: from its copy
+    // too, as [`promoted_view`] does (not kept here).
+    let from_copy = gpu_writes || (fed_cbv_card() && crate::heapfeed::frame_memory(address, len));
+    if from_copy {
+        shadow.refresh(list, address, len, ask);
+        if let Some(gpu) = list.card_constants_zeroed_gpu(shadow, address, len, u64::from(reach)) {
+            PROMOTED_SRVS[SRV_ZERO_TAIL_CARD].fetch_add(1, Ordering::Relaxed);
+            return Some(gpu);
+        }
+        if shadow.owned() {
+            crate::regions::refused(crate::regions::Refused::Constants, from, len as usize);
+        }
+    }
+    promoted_srv_filled(list, memo, address, have, reach, !gpu_writes)
+}
+
+/// The `have` bytes of title memory at `address` filled into the list's
+/// upload memory at submission, as a root view's are ([`root_view`]), with
+/// zeros written after them up to `reach` (on 256 bytes): the root CBV of
+/// a promoted table shader resource view ([`promoted_srv`]). With `keep`,
+/// kept for the recording ([`Memo::promoted_srv`], [`promoted_srv_kept`]),
+/// unless a title copy moves the refreshes' count only when it touches a
+/// refreshed span (`LARP_COPY_KEEPS_REFRESHES`: a fill marks none), as
+/// [`promoted_view`] keeps its fills.
+fn promoted_srv_filled(list: &HostList, memo: &mut Memo, address: u64, have: u32, reach: u32, keep: bool) -> Option<u64> {
+    let room = u64::from(reach.max(have)).next_multiple_of(256);
+    let noted = list.gpu_writes_noted();
+    let (gpu, to) = list.scratch(room)?;
+    // SAFETY: `room` bytes of the list's upload memory, ours until the list
+    // is reset; the fill writes the first `have` of them at submission.
+    unsafe { std::ptr::write_bytes(to.add(have as usize), 0, (room - u64::from(have)) as usize) };
+    list.defer_fill(to, address as *const u8, have as usize, crate::host::StepFrom::FillRoot);
+    if keep && !crate::host::copy_keeps_refreshes() {
+        promoted_stand(list, memo);
+        memo.promoted_srv.insert((address, have, reach), (gpu, noted));
+    }
+    Some(gpu)
+}
+
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
 /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
 /// its address (`State::root_uav`, `State::root_srv`), or in a block
@@ -2981,7 +3484,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<LentCopy>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -3196,9 +3699,155 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
     }
 }
 
+/// `LARP_PROMOTE_TABLE_SRV_CB`: hundreds of draws of one recording that bind
+/// one small view their program reads past (zeros after it, or not on 256
+/// bytes) copy it once. Commit 9ec0a06 alone copied it at every draw, as the
+/// promoted constant views did before their memo (39 to 76 ms a frame,
+/// 14/12/2026).
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; a list never submitted, no title"]
+fn a_promoted_srv_copy_is_made_once_a_recording() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let mut memo = Memo::default();
+    let bytes = vec![0xA5u8; 512];
+    let address = bytes.as_ptr() as u64;
+    // (view bytes, reach, the view's place in the block): zeros past its end; then not on 256 bytes.
+    let mut first = Vec::new();
+    for (view, reach, at) in [(60, 256, 0x1_0000), (256, 64, 0x1_0010)] {
+        let mut bind = || promoted_srv(&list, &mut memo, Some((at, 512)), address, view, reach).unwrap();
+        let one = bind();
+        assert_eq!(one % 256, 0, "a root CBV lies on 256 bytes");
+        for draw in 0..300 {
+            assert_eq!(bind(), one, "draw {draw} of a view of {view} bytes read to {reach} copied it again");
+        }
+        first.push(one);
+    }
+    assert_ne!(first[0], first[1], "another reach is another copy");
+    list.close();
+    list.release();
+    drop(bytes);
+}
+
+#[cfg(test)]
+mod list_block_tests {
+    use super::ListBlock;
+
+    /// A block is given again only for the same words on the same host list since the same
+    /// reset: past it, the list's scratch memory is another list's (the next frame's), and
+    /// the same address may hold anything.
+    #[test]
+    fn a_block_stands_only_on_its_list_until_its_reset() {
+        let (list, reset, other) = (crate::host::fresh_id(), crate::host::fresh_id(), crate::host::fresh_id());
+        assert_eq!(ListBlock::default().stands(0, &[]), None);
+        let block = ListBlock { list, gpu: 0x1_0000, words: vec![5, 7 | 1 << 29, 9] };
+        assert_eq!(block.stands(list, &[5, 7 | 1 << 29, 9]), Some(0x1_0000));
+        for id in [reset, other, 0] {
+            assert_eq!(block.stands(id, &[5, 7 | 1 << 29, 9]), None, "{id}");
+        }
+        // Another slot, another shift, a block's first words alone, or more words: written anew.
+        for words in [&[5, 8 | 1 << 29, 9][..], &[5, 7 | 2 << 29, 9], &[5, 7 | 1 << 29], &[5, 7 | 1 << 29, 9, 0], &[]] {
+            assert_eq!(block.stands(list, words), None, "{words:x?}");
+        }
+    }
+
+    /// The words of a block are the list's own, and none past its end.
+    #[test]
+    fn a_word_past_the_list_is_none() {
+        assert_eq!(super::word_at(&[5, 7], &[], 1, None), Some(7));
+        assert_eq!(super::word_at(&[5, 7], &[], 2, None), None);
+    }
+
+    /// The largest block lies in one allocation of a list's scratch memory, on 256 bytes,
+    /// inside what one constant view may show.
+    #[test]
+    fn the_largest_block_never_meets_a_views_64_kib() {
+        let most = larp_shader::emit::LIST_BLOCK_MOST as u64 * 4;
+        assert!(most <= 1 << 16);
+        assert!(most.next_multiple_of(256) <= crate::host::SCRATCH_FIRST);
+    }
+}
+
 #[cfg(test)]
 mod inline_shift_tests {
-    use super::packed_word;
+    use super::{carries_shifts, code_of, packed_word};
+
+    /// A shift the two bits cannot say is refused, never cut to them: a shader
+    /// that took the cut one would read its buffer at a wrong address.
+    #[test]
+    fn a_shift_that_does_not_fit_is_refused() {
+        for shift in 0..=300u32 {
+            let fits = matches!(shift, 0 | 4 | 8 | 12);
+            assert_eq!(code_of(shift).is_some(), fits, "{shift}");
+            if let Some(code) = code_of(shift) {
+                assert_eq!(u32::from(code) * 4, shift);
+            }
+        }
+        assert_eq!(code_of(u32::MAX), None);
+    }
+
+    /// A word that uses bit 29 or 30 already is refused, and so is a code past two bits.
+    #[test]
+    fn a_word_with_the_shift_bits_in_use_is_refused() {
+        for bits in [1u32 << 29, 1 << 30, 3 << 29] {
+            for word in [0, 5, larp_shader::emit::CONSTANTS_IN_HEAP | 7] {
+                for code in 0..4u8 {
+                    assert_eq!(packed_word(word | bits, code), None, "{word:#x} {bits:#x} {code}");
+                }
+            }
+        }
+        assert_eq!(packed_word(5, 4), None);
+    }
+
+    /// The same of a real heap's slot: its shift, the count of changes and the check agree.
+    #[test]
+    fn a_heap_slots_new_shift_is_seen_by_the_lists_check() {
+        if crate::host::host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = crate::descriptor::host::HostHeap::new(false, 64).expect("a host view heap");
+        heap.set_shift(5, 4);
+        let (epoch, words) = (heap.shift_epoch(), [5u32]);
+        let codes = [super::shift_code(&heap, 5).unwrap()];
+        assert_eq!(codes, [1]);
+        heap.set_shift(5, 4);
+        assert_eq!(heap.shift_epoch(), epoch);
+        heap.set_shift(5, 12);
+        assert_ne!(heap.shift_epoch(), epoch);
+        assert!(!carries_shifts(&words, &codes, |w| super::shift_code(&heap, w)));
+        assert_eq!(packed_word(5, super::shift_code(&heap, 5).unwrap()), Some(5 | 3 << 29));
+        // One that does not fit refuses the word.
+        heap.set_shift(5, 300);
+        assert_eq!(super::shift_code(&heap, 5), None);
+    }
+
+    /// A slot whose shift changes while its list's words stay the same (its view made
+    /// again at another place of the host's memory): the list no longer carries what the
+    /// slot holds, and is written again; as before, it stands again.
+    #[test]
+    fn a_slot_with_another_shift_and_the_same_word_is_noticed() {
+        let words = [3u32, 7, larp_shader::emit::CONSTANTS_IN_HEAP | 9];
+        let mut held = [0u32; 8];
+        held[7] = 4;
+        let now = |held: &[u32; 8], w: u32| {
+            if w & larp_shader::emit::CONSTANTS_IN_HEAP != 0 { Some(0) } else { code_of(held[w as usize]) }
+        };
+        let codes: Vec<u8> = words.iter().map(|&w| now(&held, w).unwrap()).collect();
+        assert_eq!(codes, [0, 1, 0]);
+        assert!(carries_shifts(&words, &codes, |w| now(&held, w)));
+        for other in [0, 8, 12] {
+            held[7] = other;
+            assert!(!carries_shifts(&words, &codes, |w| now(&held, w)), "shift 4 to {other}");
+        }
+        // One that no longer fits is never taken for the old one.
+        held[7] = 20;
+        assert!(!carries_shifts(&words, &codes, |w| now(&held, w)));
+        held[7] = 4;
+        assert!(carries_shifts(&words, &codes, |w| now(&held, w)));
+        // A list written with fewer shifts than words is not trusted.
+        assert!(!carries_shifts(&words, &codes[..2], |w| now(&held, w)));
+    }
 
     /// `LARP_INLINE_SHIFTS`: a word with its shift reads back as the slot and the shift
     /// the shader takes from it (`lower.rs` `heap_slot`, `listed_packed_shift`), for every
@@ -3210,7 +3859,7 @@ mod inline_shift_tests {
         for slot in slots.chain([larp_shader::emit::CONSTANTS_IN_HEAP | 0x07FF_FFFF, larp_shader::emit::CONSTANTS_IN_HEAP]) {
             for code in 0..4u8 {
                 let code = if slot & larp_shader::emit::CONSTANTS_IN_HEAP != 0 { 0 } else { code };
-                let w = packed_word(slot, code);
+                let w = packed_word(slot, code).expect("a free word");
                 assert_eq!(w & keep, slot, "{slot:#x} {code}");
                 assert_eq!(w >> (larp_shader::emit::SHIFT_IN_WORD_AT - 2) & 12, 4 * u32::from(code), "{slot:#x} {code}");
                 // The heap view's place: the word shifted by 4 drops the flag and the shift.
@@ -3370,6 +4019,8 @@ impl State {
             part,
             scratch,
             shift_pack,
+            list_blocks,
+            list_block_binds: _,
             memo,
             input_vertex,
             input_index,
@@ -3461,6 +4112,10 @@ impl State {
         shift_pack.on = false;
         shift_pack.codes.clear();
         shift_pack.epoch = 0;
+        for b in list_blocks.iter_mut() {
+            b.gpu = 0;
+            b.words.reuse();
+        }
         memo.clear();
         *input_vertex = None;
         *input_index = None;
@@ -3962,7 +4617,14 @@ impl State {
     /// and the constants' layout are skuza-oss/vodka's (779af6e4, GPL-3.0;
     /// larpcity/larp PR #930 by wh1te-rgb, Swaizhd).
     fn rr_dispatch_seen(&self, list: &HostList, p: &HostPipeline) {
-        if !crate::rr::ready() {
+        // `LARP_FG_CAMERA`: the same constants, for frame generation.
+        if crate::dlssfg::wants_card_camera() && p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("71883e40620a567a")) {
+            let words = self.rr_view_words(1, 152, 0, crate::dlssfg::CARD_CAMERA_WORDS);
+            if !words.is_empty() {
+                crate::dlssfg::note_card_camera(&words);
+            }
+        }
+        if !crate::rr::asked() || !crate::rr::ready() {
             return;
         }
         if p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("71883e40620a567a")) {
@@ -3985,6 +4647,37 @@ impl State {
         {
             crate::rr::note_hit_distance(resource);
         }
+    }
+
+    /// FAVELA: right after an indirect dispatch of `p` (the title makes no
+    /// other of it), with `LARP_RR_WATER`: the water its ray prepass read is
+    /// kept for Ray Reconstruction's guides ([`crate::rr::water`]). The hashes
+    /// and the table's offsets are skuza-oss/vodka's (a7faaf5, GPL-3.0).
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::rr::asked() || !crate::rr::water::on() || !crate::rr::ready() {
+            return;
+        }
+        let prepass = |hash: &str| crate::rr::water::PREPASSES.iter().any(|p| hash.eq_ignore_ascii_case(p));
+        if p.stages.iter().any(|s| prepass(&s.shader.hash))
+            && let Some(bound) = self.rr_water_bound()
+            && crate::rr::water::keep(list, bound)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The two textures the water ray prepass reads, each by its first mip
+    /// and plane. Views of memory are none of these.
+    fn rr_water_bound(&self) -> Option<crate::rr::water::Bound> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else {
+            return None;
+        };
+        let read = |dwords: u64| match crate::descriptor::view(table + dwords * 4)? {
+            View::Shader(r, None) => Some(r),
+            View::Shader(r, Some(d)) if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[6] == 0 => Some(r),
+            _ => None,
+        };
+        Some(crate::rr::water::Bound { surface: read(72)?, depth: read(24)? })
     }
 
     /// [`State::targets_viewed`] with `LARP_OPT_RTV_DEDUP=1`: the same views,
@@ -4324,7 +5017,7 @@ impl State {
         if kind == USER_VIEW_BIAS {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1));
+            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1).map(Lent::Own));
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
@@ -4398,6 +5091,23 @@ impl State {
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready
+    }
+
+    /// `LARP_HAIR_TABLES`: the two colour tables bound to the hair's resolve, if
+    /// `p` is one (`crate::hairtables`).
+    fn note_hair_tables(&self, p: &crate::pipeline::host::HostPipeline) {
+        if !crate::hairtables::on() || !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            return;
+        }
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
     }
 
     /// The bound heap holding `handle`.
@@ -4501,7 +5211,7 @@ impl State {
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies.push((false, shadow.into_own(), v.address, u64::from(v.size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -4528,7 +5238,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow.into_own(), v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
         true
@@ -4607,6 +5317,17 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let _cs = crate::cpustages::scope(crate::cpustages::Stage::DBind);
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): inside a title draw or dispatch call,
+        // this bind's time and what its programs can write.
+        let _census = crate::prepparts::bind(|| {
+            let mut wrote = crate::prepparts::Wrote::default();
+            for stage in &p.stages {
+                let t = stage.translated();
+                wrote.memory |= t.stores;
+                wrote.images |= t.stores_images;
+            }
+            wrote
+        });
         let cs_mark = crate::cpustages::scope(crate::cpustages::Stage::DMark);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -4628,6 +5349,9 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        if !compute && crate::facewatch::on() {
+            self.watch_face(p);
+        }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -4710,9 +5434,10 @@ impl State {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
-            // the console's structures, which nothing builds.
-            if plan.memory && !plan.structures {
-                crate::rt::walks_unbuilt(&stage.shader.hash);
+            // the console's structures, which nothing builds (left out where
+            // `LARP_DROP_UNBUILT_RT` says so: AMD and Intel).
+            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+                return false;
             }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
@@ -4786,7 +5511,13 @@ impl State {
                         // The list word the shader reads as a root constant
                         // (`LARP_LIST_WORD_ROOT`): the one the lists just
                         // made hold; past a list's words, the null slot.
-                        values[u.index as usize] = match self.list_word(compute, u.slot, u.dword / 8) {
+                        // With `LARP_INLINE_SHIFTS` the word as the list
+                        // holds it, with its shift: the shader takes the
+                        // shift from it as from a loaded word.
+                        let packs = (inline_shifts() && !t.replaced && self.heaps[0] != 0)
+                            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+                            .flatten();
+                        values[u.index as usize] = match self.list_word(compute, u.slot, u.dword / 8, packs) {
                             Some(word) => word,
                             None => {
                                 once!(
@@ -4823,6 +5554,26 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            // The list words the shader reads from a block of constants
+            // (`LARP_LIST_BLOCK`), as those it reads as root constants above.
+            if let Some(param) = stage.list_block {
+                let heap = (self.heaps[0] != 0)
+                    .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+                    .flatten();
+                let null = heap.map_or(0, |h| h.title_null());
+                let packs = heap.filter(|_| inline_shifts() && !t.replaced);
+                let at = match stage.shader.stage {
+                    "compute" => 0,
+                    "pixel" => 1,
+                    _ => 2,
+                };
+                let Some(gpu) = self.list_block(list, compute, at, &t.host, null, packs) else {
+                    return false;
+                };
+                list_block_noted(&stage.shader.hash, &t.host);
+                // SAFETY: an open list; the list holds the block until its reset.
+                unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+            }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             let cs_views = crate::cpustages::scope(crate::cpustages::Stage::DRootViews);
@@ -4921,10 +5672,15 @@ impl State {
             // Promoted table constant views (`LARP_PROMOTE_TABLE_CBV`):
             // the view's bytes bound as a root CBV of their own, as a
             // root view's are above. A table the title did not set, or
-            // a view that is not a constant view, reads zeros.
+            // a view that is not a constant view, reads zeros. A promoted
+            // table shader resource view (`LARP_PROMOTE_TABLE_SRV_CB`, its
+            // dword marked `PROMOTED_SRV`): the buffer view's bytes, and
+            // zeros past its end ([`promoted_srv`]).
             drop(cs_views);
             let cs_promoted = crate::cpustages::scope(crate::cpustages::Stage::DPromoted);
             for &(table, dword, param, reach) in &stage.promoted_cbvs {
+                let srv = dword & larp_shader::emit::PROMOTED_SRV != 0;
+                let dword = dword & !larp_shader::emit::PROMOTED_SRV;
                 let view = match self.roots_ref(compute).get(usize::from(table)) {
                     Some(&Root::Table(base)) => {
                         crate::descriptor::view(base + u64::from(dword) * 4)
@@ -4932,6 +5688,20 @@ impl State {
                     _ => None,
                 };
                 let gpu = match view {
+                    Some(view) if srv => match crate::descriptor::host::buffer_range(&view) {
+                        Some((address, bytes)) => {
+                            let block = self.upload_view(list, address).map(|(_, _, gpu, left)| (gpu, left));
+                            promoted_srv(list, &mut self.memo, block, address, bytes, reach)
+                        }
+                        None => {
+                            PROMOTED_SRVS[SRV_ZEROS].fetch_add(1, Ordering::Relaxed);
+                            None
+                        }
+                    },
+                    None if srv => {
+                        PROMOTED_SRVS[SRV_ZEROS].fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
                     Some(View::Constant(address, size)) if address != 0 && size != 0 => {
                         let block = self
                             .upload_view(list, address)
@@ -5045,7 +5815,7 @@ impl State {
                         once!("root UAV: of a buffer whose host copy shaders cannot write");
                         return None;
                     }
-                    Some((a, s))
+                    Some((a, s.into_own()))
                 });
                 let Some(index) = host.dynamic(1) else {
                     return false;
@@ -5694,11 +6464,12 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.note_hair_tables(p);
         if !self.bind(list, p, true) {
             self.note_dropped();
             return;
         }
-        if crate::rr::asked() {
+        if crate::rr::asked() || crate::dlssfg::wants_card_camera() {
             self.rr_dispatch_seen(list, p);
         }
         // FAVELA (16/12, port of the Kelvaroq contributors' Arc exposure wait, item I3 of the
@@ -5724,6 +6495,9 @@ impl State {
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
+        if crate::passrepeats::on() {
+            self.note_repeat(p, Some([x, y, z]), 0);
+        }
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
@@ -6487,6 +7261,57 @@ impl State {
         }
     }
 
+    /// `LARP_PASS_REPEATS` (`crate::passrepeats`): what the dispatch about to be recorded reads,
+    /// as far as the CPU sees it, against the frames before. `groups`: none for an indirect
+    /// dispatch, whose arguments lie at title address `arguments`.
+    #[cold]
+    fn note_repeat(&self, p: &HostPipeline, groups: Option<[u32; 3]>, arguments: u64) {
+        let Some(first) = p.stages.first() else { return };
+        let roots = self.roots_ref(true);
+        let mut now = crate::passrepeats::Inputs::new(groups);
+        now.address(arguments);
+        for root in roots {
+            if let Root::Constants(c) = root {
+                now.root(c.as_slice());
+            }
+        }
+        for stage in &p.stages {
+            for &(slot, _) in &stage.root_cbvs {
+                if let Some(&Root::View(address, size)) = roots.get(usize::from(slot)) {
+                    now.buffer(address, size);
+                }
+            }
+            for &(slot, _) in stage.root_srvs.iter().chain(&stage.root_uavs) {
+                if let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) {
+                    now.address(address);
+                }
+            }
+            for &(table, dword, _, _) in &stage.promoted_cbvs {
+                // (without the mark of a promoted shader resource view)
+                let dword = dword & !larp_shader::emit::PROMOTED_SRV;
+                if let Some(&Root::Table(base)) = roots.get(usize::from(table))
+                    && let Some(view) = crate::descriptor::view(base + u64::from(dword) * 4)
+                {
+                    now.view(&view);
+                }
+            }
+            for table_plan in &stage.plan.tables {
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else { continue };
+                let named = table_plan.named.iter().enumerate().filter(|(_, n)| n.is_some()).map(|(k, _)| k as u32);
+                let picked = table_plan.indexed.iter().map(|index| {
+                    let constant = self.user_value(true, index.constant_slot, RootType::Constants, index.constant_dword);
+                    index.byte_offset.wrapping_add(constant << index.shift) / 32
+                });
+                for k in named.chain(picked).filter(|&k| k < LIST_MOST) {
+                    if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
+                        now.view(&view);
+                    }
+                }
+            }
+        }
+        crate::passrepeats::note(&first.shader.hash, &now);
+    }
+
     /// What a draw or dispatch runs, for the device-removed report
     /// (diagnostics): the pipeline, then per stage the user data it gets
     /// (with the view at that heap index, if one is), the host addresses
@@ -6614,6 +7439,42 @@ impl State {
                 pickwatch::floats(&program, table, values);
             }
         }
+    }
+
+    /// FAVELA (22/12), measuring only (`LARP_FACE_WATCH`): if this draw makes a decorated skin, what
+    /// the slots its program reads hold now (`crate::facewatch`).
+    fn watch_face(&self, p: &HostPipeline) {
+        use crate::facewatch;
+        /// The face program of each pixel shader seen, by its address (shaders are never let go), with
+        /// the title's name.
+        type Known = crate::host::FastMap<usize, Option<(facewatch::Program, String)>>;
+        thread_local! {
+            static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::new(Known::default());
+        }
+        let at = self.heaps[0];
+        if at == 0 {
+            return;
+        }
+        let heap = crate::descriptor::heap(at as This);
+        facewatch::again(at, heap);
+        let Some(stage) = p.stages.last() else { return };
+        KNOWN.with_borrow_mut(|known| {
+            let face = known.entry(std::sync::Arc::as_ptr(&stage.shader) as usize).or_insert_with(|| {
+                let name = stage.shader.title_name()?;
+                Some((facewatch::program(name)?, name.to_owned()))
+            });
+            let Some((program, name)) = face else { return };
+            let Some(&Root::Table(table)) = self.roots_ref(false).get(1) else { return };
+            let view = |dword: u32| crate::descriptor::view(table + u64::from(dword) * 4);
+            let Some(View::Constant(constants, _)) = view(program.constants) else { return };
+            let records = view(program.records).and_then(|v| crate::descriptor::host::buffer_range(&v)).map_or(0, |r| r.0);
+            let word = |at: u64| {
+                let mut bytes = [0u8; 4];
+                (at > 0xFFFF && crate::host::read_title(at as *const u8, &mut bytes)).then(|| u32::from_le_bytes(bytes))
+            };
+            let slots = facewatch::slots(*program, constants, records, word);
+            facewatch::drew(*program, name, at, heap, &slots);
+        });
     }
 
     /// The heap of the element stride table of the bound view heap
@@ -7330,9 +8191,13 @@ impl State {
                         // carries where it lies ([`State::fresh_shifts`]), the
                         // stage's own with its slots' shifts now.
                         for (i, &word) in from.iter().enumerate() {
-                            let code = codes.get(i).copied().unwrap_or_else(|| shift_code(host, word));
+                            let code = codes.get(i).copied().or_else(|| shift_code(host, word));
+                            let Some(packed) = code.and_then(|c| packed_word(word, c)) else {
+                                shift_refused(word);
+                                return None;
+                            };
                             // SAFETY: as below.
-                            unsafe { to.add(at + i).write(packed_word(word, code)) };
+                            unsafe { to.add(at + i).write(packed) };
                         }
                     } else {
                         // SAFETY: room for `away` words at `to`, of the list's
@@ -7828,16 +8693,93 @@ impl State {
     /// loading it from the list (`larp_shader::emit::USER_LIST_WORD`,
     /// `LARP_LIST_WORD_ROOT`). None where the bind made no list of that
     /// table or the entry lies past the list's words.
-    fn list_word(&self, compute: bool, slot: u8, entry: u32) -> Option<u32> {
+    ///
+    /// With `LARP_INLINE_SHIFTS` (`packs`: on, and the stage's program a
+    /// translation) the word as the list holds it, its slot's shift in bits
+    /// 29-30 ([`packed_word`]): a table's list with the shift it carries where
+    /// it lies ([`Built::shift_codes`], after [`State::fresh_shifts`]), the
+    /// stage's own with its slot's shift now, as [`State::put`] wrote it.
+    fn list_word(
+        &self,
+        compute: bool,
+        slot: u8,
+        entry: u32,
+        packs: Option<&crate::descriptor::host::HostHeap>,
+    ) -> Option<u32> {
         let placed = self.scratch.starts.iter().find(|p| p.slot == slot)?;
-        let k = entry as usize;
-        if k >= placed.len {
-            return None;
+        let (words, codes) = self.placed_words(compute, placed);
+        word_at(words, codes, entry, packs)
+    }
+
+    /// The block of list words of a stage translated as `host`
+    /// (`LARP_LIST_BLOCK`, `larp_shader::emit::SLOT_LIST_BLOCK`), whose lists
+    /// [`State::table_lists`] has just made: its host address. Each word is the
+    /// one its list holds at this bind ([`State::list_word`]); past a list's
+    /// words, the null slot. `at`: the kind of stage ([`State::list_blocks`]);
+    /// `packs`: as for `list_word`. The words the last block of that kind holds
+    /// are not written again while the list stands ([`ListBlock::stands`]).
+    /// None without scratch memory.
+    fn list_block(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        at: usize,
+        host: &larp_shader::emit::HostShader,
+        null: u32,
+        packs: Option<&crate::descriptor::host::HostHeap>,
+    ) -> Option<u64> {
+        let mut words = std::mem::take(&mut self.scratch.block);
+        words.clear();
+        {
+            // The list of the entry before: the entries of one table follow each
+            // other, mostly, and a list is found once for them.
+            let mut last: Option<(u8, (&[u32], &[u8]))> = None;
+            for &(slot, entry) in &host.list_block {
+                if last.is_none_or(|(s, _)| s != slot) {
+                    let placed = self.scratch.starts.iter().find(|p| p.slot == slot);
+                    last = placed.map(|p| (slot, self.placed_words(compute, p)));
+                }
+                let word = last.and_then(|(_, (list, codes))| word_at(list, codes, entry, packs));
+                if word.is_none() {
+                    once!(slot, entry, "LARP_LIST_BLOCK: an entry past its list's words, it reads the null slot");
+                }
+                words.push(word.unwrap_or(null));
+            }
         }
-        match placed.source {
-            Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
-            Source::Own(start) => self.scratch.words.get(start + k).copied(),
+        let id = list.id();
+        let stands = self.list_blocks[at].stands(id, &words);
+        let gpu = stands.or_else(|| {
+            let Some((gpu, to)) = list.scratch(words.len() as u64 * 4) else {
+                once!("draw: dropped, no scratch memory for a stage's block of list words");
+                return None;
+            };
+            // SAFETY: room for these words of the list's scratch memory, on 256
+            // bytes, which nothing else writes.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to.cast::<u32>(), words.len()) };
+            let block = &mut self.list_blocks[at];
+            (block.list, block.gpu) = (id, gpu);
+            std::mem::swap(&mut block.words, &mut words);
+            Some(gpu)
+        });
+        self.scratch.block = words;
+        self.list_block_binds[usize::from(stands.is_some())] += 1;
+        if self.list_block_binds[0] + self.list_block_binds[1] >= LIST_BLOCKS_TOLD {
+            list_blocks_told(std::mem::take(&mut self.list_block_binds));
         }
+        gpu
+    }
+
+    /// The words of the list at `placed` as they lie in its memory, without
+    /// their shifts, and the shifts it carries (none for a stage's own list).
+    fn placed_words(&self, compute: bool, placed: &Placed) -> (&[u32], &[u8]) {
+        let (words, codes): (&[u32], &[u8]) = match placed.source {
+            Source::Table(at) => {
+                let built = self.built_ref(compute, at);
+                (&built.words, &built.shift_codes)
+            }
+            Source::Own(start) => (self.scratch.words.get(start..).unwrap_or(&[]), &[]),
+        };
+        (&words[..words.len().min(placed.len)], codes)
     }
 
     fn built_ref(&self, compute: bool, at: At) -> &Built {
@@ -7893,11 +8835,14 @@ impl State {
             self.shift_pack.epoch = host.shift_epoch();
             self.shift_pack.codes.clear();
             for (i, &word) in words.iter().enumerate() {
-                let code = shift_code(host, word);
+                let Some((code, packed)) = shift_code(host, word).and_then(|c| Some((c, packed_word(word, c)?))) else {
+                    shift_refused(word);
+                    return None;
+                };
                 self.shift_pack.codes.push(code);
                 // SAFETY: room for these words of the list's scratch memory,
                 // which nothing else writes.
-                unsafe { to.add(i).write(packed_word(word, code)) };
+                unsafe { to.add(i).write(packed) };
             }
             return Some((chunk, offset));
         }
@@ -7937,13 +8882,19 @@ impl State {
         if built.shift_epoch == epoch {
             return Some(());
         }
-        let same = built.shift_codes.len() == built.words.len()
-            && built.words.iter().zip(&built.shift_codes).all(|(&w, &c)| shift_code(host, w) == c);
-        if same {
+        if carries_shifts(&built.words, &built.shift_codes, |w| shift_code(host, w)) {
             built.shift_epoch = epoch;
             return Some(());
         }
-        INLINE_SHIFTS_REWRITTEN.fetch_add(1, Ordering::Relaxed);
+        // (A slot a live list names shows the same view until the list ends,
+        // `crate::descriptor::stage`: this is an alarm. Writing the list again
+        // does not mend the draws recorded before.)
+        if INLINE_SHIFTS_REWRITTEN.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                target: "larp_gpu::host",
+                "LARP_INLINE_SHIFTS: a slot named by a live list changed its shift (must never happen): the list is written again, and draws recorded before it may have read up to 12 bytes off"
+            );
+        }
         let words = std::mem::take(&mut built.words);
         let put = self.put(list, heap_key, host, &words);
         let codes = std::mem::take(&mut self.shift_pack.codes);
@@ -8761,18 +9712,28 @@ impl State {
     }
 
     /// The width and height of the texture a compute program reads or writes by table 1 at
-    /// `offset` (dwords), where it uses one there.
+    /// `offset` (dwords), where it uses one there: what the title gave it, at the level the view
+    /// is of.
+    ///
+    /// FAVELA (22/12): this took them from `HostTexture::shape`, which is levels and slices (1
+    /// and 1 for all of these), so a trace of half the screen's width counted as wide as the
+    /// screen, and at global illumination high the reflections' filters and the water's resolve
+    /// were dispatched from the records meant for ultra.
     fn table_extent(&self, p: &HostPipeline, offset: u32) -> Option<(u64, u64)> {
         let t = p.stages.first()?.translated();
         let u = t.used.iter().find(|u| u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset)?;
         let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
             return None;
         };
-        match crate::descriptor::view(table + u64::from(offset) * 4)? {
-            View::Shader(r, _) | View::Unordered(r, ..) => crate::resource::host_copy(r as This)
-                .map(|t| (u64::from(t.shape()[0]), u64::from(t.shape()[1]))),
-            _ => None,
-        }
+        // (the words of a texture's view its level is in: `MostDetailedMip`, `MipSlice`)
+        let (texture, level) = match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Shader(r, view) => (r as This, view.map_or(0, |v| v[4])),
+            View::Unordered(r, _, view) => (r as This, view.map_or(0, |v| v[2])),
+            _ => return None,
+        };
+        // (none for a buffer)
+        crate::resource::host_copy(texture)?;
+        Some(level_extent(crate::resource::extent(texture), level))
     }
 
     /// FAVELA (2026-12-20): the opaque reflections' two spatial filters at full resolution (global
@@ -8887,6 +9848,9 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH {
+            self.note_hair_tables(p);
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8935,10 +9899,24 @@ impl State {
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
             // (the full-resolution water record past the group limit: in parts, VODKA v0.7.1)
             .filter(|_| !water.split && !filter_split);
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
+        // FAVELA 22/12 (`LARP_PREP_LAZY_SIG`): `zip` asks for the
+        // signature at every indirect execution, draws included.
+        let parts = if crate::perf_flags::prep_lazy_sig() {
+            based
+                .filter(|_| exempt.is_none())
+                .and_then(|b| host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).map(|s| (b, s)))
+        } else {
+            based
+                .filter(|_| exempt.is_none())
+                .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32))
+        };
+        // Ahead of the refresh and of the fetch (`LARP_WINDOW_FENCE`).
+        if needs_window_mask_wait(p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())), window_fence) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
+        // The buffer executed from where it is not the host copy's own.
+        let own: ID3D12Resource;
+        let (bounded, at): (&ID3D12Resource, u64) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -8955,15 +9933,35 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            // (With `LARP_GUARD_RT_DISPATCH=1` the ray traced lighting's are clamped too, whole.)
+            let guard = parts.is_none()
+                && kind == DISPATCH
+                && max != 0
+                && crate::indirect::guard_on()
+                && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()));
+            let unclamped = parts.is_none() && !guard;
+            let (bounded, at) = if parts.is_some() {
+                let Some((split, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                own = split;
+                (&own, at)
+            } else if guard {
+                let counted = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                let Some((whole, at)) = crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, counted)
+                else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                own = whole;
+                (&own, at)
+            } else if borrow_copies() {
+                // (`args` holds the copy past the call)
+                (&args.buffer, offset)
             } else {
-                Some((args.buffer.clone(), offset))
-            };
-            let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                own = args.buffer.clone();
+                (&own, offset)
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -8972,7 +9970,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -8995,7 +9993,7 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if kind == DISPATCH && crate::rr::asked() {
+        if kind == DISPATCH && (crate::rr::asked() || crate::dlssfg::wants_card_camera()) {
             self.rr_dispatch_seen(list, &p);
         }
         // FAVELA (16/12, port of the Kelvaroq contributors' RT gathers' ordering, items A2/I1 of
@@ -9014,6 +10012,9 @@ impl State {
         });
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("indirect"));
+        if kind == DISPATCH && crate::passrepeats::on() {
+            self.note_repeat(&p, None, arguments);
+        }
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,
@@ -9035,6 +10036,9 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`, RE-PREPARO §5.2): counted
+        // and timed, the call into the driver alone.
+        let census = crate::prepparts::indirect(max, counter.is_some(), arguments, len, parts.is_some());
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -9042,21 +10046,22 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(&**signature, 1, bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    &*signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
         };
+        drop(census);
         if gather[1] {
             crate::barriers::vendor_wait(list, crate::barriers::ORDER_ALL, "after an RT gather");
         }
@@ -9068,11 +10073,57 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             self.note_dispatched();
+            self.keep_rr_water(list, p);
             self.ambient_after(list, p);
         } else {
             self.note_drawn();
         }
         true
+    }
+}
+
+/// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
+/// and instances that the distant windows' culling dispatch wrote.
+const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7";
+
+/// Whether an indirect draw by `stages` (stage, title hash) needs
+/// [`crate::barriers::Wait::WindowMask`] ahead of it. The switch is asked
+/// only for the one program. From skuza-oss/vodka ae22008 (#4360 by
+/// BUZZARDGTA, the barrier's design by Obuk0; GPL-3.0).
+#[inline]
+fn needs_window_mask_wait<'a>(
+    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    stages.any(|(stage, hash)| stage == "pixel" && hash == WINDOW_MASK_PIXEL) && enabled()
+}
+
+/// `LARP_WINDOW_FENCE` (off; read at the first such draw).
+fn window_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_WINDOW_FENCE");
+        tracing::info!(
+            target: "larp_gpu::host",
+            "distant windows: {} (LARP_WINDOW_FENCE)",
+            if on { "their culling is waited for before each of their indirect draws" } else { "no wait of ours before their indirect draws" }
+        );
+        on
+    })
+}
+
+#[cfg(test)]
+mod window_fence_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_distant_window_pixel_shader_waits() {
+        let of = |stages: &[(&'static str, &'static str)], on: bool| needs_window_mask_wait(stages.iter().copied(), || on);
+        assert!(of(&[("vertex", "0123456789abcdef"), ("pixel", WINDOW_MASK_PIXEL)], true));
+        assert!(!of(&[("vertex", "0123456789abcdef"), ("pixel", WINDOW_MASK_PIXEL)], false));
+        assert!(!of(&[("vertex", WINDOW_MASK_PIXEL)], true));
+        // Any other draw never asks the switch.
+        assert!(!needs_window_mask_wait([("pixel", "0123456789abcdef")].into_iter(), || panic!("asked")));
     }
 }
 
@@ -9171,6 +10222,12 @@ fn filter_record_in_buffer(arguments: u64, (start, len): (u64, u64)) -> bool {
     arguments >= start && arguments % 4 == 0 && arguments + 64 + crate::indirect::PART_BYTES <= start + len
 }
 
+/// The width and height of level `level` of a texture of this width and height.
+fn level_extent((width, height): (u64, u32), level: u32) -> (u64, u64) {
+    let at = |n: u64| n.checked_shr(level).unwrap_or(0).max(1);
+    (at(width), at(u64::from(height)))
+}
+
 /// The +0 record counts four 8x8 groups per active 16x16 tile of the output (`width`,
 /// `height`). The grid is known, not the GPU's active count: only past the host's X limit is
 /// the redirected record routed through the parts (adapted from VODKA v0.7.1 `draw/water.rs`).
@@ -9181,7 +10238,20 @@ fn water_needs_split((width, height): (u64, u64)) -> bool {
 
 #[cfg(test)]
 mod water_tests {
-    use super::{filter_record_in_buffer, water_needs_split, water_record_in_buffer};
+    use super::{filter_record_in_buffer, level_extent, water_needs_split, water_record_in_buffer};
+
+    /// At global illumination high the trace is half as wide as what the filters write (1112x624
+    /// of 2224x1248): not equal, so the title's own record is the one dispatched from.
+    #[test]
+    fn a_half_resolution_trace_is_not_as_wide_as_the_screen() {
+        let (traced, written) = (level_extent((1112, 624), 0), level_extent((2224, 1248), 0));
+        assert_eq!((traced, written), ((1112, 624), (2224, 1248)));
+        assert_ne!(traced.0, written.0);
+        // a view of a lower level is as wide as that level
+        assert_eq!(level_extent((2224, 1248), 1), traced);
+        assert_eq!(level_extent((3840, 2160), 11), (1, 1));
+        assert_eq!(level_extent((3840, 2160), 64), (1, 1));
+    }
 
     /// The tiling pass's buffer of 128 bytes: the filters' records at +0 and +32 have theirs at
     /// +64 and +96, those two have none after them.
@@ -9246,30 +10316,30 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
+/// once and never let go: lent for the run ([`Lent`]).
+fn host_signature(kind: u32, stride: u32) -> Option<Lent<ID3D12CommandSignature>> {
+    type Made = Vec<((u32, u32), &'static ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
         static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
-    if mine.is_some() {
-        return mine;
+    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|&(_, s)| s));
+    if let Some(signature) = mine {
+        return Some(Lent::of(signature, borrow_copies()));
     }
     let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
-    Some(signature)
+    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature)));
+    Some(Lent::of(signature, borrow_copies()))
 }
 
 /// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some(&(_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -9294,10 +10364,11 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
         once!(error = %e, kind, stride, "host command signature: refused");
         return None;
     }
-    let signature = signature?;
+    // (a handful a run, kept to its end: the title's kinds and strides)
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(signature?));
     #[cfg(feature = "diagnostics")]
-    crate::passes::signature(&signature, kind);
-    made.push(((kind, stride), signature.clone()));
+    crate::passes::signature(signature, kind);
+    made.push(((kind, stride), signature));
     Some(signature)
 }
 

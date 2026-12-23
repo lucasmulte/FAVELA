@@ -7,6 +7,8 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::time::{Duration, Instant};
+
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
@@ -69,7 +71,63 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     host: std::sync::OnceLock<Option<host::HostHeap>>,
-    pending: std::sync::Mutex<Vec<u32>>,
+    pending: std::sync::Mutex<PendingWrites>,
+}
+
+/// The slots written before the host heap is made, for its making.
+#[derive(Default)]
+struct PendingWrites {
+    slots: Vec<u32>,
+    /// With [`heap_retry`], after a making that failed.
+    retry: Option<Box<HeapRetry>>,
+}
+
+/// A host heap whose making failed. The replay reads what each slot holds
+/// then, so a slot written again needs no second entry while it waits.
+struct HeapRetry {
+    seen: std::collections::HashSet<u32>,
+    next: Instant,
+    failures: u32,
+}
+
+impl PendingWrites {
+    fn push(&mut self, index: u32) {
+        if self.retry.as_mut().is_none_or(|retry| retry.seen.insert(index)) {
+            self.slots.push(index);
+        }
+    }
+
+    /// A making failed at `now`: once more at once, then once a second.
+    /// How many failed so far.
+    fn failed(&mut self, now: Instant) -> u32 {
+        if let Some(retry) = &mut self.retry {
+            retry.next = now + Duration::from_secs(1);
+            retry.failures += 1;
+            return retry.failures;
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.slots.retain(|&index| seen.insert(index));
+        self.retry = Some(Box::new(HeapRetry { seen, next: now, failures: 1 }));
+        1
+    }
+}
+
+/// `LARP_HEAP_RETRY=1` (off by default, read once): a host descriptor heap
+/// that could not be made is asked for again, not left out for the run. Ported
+/// from skuza-oss/vodka 0.9.0 (3bf6b12, @harkis123's #4842; GPL-3.0-or-later).
+fn heap_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_HEAP_RETRY");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "host descriptor heap: LARP_HEAP_RETRY=1: one that could not be made is asked for again, at once and \
+                 then once a second"
+            );
+        }
+        on
+    })
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -93,6 +151,15 @@ impl Heap {
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        self.host_with(heap_retry, Instant::now, host::HostHeap::new)
+    }
+
+    fn host_with(
+        &self,
+        retries: impl Fn() -> bool,
+        now: impl Fn() -> Instant,
+        make: impl FnOnce(bool, u32) -> Option<host::HostHeap>,
+    ) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
@@ -101,18 +168,47 @@ impl Heap {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // Another recorder may have made it while this one waited.
+        if let Some(h) = self.host.get() {
+            return h.as_ref();
+        }
+        if pending.retry.as_ref().is_some_and(|retry| now() < retry.next) {
+            return None;
+        }
+        // (No kind that comes here is without a step.)
+        let made = increment(self.desc.kind).and_then(|step| Some((u64::from(step), make(self.samplers(), self.desc.count)?)));
+        if made.is_none() && retries() {
+            // The writes stay queued, and nothing is published.
+            let failures = pending.failed(now());
+            if failures.is_power_of_two() {
+                tracing::warn!(
+                    target: "larp_gpu::host",
+                    failures,
+                    samplers = self.samplers(),
+                    waiting = pending.slots.len(),
+                    "host descriptor heap: not made; asked for again (LARP_HEAP_RETRY)"
+                );
+            }
+            return None;
+        }
+        let failures = pending.retry.as_ref().map_or(0, |retry| retry.failures);
+        let made = made.map(|(step, h)| {
+            for i in std::mem::take(&mut *pending).slots {
+                h.mirror(i, self.start + u64::from(i) * step, false);
+            }
+            if failures != 0 {
+                tracing::info!(
+                    target: "larp_gpu::host",
+                    failures,
+                    samplers = self.samplers(),
+                    "host descriptor heap: made at last (LARP_HEAP_RETRY)"
+                );
+            }
+            h
+        });
         // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
+        // initialized: published only after the queued writes' replay.
+        self.host.get_or_init(|| made).as_ref()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -681,15 +777,143 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
+/// `LARP_SHAPE_HASH_WIDE` (read once, off by default): the index is of one
+/// hash for the run.
+fn shape_hash_is_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_SHAPE_HASH_WIDE").unwrap_or(true);
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "placed views: their shapes hashed four words at a time (LARP_SHAPE_HASH_WIDE)"
+            );
+        }
+        on
+    })
+}
+
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. It only says where to look: a shape is
+/// known by all its words, and its number is the order it came in.
 fn shape_hash(shape: &Shape) -> u64 {
+    if shape_hash_is_wide() { shape_hash_wide(shape) } else { shape_hash_chain(shape) }
+}
+
+/// The number a word pair of [`shape_hash_wide`] is met with (splitmix64).
+const fn hash_key(n: u64) -> u64 {
+    let mut z = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ z >> 31
+}
+
+/// Both halves of the product, one over the other.
+#[inline]
+fn folded(a: u64, b: u64) -> u64 {
+    let product = u128::from(a) * u128::from(b);
+    product as u64 ^ (product >> 64) as u64
+}
+
+/// A shape's hash with `LARP_SHAPE_HASH_WIDE`: seven products of four words
+/// each that do not wait for one another, where [`shape_hash_chain`] is a
+/// chain of 28.
+#[inline]
+fn shape_hash_wide(shape: &Shape) -> u64 {
+    const KEYS: [[u64; 2]; 7] = {
+        let mut keys = [[0; 2]; 7];
+        let mut i = 0;
+        while i < 7 {
+            keys[i] = [hash_key(2 * i as u64 + 1), hash_key(2 * i as u64 + 2)];
+            i += 1;
+        }
+        keys
+    };
+    const LAST: u64 = hash_key(15) | 1;
+    let pair = |words: &[u32; 14], i: usize| u64::from(words[2 * i]) | u64::from(words[2 * i + 1]) << 32;
+    let mut h = u64::from(shape.0);
+    for (i, key) in KEYS.iter().enumerate() {
+        h = h.wrapping_add(folded(pair(&shape.1, i) ^ key[0], pair(&shape.2, i) ^ key[1]));
+    }
+    folded(h ^ hash_key(16), LAST)
+}
+
+fn shape_hash_chain(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     for &word in shape.1.iter().chain(&shape.2) {
         h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
+}
+
+#[cfg(test)]
+mod shape_hash_tests {
+    use super::*;
+
+    /// Shapes as the title makes them: a buffer's size and a view's count
+    /// of elements move, the rest stays.
+    fn title_like(n: u32) -> Shape {
+        let mut resource = [0u32; 14];
+        let mut view = [0u32; 14];
+        (resource[0], resource[4], resource[6], resource[7]) = (1, 16 * n, 1, 0x1_0001);
+        (view[1], view[2], view[6], view[7]) = (1, 0x1688, 4 * n, 16);
+        (n % 2 == 1, resource, view)
+    }
+
+    /// Any one bit of a shape moves the hash, in the bits of the thread's
+    /// list or the index's.
+    #[test]
+    fn every_bit_of_a_shape_moves_the_wide_hash() {
+        for base in [(false, [0; 14], [0; 14]), title_like(77)] {
+            let mut seen = std::collections::BTreeSet::from([shape_hash_wide(&base)]);
+            let mut other = base;
+            other.0 = !other.0;
+            assert!(seen.insert(shape_hash_wide(&other)));
+            for word in 0..28 {
+                for bit in 0..32 {
+                    let mut other = base;
+                    let words = if word < 14 { &mut other.1 } else { &mut other.2 };
+                    words[word % 14] ^= 1 << bit;
+                    assert!(seen.insert(shape_hash_wide(&other)), "word {word} bit {bit}");
+                }
+            }
+        }
+    }
+
+    /// The title's shapes spread over the index and a thread's list as
+    /// numbers drawn at random would: 200,000 in 2^23 places meet some
+    /// 2,370 times.
+    #[test]
+    fn the_wide_hash_spreads_the_titles_shapes() {
+        const N: u32 = 200_000;
+        let bits = (SHAPES * 2).trailing_zeros();
+        let mut places = std::collections::HashSet::new();
+        let mut list = [0u32; SHAPE_NUMBERS_KEPT];
+        let mut met = 0;
+        for n in 0..N {
+            let h = shape_hash_wide(&title_like(n));
+            met += u32::from(!places.insert(h >> (64 - bits)));
+            list[h as usize % SHAPE_NUMBERS_KEPT] += 1;
+        }
+        assert!(met < 3000, "{met} meet");
+        let mean = N / SHAPE_NUMBERS_KEPT as u32;
+        assert!(list.iter().all(|&c| c > mean / 2 && c < mean * 2), "{:?} to {:?} about {mean}", list.iter().min(), list.iter().max());
+    }
+
+    /// Whichever hash the run has, a shape's number names that shape and
+    /// stays.
+    #[test]
+    fn a_shapes_number_names_it() {
+        let shapes: Vec<Shape> = (0..3000).map(|n| title_like(0x0100_0000 + n)).collect();
+        let numbers: Vec<u32> = shapes.iter().map(|s| shape_number(*s).unwrap()).collect();
+        for (s, &n) in shapes.iter().zip(&numbers) {
+            assert_eq!(shape_at(n as usize), Some(s));
+            assert_eq!(shape_number(*s), Some(n));
+        }
+        let again = std::thread::spawn(move || shapes.iter().map(|s| shape_number(*s).unwrap()).collect::<Vec<_>>());
+        assert_eq!(again.join().unwrap(), numbers);
+    }
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
@@ -2169,6 +2393,62 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod heap_retry_tests {
+    use super::*;
+
+    // VODKA's tests of 3bf6b12 (@harkis123's #4842), on our queue and switch.
+
+    #[test]
+    fn a_heap_that_failed_keeps_its_writes_and_is_asked_for_again() {
+        let heap = test_view_heap();
+        let start = Instant::now();
+        let mut attempts = 0;
+        for _ in 0..1024 {
+            for index in [5, 6, 3] {
+                heap.pending.lock().unwrap().push(index);
+            }
+            let made = heap.host_with(|| true, || start, |_, _| {
+                attempts += 1;
+                None
+            });
+            assert!(made.is_none());
+            assert!(heap.host.get().is_none(), "nothing is published");
+        }
+        // Once, once more at once, then not before a second is over.
+        assert_eq!(attempts, 2);
+        assert_eq!(heap.pending.lock().unwrap().slots, [5, 6, 3]);
+        let later = start + Duration::from_secs(1);
+        assert!(heap.host_with(|| true, || later, |_, _| { attempts += 1; None }).is_none());
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn without_the_switch_a_heap_that_failed_is_left_out_for_the_run() {
+        let heap = test_view_heap();
+        heap.pending.lock().unwrap().push(3);
+        assert!(heap.host_with(|| false, Instant::now, |_, _| None).is_none());
+        assert!(matches!(heap.host.get(), Some(None)));
+        assert!(heap.host_with(|| false, Instant::now, |_, _| panic!("asked for again")).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; one shader-visible sampler heap, no title"]
+    fn a_heap_made_at_the_second_try_is_published_once() {
+        let mut slots = [[0u64; 2]; 2];
+        let mut heap = test_view_heap();
+        heap.desc.kind = SAMPLERS;
+        heap.desc.count = slots.len() as u32;
+        heap.start = slots.as_mut_ptr() as u64;
+        heap.pending.lock().unwrap().push(0);
+        assert!(heap.host_with(|| true, Instant::now, |_, _| None).is_none());
+        let made = heap.host_with(|| true, Instant::now, host::HostHeap::new).expect("a D3D12 sampler heap");
+        assert!(heap.pending.lock().unwrap().slots.is_empty());
+        let again = heap.host_with(|| true, Instant::now, |_, _| panic!("published already")).unwrap();
+        assert!(std::ptr::eq(made, again));
+    }
+}
 
 #[cfg(test)]
 mod stripe_tests {

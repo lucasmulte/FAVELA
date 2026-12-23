@@ -10,7 +10,15 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
+//! - `auto`, the default: what the processor is known to run the title best
+//!   with (`larp_core::processor`, [`automatic`]). On an AMD processor of two
+//!   core blocks where one has the larger cache and the title's fourteen
+//!   threads (7950X3D, 9950X3D): as `fast`, on that block. On an Intel
+//!   processor with low-power cores and fourteen threads without them (Core
+//!   Ultra 100H): as `free`, with every thread of the process preferring the
+//!   others (CPU sets, no affinity). Any other: as `free`. Also `free` where
+//!   the process was started on processors of someone's choice.
+//! - `fast`: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. Every other
@@ -57,10 +65,13 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
+
+use larp_core::processor::{self, Best, Processor};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
@@ -243,27 +254,96 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
-            }
+        let mode = match by_hand() {
+            Some(mode) => mode,
+            None => match automatic() {
+                Best::Block(_) => Mode::Fast,
+                Best::Without(_) | Best::Free => Mode::Free,
+            },
         };
         if mode == Mode::Free {
-            tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
+            tracing::info!("thread placement: LARP_CORES=free, or auto's choice; nothing is bound");
         }
         mode
     })
+}
+
+/// What `LARP_CORES` (`value`) names; `None` for `auto`: unset, empty, or
+/// none of the words (with a warning).
+fn asked(value: Option<&str>) -> Option<Mode> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("title") => Some(Mode::Title),
+        Some("free") => Some(Mode::Free),
+        Some("fast") => Some(Mode::Fast),
+        None | Some("" | "auto") => None,
+        Some(other) => {
+            tracing::warn!("thread placement: LARP_CORES={other} is none of auto, fast, title and free; auto is used");
+            None
+        }
+    }
+}
+
+/// The mode `LARP_CORES` names; `None` for `auto`. Unset is `auto` but on the
+/// one processor whose defaults wait for a measure, where it is `fast`, as it
+/// was: [`unset_on`].
+fn by_hand() -> Option<Mode> {
+    match std::env::var("LARP_CORES") {
+        Ok(value) => asked(Some(&value)),
+        Err(_) => unset_on(processor::this()),
+    }
+}
+
+fn unset_on(processor: Option<&Processor>) -> Option<Mode> {
+    processor.is_some_and(Processor::awaits_measure).then_some(Mode::Fast)
+}
+
+/// Where `auto` has the title on this processor. Chosen and logged once.
+fn automatic() -> Best {
+    static CHOICE: OnceLock<Best> = OnceLock::new();
+    *CHOICE.get_or_init(|| {
+        let outside = processor::chosen_outside();
+        let choice = if larp_core::switch::pc_rules() { automatic_on(processor::this(), outside) } else { Best::Free };
+        let does = match choice {
+            Best::Block(on) => format!("the title's threads and the layer's frame threads on processors {} (the block with the larger cache)", listed(on)),
+            Best::Without(on) => format!("every thread prefers processors {} (all but the low-power cores)", listed(on)),
+            Best::Free => "nothing is placed".to_owned(),
+        };
+        tracing::info!(
+            target: "larp_gpu::host",
+            processors_chosen_before_the_start = outside,
+            "thread placement (LARP_CORES=auto): {does}{}",
+            if choice == Best::Free { "" } else { "; UNTESTED on such a processor" }
+        );
+        choice
+    })
+}
+
+/// [`automatic`] on `processor` (`None`: not described), `outside` whether
+/// someone chose the process's processors before it started.
+fn automatic_on(processor: Option<&Processor>, outside: bool) -> Best {
+    match processor {
+        Some(processor) if !outside => processor.best(),
+        _ => Best::Free,
+    }
 }
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    match processor::this() {
+        Some(processor) => tracing::info!(target: "larp_gpu::host", "processor: {}", processor.described()),
+        None => tracing::info!(target: "larp_gpu::host", "processor: not described in one group; nothing is chosen by it"),
+    }
+    let bound = bound_to();
+    if by_hand().is_none()
+        && let Best::Without(on) = automatic()
+    {
+        let sets = processor::cpu_sets(on);
+        let taken = !sets.is_empty() && processor::prefer_for_process(&sets);
+        tracing::info!(target: "larp_gpu::host", sets = sets.len(), taken, "thread placement: the process's preferred processors");
+    }
+    if bound.is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
@@ -276,7 +356,17 @@ pub fn start() {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| match mode() {
+        Mode::Fast => match by_hand() {
+            Some(_) => chosen(),
+            // (`automatic` leaves a narrowed process alone: all of the block is allowed.)
+            None => match automatic() {
+                Best::Block(on) => usize::try_from(on).ok(),
+                Best::Without(_) | Best::Free => None,
+            },
+        },
+        Mode::Title | Mode::Free => None,
+    })
 }
 
 fn chosen() -> Option<usize> {
@@ -308,6 +398,77 @@ fn chosen() -> Option<usize> {
          libraries' threads) runs on all of the process's processors"
     );
     Some(wanted as usize)
+}
+
+/// The fast cores the frame's threads may run on, counted as cores (a
+/// core's two hardware threads are one): [`bound_to`]'s where they are
+/// bound, else the process's. `None` where the host does not describe its
+/// cores or has several processor groups.
+pub fn fast_cores() -> Option<usize> {
+    let cores = classed_cores().ok()?;
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return None;
+    }
+    Some(fast_cores_in(&cores, bound_to().unwrap_or(allowed) as u64))
+}
+
+/// Of `cores` (class, processors), how many have a processor in `mask` and
+/// are of the fastest class among those that do.
+fn fast_cores_in(cores: &[(u8, u64)], mask: u64) -> usize {
+    let within = || cores.iter().filter(|core| core.1 & mask != 0);
+    let fastest = within().map(|core| core.0).max();
+    within().filter(|core| Some(core.0) == fastest).count()
+}
+
+thread_local! {
+    /// The threads the title made on this thread, while [`threads_made`] asks.
+    static MADE: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` and says which threads a title image made on this thread
+/// meanwhile ([`CreateThread`]), by their ids.
+pub fn threads_made<R>(f: impl FnOnce() -> R) -> (R, Vec<u32>) {
+    MADE.with(|made| *made.borrow_mut() = Some(Vec::new()));
+    let result = f();
+    (result, MADE.with(|made| made.borrow_mut().take()).unwrap_or_default())
+}
+
+/// Notes a thread just made for [`threads_made`].
+fn note_made(thread: *mut c_void) {
+    if thread.is_null() {
+        return;
+    }
+    MADE.with(|made| {
+        if let Some(made) = made.borrow_mut().as_mut() {
+            // SAFETY: a thread's handle, just made.
+            made.push(unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) });
+        }
+    });
+}
+
+/// Raises the thread `id` of this process to `THREAD_PRIORITY_HIGHEST` if it
+/// is below it; whether it was raised. Never lowers one.
+pub fn raise_to_highest(id: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetThreadPriority, OpenThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_QUERY_INFORMATION,
+        THREAD_SET_INFORMATION,
+    };
+    // SAFETY: plain calls on a handle opened and closed here. A failed
+    // `GetThreadPriority` gives `i32::MAX`, which is not below.
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, id);
+        if thread.is_null() {
+            return false;
+        }
+        let raised =
+            GetThreadPriority(thread) < THREAD_PRIORITY_HIGHEST && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) != 0;
+        CloseHandle(thread);
+        raised
+    }
 }
 
 /// Whose a bound thread is.
@@ -388,12 +549,15 @@ pub extern "system" fn CreateThread(
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = create(attributes, stack, start, parameter, flags, id);
+        note_made(thread);
+        return thread;
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
+    note_made(thread);
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
@@ -602,7 +766,7 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::{
         CONSOLE_PROCESSORS, Mode, Placed, apply_affinity_mask, current_thread, current_thread_mask,
-        largest_cache_mask, place_affinity_mask, placed,
+        fast_cores, fast_cores_in, largest_cache_mask, place_affinity_mask, placed, raise_to_highest, threads_made,
     };
     use std::ffi::c_void;
 
@@ -812,5 +976,116 @@ mod tests {
     fn current_thread_mask_reports_live_non_zero_affinity_and_rejects_null() {
         assert_ne!(current_thread_mask(current_thread()), 0);
         assert_eq!(current_thread_mask(std::ptr::null_mut()), 0);
+    }
+
+    #[test]
+    fn fast_cores_are_cores_of_the_fastest_class_allowed() {
+        // Six cores of two hardware threads each: six, not twelve.
+        let six: Vec<(u8, u64)> = (0..6).map(|k| (0, 0b11 << (2 * k))).collect();
+        assert_eq!(fast_cores_in(&six, u64::MAX), 6);
+        // One hardware thread of each is still six cores; two cores are two.
+        assert_eq!(fast_cores_in(&six, 0x555), 6);
+        assert_eq!(fast_cores_in(&six, 0b1111), 2);
+        // Eight fast cores of one thread among sixteen slow ones, spread
+        // as an Intel Core Ultra 9 290HX numbers them.
+        let fast = [0, 1, 10, 11, 12, 13, 22, 23];
+        let mixed: Vec<(u8, u64)> = (0..24).map(|k| (u8::from(fast.contains(&k)), 1 << k)).collect();
+        assert_eq!(fast_cores_in(&mixed, 0xFF_FFFF), 8);
+        assert_eq!(fast_cores_in(&mixed, 0x3C03), 6);
+        assert_eq!(fast_cores_in(&mixed, 0xC03), 4);
+        // Only slow ones allowed: those are the fastest there are.
+        assert_eq!(fast_cores_in(&mixed, 0b11_1100), 4);
+        assert_eq!(fast_cores_in(&mixed, 0), 0);
+    }
+
+    #[test]
+    fn this_hosts_fast_cores_are_no_more_than_its_processors() {
+        if let Some(n) = fast_cores() {
+            assert!(n >= 1 && n <= std::thread::available_parallelism().unwrap().get());
+        }
+    }
+
+    extern "system" fn ends(_: *mut c_void) -> u32 {
+        0
+    }
+
+    #[test]
+    fn threads_made_names_those_of_this_thread_only_while_asked() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let make = || {
+            let mut id = 0u32;
+            let thread = super::CreateThread(std::ptr::null(), 0, ends as *const c_void, std::ptr::null_mut(), 0, &mut id);
+            assert!(!thread.is_null());
+            unsafe { CloseHandle(thread) };
+            id
+        };
+        make();
+        let ((first, second), made) = threads_made(|| {
+            std::thread::spawn(move || make()).join().unwrap();
+            (make(), make())
+        });
+        assert_eq!(made, [first, second]);
+        make();
+        assert!(threads_made(|| ()).1.is_empty());
+    }
+
+    #[test]
+    fn a_thread_is_raised_once_and_never_lowered() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        std::thread::spawn(|| {
+            let id = unsafe { GetCurrentThreadId() };
+            assert!(raise_to_highest(id));
+            assert_eq!(unsafe { GetThreadPriority(current_thread()) }, THREAD_PRIORITY_HIGHEST);
+            assert!(!raise_to_highest(id));
+            assert_ne!(unsafe { SetThreadPriority(current_thread(), THREAD_PRIORITY_TIME_CRITICAL) }, 0);
+            assert!(!raise_to_highest(id));
+            assert_eq!(unsafe { GetThreadPriority(current_thread()) }, THREAD_PRIORITY_TIME_CRITICAL);
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod automatic_tests {
+    use larp_core::processor::{Best, simulated};
+
+    use super::{Mode, asked, automatic_on, unset_on};
+
+    #[test]
+    fn the_words_are_read_and_anything_else_is_auto() {
+        assert_eq!(asked(Some("fast")), Some(Mode::Fast));
+        assert_eq!(asked(Some(" FREE ")), Some(Mode::Free));
+        assert_eq!(asked(Some("title")), Some(Mode::Title));
+        for auto in [None, Some(""), Some("auto"), Some("better")] {
+            assert_eq!(asked(auto), None, "{auto:?}");
+        }
+    }
+
+    #[test]
+    fn a_dual_block_x3d_is_placed_and_its_neighbours_and_the_owners_pc_are_not() {
+        assert_eq!(automatic_on(Some(&simulated::ryzen_7950x3d()), false), Best::Block(0xFFFF));
+        for free in [simulated::ryzen_7900x3d(), simulated::ryzen_9950x(), simulated::core_14900k(), simulated::owner()] {
+            assert_eq!(automatic_on(Some(&free), false), Best::Free, "{}", free.name);
+        }
+        assert_eq!(automatic_on(None, false), Best::Free);
+    }
+
+    #[test]
+    fn unset_is_auto_but_on_the_owners_pc_where_it_stays_as_it_was() {
+        assert_eq!(unset_on(Some(&simulated::owner())), Some(Mode::Fast));
+        assert_eq!(unset_on(Some(&simulated::ryzen_7950x3d())), None);
+        assert_eq!(unset_on(Some(&simulated::core_14900k())), None);
+        assert_eq!(unset_on(Some(&simulated::core_ultra_285k())), None);
+        assert_eq!(unset_on(None), None);
+    }
+
+    #[test]
+    fn processors_someone_chose_are_not_chosen_over() {
+        for p in simulated::all() {
+            assert_eq!(automatic_on(Some(&p), true), Best::Free, "{}", p.name);
+        }
     }
 }

@@ -10,13 +10,13 @@ use super::mesa::{Mesa, Pede, Voz};
 use super::lista::Arquivo;
 use super::pacote::{Audio, Pacote, entrada, recusa, sha256};
 use super::vigia::{Pedido, Vigia, limpa};
-use super::{Ajustes, FalaVista, MORTO, NOME, Nomes, chaves};
+use super::{Ajustes, FalaVista, Falante, MORTO, NOME, Nomes, TOCA, chaves};
 
 const BLOCO: usize = 256;
 
 fn ajustes(pares: &[(&str, &str)]) -> Ajustes {
     let m: HashMap<String, String> = pares.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect();
-    Ajustes::de(|k| m.get(k).cloned())
+    Ajustes::de(|k| m.get(k).cloned(), None)
 }
 
 #[test]
@@ -25,7 +25,11 @@ fn voz_is_off_unless_asked_for() {
     assert!(!a.sonda && !a.ia);
     assert!(!ajustes(&[("LARP_VOZ_IA", "0"), ("LARP_VOZ_SONDA", "")]).ia);
     let a = ajustes(&[("LARP_VOZ_IA", "1"), ("LARP_VOZ_TOCANDO", "6"), ("LOCALAPPDATA", "C:/p")]);
-    assert!(a.ia && a.tocando.is_none());
+    // (The dead state is no playing one: the state read in the title's code stays.)
+    assert!(a.ia && a.tocando == Some(TOCA));
+    assert_eq!(ajustes(&[]).tocando, Some(4));
+    assert_eq!(ajustes(&[("LARP_VOZ_TOCANDO", "3")]).tocando, Some(3));
+    assert_eq!(ajustes(&[("LARP_VOZ_TOCANDO", "0")]).tocando, None, "any living state");
     assert_eq!(a.pasta, Some(PathBuf::from("C:/p").join("FAVELA").join("voz-ia")));
     // Never a folder of another machine, where the texts would go.
     for ruim in [r"\\servidor\x", "//servidor/x", r"\\?\UNC\servidor\x", "x"] {
@@ -34,6 +38,67 @@ fn voz_is_off_unless_asked_for() {
     assert!(a.fundo < 0.07 && a.ganho == 1.0);
     // (No test sets the variables: the module is off here, and its hooks with it.)
     assert!(!super::ligada());
+}
+
+#[test]
+fn voz_is_turned_on_by_the_launchers_setting_and_kept_off_by_the_variable() {
+    let com = |pares: &[(&str, &str)], ajuste: Option<&str>| {
+        let m: HashMap<String, String> = pares.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect();
+        Ajustes::de(|k| m.get(k).cloned(), ajuste).ia
+    };
+    assert!(com(&[], Some("pt-BR-ia")) && com(&[], Some(" PT-br-IA ")));
+    for outro in [None, Some("en"), Some("pt-BR"), Some("")] {
+        assert!(!com(&[], outro), "{outro:?}");
+    }
+    assert!(!com(&[("LARP_VOZ_IA", "0")], Some("pt-BR-ia")));
+    assert!(com(&[("LARP_VOZ_IA", "1")], Some("en")));
+}
+
+// ---- Who speaks ----
+
+#[test]
+fn voz_names_a_speaker_by_its_voice() {
+    let de = |vozes: [u32; 2], usada: u32| Falante { entidade: 5, vozes, usada };
+    // The voice the play took, when it is the speaker's second name.
+    assert_eq!(de([0x11, 0x22], 0x22).personagem(), "voz_00000022");
+    // A line that asked for the first name: still the same character.
+    assert_eq!(de([0x11, 0x22], 0x11).voz(), Some(0x22));
+    // A voice that stands for the entity's own: the one taken from the entity.
+    assert_eq!(de([0x11, 0x22], 0xabcd_ef01).personagem(), "voz_abcdef01");
+    // The parameters not read: the speaker's own.
+    assert_eq!(de([0x11, 0x22], 0).voz(), Some(0x22));
+    assert_eq!(de([0x11, 0], 0x11).voz(), Some(0x11));
+    // Nothing read: no character, never a made-up one.
+    for nada in [Falante::default(), de([0, 0], u32::MAX), de([0, u32::MAX], 0)] {
+        assert_eq!((nada.voz(), nada.personagem()), (None, String::new()), "{nada:?}");
+    }
+    // The name is one the list and the launcher take.
+    assert!(de([1, 2], 3).personagem().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+}
+
+#[test]
+fn voz_notes_who_says_each_line_and_plays_the_one_of_a_queue_that_sounds() {
+    let mesa = Falsa::default();
+    // (The state the title's code plays in: the lines of a conversation are prepared together.)
+    let mut v = Vigia::novo(Some(TOCA), false);
+    for (som, id, usada) in [(1, "A", 0xaa), (2, "B", 0xbb)] {
+        let mut f = vista(som, 0);
+        f.falante = Falante { entidade: som as u32, vozes: [0, usada], usada };
+        v.fala(&f, id.into(), id.into(), None);
+        v.texto(chaves([id, id])[0], 2, Some(b"Oi"), 1);
+    }
+    let mut pedidos = Vec::new();
+    // A plays while B waits prepared, then B plays.
+    for ms in (0..1200).step_by(10) {
+        let par: [u32; 2] = if ms < 500 { [TOCA, 3] } else { [MORTO, TOCA] };
+        let estados = move |som: usize| Some((par[som - 1], 7usize));
+        let soa = (100..400).contains(&ms) || (600..1000).contains(&ms);
+        pedidos.extend(v.tique(ms, soa.then_some(ms), &estados, &mesa));
+    }
+    pedidos.extend(v.tique(1200, None, &|_| None, &mesa));
+    let quem: Vec<_> = pedidos.iter().map(|p| (p.id.as_str(), p.personagem.as_str(), p.original_ms)).collect();
+    assert_eq!(quem, [("A", "voz_000000aa", 290), ("B", "voz_000000bb", 390)]);
+    assert!(pedidos[0].json().contains(r#""personagem":"voz_000000aa""#));
 }
 
 // ---- The mixer ----
@@ -139,10 +204,11 @@ fn audio() -> Audio {
 
 fn vista(som: usize, ms: u64) -> FalaVista {
     FalaVista {
-        nomes: Nomes { linha: 0, descricao: 0, nomes: [[0; NOME]; 2] },
+        nomes: Nomes { linha: 0, descricao: 0, nomes: [[0; NOME]; 2], falante: Falante::default() },
         som,
         dono: 7,
         rota: 0,
+        falante: Falante::default(),
         campos: [0; 24],
         ms,
         texto_antes: None,
@@ -164,7 +230,7 @@ fn voz_asks_for_a_line_heard_alone_once_and_only_then() {
         }
         assert!(pedidos.is_empty(), "before its end");
         pedidos.extend(v.tique(t + 1000, None, &|_| Some((MORTO, 7)), &mesa));
-        let certo = Pedido { id: "ID_1".into(), rotulo: "ROTULO_1".into(), texto: "Ola, tudo bem?".into(), original_ms: 600 };
+        let certo = Pedido { id: "ID_1".into(), rotulo: "ROTULO_1".into(), texto: "Ola, tudo bem?".into(), personagem: String::new(), original_ms: 600 };
         assert_eq!(pedidos, if volta == 0 { vec![certo] } else { vec![] });
         v.tique(t + 7000, None, &|_| None, &mesa);
         assert!(v.vazia());
@@ -407,7 +473,7 @@ fn voz_refuses_a_list_that_is_not_its_own() {
 // ---- The list for the launcher ----
 
 fn pedido(id: &str, texto: &str) -> Pedido {
-    Pedido { id: id.into(), rotulo: "R_1".into(), texto: texto.into(), original_ms: 700 }
+    Pedido { id: id.into(), rotulo: "R_1".into(), texto: texto.into(), personagem: String::new(), original_ms: 700 }
 }
 
 #[test]
@@ -422,6 +488,8 @@ fn voz_notes_each_missing_line_once_for_the_launcher() {
     for (id, texto) in [("a b", "Oi"), ("", "Oi"), ("B", "..."), ("B", &*"x".repeat(1001))] {
         assert!(!a.poe(&pedido(id, texto)).unwrap(), "{id}");
     }
+    assert!(!a.poe(&Pedido { personagem: "Nome \"de\" fora".into(), ..pedido("B", "Oi") }).unwrap(), "a character that is not ours");
+    assert!(a.poe(&Pedido { personagem: "voz_0000beef".into(), ..pedido("D", "Oi") }).unwrap());
     drop(a);
     assert_eq!(linhas()[0], r#"{"formato":1,"tipo":"voz-ia-falas","idioma":"pt-BR","jogo":"abc"}"#);
     assert_eq!(linhas()[1], r#"{"id":"A","rotulo":"R_1","texto":"Olá, \"você\"","personagem":"","duracao_original_ms":700}"#);
@@ -430,8 +498,9 @@ fn voz_notes_each_missing_line_once_for_the_launcher() {
     let mut a = Arquivo::abre(&p.0, "abc").unwrap();
     assert!(!a.poe(&pedido("A", "Oi")).unwrap() && a.poe(&pedido("C", "Oi")).unwrap());
     drop(a);
-    assert_eq!(linhas().len(), 4);
-    assert!(linhas()[3].starts_with(r#"{"id":"C","#));
+    assert_eq!(linhas()[2], r#"{"id":"D","rotulo":"R_1","texto":"Oi","personagem":"voz_0000beef","duracao_original_ms":700}"#);
+    assert_eq!(linhas().len(), 5);
+    assert!(linhas()[4].starts_with(r#"{"id":"C","#));
     // Another version of the title: a new list.
     drop(Arquivo::abre(&p.0, "outro").unwrap());
     assert_eq!(linhas().len(), 1);

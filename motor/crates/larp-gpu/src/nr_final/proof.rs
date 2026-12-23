@@ -28,6 +28,10 @@ struct Proof {
     /// Where (`LARP_DLSS5_PROVA_DIR`, else `dlss5-prova` in the benchmark's
     /// own folder); without one the blocks alternate and nothing is saved.
     folder: Option<PathBuf>,
+    /// Evaluated frames in a row saved each time, from the block's middle on
+    /// (`LARP_DLSS5_PROVA_SEGUIDOS`, 1): with more, the two films of the same
+    /// frames, in which a shimmer shows (`mede.py --filme`).
+    row: u64,
 }
 
 impl Proof {
@@ -39,8 +43,10 @@ impl Proof {
             var(name).and_then(|v| v.trim().parse::<u64>().ok()).map_or(or, |n| n.clamp(1, most))
         };
         let full = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let block = number("LARP_DLSS5_PROVA_BLOCO", 10_000, 32);
         Some(Proof {
-            block: number("LARP_DLSS5_PROVA_BLOCO", 10_000, 32),
+            block,
+            row: number("LARP_DLSS5_PROVA_SEGUIDOS", 64, 1).min(block.div_ceil(2)),
             pairs: number("LARP_DLSS5_PROVA_PARES", 200, 40) as u32,
             every_s: number("LARP_DLSS5_PROVA_CADA_S", 3600, 10),
             folder: full("LARP_DLSS5_PROVA_DIR").or_else(|| full("LARP_BENCH_OUT").map(|f| f.join("dlss5-prova"))),
@@ -60,20 +66,21 @@ fn proof() -> Option<&'static Proof> {
 }
 
 /// What frame `n` (from 0) of blocks of `block` does: evaluated, the first
-/// of its block (the model's history is dropped), and the one a pair may be
-/// taken of (its middle: the history is there).
-fn phase(n: u64, block: u64) -> (bool, bool, bool) {
+/// of its block (the model's history is dropped), and which of the `row` in a
+/// row it is that a pair may be taken of (from the block's middle on: the
+/// history is there).
+fn phase(n: u64, block: u64, row: u64) -> (bool, bool, Option<u64>) {
     let on = (n / block) % 2 == 1;
     let at = n % block;
-    (on, on && at == 0, on && at == block / 2)
+    (on, on && at == 0, at.checked_sub(block / 2).filter(|i| on && *i < row))
 }
 
 /// What frame `n` does: evaluated, its history dropped, and the number of the
 /// pair to take of it.
 pub(super) fn frame(n: u64) -> (bool, bool, Option<u32>) {
     let Some(proof) = proof() else { return (true, false, None) };
-    let (on, first, middle) = phase(n, proof.block);
-    (on, first, if middle { saver().and_then(|s| s.next_pair(proof)) } else { None })
+    let (on, first, middle) = phase(n, proof.block, proof.row);
+    (on, first, middle.and_then(|i| saver().and_then(|s| s.next_pair(proof, i == 0))))
 }
 
 /// At a present of the title's; `on`: its frame was evaluated.
@@ -126,8 +133,8 @@ enum Saved {
 
 struct Saver {
     to: Mutex<mpsc::Sender<Saved>>,
-    /// The pairs taken, and when the last one was.
-    pairs: Mutex<(u32, Option<Instant>)>,
+    /// The pairs taken, when the last row of them began, and whether it goes on.
+    pairs: Mutex<(u32, Option<Instant>, bool)>,
 }
 
 impl Saver {
@@ -135,13 +142,20 @@ impl Saver {
         let _ = held(&self.to).send(what);
     }
 
-    /// The number of a pair to take now, if one is due.
-    fn next_pair(&self, proof: &Proof) -> Option<u32> {
+    /// The number of a pair to take now, if one is due: at the first of a
+    /// row, by the clock; at the others, if that one was taken.
+    fn next_pair(&self, proof: &Proof, first: bool) -> Option<u32> {
         let mut pairs = held(&self.pairs);
-        if pairs.0 >= proof.pairs || pairs.1.is_some_and(|t| t.elapsed().as_secs() < proof.every_s) {
+        if first {
+            pairs.2 = pairs.0 < proof.pairs && pairs.1.is_none_or(|t| t.elapsed().as_secs() >= proof.every_s);
+            if pairs.2 {
+                pairs.1 = Some(Instant::now());
+            }
+        }
+        if !pairs.2 || pairs.0 >= proof.pairs {
             return None;
         }
-        *pairs = (pairs.0 + 1, Some(Instant::now()));
+        pairs.0 += 1;
         Some(pairs.0)
     }
 }
@@ -181,7 +195,7 @@ fn saver() -> Option<&'static Saver> {
                 .name("dlss 5 proof".into())
                 .spawn(move || save(&folder, presents, passes, &from))
                 .ok()?;
-            Some(Saver { to: Mutex::new(to), pairs: Mutex::new((0, None)) })
+            Some(Saver { to: Mutex::new(to), pairs: Mutex::new((0, None, false)) })
         })
         .as_ref()
 }
@@ -239,12 +253,12 @@ fn save_pair(folder: &std::path::Path, pair: &Pair, ms: [f64; 3]) -> std::io::Re
         folder.join(format!("{name}.json")),
         format!(
             "{{\n \"par\": {}, \"quadro\": {}, \"largura\": {}, \"altura\": {}, \"formato\": {},\n \"hdr10\": {}, \"interface\": {}, \
-             \"planos\": {}, \"interface_em_plano\": {}, \"reinicio\": {},\n \"cor\": \"{}\", \"branco\": {}, \"pico\": {}, \"joelho\": {}, \"altas_luzes\": [{}, {}],\n \
+             \"planos\": {}, \"interface_em_plano\": {}, \"reinicio\": {},\n \"cor\": \"{}\", \"branco\": {}, \"pico\": {}, \"joelho\": {}, \"altas_luzes\": [{}, {}], \"ancora\": {},\n \
              \"intensidade\": {}, \"tom\": {}, \"estrutura\": {}, \"pele\": {}, \"preset\": {}, \"estilo\": {}, \
              \"mascara_automatica\": {}, \"mascara_modo\": {},\n \
              \"ida_ms\": {:.4}, \"rede_ms\": {:.4}, \"volta_ms\": {:.4}\n}}\n",
             pair.number, pair.came, f.Width, f.Height, f.Format.0, pair.hdr, i.inside, i.planes, i.plane, pair.reset,
-            asked.encoding.name(), c.white, c.peak, c.knee, c.spare[0], c.spare[1],
+            asked.encoding.name(), c.white, c.peak, c.knee, c.spare[0], c.spare[1], asked.anchor,
             k.intensity, k.tone, k.structure, k.skin, k.preset, k.style, k.auto_mask, k.mask_blend, ms[0], ms[1], ms[2],
         ),
     )
@@ -256,18 +270,21 @@ mod tests {
 
     #[test]
     fn blocks_go_without_then_with_and_pairs_are_taken_with_a_history() {
-        let all: Vec<_> = (0..8).map(|n| phase(n, 4)).collect();
-        assert!(all[..4].iter().all(|p| *p == (false, false, false)));
-        assert_eq!(all[4], (true, true, false), "the first drops the history");
-        assert_eq!(all[6], (true, false, true), "the middle may be saved");
-        assert_eq!(phase(8, 4).0, false);
+        let all: Vec<_> = (0..8).map(|n| phase(n, 4, 1)).collect();
+        assert!(all[..4].iter().all(|p| *p == (false, false, None)));
+        assert_eq!(all[4], (true, true, None), "the first drops the history");
+        assert_eq!(all[6], (true, false, Some(0)), "the middle may be saved");
+        assert_eq!(all[7], (true, false, None), "and it alone");
+        assert_eq!(phase(8, 4, 1).0, false);
         // Frame by frame: every evaluated frame starts anew and may be saved.
-        assert_eq!([0, 1, 2, 3].map(|n| phase(n, 1)), [
-            (false, false, false),
-            (true, true, true),
-            (false, false, false),
-            (true, true, true)
+        assert_eq!([0, 1, 2, 3].map(|n| phase(n, 1, 1)), [
+            (false, false, None),
+            (true, true, Some(0)),
+            (false, false, None),
+            (true, true, Some(0))
         ]);
+        // A row of them, all evaluated, the history whole.
+        assert_eq!((0..16).filter_map(|n| phase(n, 8, 4).2).collect::<Vec<_>>(), [0, 1, 2, 3]);
     }
 
     #[test]
@@ -281,7 +298,7 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!((on.block, on.pairs, on.every_s), (1, 40, 10));
+        assert_eq!((on.block, on.pairs, on.every_s, on.row), (1, 40, 10, 1));
         assert!(on.folder.unwrap().ends_with("saida/dlss5-prova"));
     }
 }

@@ -312,8 +312,9 @@ const ALL: [&str; 13] = ["console", "profile", "dlss", "fg", "fgt", "rt", "fps",
 /// FAVELA (13/12/2026): options of the settings never made a chooser:
 /// the language (the F10 menu's, at the next start), the title's own
 /// preset (the profile's chooser is ours) and `desired_fps`, the host
-/// member whose row the choosers take.
-const NOT_CHOSEN: [&str; 3] = ["language", "graphics_quality_preset", "desired_fps"];
+/// member whose row the choosers take. (22/12: and the other two no reader
+/// was found of, left out of F10 as well: `settings::menu::secoes::NO_READER`.)
+const NOT_CHOSEN: [&str; 7] = ["language", "graphics_quality_preset", "desired_fps", "texture_quality", "sharpen_intensity", "screen_shape", "hud_placement"];
 
 /// FAVELA (13/12/2026): with our tab Gráficos (`super::tab`) `all` (or
 /// `todas`, with or without it) is [`ALL`] and then every other option of

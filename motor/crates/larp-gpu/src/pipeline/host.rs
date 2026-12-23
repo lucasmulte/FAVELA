@@ -33,6 +33,10 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    /// The constant depth bias as the title's stream gave it, before [`Self::scale_bias`].
+    title_bias: i32,
+    /// The title's depth format is its 16-bit depth with stencil (hosted as 24-bit).
+    d16: bool,
 }
 
 impl Default for GraphicsState {
@@ -87,6 +91,8 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            title_bias: 0,
+            d16: false,
         }
     }
 }
@@ -159,7 +165,43 @@ pub(crate) struct TargetSet {
     depth: i32,
 }
 
+/// The title's 16-bit depth with stencil, hosted as `DXGI_FORMAT_D24_UNORM_S8_UINT`
+/// ([`crate::resource::pc_format`]).
+const D16_S8: u32 = 118;
+
+/// `LARP_D16_BIAS=1` (FAVELA, off unless set): the constant depth bias of a pipeline whose
+/// depth is the title's 16-bit format is scaled to the 24-bit format that hosts it. A bias
+/// step is one unit of the depth format's last bit: 2^-16 on the console, 2^-24 on the host,
+/// so the title's bias reaches the host 256 times too small and its shadow maps (the
+/// headlights' and the lamps') get acne that ripples as the light moves. The slope-scaled
+/// bias and the clamp are floats and need nothing. Ported from larp-more-better v0.8.1
+/// (Beer's `D16_S8` depth-bias scaling, GPL-3.0; see CREDITOS.md).
+fn d16_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_D16_BIAS");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "pipelines: the constant depth bias of the title's 16-bit depth scaled by 256 for its 24-bit host (LARP_D16_BIAS)"
+            );
+        }
+        on
+    })
+}
+
+/// A title bias step is 256 host steps when 16-bit depth is hosted as 24-bit depth.
+fn d16_bias(bias: i32) -> i32 {
+    bias.saturating_mul(256)
+}
+
 impl GraphicsState {
+    /// Either the rasterizer or the depth format may come first in the stream.
+    fn scale_bias(&mut self) {
+        self.rasterizer.DepthBias =
+            if self.d16 && d16_bias_on() { d16_bias(self.title_bias) } else { self.title_bias };
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -192,7 +234,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -255,6 +301,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.d16 = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -367,8 +415,14 @@ pub(crate) struct Stage {
     /// Root parameters of its promoted table constant views
     /// (`LARP_PROMOTE_TABLE_CBV`): (table root parameter, dword of the
     /// view in its table, ours, the end of the bytes the program reads of
-    /// the view at offsets fixed in its code).
+    /// the view at offsets fixed in its code). The dword carries
+    /// `larp_shader::emit::PROMOTED_SRV` for a promoted table shader
+    /// resource view (`LARP_PROMOTE_TABLE_SRV_CB`, `crate::draw`
+    /// `promoted_srv`).
     pub(crate) promoted_cbvs: Vec<(u8, u32, u32, u32)>,
+    /// The root parameter of its block of list words (`LARP_LIST_BLOCK`,
+    /// `larp_shader::emit::SLOT_LIST_BLOCK`), where its program reads one.
+    pub(crate) list_block: Option<u32>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -521,8 +575,10 @@ impl Plan {
             .collect();
         Plan {
             // (or it reads list words as root constants, `LARP_LIST_WORD_ROOT`: the bind makes the
-            // lists for their words, though the shader may load none from them)
+            // lists for their words, though the shader may load none from them; and so for the
+            // block of list words, `LARP_LIST_BLOCK`)
             lists: host.root_srvs.contains(&SLOT_TABLES)
+                || !host.list_block.is_empty()
                 || host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_LIST_WORD)),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             // (or structures picked from the view heap, `sites::USER_RTAS_HEAP`)
@@ -736,12 +792,7 @@ impl HostPipeline {
         // (list words read as root constants, `LARP_LIST_WORD_ROOT`, take room the same way, and
         // the translation without promotions has none either)
         let promotes = stages.iter().any(|&(s, _, quad)| {
-            translation(s, quad, false).is_some_and(|t| {
-                !t.host.promoted_cbvs.is_empty()
-                    || t.host.user_data.iter().any(|u| {
-                        u.root == larp_shader::RootType::Other(larp_shader::emit::USER_LIST_WORD)
-                    })
-            })
+            translation(s, quad, false).is_some_and(|t| super::takes_extra_root(&t.host))
         });
         let guarded = promotes && compute.is_some_and(|cs| sun_tile_program(cs.stage, &cs.hash));
         let unpromoted = promotes && (guarded || dwords(false) > ROOT_DWORDS);
@@ -760,10 +811,21 @@ impl HostPipeline {
             for &(s, _, quad) in &stages {
                 translation(s, quad, true)?;
             }
+            // What the blocks of list words (`LARP_LIST_BLOCK`) add to it: a root view each, in
+            // place of the lists' table where the stage reads no list besides. With
+            // `block_alone`, the pipeline would fit but for them.
+            let blocks: u32 = stages
+                .iter()
+                .filter_map(|&(s, _, quad)| translation(s, quad, false))
+                .filter(|t| !t.host.list_block.is_empty())
+                .map(|t| 1 + u32::from(t.host.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)))
+                .sum();
             tracing::info!(
                 target: "larp_gpu::host",
                 ?shaders,
                 with,
+                blocks,
+                block_alone = blocks != 0 && with - blocks <= ROOT_DWORDS,
                 without = dwords(true),
                 "host pipeline: its stages' promoted constant views would pass the root signature's 64 dwords; \
                  made from their translations without them"
@@ -792,6 +854,7 @@ impl HostPipeline {
                 user_data: None,
                 root_cbvs: Vec::new(),
                 promoted_cbvs: Vec::new(),
+                list_block: None,
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !heap_rays
@@ -818,6 +881,7 @@ impl HostPipeline {
                 });
             }
             let mut promoted_params: Vec<(u8, u32, u32, u32)> = Vec::new();
+            let mut block_param = None;
             for (slots, kind, out) in [
                 (
                     &t.root_cbvs,
@@ -891,13 +955,23 @@ impl HostPipeline {
                     match promoted {
                         Some(&(_, table, dword)) => {
                             // (what the program reads past the view's size at fixed
-                            // offsets, which the bind brings up to date too)
+                            // offsets, which the bind brings up to date too; of a
+                            // promoted shader resource view, all it reads,
+                            // `larp_shader::emit::PROMOTED_SRV`, kept in `dword`)
+                            let place = dword & !larp_shader::emit::PROMOTED_SRV;
                             let reach = t
                                 .constant_reads
                                 .iter()
-                                .find(|r| r.0 == table && r.1 == dword)
+                                .find(|r| r.0 == table && r.1 == place)
                                 .map_or(0, |r| r.2);
                             promoted_params.push((table, dword, params.len() as u32, reach));
+                        }
+                        // Ours: the block of list words (`crate::draw` writes it at each bind).
+                        None if kind == D3D12_ROOT_PARAMETER_TYPE_CBV
+                            && slot == larp_shader::emit::SLOT_LIST_BLOCK
+                            && !t.list_block.is_empty() =>
+                        {
+                            block_param = Some(params.len() as u32);
                         }
                         None => out.push((slot, params.len() as u32)),
                     }
@@ -921,7 +995,7 @@ impl HostPipeline {
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
                     MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
+                    MaxAnisotropy: crate::sampler::static_ratio(s.filter, s.max_anisotropy),
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
                     MinLOD: s.min_lod,
@@ -932,6 +1006,7 @@ impl HostPipeline {
                 });
             }
             stage.promoted_cbvs = promoted_params;
+            stage.list_block = block_param;
             bound.push(stage);
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
@@ -1528,6 +1603,59 @@ mod sun_tile_tests {
         }
         assert!(!sun_tile_program("compute", "2f03a2df10503cee"));
         assert!(!sun_tile_program("compute", ""));
+    }
+}
+
+#[cfg(test)]
+mod d16_bias_tests {
+    use super::*;
+
+    #[test]
+    fn a_title_bias_step_is_256_host_steps() {
+        assert_eq!(d16_bias(0), 0);
+        assert_eq!(d16_bias(2), 512);
+        assert_eq!(d16_bias(-4), -1024);
+        assert_eq!(d16_bias(i32::MAX), i32::MAX);
+        assert_eq!(d16_bias(i32::MIN), i32::MIN);
+    }
+
+    /// The rasterizer and the depth format may come in either order; only the
+    /// title's 16-bit depth is scaled, and only with `LARP_D16_BIAS` on.
+    #[test]
+    fn the_bias_follows_the_title_format_in_either_order() {
+        #[repr(C)]
+        struct Raster {
+            kind: u32,
+            desc: D3D12_RASTERIZER_DESC,
+        }
+        let raster = Raster {
+            kind: 10,
+            desc: D3D12_RASTERIZER_DESC {
+                DepthBias: -4,
+                DepthBiasClamp: 0.5,
+                SlopeScaledDepthBias: 1.5,
+                ..Default::default()
+            },
+        };
+        assert_eq!(std::mem::offset_of!(Raster, desc), 4);
+        let d16 = [16u32, D16_S8];
+        let d24 = [16u32, 45];
+        let parts: [(u32, *const u8); 2] =
+            [(10, std::ptr::from_ref(&raster).cast()), (16, d16.as_ptr().cast())];
+        for order in [parts, [parts[1], parts[0]]] {
+            let mut g = GraphicsState::default();
+            for (kind, data) in order {
+                // SAFETY: each pointer is a whole subobject of its kind.
+                assert!(unsafe { g.read(kind, data) });
+            }
+            assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+            assert_eq!(g.rasterizer.DepthBias, if d16_bias_on() { -1024 } else { -4 });
+            assert_eq!(g.rasterizer.DepthBiasClamp, 0.5);
+            assert_eq!(g.rasterizer.SlopeScaledDepthBias, 1.5);
+            // SAFETY: as above.
+            assert!(unsafe { g.read(16, d24.as_ptr().cast()) });
+            assert_eq!(g.rasterizer.DepthBias, -4);
+        }
     }
 }
 

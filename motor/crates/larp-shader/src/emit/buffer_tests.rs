@@ -312,6 +312,7 @@ pub(super) mod gpu {
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
             promoted_cbvs: l.promoted_cbvs,
+            list_block: l.list_block,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -357,6 +358,31 @@ pub(super) mod gpu {
         }
     }
 
+    /// `LARP_WATER_FALLBACK`: the one texel load named takes the ID of the ray from the table's
+    /// entry 6 as well, and only for the colour view of entry 13 in a program that reads the IDs.
+    #[test]
+    fn a_fallback_colour_is_taken_only_with_its_ray_s_id() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let ids = |at: &'static [usize], colour: u32, declared: u32| {
+            let _lowering = enter_lowering(Lowering { water_fallback: at, ..Lowering::default() });
+            let mut body = vec![vop1(0x001, 5, 128), vop1(0x001, 6, 128)]; // the texel (0, 0)
+            // s_load_dwordx8 s[16:23], s[4:5], colour * 4
+            body.extend([0x3D << 26 | 0x03 << 18 | 16 << 6 | 2, 125 << 25 | colour * 4]);
+            // image_load v0, v[5:6], s[16:23], dmask 1, 2D (at byte 0x2c)
+            body.extend([0xF000_1108, 4 << 16 | 5]);
+            let made = build_cs_used(&body, false, Some((ResourceType::Srv, declared)), |_| {});
+            assert!(made.slot_views.contains(&(1, colour / 8)), "{:?}", made.slot_views);
+            (made.slot_views.contains(&(1, 6)), made.dxil.len())
+        };
+        let (none, plain) = ids(&[], 104, 48);
+        let (taken, checked) = ids(&[0x2C], 104, 48);
+        assert!(!none && taken && checked > plain);
+        assert!(!ids(&[0x30], 104, 48).0, "another load");
+        assert!(!ids(&[0x2C], 112, 48).0, "another view");
+        assert!(!ids(&[0x2C], 104, 56).0, "no IDs");
+    }
+
     /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_off` (soffset = null).
     const fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
         [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25 | (byte_off & 0x1F_FFFF)]
@@ -388,10 +414,543 @@ pub(super) mod gpu {
         assert!(promoted.root_cbvs.contains(&base));
         assert!(promoted.constant_reads.iter().any(|r| (r.0, r.1, r.2) == (1, 8, 20)), "{:?}", promoted.constant_reads);
         let plain = super::super::with_promotion_limit(0, || {
-            build_cs_used(&body, false, Some((ResourceType::Cbv, 8)), |l| assert!(l.promoted_cbvs.is_empty()))
+            build_cs_used(&body, false, Some((ResourceType::Cbv, 8)), |l| {
+                assert!(l.promoted_cbvs.is_empty());
+                // Left to its table for the room (a limit of 0), and still
+                // counted as promotable (the `promoted table views:` line).
+                assert_eq!(l.promotion_eligible, [1, 0]);
+            })
         });
         assert!(!plain.root_cbvs.contains(&base));
         assert!(plain.root_dwords() < promoted.root_dwords() + 2, "a promotion costs two dwords at most");
+    }
+
+    /// `LARP_USER_ZERO` reaches the promoted constant views (22/12; vodka #3894): with it no
+    /// read of the view stays at a row the code names, whether the program asks for a fixed
+    /// place or computes one, and the zero is asked of the host once. Without it the
+    /// translation is the one of before.
+    #[test]
+    fn a_promoted_constant_view_is_read_at_a_row_the_driver_does_not_know() {
+        use super::super::lower::TEST_USER_ZERO;
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        // Dwords 4 and 9 of the constant view at table dword 8 (rows 1 and 2) into v0 and v1.
+        let mut body = s_load_dwordx4_off(12, 4, 8 * 4).to_vec();
+        body.extend(s_buffer_load_dword(16, 12, 16));
+        body.extend(s_buffer_load_dword(17, 12, 36));
+        body.extend([vop1(0x001, 0, sgpr(16)), vop1(0x001, 1, sgpr(17))]);
+        let made = |wanted: Option<bool>| {
+            let mut rows = Vec::new();
+            TEST_USER_ZERO.set(wanted);
+            let shader = build_cs_used(&body, false, Some((ResourceType::Cbv, 8)), |l| {
+                assert_eq!(l.promoted_cbvs.len(), 1, "{:?}", l.promoted_cbvs);
+                rows = l.promoted_rows.iter().map(|&(row, zero)| (row, zero.is_some())).collect();
+            });
+            TEST_USER_ZERO.set(None);
+            rows.sort_unstable();
+            (rows, shader)
+        };
+        let zeros = |s: &HostShader| {
+            s.user_data.iter().filter(|u| u.root == crate::RootType::Other(super::super::USER_ZERO)).count()
+        };
+        let ((on, zeroed), (off, plain), (_, before)) = (made(Some(true)), made(Some(false)), made(None));
+        assert_eq!(on, [(1, true), (2, true)]);
+        assert_eq!(off, [(1, false), (2, false)]);
+        assert_eq!((zeros(&zeroed), zeros(&plain)), (1, 0));
+        assert_eq!(plain.dxil, before.dxil, "switch off: the translation as before");
+    }
+
+    /// The pixel stage the quad mask variant of a depth-only pipeline gets reads its mask at
+    /// a row the driver does not know with `LARP_USER_ZERO` (vodka #3920), and as before
+    /// without it.
+    #[test]
+    fn the_quad_masks_own_pixel_stage_takes_the_host_zero_too() {
+        use super::super::{USER_QUAD_MASK, USER_ZERO, lower::TEST_USER_ZERO, quad_mask_ps};
+        // A container of one part, `OSG1`: SV_Position, four floats at row 0.
+        let mut part: Vec<u8> =
+            [1u32, 8, 0, 40, 0, 1, 3, 0, 0xf, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        part.extend(b"SV_Position\0");
+        let mut first = b"DXBC".to_vec();
+        first.extend([0; 16]);
+        for v in [1, 44 + part.len() as u32, 1, 36] {
+            first.extend(v.to_le_bytes());
+        }
+        first.extend(b"OSG1");
+        first.extend((part.len() as u32).to_le_bytes());
+        first.extend(part);
+        let made = |wanted| {
+            TEST_USER_ZERO.set(Some(wanted));
+            let shader = quad_mask_ps(&first).expect("quad_mask_ps");
+            TEST_USER_ZERO.set(None);
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+            }
+            shader
+        };
+        let dwords =
+            |s: &HostShader| s.user_data.iter().map(|u| (u.index, u.root)).collect::<Vec<_>>();
+        let (on, off) = (made(true), made(false));
+        let (mask, zero) = (crate::RootType::Other(USER_QUAD_MASK), crate::RootType::Other(USER_ZERO));
+        assert_eq!(dwords(&on), [(0, mask), (1, zero)]);
+        assert_eq!(dwords(&off), [(0, mask)]);
+        assert_ne!(on.dxil, off.dxil);
+    }
+
+    /// SMEM `s_buffer_load_dword{,x2,x4,x8,x16}` (`op` 8 to 12) `s<dst>, s[base:base+3], byte_off`
+    /// (soffset = null).
+    const fn s_buffer_load(op: u32, dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [0x3D << 26 | op << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25 | (byte_off & 0x1F_FFFF)]
+    }
+
+    /// The scalar buffer loads of the promoted shader resource view test:
+    /// (dwords, byte offset), in range of a long view, crossing the end of
+    /// a short one (60 bytes) and past it, every width; and every dword of
+    /// the 256 bytes the program reaches (the four x16 loads at 0, 64, 128
+    /// and 192), so each offset is checked raw against promoted.
+    const SRV_READS: [(u32, u32); 16] = [
+        (16, 0),
+        (16, 64),
+        (16, 128),
+        (1, 0),
+        (1, 4),
+        (1, 28),
+        (1, 56),
+        (1, 60),
+        (1, 64),
+        (1, 100),
+        (1, 124),
+        (1, 200),
+        (4, 48),
+        (2, 136),
+        (8, 160),
+        (16, 192),
+    ];
+
+    /// A one-thread console compute program whose table holds a raw UAV at
+    /// dword 0 (the output) and a buffer SRV at dword 8, read only by the
+    /// scalar buffer loads [`SRV_READS`]; each dword read is stored to the
+    /// output in turn. Translated with `LARP_PROMOTE_TABLE_SRV_CB` as `srv`
+    /// says, and `extra` root parameters in its layout; `check` sees what
+    /// was lowered. Validated where `dxil.dll` is.
+    fn build_srv_cs(srv: bool, room_exact: bool, extra: &[RootParam], check: impl FnOnce(&lower::Lowered)) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4_off(12, 4, 8 * 4));
+        let mut out = 0u16;
+        for &(count, offset) in &SRV_READS {
+            let op = match count {
+                1 => 8,
+                2 => 9,
+                4 => 10,
+                8 => 11,
+                _ => 12,
+            };
+            words.extend_from_slice(&s_buffer_load(op, 16, 12, offset));
+            for k in 0..count as u8 {
+                words.push(vop1(0x001, 1, sgpr(16 + k)));
+                words.extend_from_slice(&buffer_store_dword(1, 8, 4 * out));
+                out += 1;
+            }
+        }
+        words.push(S_ENDPGM);
+        let mut layout = vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ];
+        layout.extend_from_slice(extra);
+        let uav = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout,
+            used: vec![uav, UsedResource { kind: ResourceType::Srv, table_offset_dwords: 8, ..uav }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let l = crate::with_translation_setting(&lower::TEST_PROMOTE_SRV, Some(srv), || {
+            crate::with_translation_setting(&lower::TEST_ROOM_EXACT, Some(room_exact), || lower::lower(&parts))
+        })
+        .expect("lower");
+        check(&l);
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: Vec::new(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+            promoted_cbvs: l.promoted_cbvs,
+            list_block: l.list_block,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// The bytes of the data buffer the promoted view test reads views of.
+    const SRV_DATA: u64 = 4096;
+
+    /// A view of the data buffer for the promoted view test: its first byte
+    /// and its bytes (0: a null view, as the host leaves a view of no
+    /// elements).
+    #[derive(Clone, Copy, Debug)]
+    struct SrvView {
+        start: u64,
+        bytes: u64,
+    }
+
+    /// Runs `shader` ([`build_srv_cs`]) once on WARP with `view` of the data
+    /// buffer (dword `i` holds `0xA500_0000 | i`) at table dword 8, as the
+    /// layer binds it: through the table's list (t252), the shifts (t253)
+    /// and a raw view in the heap made as `descriptor/host.rs` `raw_window`
+    /// makes it (from the 16 bytes at or below the view, cut at the
+    /// buffer's end); or, when the shader promoted it to `b128`
+    /// (`LARP_PROMOTE_TABLE_SRV_CB`), as `draw.rs` `promoted_srv` binds it:
+    /// in place where `promoted_srv_fill` shows no zeros and the address
+    /// lies on 256 bytes, else a copy of the bytes it shows with zeros
+    /// after them. The dwords the program stored.
+    fn run_srv(host: &Host, shader: &HostShader, view: SrvView) -> Result<Vec<u32>, String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        let outputs: u64 = SRV_READS.iter().map(|r| u64::from(r.0)).sum();
+        let promoted = shader.promoted_cbvs.iter().any(|p| p.0 == super::super::PROMOTED_CBV_BASE);
+        let reach = shader
+            .constant_reads
+            .iter()
+            .find(|r| (r.0, r.1) == (1, 8))
+            .map_or(0, |r| r.2);
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the
+        // list's resources outlive its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+            let target = buffer(device, 1024, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(device, 4 * outputs, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let upload = |words: &[u32], bytes: u64| -> Result<ID3D12Resource, String> {
+                let b = buffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, bytes as usize);
+                std::ptr::copy_nonoverlapping(words.as_ptr(), p.cast::<u32>(), words.len());
+                b.Unmap(0, None);
+                Ok(b)
+            };
+            let data_words: Vec<u32> = (0..(SRV_DATA / 4) as u32).map(|i| 0xA500_0000 | i).collect();
+            let data = upload(&data_words[..], SRV_DATA)?;
+            // The table's list: entry 0 the output's slot (0), entry 1 the view's (1).
+            let lists = upload(&[0u32, 1][..], 1 << 16)?;
+            // The raw view as `raw_window` makes it, and its shift.
+            let shift = view.start % 16;
+            let first = (view.start - shift) / 4;
+            let dwords = ((shift + view.bytes) / 4).min(SRV_DATA / 4 - first);
+            let mut shifts_words = vec![0u32; 2];
+            shifts_words[1] = shift as u32;
+            let shifts = upload(&shifts_words[..], 1 << 16)?;
+            let strides = upload(&[0u32; 0][..], 1 << 16)?;
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 256, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
+            let srv_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step };
+            let raw = |first: u64, count: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: count, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            if view.bytes == 0 {
+                // A null view: reads zeros.
+                device.CreateShaderResourceView(None, Some(&raw(0, 1)), srv_at);
+            } else {
+                device.CreateShaderResourceView(&data, Some(&raw(first, dwords as u32)), srv_at);
+            }
+            // The promoted view's root CBV, as `promoted_srv` binds it.
+            let mut _copy = None;
+            let cbv_va = if promoted {
+                let left = SRV_DATA.saturating_sub(view.start);
+                let (have, tail) = super::super::promoted_srv_fill(view.bytes, left, reach);
+                let at = data.GetGPUVirtualAddress() + view.start;
+                if have == 0 {
+                    zeros.GetGPUVirtualAddress()
+                } else if tail == 0 && at % 256 == 0 {
+                    at
+                } else {
+                    let room = u64::from(reach.max(have)).next_multiple_of(256);
+                    let from = (view.start / 4) as usize;
+                    let c = upload(&data_words[from..from + (have / 4) as usize], room)?;
+                    let va = c.GetGPUVirtualAddress();
+                    _copy = Some(c);
+                    va
+                }
+            } else {
+                zeros.GetGPUVirtualAddress()
+            };
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let mut scratch = Vec::new();
+            for (k, &(slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 if slot == super::super::PROMOTED_CBV_BASE => list.SetComputeRootConstantBufferView(param, cbv_va),
+                    0 => list.SetComputeRootConstantBufferView(param, zeros.GetGPUVirtualAddress()),
+                    1 if slot == super::super::SLOT_TABLES => list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress()),
+                    1 if slot == super::super::SLOT_SHIFTS => list.SetComputeRootShaderResourceView(param, shifts.GetGPUVirtualAddress()),
+                    1 if slot == super::super::SLOT_STRIDES => list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress()),
+                    1 => list.SetComputeRootShaderResourceView(param, zeros.GetGPUVirtualAddress()),
+                    _ => {
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                        scratch.push(b);
+                    }
+                }
+            }
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            let mut ud = vec![0u32; dwords];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) | (RootType::Table, 1) => 0,
+                    (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                    // A list word read as a root constant (`LARP_LIST_WORD_ROOT`): the
+                    // word the list above holds at that entry.
+                    (RootType::Other(crate::emit::USER_LIST_WORD), 1) => [0u32, 1].get(u.dword as usize / 8).copied().unwrap_or(0),
+                    other => return Err(format!("unexpected user data {other:?}")),
+                };
+            }
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &target, 0, 4 * outputs);
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                if start.elapsed().as_secs() > 60 {
+                    return Err("the dispatch did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), outputs as usize).to_vec();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    /// `LARP_PROMOTE_TABLE_SRV_CB` (`lower::plan_promoted_cbvs`, `draw.rs`
+    /// `promoted_srv`): a table buffer SRV read only by scalar buffer loads
+    /// at fixed offsets is promoted to `b128` and read through the constant
+    /// cache, and on WARP (CPU only: never the card) it reads, byte for
+    /// byte, what the raw view through the table's list read, for views in
+    /// place (on 256 bytes, all reads within it), copied (not on 256
+    /// bytes), with zeros past the view's end (reads past it, the copy
+    /// path) and past the buffer's end, and a null view; and both what the
+    /// console's range check gives (zero at and past the view's end).
+    #[test]
+    fn a_scalar_read_table_srv_promoted_reads_what_its_raw_view_read() {
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        let base = super::super::PROMOTED_CBV_BASE;
+        let srv = super::super::PROMOTED_SRV;
+        let raw = build_srv_cs(false, false, &[], |l| {
+            assert!(l.promoted_cbvs.is_empty(), "switch off: {:?}", l.promoted_cbvs);
+        });
+        assert!(raw.root_srvs.contains(&super::super::SLOT_SHIFTS), "the raw path adds the view's shift");
+        assert!(!raw.root_cbvs.contains(&super::super::PROMOTED_CBV_BASE));
+        let promoted = build_srv_cs(true, false, &[], |l| {
+            assert_eq!(l.promoted_cbvs, [(base, 1, 8 | srv)], "promoted: (register, table, dword | PROMOTED_SRV)");
+            assert_eq!(l.promotion_eligible, [0, 1]);
+        });
+        assert!(promoted.root_cbvs.contains(&base));
+        let reach = promoted.constant_reads.iter().find(|r| (r.0, r.1) == (1, 8)).map(|r| (r.2, r.3));
+        assert_eq!(reach, Some((256, 0)), "the reach of its fixed reads, none computed");
+        let views = [
+            // On 256 bytes, every read within the view: in place.
+            SrvView { start: 256, bytes: 512 },
+            // On 256 bytes, reads past the view's end: copied with zeros.
+            SrvView { start: 256, bytes: 60 },
+            // Not on 256 bytes (and a shift of 4): copied.
+            SrvView { start: 256 + 20, bytes: 400 },
+            // Not on 256 bytes, reads past the end: copied with zeros.
+            SrvView { start: 256 + 20, bytes: 60 },
+            // Past the buffer's end (the raw view is cut there): 40 bytes, then zeros.
+            SrvView { start: SRV_DATA - 40, bytes: 400 },
+            // A null view: zeros.
+            SrvView { start: 0, bytes: 0 },
+        ];
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 WARP device ({e}); skipped");
+                return;
+            }
+        };
+        for view in views {
+            let off = run_srv(&host, &raw, view).unwrap_or_else(|e| panic!("raw, {view:?}: {e}"));
+            let on = run_srv(&host, &promoted, view).unwrap_or_else(|e| panic!("promoted, {view:?}: {e}"));
+            // The console's range check: a dword at or past the view's end (or the buffer's) is 0.
+            let shows = view.bytes.min(SRV_DATA.saturating_sub(view.start));
+            let model: Vec<u32> = SRV_READS
+                .iter()
+                .flat_map(|&(count, offset)| (0..count).map(move |k| u64::from(offset + 4 * k)))
+                .map(|o| if o + 4 <= shows { 0xA500_0000 | ((view.start + o) / 4) as u32 } else { 0 })
+                .collect();
+            assert_eq!(off, model, "raw view, {view:?}");
+            assert_eq!(on, off, "promoted against raw, {view:?}");
+        }
+    }
+
+    /// `LARP_PROMOTE_TABLE_SRV_CB` (and `LARP_PROMOTE_ROOM_EXACT`) with
+    /// `LARP_LIST_WORD_ROOT`: in the one program, the shader resource view
+    /// read only by fixed scalar buffer loads becomes a root CBV and the
+    /// output view, loaded at a fixed table place, a list word read as a
+    /// root constant; the promoted place is never also a list word. On
+    /// WARP it stores what the raw path stored.
+    #[test]
+    fn a_promoted_srv_and_a_list_word_in_one_program() {
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        let base = super::super::PROMOTED_CBV_BASE;
+        let srv = super::super::PROMOTED_SRV;
+        let word = |u: &&super::super::UserData| u.root == RootType::Other(crate::emit::USER_LIST_WORD);
+        let raw = build_srv_cs(false, false, &[], |_| {});
+        let mut both = Vec::new();
+        for room_exact in [false, true] {
+            let s = crate::with_translation_setting(&lower::TEST_LIST_WORD_ROOT, Some(true), || {
+                build_srv_cs(true, room_exact, &[], |l| {
+                    assert_eq!(l.promoted_cbvs, [(base, 1, 8 | srv)], "room exact {room_exact}: the view promoted");
+                    let words: Vec<_> = l.user_data.iter().filter(word).map(|u| (u.slot, u.dword)).collect();
+                    assert_eq!(words, [(1, 0)], "room exact {room_exact}: the output view's word only, not the promoted place");
+                })
+            });
+            assert!(s.root_cbvs.contains(&base));
+            assert!(s.root_dwords() <= 60, "room exact {room_exact}: {}", s.root_dwords());
+            both.push(s);
+        }
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 WARP device ({e}); skipped");
+                return;
+            }
+        };
+        for view in [SrvView { start: 256, bytes: 512 }, SrvView { start: 256 + 20, bytes: 60 }, SrvView { start: 0, bytes: 0 }] {
+            let off = run_srv(&host, &raw, view).unwrap_or_else(|e| panic!("raw, {view:?}: {e}"));
+            for s in &both {
+                let on = run_srv(&host, s, view).unwrap_or_else(|e| panic!("both, {view:?}: {e}"));
+                assert_eq!(on, off, "promoted view and list word against raw, {view:?}");
+            }
+        }
+    }
+
+    /// `LARP_PROMOTE_ROOM_EXACT`: where the planner's estimate of the fixed
+    /// dwords leaves no room (here 14 root views of the title's layout
+    /// the program never reads, as the mesh programs' heap pointers in
+    /// user data 15 and 16 are counted), nothing is promoted; with the
+    /// switch the stage's real cost decides, and it holds the promotion.
+    #[test]
+    fn room_exact_promotes_where_the_estimate_left_no_room() {
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        let unread: Vec<RootParam> = (0..14u8)
+            .map(|k| RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: u32::from(k),
+                user_data: 6 + 2 * k,
+                slot: 2 + k,
+            })
+            .collect();
+        let estimated = build_srv_cs(true, false, &unread, |l| {
+            assert!(l.promoted_cbvs.is_empty(), "the estimate: no room, {:?}", l.promoted_cbvs);
+            // Left to its table for the room, and counted so.
+            assert_eq!(l.promotion_eligible, [0, 1]);
+        });
+        let exact = build_srv_cs(true, true, &unread, |l| {
+            assert_eq!(l.promoted_cbvs.len(), 1, "exact room: {:?}", l.promoted_cbvs);
+        });
+        assert!(exact.root_dwords() <= 60, "within the compute stage's share: {}", exact.root_dwords());
+        assert!(estimated.root_dwords() <= 60);
     }
 
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {

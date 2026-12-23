@@ -2,6 +2,7 @@
 """Mede os pares antes/depois do estagio 3 do DLSS 5 (LARP_DLSS5=3 + LARP_DLSS5_PROVA=1).
 
 Uso:  python -I mede.py <pasta da prova> [--saida <pasta>] [--imagens N] [--passo P]
+      python -I mede.py <pasta da prova> --filme     pares de quadros seguidos (LARP_DLSS5_PROVA_SEGUIDOS): o tremor e o video antes|depois
       python -I mede.py --autoteste
 
 Precisa so de numpy. Le, da pasta que o motor gravou:
@@ -35,6 +36,7 @@ import csv
 import json
 import math
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -227,6 +229,71 @@ def png(caminho, rgb):
     )
 
 
+def sequencias(metas):
+    """Os pares em trechos de quadros seguidos (2 ou mais): so neles um tremor aparece."""
+    trechos = []
+    for m in sorted(metas, key=lambda m: m["quadro"]):
+        if trechos and m["quadro"] == trechos[-1][-1]["quadro"] + 1:
+            trechos[-1].append(m)
+        else:
+            trechos.append([m])
+    return [t for t in trechos if len(t) > 1]
+
+
+def tremor(a0, d0, a1, d1, parado=2 / 255):
+    """De um quadro ao seguinte, em niveis de 255: quanto o EFEITO da rede (depois - antes) muda onde a cena nao mudou, e no quadro inteiro.
+
+    `parado`: o que muda onde o jogo esta parado (o jogo ali muda menos que isto por definicao; `jogo` diz quanto). `pulso`: a media do efeito
+    no quadro inteiro, que sobe e desce junto quando a rede "respira". Os dois perto de 0: efeito firme."""
+    cena, efeito = np.abs(a1 - a0).max(-1), np.abs((d1 - a1) - (d0 - a0))
+    quieto = cena < parado
+    n = int(quieto.sum())
+    return {
+        "parado": float(efeito[quieto].mean() * 255) if n else math.nan, "parado_p99": float(np.percentile(efeito[quieto], 99) * 255) if n else math.nan,
+        "jogo": float(np.abs(a1 - a0)[quieto].mean() * 255) if n else math.nan, "pixels_parados_%": 100 * n / quieto.size,
+        "pulso": float(np.abs(((d1 - a1) - (d0 - a0)).mean((0, 1))).max() * 255),
+    }
+
+
+def filme(pasta, metas, saida, passo=2):
+    """O tremor de cada trecho e o video lado a lado (antes | depois, metade do tamanho). mp4 com o ffmpeg do imageio_ffmpeg; sem ele, os PNG."""
+    try:
+        import imageio_ffmpeg
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    except (ImportError, RuntimeError):
+        ffmpeg = None
+    tudo = []
+    for i, trecho in enumerate(sequencias(metas), 1):
+        velho, linhas, video = None, [], None
+        for k, meta in enumerate(trecho):
+            a, d = (abre(pasta / f"par-{meta['par']:04d}-{q}.bin", meta) for q in ("antes", "depois"))
+            a, d = (x[::passo, ::passo].astype(np.float32) / n for x, n in (a, d))
+            if velho is not None and not meta["reinicio"]:
+                linhas.append(tremor(*velho, a, d))
+            velho = (a, d)
+            quadro = np.concatenate([para_ver(a, meta), para_ver(d, meta)], 1)
+            quadro = quadro[: quadro.shape[0] // 2 * 2, : quadro.shape[1] // 2 * 2]
+            if ffmpeg is None:
+                png(saida / f"filme-{i}-{k:03d}.png", quadro)
+                continue
+            if video is None:
+                video = subprocess.Popen([ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{quadro.shape[1]}x{quadro.shape[0]}", "-r", "12", "-i", "-",
+                                          "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", str(saida / f"filme-{i}.mp4")], stdin=subprocess.PIPE)
+            video.stdin.write(quadro.tobytes())
+        if video is not None:
+            video.stdin.close()
+            if video.wait() != 0:
+                print(f"filme {i}: o ffmpeg falhou ({video.returncode})", file=sys.stderr)
+        r = {"trecho": i, "quadros": len(trecho), **{k: float(np.nanmedian([x[k] for x in linhas])) for k in (linhas[0] if linhas else {})},
+             **({"pior_pulso": max(x["pulso"] for x in linhas)} if linhas else {})}
+        print(f"filme {i}: {len(trecho)} quadros seguidos | onde a cena esta parada ({num(r.get('pixels_parados_%', math.nan), 0)}% da tela) o efeito muda "
+              f"{num(r.get('parado', math.nan))} de 255 por quadro (p99 {num(r.get('parado_p99', math.nan))}; o jogo sozinho {num(r.get('jogo', math.nan))}) | pulso {num(r.get('pulso', math.nan))} (pior {num(r.get('pior_pulso', math.nan))})")
+        tudo.append(r)
+    if not tudo:
+        print("filme: nenhum trecho de quadros seguidos (LARP_DLSS5_PROVA_SEGUIDOS)")
+    return tudo
+
+
 def colunas(caminho):
     if not caminho.is_file():
         return {}
@@ -287,6 +354,7 @@ def main(argv):
     ap.add_argument("--saida", type=Path, help="onde gravar medidas.json e os PNG (padrao: <pasta>/medidas)")
     ap.add_argument("--imagens", type=int, default=6, help="de quantos pares gravar antes|depois|diferenca x4 (padrao 6)")
     ap.add_argument("--passo", type=int, default=1, help="mede 1 pixel em cada P por eixo (rapido; a nitidez deixa de valer)")
+    ap.add_argument("--filme", action="store_true", help="dos quadros seguidos: o tremor do efeito e o video antes|depois")
     op = ap.parse_args(argv)
     metas = sorted(op.pasta.glob("par-*.json"))
     if not metas:
@@ -306,13 +374,14 @@ def main(argv):
             dif = np.clip(128 + 4 * (vd.astype(np.int16) - va), 0, 255).astype(np.uint8)
             for q, x in (("antes", va), ("depois", vd), ("diferenca-x4", dif)):
                 png(saida / f"par-{meta['par']:04d}-{q}.png", x)
+    filmes = filme(op.pasta, [json.loads(m.read_text(encoding="utf-8")) for m in metas], saida) if op.filme else []
     med = lambda k: float(np.median([r[k] for r in todos]))
     resumo = {
         "pares": len(todos), "pares_com_interface": sum(r["interface"] for r in todos),
         **{k: med(k) for k in ("dB_casa", "dB", "mae_255", "dB_sem_cor", "parte_cor_%", "parte_local_%", "parte_detalhe_%", "nitidez", "estrutura")},
         "pior_dB_casa": min(r["dB_casa"] for r in todos),
         "tom_luz_%": [float(np.median([r["tom"]["luz_%"][c] for r in todos])) for c in range(3)],
-        "custo": custo(op.pasta),
+        "custo": custo(op.pasta), "filmes": filmes,
     }
     print("\nMEDIANAS", len(todos), "pares,", resumo["pares_com_interface"], "com a interface dentro da rede")
     print(f"  dB_casa {num(resumo['dB_casa'])} (pior {num(resumo['pior_dB_casa'])}; piso {PISO_CASA}: {'acima' if resumo['dB_casa'] >= PISO_CASA else 'ABAIXO'}) | sem a cor global {num(resumo['dB_sem_cor'])} dB")
@@ -351,6 +420,18 @@ def autoteste():
         for k in r:
             soma = sum(r[k][f"parte_{q}_%"] for q in ("cor", "local", "detalhe"))
             assert r[k]["dB"] == math.inf or abs(soma - 100) < 0.01, (k, soma)
+        # Quadros seguidos: um efeito firme nao treme; um que pulsa 4 niveis de 255 a cada quadro, sim.
+        for nome, pulso in (("firme", 0.0), ("treme", 4 / 255)):
+            sub = pasta / nome
+            sub.mkdir()
+            for n in range(1, 5):
+                empacota(cena).tofile(sub / f"par-{n:04d}-antes.bin")
+                empacota(cena + 0.02 + pulso * (n % 2)).tofile(sub / f"par-{n:04d}-depois.bin")
+                (sub / f"par-{n:04d}.json").write_text(json.dumps({**meta, "par": n, "quadro": 10 + n}), encoding="utf-8")
+            f = filme(sub, [json.loads(j.read_text(encoding="utf-8")) for j in sorted(sub.glob("*.json"))], sub)
+            assert len(f) == 1 and f[0]["quadros"] == 4 and all(abs(f[0][k] - pulso * 255) < 0.3 for k in ("parado", "pulso")), f
+            assert list(sub.glob("filme-1*"))
+        assert not sequencias([{"quadro": 1}, {"quadro": 3}])
         # 6 blocos de 32, 30 ms sem e 39 ms com
         liga = [(i // 32) % 2 for i in range(224)]
         t_us = np.cumsum([39000 if x else 30000 for x in liga])

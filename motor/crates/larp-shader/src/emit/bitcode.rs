@@ -9,6 +9,9 @@ use std::collections::HashMap;
 
 mod banks;
 pub(crate) mod helper_exit;
+pub(crate) mod jam;
+mod listing;
+mod meetings;
 pub mod opt;
 mod pairs;
 
@@ -42,6 +45,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -195,6 +199,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -206,13 +211,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
@@ -225,6 +231,9 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// FAVELA (22/12, s28-jam): 2 or 4 once every thread carries as many lanes ([`jam`]), or 0:
+    /// a pass of the fold holds 32 times that.
+    lanes_a_thread: u32,
 }
 
 impl Module {
@@ -504,9 +513,10 @@ impl Module {
                     }
                 } else if name == "dx.op.tertiary.i32"
                     && args.len() == 4
-                    && self.int_value(args[0]) == Some(51)
+                    && self.int_value(args[0]) == Some(52)
                 {
-                    // Ubfe (51): unsigned bitfield extract of `width` bits.
+                    // Ubfe (52): unsigned bitfield extract of `width` bits. (51 is Ibfe, whose
+                    // field is sign-extended: a field of ones is 0xFFFF_FFFF, not its mask.)
                     match self.int_k(args[1]) {
                         Some((_, 0)) => 0,
                         Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
@@ -2094,11 +2104,647 @@ impl Module {
         moved
     }
 
-    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+    /// What `roots` are computed from, added to `slice`: every instruction they read, and
+    /// what those read (a join: what comes along its edges from reached blocks). False when
+    /// one of them cannot be computed ahead of the program by a prologue
+    /// ([`Self::fold_mesh_wave32_counted`]): a store or an exchange, a call with an effect,
+    /// a lane operation other than the first lane's read. The thread's index
+    /// (`tid_insts`) is in the slice and read no further: the prologue takes thread 0's.
+    fn counted_slice(
+        &self,
+        roots: &[V],
+        slice: &mut std::collections::HashSet<u32>,
+        tid_insts: &std::collections::HashSet<u32>,
+        reached: &[bool],
+        effects: &[opt::Effect],
+        def_block: &[usize],
+    ) -> bool {
+        let mut work: Vec<u32> = Vec::new();
+        for &r in roots {
+            if let V::Inst(i) = r
+                && slice.insert(i)
+            {
+                work.push(i);
+            }
+        }
+        while let Some(i) = work.pop() {
+            if def_block[i as usize] == usize::MAX {
+                return false;
+            }
+            if tid_insts.contains(&i) {
+                continue;
+            }
+            let mut reads: Vec<V> = Vec::new();
+            match &self.insts[i as usize].op {
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                Op::Phi(inc) => {
+                    reads.extend(inc.iter().filter(|x| x.1 < reached.len() && reached[x.1]).map(|x| x.0));
+                }
+                Op::Call(_, args) => {
+                    let ahead = match self.class(effects, i) {
+                        opt::Effect::Pure | opt::Effect::Reads => true,
+                        opt::Effect::Lanes => args.first().and_then(|&a| self.int_value(a)) == Some(118),
+                        opt::Effect::Writes => false,
+                    };
+                    if !ahead {
+                        return false;
+                    }
+                    reads.extend(args.iter().copied());
+                }
+                op => for_each_operand(op, |v| reads.push(v)),
+            }
+            for v in reads {
+                if let V::Inst(o) = v
+                    && slice.insert(o)
+                {
+                    work.push(o);
+                }
+            }
+        }
+        true
+    }
 
+    /// A copy of instruction `i` at the end of `block`, reading what `copy` names in place
+    /// of the program's instructions.
+    fn counted_copy(&mut self, i: u32, block: usize, copy: &HashMap<u32, V>) -> V {
+        let mut inst = self.insts[i as usize].clone();
+        map_operands(&mut inst.op, |v| {
+            if let V::Inst(o) = *v
+                && let Some(&n) = copy.get(&o)
+            {
+                *v = n;
+            }
+        });
+        let id = self.insts.len() as u32;
+        self.insts.push(inst);
+        self.blocks[block].body.push(id);
+        V::Inst(id)
+    }
+
+    /// The blocks `from` and what they lead to, not going on from `avoid`.
+    fn reach_avoiding(&self, from: &[usize], avoid: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for &b in from {
+            if !seen[b] {
+                seen[b] = true;
+                stack.push(b);
+            }
+        }
+        while let Some(b) = stack.pop() {
+            if b == avoid {
+                continue;
+            }
+            for &s in successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        seen
+    }
+
+    // FAVELA (17/12, kel-dobra; `LARP_MESH_COUNTS_FOLD`). Counts taken from the program's own
+    // scalars, with no group memory and no barrier, are the idea of the Kelvaroq
+    // contributors (kelvaroq-shader `emit/mesh_counts.rs`, GPL-3.0-or-later); they have no
+    // fold, and the prologue under it is made here.
+    /// [`Self::fold_mesh_wave32_with`] for a program whose one `setMeshOutputCounts` (in block
+    /// `at`) is not a call of constants in block 0: the lowering put it where every thread
+    /// passes once, with the counts as the thread computes them, and means the ones thread 0
+    /// computes (the thread that sends the console's allocation request). The call cannot
+    /// stay in the loop of passes (it would run once per pass, and guarded by the pass it
+    /// would not dominate the writes), so a prologue ahead of the loop computes the counts
+    /// once, as thread 0 does, and calls:
+    ///
+    /// - the slice: what the two counts are computed from ([`Self::counted_slice`]);
+    /// - `e`, the prologue's last block: the lowest block on the way down the dominators to
+    ///   `at` that holds a join of the slice (block 0 with none). Which way a join came is
+    ///   only known by going the ways to it, so the prologue has a copy of every block on a
+    ///   way from the entry to `e`, each holding the copies of its instructions of the
+    ///   slice, the thread's index 0 in them, and ending as the block does (the tests of
+    ///   these branches are in the slice too: the prologue goes thread 0's way);
+    /// - past `e` the slice has no join: its instructions there are copied to the end of
+    ///   `e`'s copy in the program's order, then the call, then the loop.
+    ///
+    /// Nothing runs in the prologue that thread 0 would not run: every way from the entry
+    /// comes to `at` before it ends, `at` and `e` are on no cycle, and what is copied from
+    /// below `e` lies in blocks every way from `e` to `at` passes. The loop keeps the whole
+    /// program but the call (and block 0's pure setup, taken out as the plain fold does);
+    /// what it reads of the two counts themselves it reads from the prologue, so the guards
+    /// the lowering made of them test the counts declared.
+    ///
+    /// Refused (nothing changed, false) when the slice holds what cannot run ahead, a way
+    /// ends before the counts, a block of the prologue leads out of it, or a join of the
+    /// slice lies off the prologue.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_mesh_wave32_counted(
+        &mut self,
+        passes: u32,
+        i32t: Ty,
+        counts_inst: u32,
+        at: usize,
+        tid_insts: &std::collections::HashSet<u32>,
+        reached: &[bool],
+        effects: &[opt::Effect],
+        lean: bool,
+        wide: bool,
+    ) -> bool {
         use std::collections::HashSet;
 
-        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
+        let old_n = self.blocks.len();
+        let asked = match &self.insts[counts_inst as usize].op {
+            Op::Call(_, args) if args.len() >= 3 => [args[1], args[2]],
+            _ => return false,
+        };
+        // Where each instruction of a reached block is.
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        let mut def_pos = vec![0usize; self.insts.len()];
+        let mut is_phi = vec![false; self.insts.len()];
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            for &i in &self.blocks[b].phis {
+                def_block[i as usize] = b;
+                is_phi[i as usize] = true;
+            }
+            for (k, &i) in self.blocks[b].body.iter().enumerate() {
+                def_block[i as usize] = b;
+                def_pos[i as usize] = k;
+            }
+        }
+        let mut slice: HashSet<u32> = HashSet::new();
+        if !self.counted_slice(&asked, &mut slice, tid_insts, reached, effects, &def_block) {
+            return false;
+        }
+        let (rpo, preds, idom) = self.analyze();
+        let mut order = vec![usize::MAX; old_n];
+        for (k, &b) in rpo.iter().enumerate() {
+            order[b] = k;
+        }
+        let dominates = |a: usize, mut b: usize| loop {
+            if b == a {
+                break true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                break false;
+            }
+            b = idom[b];
+        };
+        // Lean: what every pass computes alike, and the reads of it on the way to the counts.
+        let same = if lean {
+            self.same_every_pass(tid_insts, effects, &rpo, &self.reach_avoiding(&[0], at))
+        } else {
+            Vec::new()
+        };
+        if wide {
+            let mut roots: Vec<V> = Vec::new();
+            for b in (0..old_n).filter(|&b| reached[b] && dominates(b, at)) {
+                for &i in &self.blocks[b].body {
+                    let read = matches!(self.insts[i as usize].op, Op::Call(..))
+                        && matches!(self.class(effects, i), opt::Effect::Reads | opt::Effect::Lanes);
+                    if read && same[i as usize] {
+                        roots.push(V::Inst(i));
+                    }
+                }
+            }
+            if !self.counted_slice(&roots, &mut slice, tid_insts, reached, effects, &def_block) {
+                return false;
+            }
+        }
+        // The prologue's last block.
+        let mut e = at;
+        while e != 0 && !self.blocks[e].phis.iter().any(|p| slice.contains(p)) {
+            e = idom[e];
+            if e == usize::MAX {
+                return false;
+            }
+        }
+        // Every thread comes to the counts: no way from the entry ends before them.
+        let before = self.reach_avoiding(&[0], at);
+        if (0..old_n).any(|b| before[b] && b != at && successors(self.blocks[b].term).is_empty()) {
+            return false;
+        }
+        // And once: neither the counts' block nor the prologue's last is on a cycle.
+        for b in [at, e] {
+            let next: Vec<usize> = successors(self.blocks[b].term).iter().copied().collect();
+            if self.reach_avoiding(&next, usize::MAX)[b] {
+                return false;
+            }
+        }
+        // The prologue's blocks: on a way from the entry to `e`.
+        let mut region = vec![false; old_n];
+        {
+            let ahead = self.reach_avoiding(&[0], e);
+            let mut stack = vec![e];
+            region[e] = true;
+            while let Some(b) = stack.pop() {
+                for &q in &preds[b] {
+                    if !region[q] {
+                        region[q] = true;
+                        stack.push(q);
+                    }
+                }
+            }
+            for b in 0..old_n {
+                region[b] = region[b] && ahead[b];
+            }
+        }
+        if !region[0] {
+            return false;
+        }
+        let mut tests: Vec<V> = Vec::new();
+        for b in (0..old_n).filter(|&b| region[b] && b != e) {
+            let next = successors(self.blocks[b].term);
+            if next.is_empty() || next.iter().any(|&s| !region[s]) {
+                return false;
+            }
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                tests.push(c);
+            }
+        }
+        if !self.counted_slice(&tests, &mut slice, tid_insts, reached, effects, &def_block) {
+            return false;
+        }
+        // The slice below `e`: no join, in blocks every way from `e` to the counts passes.
+        let mut below: Vec<u32> = Vec::new();
+        for &i in &slice {
+            if tid_insts.contains(&i) {
+                continue;
+            }
+            let y = def_block[i as usize];
+            if region[y] {
+                continue;
+            }
+            if is_phi[i as usize] || !dominates(e, y) || !dominates(y, at) {
+                return false;
+            }
+            below.push(i);
+        }
+        below.sort_unstable_by_key(|&i| (order[def_block[i as usize]], def_pos[i as usize]));
+
+        // --- All preconditions verified. ---
+        // 1. Block 0's code leaves for `old_entry`, as in the plain fold; the loop's blocks
+        //    and one block of the prologue per block on a way to `e` (block 0 for block 0).
+        let old_body = std::mem::take(&mut self.blocks[0].body);
+        let old_term = self.blocks[0].term.take();
+        let old_entry = self.new_block();
+        let loop_header = self.new_block();
+        let loop_latch = self.new_block();
+        let exit_block = self.new_block();
+        let mut pre_of = vec![usize::MAX; old_n];
+        pre_of[0] = 0;
+        for &b in &rpo {
+            if b != 0 && region[b] {
+                pre_of[b] = self.new_block();
+            }
+        }
+        let zero = self.i32(0);
+        let fty = self.func_ty(i32t, vec![i32t]);
+        self.ptr(fty);
+        let flat_fn = self.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            fty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let op96 = self.i32(96);
+        let lane = self.call(0, flat_fn, vec![op96]);
+
+        let mut limit = self.i32(passes);
+        // 2. The prologue, in reverse postorder (what an instruction reads is copied before
+        //    it; a join's values are named once every block is done). In it the thread's
+        //    index is thread 0's.
+        let mut copy: HashMap<u32, V> = tid_insts.iter().map(|&t| (t, zero)).collect();
+        let mut hoisted: HashSet<u32> = HashSet::new();
+        let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
+        let mut joins: Vec<(u32, u32)> = Vec::new();
+        for &b in &rpo {
+            if !region[b] {
+                continue;
+            }
+            let pb = pre_of[b];
+            let (phis, body) = if b == 0 {
+                (Vec::new(), old_body.clone())
+            } else {
+                (self.blocks[b].phis.clone(), self.blocks[b].body.clone())
+            };
+            for i in phis {
+                if !slice.contains(&i) {
+                    continue;
+                }
+                let ty = self.insts[i as usize].ty;
+                let new = self.phi(pb, ty);
+                copy.insert(i, new);
+                if let V::Inst(n) = new {
+                    joins.push((i, n));
+                }
+            }
+            for i in body {
+                if i == counts_inst || tid_insts.contains(&i) {
+                    continue;
+                }
+                if b == 0 {
+                    // Block 0's pure setup that reads no thread index leaves the loop, as
+                    // in the plain fold; the rest stays in the loop.
+                    let mut deps_ok = self.class(effects, i) == opt::Effect::Pure;
+                    if deps_ok {
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(dep) = v
+                                && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
+                            {
+                                deps_ok = false;
+                            }
+                        });
+                    }
+                    if deps_ok {
+                        self.blocks[0].body.push(i);
+                        hoisted.insert(i);
+                        continue;
+                    }
+                    old_entry_body.push(i);
+                }
+                if slice.contains(&i) {
+                    let made = self.counted_copy(i, pb, &copy);
+                    copy.insert(i, made);
+                }
+            }
+            if b == e {
+                for &i in &below {
+                    let made = self.counted_copy(i, pb, &copy);
+                    copy.insert(i, made);
+                }
+                map_operands(&mut self.insts[counts_inst as usize].op, |v| {
+                    if let V::Inst(o) = *v
+                        && let Some(&n) = copy.get(&o)
+                    {
+                        *v = n;
+                    }
+                });
+                self.blocks[pb].body.push(counts_inst);
+                let declared = match &self.insts[counts_inst as usize].op {
+                    Op::Call(_, args) => [args[1], args[2]],
+                    _ => asked,
+                };
+                self.blocks[pb].term = if lean {
+                    // The passes that hold a vertex or a primitive of the count: no other
+                    // lane writes (every output is held within the counts). A group with no
+                    // vertex or no primitive draws nothing: no pass.
+                    let [v, p] = declared;
+                    let more = self.cmp(pb, pred::IULT, p, v);
+                    let top = self.select(pb, more, v, p);
+                    let least = self.select(pb, more, p, v);
+                    // (a pass holds 32 lanes, or as many times that as a thread carries: `jam`)
+                    let shift = 5 + self.lanes_a_thread.max(1).ilog2();
+                    let (k31, k5) = (self.i32((1 << shift) - 1), self.i32(shift));
+                    let up = self.bin(pb, Bin::Add, top, k31);
+                    let turns = self.bin(pb, Bin::LShr, up, k5);
+                    let within = self.cmp(pb, pred::IULT, turns, limit);
+                    limit = self.select(pb, within, turns, limit);
+                    let none = self.cmp(pb, pred::EQ, least, zero);
+                    Some(Term::CondBr(none, exit_block, loop_header))
+                } else {
+                    Some(Term::Br(loop_header))
+                };
+            } else {
+                let term = if b == 0 { old_term } else { self.blocks[b].term };
+                self.blocks[pb].term = match term {
+                    Some(Term::Br(t)) => Some(Term::Br(pre_of[t])),
+                    Some(Term::CondBr(c, t, f)) => {
+                        let c = match c {
+                            V::Inst(o) => copy.get(&o).copied().unwrap_or(c),
+                            _ => c,
+                        };
+                        Some(Term::CondBr(c, pre_of[t], pre_of[f]))
+                    }
+                    // (not reached: a block of the prologue but its last leads on)
+                    other => other,
+                };
+            }
+        }
+        for (i, new) in joins {
+            let Op::Phi(inc) = &self.insts[i as usize].op else {
+                continue;
+            };
+            let inc: Vec<(V, usize)> = inc
+                .iter()
+                .filter(|x| x.1 < old_n && region[x.1])
+                .map(|&(v, from)| {
+                    let v = match v {
+                        V::Inst(o) => copy.get(&o).copied().unwrap_or(v),
+                        _ => v,
+                    };
+                    (v, pre_of[from])
+                })
+                .collect();
+            self.insts[new as usize].op = Op::Phi(inc);
+        }
+
+        // 3. The loop, as in the plain fold: `old_entry` takes what stayed of block 0.
+        self.blocks[old_entry].body = old_entry_body;
+        self.blocks[old_entry].term = old_term;
+        for b in (1..old_n).filter(|&b| reached[b]) {
+            for &pid in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
+                    for (_, from) in inc.iter_mut() {
+                        if *from == 0 {
+                            *from = old_entry;
+                        }
+                    }
+                }
+            }
+        }
+        let iter = self.phi(loop_header, i32t);
+        let five = self.i32(5);
+        let base = self.bin(loop_header, Bin::Shl, iter, five);
+        let flat = self.bin(loop_header, Bin::Add, lane, base);
+        self.terminate(loop_header, Term::Br(old_entry));
+
+        let one = self.i32(1);
+        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
+        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
+        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
+
+        self.terminate(exit_block, Term::Ret);
+        self.set_phi(iter, vec![(zero, pre_of[e]), (next_iter, loop_latch)]);
+
+        // 4. In the loop the thread's index is `flat`, the returns go to the latch, and the
+        //    two counts asked are the prologue's (one value for the group: the guards made
+        //    of them test what was declared, not a pass's own first lane).
+        let mut swap: HashMap<u32, V> = tid_insts.iter().map(|&t| (t, flat)).collect();
+        for a in asked {
+            if let V::Inst(o) = a
+                && !tid_insts.contains(&o)
+                && let Some(&n) = copy.get(&o)
+            {
+                swap.insert(o, n);
+            }
+        }
+        // Lean: what every pass computes alike is read from the prologue, where its copy
+        // stands on every way to the loop, and leaves the loop.
+        let mut gone: HashSet<u32> = HashSet::new();
+        if lean {
+            for &i in &slice {
+                let y = def_block[i as usize];
+                if tid_insts.contains(&i) || !same[i as usize] || (region[y] && !dominates(y, e)) {
+                    continue;
+                }
+                if let Some(&n) = copy.get(&i) {
+                    swap.insert(i, n);
+                    gone.insert(i);
+                }
+            }
+            let is_read = |i: u32| matches!(self.insts[i as usize].op, Op::Call(..)) && self.class(effects, i) == opt::Effect::Reads;
+            let all = (1..old_n)
+                .filter(|&b| reached[b])
+                .chain(std::iter::once(old_entry))
+                .flat_map(|b| self.blocks[b].body.iter())
+                .filter(|&&i| is_read(i))
+                .count();
+            let once = gone.iter().filter(|&&i| is_read(i)).count();
+            FOLD_LEAN_READS.fetch_add(all as u64, std::sync::atomic::Ordering::Relaxed);
+            FOLD_LEAN_ONCE.fetch_add(once as u64, std::sync::atomic::Ordering::Relaxed);
+            self.blocks[old_entry].body.retain(|id| !gone.contains(id));
+        }
+        for b in 1..old_n {
+            if !reached[b] {
+                self.blocks[b].phis.clear();
+                self.blocks[b].body.clear();
+                self.blocks[b].term = Some(Term::Ret);
+                continue;
+            }
+            self.blocks[b].body.retain(|id| !tid_insts.contains(id) && *id != counts_inst && !gone.contains(id));
+            self.blocks[b].phis.retain(|id| !gone.contains(id));
+        }
+        for b in (1..old_n)
+            .filter(|&b| reached[b])
+            .chain(std::iter::once(old_entry))
+        {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                self.blocks[b].term = Some(Term::Br(loop_latch));
+            }
+            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
+                && let V::Inst(id) = *c
+                && let Some(&n) = swap.get(&id)
+            {
+                *c = n;
+            }
+            let ids: Vec<u32> = self.blocks[b]
+                .phis
+                .iter()
+                .chain(&self.blocks[b].body)
+                .copied()
+                .collect();
+            for id in ids {
+                map_operands(&mut self.insts[id as usize].op, |v| {
+                    if let V::Inst(orig) = *v
+                        && let Some(&n) = swap.get(&orig)
+                    {
+                        *v = n;
+                    }
+                });
+            }
+        }
+        if mesh_fold_hoist() {
+            self.hoist_fold_loads(loop_header, loop_latch, old_entry);
+        }
+        if lean {
+            // What only the values taken out read (the sides of a branch the prologue took).
+            self.optimise(opt::DEAD);
+        }
+        true
+    }
+
+    // FAVELA (22/12, s27-placa15; `LARP_MESH_COUNTS_FOLD=lean`).
+    /// Per instruction: whether every pass of the fold (and every lane) that runs it holds the
+    /// same value. True of what is computed without the thread's index, by calls that only
+    /// read (a program the fold takes writes no memory) or by the first lane's copy of such a
+    /// value. A join is alike only where the way to it is: in the blocks `before` (on a way
+    /// from the entry to the counts), when every branch among them is on a value alike.
+    fn same_every_pass(
+        &self,
+        tid_insts: &std::collections::HashSet<u32>,
+        effects: &[opt::Effect],
+        rpo: &[usize],
+        before: &[bool],
+    ) -> Vec<bool> {
+        let mut joins = true;
+        loop {
+            let mut same = vec![false; self.insts.len()];
+            for &b in rpo {
+                for &i in &self.blocks[b].phis {
+                    same[i as usize] = joins && before[b];
+                }
+                for &i in &self.blocks[b].body {
+                    same[i as usize] = !tid_insts.contains(&i)
+                        && match &self.insts[i as usize].op {
+                            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+                            Op::Call(_, args) => match self.class(effects, i) {
+                                opt::Effect::Pure | opt::Effect::Reads => true,
+                                opt::Effect::Lanes => args.first().and_then(|&a| self.int_value(a)) == Some(118),
+                                opt::Effect::Writes => false,
+                            },
+                            _ => true,
+                        };
+                }
+            }
+            loop {
+                let mut changed = false;
+                for &b in rpo {
+                    for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                        if !same[i as usize] {
+                            continue;
+                        }
+                        let mut alike = true;
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(o) = v {
+                                alike &= same[o as usize];
+                            }
+                        });
+                        if !alike {
+                            same[i as usize] = false;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            // (the last of `before` is the counts' block: where it leads is past them)
+            let split = |b: usize| match self.blocks[b].term {
+                Some(Term::CondBr(V::Inst(c), t, f)) => (before[t] || before[f]) && !same[c as usize],
+                _ => false,
+            };
+            if joins && rpo.iter().any(|&b| before[b] && split(b)) {
+                joins = false;
+                continue;
+            }
+            return same;
+        }
+    }
+
+    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+        self.fold_mesh_wave32_with(passes, i32t, false)
+    }
+
+    /// [`Self::fold_mesh_wave32`]; with `counted` (`LARP_MESH_COUNTS_FOLD`: the lowering put
+    /// the program's own counts where every thread passes) also a program whose one
+    /// `setMeshOutputCounts` is not a call of constants in block 0
+    /// ([`Self::fold_mesh_wave32_counted`]). Without it, and for any program whose call is
+    /// one of constants in block 0, the fold is the one it was.
+    pub(crate) fn fold_mesh_wave32_with(&mut self, passes: u32, i32t: Ty, counted: bool) -> bool {
+        self.fold_mesh_wave32_how(passes, i32t, counted, false)
+    }
+
+    /// [`Self::fold_mesh_wave32_with`]; with `lean` (`LARP_MESH_COUNTS_FOLD=lean`), a program
+    /// folded under its own counts goes round only for the passes that hold a vertex or a
+    /// primitive of the count, and what every pass computes alike on the way to the counts is
+    /// computed once, ahead of the loop. The caller holds every output within the counts.
+    pub(crate) fn fold_mesh_wave32_how(&mut self, passes: u32, i32t: Ty, counted: bool, lean: bool) -> bool {
+        use std::collections::HashSet;
+
+        // (one pass: a group whose threads carry all its lanes, `jam`, for its own counts)
+        let one = passes == 1 && counted && self.lanes_a_thread > 1;
+        if !((2..=4).contains(&passes) || one) || self.blocks.is_empty() {
             return false;
         }
         // Zero LDS / uninitialized globals.
@@ -2119,6 +2765,7 @@ impl Module {
 
         let effects = self.effects();
         let mut counts_inst: Option<u32> = None;
+        let mut counted_at: Option<usize> = None;
         let mut tid_insts: HashSet<u32> = HashSet::new();
         let mut ret_count = 0usize;
         let mut reads_first_lane = false;
@@ -2178,14 +2825,19 @@ impl Module {
                         } else if code == Some(96) {
                             tid_insts.insert(i);
                         } else if code == Some(168) {
-                            // setMeshOutputCounts must appear once in entry block 0 with constant counts.
-                            if b != 0 || counts_inst.is_some() {
+                            // setMeshOutputCounts must appear once in entry block 0 with constant counts
+                            // (with `counted`: once, wherever and of whatever counts; the
+                            // counted fold takes it from there or refuses).
+                            if counts_inst.is_some() {
                                 return false;
                             }
                             let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
                             let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
-                            if !v_const || !p_const {
-                                return false;
+                            if b != 0 || !v_const || !p_const {
+                                if !counted {
+                                    return false;
+                                }
+                                counted_at = Some(b);
                             }
                             counts_inst = Some(i);
                         }
@@ -2207,6 +2859,12 @@ impl Module {
         // the folded programs seen in-game return early, so refusing the pair costs nothing.
         if reads_first_lane && ret_count > 1 {
             return false;
+        }
+        if let Some(at) = counted_at {
+            // (lean: first with every read alike on the way to the counts in the prologue,
+            // then with what the counts are computed from alone; a refusal changes nothing)
+            return (lean && self.fold_mesh_wave32_counted(passes, i32t, counts_inst, at, &tid_insts, &reached, &effects, lean, true))
+                || self.fold_mesh_wave32_counted(passes, i32t, counts_inst, at, &tid_insts, &reached, &effects, lean, false);
         }
 
         // --- All preconditions verified. Perform exact SSA/CFG transform. ---
@@ -2900,6 +3558,10 @@ thread_local! {
 pub(crate) static FOLD_HOIST_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// See [`FOLD_HOIST_PROGRAMS`].
 pub(crate) static FOLD_HOIST_VALUES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The memory reads of the programs folded lean (`LARP_MESH_COUNTS_FOLD=lean`).
+pub(crate) static FOLD_LEAN_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Of [`FOLD_LEAN_READS`], the ones read once, ahead of the passes.
+pub(crate) static FOLD_LEAN_ONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 mod tests {

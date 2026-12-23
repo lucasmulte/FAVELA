@@ -93,13 +93,136 @@ pub(crate) fn class(pool: Pool) -> Class {
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// What `larp run --card-budget` may say: MB, or (FAVELA, 22/12) a percentage
+/// of the card's own memory, which holds on any card. (That a percentage may
+/// be asked is larp-more-better's idea, GPL-3.0-or-later; the code is ours.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardBudget {
+    Mb(u64),
+    Percent(u64),
+}
+
+impl std::str::FromStr for CardBudget {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let bad = || format!("{text:?} is neither a number of MB nor a percentage from 10% to 100%");
+        match text.strip_suffix('%') {
+            Some(p) => p.trim().parse::<u64>().ok().filter(|p| (10..=100).contains(p)).map(Self::Percent).ok_or_else(bad),
+            None => text.parse::<u64>().ok().filter(|mb| *mb <= u64::MAX >> 20).map(Self::Mb).ok_or_else(bad),
+        }
+    }
+}
+
+impl std::fmt::Display for CardBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mb(mb) => write!(f, "{mb}"),
+            Self::Percent(p) => write!(f, "{p}%"),
+        }
+    }
+}
+
+/// The percentage the launch asked for; 0: none, or taken into [`ASKED`].
+static ASKED_PERCENT: AtomicU64 = AtomicU64::new(0);
+
 /// The launch names a budget of the card's memory (`larp run
-/// --card-budget`), in bytes: it takes the place of the system's where it
-/// is lower. Call before the title runs.
-pub fn ask(budget: Option<u64>) {
-    ASKED.store(budget.unwrap_or(0), Relaxed);
-    if let Some(b) = budget {
-        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+/// --card-budget`): it takes the place of the system's where it is lower.
+/// Call before the title runs.
+pub fn ask(budget: Option<CardBudget>) {
+    let (bytes, percent) = match budget {
+        None => (0, 0),
+        Some(CardBudget::Mb(mb)) => (mb << 20, 0),
+        Some(CardBudget::Percent(p)) => (0, p),
+    };
+    ASKED.store(bytes, Relaxed);
+    ASKED_PERCENT.store(percent, Relaxed);
+    match budget {
+        None => {}
+        Some(CardBudget::Mb(mb)) => {
+            tracing::info!("card memory: budget {mb} MB (--card-budget); the lower of it and the system's holds");
+        }
+        Some(CardBudget::Percent(p)) => {
+            tracing::info!("card memory: budget {p}% of the card's own memory (--card-budget); the lower of it and the system's holds");
+        }
+    }
+}
+
+/// The budget asked for in bytes, 0 for none: a percentage becomes bytes once the card can be asked.
+fn asked_bytes() -> u64 {
+    let percent = ASKED_PERCENT.load(Relaxed);
+    if percent != 0
+        && let Some(memory) = crate::host::host().map(|h| h.adapter_memory()).filter(|&m| m != 0)
+    {
+        ASKED.store(memory / 100 * percent, Relaxed);
+        ASKED_PERCENT.store(0, Relaxed);
+        tracing::info!("card memory: --card-budget {percent}% is {} MB on this card", (memory / 100 * percent) >> 20);
+    }
+    ASKED.load(Relaxed)
+}
+
+/// FAVELA (22/12): a test's switch, `LARP_CARD_MB_AS=<MiB>`: the layer goes by a card of this much
+/// memory of its own, where the real one has more. Every rule by the card's size follows it
+/// ([`own_memory`]), and the budget is held to nine tenths of it (a card of 7,899 MB had a budget
+/// of 7,131). What it does not pose: the system still has the real card's room, so nothing is
+/// moved to the PC's memory. The idea is larp-more-better's (`crates/larp-gpu/src/cardmem.rs`,
+/// `effective_dedicated_vram`), GPL-3.0-or-later; the code is ours.
+fn posed() -> Option<u64> {
+    static POSED: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        let value = std::env::var("LARP_CARD_MB_AS").ok().filter(|v| !v.trim().is_empty())?;
+        let bytes = parse_posed(&value);
+        match bytes {
+            Some(b) => tracing::warn!(
+                target: "larp_gpu::host",
+                "card memory: SIMULATED, a card of {} MB of its own memory (LARP_CARD_MB_AS): a test, not a card's result",
+                b >> 20
+            ),
+            None => tracing::warn!(
+                target: "larp_gpu::host",
+                value = %value,
+                "card memory: LARP_CARD_MB_AS is no whole number of MiB from 1024 up: the real card's memory"
+            ),
+        }
+        bytes
+    });
+    *POSED
+}
+
+fn parse_posed(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok().filter(|mb| (1024..=1 << 20).contains(mb)).map(|mb| mb << 20)
+}
+
+/// The budget of a posed card ([`posed`]), or the `system`'s where that is lower.
+fn posed_budget(system: u64, posed: Option<u64>) -> u64 {
+    posed.map_or(system, |p| system.min(p / 10 * 9))
+}
+
+/// FAVELA (22/12): an integrated GPU says 128 MB (or what the firmware sets aside) are its own,
+/// and reads the PC's memory at the same speed: going by its own alone had the title's streaming
+/// held to 42 MB. `LARP_UMA_BUDGET=0` goes by its own alone again. The rule is ours; that such a
+/// GPU needs one of its own is also in larp-more-better (`is_uma`), GPL-3.0-or-later.
+fn shared_counts() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        crate::vendor_profile::asked(std::env::var("LARP_UMA_BUDGET").ok().as_deref()) != Some(false)
+    });
+    *ON
+}
+
+/// The memory the layer's rules by the card's size go by, for a card that says `dedicated` bytes
+/// are its own and `shared` more may be borrowed from the PC: its own; on an integrated GPU both
+/// ([`shared_counts`]); a posed card's ([`posed`]) where that is less. 0: unknown.
+pub(crate) fn own_memory(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, dedicated: u64, shared: u64) -> u64 {
+    let integrated = shared_counts() && crate::cardcaps::is_shared_memory(device);
+    memory_of(dedicated, shared, integrated, posed())
+}
+
+/// [`own_memory`]'s rule.
+pub(crate) fn memory_of(dedicated: u64, shared: u64, integrated: bool, posed: Option<u64>) -> u64 {
+    let real = if integrated { dedicated.saturating_add(shared) } else { dedicated };
+    match posed {
+        Some(p) if real != 0 => real.min(p),
+        _ => real,
     }
 }
 
@@ -116,9 +239,17 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`]; while a generator makes frames, with
+    /// `LARP_FG_VRAM_RESERVE`, less what [`margin`] says.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        self.budget.saturating_sub(margin(self.budget, generated_now()))
+    }
+
+    /// [`Figures::target`] without the generator's part: what the kept mip
+    /// textures go by, which a generator's bursts must not empty (VODKA
+    /// efeaa2a, #4993).
+    pub(crate) fn cache_target(&self) -> u64 {
+        self.budget.saturating_sub(margin(self.budget, 0))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -142,8 +273,59 @@ impl Figures {
     /// that the cache is given up before a copy of title memory is refused
     /// the card (the order of the module comment); without, the target.
     pub(crate) fn cache_line(&self) -> u64 {
-        cache_line(self.target(), self.place_line(), cache_first())
+        cache_line(self.cache_target(), self.place_line(), cache_first())
     }
+}
+
+/// The margin between a budget of `budget` bytes and the target with
+/// `generated` pictures made to each of the title's: a sixteenth, at least
+/// [`MARGIN_LEAST`], and never less than what VODKA keeps while a generator
+/// runs (a 32nd, at least 160 MB, and [`fg_headroom`]). The larger of the
+/// two, so a card whose sixteenth already covers it (a budget of 12 GB and
+/// up at 2x, 20 GB and up at 6x) has exactly the margin it had.
+fn margin(budget: u64, generated: u32) -> u64 {
+    let ours = (budget / 16).max(MARGIN_LEAST);
+    if generated == 0 {
+        return ours;
+    }
+    ours.max((budget / 32).max(FG_BASE_LEAST) + fg_headroom(generated))
+}
+
+/// What a frame generator takes in bursts beside what it holds: 384 MB, and
+/// 64 MB for each picture past the first. Ported from skuza-oss/vodka 0.9.0
+/// (2d9c4a5, 635b010, efeaa2a, from @lixonik's #3351; GPL-3.0-or-later).
+fn fg_headroom(generated: u32) -> u64 {
+    if generated == 0 { 0 } else { (384 + 64 * u64::from(generated - 1)) << 20 }
+}
+
+/// `LARP_FG_VRAM_RESERVE` (on unless `0` since 22/12, read once): a card
+/// whose own margin is larger is not changed ([`margin`]); UNTESTED on the
+/// smaller ones.
+fn fg_reserve() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = larp_core::switch::asked_by_pc("LARP_FG_VRAM_RESERVE") != Some(false);
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "card memory: LARP_FG_VRAM_RESERVE: while frames are generated the target leaves the generator's bursts \
+                 free, on a card whose own margin is smaller than that (not measured on such a card)"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The pictures made to each of the title's now, by whichever generator
+/// makes them (the layer's own, XeSS's, Streamline's); 0 with
+/// [`fg_reserve`] off.
+fn generated_now() -> u32 {
+    if !fg_reserve() {
+        return 0;
+    }
+    crate::dlssfg::generated_each()
+        .max(crate::xefg::shown_per_frame().saturating_sub(1))
+        .max(crate::slfg::shown_per_frame().saturating_sub(1))
 }
 
 /// [`Figures::place_line`] of a budget of `budget` bytes at `pct` percent.
@@ -207,6 +389,8 @@ fn parse_place_pct(value: Option<&str>) -> u64 {
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+/// The least part of [`margin`] beside the generator's.
+const FG_BASE_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -225,29 +409,74 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
+/// Looks taken since the start (apart from [`LOOKS`], which the line sets
+/// back to 0): the id of the last one.
+static SAMPLE: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_KEPT_MIPS_RESAMPLE=1` (off by default, read once): the kept mip
+/// textures go by every look at the card, not only by a frame's first, and
+/// a budget of zero counts as none ([`sampled_figures`]). Ported from
+/// skuza-oss/vodka 0.9.0 (7b6aca2, from @justlacia's #4378 and #4381;
+/// GPL-3.0-or-later), where it is always so.
+fn resample() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = larp_core::switch::on("LARP_KEPT_MIPS_RESAMPLE");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "card memory: LARP_KEPT_MIPS_RESAMPLE=1: the kept mip textures follow the card's budget within a long frame, \
+                 and a budget of zero counts as none"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The id of the last look, without its lock: 0 with [`resample`] off, so
+/// that nothing but the frame tells two looks apart, as before.
+pub(crate) fn sample_id() -> u64 {
+    if resample() { SAMPLE.load(Relaxed) } else { 0 }
+}
+
+/// The figures with the id of the look that gave them, both under its lock
+/// (a look this call takes included).
+pub(crate) fn sampled_figures() -> (u64, Option<Figures>) {
+    let (figures, _, sample) = look();
+    if resample() { (sample, usable(figures)) } else { (0, figures) }
+}
+
+/// A budget of zero is one the system does not report.
+fn usable(figures: Option<Figures>) -> Option<Figures> {
+    figures.filter(|f| f.budget != 0)
+}
+
+/// The figures of this frame, the streamed textures' heaps' bytes at the
+/// look that gave them and its id; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+fn look() -> (Option<Figures>, u64, u64) {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return (l.figures, l.heaps, SAMPLE.load(Relaxed));
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let asked = asked_bytes();
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        let system = posed_budget(system, posed());
+        Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
+    let sample = SAMPLE.fetch_add(1, Relaxed) + 1;
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    if let Some(f) = l.figures {
+        crate::memtrail::note(f.system, f.used);
+    }
+    (l.figures, l.heaps, sample)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -368,7 +597,7 @@ pub(crate) fn trimmed() -> Option<(u64, u64)> {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(f), at_look, _) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     f.used + grown + bytes <= f.target()
 }
@@ -394,24 +623,87 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
-pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
+/// title's resources share pages (`crate::poolheap`): `None`, they do not;
+/// `Some(over)`, a placement of the pool does whose copies would come to more
+/// than `over` bytes with memory of their own each (0: every one).
+///
+/// They do on a card whose budget is under [`SHARE_UNDER`], and on an
+/// integrated GPU under [`SHARE_UNDER_WIDE`] (FAVELA, 22/12: the title's own
+/// memory is taken from the same PC; `LARP_UMA_BUDGET=0`: as a card). Sharing
+/// saves memory and nothing else, so a card with room keeps a host copy of
+/// its own for each resource. `LARP_ALIAS_SHARE=1` or `0` says it for the
+/// run, whatever the card.
+///
+/// `LARP_ALIAS_SHARE=need` (FAVELA, 22/12; the rule of VIctory Bogdy 2.7.0,
+/// `crates/bogdy-gpu/src/cardmem.rs` `shares_by_need`, GPL-3.0-only): on a
+/// card with a budget from there to [`SHARE_UNDER_WIDE`], a placement whose
+/// copies would take over a quarter of the budget shares, and every one after
+/// it. Never by itself: sharing can draw an outline along the water's edge
+/// (`LARP_ALIAS_OVERLAP_LIMIT`), which a card with room does not have.
+pub(crate) fn share_pool() -> Option<u64> {
+    static ASKED: std::sync::LazyLock<Sharing> =
+        std::sync::LazyLock::new(|| Sharing::parse(std::env::var("LARP_ALIAS_SHARE").ok().as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+    static BY_BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    match *ASKED {
+        Sharing::Always => Some(0),
+        Sharing::Never => None,
+        asked => {
+            let by_budget = match BY_BUDGET.get() {
+                Some(&by) => by,
+                None => {
+                    let budget = figures()?.budget;
+                    let integrated = shared_counts()
+                        && crate::host::host().is_some_and(|h| crate::cardcaps::is_shared_memory(&h.device));
+                    *BY_BUDGET.get_or_init(|| share_over(asked, budget, integrated))
+                }
+            };
+            if by_budget.is_some() && SHARES_FROM_NOW.load(Relaxed) { Some(0) } else { by_budget }
+        }
+    }
+}
+
+/// The most bytes more the pool's heaps may take by themselves for its members to overlap by no
+/// more than they share and to be several (`crate::poolheap`): what is left under the target, a
+/// sixteenth of the budget at most.
+pub(crate) fn overlap_room() -> u64 {
+    figures().map_or(0, |f| f.target().saturating_sub(f.used).min(f.budget / 16))
+}
+
+/// A placement of the pool shares by its need ([`share_pool`]): every later one does too.
+pub(crate) fn share_from_now() {
+    SHARES_FROM_NOW.store(true, Relaxed);
+}
+
+static SHARES_FROM_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What `LARP_ALIAS_SHARE` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sharing {
+    ByCard,
+    ByNeed,
+    Always,
+    Never,
+}
+
+impl Sharing {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("1") => Self::Always,
+            Some("0") => Self::Never,
+            Some(v) if v.eq_ignore_ascii_case("need") => Self::ByNeed,
+            _ => Self::ByCard,
+        }
+    }
+}
+
+/// [`share_pool`]'s rule by the card's `budget`.
+fn share_over(asked: Sharing, budget: u64, integrated: bool) -> Option<u64> {
+    if budget < SHARE_UNDER || (integrated && budget < SHARE_UNDER_WIDE) {
+        return Some(0);
+    }
+    (asked == Sharing::ByNeed && budget < SHARE_UNDER_WIDE).then_some(budget / 4)
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -419,6 +711,10 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+
+/// The budget from which no card shares unless told to: a card of 16 GB is
+/// under it, one of 20 GB is not.
+const SHARE_UNDER_WIDE: u64 = 16 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -511,9 +807,73 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, TRIM_EVERY_MS, cache_line, parse_place_pct, place_line, switch_on, trim_now};
+    use super::{
+        CardBudget, Figures, Sharing, TRIM_EVERY_MS, cache_line, fg_headroom, margin, memory_of, parse_place_pct, parse_posed, place_line,
+        posed_budget, share_over, switch_on, trim_now, usable,
+    };
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn the_card_budget_is_mb_or_a_percentage() {
+        assert_eq!("6144".parse(), Ok(CardBudget::Mb(6144)));
+        assert_eq!("0".parse(), Ok(CardBudget::Mb(0)));
+        assert_eq!(" 75 % ".parse(), Ok(CardBudget::Percent(75)));
+        for bad in ["", "%", "5%", "101%", "-1", "6 GB", "7.5%"] {
+            assert!(bad.parse::<CardBudget>().is_err(), "{bad:?}");
+        }
+        assert_eq!(CardBudget::Percent(75).to_string(), "75%");
+        assert_eq!(CardBudget::Mb(6144).to_string(), "6144");
+    }
+
+    #[test]
+    fn a_posed_card_only_makes_the_real_one_smaller() {
+        const RTX_5090_LAPTOP: u64 = 24_463 * MB;
+        assert_eq!(parse_posed(" 8192 "), Some(8192 * MB));
+        for bad in ["", "8 GB", "-1", "0", "512"] {
+            assert_eq!(parse_posed(bad), None, "{bad:?}");
+        }
+        // Not posed: the card as it is, whatever it may borrow.
+        assert_eq!(memory_of(RTX_5090_LAPTOP, 48_000 * MB, false, None), RTX_5090_LAPTOP);
+        assert_eq!(posed_budget(23_679 * MB, None), 23_679 * MB);
+        // Posed as 8 GB.
+        assert_eq!(memory_of(RTX_5090_LAPTOP, 0, false, Some(8192 * MB)), 8192 * MB);
+        assert_eq!(posed_budget(23_679 * MB, Some(8000 * MB)), 7200 * MB);
+        // Never larger than the real card, nor than its budget; an unknown card stays unknown.
+        assert_eq!(memory_of(6144 * MB, 0, false, Some(8192 * MB)), 6144 * MB);
+        assert_eq!(posed_budget(5000 * MB, Some(8192 * MB)), 5000 * MB);
+        assert_eq!(memory_of(0, 0, false, Some(8192 * MB)), 0);
+    }
+
+    #[test]
+    fn an_integrated_gpu_goes_by_the_pc_s_memory_too() {
+        // The project's PC: 128 MB of its own, 47,843 MB it may borrow.
+        assert_eq!(memory_of(128 * MB, 47_843 * MB, true, None), 47_971 * MB);
+        // LARP_UMA_BUDGET=0, or a dedicated card: its own alone.
+        assert_eq!(memory_of(128 * MB, 47_843 * MB, false, None), 128 * MB);
+        assert_eq!(memory_of(8192 * MB, 16_000 * MB, false, None), 8192 * MB);
+    }
+
+    #[test]
+    fn the_alias_pool_shares_by_the_card_and_by_need_only_when_asked() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(Sharing::parse(None), Sharing::ByCard);
+        assert_eq!(Sharing::parse(Some(" Need ")), Sharing::ByNeed);
+        assert_eq!(Sharing::parse(Some("1")), Sharing::Always);
+        assert_eq!(Sharing::parse(Some("0")), Sharing::Never);
+        // An 8 GB card shares, a 12, a 16 and the RTX 5090 Laptop's 24 do not, as before.
+        assert_eq!(share_over(Sharing::ByCard, 7 * GB, false), Some(0));
+        for budget in [11 * GB, 15 * GB, 23 * GB] {
+            assert_eq!(share_over(Sharing::ByCard, budget, false), None, "{budget}");
+        }
+        // By need: from a quarter of the budget on, on the cards in between; never on the 5090.
+        assert_eq!(share_over(Sharing::ByNeed, 12 * GB, false), Some(3 * GB));
+        assert_eq!(share_over(Sharing::ByNeed, 7 * GB, false), Some(0));
+        assert_eq!(share_over(Sharing::ByNeed, 23 * GB, false), None);
+        // An integrated GPU: with less than 16 GB to go by.
+        assert_eq!(share_over(Sharing::ByCard, 12 * GB, true), Some(0));
+        assert_eq!(share_over(Sharing::ByCard, 47 * GB, true), None);
+    }
 
     #[test]
     fn the_trim_waits_for_the_budget_to_be_passed_and_between_two() {
@@ -522,6 +882,36 @@ mod tests {
         assert!(!trim_now(9 * MB, 0, 5, 0), "no budget known");
         assert!(!trim_now(9 * MB, 8 * MB, TRIM_EVERY_MS, 5));
         assert!(trim_now(9 * MB, 8 * MB, TRIM_EVERY_MS + 5, 5));
+    }
+
+    #[test]
+    fn a_generator_widens_the_margin_only_where_the_cards_own_is_smaller() {
+        assert_eq!([0, 1, 2, 3, 5].map(|n| fg_headroom(n) / MB), [0, 384, 448, 512, 640]);
+        // Cards of 8 and 12 GB as the system reports them.
+        assert_eq!(margin(7_100 * MB, 0) / MB, 443);
+        assert_eq!(margin(7_100 * MB, 1) / MB, 605);
+        assert_eq!(margin(11_200 * MB, 0) / MB, 700);
+        assert_eq!(margin(11_200 * MB, 1) / MB, 734);
+        // 12 GB of budget at 2x is where the two meet; a 24 GB card keeps its own at every rate.
+        assert_eq!(margin(12 << 30, 1), (12 << 30) / 16);
+        for n in 0..=5 {
+            assert_eq!(margin(22_751 * MB, n), 22_751 * MB / 16);
+        }
+        // Never a narrower margin than without a generator.
+        for budget in (1..=48u64).map(|n| n << 29) {
+            for n in 1..=5 {
+                assert!(margin(budget, n) >= margin(budget, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_budget_is_a_missing_one() {
+        assert!(usable(None).is_none());
+        assert!(usable(Some(Figures { budget: 0, system: 0, used: 4096 * MB })).is_none());
+        // A real budget below the margin is a budget still (its target is none).
+        let small = usable(Some(Figures { budget: 128 * MB, system: 8192 * MB, used: 64 * MB })).unwrap();
+        assert_eq!(small.target(), 0);
     }
 
     #[test]

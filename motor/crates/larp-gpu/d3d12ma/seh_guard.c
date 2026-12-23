@@ -7,7 +7,9 @@
 // `crates/larp-gpu/d3d12ma/seh_guard.c`), GPL-3.0-or-later; carried into FAVELA
 // on 2026-12-14, narrowed as larp-amd 470523ce narrowed it: only a fault at an
 // instruction of AMD's driver shader compiler (`amdxc64.dll`), or a C++
-// exception that module throws, is caught. A fault anywhere else (our own
+// exception that module throws, is caught. FAVELA (22/12): Intel's too
+// (`igc64.dll`, its public Graphics Compiler; `igc-default64.dll` in Arc
+// players' reports). A fault anywhere else (our own
 // code, the D3D12 runtime, another vendor's driver) still ends the run, so a
 // bug of ours inside a pipeline creation is never skipped as a driver fault.
 // (`any_module`, for the tests alone: any module but this one.)
@@ -51,7 +53,7 @@ static HMODULE module_of(const void* address) {
     return at;
 }
 
-// Whether `module` is AMD's driver shader compiler, by its file name.
+// Whether `module` is AMD's or Intel's driver shader compiler, by its file name.
 static int is_driver_compiler(HMODULE module) {
     WCHAR path[MAX_PATH];
     DWORD n;
@@ -69,7 +71,8 @@ static int is_driver_compiler(HMODULE module) {
             name = path + i + 1;
         }
     }
-    return lstrcmpiW(name, L"amdxc64.dll") == 0;
+    return lstrcmpiW(name, L"amdxc64.dll") == 0 || lstrcmpiW(name, L"igc64.dll") == 0
+        || lstrcmpiW(name, L"igc-default64.dll") == 0;
 }
 
 // The module a fault belongs to: for a C++ exception the module that threw it
@@ -118,7 +121,7 @@ static int filter_seh(unsigned int code, PEXCEPTION_POINTERS ep, LarpSehFault* o
 
 // Invokes `fn(ctx)` inside an SEH frame. Returns 1 on normal return, 0 if a
 // driver compiler fault was caught (filling `*fault`). `any_module`: 0 in the
-// layer (AMD's driver compiler alone), 1 in the tests (any module but this one).
+// layer (AMD's and Intel's driver compilers alone), 1 in the tests (any module but this one).
 int larp_seh_call(void (*fn)(void*), void* ctx, LarpSehFault* fault, int any_module) {
 #if defined(_MSC_VER)
     __try {

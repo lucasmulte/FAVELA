@@ -214,6 +214,24 @@ pub(crate) fn copy_send_early() -> bool {
     })
 }
 
+/// `LARP_PREP_LAZY_SIG` (opt-in, FAVELA 22/12, RE do preparo): an indirect
+/// execution asks for the signature of a dispatch in parts only when it is
+/// one (a dispatch with a group base and no bound of its own); off: asked
+/// at every indirect execution, draws included, and dropped. Same commands.
+#[inline]
+pub(crate) fn prep_lazy_sig() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_PREP_LAZY_SIG");
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            "perf: the signature of a dispatch in parts asked for only when one is made (LARP_PREP_LAZY_SIG)"
+        );
+        on
+    })
+}
+
 /// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above; port of
 /// larpcity/larp#6004, GPL-3.0): 1 (`1` or `on`) raises the title's
 /// recording threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s

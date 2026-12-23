@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn a_partial_run_shows_no_figure_of_the_whole() {
-        let frames = vec![larp_gpu::bench::Frame { t_us: 0, interval_us: 33_333, generated: 1, pipelines: 0, flags: 0, draws: 0 }; 3600];
+        let frames = vec![larp_gpu::bench::Frame { t_us: 0, interval_us: 33_333, generated: 1, pipelines: 0, flags: 0, draws: 0, ..Default::default() }; 3600];
         let stats = super::super::stats::compute(&frames, 120.0, None, None, 1.05);
         let usage = good().usage;
         let facts = Facts { upscaler: "dlss", rays: "on", ..Facts::default() };

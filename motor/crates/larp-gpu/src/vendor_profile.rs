@@ -95,9 +95,9 @@ pub(crate) fn posed(vendor: u32, device: u32) -> (u32, u32) {
     pose().unwrap_or((vendor, device))
 }
 
-/// The vendor of the first hardware adapter by high-performance preference, the one the host
-/// device is made on in the usual case, asked before the device is made (DXGI only), posed: for
-/// the settings that must be decided before the device (device-removed data). 0 where none.
+/// The vendor of the card the host device is tried on first ([`crate::cardpick`]), the one it is
+/// made on in the usual case, asked before the device is made (no device), posed: for the
+/// settings that must be decided before the device (device-removed data). 0 where none.
 pub(crate) fn vendor_before_device() -> u32 {
     static VENDOR: OnceLock<u32> = OnceLock::new();
     *VENDOR.get_or_init(|| {
@@ -107,24 +107,7 @@ pub(crate) fn vendor_before_device() -> u32 {
         if cfg!(test) {
             return 0;
         }
-        use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            IDXGIAdapter1, IDXGIFactory6,
-        };
-        // SAFETY: plain DXGI enumeration; nothing is kept.
-        unsafe {
-            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return 0 };
-            let mut idx = 0u32;
-            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
-                idx += 1;
-                let Ok(d) = adapter.GetDesc1() else { continue };
-                if d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                    continue;
-                }
-                return d.VendorId;
-            }
-            0
-        }
+        crate::cardpick::first().map_or(0, |d| crate::cardpick::real_ids(&d).0)
     })
 }
 
@@ -149,6 +132,16 @@ pub(crate) enum Lever {
     /// A3: pipelines the driver's compiler faulted on, set aside across runs
     /// (`crate::pipeline::blobs`).
     CompilerSetAside,
+    /// AMD8, INT8: a program does not trace a structure nothing has built (`crate::rt::cards`).
+    RtDropUnbuilt,
+    /// AMD7: a top level is built whole where the title updates it (`crate::rt::cards`).
+    RtFullTop,
+    /// AMD10: an update keeps the compaction flag its structure was built with (`crate::rt::cards`).
+    RtUpdateFlags,
+    /// INT11: the empty top level's build is waited for (`crate::rt::cards`).
+    RtEmptyWait,
+    /// The empty top level holds a triangle no ray meets (`crate::rt::cards`).
+    RtEmptyTriangle,
 }
 
 /// One row: the lever, its switch (a value `0`/`1` wins over the row), and its default on AMD,
@@ -162,12 +155,17 @@ pub(crate) struct Row {
 
 /// The table. The RT gathers' barriers go by chip, not by maker ([`rt_gathers`]).
 #[rustfmt::skip]
-pub(crate) const TABLE: [Row; 4] = [
+pub(crate) const TABLE: [Row; 9] = [
     //                                                                 AMD  Intel NVIDIA other
     Row { lever: Lever::KeepSrvLayout, switch: "LARP_KEEP_SRV_LAYOUT", columns: [On, Off, Off, Off] },
     Row { lever: Lever::ArcExposureWait, switch: "LARP_ARC_EXPOSURE_WAIT", columns: [Off, On, Off, Off] },
     Row { lever: Lever::DredAuto, switch: "LARP_DRED_AUTO_VENDOR", columns: [Off, On, Off, Off] },
     Row { lever: Lever::CompilerSetAside, switch: "LARP_COMPILER_SET_ASIDE", columns: [On, Off, Off, Off] },
+    Row { lever: Lever::RtDropUnbuilt, switch: "LARP_DROP_UNBUILT_RT", columns: [On, On, Off, Off] },
+    Row { lever: Lever::RtFullTop, switch: "LARP_RT_FULL_TLAS", columns: [On, Off, Off, Off] },
+    Row { lever: Lever::RtUpdateFlags, switch: "LARP_RT_UPDATE_FLAGS", columns: [On, Off, Off, Off] },
+    Row { lever: Lever::RtEmptyWait, switch: "LARP_RT_EMPTY_WAIT", columns: [Off, On, Off, Off] },
+    Row { lever: Lever::RtEmptyTriangle, switch: "LARP_RT_EMPTY_TRIANGLE", columns: [On, Off, Off, Off] },
 ];
 
 impl Lever {
@@ -232,14 +230,18 @@ pub(crate) fn state(lever: Lever) -> bool {
 /// card on the primary gather's indirect execution with both off (their test.41 and test.43);
 /// RDNA 4 the barriers, the isolation on Navi 48 only; Intel, every chip, both, as an Arc hung
 /// (`DXGI_ERROR_DEVICE_HUNG`) within a second of the first indirect primary gather on entering
-/// the world (their test.43 to 45). Older AMD chips and other makers: none.
+/// the world (their test.43 to 45). RDNA 1 and other makers: none; an AMD chip of no number
+/// here, both (22/12).
 pub(crate) fn rt_gathers(vendor: u32, device: u32) -> [bool; 2] {
     match Vendor::of(vendor) {
         Vendor::Intel => [true, true],
         Vendor::Amd => match crate::amdgen::generation(device) {
-            Some(AmdGen::Rdna2 | AmdGen::Rdna3) => [true, true],
+            // (FAVELA, 22/12: and the GPUs inside processors, RDNA 3.5 with RDNA 3, UNTESTED.)
+            // (And one whose number is not known, most likely newer than the table: the guards cost
+            // a wait, their lack was a lost card. One without ray tracing never gets to them.)
+            Some(AmdGen::Rdna2 | AmdGen::Rdna3 | AmdGen::Rdna35) | None => [true, true],
             Some(AmdGen::Rdna4) => [true, device == NAVI_48],
-            Some(AmdGen::Rdna1) | None => [false, false],
+            Some(AmdGen::Rdna1) => [false, false],
         },
         _ => [false, false],
     }
@@ -283,7 +285,7 @@ fn gathers_on() -> [bool; 2] {
             regular,
             isolate,
             "host ray tracing: barriers around the RT gathers' indirect dispatches on [{vendor:04x}:{device:04x}] \
-             (LARP_RT_GATHER_BARRIER, LARP_RT_PRIMARY_ISOLATE: by chip, AMD RDNA 2-4 and Intel{untested})"
+             (LARP_RT_GATHER_BARRIER, LARP_RT_PRIMARY_ISOLATE: by chip, AMD but RDNA 1, and Intel{untested})"
         );
         [regular, isolate]
     })
@@ -426,18 +428,22 @@ mod tests {
 
     #[test]
     fn table_defaults_and_switches() {
-        for lever in [Lever::KeepSrvLayout, Lever::CompilerSetAside] {
+        for lever in
+            [Lever::KeepSrvLayout, Lever::CompilerSetAside, Lever::RtFullTop, Lever::RtUpdateFlags, Lever::RtEmptyTriangle]
+        {
             assert!(state_in(lever, None, VENDOR_AMD));
             for v in [VENDOR_INTEL, VENDOR_NVIDIA, 0] {
                 assert!(!state_in(lever, None, v), "{lever:?} {v:#x}");
             }
         }
-        for lever in [Lever::ArcExposureWait, Lever::DredAuto] {
+        for lever in [Lever::ArcExposureWait, Lever::DredAuto, Lever::RtEmptyWait] {
             assert!(state_in(lever, None, VENDOR_INTEL));
             for v in [VENDOR_AMD, VENDOR_NVIDIA, 0] {
                 assert!(!state_in(lever, None, v), "{lever:?} {v:#x}");
             }
         }
+        assert!([VENDOR_AMD, VENDOR_INTEL].iter().all(|&v| state_in(Lever::RtDropUnbuilt, None, v)));
+        assert!([VENDOR_NVIDIA, 0].iter().all(|&v| !state_in(Lever::RtDropUnbuilt, None, v)));
         assert!(state_in(Lever::KeepSrvLayout, Some("1"), VENDOR_NVIDIA));
         assert!(!state_in(Lever::KeepSrvLayout, Some("0"), VENDOR_AMD));
         assert!(state_in(Lever::KeepSrvLayout, Some("maybe"), VENDOR_AMD));
@@ -452,7 +458,14 @@ mod tests {
         assert_eq!(rt_gathers(VENDOR_AMD, 0x7550), [true, true]);
         assert_eq!(rt_gathers(VENDOR_AMD, 0x7590), [true, false]);
         assert_eq!(rt_gathers(VENDOR_AMD, 0x731f), [false, false]);
-        assert_eq!(rt_gathers(VENDOR_AMD, 0x1636), [false, false]);
+        // No number of the table (here an older one, which traces no rays): guarded.
+        assert_eq!(rt_gathers(VENDOR_AMD, 0x1636), [true, true]);
+        assert_eq!(rt_gathers(VENDOR_AMD, 0x7fff), [true, true]);
+        // RX 7600M XT, Radeon 680M, 780M and 890M.
+        for id in [0x73f0, 0x1681, 0x15bf, 0x150e] {
+            assert_eq!(rt_gathers(VENDOR_AMD, id), [true, true], "{id:#06x}");
+        }
+        assert_eq!(rt_gathers(VENDOR_NVIDIA, 0x2c18), [false, false]);
     }
 
     #[test]

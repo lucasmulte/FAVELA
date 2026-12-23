@@ -338,6 +338,32 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The reflections' two tile lists, for each of the title's three kinds of
+/// reflecting surface: one lists tiles by half-size texel, the other by
+/// pixel. And the size of the screen probes' buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionTiles {
+    /// The frame reset's callback that makes the reflections' textures and
+    /// buffers for the current quality level, each from the object its slot
+    /// holds. Traced at the screen's size (global illumination at ultra) the
+    /// reflections need one list, and the second slot gets the first's
+    /// buffer and view.
+    pub setup: Function,
+    /// Offsets in the image of the first list's slots and the second's: the
+    /// buffers, then their views.
+    pub slots: [(usize, usize); 2],
+    /// Where the title keeps the closest probe spacing of any level since the
+    /// start (8 pixels at ultra, 32 below it), by which it sizes the screen
+    /// probes' buffers and the filters over them: the offset, the code and
+    /// the code that takes the current level's.
+    pub probe_spacing: (usize, &'static [u8], &'static [u8]),
+}
+
+impl ReflectionTiles {
+    /// The kinds of surface, a pointer each in every set of slots.
+    pub const KINDS: usize = 3;
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -878,6 +904,15 @@ pub struct HeapEvents {
     /// `submit_flag_at` is 1, closes its lists keeping the page and calls
     /// `enqueue_lists` on the same thread.
     pub end_phase_submit: Function,
+    /// `sub_144DEB5A0(record)`: a recording thread's last step for a parallel
+    /// item but the release of its event, run by that thread alone: it turns
+    /// the execution record's done byte to 1. The item's graphics context is
+    /// closed by then and its submit batch lies at `item_batch_at` of the
+    /// record, which the render thread, once it has waited for the event,
+    /// hands to `enqueue_lists`: the pages on the batch's freed chains are
+    /// final at the entry.
+    pub item_recorded: Function,
+    pub item_batch_at: usize,
     /// The four writers of material constants in the matcb pool (R3), each
     /// `fn(material, ...)`, whose bytes are final at their return:
     /// `gbuf_material_cb_instances_create_q(material)` (every block and the
@@ -1142,6 +1177,12 @@ pub struct Speech {
     /// type), `params+96` the route object's hash, `params+404` the player
     /// index the route set; after it, `line+24` holds the speech sound
     /// (state +532, 6 is dead) and that its owner at +456. 0 is failure.
+    /// FAVELA (22/12, read in the title's code, not seen in a run): `line+40`
+    /// is the conversation's line, whose `+168` is the speaker: its entity
+    /// at `+88` and the hashes of its voice's two names at `+104` and `+108`;
+    /// the caller (title+0x1AA94C0) leaves the voice it took at
+    /// `params+280`. The sound's states: 2 prepares, 3 prepared, 4 plays,
+    /// 5 stops (`larp_hle::voz`).
     pub line_play: Function,
     /// `aud_speech_prepare_sound_q(owner, slot, a3)` and its override
     /// `aud_speech_prepare_with_dsp_q`: 0 ready, 1 pending, 2 failed.
@@ -1266,6 +1307,34 @@ pub struct AudioOutput {
     /// image, one per wait.
     pub stall_check: &'static [Site],
     pub stalls: usize,
+    /// The speaker layout the mixer writes for (`larp_hle` `audio_watch::route`):
+    /// an index (0 to 12) into the stream manager's table of channels
+    /// (title+0x65F_44D0: 2.0, 2.1, 4.1, 5.1, 7.1, 4.1.2, 4.1.4, 5.1.2,
+    /// 5.1.4, 7.1.2, 7.1.4, 2.0, 8.0.4.4). `layout_wanted` (a dword in the
+    /// image) is what the next opening of the output uses; the audio loop
+    /// copies it to `layout_active`, the dword before it, once a reopening
+    /// is over. `layout_setter(index)` (title+0x43A_EFC0) stores the wanted
+    /// one and, if it changed, asks for a reopening (title+0x43A_D600). The
+    /// stream manager's opening (title+0x1E7_F580), having read the
+    /// device's channels with `IAudioClient::GetMixFormat` (12 if that
+    /// fails), calls the setter with its own pick at `layout_set` (0 for 2
+    /// channels; 3 for 6 without headphones; else 10. With headphones among
+    /// the active devices: 10 from 7 channels up, else 0), only once the
+    /// title's audio settings object (title+0x764_E850) is ready; right
+    /// after, it reads the wanted layout (title+0x1E7_F7DD) and builds from
+    /// it the mask of static objects for `ISpatialAudioClient::
+    /// ActivateSpatialAudioStream` and one ring per channel. The only other
+    /// caller of the setter (title+0x25A_F9C7) switches between 0 and 12.
+    pub layout_wanted: usize,
+    pub layout_active: usize,
+    pub layout_setter: usize,
+    pub layout_set: Site,
+    /// Return addresses of two of the title's `Sleep` calls: the end of a
+    /// pass of its mixing loop (title+0x1E9_5040; with no stream open every
+    /// pass mixes, and only this sleep holds it), and between two tries of
+    /// its recovery thread to open the output (100 ms, without an end).
+    pub mix_slept: usize,
+    pub retry_slept: usize,
 }
 
 impl AudioMixUnlock {
@@ -1482,6 +1551,10 @@ pub struct Hooks {
     pub capacities: Option<Capacities>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
+    /// Where a recording thread takes its next item (`crate::record_order`).
+    pub record_order: Option<&'static crate::record_order::RecordOrder>,
+    /// Where a render list's walk loads its next object (`crate::list_prefetch`).
+    pub list_prefetch: Option<&'static crate::list_prefetch::ListPrefetch>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1511,6 +1584,9 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
+    /// The reflections' tile lists, which stay one buffer after the level
+    /// that shares them (`LARP_GI_ULTRA_RETURN`).
+    pub reflection_tiles: Option<ReflectionTiles>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
@@ -1918,6 +1994,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
+    record_order: Some(&crate::record_order::RECORD_ORDER),
+    list_prefetch: Some(&crate::list_prefetch::LIST_PREFETCH),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
         wc_heap_allocator: 0x71C_2808,
@@ -1973,6 +2051,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0x4FB_0580,
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
+    }),
+    // Offsets from skuza-oss/vodka v0.9.0 f00685b (GPL-3.0).
+    reflection_tiles: Some(ReflectionTiles {
+        // push rbp, r15, r14, r13.
+        setup: Function { rva: 0x1EE_A9E0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
+        // cmp r15d, esi; cmovae r15d, esi: mov r15d, esi and a nop
+        probe_spacing: (
+            0x1EE_805E,
+            &[0x41, 0x39, 0xF7, 0x44, 0x0F, 0x43, 0xFE],
+            &[0x41, 0x89, 0xF7, 0x0F, 0x1F, 0x40, 0x00],
+        ),
     }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
@@ -2115,6 +2205,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         kick_async: Function { rva: 0x9_4460, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
         // push rsi, rbx; sub rsp, 28h.
         end_phase_submit: Function { rva: 0x6_0780, entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // push rsi, rdi, rbx; sub rsp, 30h.
+        item_recorded: Function { rva: 0x4DE_B5A0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
+        item_batch_at: 0x10,
         // push r15, r14, r13.
         material_create: Function { rva: 0x4F9_66A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         // push r15, r14, r13.
@@ -2316,6 +2409,15 @@ const HOOKS: &[Hooks] = &[Hooks {
                 Site { rva: 0x43A_E52A, bytes: &[0xE8, 0x71, 0xFC, 0xFF, 0xFF] },
             ],
             stalls: 0x9AE_A940,
+            layout_wanted: 0x9AB_3C78,
+            layout_active: 0x9AB_3C74,
+            layout_setter: 0x43A_EFC0,
+            // call title+0x43A_EFC0, after `mov ecx, 0Ah` / `xor ecx, ecx` /
+            // `mov ecx, 3`.
+            layout_set: Site { rva: 0x1E7_F7BF, bytes: &[0xE8, 0xFC, 0xF7, 0x52, 0x02] },
+            // Behind `mov ecx, ebp; call Sleep` and `mov ecx, 64h; call Sleep`.
+            mix_slept: 0x1E9_51BB,
+            retry_slept: 0x1DA_87A9,
         },
     }),
     mix_output: Some(MixOutput {

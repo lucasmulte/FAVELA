@@ -181,6 +181,16 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
+/// FAVELA (22/12): the buttons at the back of a pad (the DualSense Edge's and
+/// the Elite's), above the title's own bits: right and left, the first and the
+/// second (the Edge's second are its two function buttons). They press what
+/// `bindings.ini`'s `[pad]` says and nothing by themselves; [`for_title`]
+/// takes them out.
+const PADDLE_R1: u32 = 0x10_0000;
+const PADDLE_L1: u32 = 0x20_0000;
+const PADDLE_R2: u32 = 0x40_0000;
+const PADDLE_L2: u32 = 0x80_0000;
+const PADDLES: u32 = PADDLE_R1 | PADDLE_L1 | PADDLE_R2 | PADDLE_L2;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -457,6 +467,10 @@ fn menu_input(mut pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Opti
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
+    // 22/12: what is held, for the drawing of the player's pad.
+    if menu::my_pad_shown() {
+        menu::my_pad_down(mnk::down_now(&pads, &keys));
+    }
     let searching = menu::searching();
     let mut held = KEYS
         .iter()
@@ -702,9 +716,10 @@ fn window_input((mut pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> 
 }
 
 /// C12: what the title gets of a pad: the PS/Guide button's bit (above the
-/// title's own, `chord::GUIDE`) never reaches it. Pure.
+/// title's own, `chord::GUIDE`) never reaches it, nor do the back buttons'
+/// ([`PADDLES`]). Pure.
 fn for_title(pad: PadState) -> PadState {
-    PadState { buttons: pad.buttons & !chord::GUIDE, ..pad }
+    PadState { buttons: pad.buttons & !(chord::GUIDE | PADDLES), ..pad }
 }
 
 /// While the layer makes the title's pipelines the title gets pads at
@@ -1067,6 +1082,7 @@ impl Hub {
         // C4 (M-K2): the pointer for our menus, once a poll, before they ask.
         mnk::overlay_poll(crate::settings::is_open() || crate::mods_janela::takes_input());
         mark_key(&keys);
+        crate::voz::leitor::tecla(keys.iter().map(|k| k.virtual_key));
         let (pads, keys) = held_at_menu(window_input(typed_keys(menu_input(pads, perf_key(keys)))));
         // Whether F10 or the pipeline hold owns input, asked before our lock:
         // the menu's state has a lock of its own (`drop_pause`).
@@ -1182,6 +1198,14 @@ impl State {
                 blocked,
             });
         let fallback = (!any_pad && !held_back).then(PadState::default);
+        // (19/12: the pad's own buttons as `bindings.ini`'s `[pad]` has them; 22/12: in the seat
+        // the player is in, and before the camera's look below, for the sticks changed over.)
+        let seat = crate::mousehook::camera_seat();
+        let mut slot = 0;
+        let pads = pads.map(|pad| {
+            slot += 1;
+            mnk::remapped(slot - 1, pad, seat)
+        });
         // FAVELA: the right stick turned the camera (the vehicle camera's auto-center, `auto`:
         // `crate::mechanics::autocenter`).
         let turned = |p: &PadState| p.right_x.abs() > 0.2 || p.right_y.abs() > 0.2;
@@ -1199,8 +1223,7 @@ impl State {
             // option it photographs, to keep the title's idle camera away (`crate::preview_capture`).
             let nudge = crate::preview_capture::nudge();
             let keys = PadState { buttons: keys.buttons | auto, right_x: if nudge != 0.0 { nudge } else { keys.right_x }, ..keys };
-            // (19/12: the pad's own buttons as `bindings.ini`'s `[pad]` has them.)
-            let pad = pad.map(|p| for_title(with_keys(pad_feel::shaped(mnk::remapped(p)), &keys)));
+            let pad = pad.map(|p| for_title(with_keys(pad_feel::shaped(p), &keys)));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);

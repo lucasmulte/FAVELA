@@ -419,7 +419,7 @@ mod tests {
             .map(|&ms| {
                 let us = (ms * 1000.0) as u32;
                 t += u64::from(us);
-                Frame { t_us: t, interval_us: us, generated: 0, flags: 0, pipelines: 0, draws: 0 }
+                Frame { t_us: t, interval_us: us, generated: 0, flags: 0, pipelines: 0, draws: 0, ..Frame::default() }
             })
             .collect()
     }

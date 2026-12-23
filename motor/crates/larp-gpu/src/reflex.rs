@@ -254,9 +254,21 @@ fn frame_limit_us_of(value: Option<&str>) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUTO, Asked, LANDS_WITHIN, Lives, Pacer, Place, Sleeper, frame_limit_us_of, limit_in_force, limit_us, sleep_most_of};
+    use super::{AUTO, Asked, AtomicU64, LANDS_WITHIN, Lives, Pacer, Place, Relaxed, Sleeper, first_end, frame_limit_us_of, limit_in_force, limit_us, sleep_most_of};
     use crate::reflexpace::{Said, Seen};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_submission_ended_before_a_hold_is_not_ended_again() {
+        let ended = AtomicU64::new(7);
+        assert!(!first_end(&ended, 7));
+        // Over then: the next frames end at their present.
+        assert!(first_end(&ended, 8));
+        // One whose present never came does not keep the next from its end.
+        ended.store(9, Relaxed);
+        assert!(first_end(&ended, 10));
+        assert!(first_end(&ended, 0));
+    }
 
     #[test]
     fn the_settings_limit_is_milliseconds_or_what_was_chosen() {
@@ -1361,6 +1373,33 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
+/// The frame whose submission's end [`submit_end_before_pace`] marked already
+/// (0: none).
+static ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// The submission ends here, before our own hold of the title's flip
+/// (`LARP_FRAME_PACING`, `crate::frame`), so the driver does not take the hold
+/// for the submit thread's work. (skuza-oss/vodka 0.9.0, GPL-3.0-or-later.)
+pub(crate) fn submit_end_before_pace() {
+    let Some(api) = api() else { return };
+    let Some((frame, _)) = submitting().current else { return };
+    if frame != 0 && ENDED.swap(frame, Relaxed) != frame {
+        mark(api, frame, Kind::SubmitEnd);
+    }
+}
+
+/// The submission of `frame` ends, where it was not marked before a hold.
+fn submit_ends(api: &Api, frame: u64) {
+    if first_end(&ENDED, frame) {
+        mark(api, frame, Kind::SubmitEnd);
+    }
+}
+
+/// Whether `frame`'s end is still to be marked; what was marked is over then.
+fn first_end(ended: &AtomicU64, frame: u64) -> bool {
+    ended.swap(0, Relaxed) != frame || frame == 0
+}
+
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
@@ -1372,7 +1411,7 @@ pub(crate) fn present_begin() -> u64 {
     if api.streamline && marks_at_call() {
         TO_MARK.store(frame, Relaxed);
     } else {
-        mark(api, frame, Kind::SubmitEnd);
+        submit_ends(api, frame);
         mark(api, frame, Kind::PresentStart);
     }
     PRESENTING.store(frame, Relaxed);
@@ -1424,7 +1463,7 @@ pub(crate) fn call_begin() {
     if frame != 0
         && let Some(api) = api()
     {
-        mark(api, frame, Kind::SubmitEnd);
+        submit_ends(api, frame);
         mark(api, frame, Kind::PresentStart);
         AT_CALL.store(frame, Relaxed);
     }

@@ -357,8 +357,6 @@
     "setting.taa.label": "Zamansal AA (TAA)",
     "setting.tessellation.about": "Mozaikleme (tessellation) seviyesi.",
     "setting.tessellation.label": "Mozaikleme",
-    "setting.tex_lod_scale_all.about": "Tüm dokular için ayrıntı mesafesi ölçeği.",
-    "setting.tex_lod_scale_all.label": "Doku mesafesi, tümü",
     "setting.tex_lod_scale_buildings.about": "Binalar için doku ayrıntı mesafesi ölçeği.",
     "setting.tex_lod_scale_buildings.label": "Doku mesafesi, bina",
     "setting.tex_lod_scale_global.about": "Tüm dokular için ayrıntı mesafesi ölçeği.",

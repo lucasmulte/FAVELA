@@ -476,6 +476,71 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// The ray traced lighting's indirect dispatches, by program, sorted: with [`guard_on`] each runs
+/// from a bounded copy of its record ([`bound_guarded`]) instead of as the title made it. A record
+/// nothing wrote yet asks for billions of groups, which some drivers do not survive. Port of
+/// skuza-oss/vodka 0.9.0 (GPL-3.0-or-later), adapted there from shadow9owo's work on larp-amd
+/// (#873). FAVELA (22/12).
+const GUARDED: &[&str] = &[
+    "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
+    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning
+    "117143a278e9a631", // ScreenSpaceBentConesCheckerboard
+    "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
+    "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
+    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar
+    "3adb6fc86da11a5b", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+    "3d121c93c7f9a057", // GatherAlphaVBuffer
+    "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    "9ac4b1d124bf5473", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+    "a74a0746279f960d", // IrradianceCache_GatherVBuffer
+    "aeb93e0888250bd3", // Primary_GatherVBuffer
+    "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
+    "ca91c1392fd098a4", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar
+    "d5f6125b52723fc9", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning_WithFar
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
+];
+
+/// `LARP_GUARD_RT_DISPATCH=1`: [`GUARDED`] are bounded. Off unless asked, on every card: the
+/// bounded copies charge the list's budget of work with everything else that does, and past it a
+/// dispatch runs empty, so it is for a tester whose card is lost in these passes.
+pub(crate) fn guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_GUARD_RT_DISPATCH") == Some(true);
+        if on {
+            tracing::info!(target: "larp_gpu::host", "the ray traced lighting's indirect dispatches run from bounded records (LARP_GUARD_RT_DISPATCH)");
+        }
+        on
+    })
+}
+
+/// Whether the program of `hash` is one of [`GUARDED`].
+pub(crate) fn guarded(hash: &str) -> bool {
+    GUARDED.binary_search(&hash).is_ok()
+}
+
+/// Records, in `list`, the clamp of the `records` dispatch records at `src`, `stride` bytes apart
+/// (those `count` counts), into a place of the scratch buffer: where they are. None, with nothing
+/// recorded, if they do not fit the clamp.
+pub(crate) fn bound_guarded(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+    records: u32,
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, at)| at))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -1251,6 +1316,13 @@ mod tests {
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    fn the_guarded_programs_are_sorted_and_no_other_is() {
+        assert!(GUARDED.windows(2).all(|w| w[0] < w[1]));
+        assert!(GUARDED.iter().all(|h| h.len() == 16 && guarded(h)));
+        assert!(!guarded("0000000000000000") && !guarded(""));
     }
 
     #[test]

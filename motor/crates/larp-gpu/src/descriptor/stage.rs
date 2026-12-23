@@ -2711,6 +2711,25 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    /// A view that ended waits for every list that may name it, and for no list made live
+    /// after: what a list's word carries of the view (its slot, and with
+    /// `LARP_INLINE_SHIFTS` its shift) stands while the list does.
+    #[test]
+    fn an_ended_view_waits_for_every_list_that_may_name_it() {
+        let mut order = Order {
+            serial: 5,
+            live: BTreeSet::from([4, 5]),
+            ended: VecDeque::from([(5, Ended::Set(SetInner::default()))]),
+        };
+        assert!(order.ready().is_empty());
+        order.live.remove(&4);
+        assert!(order.ready().is_empty(), "list 5 may still name it");
+        order.live.insert(6);
+        order.live.remove(&5);
+        assert_eq!(order.ready().len(), 1);
+        assert!(order.ended.is_empty());
+    }
+
     /// A frame of a streaming burst tells more changes than the old log's
     /// 4,096: the heap pass still hears of every one (`changes_in`), where
     /// it looked at every slot of the heap before. `met_since` reads no

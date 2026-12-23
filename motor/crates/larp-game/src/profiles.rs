@@ -507,12 +507,11 @@ pub fn preset_of(series_s: bool, value_of: impl Fn(&str) -> Option<String>) -> P
 }
 
 /// The level the engine runs an option at in this version when it is not the one asked (`None`: as
-/// asked): global illumination in ultra runs as high, the local lights' ray shadows run as low
-/// (`HELD_WITH_RAYS_TOO`). Said on the option and on the preset that asks for it.
+/// asked): the local lights' ray shadows run as low (`HELD_WITH_RAYS_TOO`). Said on the option and
+/// on the preset that asks for it. (Global illumination in ultra ran as high until 0.6.28.)
 pub fn held_level(key: &str, value: &str) -> Option<&'static str> {
     let v = canonical(key, value);
     match key {
-        "global_illumination_quality" if v == "ultra" => Some("high"),
         "rt_local_shadows" if matches!(v.as_str(), "medium" | "high" | "ultra") => Some("low"),
         _ => None,
     }
@@ -1155,14 +1154,17 @@ mod preset_tests {
     }
 
     #[test]
-    fn the_engine_holds_two_options_below_what_the_steps_ask() {
-        assert_eq!(held_level("global_illumination_quality", "ultra"), Some("high"));
+    fn the_engine_holds_one_option_below_what_the_steps_ask() {
+        assert_eq!(held_level("global_illumination_quality", "ultra"), None);
         assert_eq!(held_level("global_illumination_quality", "high"), None);
         assert_eq!(held_level("rt_local_shadows", "ultra"), Some("low"));
         assert_eq!(held_level("rt_local_shadows", "low"), None);
         assert_eq!(held_level("lighting_quality", "ultra"), None);
-        // Which steps ask for them: the Ultra and the Maximum for the first.
+        // Which steps ask for it, and that both ask for global illumination in ultra, which runs so.
         let asks = |step: Step| step_set(step, true).iter().filter(|(k, v)| held_level(k, v).is_some()).map(|(k, _)| *k).collect::<Vec<_>>();
-        assert!(asks(Step::Ultra).contains(&"global_illumination_quality") || asks(Step::Maximum).contains(&"global_illumination_quality"));
+        for step in [Step::Ultra, Step::Maximum] {
+            assert_eq!(asks(step), ["rt_local_shadows"], "{step:?}");
+            assert!(step_set(step, true).iter().any(|(k, v)| *k == "global_illumination_quality" && v == "ultra"), "{step:?}");
+        }
     }
 }

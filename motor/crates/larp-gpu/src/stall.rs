@@ -159,6 +159,27 @@ pub(crate) struct Noted {
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
+    /// Its part of the frame (`crate::hitch`).
+    #[allow(dead_code)]
+    timed: crate::hitch::Timed,
+}
+
+/// `what` as a part of the frame (`crate::hitch`).
+fn timed(what: Doing) -> crate::hitch::Timed {
+    use crate::hitch::{Part, Timed, time};
+    time(match what {
+        Doing::Nothing | Doing::Idle => return Timed::off(),
+        Doing::GuardsLock
+        | Doing::JournalLock
+        | Doing::ReadingWait
+        | Doing::ChangeWait
+        | Doing::Handler
+        | Doing::WideWait => Part::LockWait,
+        Doing::CardWait => Part::CardWait,
+        Doing::LineWait => Part::LineWait,
+        Doing::PipelineWait => Part::PipelineWait,
+        Doing::PipelineMake => Part::PipelineMake,
+    })
 }
 
 /// The profiler's zone of `what`.
@@ -198,8 +219,9 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let timed = timed(what);
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, zone, timed };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -207,7 +229,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), zone, timed }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since

@@ -87,7 +87,7 @@ const MALFORMED: Why = "lane pairs: the paired module is not well formed";
 
 /// Immediate dominators of the graph `succ` from `root` (Cooper, Harvey and Kennedy;
 /// `usize::MAX` for nodes not reached).
-fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
+pub(super) fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
     let n = succ.len();
     let mut seen = vec![false; n];
     let mut post = Vec::new();
@@ -347,13 +347,18 @@ impl Module {
         // writes (a byte or a half of a dword is written by two atomics on the lane's own dword)
         let mut region_access: HashMap<usize, (Vec<u32>, Vec<u32>)> = HashMap::new();
         let mut used: HashSet<u32> = HashSet::new();
-        if one_wave {
-            for inst in &self.insts {
-                for_each_operand(&inst.op, |v| {
+        // The per-lane region executes A completely before B even when more
+        // than one console wave shares the same LDS array.
+        for block in &self.blocks {
+            for &i in block.phis.iter().chain(&block.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
                     if let V::Inst(x) = v {
                         used.insert(x);
                     }
                 });
+            }
+            if let Some(Term::CondBr(V::Inst(x), _, _)) = block.term {
+                used.insert(x);
             }
         }
         for &b in &rpo {
@@ -366,9 +371,7 @@ impl Module {
                     if writes && !group {
                         return Err(if one_wave { OTHER_MEMORY } else { MEMORY });
                     }
-                    if one_wave
-                        && group
-                        && let Some(h) = head[b]
+                    if group && let Some(h) = head[b]
                     {
                         let (r, w) = region_access.entry(h).or_default();
                         if reads && (matches!(inst.op, Op::Load(_)) || used.contains(&i)) {
@@ -601,7 +604,7 @@ impl Module {
     /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
-    fn well_formed(&self) -> Result<(), Why> {
+    pub(super) fn well_formed(&self) -> Result<(), Why> {
         let (rpo, preds, idom) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
         for &b in &rpo {
@@ -1159,6 +1162,38 @@ mod tests {
             m.store(b, q, old);
         });
         assert_eq!(m.pair_lanes(None), Err(ORDER_IN_REGION));
+    }
+
+    #[test]
+    fn several_console_waves_refuse_per_lane_region_with_lds_read_and_write() {
+        // Both halves of the console wave take the lane-varying branch.
+        // Their shared LDS allocation also holds the counter at slot 256.
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f_lane = m.dx_func("flattenedThreadIdInGroup", Attr::ReadNone, i32t, &[]);
+        let arr = m.array(257, i32t);
+        let lds = m.global("lds", arr, GROUP_SPACE);
+        let (entry, then_b, join_b) = (m.new_block(), m.new_block(), m.new_block());
+        let code = m.i32(FLAT_THREAD_ID as u32);
+        let lane = m.call(entry, V::Func(f_lane), vec![code]);
+        let mask = m.i32(31);
+        let half_lane = m.bin(entry, Bin::And, lane, mask);
+        let k16 = m.i32(16);
+        let cond = m.cmp(entry, pred::IULT, half_lane, k16);
+        m.terminate(entry, Term::CondBr(cond, then_b, join_b));
+        let mine = m.element(then_b, lds, lane);
+        m.store(then_b, mine, lane);
+        let k32 = m.i32(32);
+        let partner = m.bin(then_b, Bin::Xor, lane, k32);
+        let theirs = m.element(then_b, lds, partner);
+        let seen = m.load(then_b, theirs);
+        let k128 = m.i32(128);
+        let out_index = m.bin(then_b, Bin::Add, lane, k128);
+        let out = m.element(then_b, lds, out_index);
+        m.store(then_b, out, seen);
+        m.terminate(then_b, Term::Br(join_b));
+        m.terminate(join_b, Term::Ret);
+        assert_eq!(m.pair_lanes(Some((lds, 256, BOTH))), Err(ORDER_IN_REGION));
     }
 
     /// Both lanes of a thread would write one variable of memory other than the group's (a

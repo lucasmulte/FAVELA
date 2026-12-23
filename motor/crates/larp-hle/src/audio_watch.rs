@@ -18,6 +18,10 @@
 //! The watch (`LARP_AUDIO_WATCH=0`: off) counts late and dry periods of the pump, looks at the
 //! samples on their way out (silence, NaN), reads Windows' own meter of this process, and
 //! logs changes only.
+//!
+//! Which device that output is opened on, and the speaker layout the title mixes for, are
+//! chosen in [`route`] (`LARP_AUDIO_DEVICE`, `LARP_AUDIO_LAYOUT`; `LARP_AUDIO_ROUTE=0`: none
+//! of it).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -29,7 +33,9 @@ use larp_loader::callhook::{Before, Regs, hook_entry};
 use judge::{DeviceCheck, Event, Judge, Look, Reason, State};
 
 mod judge;
+pub(crate) mod no_output_pace;
 mod patience;
+pub mod route;
 mod windows_audio;
 pub(crate) mod xaudio;
 
@@ -241,10 +247,12 @@ pub fn install(base: usize, layout: &'static AudioOutput) {
         return;
     }
     patience::install(base, layout);
+    route::install(base, layout);
     if !(recover_on() || watch_on()) || LAYOUT.set(layout).is_err() {
         return;
     }
     BASE.store(base, Ordering::Release);
+    no_output_pace::tell();
     if watch_on() {
         // Both loops' pumps: the PCs seen so far run the one after a wait.
         let pumps = [(&layout.pump_after_wait, before_pump as Before), (&layout.pump, before_pump as Before)];
@@ -276,6 +284,10 @@ fn run(base: usize, o: &'static AudioOutput) {
     let (mut meter_at, mut changes_told, mut stalls_at) = (0u64, 0u32, 0u64);
     // A reopening of ours is under way (asked and not yet seen over).
     let mut ours = false;
+    // The device or the layout chosen changed (F10, the launcher): a reopening is owed.
+    let mut chosen_anew = false;
+    // The layout and the channels last told.
+    let mut mix_told = None;
     while !crate::modules::lifecycle::title_ending() {
         std::thread::sleep(Duration::from_millis(200));
         let now = started.elapsed().as_millis() as u64;
@@ -286,6 +298,31 @@ fn run(base: usize, o: &'static AudioOutput) {
         }
         // SAFETY: the engine lives until the process ends.
         let state = unsafe { read_state(engine, o) };
+        chosen_anew |= route::take_changed();
+        // SAFETY: as above; nothing is asked while the title already reopens.
+        if chosen_anew && unsafe { ask(base, engine, o, false) } {
+            chosen_anew = false;
+            ours = true;
+            windows.forget();
+            tracing::info!(target: "larp_gpu::host", "audio: the title's sound output is opened again: the device or the layout chosen changed (audio_device, audio_layout)");
+        }
+        if state.settled() && !state.no_output {
+            // SAFETY: the title's own dwords, in its image and in the manager its pump gave.
+            let mix = unsafe {
+                let manager = MANAGER.load(Ordering::Relaxed);
+                let channels = if manager == 0 { 0 } else { word(manager + o.channels).load(Ordering::Relaxed) };
+                (word(base + o.layout_active).load(Ordering::Relaxed), channels)
+            };
+            if mix.1 != 0 && mix_told.replace(mix) != Some(mix) {
+                tracing::info!(
+                    target: "larp_gpu::host",
+                    layout = route::title_layout_name(mix.0),
+                    index = mix.0,
+                    channels = mix.1,
+                    "audio: the title mixes for this speaker layout (its own mix: one 32-bit float channel each, as static objects of Windows' spatial sound; LARP_AUDIO_LAYOUT)"
+                );
+            }
+        }
         let changes = DEVICE_CHANGES.load(Ordering::Acquire);
         let mut other_device = false;
         if check.due(now, changes, state.settled()) {

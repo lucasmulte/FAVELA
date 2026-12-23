@@ -2589,6 +2589,9 @@ impl Shadow {
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
         if self.fed {
+            if crate::feedrepeats::on() {
+                crate::feedrepeats::card_wrote(address.saturating_sub(self.span().0), len);
+            }
             list.hold_copy(self);
             return;
         }
@@ -4132,8 +4135,10 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
-/// does (that use reads title memory).
-pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+/// does (that use reads title memory). `aside`: the title cannot write the
+/// object before `crate::uploadaside` is asked, so a large copy may be left
+/// to its thread.
+pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>, aside: bool) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -4144,7 +4149,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            owned_upload(&shadow, Upload::Written, aside);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -4155,8 +4160,9 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 /// whole buffer goes up from title memory to its copy, ordered before the
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
-/// None if no taken buffer is registered there.
-pub(crate) fn taken_written(start: u64) -> Option<bool> {
+/// None if no taken buffer is registered there. `aside`: as for
+/// [`object_written`].
+pub(crate) fn taken_written(start: u64, aside: bool) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
         .range((start, 0)..=(start, usize::MAX))
@@ -4164,7 +4170,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
+        owned_upload(&shadow, Upload::Written, aside);
         return Some(true);
     }
     let shadow = {
@@ -4178,7 +4184,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
+    owned_upload(&shadow, Upload::Written, aside);
     Some(true)
 }
 
@@ -4200,7 +4206,7 @@ pub(crate) fn readback_written(start: u64) -> bool {
             }
         }
     };
-    owned_upload(&shadow, Upload::Readback);
+    owned_upload(&shadow, Upload::Readback, false);
     true
 }
 
@@ -4260,6 +4266,9 @@ pub(crate) struct OwnedSend {
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
+    /// The place of its copy among those left to `crate::uploadaside`'s
+    /// thread, waited for by [`owned_sends`]; 0: its bytes are in `upload`.
+    aside: u64,
 }
 
 impl OwnedSend {
@@ -4373,7 +4382,11 @@ fn direct_upload(shadow: &Arc<Shadow>, data: *mut u8, why: Upload) {
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+///
+/// `aside` (LARP_UPLOAD_COPY_ASIDE, `crate::uploadaside`): the bytes may be
+/// read after this returns, by a thread of ours. The caller sees to it that
+/// the title does not write them before `crate::uploadaside::settle`.
+fn owned_upload(shadow: &Arc<Shadow>, why: Upload, aside: bool) {
     // LARP_OBJECT_DIRECT: a direct copy's bytes go in where they lie.
     if let Some(data) = shadow.direct_data() {
         direct_upload(shadow, data, why);
@@ -4384,7 +4397,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, piece, shadow, why, aside);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -4481,8 +4494,17 @@ fn owned_upload_held(
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
+    aside: bool,
 ) {
     let len = shadow.len;
+    // A close's bytes left to the copier's thread: not a readback object's,
+    // nor a buffer object's in diagnostics builds, which are hashed here.
+    let aside = matches!(why, Upload::Written)
+        && crate::uploadaside::takes(
+            shadow.start,
+            len,
+            aside && shadow.readback.is_none() && !(cfg!(feature = "diagnostics") && shadow.uploaded.is_some()),
+        );
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
@@ -4505,9 +4527,10 @@ fn owned_upload_held(
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
+                if !aside && !crate::host::read_title(shadow.start as *const u8, into) {
                     into.fill(0);
                 }
+                // (Only their length is looked at in this build.)
                 crate::bufobj::sent(object, why, into);
             }
         }
@@ -4521,7 +4544,7 @@ fn owned_upload_held(
                 }
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
+            } else if !aside && !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
             }
@@ -4536,7 +4559,9 @@ fn owned_upload_held(
     // copy's first use (larpcity/larp#5119).
     let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
     let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
+    // Left under `OWNED_SENDS`: the copies' places are in the uploads' order.
+    let aside = if aside { crate::uploadaside::push(shadow.start, len, data) } else { 0 };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena, aside });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4556,13 +4581,19 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
 /// arenas they were cut from are used again once that submission has
-/// finished.
+/// finished. Their bytes are in when this returns: copies left to
+/// `crate::uploadaside`'s thread are waited for, with the lock let go.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+    }
+    drop(s);
+    let last = sends.iter().map(|send| send.aside).max().unwrap_or(0);
+    if last != 0 {
+        crate::uploadaside::sent_up_to(last);
     }
     sends
 }
@@ -5256,7 +5287,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First, false),
                 None if direct_first => {
                     if let Some(data) = copy.direct_data() {
                         direct_upload(&copy, data, Upload::First);

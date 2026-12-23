@@ -48,6 +48,20 @@
 //! Without the scene hook (another build of the title) nothing is pressed:
 //! the start screen cannot be told from the opening then.
 //!
+//! `LARP_AUTO_START_SCREEN` (on unless `0`, since 0.6.28; FAVELA, 22/12/2026): the press waits for the start
+//! screen itself, not for [`SETTLE`]. The title looks up its button's picture when that screen
+//! comes up (`larp_game::prompts::hook::first_icon_at`), and takes a press from then on. Since
+//! 20/12 (`LARP_SPLASH_EARLY_INPUT`) the title has its input some 4 s before that screen comes, so
+//! [`SETTLE`] ran out too soon: the press was lost and the next came [`RETRY`] later. In the 397
+//! recorded openings of 22/12, all 211 presses made after the picture's lookup were answered
+//! within 0.5 s and none of the 185 made before it was. With it on:
+//! - A is pressed [`SCREEN_SETTLE`] after the lookup, all the other rules above kept;
+//! - a player who presses before that screen is up is not taken for one who took over (that press
+//!   is lost to the title as well): A is still pressed for them, [`PLAYER_QUIET`] after;
+//! - no lookup by [`SCREEN_LATE`]: pressed then, as the second press was before;
+//! - where the lookup is not seen (another build, `LARP_PROMPTS=xbox`): [`SETTLE`] again, but
+//!   counted from the end of the first part of the preparation, as before 20/12.
+//!
 //! The idea of answering the start screen comes from Darner's
 //! `DARNER_SKIP_START` (GPL-3.0, as ours), which presses A every 2 s until
 //! the world shows; this one waits for the opening and stops at the start.
@@ -63,6 +77,12 @@ pub(super) const QUIET: Duration = Duration::from_secs(2);
 /// The game's picture up (window in front, input not held) for this long:
 /// its start screen has come up and can take a press.
 pub(super) const SETTLE: Duration = Duration::from_secs(5);
+/// `LARP_AUTO_START_SCREEN`: after the start screen's picture was looked up (its button is drawn
+/// some frames later; the soonest press on record, 13 ms after it, was taken).
+pub(super) const SCREEN_SETTLE: Duration = Duration::from_millis(250);
+/// `LARP_AUTO_START_SCREEN`: the picture never looked up, though it would be seen, with the input
+/// free for this long (23.5 s at most on record, on a cold cache): pressed without it.
+pub(super) const SCREEN_LATE: Duration = Duration::from_secs(45);
 /// The player pressed nothing for this long.
 pub(super) const PLAYER_QUIET: Duration = Duration::from_secs(3);
 /// Between two presses: longer than the start screen's way to the render
@@ -73,6 +93,30 @@ pub(super) const RETRY: Duration = Duration::from_secs(45);
 /// Presses at most, per run.
 pub(super) const MOST: u32 = 2;
 
+/// How the start screen is known to be up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Screen {
+    /// By the time since the input is free alone ([`SETTLE`]).
+    #[default]
+    Clock,
+    /// By its button's picture, not looked up yet.
+    NotYet,
+    /// By its button's picture, looked up this long ago.
+    Up(Duration),
+}
+
+/// Whether the start screen can take a press: `ready_ago` as in [`Seen`]. Pure, for testing.
+pub(super) fn takes_a_press(screen: Screen, ready_ago: Option<Duration>) -> bool {
+    let Some(ready) = ready_ago else {
+        return false;
+    };
+    match screen {
+        Screen::Clock => ready >= SETTLE,
+        Screen::NotYet => ready >= SCREEN_LATE,
+        Screen::Up(ago) => ago >= SCREEN_SETTLE,
+    }
+}
+
 /// What the decision looks at; times as ages at the moment it is made.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Seen {
@@ -81,6 +125,8 @@ pub(super) struct Seen {
     /// Since the game's picture came up with the input free (window in front,
     /// no menu, no loading screen of ours); `None`: not up now.
     pub(super) ready_ago: Option<Duration>,
+    /// How the start screen is known, and since when.
+    pub(super) screen: Screen,
     /// The start was taken (render phases begun) or the game ticks.
     pub(super) started: bool,
     /// The F10 menu is open, or our loading screen holds the input.
@@ -129,7 +175,7 @@ pub(super) fn decide(s: Seen) -> Act {
         None => return Act::Wait,
         Some(true) => {}
     }
-    let settled = s.ready_ago.is_some_and(|ago| ago >= SETTLE);
+    let settled = takes_a_press(s.screen, s.ready_ago);
     let opening_plays = s.scene_ago.is_some_and(|ago| ago < QUIET);
     let player_away = s.player_ago.is_none_or(|ago| ago >= PLAYER_QUIET);
     let rested = s.press_ago.is_none_or(|ago| ago >= RETRY);
@@ -162,6 +208,30 @@ fn asked() -> bool {
         }
         on
     })
+}
+
+/// Whether `LARP_AUTO_START_SCREEN` is on (it is unless `0`), read once; says how the start screen is known.
+fn by_screen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_AUTO_START_SCREEN").unwrap_or(true);
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                picture_seen_here = larp_game::prompts::hook::lookups_seen(),
+                "LARP_AUTO_START_SCREEN: on: A once the start screen's own button is on it (picture_seen_here=false: 5 s after the first part of the preparation)"
+            );
+        }
+        on
+    })
+}
+
+/// How the start screen is known now ([`by_screen`]).
+fn screen_now(now: Instant) -> Screen {
+    if !by_screen() || !larp_game::prompts::hook::lookups_seen() {
+        return Screen::Clock;
+    }
+    larp_game::prompts::hook::first_icon_at().map_or(Screen::NotYet, |at| Screen::Up(now.saturating_duration_since(at)))
 }
 
 /// The scene playback update is hooked (`apps/larp`).
@@ -313,8 +383,14 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
         );
     }
     let front = in_front(front, prep_only);
-    let held = !front || crate::settings::is_open() || larp_gpu::pipeline::holding_input() || larp_gpu::splash::holds_input();
     let now = Instant::now();
+    let screen = screen_now(now);
+    let held = !front
+        || crate::settings::is_open()
+        || larp_gpu::pipeline::holding_input()
+        || larp_gpu::splash::holds_input()
+        // By the clock, and the clock cannot tell the start screen while the title has its input early.
+        || (by_screen() && screen == Screen::Clock && larp_gpu::pipeline::first_part_making());
     let mut s = state();
     // The window not in front: the title may be held back mid-opening, so
     // its quiet does not count (it starts again once the window is back).
@@ -335,7 +411,7 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
     if player {
         // Once the start screen has settled (no opening scene playing), a
         // player who presses is left to it.
-        let settled = s.ready_at.is_some_and(|at| now - at >= SETTLE);
+        let settled = takes_a_press(screen, s.ready_at.map(|at| now - at));
         let opening_plays = s.scene_at.is_some_and(|at| now - at < QUIET);
         if settled && !opening_plays && s.press_at.is_none_or(|at| now - at >= HOLD) {
             DONE.store(true, Ordering::Relaxed);
@@ -347,6 +423,7 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
     let seen = Seen {
         scene_ago: s.scene_at.map(|at| now - at),
         ready_ago: s.ready_at.map(|at| now - at),
+        screen,
         started: STARTED.load(Ordering::Relaxed),
         held,
         player_ago: s.player_at.map(|at| now - at),
@@ -370,6 +447,7 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
                 scene_ago_ms = seen.scene_ago.map(|d| d.as_millis() as u64),
                 ready_ago_ms = seen.ready_ago.map(|d| d.as_millis() as u64),
                 player_ago_ms = seen.player_ago.map(|d| d.as_millis() as u64),
+                screen = ?seen.screen,
                 saves = ?seen.saves,
                 "LARP_AUTO_START: waiting at the start; why"
             );
@@ -381,6 +459,16 @@ pub(super) fn buttons(player: bool, front: bool) -> u32 {
             s.presses += 1;
             s.press_at = Some(now);
             tracing::info!(press = s.presses, of = MOST, "LARP_AUTO_START: A at the start screen, for the player");
+            if by_screen() {
+                tracing::info!(
+                    target: "larp_gpu::host",
+                    press = s.presses,
+                    screen = ?seen.screen,
+                    input_free_ms = seen.ready_ago.map(|d| d.as_millis() as u64),
+                    first_part_making = larp_gpu::pipeline::first_part_making(),
+                    "LARP_AUTO_START_SCREEN: A pressed"
+                );
+            }
             super::A
         }
         Act::Done => {
@@ -419,6 +507,65 @@ mod tests {
         assert_eq!(decide(Seen { scene_ago: S(500), ..at_start_screen() }), Act::Wait);
         assert_eq!(decide(Seen { scene_ago: S(1_999), ..at_start_screen() }), Act::Wait);
         assert_eq!(decide(Seen { scene_ago: S(2_000), ..at_start_screen() }), Act::Press);
+    }
+
+    #[test]
+    fn by_the_screen_nothing_is_pressed_before_its_button_shows() {
+        // 22/12's opening: the input free 5 s, the button's picture still 3.7 s away. By the clock the
+        // press is lost there; by the screen it waits.
+        let early = Seen { ready_ago: S(5_000), ..at_start_screen() };
+        assert_eq!(decide(early), Act::Press);
+        assert_eq!(decide(Seen { screen: Screen::NotYet, ..early }), Act::Wait);
+        assert_eq!(decide(Seen { screen: Screen::NotYet, ready_ago: S(23_500), ..at_start_screen() }), Act::Wait);
+        let up = |ms| Screen::Up(Duration::from_millis(ms));
+        assert_eq!(decide(Seen { screen: up(0), ready_ago: S(8_700), ..at_start_screen() }), Act::Wait);
+        assert_eq!(decide(Seen { screen: up(249), ready_ago: S(8_900), ..at_start_screen() }), Act::Wait);
+        assert_eq!(decide(Seen { screen: up(250), ready_ago: S(8_950), ..at_start_screen() }), Act::Press);
+        // Known to be up, no clock beside it: the input freed a moment ago (the player shut F10).
+        assert_eq!(decide(Seen { screen: up(9_000), ready_ago: S(0), ..at_start_screen() }), Act::Press);
+        // Up, but the input is not the title's.
+        assert_eq!(decide(Seen { screen: up(9_000), ready_ago: None, ..at_start_screen() }), Act::Wait);
+    }
+
+    #[test]
+    fn by_the_screen_every_other_rule_stays() {
+        let up = Seen { screen: Screen::Up(Duration::from_secs(1)), ready_ago: S(9_700), ..at_start_screen() };
+        assert_eq!(decide(up), Act::Press);
+        assert_eq!(decide(Seen { held: true, ..up }), Act::Wait);
+        assert_eq!(decide(Seen { scene_ago: S(500), ..up }), Act::Wait);
+        assert_eq!(decide(Seen { saves: None, ..up }), Act::Wait);
+        assert_eq!(decide(Seen { saves: Some(false), ..up }), Act::Done);
+        assert_eq!(decide(Seen { started: true, ..up }), Act::Done);
+        assert_eq!(decide(Seen { answered: true, presses: 1, press_ago: S(20_000), ..up }), Act::Done);
+        assert_eq!(decide(Seen { presses: 1, press_ago: S(20_000), ..up }), Act::Wait);
+        assert_eq!(decide(Seen { presses: MOST, press_ago: S(60_000), ..up }), Act::Done);
+        // A press of the player's before the screen was up: A for them once they rest.
+        assert_eq!(decide(Seen { player_ago: S(1_000), ..up }), Act::Wait);
+        assert_eq!(decide(Seen { player_ago: S(3_000), ..up }), Act::Press);
+    }
+
+    #[test]
+    fn a_picture_never_looked_up_does_not_leave_the_player_at_the_start_screen() {
+        assert_eq!(decide(Seen { screen: Screen::NotYet, ready_ago: S(44_999), ..at_start_screen() }), Act::Wait);
+        assert_eq!(decide(Seen { screen: Screen::NotYet, ready_ago: S(45_000), ..at_start_screen() }), Act::Press);
+    }
+
+    #[test]
+    fn a_player_takes_over_only_at_a_screen_that_takes_a_press() {
+        // What `buttons` asks when the player presses: before the start screen is up their press is
+        // lost to the title too, and the run is not left to them.
+        assert!(takes_a_press(Screen::Clock, S(5_250)), "by the clock: left to them, 4 s too soon");
+        assert!(!takes_a_press(Screen::NotYet, S(5_250)));
+        assert!(!takes_a_press(Screen::Up(Duration::from_millis(100)), S(9_000)));
+        assert!(takes_a_press(Screen::Up(Duration::from_millis(300)), S(9_200)));
+        assert!(!takes_a_press(Screen::Up(Duration::from_millis(300)), None));
+    }
+
+    #[test]
+    fn without_the_switch_the_clock_decides() {
+        assert_eq!(Seen::default().screen, Screen::Clock);
+        assert!(!takes_a_press(Screen::Clock, S(4_999)));
+        assert!(takes_a_press(Screen::Clock, S(5_000)));
     }
 
     #[test]

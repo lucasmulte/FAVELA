@@ -1339,6 +1339,25 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
     }
 
+    #[test]
+    fn an_integrated_gpu_does_not_stream_into_42_mb() {
+        const MIB: u64 = 1 << 20;
+        let of = crate::cardmem::memory_of;
+        // What it was: 128 MB of its own alone.
+        assert_eq!(auto_stream_budget(0, 47_000 * MIB, of(128 * MIB, 47_843 * MIB, false, None)) / MIB, 42);
+        // The project's PC (96 GB): the title's own budget.
+        assert_eq!(auto_stream_budget(0, 47_000 * MIB, of(128 * MIB, 47_843 * MIB, true, None)), 0);
+        // A PC of 16 GB lends about 8: as a card of that size.
+        assert_eq!(auto_stream_budget(0, 7800 * MIB, of(128 * MIB, 8000 * MIB, true, None)), 2600 * MIB);
+        // Real cards are as before; the RTX 5090 Laptop posed as 8 GB is an 8 GB card.
+        assert_eq!(auto_stream_budget(0, 7000 * MIB, of(8192 * MIB, 16_000 * MIB, false, None)), (7000 * MIB / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 23_000 * MIB, of(24_463 * MIB, 48_000 * MIB, false, None)), 0);
+        assert_eq!(
+            auto_stream_budget(0, 7200 * MIB, of(24_463 * MIB, 48_000 * MIB, false, Some(8192 * MIB))),
+            2400 * MIB
+        );
+    }
+
     // Hardening of the bounds and counter arithmetic, after larpcity/larp #6541 (ExzoTikStyle).
 
     #[test]

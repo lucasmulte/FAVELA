@@ -295,7 +295,7 @@ pub(super) fn haptics_on() -> bool {
 /// FAVELA: a route chosen by the player counts, the PC's too (the mixer can
 /// only be hooked at the start, and the route changes while the game runs).
 pub fn wanted() -> bool {
-    wants(config(), bt::bt_config()) || live::route().is_some() || crate::voz::ligada()
+    wants(config(), bt::bt_config()) || live::route().is_some() || crate::voz::quer_som()
 }
 
 /// FAVELA (M-S1): what the speaker plays now: the player's choice of sounds
@@ -338,7 +338,8 @@ unsafe fn voice_frame(group: usize) {
     let Some((hash, channels, buffers)) = (unsafe { read_group(group) }).map(|g| (g.hash, g.channels, g.buffers)) else {
         return;
     };
-    if speech_group(hash).is_none() {
+    // (The reader's probe looks at every group: which one a cutscene's voices are in is not known.)
+    if speech_group(hash).is_none() && !crate::voz::leitor::sonda() {
         return;
     }
     // SAFETY: the group's channel pointers, as many as it says.
@@ -921,7 +922,7 @@ pub unsafe fn output_step(group: usize) {
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    if crate::voz::ligada() {
+    if crate::voz::quer_som() {
         // SAFETY: by contract.
         unsafe { voice_frame(group) };
     }

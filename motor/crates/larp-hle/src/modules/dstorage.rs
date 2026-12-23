@@ -236,9 +236,25 @@ fn staging_override() -> Option<u64> {
         std::env::var("LARP_DSTORAGE_STAGING_MB")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_STAGING_MB"))
             .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|mb| mb.clamp(16, 512) << 20)
+            .and_then(|s| staging_asked(&s, total_ram_gib()))
     })
+}
+
+/// The staging bytes `LARP_DSTORAGE_STAGING_MB` (`value`) asks for on a PC of
+/// `ram_gib`: a number of MiB, or `auto`, by the memory: 96 MiB with 20 GiB or
+/// more, 64 with 14 or more, else what the title asks. The steps are of
+/// skuza-oss/vodka (GPL-3.0-or-later), which takes them unasked; opt-in here
+/// until measured.
+fn staging_asked(value: &str, ram_gib: Option<u64>) -> Option<u64> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("auto") {
+        return match ram_gib {
+            Some(20..) => Some(96 << 20),
+            Some(14..) => Some(64 << 20),
+            _ => None,
+        };
+    }
+    value.parse::<u64>().ok().map(|mb| mb.clamp(16, 512) << 20)
 }
 
 /// The title asks for 32 MiB and stops if this fails.
@@ -478,6 +494,28 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// The most storage workers a processor of few threads
+/// (`larp_core::processor::few`) gets by default: with one for each thread, a
+/// burst of reads takes every processor from the frame's. The count is of
+/// skuza-oss/vodka 0.9.0 (GPL-3.0-or-later): two and two helpers.
+const FEW_THREADS_WORKERS: usize = 4;
+
+/// The storage workers to start: the number `LARP_DSTORAGE_WORKERS` (`asked`)
+/// gives (1 to 64), else [`dstorage_workers_for`], at most
+/// [`FEW_THREADS_WORKERS`] on a processor of few threads unless it says `all`.
+fn worker_count(asked: Option<&str>, ram_gib: Option<u64>, parallelism: usize) -> usize {
+    let asked = asked.map(str::trim).unwrap_or_default();
+    if let Ok(n) = asked.parse::<usize>() {
+        return n.clamp(1, 64);
+    }
+    let workers = dstorage_workers_for(ram_gib, parallelism);
+    if larp_core::processor::few(parallelism) && !asked.eq_ignore_ascii_case("all") {
+        workers.min(FEW_THREADS_WORKERS)
+    } else {
+        workers
+    }
+}
+
 /// A worker's thread priority, as Windows numbers it
 /// (`LARP_DSTORAGE_PRIORITY`, `asked`): below normal (-1) unless asked,
 /// as before; `translators` (or `above`) is above normal (1), `normal` is
@@ -550,14 +588,19 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+        // (Those this process may use: `available_parallelism` counts the PC's.)
+        let parallelism = larp_core::processor::usable();
+        let asked = std::env::var("LARP_DSTORAGE_WORKERS").or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS")).ok();
+        // (`all` where the PC's rules are off: no limit by the threads.)
+        let asked = asked.filter(|v| !v.trim().is_empty()).or_else(|| (!larp_core::switch::pc_rules()).then(|| "all".to_owned()));
+        let workers = worker_count(asked.as_deref(), total_ram_gib(), parallelism);
+        tracing::info!(
+            target: "larp_gpu::host",
+            workers,
+            threads = parallelism,
+            staging_mb = staging_override().map(|bytes| bytes >> 20),
+            "dstorage: workers (LARP_DSTORAGE_WORKERS), staging where not the title's (LARP_DSTORAGE_STAGING_MB)"
+        );
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -617,6 +660,9 @@ fn work(scheduler: &'static Scheduler) {
             worker_priority_now(),
         );
     }
+    // (The scheduler's lock is held at normal priority with
+    // `LARP_STREAM_LOCK_BOOST`: the title's threads take it to queue reads.)
+    let mut _boost = larp_gpu::lockboost::hold();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -624,11 +670,14 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        larp_gpu::pipeline::storage_worker_cores();
+        _boost = larp_gpu::lockboost::Boost::none();
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            let _boost = larp_gpu::lockboost::hold();
             let mut lanes = scheduler.lock();
             lanes.release_staging(&mut job);
             if std::mem::take(&mut lanes.starved) {
@@ -645,6 +694,7 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        _boost = larp_gpu::lockboost::hold();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -1594,6 +1644,36 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    /// The part it is for, its neighbours, and the owner's PC.
+    #[test]
+    fn a_processor_of_few_threads_gets_four_storage_workers() {
+        use larp_core::processor::simulated;
+        let count = |p: &larp_core::processor::Processor, asked| worker_count(asked, Some(31), p.threads().count_ones() as usize);
+        assert_eq!(count(&simulated::ryzen_7600(), None), 4);
+        assert_eq!(count(&simulated::core_12400f(), Some("")), 4);
+        assert_eq!(count(&simulated::ryzen_9800x3d(), None), 12);
+        assert_eq!(count(&simulated::core_14900k(), None), 12);
+        assert_eq!(worker_count(None, Some(63), simulated::owner().threads().count_ones() as usize), 16);
+        // By hand: as before, or a number.
+        assert_eq!(count(&simulated::ryzen_7600(), Some(" ALL ")), 12);
+        assert_eq!(count(&simulated::ryzen_7600(), Some("9")), 9);
+        assert_eq!(count(&simulated::ryzen_7600(), Some("0")), 1);
+        // Fewer where the memory or the processor has less.
+        assert_eq!(worker_count(None, Some(31), 2), 2);
+        assert_eq!(worker_count(None, None, 12), 4);
+    }
+
+    #[test]
+    fn staging_is_by_the_memory_only_when_asked() {
+        assert_eq!(staging_asked("auto", Some(63)), Some(96 << 20));
+        assert_eq!(staging_asked(" Auto ", Some(15)), Some(64 << 20));
+        assert_eq!(staging_asked("auto", Some(8)), None);
+        assert_eq!(staging_asked("auto", None), None);
+        assert_eq!(staging_asked("48", Some(63)), Some(48 << 20));
+        assert_eq!(staging_asked("4096", None), Some(512 << 20));
+        assert_eq!(staging_asked("", Some(63)), None);
     }
 
     fn test_lanes(staging: u64) -> Lanes {

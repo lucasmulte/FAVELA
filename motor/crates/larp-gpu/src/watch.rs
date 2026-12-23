@@ -1163,6 +1163,8 @@ impl Drop for Writing {
 /// opened. It tells no consumer of the bytes: [`write_told`] does, once they are
 /// in.
 fn write_begins(at: usize, len: usize) {
+    // LARP_UPLOAD_COPY_ASIDE: no copy of the bytes as they were is under way.
+    crate::uploadaside::settle(at, len, crate::uploadaside::Why::RuntimeWrite);
     // Not final any longer (`crate::finals`): the guards see this write.
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
@@ -1226,6 +1228,8 @@ fn told_feeds() -> bool {
 /// the copies that took the block before it keep the old bytes. Either
 /// way for good: the block stays clean.
 pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
+    // LARP_UPLOAD_COPY_ASIDE: as in [`write_begins`].
+    crate::uploadaside::settle(at, len, crate::uploadaside::Why::RuntimeWrite);
     // What shaders wrote, put back: not final any longer
     // (`crate::finals`; a title copy done here was told so already).
     crate::finals::written(at, len, true);

@@ -109,7 +109,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.28**, with the engine <!--motor-0.6.28-->**motor a definir**<!--/motor-->:
+**Version 0.6.28**, with the engine <!--motor-0.6.28-->**FAVELA-44** (commit [`3b22a16`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 **New**
 

@@ -199,9 +199,12 @@ fn localize_start_reason(why: &str) -> &str {
         larp_game::settings::FRAME_GENERATION_BACKEND_WHEN => "setting.start_reason.fg_backend",
         "the game's code is changed before it runs, once, at start" => "setting.start_reason.code_patch",
         larp_game::settings::REFLECTION_QUALITY_WHEN => "setting.start_reason.reflections",
+        larp_game::settings::RAIN_FIX_WHEN => "setting.start_reason.rain_fix",
         larp_game::settings::CAMERA_WHEN => "setting.start_reason.camera",
         larp_game::settings::HDR_WHEN => "setting.start_reason.hdr",
         larp_game::settings::EXPERIMENT_WHEN => "setting.start_reason.experiment",
+        larp_game::settings::DLSS5_WHEN => "setting.start_reason.dlss5",
+        "the pads are opened once, at start" => "setting.start_reason.pad_source",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -235,7 +238,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && s.key != larp_game::settings::SHAPE_KEY) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -350,6 +353,38 @@ pub(super) fn default_text() -> String {
          ; The buttons the game's prompts show. Values: default (auto: LARP_PROMPTS, else the device in use), auto, xbox,\n\
          ; playstation, keyboard.\n\
          prompts_style = default\n\
+         \n\
+         ; The game's sound (F10 > Controle > Som do jogo; each takes effect at once: the sound stops for a moment\n\
+         ; while the output opens again). The playback device the game opens. Values: default (LARP_AUDIO_DEVICE, else\n\
+         ; windows), windows (Windows' default device, but not a game pad's own sound card while another device is\n\
+         ; active), windows_any (Windows' default, whatever it is), a device's id as the launcher writes it, or a part\n\
+         ; of its name (while that device is not active: as windows).\n\
+         audio_device = default\n\
+         ; The speakers the game itself mixes for. Values: default (LARP_AUDIO_LAYOUT, else auto), auto (the game's own\n\
+         ; rule: stereo on a 2-channel device, 5.1 on a 5.1 one, 7.1.4 on any other), stereo, 2.1, 5.1, 7.1. One is used\n\
+         ; only on a device that has its speakers in Windows' sound settings; else the game's own rule stays.\n\
+         audio_layout = default\n\
+         \n\
+         ; The subtitles read aloud (F10 > Controle > Ler as legendas em voz alta), by the launcher's program that speaks:\n\
+         ; without the launcher nothing reads. The voice. Values: default (LARP_LEITOR, else off), off, windows (Windows'\n\
+         ; own, no internet), cloud (the player's own ElevenLabs account, set up in the launcher: the text of each\n\
+         ; subtitle leaves the PC and may cost), local (a voice made by AI on this PC, which the launcher downloads when\n\
+         ; the player asks: the one recommended for Portuguese). With off at the start\n\
+         ; nothing is placed in the game: on takes effect at the next start, and from then on each one at once.\n\
+         subtitle_reader = default\n\
+         ; How fast it speaks, in percent; faster by itself when the next line is waiting. Values: default (110), 50 to 250.\n\
+         subtitle_reader_speed = default\n\
+         ; Its volume, in percent. Values: default (100), 0 to 100.\n\
+         subtitle_reader_volume = default\n\
+         ; What is left of the game's own voices while it reads, in percent. Values: default (40), 0 to 100.\n\
+         subtitle_reader_duck = default\n\
+         ; A voice for each character, or one for all. Values: default (each), each, one.\n\
+         subtitle_reader_voices = default\n\
+         ; What is read. Values: default (speech), speech (the lines spoken), objectives (and the objective), all (and\n\
+         ; the help boxes).\n\
+         subtitle_reader_what = default\n\
+         ; The key that quiets it and lets it read again; held, the last line is said again. Values: default (f7), f1, f2, f3, f4, f5, off.\n\
+         subtitle_reader_key = default\n\
          \n\
          ; F10 > Controle (each takes effect at once). Where a phone call is heard: the DualSense's speaker alone, the PC\n\
          ; alone, both, or off (the pad's speaker off: the call is on the PC). Values: default (both with LARP_DS_SPEAKER or\n\

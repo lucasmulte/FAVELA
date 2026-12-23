@@ -72,6 +72,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -464,6 +465,149 @@ fn buffer_count(asked: Option<u32>, defaulted: bool) -> u32 {
     asked.filter(|n| (2..=8).contains(n)).unwrap_or(if defaulted { 2 } else { 4 })
 }
 
+/// FAVELA (22/12, the owner's map, `LARP_SL_FG_RESUME_MS`): how long the
+/// frames must have come with their depth and motion vectors, one after the
+/// other, before DLSS-G is turned on again after an off of a moment (a menu,
+/// the map, a load). Coming back from the map the title gives a few frames
+/// with inputs, one without, and then goes on: generation came on for 0.1 s,
+/// off and on again within the second, while DLSS dropped its history, and the
+/// player felt the jolt (83 offs in the owner's run of 21/12). 300 ms unless
+/// said, at most 5 s; 0: on at the first frame with inputs, as before. Off is
+/// at once as ever. Read once.
+fn resume_wait() -> Duration {
+    static WAIT: OnceLock<Duration> = OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let asked = std::env::var("LARP_SL_FG_RESUME_MS").ok();
+        let ms = resume_ms(asked.as_deref());
+        if ms == 0 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "Streamline: LARP_SL_FG_RESUME_MS=0: DLSS Frame Generation back on at the first frame with inputs (as before)"
+            );
+        } else {
+            tracing::info!(
+                target: "larp_gpu::host",
+                ms,
+                "Streamline: DLSS Frame Generation comes back on only after this long of frames with inputs one after \
+                 the other (LARP_SL_FG_RESUME_MS, 0 turns it off); off is at once as ever"
+            );
+        }
+        Duration::from_millis(ms)
+    })
+}
+
+/// `LARP_SL_RESET_ON_HITCH=1` (off by default, read once): DLSS-G drops its
+/// history at a present that comes long after the one before ([`History`]).
+/// Ported from skuza-oss/vodka 0.9.0 (a73b329), which has it from
+/// larp-more-better v0.8.0 (b72e757d06); GPL-3.0-or-later.
+fn reset_on_hitch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SL_RESET_ON_HITCH");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "Streamline: LARP_SL_RESET_ON_HITCH=1: DLSS Frame Generation drops its history at a frame that comes \
+                 over 100 ms, or over three usual intervals, after the one before"
+            );
+        }
+        on
+    })
+}
+
+/// When the last frame with inputs came, and the usual time between two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct History {
+    at: Option<Instant>,
+    usual: Option<Duration>,
+}
+
+impl History {
+    /// A frame with inputs came at `now`: whether it is too long after the one
+    /// before for a picture between the two. The usual interval begins again
+    /// then, so that a frame rate that stays lower resets once.
+    fn hitch(&mut self, now: Instant) -> bool {
+        let Some(at) = self.at.replace(now) else { return false };
+        let interval = now.saturating_duration_since(at);
+        if interval > Duration::from_millis(100) || self.usual.is_some_and(|usual| interval > usual * 3) {
+            self.usual = None;
+            return true;
+        }
+        if !interval.is_zero() {
+            self.usual = Some(self.usual.map_or(interval, |usual| (usual * 7 + interval) / 8));
+        }
+        false
+    }
+
+    /// [`History::hitch`] now where [`reset_on_hitch`]; said now and then.
+    fn hitch_now(&mut self) -> bool {
+        static RESETS: AtomicU64 = AtomicU64::new(0);
+        if !reset_on_hitch() || !self.hitch(Instant::now()) {
+            return false;
+        }
+        let resets = RESETS.fetch_add(1, Relaxed) + 1;
+        if resets.is_power_of_two() {
+            tracing::info!(
+                target: "larp_gpu::host",
+                resets,
+                "Streamline: DLSS Frame Generation's history dropped after a hitch (LARP_SL_RESET_ON_HITCH)"
+            );
+        }
+        true
+    }
+}
+
+/// FAVELA: the milliseconds of [`resume_wait`] for a `LARP_SL_FG_RESUME_MS`
+/// of `asked`: 300 where it is unset or not a number, at most 5000.
+fn resume_ms(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).map_or(RESUME_MS, |ms| ms.min(5000))
+}
+
+const RESUME_MS: u64 = 300;
+
+/// FAVELA (22/12): the run of frames with inputs behind [`resume_wait`].
+#[derive(Default)]
+struct Resume {
+    /// When the run of frames with inputs going on began; `None` after a
+    /// frame without them.
+    since: Option<Instant>,
+    /// Whether this run got as far as the wait (said once a run).
+    reached: bool,
+    /// The runs since the last one that did, which ended before the wait:
+    /// each was an on and an off of DLSS-G before.
+    short: u32,
+}
+
+impl Resume {
+    /// Whether DLSS-G may be on at the present of `now`, whose frame came
+    /// with its inputs or not (`tagged`): only once the frames have had them
+    /// for `wait` without a break. A frame without them ends the run.
+    fn ready(&mut self, tagged: bool, now: Instant, wait: Duration) -> bool {
+        if !tagged {
+            if self.since.take().is_some() && !std::mem::take(&mut self.reached) {
+                self.short += 1;
+            }
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let ready = now.saturating_duration_since(since) >= wait;
+        if ready && !std::mem::replace(&mut self.reached, true) {
+            let short = std::mem::take(&mut self.short);
+            if !wait.is_zero() {
+                tracing::info!(
+                    target: "larp_gpu::host",
+                    ms = wait.as_millis() as u64,
+                    short_runs = short,
+                    "Streamline: frames with inputs for the whole wait: DLSS Frame Generation may come back on \
+                     (LARP_SL_FG_RESUME_MS; short_runs: runs of frames with inputs that ended before it, each an on \
+                     and an off before)"
+                );
+            }
+        }
+        ready
+    }
+}
+
 /// FAVELA: an on/off switch of the environment with a default where it is
 /// unset (`larp_core::switch` words where it is set).
 fn switch_or(name: &str, default: bool) -> bool {
@@ -747,8 +891,9 @@ fn load_and_init() -> Result<(), String> {
     // without it). So DLSS 5's goes in this list too, last, and only where it
     // runs: not asked for, the list is what it was.
     let model = crate::nr_final::folder();
-    if let Some(model) = model {
-        tracing::info!(target: "larp_gpu::host", "Streamline: NGX is given DLSS 5's folder too, last: {}", model.display());
+    if model.is_some() {
+        // (Not which: it may be another program's of the player's.)
+        tracing::info!(target: "larp_gpu::host", "Streamline: NGX is given DLSS 5's folder too, last");
     }
     let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref(), model);
     log_dlssg_folder(&dir, dlss_dir.as_deref());
@@ -906,39 +1051,20 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
 /// FAVELA: the description of [`default_adapter`]'s card (also for its
 /// vendor, [`default_switch`]).
 fn first_card() -> Option<DXGI_ADAPTER_DESC1> {
+    // The card `create_host_device` tries first (`crate::cardpick`). One without a description
+    // is tried there too; it has no LUID to check here.
+    if let Some(card) = crate::cardpick::cards().first() {
+        return card.desc;
+    }
     // SAFETY: plain factory and adapter queries.
     unsafe {
-        let mut listed = Vec::new();
-        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
-            // As in create_host_device: the order ends at the first error.
-            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                listed.len() as u32,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            ) {
-                listed.push(adapter.GetDesc1().ok());
-            }
-        }
-        let desc = match first_tried(&listed) {
-            // A card without a description is tried there too; it has no
-            // LUID to check here.
-            Some(at) => listed[at]?,
-            None => CreateDXGIFactory1::<IDXGIFactory1>()
-                .ok()?
-                .EnumAdapters1(0)
-                .ok()?
-                .GetDesc1()
-                .ok()?,
-        };
-        Some(desc)
+        CreateDXGIFactory1::<IDXGIFactory1>()
+            .ok()?
+            .EnumAdapters1(0)
+            .ok()?
+            .GetDesc1()
+            .ok()
     }
-}
-
-/// The place of the first card of `listed` that `create_host_device` tries:
-/// not a software adapter (a card without a description is tried too).
-fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
-    listed.iter().position(|desc| {
-        desc.is_none_or(|desc| desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0)
-    })
 }
 
 /// Port of larpcity/larp#4409 (chrisohearn), GPL-3.0: Streamline's line
@@ -954,7 +1080,8 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
     // SAFETY: a NUL-terminated message for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
-    let text = text.trim_end();
+    let text = crate::nr_final::for_the_log(text.trim_end());
+    let text = &*text;
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
         return;
@@ -1134,26 +1261,13 @@ fn another_card(
 
 #[cfg(test)]
 mod card_tests {
-    use super::{another_card, first_tried};
+    use super::another_card;
     use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
     fn luid(low: u32) -> LUID {
         LUID {
             LowPart: low,
             HighPart: 0,
-        }
-    }
-
-    fn card(low: u32, software: bool) -> DXGI_ADAPTER_DESC1 {
-        DXGI_ADAPTER_DESC1 {
-            AdapterLuid: luid(low),
-            Flags: if software {
-                DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32
-            } else {
-                0
-            },
-            ..Default::default()
         }
     }
 
@@ -1165,20 +1279,6 @@ mod card_tests {
         assert!(
             another_card(Some(luid(2)), luid(1)).is_some_and(|why| why.contains("different card"))
         );
-    }
-
-    #[test]
-    fn the_first_hardware_card_of_the_order_is_checked() {
-        let order = [
-            Some(card(9, true)),
-            Some(card(1, false)),
-            Some(card(2, false)),
-        ];
-        assert_eq!(first_tried(&order), Some(1));
-        // A card without a description is tried, as create_host_device does.
-        assert_eq!(first_tried(&[Some(card(9, true)), None]), Some(1));
-        assert_eq!(first_tried(&[Some(card(9, true))]), None);
-        assert_eq!(first_tried(&[]), None);
     }
 }
 
@@ -1478,6 +1578,10 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// The time between the presents with inputs (`LARP_SL_RESET_ON_HITCH`).
+    history: History,
+    /// FAVELA (22/12): the frames with inputs before DLSS-G comes back on.
+    resume: Resume,
     /// FAVELA: with [`tag_now`], what [`tag_on_list`] did for the present
     /// under way, for its [`before_present`].
     pending: Option<Pending>,
@@ -1767,7 +1871,9 @@ pub(crate) fn tag_on_list(
             let desc = unsafe { t.GetDesc() };
             desc.Width == u64::from(size[0]) && desc.Height == size[1]
         });
-        let tagged = tag_frame(sl, token, &viewport, f, state.previous_sizes != sizes, size, Some(list), hud, ui);
+        // (Before the sizes: every frame with inputs is counted.)
+        let hitch = state.history.hitch_now();
+        let tagged = tag_frame(sl, token, &viewport, f, hitch || state.previous_sizes != sizes, size, Some(list), hud, ui);
         state.pending = Some(Pending { frame, tagged, sizes });
     }
     Some(Box::new((inputs.map(|f| f.keep), hudless)))
@@ -1787,6 +1893,20 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// FAVELA (`LARP_SL_HISTORY_COMMIT`): the present under way has the frame's tags, taken, with
+/// generation on.
+static GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// The present [`before_present`] was for is over, `ok` if it plainly succeeded: whether its
+/// frame is the next one's earlier (`crate::dlssfg::streamline_presented`).
+pub(crate) fn settled(ok: bool) {
+    let given = GIVEN.swap(false, Relaxed);
+    if given && !ok {
+        once!(info, "Streamline: a present with generation on did not plainly succeed");
+    }
+    crate::dlssfg::streamline_presented(given && ok);
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
@@ -1797,6 +1917,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], ui_asked: bool) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
+    GIVEN.store(false, Relaxed);
     let want = crate::dlssfg::sl_want();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
@@ -1811,11 +1932,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], ui_asked: bool) {
         if want != Want::Off {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        state.resume.ready(false, Instant::now(), resume_wait());
         switch(functions, state, false, want, size, false);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        state.resume.ready(false, Instant::now(), resume_wait());
         switch(functions, state, false, want, size, false);
         return;
     };
@@ -1824,7 +1947,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], ui_asked: bool) {
         pending_for(pending, frame)
     } else {
         let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-        let tagged = inputs.as_ref().is_some_and(|f| tag_frame(sl, token, &viewport, f, previous_sizes != sizes, size, None, None, Ui::NONE));
+        let hitch = inputs.is_some() && state.history.hitch_now();
+        let tagged =
+            inputs.as_ref().is_some_and(|f| tag_frame(sl, token, &viewport, f, hitch || previous_sizes != sizes, size, None, None, Ui::NONE));
         (tagged, sizes)
     };
     if !tagged && state.on() {
@@ -1872,9 +1997,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], ui_asked: bool) {
     // (FAVELA: with LARP_NOTICE_PAUSE=1 alone, not while a notice of ours
     // slides; by default a notice fades in its place instead, `crate::menu::slide`.)
     let waits = crate::menu::notice_moving();
-    switch(functions, state, tagged && !waits, want, size, layer_now);
+    // FAVELA (22/12, `LARP_SL_FG_RESUME_MS`): back on only after a while of
+    // frames with inputs one after the other; a notice's pause is not a frame
+    // without inputs, so generation is back at once when it stops sliding,
+    // as before.
+    let steady = state.resume.ready(tagged, Instant::now(), resume_wait());
+    switch(functions, state, tagged && steady && !waits, want, size, layer_now);
     if tagged && state.on() {
         state.previous_sizes = sizes;
+        GIVEN.store(true, Relaxed);
+    } else {
+        // (The next frame's sizes differ from none: a reset already.)
+        state.history = History::default();
     }
 }
 
@@ -1900,7 +2034,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if state_answered(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         // FAVELA (13/12): with the unofficial MFG-Unlocker loaded the card's
         // report is not held to (skuza-oss/vodka #198); a count DLSS-G refuses
@@ -1913,7 +2047,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
                 "Streamline: DLSS Frame Generation: the MFG-Unlocker is loaded; the card's reported most is not held to"
             );
         }
-        state.dynamic = code == 0 && s.is_dynamic_mfg_supported == abi::TRUE;
+        state.dynamic = state_answered(code) && s.is_dynamic_mfg_supported == abi::TRUE;
         tracing::info!(
             most = state.most,
             dynamic = state.dynamic,
@@ -2045,6 +2179,37 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+/// Streamline's `eWarnOutOfVRAM`.
+const OUT_OF_VRAM: i32 = 39;
+
+/// Whether [`OUT_OF_VRAM`] is an answer on a card with `own` bytes of memory (0: not known).
+fn warning_taken(asked: Option<bool>, own: u64) -> bool {
+    asked.unwrap_or(own != 0 && own < (20u64 << 30))
+}
+
+/// Whether `slDLSSGGetState` answered: `eOk`, or Streamline's `eWarnOutOfVRAM` (39 in its public
+/// `sl_result.h`), with which the state is filled all the same on a card whose memory is full.
+/// FAVELA (22/12); that 39 is no failure is skuza-oss/vodka 0.9.0's finding
+/// (`crates/larp-gpu/src/streamline.rs`), GPL-3.0-or-later. Taken on cards of less than 20 GB, the
+/// ones it was seen on being of 8; a larger card (the owner's RTX 5090 has 24) keeps it a failure.
+/// `LARP_SL_VRAM_WARNING`: `1` takes it on every card, `0` on none.
+fn state_answered(code: i32) -> bool {
+    if code != OUT_OF_VRAM {
+        return code == 0;
+    }
+    static TAKEN: OnceLock<bool> = OnceLock::new();
+    *TAKEN.get_or_init(|| {
+        let own = crate::cardpick::first().map_or(0, |d| d.DedicatedVideoMemory as u64);
+        let taken = warning_taken(larp_core::switch::asked("LARP_SL_VRAM_WARNING"), own);
+        tracing::warn!(
+            target: "larp_gpu::host",
+            taken,
+            "Streamline: DLSS Frame Generation answers with a warning: the card's memory is full (39, LARP_SL_VRAM_WARNING)"
+        );
+        taken
+    })
+}
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
@@ -2057,7 +2222,7 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !state_answered(code) {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
@@ -2409,6 +2574,120 @@ mod tests {
         assert_eq!(pending_for(refused, 7), (false, sizes));
     }
 
+    /// The presents of the owner's run of 21/12 around the map (19:08:02 to
+    /// 19:08:14), one every 33 ms: the game with inputs, the map without, 115
+    /// ms with inputs on the way back, a frame without, and the game again.
+    /// What comes back: the milliseconds, from the first present, of each
+    /// present at which DLSS-G goes from off to on, and of each it goes off at.
+    fn map_and_back(wait: Duration) -> (Vec<u64>, Vec<u64>) {
+        const STEP: u64 = 33;
+        // (presents, with inputs)
+        let runs = [(60, true), (300, false), (4, true), (15, false), (60, true)];
+        let start = Instant::now();
+        let mut resume = Resume::default();
+        let (mut ons, mut offs) = (Vec::new(), Vec::new());
+        let (mut was, mut n) = (false, 0u64);
+        for (presents, tagged) in runs {
+            for _ in 0..presents {
+                let ms = n * STEP;
+                let on = tagged && resume.ready(tagged, start + Duration::from_millis(ms), wait);
+                if !tagged {
+                    assert!(!resume.ready(false, start + Duration::from_millis(ms), wait));
+                }
+                match (was, on) {
+                    (false, true) => ons.push(ms),
+                    (true, false) => offs.push(ms),
+                    _ => {}
+                }
+                was = on;
+                n += 1;
+            }
+        }
+        (ons, offs)
+    }
+
+    /// VODKA's test of its `history_gap`, on our [`History`].
+    #[test]
+    fn a_hitch_is_past_either_limit_and_the_usual_begins_again() {
+        let (ms, start) = (Duration::from_millis, Instant::now());
+        let mut history = History::default();
+        let mut at = start;
+        let mut after = |history: &mut History, step: Duration| {
+            at += step;
+            history.hitch(at)
+        };
+        assert!(!after(&mut history, ms(0)), "nothing before the first");
+        assert!(!after(&mut history, ms(16)));
+        assert!(!after(&mut history, ms(48)), "three times is not past it");
+        assert_eq!(history.usual, Some(ms(20)));
+        assert!(after(&mut history, ms(60) + Duration::from_micros(1)));
+        assert_eq!(history.usual, None);
+        assert!(!after(&mut history, ms(40)));
+        assert!(!after(&mut history, ms(100)));
+        assert!(after(&mut history, ms(100) + Duration::from_micros(1)));
+        assert!(after(&mut history, ms(200)));
+        assert!(!after(&mut history, ms(16)));
+        assert_eq!(history.usual, Some(ms(16)));
+    }
+
+    /// FAVELA (22/12, `LARP_SL_FG_RESUME_MS`): back from the map DLSS-G comes
+    /// on once, 300 ms into the frames with inputs that go on, and not for
+    /// the 115 ms before the frame without them; off is at once.
+    #[test]
+    fn back_from_the_map_generation_comes_on_once_after_the_wait() {
+        let (ons, offs) = map_and_back(Duration::from_millis(RESUME_MS));
+        // The game's run begins at present 0, the last one at present 379.
+        let last_run = 379 * 33;
+        assert_eq!(ons.len(), 2, "the start and the way back, not the 115 ms: {ons:?}");
+        assert_eq!(ons[0], 330, "the first present 300 ms or more into the run");
+        assert_eq!(ons[1], last_run + 330, "one on after the map, 300 ms into the run that goes on");
+        assert!(ons[1] - last_run >= RESUME_MS && ons[1] - last_run < RESUME_MS + 33);
+        assert_eq!(offs, [60 * 33], "off at the map's first present, at once; the short run never came on");
+    }
+
+    /// FAVELA: `LARP_SL_FG_RESUME_MS=0` is as before: on at the first frame
+    /// with inputs, so on, off and on again on the way back from the map.
+    #[test]
+    fn a_wait_of_zero_is_as_before() {
+        let (ons, offs) = map_and_back(Duration::ZERO);
+        assert_eq!(ons, [0, 360 * 33, 379 * 33]);
+        assert_eq!(offs, [60 * 33, 364 * 33]);
+    }
+
+    /// FAVELA: a run that reached the wait stays ready until a frame without
+    /// inputs, and the runs that ended short of it are counted until one does.
+    #[test]
+    fn the_run_of_frames_with_inputs_ends_at_a_frame_without() {
+        let wait = Duration::from_millis(300);
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut r = Resume::default();
+        assert!(!r.ready(true, at(0), wait));
+        assert!(!r.ready(true, at(299), wait));
+        assert!(!r.ready(false, at(310), wait));
+        assert_eq!(r.short, 1);
+        assert!(!r.ready(false, at(320), wait), "no run: nothing more counted");
+        assert_eq!(r.short, 1);
+        assert!(!r.ready(true, at(400), wait), "a new run starts from its own first frame");
+        assert!(!r.ready(true, at(699), wait));
+        assert!(r.ready(true, at(700), wait));
+        assert_eq!(r.short, 0, "said and counted again from here");
+        assert!(r.ready(true, at(5000), wait));
+        assert!(!r.ready(false, at(5033), wait));
+        assert_eq!(r.short, 0, "a run that reached the wait is not a short one");
+        assert!(!r.ready(true, at(5066), wait));
+    }
+
+    #[test]
+    fn the_resume_wait_is_300_ms_unless_said() {
+        assert_eq!(resume_ms(None), 300);
+        assert_eq!(resume_ms(Some("0")), 0);
+        assert_eq!(resume_ms(Some(" 150 ")), 150);
+        assert_eq!(resume_ms(Some("off")), 300, "not a number: the default");
+        assert_eq!(resume_ms(Some("-1")), 300);
+        assert_eq!(resume_ms(Some("60000")), 5000, "at most 5 s");
+    }
+
     /// FAVELA: the new switches are off without the environment (no test
     /// sets them), so nothing changes unless they are asked for.
     #[test]
@@ -2589,5 +2868,19 @@ mod tests {
         assert!(due(true, false, true), "to ours: made without the proxy");
         assert!(!due(true, true, true) && !due(true, false, false), "as asked: kept");
         assert!(!due(false, true, false), "Streamline not in: nothing changes");
+    }
+
+    #[test]
+    fn a_full_card_s_warning_is_an_answer() {
+        assert!(super::state_answered(0));
+        for code in [-1, 1, 24, 38, 40] {
+            assert!(!super::state_answered(code), "{code}");
+        }
+        let gb = |n: u64| n << 30;
+        assert!(super::warning_taken(None, gb(8)), "a card of 8 GB");
+        assert!(super::warning_taken(None, gb(16)), "a card of 16 GB");
+        assert!(!super::warning_taken(None, gb(24)), "the owner's RTX 5090: a failure, as before");
+        assert!(!super::warning_taken(None, 0), "not known: as before");
+        assert!(super::warning_taken(Some(true), gb(24)) && !super::warning_taken(Some(false), gb(8)));
     }
 }

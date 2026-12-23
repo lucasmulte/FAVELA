@@ -18,6 +18,11 @@
 //!   explorer (the engine's menu; a community build and a report, told by
 //!   the launcher, are listed with their ids), faithful (7 different days,
 //!   10 manual saves).
+//! - The platinum ([`PLATINUM`], 22/12), FAVELA's too: once, when every one
+//!   of the title's is unlocked. Which those are is known ([`GAME_KNOWN`]),
+//!   with what this PC has seen or named besides, so a list that is short
+//!   gives none. It is its own: in no count, with no points, never on the
+//!   platform's account. Once had it stays, whatever the title adds later.
 //! - The launcher's contract (`X:\favela\launcher\docs\CONQUISTAS.md`): the
 //!   whole state as JSON at `FAVELA_ACHIEVEMENTS_FILE`, written to a
 //!   temporary file beside it and renamed over it, by one writer, only when
@@ -51,7 +56,7 @@
 pub mod json;
 mod keep;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -131,8 +136,25 @@ pub const REPORT: &str = "favela.relatorio";
 pub const SEVEN_DAYS: &str = "favela.sete-dias";
 pub const TEN_SAVES: &str = "favela.dez-saves";
 
+/// Those the launcher may unlock by itself, with the game closed: the first
+/// to have them tells it.
+const LAUNCHERS: [&str; 3] = [COMMUNITY_BUILD, REPORT, PLATINUM];
+/// The platinum: every one of the title's unlocked. In no list of FAVELA's.
+pub const PLATINUM: &str = "favela.platina";
+/// The numbers of the title's achievements, as the platform's service lists
+/// them (read 22/12/2026: 54, 1000 points in all). Numbers alone, no name:
+/// with them the total is known without an account, and a catalogue cut short
+/// gives no platinum. Later ones are known when the title reports them or the
+/// names file has them.
+const GAME_KNOWN: std::ops::RangeInclusive<u32> = 1..=54;
+/// The number the title has for its own "all of them", without points: not one
+/// of those to unlock.
+const GAME_ALL: &str = "1000";
+
 /// Seconds of a run of 30 real frames or more for [`STEADY_30`].
 const STEADY_SECONDS: u64 = 600;
+/// The seconds its average is taken over.
+const STEADY_OVER: usize = 10;
 
 /// One progress report of the title's: its id and how far, 0 to 100.
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +225,31 @@ struct Known {
     imported: bool,
 }
 
+/// The seconds since 1970 of `when` (RFC 3339, with `Z` or an offset).
+fn seconds_of(when: &str) -> Option<i64> {
+    let number = |from: usize, to: usize| when.get(from..to)?.parse::<i64>().ok();
+    let marks = when.get(4..5)? == "-" && when.get(7..8)? == "-" && when.get(13..14)? == ":" && when.get(16..17)? == ":";
+    let (y, m, d) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    if !marks || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // (The days before a civil date, as [`civil`] the other way.)
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let zone = when.get(19..)?.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let away = match zone.as_bytes() {
+        b"Z" | b"z" => 0,
+        [sign @ (b'+' | b'-'), ..] => {
+            let of = |r: std::ops::Range<usize>| zone.get(r)?.parse::<i64>().ok();
+            (of(1..3)? * 3600 + of(4..6)? * 60) * if *sign == b'-' { -1 } else { 1 }
+        }
+        _ => return None,
+    };
+    Some(days * 86_400 + number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)? - away)
+}
+
 /// Whether `when`, as the history writes it, is surely before `ours` (RFC
 /// 3339, `Z`): only one in UTC is compared.
 fn before(when: &str, ours: &str) -> bool {
@@ -250,6 +297,8 @@ pub(crate) struct State {
     pub(crate) game: BTreeMap<String, Game>,
     /// FAVELA's unlocked: id to when.
     pub(crate) favela: BTreeMap<String, String>,
+    /// The platinum, once had: when the last of the title's was unlocked.
+    pub(crate) platinum: Option<Game>,
     pub(crate) seconds: u64,
     /// The local dates played on (YYYY-MM-DD).
     pub(crate) days: BTreeSet<String>,
@@ -258,6 +307,8 @@ pub(crate) struct State {
     pub(crate) told: BTreeSet<String>,
     /// Seconds of 30 frames or more running (not kept).
     pub(crate) streak: u64,
+    /// The frames of the last seconds of that run (not kept).
+    pub(crate) last_frames: VecDeque<u64>,
 }
 
 impl State {
@@ -285,6 +336,32 @@ impl State {
         }
     }
 
+    /// Whether the contract's `id` is unlocked, one of FAVELA's.
+    fn has(&self, id: &str) -> bool {
+        if id == PLATINUM { self.platinum.is_some() } else { self.favela.contains_key(id) }
+    }
+
+    /// The platinum, if every one of the title's is unlocked: those known to
+    /// be ([`GAME_KNOWN`]), seen here or named. It is had when the last one
+    /// was; if that one's real time is not known (it came with a save), the
+    /// platinum's is not either.
+    fn all_done(&self, names: &Names) -> Option<Game> {
+        let done = |id: &str| self.game.get(id).filter(|g| g.unlocked.is_some());
+        // (Short of it nearly always: said without looking each one up.)
+        if self.game.values().filter(|g| g.unlocked.is_some()).count() < GAME_KNOWN.count() {
+            return None;
+        }
+        let known = GAME_KNOWN.map(|n| n.to_string()).all(|id| done(&id).is_some());
+        // (Of the names, those with a number, as the launcher counts them.)
+        let named = names.0.keys().filter(|id| id.bytes().all(|c| c.is_ascii_digit()));
+        let others = self.game.keys().chain(named).all(|id| id == GAME_ALL || done(id).is_some());
+        if !known || !others {
+            return None;
+        }
+        let when = |g: &Game| g.unlocked.as_deref().and_then(seconds_of);
+        self.game.iter().filter(|(id, _)| *id != GAME_ALL).map(|(_, g)| g).max_by_key(|g| (when(g), g.imported)).cloned()
+    }
+
     /// Takes in what `kept` has (the same achievements, kept by another run):
     /// of each the further, unlocked when it was first. The seconds and the
     /// saves are the caller's.
@@ -299,6 +376,10 @@ impl State {
                 entry.clone_from(when);
             }
         }
+        self.platinum = match (&self.platinum, &kept.platinum) {
+            (Some(ours), Some(theirs)) => Some(ours.and(theirs)),
+            (ours, theirs) => ours.clone().or_else(|| theirs.clone()),
+        };
         self.days.extend(kept.days.iter().cloned());
         self.told.extend(kept.told.iter().cloned());
     }
@@ -320,6 +401,16 @@ impl State {
                 }
                 new
             }
+            _ if id == PLATINUM => {
+                let new = match &self.platinum {
+                    None => true,
+                    Some(ours) => ours.imported && !imported && ours.unlocked.as_deref().is_some_and(|ours| before(when, ours)),
+                };
+                if new {
+                    self.platinum = Some(Game { percent: 100, unlocked: Some(when.clone()), imported });
+                }
+                new
+            }
             _ => FAVELA.iter().any(|f| f.0 == id) && !self.favela.contains_key(id) && {
                 self.favela.insert(id.clone(), when.clone());
                 true
@@ -336,6 +427,9 @@ impl State {
     pub(crate) fn tick(&mut self, s: Second, today: &str, now: &str) -> Vec<&'static str> {
         let mut new = Vec::new();
         if !s.playing {
+            // (Not a second of 30 frames: "running" ends here too.)
+            self.streak = 0;
+            self.last_frames.clear();
             return new;
         }
         self.seconds += 1;
@@ -358,7 +452,21 @@ impl State {
         if s.upscaled {
             self.unlock(UPSCALED, now, &mut new);
         }
-        self.streak = if s.frames >= 30 { self.streak + 1 } else { 0 };
+        // A game held at 30 gives 29 in one second and 31 in the next, not
+        // always by turns: a second one or two short is made up by those
+        // around it, the average of the last ones being 30 (two frames short
+        // at most: where the seconds are cut). 29 every second is not 30.
+        if self.last_frames.len() == STEADY_OVER {
+            self.last_frames.pop_front();
+        }
+        self.last_frames.push_back(s.frames);
+        let average = self.last_frames.iter().sum::<u64>() + 2 >= 30 * self.last_frames.len() as u64;
+        if s.frames >= 30 || (s.frames >= 28 && average) {
+            self.streak += 1;
+        } else {
+            self.streak = 0;
+            self.last_frames.clear();
+        }
         if self.streak >= STEADY_SECONDS {
             self.unlock(STEADY_30, now, &mut new);
         }
@@ -394,8 +502,11 @@ impl State {
         let favela: Vec<String> = self.favela.iter().map(|(id, when)| format!("{}: {}", quote(id), quote(when))).collect();
         let days: Vec<String> = self.days.iter().map(|d| quote(d)).collect();
         let told: Vec<String> = self.told.iter().map(|id| quote(id)).collect();
+        let platinum = self.platinum.as_ref().and_then(|p| Some((p.unlocked.as_deref()?, p.imported))).map_or(String::new(), |(when, imported)| {
+            format!("\"platina\": {{\"desbloqueadaEm\": {}, \"importada\": {imported}}}, ", quote(when))
+        });
         format!(
-            "{{\"versao\": 1, \"jogo\": {{{}}}, \"favela\": {{{}}}, \"segundos\": {}, \"dias\": [{}], \"saves\": {}, \"avisadas\": [{}]}}\n",
+            "{{\"versao\": 1, \"jogo\": {{{}}}, \"favela\": {{{}}}, {platinum}\"segundos\": {}, \"dias\": [{}], \"saves\": {}, \"avisadas\": [{}]}}\n",
             game.join(", "),
             favela.join(", "),
             self.seconds,
@@ -424,6 +535,12 @@ impl State {
                 }
             }
         }
+        if let Some(p) = v.get("platina")
+            && let Some(when) = p.get("desbloqueadaEm").and_then(Value::as_str)
+        {
+            let imported = p.get("importada").and_then(Value::as_bool) == Some(true);
+            s.platinum = Some(Game { percent: 100, unlocked: Some(when.to_owned()), imported });
+        }
         s.seconds = v.get("segundos").and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as u64;
         if let Some(Value::Arr(days)) = v.get("dias") {
             s.days = days.iter().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -440,8 +557,9 @@ impl State {
         Some(s)
     }
 
-    /// The launcher's file: FAVELA's achievements, then the title's seen or
-    /// named, each with a title (its name, else "Conquista #N").
+    /// The launcher's file: FAVELA's achievements, the platinum once had, then
+    /// the title's seen or named, each with a title (its name, else
+    /// "Conquista #N").
     pub(crate) fn contract(&self, names: &Names, text: &dyn Fn(&str) -> String) -> String {
         let mut entries = Vec::new();
         for (id, stem, category) in FAVELA {
@@ -449,6 +567,11 @@ impl State {
             let about = text(&format!("achievement.{stem}.about"));
             let when = self.favela.get(id).map(String::as_str);
             entries.push(entry(id, Some(title.as_str()), Some(about.as_str()), Some(category), false, when, None, self.told.contains(id), false));
+        }
+        if let Some(p) = &self.platinum {
+            let (title, about) = (text("achievement.platinum.title"), text("achievement.platinum.about"));
+            let when = p.unlocked.as_deref();
+            entries.push(entry(PLATINUM, Some(title.as_str()), Some(about.as_str()), None, false, when, None, self.told.contains(PLATINUM), p.imported));
         }
         let mut ids: BTreeSet<&str> = self.game.keys().map(String::as_str).collect();
         ids.extend(names.0.keys().map(String::as_str));
@@ -747,7 +870,7 @@ pub(crate) fn start() {
             let made = now.saturating_sub(frames);
             frames = now;
             let playing = made > 0 && !crate::splash::up();
-            let upscaled = crate::dlss::on() || crate::dlssfg::running().is_some();
+            let upscaled = crate::dlss::on() || crate::dlssfg::running().is_some() || crate::xefg::shown_per_frame() > 1;
             send(Msg::Second(Second { playing, frames: made, rt_cores: crate::rt::tracing_on_cores(), upscaled }));
         }
     });
@@ -784,6 +907,8 @@ struct Worker {
     names: Names,
     /// The names file and the points' beside it, as last read.
     names_seen: (Mark, Mark),
+    /// The names file read as one (or there is none).
+    names_whole: bool,
     history_seen: Mark,
     example_seen: Mark,
     logged: HashSet<[u8; 32]>,
@@ -824,6 +949,7 @@ impl Worker {
             names_path,
             names: Names::default(),
             names_seen: (None, None),
+            names_whole: true,
             history_seen: None,
             logged: HashSet::new(),
             unlogged: 0,
@@ -843,6 +969,7 @@ impl Worker {
             file = worker.contract.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             names = worker.names_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             pictures = worker.pictures.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            platinum = worker.state.platinum.is_some(),
             unlocked = worker.state.favela.len() + worker.state.game.values().filter(|g| g.unlocked.is_some()).count(),
             "achievements: kept here ({FILE_VARIABLE}; {NAMES_VARIABLE}: names, optional)"
         );
@@ -864,6 +991,7 @@ impl Worker {
             read => Some(read.unwrap_or_default()),
         };
         let (Some(names), Some(points)) = (text(path), text(&points_path)) else { return };
+        self.names_whole = seen.0.is_none() || json::parse(&names).is_some();
         self.names = Names::parse(&names);
         self.names.with_points(&points);
         self.names_seen = seen;
@@ -884,10 +1012,24 @@ impl Worker {
         self.history_seen = seen;
         let mut new = 0;
         for known in unlocked_in(&text) {
-            let own = known.id == COMMUNITY_BUILD || known.id == REPORT;
+            let own = LAUNCHERS.contains(&known.id.as_str());
             new += usize::from(self.state.adopt(&known, !own));
         }
         new
+    }
+
+    /// Whether all that says how many there are and who has the platinum was
+    /// read: the names, the launcher's history and the engine's own file. One
+    /// that is there and could not be read now is not "nothing there".
+    fn all_read(&self) -> bool {
+        let as_seen = |path: &PathBuf, seen: Mark| match keep::mark(path) {
+            None => seen.is_none() && !path.try_exists().unwrap_or(true),
+            now => now == seen,
+        };
+        self.names_whole
+            && self.names_path.as_ref().is_none_or(|p| as_seen(p, self.names_seen.0))
+            && self.history_path.as_ref().is_none_or(|p| as_seen(p, self.history_seen))
+            && self.keeper.as_ref().is_none_or(Keeper::was_read)
     }
 
     /// Takes `msgs` in and writes what changed; the notices to show.
@@ -904,10 +1046,11 @@ impl Worker {
         // other every second.)
         let taken_in = self.keeper.as_mut().is_some_and(|k| k.refresh(&mut self.state));
         let mut unlocked: Vec<String> = Vec::new();
-        let waiting = |s: &State| [COMMUNITY_BUILD, REPORT].into_iter().filter(|id| s.favela.contains_key(*id) && !s.told.contains(*id)).collect::<Vec<_>>();
+        let waiting = |s: &State| LAUNCHERS.into_iter().filter(|id| s.has(id) && !s.told.contains(*id)).collect::<Vec<_>>();
         let before = waiting(&self.state);
         self.dirty |= self.read_history() > 0;
         unlocked.extend(waiting(&self.state).into_iter().filter(|id| !before.contains(id)).map(str::to_owned));
+        let mut last: Option<&str> = None;
         let mut examples: Vec<String> = Vec::new();
         // (A round comes every second at least: the clock's.)
         let mut notices: Vec<Notice> = Vec::new();
@@ -979,6 +1122,25 @@ impl Worker {
                 Msg::Example(ids) => examples.push(ids),
             }
         }
+        // The platinum, after what completed it: the last one's own notice (or
+        // the save's, once all it brings has come) goes first.
+        if self.state.platinum.is_none()
+            && self.coming.as_ref().is_none_or(|c| c.new.is_empty())
+            && let Some(platinum) = self.state.all_done(&self.names)
+            && self.all_read()
+        {
+            tracing::info!(at = platinum.unlocked, imported = platinum.imported, "achievements: every one of the title's is unlocked: FAVELA's platinum");
+            self.state.platinum = Some(platinum);
+            self.dirty = true;
+            last = Some(PLATINUM);
+        } else if let Some(ours) = self.state.platinum.as_ref().filter(|p| p.imported)
+            && let Some(real) = self.state.all_done(&Names::default()).filter(|p| !p.imported)
+            && real.unlocked.as_deref().and_then(seconds_of) < ours.unlocked.as_deref().and_then(seconds_of)
+        {
+            // The last one's own time, known by now (not a later achievement's).
+            self.state.platinum = Some(real);
+            self.dirty = true;
+        }
         if let Some(path) = &self.example_path {
             let seen = keep::mark(path);
             if seen != self.example_seen {
@@ -990,7 +1152,7 @@ impl Worker {
             tracing::info!(unlogged = self.unlogged, "achievements: more distinct contents than logged");
         }
         self.write(taken_in);
-        notices.extend(unlocked.iter().map(|id| self.notice(id, false)));
+        notices.extend(unlocked.iter().map(String::as_str).chain(last).map(|id| self.notice(id, false)));
         for ids in examples {
             let ids = ids.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).map(|id| id.trim_start_matches('\u{feff}')).filter(|id| !id.is_empty());
             notices.extend(ids.take(MOST_EXAMPLES).map(|id| {
@@ -1079,6 +1241,11 @@ impl Worker {
                 let title = name.and_then(|n| n.title.clone()).unwrap_or_else(|| format!("{} #{raw}", text_of("achievement.game.title")));
                 let hidden = example && name.is_none();
                 (title, name.and_then(|n| n.about.clone()).unwrap_or_default(), name.and_then(|n| n.points), if hidden { String::new() } else { raw.to_owned() })
+            }
+            None if id == PLATINUM => {
+                let from_save = !example && self.state.platinum.as_ref().is_some_and(|p| p.imported);
+                let about = if from_save { "achievement.platinum.about_from_save" } else { "achievement.platinum.about" };
+                (text_of("achievement.platinum.title"), text_of(about), None, id.to_owned())
             }
             None => match FAVELA.iter().find(|f| f.0 == id) {
                 Some((_, stem, _)) => (
@@ -1206,12 +1373,33 @@ mod tests {
             s.tick(second(31), "d", NOW);
         }
         // One slow second starts it again.
-        s.tick(second(29), "d", NOW);
+        s.tick(second(27), "d", NOW);
         let mut got = Vec::new();
         for _ in 0..600 {
             got.extend(s.tick(second(30), "d", NOW));
         }
         assert_eq!(got, vec![STEADY_30]);
+        // So does one with nothing shown (a stop of a whole second, a load).
+        let mut s = State::default();
+        (0..599).for_each(|_| drop(s.tick(second(30), "d", NOW)));
+        s.tick(Second { playing: false, ..second(0) }, "d", NOW);
+        assert_eq!((s.streak, s.last_frames.len()), (0, 0));
+    }
+
+    /// A game held at 30, counted a second at a time, gives 29 and 31, by
+    /// turns or two together (at 59.94 Hz, 29 once in half a minute): it never
+    /// unlocked. 29 every second is not 30, nor is 29 every other one.
+    #[test]
+    fn trinta_presos_com_a_contagem_que_oscila_desbloqueiam() {
+        let run = |frames: &[u64]| {
+            let mut s = State::default();
+            (0..700).flat_map(|n| s.tick(second(frames[n % frames.len()]), "d", NOW)).any(|id| id == STEADY_30)
+        };
+        let at_59_94: Vec<u64> = (0..33).map(|n| if n == 20 { 29 } else { 30 }).collect();
+        assert!(run(&[29, 31]) && run(&[31, 29, 29, 31]) && run(&at_59_94) && run(&[30]) && run(&[60]) && run(&[28, 32]));
+        assert!(!run(&[29]) && !run(&[30, 29]) && !run(&[27, 33]) && !run(&[28, 30]) && !run(&[30, 30, 30, 15]));
+        // Seconds well over do not pay for a slow one.
+        assert!(!run(&[90, 90, 90, 27]));
     }
 
     #[test]
@@ -1237,7 +1425,10 @@ mod tests {
         s.tick(second(60), "2026-12-09", NOW);
         s.note(Note::ManualSave, NOW);
         let back = State::from_engine(&s.to_engine()).unwrap();
-        assert_eq!(back, State { streak: 0, ..s });
+        assert_eq!(back, State { streak: 0, last_frames: VecDeque::new(), ..s.clone() });
+        assert!(!s.to_engine().contains("platina"));
+        s.platinum = Some(Game { percent: 100, unlocked: Some(NOW.into()), imported: true });
+        assert_eq!(State::from_engine(&s.to_engine()).unwrap().platinum, s.platinum);
         assert_eq!(State::from_engine("{\"versao\": 2}"), None);
         assert_eq!(State::from_engine("lixo"), None);
     }
@@ -1296,6 +1487,15 @@ mod tests {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_796_840_040), "2026-12-09T18:14:00Z");
+        // And back, in the forms the history has them.
+        for at in [0, 951_782_400, 951_868_799, 1_796_840_040, 4_102_444_800] {
+            assert_eq!(seconds_of(&rfc3339(at)), Some(at as i64));
+        }
+        assert_eq!(seconds_of("2026-12-09T15:14:00.1234567-03:00"), Some(1_796_840_040));
+        assert_eq!(seconds_of("2026-12-09T18:14:00+00:00"), Some(1_796_840_040));
+        for no in ["", "x", "2026-12-09", "2026-12-09T18:14:00", "2026-13-09T18:14:00Z", "ação ação ação ação"] {
+            assert_eq!(seconds_of(no), None, "{no}");
+        }
     }
 
     #[test]
@@ -1671,6 +1871,196 @@ mod tests {
         b.round(vec![Msg::Second(second(60))].into_iter());
         assert!(b.state.game["3"].unlocked.is_some() && b.written_contract.contains("jogo.3"));
         assert!(std::fs::read(dir.join(ENGINE_FILE)).unwrap() == wrote, "nothing of its own to write yet");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The history with `ids` of the title's unlocked, all but the last on
+    /// the day before; `more` as it is.
+    fn all_but(dir: &Path, ids: std::ops::RangeInclusive<u32>, more: &str) {
+        let items: Vec<String> = ids.map(|id| format!(r#"{{"id":"jogo.{id}","desbloqueadaEm":"2026-12-08T10:00:{:02}+00:00"}}"#, id % 60)).collect();
+        std::fs::write(dir.join(HISTORY_FILE), format!(r#"{{"versao":1,"conquistas":[{}{more}]}}"#, items.join(","))).unwrap();
+    }
+
+    fn ids(got: &[Notice]) -> Vec<&str> {
+        got.iter().map(|n| n.id.as_str()).collect()
+    }
+
+    /// The last of the title's: its notice, then the platinum's, once; in the
+    /// launcher's file with its time, and never again: the same report, the
+    /// next run, another save.
+    #[test]
+    fn a_platina_sai_uma_vez_depois_da_ultima() {
+        let dir = folder("platina");
+        all_but(&dir, 1..=53, "");
+        let mut w = worker(&dir);
+        assert!(w.round(std::iter::empty()).is_empty(), "one is missing");
+        assert!(w.round(vec![request("54", 99)].into_iter()).is_empty());
+        assert!(!std::fs::read_to_string(dir.join("estado-jogo.json")).unwrap().contains(PLATINUM), "nothing of it before");
+        let got = w.round(vec![request("54", 100)].into_iter());
+        assert_eq!(ids(&got), ["jogo.54", PLATINUM]);
+        assert_eq!((got[1].picture.as_str(), got[1].points, got[1].example), (PLATINUM, None, false));
+        assert_eq!(w.state.platinum.as_ref().unwrap().unlocked, w.state.game["54"].unlocked);
+        assert_eq!((said(&dir, PLATINUM, "avisada"), said(&dir, PLATINUM, "importada")), (Some(false), None));
+        w.round(vec![Msg::Told(PLATINUM.into())].into_iter());
+        assert_eq!(said(&dir, PLATINUM, "avisada"), Some(true));
+        assert!(w.round(vec![request("54", 100), request("1", 100)].into_iter()).is_empty());
+        drop(w);
+        let mut w = worker(&dir);
+        assert!(w.round(vec![request("54", 100)].into_iter()).is_empty(), "the next run");
+        assert_eq!(kept(&dir).platinum, w.state.platinum);
+        assert!(!w.state.favela.contains_key(PLATINUM), "in no count of FAVELA's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Who had them all before this version: at the first opening, with the
+    /// time of the last one; the title's own number for it is not asked for.
+    #[test]
+    fn quem_ja_tinha_tudo_ganha_na_primeira_abertura() {
+        let dir = folder("platina-antiga");
+        std::fs::write(dir.join("nomes.json"), r#"{"1": {"titulo": "Um"}, "1000": {"titulo": "A do jogo"}}"#).unwrap();
+        all_but(&dir, 1..=54, "");
+        let mut w = worker(&dir);
+        assert_eq!(ids(&w.round(std::iter::empty())), [PLATINUM]);
+        let p = w.state.platinum.clone().unwrap();
+        assert_eq!((p.unlocked.as_deref(), p.imported), (Some("2026-12-08T10:00:54+00:00"), false));
+        assert!(w.round(std::iter::empty()).is_empty());
+        // The title's own, reported later, is told as any other, by itself.
+        assert_eq!(ids(&w.round(vec![request("1000", 100)].into_iter())), ["jogo.1000"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Never with a list that is not whole: all of a short catalogue, all of
+    /// those seen, or one more that the title or the catalogue has.
+    #[test]
+    fn lista_incompleta_nao_da_platina() {
+        let dir = folder("platina-incompleta");
+        let mut w = worker(&dir);
+        assert_eq!(ids(&w.round(vec![request("1", 100)].into_iter())), ["jogo.1"], "1 of 1 seen");
+        std::fs::write(dir.join("nomes.json"), r#"{"1": {"titulo": "Um"}, "2": {"titulo": "Dois"}}"#).unwrap();
+        assert_eq!(ids(&w.round(vec![request("2", 100)].into_iter())), ["jogo.2"], "2 of a catalogue cut at 2");
+        drop(w);
+        // 54 done, none of them the 9th: the title's own does not stand for it.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        all_but(&dir, 1..=8, &(10..=54).map(|id| format!(r#",{{"id":"jogo.{id}","desbloqueadaEm":"2026-12-08T10:00:00Z"}}"#)).collect::<String>());
+        let mut w = worker(&dir);
+        assert_eq!(ids(&w.round(vec![request("1000", 100)].into_iter())), ["jogo.1000"]);
+        assert!(w.state.platinum.is_none());
+        // The 9th done, but there is a 55th by now: seen going, then named.
+        assert_eq!(ids(&w.round(vec![request("55", 10), request("9", 100)].into_iter())), ["jogo.9"]);
+        std::fs::write(dir.join("nomes.json"), r#"{"56": {"titulo": "Nova"}}"#).unwrap();
+        assert_eq!(ids(&w.round(vec![request("55", 100)].into_iter())), ["jogo.55"]);
+        assert_eq!(ids(&w.round(vec![request("56", 100)].into_iter())), ["jogo.56", PLATINUM]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The names are there and do not read as such (cut in the middle): how
+    /// many there are is not known, so nothing is given until they do. Nor
+    /// while the history is not the one read: the launcher may have given it.
+    #[test]
+    fn com_um_arquivo_que_nao_abriu_a_platina_espera() {
+        let dir = folder("platina-espera");
+        std::fs::write(dir.join("nomes.json"), r#"{"55": {"titulo": "No"#).unwrap();
+        all_but(&dir, 1..=54, "");
+        let mut w = worker(&dir);
+        assert!(w.round(std::iter::empty()).is_empty() && w.state.platinum.is_none());
+        w.names_whole = true;
+        assert!(w.all_read());
+        w.history_seen = None;
+        assert!(!w.all_read());
+        std::fs::write(dir.join("nomes.json"), r#"{"54": {"titulo": "A última de todas"}, "x": {}}"#).unwrap();
+        assert_eq!(ids(&w.round(std::iter::empty())), [PLATINUM]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The save's had no time; the achievements' own come later, in the
+    /// history: the platinum takes the last one's, with no other notice.
+    #[test]
+    fn a_platina_importada_ganha_a_data_quando_ela_chega() {
+        let dir = folder("platina-data");
+        let mut w = worker(&dir);
+        let start = Instant::now();
+        loads(&mut w, start);
+        for id in 1..=54u64 {
+            w.round_at(vec![request(&id.to_string(), 100)].into_iter(), start + Duration::from_secs(id));
+        }
+        assert_eq!(w.round_at(std::iter::empty(), start + Duration::from_secs(80)).len(), 2);
+        assert!(w.state.platinum.as_ref().unwrap().imported);
+        all_but(&dir, 1..=54, "");
+        assert!(w.round_at(std::iter::empty(), start + Duration::from_secs(81)).is_empty());
+        let real = Some(Game { percent: 100, unlocked: Some("2026-12-08T10:00:54+00:00".into()), imported: false });
+        assert_eq!((&w.state.platinum, &kept(&dir).platinum), (&real, &real));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The title's list grows after it was had: it stays, and there is no
+    /// second one when the new are done.
+    #[test]
+    fn conquistas_novas_nao_tiram_a_platina() {
+        let dir = folder("platina-novas");
+        all_but(&dir, 1..=54, "");
+        let mut w = worker(&dir);
+        assert_eq!(ids(&w.round(std::iter::empty())), [PLATINUM]);
+        let had = w.state.platinum.clone();
+        std::fs::write(dir.join("nomes.json"), r#"{"55": {"titulo": "Nova"}}"#).unwrap();
+        assert!(w.round(vec![request("55", 40)].into_iter()).is_empty());
+        assert_eq!((&w.state.platinum, said(&dir, PLATINUM, "avisada")), (&had, Some(false)));
+        assert_eq!(ids(&w.round(vec![request("55", 100)].into_iter())), ["jogo.55"]);
+        assert_eq!(w.state.platinum, had);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save with all of them, from another engine: the save's notice, then
+    /// the platinum's, marked as come with it. Its real time, found later in
+    /// the history, takes that one's place, with no other notice.
+    #[test]
+    fn a_platina_de_um_save_importado_e_marcada() {
+        let dir = folder("platina-importada");
+        let mut w = worker(&dir);
+        let start = Instant::now();
+        loads(&mut w, start);
+        for id in 1..=54u64 {
+            assert!(w.round_at(vec![request(&id.to_string(), 100)].into_iter(), start + Duration::from_secs(id)).is_empty(), "not before the save's notice");
+        }
+        let got = w.round_at(std::iter::empty(), start + Duration::from_secs(80));
+        assert!(got.len() == 2 && from_save(&got[0].id) && got[1].id == PLATINUM, "{got:?}");
+        assert_ne!(got[1].about, w.notice(PLATINUM, true).about, "it says where it came from");
+        assert!(w.state.platinum.as_ref().unwrap().imported);
+        assert_eq!(said(&dir, PLATINUM, "importada"), Some(true));
+        std::fs::write(dir.join(HISTORY_FILE), format!(r#"{{"versao":1,"conquistas":[{{"id":"{PLATINUM}","desbloqueadaEm":"2026-12-01T00:00:00Z"}}]}}"#)).unwrap();
+        assert!(w.round_at(std::iter::empty(), start + Duration::from_secs(81)).is_empty());
+        assert_eq!(kept(&dir).platinum, Some(Game { percent: 100, unlocked: Some("2026-12-01T00:00:00Z".into()), imported: false }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The launcher (or a cloud copy on a new PC) had it: known, quiet here
+    /// and not marked as shown; without the rest of the list too.
+    #[test]
+    fn a_platina_do_lancador_nao_sai_de_novo_no_jogo() {
+        let dir = folder("platina-do-lancador");
+        all_but(&dir, 1..=54, &format!(r#",{{"id":"{PLATINUM}","desbloqueadaEm":"2026-12-08T10:00:54+00:00"}}"#));
+        let mut w = worker(&dir);
+        assert!(w.round(vec![request("54", 100)].into_iter()).is_empty());
+        assert_eq!(said(&dir, PLATINUM, "avisada"), Some(false), "the launcher may still have it waiting");
+        // Two games at once: one platinum, the first's.
+        let mut other = State { platinum: Some(Game { percent: 100, unlocked: Some(LATER.into()), imported: true }), ..State::default() };
+        other.take_in(&w.state);
+        assert_eq!(other.platinum, w.state.platinum);
+        w.state.take_in(&State::default());
+        assert!(w.state.platinum.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Operator's proof: the platinum's notice as an example, nothing
+    /// unlocked nor written.
+    #[test]
+    fn o_exemplo_da_platina_nao_desbloqueia() {
+        let dir = folder("platina-exemplo");
+        let mut w = worker(&dir);
+        let got = w.round(vec![Msg::Example(PLATINUM.into())].into_iter());
+        assert!(ids(&got) == [PLATINUM] && got[0].example && got[0].picture == PLATINUM);
+        w.round(vec![Msg::Second(second(60))].into_iter());
+        assert!(w.state.platinum.is_none() && !std::fs::read_to_string(dir.join(ENGINE_FILE)).unwrap().contains("platina"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

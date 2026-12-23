@@ -2,7 +2,8 @@
 
 State on 2026-12-20: the code of the finished frame's evaluation is in
 every build and idle in every run; the `dlss5` setting turns it on once
-`PICTURE_PROVEN` is `true`, and it is `false`. No DLL of DLSS 5 goes in a
+`PICTURE_PROVEN` is `true` (or, called experimental, `OFFERED_AS_EXPERIMENT`:
+2026-12-22), and both are `false`. No DLL of DLSS 5 goes in a
 package, and nothing of NGX's checks is worked around. "The product path"
 below is what stands; the sections before it are how it got there.
 
@@ -221,7 +222,8 @@ name, a signature, another's identity) is dropped.
 | The setting `dlss5` | `nr.rs` | asks for the finished frame's evaluation (stage 3), never the upscaler's output's (2) |
 | The hold | `nr::PICTURE_PROVEN` | `false`: `on` is answered with why not |
 | Stages 1 and 2, the proof's pairs, every `LARP_DLSS5*` variable | cargo feature `dlss5-experimento` | not compiled, or not read, in a product build |
-| `VERSAO.txt` | `tools/dlss5-pacote.py` | `dlss5=1`; `dlss5_imagem=1` only with `PICTURE_PROVEN = true` |
+| Offered before the proof | `nr::OFFERED_AS_EXPERIMENT` | `false`; the owner's word of 2026-12-22: once NVIDIA takes it in the game, off by default and called experimental in F10 and in the launcher. It says nothing of the picture |
+| `VERSAO.txt` | `tools/dlss5-pacote.py` | `dlss5=1`; `dlss5_imagem=1` only with `PICTURE_PROVEN = true`; `dlss5_experimental=1` only with the other and the picture not proven |
 
 **Where it is evaluated** (never with the interface):
 
@@ -243,10 +245,26 @@ the motion vectors are the upscaler's, at render size. The strengths are
 NVIDIA's own defaults in RTX Remix (tone 0.3, structure 0.7, skin 0.5,
 intensity 1.0): a candidate, to be confirmed by the arms.
 
+**The colour (2026-12-22).** The pairs of 2026-12-20 (every strength at 1.0)
+have two thirds of the change in one colour curve of the whole frame: the
+shadows lifted, the highlights pressed, everything darker (-14/-11/-10 % in
+light): the tone strength, not detail. Two ways to take it off, both in the
+arms of plan 2: a smaller tone strength, and the ANCHOR
+(`LARP_DLSS5_ANCORA`, 0 to 1, off): the model's mean change at each of 64
+brightnesses, per channel, over the frame, smoothed over the frames, is taken
+off its answer; what it does to one place and not to another of the same
+brightness stays. (NVIDIA's own words for the first, news of 2026-11-05: the
+tone intensity is the broad light and colour, and at zero the rendered frame's
+colours are kept: the arm `C2-tom0`.) On three of those pairs, worked out outside the game
+(`tools/dlss5-prova/ancora.py`), at 1 it brings the light of the bands under
+203 nits to within 4 % (they were off by up to 101 %) and the frame's colour to
+within 4 %, and keeps 94, 56 and 30 % of the change inside 64-pixel blocks. Not
+yet run in game, nor chosen.
+
 **How the model is found.** `nvngx_dlssnr.dll` in the folder
 `LARP_DLSS_NR_PATH` names, else in the DLSS models' folders, else beside the
-program; taken only with NVIDIA's valid signature on every `nvngx*.dll` of
-that folder, and never version 310.8 (a leak). The folder is an ordinary
+program; taken only with NVIDIA's valid signature on every `nvngx*.dll` and
+`sl.*.dll` of that folder, and never version 310.8 (a leak). The folder is an ordinary
 entry of NGX's path list, and it must be in the list of whoever starts NGX
 first: with `frame_generation_backend = streamline` that is taken to be
 Streamline (`slInit`'s `pathsToPlugins`), our own init coming second and

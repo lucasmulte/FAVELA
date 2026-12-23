@@ -291,6 +291,12 @@ fn lane_room(k5: bool, behind: bool, used: usize, n: usize) -> bool {
     (k5 || !behind) && n <= SMALL_LIMIT && used <= limit - n
 }
 
+/// Whether the feed's plain path stages and sends the writes, none of the switches that lay them
+/// another way (what `crate::feedrepeats` follows).
+pub(crate) fn plain() -> bool {
+    !lanes() && !split() && !k5() && !ahead() && !coalesce_wide() && !crate::perf_flags::heap_direct()
+}
+
 /// `LARP_FEED_SPLIT=1` (off unless asked for, read once): a small
 /// announcement takes, under the feed's lock, only its place in the order
 /// (a sequence) and its room in the batch; its bytes are read from title
@@ -1118,6 +1124,19 @@ pub fn transient_pool(range: (usize, usize)) {
     TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
 }
 
+/// Whether title memory `[at, at + len)` lies in the fed heap and clear of
+/// its transient pool, which the title still fills up to a submission: frame
+/// memory, whose bytes the card's copy has as they were announced
+/// (`LARP_FED_CBV_CARD`).
+pub(crate) fn frame_memory(at: u64, len: u64) -> bool {
+    holds(at, len) && clear_of([0, 1].map(|i| TRANSIENT[i].load(Ordering::Relaxed)), at, len)
+}
+
+/// Whether `[at, at + len)` shares no byte with the range `[from, to)`.
+fn clear_of([from, to]: [u64; 2], at: u64, len: u64) -> bool {
+    at >= to || at.saturating_add(len) <= from
+}
+
 /// `LARP_HEAP_CHECK=1` (diagnostics builds): the check of what went up
 /// against title memory, at each flip and at each list's submission.
 #[cfg(feature = "diagnostics")]
@@ -1313,7 +1332,7 @@ impl Feed {
         if !k5() && (lanes || self.queued.is_empty()) && n <= SMALL_LIMIT && self.small_bytes.len() + n <= SMALL_BATCH_MAX {
             let ticket = if lanes { TICKETS.ticket() } else { 0 };
             let off = self.small_bytes.len();
-            if coalesce_wide() {
+            if coalesce_wide() || no_zero() {
                 take_append(from, &mut self.small_bytes, n);
             } else {
                 self.small_bytes.resize(off + n, 0);
@@ -1359,6 +1378,22 @@ impl Feed {
         if coalesce_wide() && !self.small_spans.is_empty() {
             prune_covered(&mut self.small_spans, (from - start) as u64, (to - start) as u64);
         }
+        // LARP_FEED_REPEATS: taken into memory of its own, kept for the comparison at the
+        // send, and from there into the upload memory.
+        if crate::feedrepeats::on() {
+            let mut bytes = vec![0u8; n];
+            take(from, bytes.as_mut_ptr(), n);
+            // SAFETY: `data` is mapped upload memory of `n` bytes, apart from `bytes`.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, n) };
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                model[from - start..to - start].copy_from_slice(&bytes);
+            }
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order });
+            QUEUED.store(true, Ordering::Release);
+            crate::feedrepeats::large((from - start) as u64, bytes);
+            return Ok(());
+        }
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -1384,6 +1419,74 @@ impl Feed {
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
+}
+
+/// `LARP_FEED_RETAKE` (off): the ranges of the fed heap that did not go up
+/// because no upload memory could be had are read from title memory again and
+/// go up at the next send, asked for even with nothing else queued. Before,
+/// they were dropped, and the card kept the older bytes until the title
+/// announced them again. From skuza-oss/vodka 259f05c (GPL-3.0). Read at the
+/// first range lost.
+fn retake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FEED_RETAKE");
+        tracing::info!(
+            target: "larp_gpu::host",
+            "the fed graphics heap: a range had no upload memory; such ranges {} (LARP_FEED_RETAKE)",
+            if on { "go up again at the next send" } else { "are dropped" }
+        );
+        on
+    })
+}
+
+/// Ranges that did not go up, as offsets from the heap's start and lengths,
+/// apart and in order ([`retake`]); and whether there are any (asked at every
+/// send, with no lock).
+static LOST: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static ANY_LOST: AtomicBool = AtomicBool::new(false);
+
+/// `ranges` (offset, length) did not go up: kept for the next send, which is
+/// asked for ([`queued`]).
+fn lost(ranges: impl Iterator<Item = (u64, u64)>) {
+    if !retake() {
+        return;
+    }
+    let mut held = LOST.lock().unwrap_or_else(|e| e.into_inner());
+    held.extend(ranges);
+    lost_joined(&mut held);
+    if !held.is_empty() {
+        ANY_LOST.store(true, Ordering::Release);
+    }
+}
+
+/// `ranges` in order, empty ones gone, those that overlap or touch joined
+/// (never those a gap apart: a gap may be the card's own).
+fn lost_joined(ranges: &mut Vec<(u64, u64)>) {
+    ranges.retain(|&(_, len)| len > 0);
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let touches = next.0 <= last.0 + last.1;
+        if touches {
+            last.1 = last.1.max(next.0 + next.1 - last.0);
+        }
+        touches
+    });
+}
+
+/// Ahead of a send: what was lost is announced again, its bytes as title
+/// memory has them now (the ones lost could be older than a copy that did go
+/// up since), what the card owns by now left out ([`written`]). What still
+/// finds no upload memory is lost again, for the send after this one.
+fn take_lost_again() {
+    if !ANY_LOST.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let ranges = std::mem::take(&mut *LOST.lock().unwrap_or_else(|e| e.into_inner()));
+    let start = RANGE[0].load(Ordering::Acquire);
+    for (at, len) in ranges {
+        written((start + at) as usize, len as usize, Event::Layer);
+    }
 }
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
@@ -1690,8 +1793,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
                 let n = b - a;
                 let full = feed.small_bytes.len() + n > SMALL_BATCH_MAX;
+                let staged = feed.small_spans.len();
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
+                        if crate::feedrepeats::on() {
+                            crate::feedrepeats::said(event as u8, feed.small_spans.len() > staged);
+                        }
                         if ls.is_some() {
                             if n > SMALL_LIMIT {
                                 LS[LS_LARGE].fetch_add(1, Ordering::Relaxed);
@@ -1734,8 +1841,14 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        // LARP_FEED_AHEAD: enough is staged for a round of the packer's ahead
+        // of the next send; asked for once the feed's lock is let go.
+        let round = ahead() && ahead_due(ahead_spans(), feed.small_spans.len(), feed.queued.len());
         drop(feed);
         ls_done(if slow { LS_SLOW } else { LS_SMALL }, ls);
+        if round {
+            AHEAD.ask();
+        }
         if direct {
             // SAFETY: a store fence behind this announcement's direct
             // writes, before any submission sent after it can run.
@@ -1758,6 +1871,8 @@ pub fn written(address: usize, len: usize, event: Event) {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
+                let (start, stop) = (RANGE[0].load(Ordering::Acquire), RANGE[1].load(Ordering::Acquire));
+                lost(std::iter::once(((a as u64).saturating_sub(start), (end as u64).min(stop).saturating_sub(a as u64))));
                 return;
             }
         }
@@ -2708,6 +2823,9 @@ pub(crate) fn line(frames: f64) {
     if let Some(lc) = &lanes_counts {
         lanes_line(frames, lc);
     }
+    if ahead() {
+        ahead_line(frames);
+    }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
@@ -2815,12 +2933,21 @@ fn lie(copies: &[CopyUp]) {
 
 /// Cuts a `Staging` piece of `len` bytes and marks it taken by submission `number`.
 fn cut_staging(len: u64, number: u64) -> Option<Piece> {
+    cut_staging_for(len, Some(number))
+}
+
+/// [`cut_staging`]; with no `number` (LARP_FEED_AHEAD, a round of the
+/// packer's) the piece waits in its arena, as an announcement's does, until
+/// the send that takes its copy marks it taken ([`take_for_send_ahead`]).
+fn cut_staging_for(len: u64, number: Option<u64>) -> Option<Piece> {
     let mut made: Option<Made> = None;
     loop {
         let (mut feed, ls) = feed_ls();
         match feed.staging.cut_from(len, &mut made) {
             Ok(piece) => {
-                feed.staging.taken(piece.arena, number);
+                if let Some(number) = number {
+                    feed.staging.taken(piece.arena, number);
+                }
                 drop(feed);
                 ls_done(LS_CUT, ls);
                 drop(made);
@@ -2866,7 +2993,9 @@ fn lie_line(frames: f64) {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    // (LARP_FEED_AHEAD: or packed by a round and not yet taken by a send.)
+    // (LARP_FEED_RETAKE: or lost for want of upload memory.)
+    QUEUED.load(Ordering::Acquire) || AHEAD.waiting() || ANY_LOST.load(Ordering::Acquire)
 }
 
 fn lie_queued(copies: &[Queued]) {
@@ -2933,6 +3062,24 @@ fn coalesce_wide() -> bool {
     })
 }
 
+/// `LARP_FEED_NO_ZERO=1` (off unless asked for, read once): a small write's
+/// bytes are staged without zeroing their room first, as `coalesce_wide`
+/// does ([`take_append`]), and nothing else changes: the same bytes end up in
+/// the same place.
+fn no_zero() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_FEED_NO_ZERO").unwrap_or(true);
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "the fed graphics heap: small writes are staged without zeroing their room first (LARP_FEED_NO_ZERO)"
+            );
+        }
+        on
+    })
+}
+
 /// The largest gap between two small writes' runs bridged ([`coalesce_wide`]).
 const WIDE_GAP: u64 = 4096;
 /// The most bytes one bridged run spans.
@@ -2946,6 +3093,9 @@ const WIDE_BRIDGED_MOST: u64 = 2 << 20;
 struct Bridge {
     start: usize,
     cards_own: Vec<(u64, u64)>,
+    /// The largest gap bridged: [`WIDE_GAP`], or what
+    /// `LARP_FEED_AHEAD_BRIDGE` says ([`ahead_bridge`]).
+    gap: u64,
 }
 
 impl Bridge {
@@ -2975,7 +3125,29 @@ impl Bridge {
             .filter(|&&(a, b)| a < heap.end && b > heap.start)
             .map(|&(a, b)| ((a.max(heap.start) - heap.start) as u64, (b.min(heap.end) - heap.start) as u64))
             .collect();
-        Some(Bridge { start: heap.start, cards_own })
+        Some(Bridge { start: heap.start, cards_own, gap: WIDE_GAP })
+    }
+
+    /// LARP_FEED_AHEAD_BRIDGE: for the feed as it is (under its lock), with
+    /// gaps of up to `gap` bytes bridged: `None` with no gap asked for,
+    /// before the card's own ranges are known or with the check on, as
+    /// [`Bridge::of`]. (No direct copy with LARP_FEED_AHEAD.)
+    fn ahead(feed: &Feed, gap: u64) -> Option<Bridge> {
+        if gap == 0 || feed.cards_own.is_empty() {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            return None;
+        }
+        let heap = feed.heap.as_ref()?;
+        let cards_own = feed
+            .cards_own
+            .iter()
+            .filter(|&&(a, b)| a < heap.end && b > heap.start)
+            .map(|&(a, b)| ((a.max(heap.start) - heap.start) as u64, (b.min(heap.end) - heap.start) as u64))
+            .collect();
+        Some(Bridge { start: heap.start, cards_own, gap })
     }
 
     /// Whether the gap `[from, to)` (offsets from the heap's start) may be
@@ -3011,7 +3183,7 @@ fn small_runs(spans: &mut [SmallSpan], bytes: &[u8], merged: &mut Vec<u8>, bridg
             let Some(bridge) = bridge else { break };
             let gap = at - run_end;
             let end = run_end.max(at + len);
-            if gap > WIDE_GAP
+            if gap > bridge.gap
                 || bridged + gap > WIDE_BRIDGED_MOST
                 || end - run_start > WIDE_RUN_MOST
                 || !bridge.may_bridge(run_end, at)
@@ -3224,6 +3396,22 @@ fn stage_runs(
     out: &mut Vec<Queued>,
     own_buffers: &mut Vec<(ID3D12Resource, usize)>,
 ) {
+    stage_runs_for(runs, bytes, merged, Some(number), out, own_buffers, &mut Vec::new());
+}
+
+/// [`stage_runs`]; with no `number` (LARP_FEED_AHEAD, a round of the
+/// packer's) the pieces are taken by no submission yet, and the arenas of
+/// those cut from one are appended to `waiting`, once a piece
+/// ([`cut_staging_for`]).
+fn stage_runs_for(
+    runs: &[SmallRun],
+    bytes: &[u8],
+    merged: &[u8],
+    number: Option<u64>,
+    out: &mut Vec<Queued>,
+    own_buffers: &mut Vec<(ID3D12Resource, usize)>,
+    waiting: &mut Vec<usize>,
+) {
     let mut idx = 0;
     while idx < runs.len() {
         let mut chunk_bytes = 0usize;
@@ -3239,7 +3427,12 @@ fn stage_runs(
                 break;
             }
         }
-        if let Some(piece) = cut_staging(chunk_bytes as u64, number) {
+        if let Some(piece) = cut_staging_for(chunk_bytes as u64, number) {
+            if number.is_none()
+                && let Some(arena) = piece.arena
+            {
+                waiting.push(arena);
+            }
             let mut cursor = 0usize;
             for &(at, from_merged, off, len) in &runs[idx..end] {
                 let src = if from_merged { &merged[off..off + len] } else { &bytes[off..off + len] };
@@ -3259,6 +3452,8 @@ fn stage_runs(
             if piece.arena.is_none() {
                 own_buffers.push((piece.buffer, chunk_bytes));
             }
+        } else {
+            lost(runs[idx..end].iter().map(|r| (r.0, r.3 as u64)));
         }
         idx = end;
     }
@@ -3304,23 +3499,736 @@ fn take_for_send_lanes(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<
     Some((out, buffer, own_buffers))
 }
 
+/// `LARP_FEED_AHEAD=1` (off unless asked for, read once): the work a send
+/// did on the fed heap's staged writes (sorting the small writes, joining
+/// those that touch, copying them into upload memory, a copy made for each
+/// run) is done ahead of it in rounds by a thread of ours, the packer
+/// (`crate::feedahead`); the send takes what the rounds packed and packs
+/// itself only what was staged since the last round.
+///
+/// A round takes everything the feed holds in one section of the feed's
+/// lock, exactly as a send does (the small writes, and the larger copies
+/// queued behind them), so the batches lie in the order their bytes were
+/// taken. A send hands the host every batch in that order, its own last:
+/// within a batch the small writes are joined with the later write's bytes
+/// where they overlap ([`small_runs`]) and the larger copies follow in the
+/// order queued, as a send without the switch lays them; between batches
+/// the host never lets an earlier copy land over a later one of the same
+/// bytes (`crate::host` `copy_runs`: it is left out if later copies cover
+/// it whole, else the later one begins a run behind the earlier). So the
+/// card buffer holds after a send the bytes it holds without the switch:
+/// every write announced before the send, the latest where they overlap.
+/// What changes is the thread that packs them, and that bytes written twice
+/// between two sends may go up twice.
+///
+/// A round is asked for when an announcement leaves [`ahead_spans`] small
+/// writes or more staged, or a larger copy queued (small writes behind one
+/// take the upload-memory path until the feed is taken), and at the start
+/// of every submission's preparing ([`submitting`]), so that the packing
+/// runs beside the preparing of the lists and not behind it.
+///
+/// A round's pieces of upload memory are taken by no submission when they
+/// are cut: they wait in their arenas, as an announcement's larger copy
+/// does, and the send that takes their copies marks them taken by its
+/// number ([`take_for_send_ahead`]), so no arena is cut from again before
+/// that submission has finished.
+///
+/// Not with `LARP_FEED_LANES`, `LARP_FEED_SPLIT`, `LARP_FEED_K5` (their
+/// sends lay the writes by ticket or sequence, which the rounds do not
+/// carry), `LARP_HEAP_COALESCE_WIDE` (its gaps are read from title memory
+/// at the send) or `LARP_HEAP_DIRECT`.
+pub(crate) fn ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_FEED_AHEAD");
+        let on = asked && !lanes() && !split() && !k5() && !coalesce_wide() && !crate::perf_flags::heap_direct();
+        let mut packer = false;
+        if on {
+            AHEAD.started();
+            let spawned = std::thread::Builder::new().name("larp-feed-packer".into()).spawn(|| {
+                while AHEAD.round_then(&mut pack_round, &mut record_round) {}
+            });
+            match spawned {
+                Ok(_) => packer = true,
+                Err(e) => {
+                    AHEAD.ended();
+                    tracing::warn!(target: "larp_gpu::host", error = %e, "the fed graphics heap: no thread for the packer; the sends pack everything themselves (LARP_FEED_AHEAD)");
+                }
+            }
+        }
+        if asked {
+            tracing::info!(
+                target: "larp_gpu::host",
+                on,
+                asked,
+                packer,
+                spans = ahead_spans(),
+                "the fed graphics heap: staged writes packed ahead of the sends by a thread of ours (LARP_FEED_AHEAD)"
+            );
+        }
+        on
+    })
+}
+
+/// The small writes staged that ask for a round ahead of the next send
+/// ([`ahead`]) unless `LARP_FEED_AHEAD_SPANS` says another number; 0 there:
+/// rounds are asked for only at the start of a submission's preparing.
+const AHEAD_SPANS: usize = 1024;
+
+/// `LARP_FEED_AHEAD_SPANS` (read once), or [`AHEAD_SPANS`].
+fn ahead_spans() -> usize {
+    static SPANS: OnceLock<usize> = OnceLock::new();
+    *SPANS.get_or_init(|| {
+        let said = std::env::var("LARP_FEED_AHEAD_SPANS").ok();
+        ahead_spans_of(said.as_deref())
+    })
+}
+
+/// [`ahead_spans`] of what the variable says: a number, else the default.
+fn ahead_spans_of(said: Option<&str>) -> usize {
+    said.and_then(|v| v.trim().parse().ok()).unwrap_or(AHEAD_SPANS)
+}
+
+/// Whether an announcement that leaves `spans` small writes staged and
+/// `larger` larger copies queued asks for a round, with `most` what
+/// [`ahead_spans`] says (0: never).
+fn ahead_due(most: usize, spans: usize, larger: usize) -> bool {
+    most != 0 && (spans >= most || larger != 0)
+}
+
+/// A batch packed (LARP_FEED_AHEAD): what the feed held at one moment, as
+/// copies in the order to lay them.
+struct Packed {
+    out: Vec<Queued>,
+    /// Upload buffers of their own among the small writes' pieces, and their bytes.
+    own_buffers: Vec<(ID3D12Resource, usize)>,
+    /// The arenas of the pieces no submission has taken yet, once a piece
+    /// (a round's; empty for a send's own batch).
+    waiting: Vec<usize>,
+    /// The card buffer.
+    buffer: ID3D12Resource,
+    /// LARP_FEED_AHEAD_RECORD: where the packer leaves the lists it records
+    /// for `out`, for the send that takes the batch (none for a send's own
+    /// batch, or with the switch off).
+    recording: Option<Arc<Recording<crate::host::RecordedCopies>>>,
+}
+
+/// The packer's rounds and the sends (LARP_FEED_AHEAD). What a send is done
+/// with (its copies, each a reference to its upload buffer) is dropped on
+/// the packer's thread.
+static AHEAD: crate::feedahead::Ahead<Packed, Vec<Queued>> = crate::feedahead::Ahead::new();
+
+/// Since the last frame line: copies the rounds packed and their bytes,
+/// copies the sends packed themselves and their bytes.
+static AHEAD_PACKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// LARP_FEED_AHEAD: at the start of a submission's preparing, under the
+/// submission lock: what is staged now is packed by a round while the
+/// submission prepares its lists; its send takes the batch
+/// ([`take_for_send_ahead`]).
+pub(crate) fn submitting() {
+    if ahead() && QUEUED.load(Ordering::Acquire) {
+        AHEAD.ask();
+    }
+}
+
+/// LARP_FEED_AHEAD: a send's copies, once the host has recorded them: their
+/// references to the upload buffers are let go on the packer's thread (the
+/// buffers are kept by their arenas, and those of their own by what the
+/// send retired).
+pub(crate) fn spent(copies: Vec<Queued>) {
+    AHEAD.spent(copies);
+}
+
+/// The cleared staging of a batch, kept for the next ([`SPARE_SMALL`]).
+fn spare_small(mut bytes: Vec<u8>, mut spans: Vec<SmallSpan>) {
+    bytes.clear();
+    spans.clear();
+    let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
+    if s.0.capacity() < bytes.capacity() {
+        s.0 = bytes;
+    }
+    if s.1.capacity() < spans.capacity() {
+        s.1 = spans;
+    }
+}
+
+/// LARP_FEED_AHEAD: everything the feed holds now, taken in one section of
+/// its lock and packed as a send without the switch packs it
+/// ([`take_for_send`]): the small writes as runs in upload memory, then the
+/// larger copies in the order queued. `number`: the submission whose send
+/// this is, which takes the pieces; none for a round of the packer's, whose
+/// pieces wait ([`Packed::waiting`]). `None`: the feed held nothing.
+fn pack_staged(number: Option<u64>) -> Option<Packed> {
+    let (spare_bytes, spare_spans) = {
+        let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
+    };
+    let gap = ahead_bridge();
+    let (small_bytes, mut small_spans, queued, buffer, bridge) = {
+        let (mut feed, ls) = feed_ls();
+        QUEUED.store(false, Ordering::Release);
+        let small_bytes = std::mem::replace(&mut feed.small_bytes, spare_bytes);
+        let small_spans = std::mem::replace(&mut feed.small_spans, spare_spans);
+        let queued = std::mem::take(&mut feed.queued);
+        let buffer = feed.heap.as_ref().map(|heap| heap.shadow.buffer.clone());
+        // LARP_FEED_AHEAD_BRIDGE: the card's own ranges as they are now.
+        let bridge = if small_spans.len() > 1 { Bridge::ahead(&feed, gap) } else { None };
+        // A send's own: taken by it now. A round's with no card buffer
+        // (nothing is queued before it is made): never sent, taken by none.
+        if number.is_some() || buffer.is_none() {
+            for q in &queued {
+                feed.staging.taken(q.arena, number.unwrap_or(0));
+            }
+        }
+        drop(feed);
+        ls_done(LS_SEND, ls);
+        (small_bytes, small_spans, queued, buffer, bridge)
+    };
+    let Some(buffer) = buffer else {
+        spare_small(small_bytes, small_spans);
+        return None;
+    };
+    if small_spans.is_empty() && queued.is_empty() {
+        spare_small(small_bytes, small_spans);
+        return None;
+    }
+    let mut out: Vec<Queued> = Vec::with_capacity(small_spans.len() + queued.len());
+    let mut own_buffers: Vec<(ID3D12Resource, usize)> = Vec::new();
+    let mut waiting: Vec<usize> = Vec::new();
+    if !small_spans.is_empty() {
+        let mut merged: Vec<u8> = Vec::new();
+        let staged = small_spans.len();
+        let runs = small_runs(&mut small_spans, &small_bytes, &mut merged, bridge.as_ref());
+        if bridge.is_some() {
+            AHEAD_BRIDGED[0].fetch_add(staged as u64, Ordering::Relaxed);
+            AHEAD_BRIDGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        }
+        stage_runs_for(&runs, &small_bytes, &merged, number, &mut out, &mut own_buffers, &mut waiting);
+    }
+    spare_small(small_bytes, small_spans);
+    if number.is_none() {
+        waiting.extend(queued.iter().filter_map(|q| q.arena));
+    }
+    out.extend(queued);
+    if out.is_empty() {
+        return None;
+    }
+    let at = if number.is_none() { 0 } else { 2 };
+    AHEAD_PACKED[at].fetch_add(out.len() as u64, Ordering::Relaxed);
+    AHEAD_PACKED[at + 1].fetch_add(out.iter().map(|q| q.len).sum(), Ordering::Relaxed);
+    Some(Packed { out, own_buffers, waiting, buffer, recording: None })
+}
+
+/// `LARP_FEED_AHEAD_RECORD=1` (off unless asked for, read once; only with
+/// [`ahead`]): the packer also records each round's copies on copy lists
+/// of its own (`Host::copy_record`), and the send only runs those lists on
+/// the copy queue (`Host::copy_execute_recorded`) where it recorded a
+/// `CopyBufferRegion` for each copy itself.
+///
+/// The recording follows the round ([`crate::feedahead::Ahead::round_then`]):
+/// the batch is with the others first, so no send waits for a list. A send
+/// asks each batch's [`Recording`] once: lists that are ready are its to
+/// run; a batch whose lists are not ready is left, and it and every batch
+/// behind it in this send go the way of today, the host recording their
+/// copies itself ([`take_ahead`]). The lists a send left are given back
+/// unused.
+///
+/// The order is the batches': the lists of the batches at the head of a
+/// send run first, in the order packed, each a call of its own on the copy
+/// queue; then the rest of the send's copies, the fed heap's among them, as
+/// before. Within a batch's lists the copies lie as the host lays a send's
+/// (`copy_runs`: its runs in order, a barrier or a list between two).
+pub(crate) fn ahead_record() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_FEED_AHEAD_RECORD");
+        let on = asked && ahead() && !AHEAD.gone();
+        if asked {
+            tracing::info!(
+                target: "larp_gpu::host",
+                on,
+                asked,
+                "the fed graphics heap: the packer's batches recorded on copy lists of its own, which the sends only run (LARP_FEED_AHEAD_RECORD)"
+            );
+        }
+        on
+    })
+}
+
+/// `LARP_FEED_AHEAD_BRIDGE=<bytes>` (0 unless asked for, read once; only
+/// with [`ahead`]): the small writes of a batch a gap of at most that many
+/// bytes apart, outside the card's own ranges, go up as one copy, the
+/// gap's bytes read from title memory when the batch is packed
+/// ([`Bridge::ahead`], [`small_runs`]): what `LARP_HEAP_COALESCE_WIDE` does
+/// at the send with a gap of [`WIDE_GAP`], here with the gap asked for (at
+/// most [`WIDE_GAP`]). The gap bytes are bytes the title did not announce:
+/// they go up as they are in title memory at that moment, which is why
+/// this is its own switch and off. After skuza-oss/vodka (GPL-3.0),
+/// 7fc1ea06, whose joiner bridges gaps of up to 2048 bytes this way; the
+/// code is ours (the bridge of larpcity/larp#6315 already here).
+fn ahead_bridge() -> u64 {
+    static GAP: OnceLock<u64> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let said = std::env::var("LARP_FEED_AHEAD_BRIDGE").ok();
+        let asked = ahead_bridge_of(said.as_deref());
+        let gap = if ahead() { asked } else { 0 };
+        if asked != 0 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                gap,
+                asked,
+                "the fed graphics heap: a batch's small writes a gap apart go up as one copy, the gap read from title memory (LARP_FEED_AHEAD_BRIDGE)"
+            );
+        }
+        gap
+    })
+}
+
+/// [`ahead_bridge`] of what the variable says: a number of bytes, at most
+/// [`WIDE_GAP`]; else 0.
+fn ahead_bridge_of(said: Option<&str>) -> u64 {
+    said.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(WIDE_GAP)
+}
+
+/// Since the last frame line (LARP_FEED_AHEAD_BRIDGE): small writes staged
+/// in the batches bridged, and the copies they made.
+static AHEAD_BRIDGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Since the last frame line (LARP_FEED_AHEAD_RECORD): batches the sends
+/// ran from the packer's lists and their copies; batches the sends found
+/// not recorded yet; batches recorded whose lists went unused (ready too
+/// late, or behind a batch that was not ready); batches no list could be
+/// recorded for.
+static AHEAD_RECORDED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const AR_RUN: usize = 0;
+const AR_RUN_COPIES: usize = 1;
+const AR_NOT_READY: usize = 2;
+const AR_UNUSED: usize = 3;
+const AR_FAILED: usize = 4;
+
+/// Where the packer leaves what it recorded for a batch, and where the
+/// send that takes the batch asks for it, once: neither waits for the
+/// other past this lock, held for a move.
+enum Rec<L> {
+    /// The packer has not finished.
+    Pending,
+    /// Recorded, and no send has asked.
+    Ready(L),
+    /// A send asked: it took what was ready, or went on without.
+    Left,
+}
+
+struct Recording<L>(Mutex<Rec<L>>);
+
+impl<L> Recording<L> {
+    fn new() -> Recording<L> {
+        Recording(Mutex::new(Rec::Pending))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Rec<L>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The send's, once a batch: what is recorded, if it is ready. Whatever
+    /// it finds, the recording is left: what the packer finishes later is
+    /// given back to it ([`Recording::ready`]).
+    fn take(&self) -> Option<L> {
+        match std::mem::replace(&mut *self.lock(), Rec::Left) {
+            Rec::Ready(lists) => Some(lists),
+            Rec::Pending | Rec::Left => None,
+        }
+    }
+
+    /// Whether a send has asked already (the packer need not record).
+    fn left(&self) -> bool {
+        matches!(*self.lock(), Rec::Left)
+    }
+
+    /// The packer's: `lists` are recorded. Given back if the send has asked
+    /// already: they are not run.
+    fn ready(&self, lists: L) -> Option<L> {
+        let mut state = self.lock();
+        if matches!(*state, Rec::Pending) {
+            *state = Rec::Ready(lists);
+            None
+        } else {
+            Some(lists)
+        }
+    }
+
+    /// The packer's: nothing could be recorded.
+    fn failed(&self) {
+        *self.lock() = Rec::Left;
+    }
+}
+
+/// What follows a round with LARP_FEED_AHEAD_RECORD: the batch's copies as
+/// a plan of the packer's own (the batch itself is with the sends by then),
+/// the card buffer, and where the lists go.
+struct RecordWork {
+    plan: crate::host::CopyPlan,
+    to: ID3D12Resource,
+    recording: Arc<Recording<crate::host::RecordedCopies>>,
+}
+
+/// The copies `out` as a plan: each upload buffer held once, and per copy
+/// its buffer's place there, its offset in it, where it goes and its bytes,
+/// in the order of `out`.
+fn copy_plan(out: &[Queued]) -> crate::host::CopyPlan {
+    use windows::core::Interface;
+    let mut froms: Vec<ID3D12Resource> = Vec::new();
+    let mut items: Vec<(u32, u64, u64, u64)> = Vec::with_capacity(out.len());
+    let mut last = usize::MAX;
+    for q in out {
+        let raw = q.buffer.as_raw();
+        if last == usize::MAX || froms[last].as_raw() != raw {
+            last = match froms.iter().position(|f| f.as_raw() == raw) {
+                Some(i) => i,
+                None => {
+                    froms.push(q.buffer.clone());
+                    froms.len() - 1
+                }
+            };
+        }
+        items.push((last as u32, q.offset, q.at, q.len));
+    }
+    crate::host::CopyPlan { froms, items }
+}
+
+/// The packer's round: what the feed holds, packed ([`pack_staged`]); with
+/// LARP_FEED_AHEAD_RECORD also the work that follows it ([`record_round`]).
+fn pack_round() -> Option<(Packed, Option<RecordWork>)> {
+    let mut packed = pack_staged(None)?;
+    if !ahead_record() {
+        return Some((packed, None));
+    }
+    let recording = Arc::new(Recording::new());
+    packed.recording = Some(recording.clone());
+    let work = RecordWork { plan: copy_plan(&packed.out), to: packed.buffer.clone(), recording };
+    Some((packed, Some(work)))
+}
+
+/// LARP_FEED_AHEAD_RECORD, behind a round, on the packer's thread with no
+/// send waiting: the batch's copies recorded on copy lists and left for the
+/// send that takes the batch. If that send has come already, nothing is
+/// recorded, or what was recorded meanwhile is given back unused.
+fn record_round(work: Option<RecordWork>) {
+    let Some(RecordWork { plan, to, recording }) = work else { return };
+    if recording.left() {
+        AHEAD_RECORDED[AR_NOT_READY].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        recording.failed();
+        return;
+    };
+    match host.copy_record(CopyClass::Heap, &to, &plan) {
+        Some(lists) => {
+            if let Some(unused) = recording.ready(lists) {
+                host.copy_unrecord(unused);
+                AHEAD_RECORDED[AR_UNUSED].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        None => {
+            recording.failed();
+            AHEAD_RECORDED[AR_FAILED].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What a send takes of the fed heap that the packer recorded
+/// (LARP_FEED_AHEAD_RECORD): the lists of the batches at the head of the
+/// send, in the order packed; their copies, in that order, for the host to
+/// keep until the submission has finished (and to record itself if it
+/// cannot run the lists); their upload buffers of their own; and the card
+/// buffer they all go into.
+pub(crate) struct RecordedSend {
+    pub(crate) to: ID3D12Resource,
+    pub(crate) lists: Vec<crate::host::RecordedCopies>,
+    pub(crate) copies: Vec<Queued>,
+    pub(crate) own_buffers: Vec<(ID3D12Resource, usize)>,
+}
+
+/// What [`take_for_send`] gives.
+type Taken = (Vec<Queued>, ID3D12Resource, Vec<(ID3D12Resource, usize)>);
+
+/// A send with LARP_FEED_AHEAD: the batches the packer's rounds packed, in
+/// the order packed, and behind them what was staged since, packed here
+/// ([`crate::feedahead::Ahead::collect`]); the rounds' pieces of upload
+/// memory are taken by submission `number` ([`ahead`]).
+///
+/// With `recorded` (LARP_FEED_AHEAD_RECORD, [`ahead_record`]) the batches
+/// at the head whose lists the packer has ready come apart, for the host to
+/// run their lists; from the first batch that is not ready on, every batch
+/// comes in the rest, whose copies the host records itself, and lists
+/// recorded for those are given back unused. So the lists run are always
+/// of the oldest batches, and what the host records itself is newer than
+/// all of them. Without `recorded` every batch comes in the rest.
+fn take_ahead(number: u64, recorded: bool) -> (Option<RecordedSend>, Option<Taken>) {
+    let batches = AHEAD.collect(|| pack_staged(Some(number)));
+    if batches.iter().any(|b| !b.waiting.is_empty()) {
+        let (mut feed, ls) = feed_ls();
+        for &arena in batches.iter().flat_map(|b| &b.waiting) {
+            feed.staging.taken(Some(arena), number);
+        }
+        drop(feed);
+        ls_done(LS_CUT, ls);
+    }
+    let mut head: Option<RecordedSend> = None;
+    let mut rest: Option<Taken> = None;
+    let mut unused: Vec<crate::host::RecordedCopies> = Vec::new();
+    let mut at_head = recorded;
+    // LARP_FEED_SCATTER_CENSUS: the batches' lengths, in the order laid.
+    let counting = census_settings().is_some();
+    let mut lens: Vec<usize> = Vec::new();
+    for batch in batches {
+        let Packed { mut out, mut own_buffers, buffer, recording, .. } = batch;
+        if counting {
+            lens.push(out.len());
+        }
+        // Asked once a batch, whatever becomes of it: the packer then
+        // knows its lists will not be run.
+        let asked = recording.is_some();
+        let lists = recording.and_then(|r| r.take());
+        match lists {
+            Some(lists) if at_head => {
+                AHEAD_RECORDED[AR_RUN].fetch_add(1, Ordering::Relaxed);
+                AHEAD_RECORDED[AR_RUN_COPIES].fetch_add(out.len() as u64, Ordering::Relaxed);
+                let head = head.get_or_insert_with(|| RecordedSend {
+                    to: buffer.clone(),
+                    lists: Vec::new(),
+                    copies: Vec::new(),
+                    own_buffers: Vec::new(),
+                });
+                head.lists.push(lists);
+                head.copies.append(&mut out);
+                head.own_buffers.append(&mut own_buffers);
+            }
+            lists => {
+                at_head = false;
+                match lists {
+                    Some(lists) => {
+                        AHEAD_RECORDED[AR_UNUSED].fetch_add(1, Ordering::Relaxed);
+                        unused.push(lists);
+                    }
+                    None if asked && recorded => {
+                        AHEAD_RECORDED[AR_NOT_READY].fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {}
+                }
+                match &mut rest {
+                    Some((all, _, own)) => {
+                        all.append(&mut out);
+                        own.append(&mut own_buffers);
+                    }
+                    None => rest = Some((out, buffer, own_buffers)),
+                }
+            }
+        }
+    }
+    if counting {
+        *CENSUS_BATCHES.lock().unwrap_or_else(|e| e.into_inner()) = lens;
+    }
+    if !unused.is_empty()
+        && let Some(host) = crate::host::host()
+    {
+        for lists in unused {
+            host.copy_unrecord(lists);
+        }
+    }
+    if crate::cardzones::times() {
+        if let Some(head) = &head {
+            lie_queued(&head.copies);
+        }
+        if let Some((out, _, _)) = &rest {
+            lie_queued(out);
+        }
+    }
+    (head, rest)
+}
+
+/// [`take_for_send`] with LARP_FEED_AHEAD ([`take_ahead`]); lists the
+/// packer recorded are not run by this send.
+fn take_for_send_ahead(number: u64) -> Option<Taken> {
+    take_ahead(number, false).1
+}
+
+/// [`take_for_send`] with LARP_FEED_AHEAD_RECORD ([`take_ahead`]): what the
+/// packer recorded, for the host to run, and the rest as [`take_for_send`]
+/// gives it.
+pub(crate) fn take_for_send_recorded(number: u64) -> (Option<RecordedSend>, Option<Taken>) {
+    take_ahead(number, true)
+}
+
+/// `LARP_FEED_SCATTER_CENSUS=<folder>` (measuring only, off unless set, read
+/// once): for the first `LARP_FEED_SCATTER_CENSUS_LIMIT` sends (12) of
+/// `LARP_FEED_SCATTER_CENSUS_MIN_COPIES` fed-heap copies or more (512), the
+/// whole sequence of the send's fed-heap copies is written to the folder in
+/// the order the host lays them, metadata alone: per copy its upload buffer
+/// as an ordinal (`arena0`, `arena1`, by first appearance in the send), its
+/// offset there, where it goes in the card buffer and its bytes. No bytes
+/// of the title's and no addresses. Beside it, the lengths of the batches
+/// the sequence is made of, in order (with LARP_FEED_AHEAD the packer's
+/// rounds and then the send's own; one batch without): a later batch is
+/// the later write. For `integ\codex-scatter-feed\scatter_plan.py --json
+/// <file> --native-only`, which counts the copies an exact resolution of
+/// the overlaps would leave. Writing the files takes time on the submitting
+/// thread: never in a run that measures time. (The census and its reader
+/// are Codex's, `CODEX-SCATTER-FEED-15MS-2026-12-22`; adapted here to the
+/// batches of LARP_FEED_AHEAD.)
+fn census_settings() -> Option<&'static (std::path::PathBuf, usize, usize)> {
+    static SETTINGS: OnceLock<Option<(std::path::PathBuf, usize, usize)>> = OnceLock::new();
+    SETTINGS
+        .get_or_init(|| {
+            let dir = std::path::PathBuf::from(std::env::var_os("LARP_FEED_SCATTER_CENSUS").filter(|v| !v.is_empty())?);
+            let read = |key: &str, default: usize| std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+            let (min_copies, limit) = (read("LARP_FEED_SCATTER_CENSUS_MIN_COPIES", 512), read("LARP_FEED_SCATTER_CENSUS_LIMIT", 12));
+            tracing::info!(
+                target: "larp_gpu::host",
+                folder = %dir.display(),
+                min_copies,
+                limit,
+                "the fed graphics heap: the copies of a few sends written as metadata, in order (LARP_FEED_SCATTER_CENSUS; measuring only, it takes time on the submitting thread)"
+            );
+            Some((dir, min_copies, limit))
+        })
+        .as_ref()
+}
+
+/// The lengths of the batches of the last send taken with LARP_FEED_AHEAD,
+/// in order, while the census is on ([`take_ahead`], [`census`]).
+static CENSUS_BATCHES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// How many sends the census has written.
+static CENSUS_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// The census's file of one send: `copies` as (upload buffer, offset there,
+/// offset in the card buffer, bytes), in order; the buffers named by first
+/// appearance.
+fn census_json(copies: &[(usize, u64, u64, u64)]) -> String {
+    use std::fmt::Write;
+    let mut arenas: Vec<usize> = Vec::new();
+    let mut out = String::with_capacity(64 * copies.len() + 4);
+    out.push_str("[\n");
+    for (i, &(buffer, src, dst, size)) in copies.iter().enumerate() {
+        let arena = match arenas.iter().position(|&a| a == buffer) {
+            Some(at) => at,
+            None => {
+                arenas.push(buffer);
+                arenas.len() - 1
+            }
+        };
+        let sep = if i == 0 { "" } else { "," };
+        let _ = writeln!(out, r#"{sep}{{"source":"arena{arena}","src":{src},"dst":{dst},"size":{size}}}"#);
+    }
+    out.push_str("]\n");
+    out
+}
+
+/// LARP_FEED_SCATTER_CENSUS: the fed heap's copies of submission `number`'s
+/// send, `first` and then `rest`, as the host lays them ([`census_settings`]).
+pub(crate) fn census(number: u64, first: &[Queued], rest: &[Queued]) {
+    use windows::core::Interface;
+    let Some((dir, min_copies, limit)) = census_settings() else { return };
+    let total = first.len() + rest.len();
+    let mut batches = std::mem::take(&mut *CENSUS_BATCHES.lock().unwrap_or_else(|e| e.into_inner()));
+    if total == 0 || total < *min_copies {
+        return;
+    }
+    let limit = *limit as u64;
+    let Ok(sample) = CENSUS_SAMPLES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)) else {
+        return;
+    };
+    // Without LARP_FEED_AHEAD the send is one batch.
+    if batches.iter().sum::<usize>() != total {
+        batches = vec![total];
+    }
+    let copies: Vec<(usize, u64, u64, u64)> =
+        first.iter().chain(rest).map(|q| (q.buffer.as_raw() as usize, q.offset, q.at, q.len)).collect();
+    let written = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(format!("send-{number}-{sample:04}.json")), census_json(&copies))?;
+        let lens: Vec<String> = batches.iter().map(|n| n.to_string()).collect();
+        std::fs::write(dir.join(format!("send-{number}-{sample:04}.batches.json")), format!("[{}]\n", lens.join(",")))
+    })();
+    if let Err(error) = written {
+        tracing::warn!(target: "larp_gpu::host", %error, "the fed graphics heap's census could not be written (LARP_FEED_SCATTER_CENSUS)");
+    }
+}
+
+/// LARP_FEED_AHEAD: the packer's line, with each frame line.
+fn ahead_line(frames: f64) {
+    use crate::feedahead::{EMPTY, ROUNDS, TAKEN_BACK, WAITS, WAIT_NS};
+    let c = AHEAD.counts();
+    let p = AHEAD_PACKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let n = |v: u64| v as f64 / frames;
+    tracing::info!(
+        target: "larp_gpu::host",
+        "the fed heap's packer per frame (LARP_FEED_AHEAD): {:.1} rounds packed {:.0} copies ahead of their sends ({:.1} KB), \
+         {:.1} rounds found nothing; the sends packed {:.0} copies themselves ({:.1} KB); a send waited {:.2} times for a \
+         round under way ({:.1} microseconds) and took {:.2} rounds back before they began (no packer: {})",
+        n(c[ROUNDS]),
+        n(p[0]),
+        p[1] as f64 / 1e3 / frames,
+        n(c[EMPTY]),
+        n(p[2]),
+        p[3] as f64 / 1e3 / frames,
+        n(c[WAITS]),
+        c[WAIT_NS] as f64 / 1e3 / frames,
+        n(c[TAKEN_BACK]),
+        AHEAD.gone(),
+    );
+    if ahead_record() {
+        let r = AHEAD_RECORDED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            target: "larp_gpu::host",
+            "the fed heap's recorded batches per frame (LARP_FEED_AHEAD_RECORD): the sends ran {:.1} batches from the              packer's lists ({:.0} copies they did not record); {:.1} batches were not recorded when their send came and              went the old way, {:.1} were recorded and not run, {:.1} could not be recorded",
+            n(r[AR_RUN]),
+            n(r[AR_RUN_COPIES]),
+            n(r[AR_NOT_READY]),
+            n(r[AR_UNUSED]),
+            n(r[AR_FAILED]),
+        );
+    }
+    let b = AHEAD_BRIDGED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if b[0] != 0 {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "the fed heap's bridged batches per frame (LARP_FEED_AHEAD_BRIDGE, {} bytes): {:.0} small writes went up as {:.0} copies",
+            ahead_bridge(),
+            n(b[0]),
+            n(b[1]),
+        );
+    }
+}
+
 /// Drains queued fed-heap copies (both coalesced small writes and large queued
 /// staging copies) for submission `number` so `Host::submit` can batch them
 /// with disjoint `pieces_send` / `small_send` copies in one zero-clone send.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<(ID3D12Resource, usize)>)> {
+    take_lost_again();
     if lanes() {
         return take_for_send_lanes(number);
+    }
+    if ahead() {
+        return take_for_send_ahead(number);
     }
     let (spare_bytes, spare_spans) = {
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
     };
+    // LARP_FEED_REPEATS: what the feed was told of these writes.
+    let mut told = None;
     let (mut small_bytes, mut small_spans, queued, buffer, bridge, lanes) = {
         let (mut feed, ls) = feed_ls();
         QUEUED.store(false, Ordering::Release);
         let small_bytes = std::mem::replace(&mut feed.small_bytes, spare_bytes);
         let small_spans = std::mem::replace(&mut feed.small_spans, spare_spans);
         let queued = std::mem::take(&mut feed.queued);
+        if crate::feedrepeats::on() {
+            told = crate::feedrepeats::taken();
+        }
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
@@ -3364,6 +4272,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
     } else if !small_spans.is_empty() {
         let mut merged_bytes: Vec<u8> = Vec::new();
         let runs = small_runs(&mut small_spans, &small_bytes, &mut merged_bytes, bridge.as_ref());
+        if let Some(told) = told.take() {
+            crate::feedrepeats::sent(told, &small_spans, &small_bytes, &runs, &merged_bytes);
+        }
 
         let mut idx = 0;
         while idx < runs.len() {
@@ -3400,11 +4311,16 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
                 if piece.arena.is_none() {
                     own_buffers.push((piece.buffer, chunk_bytes));
                 }
+            } else {
+                lost(runs[idx..end].iter().map(|r| (r.0, r.3 as u64)));
             }
             idx = end;
         }
     }
 
+    if let Some(told) = told {
+        crate::feedrepeats::sent(told, &[], &[], &[], &[]);
+    }
     small_bytes.clear();
     small_spans.clear();
     {
@@ -3432,8 +4348,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
 /// to the copy queue (`Host::copy_send`) for large uploads, in the order
 /// queued, the staging pieces taken by `number`.
 pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Vec<CopyUp>>) {
-    // Both ordered modes use the same submission path.
-    if lanes() || k5() {
+    // Both ordered modes use the same submission path, and so do the
+    // batches of LARP_FEED_AHEAD.
+    if lanes() || k5() || ahead() || crate::feedrepeats::on() {
         let Some((out, buffer, own_buffers)) = take_for_send(number) else { return };
         let copies: Vec<CopyUp> = out
             .iter()
@@ -3457,6 +4374,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
         }
         return;
     }
+    take_lost_again();
     let (spare_bytes, spare_spans) = {
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
@@ -3549,6 +4467,8 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
                 if piece.arena.is_none() {
                     own_buffers.push(piece.buffer);
                 }
+            } else {
+                lost(runs[idx..end].iter().map(|r| (r.0, r.3 as u64)));
             }
             idx = end;
         }
@@ -3678,7 +4598,7 @@ mod wide_tests {
         // [0x100,0x110) and [0x200,0x210) a 0xF0 gap apart: bridged. [0x900,0x910)
         // a gap of less than 4 KiB on, but past the card's own [0x400, 0x500): not bridged.
         let mut spans: Vec<SmallSpan> = vec![(0x100, 0, 16, 0), (0x200, 16, 16, 1), (0x900, 32, 16, 2)];
-        let bridge = Bridge { start, cards_own: vec![(0x400, 0x500)] };
+        let bridge = Bridge { start, cards_own: vec![(0x400, 0x500)], gap: super::WIDE_GAP };
         let mut merged = Vec::new();
         let runs = small_runs(&mut spans, &bytes, &mut merged, Some(&bridge));
         assert_eq!(runs.len(), 2);
@@ -3696,7 +4616,7 @@ mod wide_tests {
         let title = vec![7u8; 0x3000];
         let bytes = vec![1u8; 32];
         let mut spans: Vec<SmallSpan> = vec![(0, 0, 16, 0), (16 + 4097, 16, 16, 1)];
-        let bridge = Bridge { start: title.as_ptr() as usize, cards_own: vec![(0x2F00, 0x3000)] };
+        let bridge = Bridge { start: title.as_ptr() as usize, cards_own: vec![(0x2F00, 0x3000)], gap: super::WIDE_GAP };
         let mut merged = Vec::new();
         assert_eq!(small_runs(&mut spans, &bytes, &mut merged, Some(&bridge)).len(), 2);
         let mut spans: Vec<SmallSpan> = vec![(0, 0, 16, 0), (16 + 4096, 16, 16, 1)];
@@ -3716,7 +4636,7 @@ mod wide_tests {
         assert_eq!(full_cover_latest(0, 128, &group), None);
         // and the merged result matches the plain replay
         let title = vec![0u8; 256];
-        let bridge = Bridge { start: title.as_ptr() as usize, cards_own: vec![(200, 256)] };
+        let bridge = Bridge { start: title.as_ptr() as usize, cards_own: vec![(200, 256)], gap: super::WIDE_GAP };
         let mut spans: Vec<SmallSpan> = vec![(10, 0, 10, 0), (0, 10, 128, 1)];
         let mut plain_spans = spans.clone();
         let (mut m1, mut m2) = (Vec::new(), Vec::new());
@@ -3724,6 +4644,204 @@ mod wide_tests {
         let plain = small_runs(&mut plain_spans, &bytes, &mut m2, None);
         assert_eq!(lay(&wide, &bytes, &m1, 128), lay(&plain, &bytes, &m2, 128));
         assert!(!wide[0].1, "the covering write is copied from the staged bytes");
+    }
+
+    /// LARP_FEED_AHEAD: the same small writes taken in several batches (the
+    /// packer's rounds, then the send's own), each batch's runs laid in the
+    /// order of the batches, leave the bytes one batch of them all leaves,
+    /// which are the writes replayed in the order announced.
+    #[test]
+    fn batches_laid_in_order_leave_the_bytes_one_batch_leaves() {
+        const HEAP: usize = 4096;
+        let mut seed: u64 = 0x5EED_FEED_0A4E_AD01;
+        let mut next = move |most: u64| -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % most
+        };
+        // One batch as the feed stages it: the sequence is the place in the batch.
+        let batch = |writes: &[(usize, Vec<u8>)]| -> (Vec<u8>, Vec<SmallSpan>) {
+            let (mut bytes, mut spans) = (Vec::new(), Vec::new());
+            for (seq, (at, data)) in writes.iter().enumerate() {
+                spans.push((*at as u64, bytes.len(), data.len(), seq as u64));
+                bytes.extend_from_slice(data);
+            }
+            (bytes, spans)
+        };
+        let over = |heap: &mut [u8], writes: &[(usize, Vec<u8>)]| {
+            let (bytes, mut spans) = batch(writes);
+            let mut merged = Vec::new();
+            let runs = small_runs(&mut spans, &bytes, &mut merged, None);
+            // A batch's runs are apart: no order among them.
+            let mut order: Vec<&SmallRun> = runs.iter().collect();
+            order.sort_by_key(|r| std::cmp::Reverse(r.0));
+            for &&(at, from_merged, off, n) in &order {
+                let src = if from_merged { &merged[off..off + n] } else { &bytes[off..off + n] };
+                heap[at as usize..at as usize + n].copy_from_slice(src);
+            }
+            let mut ends: Vec<(u64, u64)> = runs.iter().map(|r| (r.0, r.0 + r.3 as u64)).collect();
+            ends.sort_unstable();
+            assert!(ends.windows(2).all(|w| w[0].1 < w[1].0), "a batch's runs neither overlap nor touch");
+        };
+        for round in 0..200 {
+            let count = 1 + next(120) as usize;
+            let writes: Vec<(usize, Vec<u8>)> = (0..count)
+                .map(|i| {
+                    let len = 1 + next(if round % 2 == 0 { 24 } else { 400 }) as usize;
+                    let at = next((HEAP - len) as u64 + 1) as usize;
+                    (at, (0..len).map(|k| (i * 31 + k * 7 + round) as u8).collect())
+                })
+                .collect();
+            let mut replayed = vec![0xEE; HEAP];
+            for (at, data) in &writes {
+                replayed[*at..*at + data.len()].copy_from_slice(data);
+            }
+            let mut one = vec![0xEE; HEAP];
+            over(&mut one, &writes);
+            assert_eq!(one, replayed, "round {round}: one batch");
+            // Cut where the rounds happened to take the feed, some of them empty.
+            let mut cuts: Vec<usize> = (0..next(6)).map(|_| next(count as u64 + 1) as usize).collect();
+            cuts.push(count);
+            cuts.sort_unstable();
+            let mut several = vec![0xEE; HEAP];
+            let mut from = 0;
+            for cut in cuts {
+                if from < cut {
+                    over(&mut several, &writes[from..cut]);
+                }
+                from = cut;
+            }
+            assert_eq!(several, replayed, "round {round}: several batches");
+        }
+    }
+
+    #[test]
+    fn a_round_is_due_at_the_spans_asked_for_or_behind_a_larger_copy() {
+        use super::{AHEAD_SPANS, ahead_due, ahead_spans_of};
+        assert!(!ahead_due(1024, 0, 0));
+        assert!(!ahead_due(1024, 1023, 0));
+        assert!(ahead_due(1024, 1024, 0));
+        assert!(ahead_due(1024, 1, 1));
+        // 0: only at the start of a submission's preparing.
+        assert!(!ahead_due(0, 1 << 20, 3));
+        assert_eq!(ahead_spans_of(None), AHEAD_SPANS);
+        assert_eq!(ahead_spans_of(Some(" 256 ")), 256);
+        assert_eq!(ahead_spans_of(Some("0")), 0);
+        assert_eq!(ahead_spans_of(Some("many")), AHEAD_SPANS);
+    }
+
+    /// LARP_FEED_AHEAD stays off beside the switches whose sends lay the
+    /// writes another way.
+    #[test]
+    fn the_packer_respects_the_other_feeds_switches() {
+        let expected = larp_core::switch::on("LARP_FEED_AHEAD")
+            && !super::lanes()
+            && !super::split()
+            && !super::k5()
+            && !super::coalesce_wide()
+            && !crate::perf_flags::heap_direct();
+        assert_eq!(super::ahead(), expected);
+    }
+
+    /// LARP_FEED_AHEAD_RECORD: a send that finds the lists ready takes
+    /// them; one that comes first goes on without, and the lists recorded
+    /// meanwhile come back to the packer, not run.
+    #[test]
+    fn a_send_takes_the_recorded_lists_only_if_they_are_ready_and_never_waits() {
+        use super::Recording;
+        // Ready first: the send has them, once.
+        let r: Recording<u32> = Recording::new();
+        assert!(!r.left());
+        assert_eq!(r.ready(7), None);
+        assert_eq!(r.take(), Some(7));
+        assert!(r.left());
+        assert_eq!(r.take(), None);
+        // The send first: it goes on without, and what the packer finishes is given back.
+        let r: Recording<u32> = Recording::new();
+        assert_eq!(r.take(), None);
+        assert!(r.left());
+        assert_eq!(r.ready(8), Some(8));
+        assert_eq!(r.take(), None);
+        // Nothing could be recorded: the send goes on without.
+        let r: Recording<u32> = Recording::new();
+        r.failed();
+        assert_eq!(r.take(), None);
+        assert_eq!(r.ready(9), Some(9));
+    }
+
+    /// LARP_FEED_AHEAD_RECORD: whichever of the packer and the send comes
+    /// first, the lists are run by the send or given back to the packer,
+    /// never both and never neither.
+    #[test]
+    fn recorded_lists_are_run_or_given_back_whoever_comes_first() {
+        use super::Recording;
+        for round in 0..2000u32 {
+            let r: Arc<Recording<u32>> = Arc::new(Recording::new());
+            let packer = {
+                let r = r.clone();
+                std::thread::spawn(move || {
+                    if round % 2 == 0 {
+                        std::thread::yield_now();
+                    }
+                    r.ready(round)
+                })
+            };
+            if round % 3 == 0 {
+                std::thread::yield_now();
+            }
+            let run = r.take();
+            let back = packer.join().unwrap();
+            assert!(run.is_some() != back.is_some(), "round {round}: run {run:?}, given back {back:?}");
+            assert_eq!(run.or(back), Some(round));
+        }
+    }
+
+    /// LARP_FEED_AHEAD_BRIDGE: the gap asked for is the gap bridged, the
+    /// bytes laid are the writes' own with title memory in the gaps, and a
+    /// wider gap or the card's own bytes are not bridged.
+    #[test]
+    fn the_bridge_asked_for_joins_gaps_up_to_its_bytes_and_no_wider() {
+        use super::{WIDE_GAP, ahead_bridge_of};
+        assert_eq!(ahead_bridge_of(None), 0);
+        assert_eq!(ahead_bridge_of(Some("2048")), 2048);
+        assert_eq!(ahead_bridge_of(Some(" 64 ")), 64);
+        assert_eq!(ahead_bridge_of(Some("1000000")), WIDE_GAP);
+        assert_eq!(ahead_bridge_of(Some("wide")), 0);
+        let title: Vec<u8> = (0..1024usize).map(|i| (i % 251) as u8).collect();
+        let bridge = Bridge { start: title.as_ptr() as usize, cards_own: vec![(600, 640)], gap: 64 };
+        // Writes at 0..16, 80..96 (gap 64: joined), 161..177 (gap 65: apart),
+        // 560..576 and 660..676 (gap 84, and the card's own bytes between).
+        let bytes = vec![0xAB; 16 * 5];
+        let mut spans: Vec<SmallSpan> = vec![(0, 0, 16, 0), (80, 16, 16, 1), (161, 32, 16, 2), (560, 48, 16, 3), (660, 64, 16, 4)];
+        let mut merged = Vec::new();
+        let runs = small_runs(&mut spans, &bytes, &mut merged, Some(&bridge));
+        let ends: Vec<(u64, usize)> = runs.iter().map(|r| (r.0, r.3)).collect();
+        assert_eq!(ends, vec![(0, 96), (161, 16), (560, 16), (660, 16)]);
+        let laid = lay(&runs, &bytes, &merged, 1024);
+        for (i, &byte) in laid.iter().enumerate() {
+            let written = matches!(i, 0..=15 | 80..=95 | 161..=176 | 560..=575 | 660..=675);
+            let gap = (16..80).contains(&i);
+            let expected = if written { 0xAB } else if gap { title[i] } else { 0xEE };
+            assert_eq!(byte, expected, "byte {i}");
+        }
+        // With a gap of 100 the fourth and fifth stay apart all the same: the card's own bytes lie between.
+        let bridge = Bridge { start: title.as_ptr() as usize, cards_own: vec![(600, 640)], gap: 100 };
+        let mut spans: Vec<SmallSpan> = vec![(560, 48, 16, 3), (660, 64, 16, 4)];
+        let mut merged = Vec::new();
+        assert_eq!(small_runs(&mut spans, &bytes, &mut merged, Some(&bridge)).len(), 2);
+    }
+
+    /// LARP_FEED_SCATTER_CENSUS: a send's copies as the reader takes them,
+    /// in order, the upload buffers named by first appearance.
+    #[test]
+    fn the_census_writes_a_sends_copies_in_order_with_buffers_by_first_appearance() {
+        let text = super::census_json(&[(0xB0, 0, 128, 32), (0xA0, 16, 4096, 8), (0xB0, 32, 144, 16)]);
+        assert_eq!(
+            text,
+            "[\n{\"source\":\"arena0\",\"src\":0,\"dst\":128,\"size\":32}\n,{\"source\":\"arena1\",\"src\":16,\"dst\":4096,\"size\":8}\n,{\"source\":\"arena0\",\"src\":32,\"dst\":144,\"size\":16}\n]\n"
+        );
+        assert_eq!(super::census_json(&[]), "[\n]\n");
     }
 
     #[test]
@@ -4246,5 +5364,34 @@ mod wide_tests {
             tl.past.load(Ordering::SeqCst),
         );
         assert!(staged > 0 && held > 0 && changed > CHANGES / 2 && sends > 0);
+    }
+}
+
+#[cfg(test)]
+mod lost_tests {
+    use super::lost_joined;
+
+    #[test]
+    fn frame_memory_is_what_shares_no_byte_with_the_transient_pool() {
+        let pool = [100, 200];
+        assert!(super::clear_of(pool, 0, 100) && super::clear_of(pool, 200, 8));
+        assert!(!super::clear_of(pool, 99, 2) && !super::clear_of(pool, 199, 2) && !super::clear_of(pool, 0, 300));
+        // No pool told yet: nothing of it to share.
+        assert!(super::clear_of([0, 0], 0, 8));
+    }
+
+    fn joined(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+        lost_joined(&mut v);
+        v
+    }
+
+    #[test]
+    fn lost_ranges_join_where_they_touch_and_never_over_a_gap() {
+        assert_eq!(joined(vec![(64, 16), (0, 32), (32, 8)]), [(0, 40), (64, 16)]);
+        assert_eq!(joined(vec![(0, 100), (10, 20), (90, 20)]), [(0, 110)]);
+        // One byte apart: that byte may be the card's own.
+        assert_eq!(joined(vec![(0, 10), (11, 5)]), [(0, 10), (11, 5)]);
+        assert!(joined(vec![(5, 0)]).is_empty());
+        assert_eq!(joined(vec![(8, 4), (8, 4)]), [(8, 4)]);
     }
 }

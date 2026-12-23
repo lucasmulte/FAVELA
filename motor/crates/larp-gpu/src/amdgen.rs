@@ -12,8 +12,14 @@
 //! (`D3D12_OPTIONS22`) was taken for an RX 6000 card. An RX 9070 XT with the March 2026 driver
 //! (Adrenalin 26.3.1, 32.0.23033.1002) offers none either, so it got the RX 6000 workarounds and
 //! lost the device at the first cutscene (larp-amd #80). The card's device id says the generation
-//! whatever the driver: the id ranges below are AMD's discrete Navi chips. An id outside them (an
-//! integrated GPU, a card this table does not know) keeps the driver rule.
+//! whatever the driver: the id ranges below are AMD's discrete Navi chips. An id outside them (a
+//! card this table does not know) keeps the driver rule.
+//!
+//! FAVELA (22/12): the GPUs inside AMD's processors have their generation too, one id each, and
+//! Navi 33's 0x73f0 (RX 7600M XT), which stands in the middle of the RX 6000's ids, is RDNA 3. The
+//! ids are AMD's public ones (its Linux driver's list, `amdgpu_drv.c` and `amdgpu_discovery.c`,
+//! MIT); 0x73f0 is also in skuza-oss/vodka 0.9.0 (`crates/larp-gpu/src/vendor.rs`),
+//! GPL-3.0-or-later. UNTESTED on any of these chips.
 
 /// The PCI vendor ids of the host cards the layer tells apart.
 pub(crate) const VENDOR_NVIDIA: u32 = 0x10de;
@@ -75,10 +81,12 @@ impl Vendor {
 pub(crate) enum AmdGen {
     /// RX 5000 (Navi 10, 12, 14).
     Rdna1,
-    /// RX 6000 (Navi 21, 22, 23, 24).
+    /// RX 6000 (Navi 21, 22, 23, 24), and the Radeon 610M to 680M inside processors.
     Rdna2,
-    /// RX 7000 (Navi 31, 32, 33).
+    /// RX 7000 (Navi 31, 32, 33), and the Radeon 740M to 780M inside processors.
     Rdna3,
+    /// The Radeon 840M to 890M and 8040S to 8060S inside processors.
+    Rdna35,
     /// RX 9000 (Navi 48, 44).
     Rdna4,
 }
@@ -90,14 +98,26 @@ impl AmdGen {
             AmdGen::Rdna1 => "RDNA 1 (RX 5000)",
             AmdGen::Rdna2 => "RDNA 2 (RX 6000)",
             AmdGen::Rdna3 => "RDNA 3 (RX 7000)",
+            AmdGen::Rdna35 => "RDNA 3.5 (inside processors)",
             AmdGen::Rdna4 => "RDNA 4 (RX 9000)",
         }
     }
 }
 
-/// The generation of the discrete AMD card with PCI device id `device_id`, if the table knows it.
+/// The generation of the AMD card with PCI device id `device_id`, if the table knows it.
 pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
+        // Navi 33 among the RX 6000's ids: RX 7600M XT, 7600S, 7700S.
+        0x73f0 => Some(AmdGen::Rdna3),
+        // Inside processors, RDNA 2: Rembrandt 0x1681 (660M, 680M), Mendocino 0x1506 (610M),
+        // Raphael 0x164e and Granite Ridge 0x13c0 (desktop Ryzen), Van Gogh 0x163f and 0x1435
+        // (Steam Deck).
+        0x1681 | 0x1506 | 0x164e | 0x13c0 | 0x163f | 0x1435 => Some(AmdGen::Rdna2),
+        // RDNA 3: Phoenix 0x15bf (760M, 780M) and 0x15c8 (740M), Hawk Point 0x1900 and 0x1901.
+        0x15bf | 0x15c8 | 0x1900 | 0x1901 => Some(AmdGen::Rdna3),
+        // RDNA 3.5: Strix Point 0x150e (880M, 890M), Krackan Point 0x1114 (840M, 860M), Strix
+        // Halo 0x1586 (8040S, 8050S, 8060S).
+        0x150e | 0x1114 | 0x1586 => Some(AmdGen::Rdna35),
         // Navi 10 (0x731f: RX 5700 XT), Navi 14 (0x7340s: RX 5500), Navi 12 (0x7360).
         0x7310..=0x737f => Some(AmdGen::Rdna1),
         // Navi 21 (0x73bf: RX 6800, 6800 XT, 6900 XT; 0x73a5: RX 6950 XT), Navi 22 (0x73df:
@@ -114,7 +134,7 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
 }
 
 /// What `LARP_AMD_GEN` asks (FAVELA): `auto` (or unset, or a word not understood) the device id
-/// table ([`generation`]); `rdna1` .. `rdna4` (or `1` .. `4`) that generation whatever the id, for
+/// table ([`generation`]); `rdna1` .. `rdna4` (or `1` .. `4`, and `rdna3.5`) that generation whatever the id, for
 /// a card the table does not know or names wrongly; `none` no generation (the driver rule alone).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AskedGen {
@@ -128,6 +148,7 @@ pub(crate) fn parse_asked(value: Option<&str>) -> AskedGen {
         Some("rdna1" | "1") => AskedGen::Fixed(Some(AmdGen::Rdna1)),
         Some("rdna2" | "2") => AskedGen::Fixed(Some(AmdGen::Rdna2)),
         Some("rdna3" | "3") => AskedGen::Fixed(Some(AmdGen::Rdna3)),
+        Some("rdna3.5" | "3.5") => AskedGen::Fixed(Some(AmdGen::Rdna35)),
         Some("rdna4" | "4") => AskedGen::Fixed(Some(AmdGen::Rdna4)),
         Some("none" | "driver") => AskedGen::Fixed(None),
         _ => AskedGen::Auto,
@@ -151,16 +172,16 @@ pub(crate) fn generation_for(vendor: Vendor, device_id: u32, asked: AskedGen) ->
 pub(crate) fn rdna2_workarounds(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
     match generation {
         Some(AmdGen::Rdna2) => true,
-        Some(AmdGen::Rdna3 | AmdGen::Rdna4) => false,
+        Some(AmdGen::Rdna3 | AmdGen::Rdna35 | AmdGen::Rdna4) => false,
         Some(AmdGen::Rdna1) | None => !byte_offset_views,
     }
 }
 
-/// Whether the driver is older than those larp-amd tested with: an RX 7000 or RX 9000 card whose
+/// Whether the driver is older than those larp-amd tested with: an RDNA 3 or RDNA 4 card whose
 /// driver offers no byte offset views (every driver of 2026-11 offers them on these cards; the
 /// 26.3.1 of larp-amd #80 does not).
 pub(crate) fn driver_too_old(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
-    matches!(generation, Some(AmdGen::Rdna3 | AmdGen::Rdna4)) && !byte_offset_views
+    matches!(generation, Some(AmdGen::Rdna3 | AmdGen::Rdna35 | AmdGen::Rdna4)) && !byte_offset_views
 }
 
 /// The user-mode driver version `IDXGIAdapter::CheckInterfaceSupport` gives, as Windows writes
@@ -206,15 +227,37 @@ mod tests {
         assert_eq!(generation(0x731f), Some(AmdGen::Rdna1)); // RX 5700 XT
         assert_eq!(generation(0x7340), Some(AmdGen::Rdna1)); // RX 5500 XT (Navi 14)
         assert_eq!(generation(0x7360), Some(AmdGen::Rdna1)); // Navi 12
-        // Integrated GPUs and ids the table does not know keep the driver rule.
-        assert_eq!(generation(0x15bf), None); // Radeon 780M
-        assert_eq!(generation(0x164e), None); // Ryzen 7000 desktop graphics
+        // Ids the table does not know keep the driver rule: the Vega inside older processors too.
+        assert_eq!(generation(0x1638), None); // Ryzen 5000G
         assert_eq!(generation(0x7380), None);
         assert_eq!(generation(0x0000), None);
         // An NVIDIA or Intel device id in the same numeric range is never asked: `generation_for`.
         assert_eq!(generation_for(Vendor::Nvidia, 0x7550, AskedGen::Auto), None);
         assert_eq!(generation_for(Vendor::Intel, 0x7550, AskedGen::Auto), None);
         assert_eq!(generation_for(Vendor::Amd, 0x7550, AskedGen::Auto), Some(AmdGen::Rdna4));
+    }
+
+    #[test]
+    fn rx7600m_xt_is_rdna3_and_its_neighbours_are_not() {
+        assert_eq!(generation(0x73f0), Some(AmdGen::Rdna3));
+        assert_eq!(generation(0x73ef), Some(AmdGen::Rdna2)); // RX 6650 XT
+        assert_eq!(generation(0x73ff), Some(AmdGen::Rdna2)); // RX 6600 XT
+        assert!(!rdna2_workarounds(generation(0x73f0), false));
+        // The project's RTX 5090 Laptop, and an NVIDIA card posed with the id.
+        assert_eq!(generation_for(Vendor::Nvidia, 0x2c18, AskedGen::Auto), None);
+        assert_eq!(generation_for(Vendor::Nvidia, 0x73f0, AskedGen::Auto), None);
+    }
+
+    #[test]
+    fn the_gpus_inside_processors_have_their_generation() {
+        assert_eq!(generation(0x1681), Some(AmdGen::Rdna2)); // Radeon 680M
+        assert_eq!(generation(0x164e), Some(AmdGen::Rdna2)); // Ryzen 7000 desktop
+        assert_eq!(generation(0x163f), Some(AmdGen::Rdna2)); // Steam Deck
+        assert_eq!(generation(0x15bf), Some(AmdGen::Rdna3)); // Radeon 780M
+        assert_eq!(generation(0x1900), Some(AmdGen::Rdna3)); // Radeon 780M, Hawk Point
+        assert_eq!(generation(0x150e), Some(AmdGen::Rdna35)); // Radeon 890M
+        assert_eq!(generation(0x1586), Some(AmdGen::Rdna35)); // Radeon 8060S
+        assert!(!rx9000(0x150e));
     }
 
     #[test]
@@ -256,8 +299,9 @@ mod tests {
         assert_eq!(parse_asked(Some(" RDNA3 ")), AskedGen::Fixed(Some(AmdGen::Rdna3)));
         assert_eq!(parse_asked(Some("2")), AskedGen::Fixed(Some(AmdGen::Rdna2)));
         assert_eq!(parse_asked(Some("none")), AskedGen::Fixed(None));
-        // An integrated GPU the table does not know, said to be RDNA 3.
-        assert_eq!(generation_for(Vendor::Amd, 0x15bf, parse_asked(Some("rdna3"))), Some(AmdGen::Rdna3));
+        assert_eq!(parse_asked(Some("rdna3.5")), AskedGen::Fixed(Some(AmdGen::Rdna35)));
+        // A chip the table does not know, said to be RDNA 3.
+        assert_eq!(generation_for(Vendor::Amd, 0x7380, parse_asked(Some("rdna3"))), Some(AmdGen::Rdna3));
         // `none`: the driver rule even for a card the table knows.
         assert_eq!(generation_for(Vendor::Amd, 0x7550, parse_asked(Some("none"))), None);
         // Another vendor's card has no AMD generation whatever is asked.
