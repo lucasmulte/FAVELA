@@ -2,8 +2,103 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.29
+Lançador 0.6.29 + motor <!--motor-0.6.29-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.29/motor)).
+
+Quem está na 0.6.28, na 0.6.26 ou na 0.6.25 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+**Esta versão conserta uma falha nossa.** A 0.6.28 anunciou os controles desenhados na aba Controle, mas o instalador não levou os desenhos, e a tela aparecia sem eles. Agora eles vão no instalador, e o nosso teste compara cada arquivo do lançador com o que foi instalado.
+
+O motor traz mudanças só no menu F10. **Não promete mais quadros por segundo.** Testada pela equipe em **um só PC, com processador Intel e NVIDIA RTX 50**. Nada foi testado em placa AMD ou Intel, nem em processador AMD.
+
+### Novo
+
+- **Fotos de comparação ao lado das opções** (abas Jogar e DLSS, e no F10): aponte uma opção e veja o que muda. No lançador, a divisória no meio da imagem compara duas versões, e **Ampliar** abre a imagem grande. São imagens criadas para explicar, com a diferença exagerada, não fotos do jogo. Nem todas as opções têm imagem ainda.
+- **Seu controle desenhado** (aba Controle e F10 > Controles): DualSense, DualSense Edge, DualShock 4, Xbox, Xbox Elite, outras marcas e teclado com mouse. Clique num botão do desenho para trocar o que ele faz, a pé, no carro ou no avião.
+- **Requisitos:** mostra a sua placa, o seu processador, a memória e o Windows, e diz se o seu PC está no nível do que medimos. Cada peça do mínimo e do máximo vem marcada como medida ou estimada.
+- **Conquistas:** coleção com as 11 artes do FAVELA, platina com barra de progresso e lista com busca.
+- **Estrela, café e Pix à vista:** a estrela do GitHub com a contagem no topo, e **Me pague um café** e **Pix** no menu. É opcional, e quem apoia usa o mesmo FAVELA que todo mundo.
+
+### Melhorou
+
+- **Início:** o menu cabe inteiro na janela. Aparecem os mods ligados e o controle conectado e, se você quiser, quantas pessoas estão online.
+- **Desempenho:** gráfico da partida, números grandes e comparação entre partidas. O **Benchmark** ganhou lugar próprio no menu.
+- **Saves:** três colunas (single player, multiplayer e co-op) com foto grande. Trazer saves de uma pasta, de um .zip ou de outro programa ficou no topo.
+- **Fotos:** página inteira, com fotos grandes.
+- **Mods:** duas abas, **Procurar mods** e **Meus mods**, com foto, versão à escolha e atualização automática. Mod que muda código continua pedindo a sua confirmação.
+- **Online:** a lista de servidores vem na frente e o convite tem botão de colar.
+- **Builds e DLSS:** FPS da comunidade em destaque, aviso de build nova e o botão de instalar o recomendado à vista.
+- **Sobre, Perguntas comuns e Reportar problema:** refeitos, com desenhos e assuntos separados. O relatório mostra o que vai junto antes de enviar.
+- **Configurações:** divididas em blocos, com um desenho em cada seção.
+
+### Conserta
+
+- **Os desenhos do controle que faltavam na 0.6.28.**
+- **A contagem de estrelas**, que não aparecia quando o GitHub recusava a consulta.
+- **Importar um save** enquanto outro programa ainda gravava podia deixar o save do jogo de fora.
+
+### Ainda não funciona ou não foi provado
+
+- **Online entre dois PCs:** ainda não fizemos uma partida real de ponta a ponta. A maioria dos servidores da lista pede uma versão do mod mais nova que a nossa.
+- **Outros controles:** os desenhos e a detecção foram conferidos em simulação, não com cada controle na mão.
+- **Nomes das conquistas do jogo:** só aparecem depois de entrar com a conta Xbox.
+- **Opções do FAVELA dentro dos ajustes do próprio jogo:** ainda não existem. Use o F10.
+
+### Instalar
+
+Baixe o `FAVELA-Setup-0.6.29.exe`. O instalador não tem assinatura digital, então o Windows pode mostrar um aviso. O SHA-256 está nesta página, para você conferir o arquivo. Você precisa da sua própria cópia do jogo, obtida legalmente: não há arquivo do jogo aqui nem no instalador.
+
+Motor **FAVELA-45**, commit `9ff13c6`.
+
+### English
+
+If you are on 0.6.28, 0.6.26 or 0.6.25, update with one click in the launcher. Saves, settings and mods stay as they are.
+
+**This version fixes a mistake of ours.** 0.6.28 announced the drawn controllers on the Controls tab, but the installer left the drawings out and the screen showed without them. They are now in the installer, and our test compares every launcher file with what was installed.
+
+The engine changes only in the F10 menu. **It does not promise more frames per second.** Tested by the team on **one PC only, with an Intel processor and an NVIDIA RTX 50**. Nothing was tested on an AMD or Intel graphics card, or on an AMD processor.
+
+**New**
+
+- **Comparison pictures beside the options** (Play and DLSS tabs, and F10): point at an option to see what changes. In the launcher, the divider in the middle compares two versions, and **Enlarge** opens the picture in full. They are pictures made to explain, with the difference exaggerated, not photos of the game. Not every option has one yet.
+- **Your controller, drawn** (Controls tab and F10 > Controls): DualSense, DualSense Edge, DualShock 4, Xbox, Xbox Elite, other brands, and keyboard with mouse. Click a button on the drawing to change what it does, on foot, in a car or in a plane.
+- **Requirements:** shows your graphics card, processor, memory and Windows, and says whether your PC is at the level of the one we measured. Each part of the minimum and maximum is marked as measured or estimated.
+- **Achievements:** a collection with FAVELA's 11 artworks, a platinum with a progress bar, and a list with search.
+- **Star, coffee and Pix in sight:** the GitHub star with its count at the top, and **Buy us a coffee** and **Pix** in the menu. It is optional, and supporters use the same FAVELA as everyone else.
+
+**Better**
+
+- **Home:** the whole menu fits in the window. It shows the mods that are on, the controller connected and, if you want, how many people are online.
+- **Performance:** a graph of the session, large numbers and a comparison between sessions. **Benchmark** has its own place in the menu.
+- **Saves:** three columns (single player, multiplayer and co-op) with a large photo. Bringing saves from a folder, a .zip or another program is now at the top.
+- **Photos:** a full page with large photos.
+- **Mods:** two tabs, **Find mods** and **My mods**, with a photo, a choice of version and automatic updates. A mod that changes code still asks you first.
+- **Online:** the server list comes first and the invite has a paste button.
+- **Builds and DLSS:** the community's FPS stands out, new builds are announced, and the button that installs what we recommend is in sight.
+- **About, Common questions and Report a problem:** redone, with drawings and separate topics. The report shows what goes with it before you send.
+- **Settings:** split into blocks, with a drawing for each section.
+
+**Fixed**
+
+- **The controller drawings missing from 0.6.28.**
+- **The star count**, which did not show when GitHub refused the request.
+- **Importing a save** while another program was still writing could leave the game's own save out.
+
+**Not working or not proven yet**
+
+- **Online between two PCs:** we have not played a real session from start to end. Most servers in the list ask for a newer version of the mod than ours.
+- **Other controllers:** the drawings and the detection were checked in simulation, not with each controller in hand.
+- **Names of the game's achievements:** they only show after you sign in with an Xbox account.
+- **FAVELA options inside the game's own settings:** not there yet. Use F10.
+
+**Install**
+
+Download `FAVELA-Setup-0.6.29.exe`. The installer is not digitally signed, so Windows may show a warning. Its SHA-256 is on this page, so you can check the file. You need your own copy of the game, obtained legally: there are no game files here or in the installer.
+
+Engine **FAVELA-45**, commit `9ff13c6`.
+
 ## 0.6.28
-Lançador 0.6.28 + motor <!--motor-0.6.28-->**FAVELA-44** (commit [`3b22a16`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.28/motor)). 
+Lançador 0.6.28 + motor **FAVELA-44** (commit [`3b22a16`](https://github.com/lucasmulte/FAVELA/tree/v0.6.28/motor)), GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.28/motor)). 
 
 Quem está na 0.6.26, na 0.6.25 ou na 0.6.21 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão. A 0.6.27 não foi publicada: tudo o que ela teria está aqui.
 

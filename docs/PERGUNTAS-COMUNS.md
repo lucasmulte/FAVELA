@@ -2,7 +2,7 @@
 
 *[English version](FAQ.md)*
 
-Respostas curtas para o que mais aparece, conferidas para a versão 0.6.28. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
+Respostas curtas para o que mais aparece, conferidas para a versão 0.6.29. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
 
 - [O meu PC roda?](#o-meu-pc-roda)
 - [O jogo não abre](#o-jogo-não-abre)

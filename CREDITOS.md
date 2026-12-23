@@ -6,20 +6,20 @@ O motor FAVELA é **trabalho de outras pessoas com mais coisas por cima**. Sem e
 
 | Projeto / Project | Quem / Who | O que veio de lá / What came from there |
 |---|---|---|
-| [VIctory](https://github.com/Marvisak/VIctory) | Marvisak e colaboradores | A base: carregador, serviços de execução, back end Direct3D 12 e recompilador de shaders / the base: loader, runtime services, Direct3D 12 back end and shader recompiler |
-| [larp](https://github.com/gamingwithhomie/larp) (também em / also at [larpcity/larp](https://github.com/larpcity/larp)) | gamingwithhomie, larpcity | O motor "LARP", em que o FAVELA se baseia / the "LARP" engine FAVELA builds on |
-| [larp-amd](https://github.com/iceboerg00/larp-amd) | iceboerg00 | Fork para placas AMD / fork for AMD cards |
+| VIctory | Marvisak e colaboradores | A base: carregador, serviços de execução, back end Direct3D 12 e recompilador de shaders / the base: loader, runtime services, Direct3D 12 back end and shader recompiler |
+| larp (também em / also at larpcity/larp) | gamingwithhomie, larpcity | O motor "LARP", em que o FAVELA se baseia / the "LARP" engine FAVELA builds on |
+| larp-amd | iceboerg00 | Fork para placas AMD / fork for AMD cards |
 | [ReLarpory](https://github.com/benni2250/ReLarpory) | benni2250 | Fork com ultrawide Hor+ e otimizações de CPU/GPU / fork with Hor+ ultrawide and CPU/GPU optimizations |
-| [Darner](https://github.com/tyr0nsur/Darner) | tyr0nsur e colaboradores / contributors | Mouse e teclado, e a cadeia de ray tracing por hardware que o motor cita / mouse and keyboard, and the hardware ray-tracing chain the engine cites |
-| [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) | ReTerryDavis | Fork de que o README do motor também parte / fork the engine's README also comes from |
+| Darner | tyr0nsur e colaboradores / contributors | Mouse e teclado, e a cadeia de ray tracing por hardware que o motor cita / mouse and keyboard, and the hardware ray-tracing chain the engine cites |
+| ReVIctory | ReTerryDavis | Fork de que o README do motor também parte / fork the engine's README also comes from |
 | [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) | outcome | Ideia de ultrawide / ultrawide idea |
-| [vodka](https://github.com/skuza-oss/vodka) | skuza-oss e colaboradores / contributors | Projeto da família larp: ideias e trechos portados com crédito (Reflex 2, reflexos, barras de cinema), ver abaixo / larp-family project: ideas and parts ported with credit, see below |
+| vodka | skuza-oss e colaboradores / contributors | Projeto da família larp: ideias e trechos portados com crédito (Reflex 2, reflexos, barras de cinema), ver abaixo / larp-family project: ideas and parts ported with credit, see below |
 
 O histórico de commits em [`motor/`](motor/) e o `README.md` e o `CHANGELOG.md` do motor, dentro dessa pasta, trazem os nomes e os créditos mais detalhados. Foram trechos portados com crédito do VIctory-NVIDIA (GPL-3.0), que também é citado lá. / The commit history in [`motor/`](motor/) and the engine's own `README.md` and `CHANGELOG.md` inside it carry the more detailed names and credits. Some parts were ported with credit from VIctory-NVIDIA (GPL-3.0), also cited there.
 
-## Portes da 0.6.19 à 0.6.28 / Ports from 0.6.19 to 0.6.28
+## Portes da 0.6.19 à 0.6.29 / Ports from 0.6.19 to 0.6.29
 
-Motor da 0.6.28 / engine of 0.6.28: <!--motor-0.6.28-->**FAVELA-44** (commit [`3b22a16`](motor/LEIA-ME-FAVELA.md))<!--/motor-->. Motor da 0.6.26 / engine of 0.6.26: **FAVELA-42** (commit [`c3c112a`](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)) (nenhum porte novo; as três mudanças são código nosso / no new port; the three changes are our own code). Motor da 0.6.25 / engine of 0.6.25: **FAVELA-40** (commit [`783df3d`](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). Tudo GPL-3.0 ou GPL-3.0-or-later, salvo onde diz outra licença. "Ideia" quer dizer que o código é nosso. / All GPL-3.0 or GPL-3.0-or-later unless another licence is named. "Idea" means the code is ours.
+Motor da 0.6.29 / engine of 0.6.29: <!--motor-0.6.29-->**motor a definir**<!--/motor-->. Motor da 0.6.28 / engine of 0.6.28: **FAVELA-44** (commit [`3b22a16`](https://github.com/lucasmulte/FAVELA/tree/v0.6.28/motor)). Motor da 0.6.26 / engine of 0.6.26: **FAVELA-42** (commit [`c3c112a`](https://github.com/lucasmulte/FAVELA/tree/v0.6.26/motor)) (nenhum porte novo; as três mudanças são código nosso / no new port; the three changes are our own code). Motor da 0.6.25 / engine of 0.6.25: **FAVELA-40** (commit [`783df3d`](https://github.com/lucasmulte/FAVELA/tree/v0.6.25/motor)). Tudo GPL-3.0 ou GPL-3.0-or-later, salvo onde diz outra licença. "Ideia" quer dizer que o código é nosso. / All GPL-3.0 or GPL-3.0-or-later unless another licence is named. "Idea" means the code is ours.
 
 | Área / Area | Origem / Source |
 |---|---|
@@ -96,7 +96,7 @@ O motor FAVELA-33 traz as ligações promovidas do vodka e dois portes do larpci
 
 Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.
 
-**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+**larpcity/larp**, pull requests e autores / pull requests and authors:
 
 | Área / Area | PRs ou commits (autor / author) |
 |---|---|
@@ -115,11 +115,11 @@ Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na m
 | Texturas com apelido copiadas de novo depois de uma escrita da origem / texture aliases refreshed after source writes (`LARP_ALIAS_REFRESH`) | #6697 (vanya890, merge 98b6413d) |
 | Carregador de mods nativos: os `.asi` ao lado do `ViceHook.dll` ficam para o ViceHook / native mod loader: the `.asi` files beside `ViceHook.dll` are left to ViceHook | #2741 (VicO, 95974ea7); a linha de registro por arquivo é nossa / the per-file log line is ours |
 
-**[skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.7.1** (commit de lançamento / release commit 0585b408) e colaboradores / and contributors:
+**skuza-oss/vodka v0.7.1** (commit de lançamento / release commit 0585b408) e colaboradores / and contributors:
 
 - **Correção das partículas: programas de onda partida em pares de lanes** / particle fix: split-wave hazards run as lane pairs (`LARP_SPLIT_PAIRS`): LarpCity #6131 de / by **lysergia25** (substitui / supersedes #4326 de / by **brunofgmag**) e / and #6509 de / by **Yahiake**, revisão de / review by **christopear**.
 - Modos do tradutor restaurados também numa falha / translation modes restored on unwind: VODKA #1505 de / by **hodenbaer** (bbc49597).
-- Shader traduzido devolvido da memória quando o cache não grava / translation handed back when the cache cannot store it: **Whiskey v0.1.1** de / by **frizzynero** ([nerofrizzy/Whiskey](https://github.com/nerofrizzy/Whiskey), GPL-3.0), como citado nas notas do vodka v0.7.1 / as credited in vodka v0.7.1's notes.
+- Shader traduzido devolvido da memória quando o cache não grava / translation handed back when the cache cannot store it: **Whiskey v0.1.1** de / by **frizzynero** (nerofrizzy/Whiskey, GPL-3.0), como citado nas notas do vodka v0.7.1 / as credited in vodka v0.7.1's notes.
 - Resolve da água: pixel do histórico e gravações em resolução cheia / water resolve: history pixel and full-resolution stores: VODKA #1285 de / by **PoolBoyVI** e o vodka v0.7.1; registro no buffer executado e divisão além do limite de grupos / record in the executed buffer and split past the group limit: Nerr/larp-nerr f73e22b, via #533 de / by **aqu1nex**.
 - Fechar o F10 com analógico com drift / closing F10 with a drifting stick: VODKA #1078 de / by **chooranBaba** e / and #1118 de / by **oVolkra**.
 - Geração de quadros sem entradas velhas / no stale frame-generation inputs: VODKA #1143 de / by **ilovetoscam** (sem as partes de Frame Warp / without its Frame Warp parts).
@@ -128,7 +128,7 @@ Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na m
 - **Intel XeSS SR e XeSS-FG + XeLL** (`crates/larp-gpu/src/xess.rs`, `xefg.rs`): portados do vodka 0585b4086b; o `xefg.rs` do vodka credita / vodka's `xefg.rs` credits **MrEikka/jaxe** (`crates/jaxe-gpu/src/xefg.rs`, GPL-3.0).
 - Ideia do botão **Instalar recomendados** do lançador / idea of the launcher's **Install recommended** button: o lançador do vodka / vodka's launcher (código nosso / our own code).
 
-**[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** (GPL-3.0-or-later) e colaboradores / and contributors:
+**iceboerg00/larp-amd** (GPL-3.0-or-later) e colaboradores / and contributors:
 
 | Área / Area | Commits (autor ou origem / author or source) |
 |---|---|
@@ -154,7 +154,7 @@ Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na m
 
 Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.
 
-**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+**larpcity/larp**, pull requests e autores / pull requests and authors:
 
 | Área / Area | PRs ou commits (autor / author) |
 |---|---|
@@ -167,7 +167,7 @@ Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na m
 | Preset K do DLSS nas RTX 20/30 / DLSS preset K on RTX 20/30 | #6611 (aptenstudio, Dr.Jumbled; eeac3417) |
 | Desenhos descartados contados por lista / dropped draws counted per list | #6453 (aptenstudio, 0761c8d9) |
 
-**[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** e colaboradores / and contributors:
+**skuza-oss/vodka** e colaboradores / and contributors:
 
 - **Ray Reconstruction (DLSS)**, experimental e desligado por padrão / experimental and off by default (`ray_reconstruction`, `LARP_DLSS_RR`): 779af6e4 (só a parte do Ray Reconstruction / its Ray Reconstruction part only), 08aa0a43 e o estado da / and the state of v0.7.0 ad61e457. É o porte do / It is the port of **larpcity/larp PR #930** de / by **wh1te-rgb** (commits de / by **Swaizhd**; a ordem dos campos das normais octaédricas de / the octahedral normals' field order by BrandonCasa), com a vida dos guias de / with the guide lifetime of Tequila (94e3ef8) e a função de Super Resolution residente de / and the resident Super Resolution feature of Xmarc (recompdev).
 - Carregamento dos extras não oficiais, arquivos e SHA-256 / loading of the unofficial extras, their files and SHA-256 (`crates/larp-gpu/src/extras.rs`): 779af6e4 e / and main 18918459 (`load_dlss_int8`, `load_mfg_unlocker`, #198).
@@ -183,7 +183,7 @@ O FAVELA **não distribui** nenhum dos dois. O lançador os deixa escondidos e d
 
 Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit in [`motor/`](motor/) names the author and the source PR or commit.
 
-**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+**larpcity/larp**, pull requests e autores / pull requests and authors:
 
 | Área / Area | PRs ou commits (autor / author) |
 |---|---|
@@ -192,7 +192,7 @@ Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na m
 | Vistas aposentadas quando a textura é liberada / staged views retired on resource release | #6491 (ExzoTikStyle; substitui / supersedes #4831 de / by ZorionTen, com a correção de ordem das travas de / with the lock-order fix by Altroo; issue #4810) |
 | Leitura de mips com AVX2 / AVX2 mip reads (`LARP_MIP_AVX2`) | #6555 (vanya890), com a otimização original de / carrying the original optimization by ows (#4969) |
 
-**[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** e colaboradores / and contributors:
+**skuza-oss/vodka** e colaboradores / and contributors:
 
 - Linhas de sobra antes da cópia para as vistas RGB32 / spare lines before the copy for RGB32 views: #1615 (hodenbaer), a mesma ideia do / the same idea as larpcity/larp a582c51.
 - `LARP_COPY_SLAB=0`, cada cópia reservada sozinha / each owned copy committed on its own: #1634 (VGLALALA; de / from VGLALALA/vodka-rdna v1.4.0).
@@ -201,7 +201,7 @@ Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na m
 
 Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na mensagem de cada commit e nos comentários do código em [`motor/`](motor/). / All GPL-3.0 (or GPL-3.0-or-later); each commit and the code comments in [`motor/`](motor/) name the author and the source PR or commit.
 
-**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+**larpcity/larp**, pull requests e autores / pull requests and authors:
 
 | Área / Area | PRs ou commits (autor / author) |
 |---|---|
@@ -222,7 +222,7 @@ Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na m
 | Instruções do console trocadas no lugar / console instructions patched in place | #4581 (aptenstudio), #5559 (Noologos), #5616 (kdima8398-ctrl), como empacotado no / as packaged in vodka #1252 (startRED) |
 | DPI por monitor / per-monitor DPI | ideia, `declare()` e testes do / idea, `declare()` and tests of #2600 (BeegSchmooze); medida de / measurement from iceboerg00/larp-amd #1169 |
 
-**[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** e colaboradores / and contributors:
+**skuza-oss/vodka** e colaboradores / and contributors:
 
 - Espera do contexto no "batch take" (queda 0x80000003) / batch take waits for a context: #1428 (switchboy), bug larpcity/larp #2989.
 - Piso de prioridade das threads do jogo / title threads' priority floor: #1588 (marquezinii).
@@ -236,14 +236,14 @@ Todos GPL-3.0 (ou GPL-3.0-or-later), com o autor e o PR ou commit de origem na m
 
 **Outros / Others (0.6.12):**
 
-- **ScriptHook VI** ([modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi), GPL-3.0): lugares e ideias (não código) para os mods do F10; os nomes, hashes e contagens de células dos comandos de script e os nomes dos modelos vêm do **NativeDB** do ScriptHook VI (**CC BY 4.0**). / Places and ideas (not code) for the F10 mods; script command names, hashes and cell counts and model names come from ScriptHook VI's **NativeDB** (**CC BY 4.0**).
+- **ScriptHook VI** (modpapi/scripthook-vi, GPL-3.0): lugares e ideias (não código) para os mods do F10; os nomes, hashes e contagens de células dos comandos de script e os nomes dos modelos vêm do **NativeDB** do ScriptHook VI (**CC BY 4.0**). / Places and ideas (not code) for the F10 mods; script command names, hashes and cell counts and model names come from ScriptHook VI's **NativeDB** (**CC BY 4.0**).
 - **Simple Icons** 11.15.0 (CC0 1.0): os desenhos das marcas do F10 e do lançador até a 0.6.14; na 0.6.15 elas foram trocadas pelos desenhos próprios do passe 042. / The marks' paths in the F10 menu and the launcher up to 0.6.14; in 0.6.15 they were replaced by design pass 042's own drawings.
 
 ## Portes da 0.6.11 (motor FAVELA-28) / Ports in 0.6.11 (engine FAVELA-28)
 
 Todos GPL-3.0, com o autor e o commit de origem na mensagem de cada commit em [`motor/`](motor/). / All GPL-3.0; each commit in [`motor/`](motor/) names its author and source commit.
 
-**[larpcity/larp](https://github.com/larpcity/larp)**, pull requests e autores / pull requests and authors:
+**larpcity/larp**, pull requests e autores / pull requests and authors:
 
 | Área / Area | PRs (autor / author) |
 |---|---|
@@ -270,7 +270,7 @@ Todos GPL-3.0, com o autor e o commit de origem na mensagem de cada commit em [`
 | Trava da distância de detalhe / world LOD scale hold | #1937 (deebsy, 58a733c) e a continuação / and its follow-up 68ea643b (Aiden); lugares e variáveis do jogo de / game places and globals from ToLIManl/VIctory-Hydra (ecbd78be7); o limite pela memória da placa veio da medida do / the card-memory cap follows the measurement in #6083 |
 | Ideias / ideas | gravação do cache de tradução em segundo plano (depois do / after #6202, 6499127f); guardar todos os pipelines já desenhados (`drawn_before`) / keep every drawn pipeline |
 
-**[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** e colaboradores / and contributors:
+**skuza-oss/vodka** e colaboradores / and contributors:
 
 - **Reflex 2 (Frame Warp):** ideia e caminho do `framewarp.rs` do vodka; o componente da NVIDIA vem do driver. / idea and approach from vodka's `framewarp.rs`; the NVIDIA component comes from the driver.
 - Qualidade de reflexo na próxima partida (commit ad61e457, issue #931). / Reflection quality at the next start.

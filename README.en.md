@@ -10,7 +10,13 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.6.28" src="https://img.shields.io/badge/version-0.6.28-107c10">
+  <a href="https://github.com/lucasmulte/FAVELA"><img alt="Give FAVELA a star on GitHub" src="https://img.shields.io/github/stars/lucasmulte/FAVELA?style=for-the-badge&logo=github&logoColor=white&color=e8a04a&label=Star%20us"></a>
+  <a href="https://ko-fi.com/favelaa"><img alt="Buy us a coffee, on Ko-fi" src="https://img.shields.io/badge/Buy%20us%20a-coffee-a34115?style=for-the-badge&logo=kofi&logoColor=white"></a>
+  <a href="https://livepix.gg/playmulte"><img alt="Support with Pix (Brazil), on LivePix" src="https://img.shields.io/badge/Pix-Brazil-0f766e?style=for-the-badge&logo=pix&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <img alt="Version 0.6.29" src="https://img.shields.io/badge/version-0.6.29-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Engine licensed under GPL-3.0" src="https://img.shields.io/badge/engine-GPL--3.0-2f6fb5">
 </p>
@@ -109,7 +115,14 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.28**, with the engine <!--motor-0.6.28-->**FAVELA-44** (commit [`3b22a16`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Version 0.6.29**, with the engine <!--motor-0.6.29-->**motor a definir**<!--/motor-->:
+
+- **Comparison pictures** beside the options, in the launcher and in F10.
+- **Your controller, drawn**, with every button clickable: DualSense, Xbox, keyboard and mouse, and others.
+- **Redone screens:** Home, Performance, Saves, Achievements, Mods, Online, Builds, Requirements and Common questions.
+
+<details>
+<summary>What came in 0.6.28</summary>
 
 **New**
 
@@ -134,9 +147,11 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 - **Fixes being tested:** dark face with make-up, loose dots in the reflections on water and on the road, flashes in the hair, distant windows that flicker, and the hitch when saving.
 - **Reflex wait limit** and **F9 in levels** remain as options, off by default.
 
+</details>
+
 **The first start of this version takes longer than usual:** the shaders are prepared again, once.
 
-Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.28) and the [changelog](CHANGELOG.md).
+Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.29) and the [changelog](CHANGELOG.md).
 
 <a id="problems"></a>
 
@@ -173,7 +188,7 @@ FAVELA is free for everyone and stays that way. If you want to help, it is optio
 The engine is **GPL-3.0-or-later** and exists thanks to the community's free projects: VIctory, larp, ReLarpory, Darner, VODKA and many others. **Every name, with what each one brought, is in [CREDITOS.md](CREDITOS.md) and, for the benchmark places, in [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-In 0.6.28: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage.<!--/creditos-versao-->
+In 0.6.28 and 0.6.29: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage.<!--/creditos-versao-->
 
 The source that matches the installer is in [`motor/`](motor/), at the commit named in [`LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md). The launcher is distributed as a binary, with its terms in the installation's `licenses` folder. The NVIDIA (DLSS, Reflex, Streamline) and AMD (FidelityFX) components are official and follow their own licences. The Manrope font uses the SIL OFL 1.1.
 

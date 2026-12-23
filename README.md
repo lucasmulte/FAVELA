@@ -10,7 +10,13 @@
 </p>
 
 <p align="center">
-  <img alt="Versão 0.6.28" src="https://img.shields.io/badge/vers%C3%A3o-0.6.28-107c10">
+  <a href="https://github.com/lucasmulte/FAVELA"><img alt="Dê uma estrela ao FAVELA no GitHub" src="https://img.shields.io/github/stars/lucasmulte/FAVELA?style=for-the-badge&logo=github&logoColor=white&color=e8a04a&label=D%C3%AA%20uma%20estrela"></a>
+  <a href="https://ko-fi.com/favelaa"><img alt="Me pague um café, pelo Ko-fi" src="https://img.shields.io/badge/Me%20pague%20um-caf%C3%A9-a34115?style=for-the-badge&logo=kofi&logoColor=white"></a>
+  <a href="https://livepix.gg/playmulte"><img alt="Apoiar com Pix, pelo LivePix" src="https://img.shields.io/badge/Apoiar%20com-Pix-0f766e?style=for-the-badge&logo=pix&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <img alt="Versão 0.6.29" src="https://img.shields.io/badge/vers%C3%A3o-0.6.29-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Motor com licença GPL-3.0" src="https://img.shields.io/badge/motor-GPL--3.0-2f6fb5">
 </p>
@@ -109,7 +115,14 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.28**, com o motor <!--motor-0.6.28-->**FAVELA-44** (commit [`3b22a16`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Versão 0.6.29**, com o motor <!--motor-0.6.29-->**motor a definir**<!--/motor-->:
+
+- **Fotos de comparação** ao lado das opções, no lançador e no F10.
+- **Seu controle desenhado**, com cada botão clicável: DualSense, Xbox, teclado e mouse e outros.
+- **Telas refeitas:** Início, Desempenho, Saves, Conquistas, Mods, Online, Builds, Requisitos e Perguntas comuns.
+
+<details>
+<summary>O que veio na 0.6.28</summary>
 
 **Novo**
 
@@ -134,9 +147,11 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 - **Consertos em teste:** rosto escuro com maquiagem, pontos soltos nos reflexos da água e no asfalto, clarões no cabelo, janelas distantes piscando e engasgo ao salvar.
 - **Limite de espera do Reflex** e **F9 em níveis** continuam como opção, desligados de fábrica.
 
+</details>
+
 **A primeira abertura desta versão demora mais que o normal:** os shaders são preparados de novo, uma vez só.
 
-Tudo o que mudou está nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.28) e no [histórico](CHANGELOG.md).
+Tudo o que mudou está nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.29) e no [histórico](CHANGELOG.md).
 
 <a id="problemas"></a>
 <a id="relatar"></a>
@@ -174,7 +189,7 @@ O FAVELA é grátis para todos e continua assim. Se quiser ajudar, é opcional e
 O motor é **GPL-3.0-or-later** e existe graças a projetos livres da comunidade: VIctory, larp, ReLarpory, Darner, VODKA e muitos outros. **Todos os nomes, com o que cada um trouxe, estão em [CREDITOS.md](CREDITOS.md) e, para os lugares do benchmark, em [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-Na 0.6.28: zeldapkmn, Darner, VIda, VI-Patch de ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity e skuza-oss/vodka; nos lugares do benchmark, AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Novos: larp-more-better e Beer; o VODKA 0.9.0 e quem fez cada conserto trazido dele; VI-Ultrawide de outcome (formato da tela); Larp Universal Rain Fix de KetcappDev, com Enlil, kGierek e CUWF (chuva); VISE de letilav0 (legendas); VIctory Bogdy (ajustes por marca); PengVIn; Kelvaroq; e VIrage.<!--/creditos-versao-->
+Na 0.6.28 e na 0.6.29: zeldapkmn, Darner, VIda, VI-Patch de ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity e skuza-oss/vodka; nos lugares do benchmark, AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Novos: larp-more-better e Beer; o VODKA 0.9.0 e quem fez cada conserto trazido dele; VI-Ultrawide de outcome (formato da tela); Larp Universal Rain Fix de KetcappDev, com Enlil, kGierek e CUWF (chuva); VISE de letilav0 (legendas); VIctory Bogdy (ajustes por marca); PengVIn; Kelvaroq; e VIrage.<!--/creditos-versao-->
 
 O código que corresponde ao instalador está em [`motor/`](motor/), no commit indicado em [`LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md). O lançador é distribuído em binário, com os termos na pasta `licenses` da instalação. Os componentes da NVIDIA (DLSS, Reflex, Streamline) e da AMD (FidelityFX) são oficiais e seguem as licenças deles. A fonte Manrope usa a SIL OFL 1.1.
 
