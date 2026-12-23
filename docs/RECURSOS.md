@@ -39,7 +39,7 @@
 ## O que vem desligado
 
 - **Limite de espera do Reflex** (aba DLSS e F10, só NVIDIA): em cenas pesadas tirou de 5 a 10 ms por quadro, mas **aumentou o atraso do controle de 6 a 17 ms**. Medido em um só PC, com poucas repetições.
-- **DLSS 5:** a opção aparece, mas ainda não pode ser ligada, porque a imagem não foi aprovada.
+- **DLSS 5:** experimental e desligado de fábrica. Só para GeForce RTX 50, com um arquivo da NVIDIA que não vem com o FAVELA. Pesa bastante, e a imagem ainda não foi aprovada.
 - **Voz por IA:** aparece no lançador, mas travada.
 - **Limpeza da memória de vídeo** quando ela passa do limite do Windows.
 - **Reflex 2**, mecânicas (primeira pessoa, campo de visão e outras) e o FPS da comunidade.

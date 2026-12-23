@@ -88,7 +88,7 @@ O Windows pode avisar que o instalador não é assinado: escolha *Mais informaç
 | **Com defeitos** | Jogar sem ray tracing: a luz ao ar livre sai errada |
 | **Não testamos** | Placas AMD (FSR 4, FSR 3.1, Anti-Lag 2) e Intel (XeSS): o código está lá, falta a placa |
 | **Ainda não** | Vozes em português: só há em inglês |
-| **Ainda não** | DLSS 5: a opção aparece, mas não pode ser ligada |
+| **Experimental** | DLSS 5, desligado de fábrica: só em GeForce RTX 50, com um arquivo da NVIDIA que não vem junto |
 
 A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>Os defeitos de hoje estão em [Problemas conhecidos](docs/PROBLEMAS-CONHECIDOS.md).
 
@@ -129,7 +129,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 **Experimental, desligado de fábrica**
 
-- **Cortes de tempo do processador e da placa:** mais de vinte mudanças novas no preparo e no envio dos quadros, na geometria, nos shaders e no ray tracing.
+- **Cortes de tempo do processador e da placa:** mais de vinte mudanças novas no preparo e no envio dos quadros, na geometria, nos shaders e no ray tracing; **sete delas, todas do processador, já saem ligadas**.
 - **Ajustes por marca de placa e de processador (AMD, Intel e NVIDIA):** estes ligam sozinhos, só nas peças a que servem, e não foram testados nelas.
 - **Consertos em teste:** rosto escuro com maquiagem, pontos soltos nos reflexos da água e no asfalto, clarões no cabelo, janelas distantes piscando e engasgo ao salvar.
 - **Limite de espera do Reflex** e **F9 em níveis** continuam como opção, desligados de fábrica.

@@ -88,7 +88,7 @@ This is a single PC and a single scene; your result will differ. Frame generatio
 | **With defects** | Playing without ray tracing: outdoor light comes out wrong |
 | **Not tested by us** | AMD (FSR 4, FSR 3.1, Anti-Lag 2) and Intel (XeSS) cards: the code is there, we lack the card |
 | **Not yet** | Portuguese voices: only English is available |
-| **Not yet** | DLSS 5: the option shows, but cannot be turned on |
+| **Experimental** | DLSS 5, off by default: GeForce RTX 50 only, with an NVIDIA file that is not included |
 
 The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today's defects are in [Known issues](docs/KNOWN-ISSUES.md).
 
@@ -129,7 +129,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 **Experimental, off by default**
 
-- **Processor and graphics card time cuts:** more than twenty new changes in how frames are prepared and sent, in geometry, shaders and ray tracing.
+- **Processor and graphics card time cuts:** more than twenty new changes in how frames are prepared and sent, in geometry, shaders and ray tracing; **seven of them, all in the processor, already ship on**.
 - **Settings by brand of card and processor (AMD, Intel and NVIDIA):** these turn on by themselves, only on the parts they are for, and were not tested on them.
 - **Fixes being tested:** dark face with make-up, loose dots in the reflections on water and on the road, flashes in the hair, distant windows that flicker, and the hitch when saving.
 - **Reflex wait limit** and **F9 in levels** remain as options, off by default.

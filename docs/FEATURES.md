@@ -35,7 +35,7 @@
 ## Off by default
 
 - **Reflex wait limit** (DLSS tab and F10, NVIDIA only): in heavy scenes it took 5 to 10 ms off each frame, but **added 6 to 17 ms of controller delay**. Measured on a single PC, with few repetitions.
-- **DLSS 5:** the option shows, but cannot be turned on yet, because the picture has not been approved.
+- **DLSS 5:** experimental and off by default. For GeForce RTX 50 only, with an NVIDIA file that does not come with FAVELA. It is heavy, and its picture is not approved yet.
 - **AI voice:** shows in the launcher, but locked.
 - **Video memory clean-up** when it passes Windows' limit.
 - **Reflex 2**, the mechanics (first person, field of view and others) and community FPS.
