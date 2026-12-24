@@ -55,7 +55,7 @@ pub(crate) enum Call {
 }
 
 const CALLS: usize = 6;
-const NAMES: [&str; CALLS] = [
+pub(crate) const NAMES: [&str; CALLS] = [
     "ExecuteCommandLists",
     "a queue's Signal",
     "a queue's Wait",
@@ -117,7 +117,9 @@ thread_local! {
 }
 
 /// A call being timed ([`call`]).
-pub(crate) struct Timed(Option<(Call, Instant)>);
+///
+/// Its last part is when it began for the timeline (`crate::timeline`; 0 where none is kept).
+pub(crate) struct Timed(Option<(Call, Instant, u64)>);
 
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
@@ -130,12 +132,13 @@ pub(crate) fn call(what: Call) -> Timed {
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
-    Timed(Some((what, Instant::now())))
+    Timed(Some((what, Instant::now(), crate::timeline::begins())))
 }
 
 impl Drop for Timed {
     fn drop(&mut self) {
-        let Some((what, since)) = self.0 else { return };
+        let Some((what, since, kept)) = self.0 else { return };
+        crate::timeline::until_now(crate::timeline::What::Call, kept, what as u64, 0);
         INSIDE.set(false);
         let us = since.elapsed().as_micros() as u64;
         let sum = &IN[what as usize];
@@ -248,6 +251,11 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+    let kept = crate::timeline::begins();
+    let sleep = || {
+        sleep();
+        crate::timeline::slept(at, ms, kept);
+    };
     if !crate::cardzones::times() {
         return sleep();
     }

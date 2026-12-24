@@ -112,7 +112,10 @@ pub fn picture_json(f: &Facts, values: &[BenchValue], varied: bool, shown_each: 
         ),
     };
     let mode = text_of(values, "upscaler_mode").map(|m| if m == "default" { "performance" } else { m }).filter(|_| f.upscaler != "game");
-    let model = std::env::var("LARP_DLSS_PRESET").ok().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty() && f.upscaler == "dlss");
+    // FAVELA (23/12): the preset the driver runs in place of the one asked, where the run looks (`LARP_DLSS_SAY_MODEL`).
+    let model = larp_gpu::dlss::driver_model()
+        .or_else(|| std::env::var("LARP_DLSS_PRESET").ok().map(|m| m.trim().to_owned()))
+        .filter(|m| !m.is_empty() && f.upscaler == "dlss");
     format!(
         "{{\"saida\":{},\"interna\":{},\"interna_variou\":{varied},\"modo_tela\":{},\"hz\":{},\"hdr\":{},\"rt\":{},\"upscaler\":{},\"upscaler_modo\":{},\
          \"upscaler_modelo\":{},\"ray_reconstruction\":{},\"geracao\":{generation},\"limite_fps\":{},\"sync_interval\":{},\"reflex\":{},\"perfil\":{}}}",

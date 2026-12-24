@@ -51,6 +51,9 @@
 //! - [`BARRIERS`] (not on unless asked): a `dx.op.barrier` whose mode bits
 //!   an earlier barrier of its block holds, with no memory access, lane
 //!   operation or call with an effect between them, is left out.
+//! - [`EARLY`] (not among `LARP_SHADER_OPT`'s; per program, `LARP_EARLY_READS`):
+//!   a read that waits for a branch only because of where it stands goes up
+//!   above it (`opt/early.rs`).
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -105,6 +108,13 @@ mod foldcache;
 #[allow(unused_imports)]
 pub(crate) use foldcache::FoldCache;
 
+// FAVELA (22/12, s28-demora): reads taken up out of the branches that hold them back
+// (`LARP_EARLY_READS`).
+mod early;
+pub(crate) use early::early_done;
+#[cfg(test)]
+pub(crate) use early::thread_early_done;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -142,13 +152,29 @@ pub const SIBLINGS: u32 = 512;
 const SIBLINGS_MOST: usize = 32;
 /// How deep below a table read [`SIBLINGS`] follows the arithmetic of its place.
 const SIBLINGS_DEPTH: u32 = 6;
+/// FAVELA (22/12, s28-demora): reads that wait for a branch only because of where they stand
+/// go up above it, with the arithmetic of their places (`opt/early.rs`, `LARP_EARLY_READS`): the
+/// reads that every lane there makes anyway. A program's own choice (`emit::early_reads_passes`),
+/// so not in [`MODULE`], [`DEFAULT`] or [`ALL`].
+pub const EARLY: u32 = 1024;
+/// With [`EARLY`]: also a read in a branch that may not be taken, at a place the same for the
+/// whole group, through a view that is read there anyway.
+pub const EARLY_UNIFORM: u32 = 2048;
+/// With [`EARLY_UNIFORM`]: at a place of each lane's own too.
+pub const EARLY_LANES: u32 = 4096;
+/// FAVELA (22/12, s28-idiomas): not a pass over the module: a float class test of a constant mask
+/// that one comparison answers (a NaN, an infinity, a finite number, and the opposite of each) is
+/// lowered as that comparison (`lower.rs`, `class_compared` and `class_compare`). Not in
+/// [`DEFAULT`].
+pub const CLASS: u32 = 16384;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM | BARRIERS | SIBLINGS;
 /// The passes that run when `LARP_SHADER_OPT` is unset: every one but
 /// [`LICM`] and [`BARRIERS`] (127, what every pass was before them).
 pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
-/// Every pass (1023).
-pub const ALL: u32 = MODULE | FIRST;
+/// Every pass and form (17407: 1024 to 4096 are left to the passes a program chooses by itself,
+/// `LARP_EARLY_READS`).
+pub const ALL: u32 = MODULE | FIRST | CLASS;
 
 /// `LARP_LICM_CBUF`: which reads [`LICM`] may move out of a loop from a block
 /// of it that runs only on some rounds ([`Module::can_hoist`]). 0: none.
@@ -493,7 +519,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM | EARLY) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -526,6 +552,14 @@ impl Module {
                 if !changed {
                     break;
                 }
+            }
+            // Once the rounds have left each value once, and before reads side by side become one.
+            // What went up into one block out of several may be one value there.
+            if passes & EARLY != 0
+                && self.early_reads(passes) != 0
+                && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0
+            {
+                self.merge(passes);
             }
             if passes & LOADS != 0 && self.coalesce_loads() {
                 self.merge(passes);
@@ -2238,7 +2272,7 @@ impl Module {
 
     /// Whether `i` reads the root view of [`ROOT_CBV_SPACE`] at one of
     /// `slots`.
-    fn host_slot_read(&self, i: u32, slots: &[u8]) -> bool {
+    pub(super) fn host_slot_read(&self, i: u32, slots: &[u8]) -> bool {
         let call = |v: V, name: &str| -> Option<&[V]> {
             let V::Inst(a) = v else { return None };
             let Op::Call(f, args) = &self.insts[a as usize].op else {
@@ -4701,6 +4735,11 @@ impl Module {
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
     fn drop_dead(&mut self) {
+        self.drop_dead_but(None);
+    }
+
+    /// [`Self::drop_dead`], and `kept` stays, with what it is made of, though nothing reads it yet.
+    pub(super) fn drop_dead_but(&mut self, kept: Option<V>) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -4725,6 +4764,9 @@ impl Module {
             if let Some(Term::CondBr(c, ..)) = blk.term {
                 mark(&mut live, &mut work, c);
             }
+        }
+        if let Some(v) = kept {
+            mark(&mut live, &mut work, v);
         }
         while let Some(i) = work.pop() {
             for_each_operand(&self.insts[i as usize].op, |v| {
@@ -4843,8 +4885,9 @@ impl Module {
             old += 1;
             used[old - 1]
         });
+        // (A stale number in an instruction out of its block, as in `drop_unused_functions`.)
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if used.get(g as usize).is_some_and(|&u| u) => V::Global(new[g as usize]),
             v => v,
         };
         for inst in &mut self.insts {
@@ -5219,7 +5262,7 @@ impl Module {
     }
 
     /// The function `v` is a call of and its operands, when it is one.
-    fn call_of(&self, v: V) -> Option<(&str, &[V])> {
+    pub(super) fn call_of(&self, v: V) -> Option<(&str, &[V])> {
         let V::Inst(a) = v else { return None };
         let Op::Call(f, args) = &self.insts[a as usize].op else {
             return None;

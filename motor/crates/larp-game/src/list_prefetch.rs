@@ -36,6 +36,19 @@ pub const PARTS_FLAGS: usize = 0x33D;
 pub const SKINNED: [u32; 2] = [6, 0x1B];
 /// In the object [`SHARED`] points to: its array of parts.
 pub const SHARED_PARTS: usize = 0x90;
+/// A part in that array. The loop over a skinned object's parts has the part
+/// in rbp and steps by this; a part the object's masks leave out is passed
+/// over before a byte of it is read.
+pub const PART_SIZE: usize = 0x40;
+
+/// In the list (rsi): how many instances it has, and where they are. The
+/// function that adds one (+0x4e93bd0, the list in rcx) takes the place at
+/// that count, writes the instance's first line whole and then changes a
+/// field of its second (`and [instance + 0x48], mask`), which has to be
+/// there first.
+pub const INSTANCE_COUNT: usize = 0x24;
+pub const INSTANCES: usize = 0x28;
+pub const INSTANCE_SIZE: usize = 0x60;
 
 /// In a model: what it holds first of all, and its table (may be null).
 pub const MODEL_HEAD: usize = 0x10;
@@ -59,6 +72,18 @@ pub struct ListPrefetch {
     /// counts, the choice of the array, the tests of an object, the step,
     /// the kinds that go elsewhere, and the walk from the model.
     pub checked: &'static [Site],
+    /// `vmovaps xmm0, [rbp + 0x20]`: the first read of a part, at the top of
+    /// what the loop over a skinned object's parts does for a part it keeps
+    /// (rbp the part, rsi the list). One instruction of five bytes; the only
+    /// branch to it is the one just before it. No register is known to be
+    /// free here, nor the flags.
+    pub part: Site,
+    /// The code the part's and the instances' fetches rest on, compared and
+    /// left as it is: the branch to the part's first read and the read after
+    /// it, the loop's step, the list handed on as it came, and where the
+    /// function that adds an instance takes the count, the instances and the
+    /// new one's place.
+    pub checked_more: &'static [Site],
 }
 
 pub(crate) const LIST_PREFETCH: ListPrefetch = ListPrefetch {
@@ -150,6 +175,58 @@ pub(crate) const LIST_PREFETCH: ListPrefetch = ListPrefetch {
         // lea rax, [rdx + 0x298]; mov rbp, [rax]
         Site { rva: 0x326_44F4, old: &[0x48, 0x8D, 0x82, 0x98, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x28] },
     ],
+    part: Site { rva: 0x326_48E1, old: &[0xC5, 0xF8, 0x28, 0x45, 0x20] },
+    checked_more: &[
+        Site {
+            rva: 0x326_48C7,
+            old: &[
+                0x75, 0x18, // jne: the part's first read
+                0x4C, 0x89, 0xE0, // mov rax, r12
+                0x48, 0xC1, 0xE8, 0x05, // shr rax, 5
+                0x8B, 0x84, 0x84, 0x80, 0x03, 0x00, 0x00, // mov eax, [rsp + 4*rax + 0x380]
+                0x44, 0x0F, 0xA3, 0xE0, // bt eax, r12d
+                0x0F, 0x83, 0xAC, 0x0F, 0x00, 0x00, // jae: the next part
+            ],
+        },
+        // vbroadcastss xmm1, [rbp + 0x1c]
+        Site { rva: 0x326_48E6, old: &[0xC4, 0xE2, 0x79, 0x18, 0x4D, 0x1C] },
+        Site {
+            rva: 0x326_588D,
+            old: &[
+                0x49, 0xFF, 0xC4, // inc r12
+                0x48, 0x83, 0xC5, 0x40, // add rbp, 0x40
+                0x4C, 0x39, 0xA4, 0x24, 0x78, 0x01, 0x00, 0x00, // cmp [rsp + 0x178], r12
+                0x0F, 0x85, 0xED, 0xEF, 0xFF, 0xFF, // jne: the next part
+            ],
+        },
+        // mov rcx, rsi (the list, for the instance a part adds)
+        Site { rva: 0x326_58CE, old: &[0x48, 0x89, 0xF1] },
+        Site {
+            rva: 0x4E9_3C68,
+            old: &[
+                0x44, 0x8B, 0x59, 0x24, // mov r11d, [rcx + 0x24]
+                0x44, 0x3B, 0x59, 0x20, // cmp r11d, [rcx + 0x20]
+            ],
+        },
+        Site {
+            rva: 0x4E9_3CB3,
+            old: &[
+                0x48, 0x8B, 0x41, 0x28, // mov rax, [rcx + 0x28]
+                0x41, 0x8D, 0x73, 0x01, // lea esi, [r11 + 1]
+            ],
+        },
+        Site {
+            rva: 0x4E9_3CC5,
+            old: &[
+                0x89, 0x71, 0x24, // mov [rcx + 0x24], esi
+                0x4B, 0x8D, 0x34, 0x5B, // lea rsi, [r11 + 2*r11]
+                0x48, 0xC1, 0xE6, 0x05, // shl rsi, 5
+                0x48, 0x01, 0xC6, // add rsi, rax
+            ],
+        },
+        // and [rsi + 0x48], rbx
+        Site { rva: 0x4E9_3D0E, old: &[0x48, 0x21, 0x5E, 0x48] },
+    ],
 };
 
 #[cfg(test)]
@@ -180,6 +257,58 @@ mod tests {
         // The loop's jump back goes to the choice of the array.
         let step = LIST_PREFETCH.checked.iter().find(|s| s.rva == 0x326_28FB).unwrap();
         assert_eq!((step.rva + step.old.len()).wrapping_add_signed(disp(0x326_28FB, 8) as isize), choice.rva);
+    }
+
+    /// The site among those of the parts and the instances at `rva`.
+    fn more(rva: usize) -> &'static [u8] {
+        LIST_PREFETCH.checked_more.iter().find(|s| s.rva == rva).expect("in the table").old
+    }
+
+    /// A part's first read is where the one branch to it goes, the next read
+    /// follows it at once, and the loop steps by a part and goes back to its
+    /// top, past which nothing of the part is read before that branch.
+    #[test]
+    fn the_parts_loop_is_the_one_the_code_names() {
+        let part = &LIST_PREFETCH.part;
+        // One whole instruction, as long as the call that takes its place.
+        assert_eq!(part.old.len(), 5);
+        // jne, 8-bit displacement.
+        let enter = more(0x326_48C7);
+        assert_eq!(enter[0], 0x75);
+        assert_eq!(0x326_48C7 + 2 + enter[1] as usize, part.rva);
+        // What follows the branch falls into the read too, or leaves the part.
+        assert_eq!(0x326_48C7 + enter.len(), part.rva);
+        assert_eq!(part.rva + part.old.len(), 0x326_48E6);
+        let step = more(0x326_588D);
+        // add rbp, imm8
+        assert_eq!(step[3..6], [0x48, 0x83, 0xC5]);
+        assert_eq!(step[6] as usize, PART_SIZE);
+        let back = i32::from_le_bytes(step[17..21].try_into().unwrap());
+        let top = (0x326_588D + step.len()).wrapping_add_signed(back as isize);
+        assert_eq!(top, 0x326_488F);
+        assert!(top < 0x326_48C7);
+    }
+
+    /// The list's count and array of instances, and an instance's size, as
+    /// the function that adds one has them.
+    #[test]
+    fn the_instances_are_where_the_code_names() {
+        // mov r11d, [rcx + disp8]
+        assert_eq!(more(0x4E9_3C68)[..3], [0x44, 0x8B, 0x59]);
+        assert_eq!(more(0x4E9_3C68)[3] as usize, INSTANCE_COUNT);
+        // mov rax, [rcx + disp8]
+        assert_eq!(more(0x4E9_3CB3)[..3], [0x48, 0x8B, 0x41]);
+        assert_eq!(more(0x4E9_3CB3)[3] as usize, INSTANCES);
+        let place = more(0x4E9_3CC5);
+        // mov [rcx + disp8], esi: the count goes up by the one taken.
+        assert_eq!(place[2] as usize, INSTANCE_COUNT);
+        // lea rsi, [r11 + 2*r11]; shl rsi, imm8
+        assert_eq!(place[3..7], [0x4B, 0x8D, 0x34, 0x5B]);
+        assert_eq!(place[7..10], [0x48, 0xC1, 0xE6]);
+        assert_eq!(3usize << place[10], INSTANCE_SIZE);
+        // and [rsi + disp8], rbx: a field of the instance's second line.
+        let changed = more(0x4E9_3D0E)[3] as usize;
+        assert!((0x40..INSTANCE_SIZE).contains(&changed));
     }
 
     #[test]

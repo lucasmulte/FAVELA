@@ -379,6 +379,16 @@ mod gpu {
             ("v_max_f32 -> v_cvt_f16_f32", vec![vop2(0x10, 5, v(1), 2)]),
             ("v_floor_f32 -> v_cvt_f16_f32", vec![vop1(0x24, 5, v(1))]),
             ("v_fract_f32 -> v_cvt_f16_f32", vec![vop1(0x20, 5, v(1))]),
+            // FAVELA fa-gi (16/12): a clamp by a number before the narrowing (the GI programs'
+            // `v_med3_f32(x, -65504, limit)`): never a NaN, so the safe form skips the repair
+            // (`Module::never_nan_f32`); the result must still be the exact path's.
+            ("v_max_f32 0.5 -> v_cvt_f16_f32", vec![vop2(0x10, 5, 255, 1), 0x3F00_0000]),
+            ("v_min_f32 -65504 -> v_cvt_f16_f32", vec![vop2(0x0F, 5, 255, 1), 0xC77F_E000]),
+            ("v_med3_f32 x,-65504,y -> v_cvt_f16_f32", {
+                let mut b = vop3(0x157, 5, [v(1), 255, v(2)], false, 0).to_vec();
+                b.push(0xC77F_E000);
+                b
+            }),
         ] {
             ps.push(Program {
                 name,
@@ -397,6 +407,104 @@ mod gpu {
             });
         }
         ps
+    }
+
+    /// With `LARP_NATIVE_FP16_LISTED_FULL` a listed program is written as without the safe form,
+    /// for every program of the card test; off, as the safe form writes it (no card needed: only
+    /// what is emitted is compared).
+    #[test]
+    fn a_listed_program_keeps_the_full_form_when_asked() {
+        super::super::lower::TEST_HOST_NATIVE_FP16.set(Some(true));
+        let mut told_apart = 0;
+        for p in programs() {
+            let full = built(Mode::Full, &p.body);
+            assert!(native_low_precision(&full.dxil), "{}: the full form asks for no 16-bit operations", p.name);
+            super::super::TEST_NATIVE_FP16_LISTED_FULL.set(Some(false));
+            let safe = built(Mode::Safe, &p.body);
+            super::super::TEST_NATIVE_FP16_LISTED_FULL.set(Some(true));
+            let listed = built(Mode::Safe, &p.body);
+            super::super::TEST_NATIVE_FP16_LISTED_FULL.set(None);
+            assert!(listed.dxil == full.dxil, "{}: a listed program must keep the full form", p.name);
+            told_apart += usize::from(safe.dxil != full.dxil);
+        }
+        super::super::lower::TEST_HOST_NATIVE_FP16.set(None);
+        assert!(told_apart > 0, "the two forms are the same code everywhere: the test says nothing");
+    }
+
+    /// The safe form writes no NaN repair after the narrowing of a value that is never a NaN
+    /// (`Module::never_nan_f32`), or that is one only as the host's arithmetic makes it: its code
+    /// there is the full form's. Where a NaN of another kind can come, the repair stays (no card
+    /// needed: only what is emitted is compared).
+    #[test]
+    fn a_value_never_a_nan_is_narrowed_without_the_repair() {
+        super::super::lower::TEST_HOST_NATIVE_FP16.set(Some(true));
+        let all = programs();
+        let alike = |name: &str| {
+            let p = all.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no program {name}"));
+            built(Mode::Safe, &p.body).dxil == built(Mode::Full, &p.body).dxil
+        };
+        for name in [
+            "v_max_f32 0.5 -> v_cvt_f16_f32",
+            "v_min_f32 -65504 -> v_cvt_f16_f32",
+            "v_med3_f32 x,-65504,y -> v_cvt_f16_f32",
+            "v_add_f32 -> v_cvt_f16_f32",
+        ] {
+            assert!(alike(name), "{name}: a repair of a NaN that cannot be");
+        }
+        for name in [
+            "v_mov_b32 -> v_cvt_f16_f32",
+            "v_max_f32 -> v_cvt_f16_f32",
+            "v_floor_f32 -> v_cvt_f16_f32",
+            "v_fract_f32 -> v_cvt_f16_f32",
+        ] {
+            assert!(!alike(name), "{name}: a NaN of its own is not repaired");
+        }
+        super::super::lower::TEST_HOST_NATIVE_FP16.set(None);
+    }
+
+    /// The programs of `LARP_NATIVE_FP16_PROGRAMS=gi` in the three forms, as on a host of 32-lane
+    /// waves: their containers from the folder `LARP_TEST_SHADERS` (the title's, not in the
+    /// repository; without it nothing is said). Says the instructions of each and whether the safe
+    /// form is the full one, and validates them where `dxil.dll` is.
+    #[test]
+    fn the_gi_programs_in_the_three_forms() {
+        let Some(dir) = std::env::var_os("LARP_TEST_SHADERS") else {
+            eprintln!("the_gi_programs_in_the_three_forms: SKIPPED, nothing translated (LARP_TEST_SHADERS is not set)");
+            return;
+        };
+        static GI: [u64; 2] = [0x0a5d_4f90_47b3_dce4, 0x17e7_3620_4a05_a105];
+        assert!(super::super::NATIVE_FP16_GI.iter().all(|h| GI.contains(h)));
+        super::super::lower::TEST_HOST_NATIVE_FP16.set(Some(true));
+        // (the whole process's, and left so: the other tests of the folder ask for the same)
+        super::super::set_host_max_wave(32);
+        for hash in GI {
+            let path = std::path::Path::new(&dir).join(format!("{hash:016x}.compute.cdxil"));
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let made = |mode: Mode| {
+                let list: &'static [u64] = if mode == Mode::Exact { &[] } else { &GI };
+                let before = super::super::TEST_NATIVE_FP16_PROGRAMS.with(|c| c.replace(Some(list)));
+                let (shader, kept) = super::super::with_listing(|| {
+                    super::super::with_native_fp16_safe(mode == Mode::Safe, || super::super::translate(&bytes))
+                });
+                super::super::TEST_NATIVE_FP16_PROGRAMS.with(|c| c.set(before));
+                let shader = shader.unwrap_or_else(|e| panic!("{hash:016x} {mode:?}: {e:?}"));
+                if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+                    v.validate(&mut shader.dxil.clone()).unwrap_or_else(|e| panic!("{hash:016x} {mode:?}: {e:?}"));
+                }
+                let count: usize = kept.expect("the module's listing").1.values().sum();
+                (count, shader.dxil)
+            };
+            let (exact, full, safe) = (made(Mode::Exact), made(Mode::Full), made(Mode::Safe));
+            eprintln!(
+                "fp16 gi: {hash:016x}: {} instructions by bits, {} in the full form, {} in the safe one{}",
+                exact.0,
+                full.0,
+                safe.0,
+                if full.1 == safe.1 { ", the same code" } else { "" }
+            );
+            assert!(full.0 <= safe.0 && safe.0 < exact.0, "{hash:016x}");
+        }
+        super::super::lower::TEST_HOST_NATIVE_FP16.set(None);
     }
 
     fn is_nan(bits: u32, half: bool) -> bool {

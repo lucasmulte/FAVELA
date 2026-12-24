@@ -189,6 +189,12 @@ pub(crate) fn promoted(def: &Setting) -> When {
     if def.target == Target::RainFix && crate::rainfix::available() {
         return When::Now;
     }
+    // (FAVELA 23/12: the local lights' ray shadows, where their hold is released and the host
+    // traces rays: a change reaches the picture at the next start, as upstream has the row;
+    // held, or with no rays (where every opening gives the title the least), as its row says)
+    if def.key == larp_game::settings::RT_LOCAL_SHADOWS_KEY && !rays_too_held() && larp_gpu::host_ray_tracing() {
+        return larp_game::settings::RT_LOCAL_SHADOWS_WHEN;
+    }
     let backend = def.target == Target::FrameGenerationBackend && larp_gpu::slfg::backend_live();
     let reflection = def.key == REFLECTION_KEY && reflection_live();
     promoted_by(def, backend, reflection)
@@ -375,16 +381,17 @@ fn effective_block_value(
 
 /// What the title's ray option `s` is held at, whatever the settings file says of it: while
 /// the host traces no rays (`rays` false, [`larp_game::settings::HELD_WITHOUT_RAYS`]) and,
-/// where its programs do not translate, with them too
-/// ([`larp_game::settings::HELD_WITH_RAYS_TOO`], FAVELA).
+/// for those nothing has yet run in the game with them, with them too
+/// ([`larp_game::settings::HELD_WITH_RAYS_TOO`], FAVELA; unless released, [`rays_too_held`]).
 fn held_ray_option(s: &Setting, rays: bool) -> Option<f64> {
-    held_ray_in(s, rays, bvh_quality_held())
+    held_ray_in(s, rays, bvh_quality_held(), rays_too_held())
 }
 
-/// [`held_ray_option`], with the structures' quality one of those held (`structures`) or not.
-fn held_ray_in(s: &Setting, rays: bool, structures: bool) -> Option<f64> {
+/// [`held_ray_option`], with the structures' quality one of those held (`structures`) or not,
+/// and the hold with the host's rays standing (`too`) or released.
+fn held_ray_in(s: &Setting, rays: bool, structures: bool, too: bool) -> Option<f64> {
     use larp_game::settings::{HELD_WITH_RAYS_TOO, HELD_WITHOUT_RAYS};
-    if rays && !HELD_WITH_RAYS_TOO.contains(&s.key) {
+    if rays && !(too && HELD_WITH_RAYS_TOO.contains(&s.key)) {
         return None;
     }
     if s.key == larp_game::settings::BVH_QUALITY_KEY && !structures {
@@ -482,6 +489,34 @@ fn gi_elsewhere_in(s: &Setting, asked: Option<f64>, hold: GiHold) -> bool {
 fn gi_hold() -> GiHold {
     static HELD: std::sync::OnceLock<GiHold> = std::sync::OnceLock::new();
     *HELD.get_or_init(|| GiHold::of(std::env::var(larp_game::settings::GI_ULTRA_HELD_ENV).ok().as_deref()))
+}
+
+/// Whether the options of [`larp_game::settings::HELD_WITH_RAYS_TOO`] (the local lights' ray
+/// shadows) are held at their least with the host's rays too, read once: unless
+/// `LARP_RT_LOCAL_SHADOWS_HELD` is `0` or `off` (FAVELA 23/12). Their programs translate with
+/// ray queries since 10/12 and nothing has run them in the game: released, the title is given
+/// what the settings say of the option, the menu stops saying it is held, and a change of it
+/// waits for the next start ([`promoted`]). The log says so once, where it is released.
+pub(crate) fn rays_too_held() -> bool {
+    static HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HELD.get_or_init(|| {
+        let held = rays_too_held_of(std::env::var(larp_game::settings::RT_LOCAL_SHADOWS_HELD_ENV).ok().as_deref());
+        if !held {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "ray tracing: {} released ({}=0): with the host's rays the title is given what the settings say of it \
+                 (unset: held at low, as since 07/12); its programs are the shadow mask's CS_TraceShadowRays_*",
+                larp_game::settings::RT_LOCAL_SHADOWS_KEY,
+                larp_game::settings::RT_LOCAL_SHADOWS_HELD_ENV
+            );
+        }
+        held
+    })
+}
+
+/// [`rays_too_held`] of the variable's value: released by `0` and `off` alone.
+fn rays_too_held_of(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off"))
 }
 
 /// Whether the title's structures' quality is held at its least without rays (FAVELA 22/12),
@@ -1206,18 +1241,18 @@ fn status_of(o: &Opt) -> String {
 /// How an option stands, where the layer can say: a line for the menu, empty
 /// with nothing to say.
 fn status(def: &Setting) -> String {
-    ray_status(def, larp_gpu::host_ray_tracing())
+    ray_status(def, larp_gpu::host_ray_tracing(), rays_too_held())
         .map_or_else(|| ours_status(def.target), |key| larp_core::i18n::text(key).to_owned())
 }
 
 /// The text's key for a ray-tracing option of the title's that waits (FAVELA): for the host's
-/// rays (`rays` false: with no ray that meets anything it only takes time from the card), or
-/// for its programs to translate.
-fn ray_status(def: &Setting, rays: bool) -> Option<&'static str> {
+/// rays (`rays` false: with no ray that meets anything it only takes time from the card), or,
+/// while it is held with them too (`too`, [`rays_too_held`]), for its release.
+fn ray_status(def: &Setting, rays: bool, too: bool) -> Option<&'static str> {
     if !rays {
         return (def.key.starts_with("rt_") || def.key == "bvh_quality").then_some("status.rt_absent");
     }
-    larp_game::settings::HELD_WITH_RAYS_TOO.contains(&def.key).then_some("status.rt_not_yet")
+    (too && larp_game::settings::HELD_WITH_RAYS_TOO.contains(&def.key)).then_some("status.rt_not_yet")
 }
 
 /// How one of the layer's own options stands, where it can say: a line
@@ -1335,7 +1370,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{GiHold, LAYER_KEYS, SETTINGS, console_of, file, gi_elsewhere_in, gi_held_elsewhere, gi_hold, held_gi_in, held_gi_option, held_ray_in, held_ray_option, host_rt_of, layer_value_in, ray_status};
+    use super::{GiHold, LAYER_KEYS, SETTINGS, console_of, file, gi_elsewhere_in, gi_held_elsewhere, gi_hold, held_gi_in, held_gi_option, held_ray_in, held_ray_option, host_rt_of, layer_value_in, ray_status, rays_too_held, rays_too_held_of};
 
     #[test]
     fn the_hosts_rays_are_the_files_and_off_without_it() {
@@ -1403,9 +1438,12 @@ mod layer_tests {
         for (key, _) in larp_game::settings::HELD_WITHOUT_RAYS {
             // (each held at one of its own values: the first, the least the title takes)
             let least = Some(of(key).choices[0].value);
-            assert_eq!(held_ray_in(of(key), false, true), least, "{key}");
+            assert_eq!(held_ray_in(of(key), false, true, true), least, "{key}");
             let too = larp_game::settings::HELD_WITH_RAYS_TOO.contains(key);
-            assert_eq!(held_ray_in(of(key), true, true), least.filter(|_| too), "{key}");
+            assert_eq!(held_ray_in(of(key), true, true, true), least.filter(|_| too), "{key}");
+            // (the hold with the rays released: none is held with them, each still without)
+            assert_eq!(held_ray_in(of(key), true, true, false), None, "{key}");
+            assert_eq!(held_ray_in(of(key), false, true, false), least, "{key}");
         }
         for rays in [false, true] {
             assert_eq!(held_ray_option(of("taa"), rays), None);
@@ -1413,11 +1451,14 @@ mod layer_tests {
         }
     }
 
-    /// The local lights' traced shadow mask has programs that do not translate: the title is
-    /// never asked for it, with the host's rays either. The other three are released by them.
+    /// The local lights' traced shadow mask has run in no game yet (its programs translate
+    /// since 10/12): unless its hold is released, the title is never asked for it, with the
+    /// host's rays either. The other three are released by them. The tests run without
+    /// `LARP_RT_LOCAL_SHADOWS_HELD` in the environment, so the hold stands.
     #[test]
     fn the_local_lights_ray_shadows_stay_at_their_least_with_rays() {
         let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        assert!(rays_too_held());
         assert_eq!(held_ray_option(of("rt_local_shadows"), true), Some(0.0));
         for key in ["rt_lod_light_shadows", "rt_dynamic_shadows", "rt_directional_shadows"] {
             assert_eq!(held_ray_option(of(key), true), None, "{key}");
@@ -1427,13 +1468,36 @@ mod layer_tests {
             assert!(larp_game::settings::HELD_WITHOUT_RAYS.iter().any(|h| h.0 == *key), "{key}");
         }
         // The menu says so of that option, and nothing of those that act.
-        assert!(!ray_status(of("rt_local_shadows"), true).unwrap().is_empty());
-        assert_ne!(ray_status(of("rt_local_shadows"), true), ray_status(of("rt_local_shadows"), false));
-        assert_eq!(ray_status(of("rt_directional_shadows"), true), None);
-        assert!(ray_status(of("rt_directional_shadows"), false).is_some());
-        assert!(ray_status(of("bvh_quality"), false).is_some());
-        assert_eq!(ray_status(of("bvh_quality"), true), None);
-        assert_eq!(ray_status(of("taa"), false), None);
+        assert!(!ray_status(of("rt_local_shadows"), true, true).unwrap().is_empty());
+        assert_ne!(ray_status(of("rt_local_shadows"), true, true), ray_status(of("rt_local_shadows"), false, true));
+        assert_eq!(ray_status(of("rt_directional_shadows"), true, true), None);
+        assert!(ray_status(of("rt_directional_shadows"), false, true).is_some());
+        assert!(ray_status(of("bvh_quality"), false, true).is_some());
+        assert_eq!(ray_status(of("bvh_quality"), true, true), None);
+        assert_eq!(ray_status(of("taa"), false, true), None);
+    }
+
+    /// FAVELA (23/12): `LARP_RT_LOCAL_SHADOWS_HELD=0` (or `off`) releases that hold, and
+    /// nothing else does: with the host's rays the title is then given what the settings say
+    /// of the local lights' ray shadows, the menu says nothing of a hold, and a change of the
+    /// option waits for the next start. Without the host's rays it is held as every ray option.
+    #[test]
+    fn the_local_lights_ray_shadows_are_released_by_their_switch_alone() {
+        for held in [None, Some(""), Some("1"), Some("on"), Some("low"), Some("no"), Some("false")] {
+            assert!(rays_too_held_of(held), "{held:?}");
+        }
+        for released in ["0", "off", " OFF ", "Off"] {
+            assert!(!rays_too_held_of(Some(released)), "{released:?}");
+        }
+        let local = SETTINGS.iter().find(|s| s.key == larp_game::settings::RT_LOCAL_SHADOWS_KEY).unwrap();
+        assert_eq!(held_ray_in(local, true, true, false), None, "released: as the settings say");
+        assert_eq!(held_ray_in(local, true, false, false), None);
+        assert_eq!(held_ray_in(local, false, true, false), Some(0.0), "no rays: at its least all the same");
+        assert_eq!(ray_status(local, true, false), None, "released: the menu says nothing of a hold");
+        assert_eq!(ray_status(local, false, false), Some("status.rt_absent"));
+        // (held, the row's own `when`; the one a released option takes waits for a start)
+        assert_eq!(super::promoted(local), local.when);
+        assert!(matches!(larp_game::settings::RT_LOCAL_SHADOWS_WHEN, larp_game::settings::When::Start(_)));
     }
 
     /// FAVELA (23/12): ultra asked for is given as asked, and only no level asked
@@ -1486,14 +1550,14 @@ mod layer_tests {
     #[test]
     fn the_structures_quality_is_held_at_its_least_without_rays() {
         let bvh = SETTINGS.iter().find(|s| s.key == larp_game::settings::BVH_QUALITY_KEY).unwrap();
-        assert_eq!(held_ray_in(bvh, false, true), Some(0.0));
+        assert_eq!(held_ray_in(bvh, false, true, true), Some(0.0));
         for rays in [false, true] {
-            assert_eq!(held_ray_in(bvh, rays, false), None);
+            assert_eq!(held_ray_in(bvh, rays, false, true), None);
         }
-        assert_eq!(held_ray_in(bvh, true, true), None);
+        assert_eq!(held_ray_in(bvh, true, true, true), None);
         // (the others are held without rays whatever is said of this one)
         let shadows = SETTINGS.iter().find(|s| s.key == "rt_directional_shadows").unwrap();
-        assert_eq!(held_ray_in(shadows, false, false), Some(0.0));
+        assert_eq!(held_ray_in(shadows, false, false, true), Some(0.0));
     }
 
     /// FAVELA (22/12): by itself on a processor of few threads alone; the one this project is

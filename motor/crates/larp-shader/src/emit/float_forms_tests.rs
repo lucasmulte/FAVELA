@@ -106,6 +106,48 @@ fn legacy_z_off_writes_the_same_code() {
     assert_ne!(build_valu_cs(&p.1).dxil, strict.dxil, "LARP_LEGACY_Z=1 must write another code there");
 }
 
+/// `LARP_ZERO_RULE_ONCE` (FAVELA, 22/12 and 23/12): off, the code is the code of before for every
+/// legacy program of the card test. With the proofs alone (`p0`), a product with a constant factor
+/// or of two factors converted from integers gets another code, and one of two factors nothing is
+/// known of keeps the code of before to the byte, though the pass looked at it and had its zero
+/// loaded; with the zero asked of the product too (`p0 depois`, what `LARP_LEGACY_AFTER` did and
+/// the proofs) that one gets another, and no other does (no card needed: only what is emitted is
+/// compared). Two factors held between constants are of those nothing is known of: the proofs do
+/// not read the exact form of a `v_med3_f32`.
+#[cfg(windows)]
+#[test]
+fn a_legacy_product_is_written_another_way_only_where_the_words_say() {
+    use super::buffer_tests::gpu::build_valu_cs;
+    use super::with_zero_rule_once;
+    let (mut proven, mut asked) = (0, 0);
+    for (name, body) in gpu::legacy_programs() {
+        let made = |words: &str| with_zero_rule_once(words, || build_valu_cs(&body).dxil);
+        let before = build_valu_cs(&body).dxil;
+        assert_eq!(before, made("0"), "{name}");
+        let (proofs, after) = (made("todos p0"), made("todos p0 depois"));
+        match name {
+            "v_mul_legacy_f32 v1, v2"
+            | "v_mad_legacy_f32 v1, v2, v3"
+            | "v_mul_legacy_f32 med3(v1, 0.5, 4.0), med3(v2, 0.5, 4.0)" => {
+                assert_eq!(before, proofs, "{name}");
+                assert_ne!(proofs, after, "{name}");
+                asked += 1;
+            }
+            "v_mul_legacy_f32 255.0, v1"
+            | "v_mul_legacy_f32 0.5, v1"
+            | "v_mad_legacy_f32 4.0, v1, v2"
+            | "v_mul_legacy_f32 float(i1), float(i2)" => {
+                assert_ne!(before, proofs, "{name}");
+                assert_eq!(proofs, after, "{name}");
+                proven += 1;
+            }
+            // (Where the clean-up leaves no guard there is nothing to write.)
+            _ => assert_eq!(proofs, after, "{name}"),
+        }
+    }
+    assert_eq!((proven, asked), (4, 3), "the programs with a product proven the same, and with one that is not");
+}
+
 /// `LARP_LEGACY_KPOS` (FAVELA, 16/12, fa-luz-compute): off, or on for a list without the
 /// program, the code is the code of before for every legacy program of the card test; on for
 /// every program, only the programs with a positive constant factor get another code (no card
@@ -169,7 +211,7 @@ fn the_models_order_zeros_and_skip_nans() {
 #[cfg(windows)]
 mod gpu {
     use super::super::HostShader;
-    use super::super::buffer_tests::gpu::{build_valu_cs, device, run, vgpr, vop1};
+    use super::super::buffer_tests::gpu::{adapter_name, build_valu_cs, device, run, vgpr, vop1};
     use super::super::{rdna, with_rdna_float};
     use super::{console_legacy_mul, console_max_min, denormal, same};
 
@@ -187,9 +229,14 @@ mod gpu {
     }
 
     const V_CVT_F32_I32: u16 = 0x05;
+    const V_RCP: u16 = 0x2A;
+    const V_ADD: u32 = 0x03;
     const V_MUL_LEGACY: u32 = 0x07;
     const V_MIN: u32 = 0x0F;
     const V_MAX: u32 = 0x10;
+    /// (The compare as VOP3: a lane mask in an SGPR.)
+    const V_CMP_CLASS: u32 = 0x088;
+    const V_CNDMASK: u32 = 0x101;
     const V_MAD_LEGACY: u32 = 0x140;
     const V_MED3: u32 = 0x157;
     /// Inline constants: +0.0 (the integer 0), 0.5, 1.0, -1.0, 4.0; 255 a literal dword.
@@ -307,8 +354,9 @@ mod gpu {
             Program {
                 name: "v_min_f32 v1, 1.0",
                 body: vec![vop2(V_MIN, 0, K_ONE, 1)],
+                // (The exact form has no fix-up beside a constant that is no zero: the same code.)
                 cases: singles(&HARD),
-                changes_with: rdna::MAX_MIN,
+                changes_with: 0,
                 model: Some(|[a, ..]| console_max_min(false, 1.0f32.to_bits(), a)),
             },
             Program {
@@ -450,6 +498,131 @@ mod gpu {
         programs().into_iter().filter(|p| p.name.contains("legacy")).map(|p| (p.name, p.body)).collect()
     }
 
+    /// Programs of several legacy products (name, body, cases), enough to be asked about together:
+    /// a chain and its sum, the same with a maximum that hides a NaN, and some of a reciprocal,
+    /// which is an infinity for a 0.
+    fn several_legacy_products() -> Vec<(&'static str, Vec<u32>, Vec<[u32; 4]>)> {
+        let v = vgpr;
+        let mul = |vdst: u8, src0: u16, vsrc1: u8| vop2(V_MUL_LEGACY, vdst, src0, vsrc1);
+        let add = |vdst: u8, src0: u16, vsrc1: u8| vop2(V_ADD, vdst, src0, vsrc1);
+        let chain = vec![
+            mul(5, v(1), 2),
+            mul(6, v(5), 3),
+            mul(7, v(6), 2),
+            add(5, v(5), 7),
+            mul(6, v(6), 1),
+            mul(7, v(7), 3),
+            add(5, v(5), 6),
+            mul(6, v(6), 7),
+            mul(7, v(7), 6),
+            add(5, v(5), 6),
+            mul(7, v(7), 6),
+        ];
+        let quotients = vec![
+            vop1(V_RCP, 6, v(3)),
+            mul(5, v(1), 6),
+            mul(7, v(2), 6),
+            mul(5, v(5), 2),
+            mul(7, v(7), 5),
+            add(5, v(5), 7),
+            mul(7, v(7), 1),
+            mul(5, v(5), 6),
+            add(5, v(5), 7),
+            mul(7, v(7), 6),
+            mul(5, v(5), 3),
+        ];
+        vec![
+            ("a chain of legacy products", [chain.clone(), vec![add(0, v(5), 7)]].concat(), triples(&FEW)),
+            (
+                "a chain of legacy products, not under -1",
+                [chain, vec![add(5, v(5), 7), vop2(V_MAX, 0, K_MINUS_ONE, 5)]].concat(),
+                triples(&FEW),
+            ),
+            ("legacy products of a reciprocal", [quotients, vec![add(0, v(5), 7)]].concat(), triples(&FEW)),
+        ]
+    }
+
+    /// `LARP_ZERO_RULE_ONCE` (FAVELA, 22/12 and 23/12) on the card: every legacy program and those
+    /// of several products, for every case (zeros of both signs, infinities, NaNs and denormals
+    /// included), give with the products written plainly, and asked about where nothing is proven,
+    /// what they give with the rule at each. A NaN both ways counts as the same; so does a denormal
+    /// that one of the two keeps and the other takes for 0 (the host may do either), and, but for
+    /// where every plain product is a multiply-add, the sign of a zero: that of a product too small
+    /// for the card's floats is the one thing the pass may change. Those are counted.
+    #[test]
+    #[ignore = "requires D3D12; no title"]
+    fn legacy_products_asked_about_together_give_the_rules_bits() {
+        use super::super::with_zero_rule_once;
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a hardware SM 6.6 device");
+        let small = |x: u32| x & 0x7F80_0000 == 0;
+        let mut wrong: Vec<String> = Vec::new();
+        let (mut written, mut cases_in_all, mut kept, mut signs) = (0usize, 0usize, 0usize, 0usize);
+        let single = programs().into_iter().filter(|p| p.name.contains("legacy")).map(|p| (p.name, p.body, p.cases));
+        let several = several_legacy_products();
+        let names: Vec<&str> = several.iter().map(|p| p.0).collect();
+        for (name, body, cases) in single.chain(several) {
+            let exact = with_zero_rule_once("0", || built(0, &body));
+            let want = run(&host, &exact, &cases, None).unwrap_or_else(|e| panic!("{name}: the rule at each: {e}"));
+            for words in ["todos p0", "todos", "todos cauto", "todos mad"] {
+                let made = with_zero_rule_once(words, || built(0, &body));
+                if made.dxil == exact.dxil {
+                    assert!(words != "todos" || !names.contains(&name), "{name}: `{words}` writes the code of before");
+                    continue;
+                }
+                written += 1;
+                let got = run(&host, &made, &cases, None).unwrap_or_else(|e| panic!("{name}: `{words}`: {e}"));
+                cases_in_all += cases.len();
+                for ((case, &got), &want) in cases.iter().zip(&got).zip(&want) {
+                    if same(got, want) {
+                        continue;
+                    }
+                    if small(got) && small(want) && (denormal(got) || denormal(want)) {
+                        kept += 1;
+                        continue;
+                    }
+                    if words != "todos mad" && got | want == 0x8000_0000 {
+                        signs += 1;
+                        continue;
+                    }
+                    wrong.push(format!("{name}: `{words}`, {case:08x?}: {got:#010x}, the rule gives {want:#010x}"));
+                }
+            }
+        }
+        eprintln!(
+            "legacy products asked about together: {written} codes written, {cases_in_all} cases, {kept} denormals \
+             kept by one of the two, {signs} zeros of the other sign, {} different",
+            wrong.len()
+        );
+        assert!(written > 0, "no other code written: the test says nothing");
+        assert!(wrong.is_empty(), "{} different:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// `LARP_SHADER_OPT` 16384 (FAVELA, 22/12, s28-idiomas) on the card: each class test that one
+    /// comparison answers gives, for every hard value, what the test of the float's bits gives.
+    #[test]
+    #[ignore = "requires D3D12; no title"]
+    fn class_tests_as_one_comparison_give_the_answers_of_the_bits() {
+        use super::super::bitcode::opt::{CLASS, DEFAULT};
+        use super::super::with_shader_opt;
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a hardware SM 6.6 device");
+        let cases = singles(&HARD);
+        for mask in [0x003u32, 0x3FC, 0x204, 0x1FB, 0x1F8, 0x207] {
+            // v_cmp_class_f32 s12, v1, mask; v_cndmask_b32 v0, 0, 1.0, s12
+            let mut body = vop3(V_CMP_CLASS, 12, [vgpr(1), LITERAL, 0]).to_vec();
+            body.push(mask);
+            body.extend(vop3(V_CNDMASK, 0, [K_ZERO, K_ONE, 12]));
+            let bits = with_shader_opt(DEFAULT, || build_valu_cs(&body));
+            let one = with_shader_opt(DEFAULT | CLASS, || build_valu_cs(&body));
+            assert_ne!(one.dxil, bits.dxil, "classes {mask:#x}: not written as one comparison");
+            let want = run(&host, &bits, &cases, None).unwrap_or_else(|e| panic!("classes {mask:#x}: the bits: {e}"));
+            let got = run(&host, &one, &cases, None).unwrap_or_else(|e| panic!("classes {mask:#x}: {e}"));
+            assert_eq!(got, want, "classes {mask:#x} of {cases:08x?}");
+            assert!(want.contains(&0) && want.contains(&1.0f32.to_bits()), "classes {mask:#x}: one answer for all");
+        }
+    }
+
     /// `LARP_LEGACY_Z` (FAVELA, 13/12): for every legacy program and every case whose inputs
     /// are all finite, the form gives on the card the dword the exact form gives. The only
     /// difference allowed is the sign of a zero product of two non-zero factors (an underflow:
@@ -507,6 +680,77 @@ mod gpu {
         }
         eprintln!("legacy z: {written} codes written, {underflows} underflow zeros of the other sign, {} different", wrong.len());
         assert!(strict_written > 0, "LARP_LEGACY_Z=1 wrote no other code: the test says nothing");
+        assert!(wrong.is_empty(), "{} different:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// `LARP_ZERO_RULE_ONCE=todos,p0,depois` (FAVELA, 22/12, s28-solto: what `LARP_LEGACY_AFTER`
+    /// was) on the card, for every legacy program whose code it changes and every case (zeros of
+    /// both signs, infinities, NaNs and denormals included): the form gives the dword the exact form
+    /// gives, but for the two differences it is allowed (`super::super::ZeroRule`): a NaN among the
+    /// two factors with no zero factor (the console carries it on, the form gives +0 for the
+    /// product), and a zero of the other sign (an underflow of two non-zero factors). Above all the
+    /// driver must keep the test: 0 times an infinity comes out +0, as with the exact form, and not
+    /// the NaN of the plain product. It is NVIDIA's driver that is asked (the form is not written for
+    /// an AMD host, whose driver is known to run the comparison as unordered): on another card the
+    /// test stops and says which, as the guard's bench does (`guarda_bench`).
+    #[test]
+    #[ignore = "requires D3D12; no title"]
+    fn the_zero_asked_of_the_product_gives_the_exact_forms_bits_but_for_a_nan_carried_on_and_an_underflowed_zero() {
+        use super::super::with_zero_rule_once;
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a hardware SM 6.6 device");
+        // (The system's default adapter: on a laptop it can be the processor's.)
+        let card = adapter_name(&host);
+        eprintln!("legacy after: the card is {card}");
+        assert!(card.contains("NVIDIA"), "the default adapter is {card}, not the card asked about");
+        let nan = |x: u32| f32::from_bits(x).is_nan();
+        let zero = |x: u32| x & 0x7FFF_FFFF == 0;
+        let mut wrong: Vec<String> = Vec::new();
+        let (mut written, mut nans, mut zeros, mut infinities, mut denormals) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for p in programs().into_iter().filter(|p| p.name.contains("legacy")) {
+            let exact = built(0, &p.body);
+            let form = with_zero_rule_once("todos p0 depois", || built(0, &p.body));
+            if form.dxil == exact.dxil {
+                continue;
+            }
+            written += 1;
+            eprintln!("legacy after: another code for `{}`", p.name);
+            let want = run(&host, &exact, &p.cases, None).unwrap_or_else(|e| panic!("{}: exact: {e}", p.name));
+            let got = run(&host, &form, &p.cases, None).unwrap_or_else(|e| panic!("{}: form: {e}", p.name));
+            // (The factors of the programs of converted integers are numbers, whatever their bits.)
+            let converted = p.name.contains("float(i");
+            for ((case, &got), &want) in p.cases.iter().zip(&got).zip(&want) {
+                let (a, b) = (case[0], case[1]);
+                if !converted && (zero(a) || zero(b)) && [a, b].iter().any(|&x| x & 0x7FFF_FFFF == 0x7F80_0000) {
+                    infinities += 1;
+                }
+                if same(got, want) {
+                    continue;
+                }
+                if !converted && (nan(a) || nan(b)) && !zero(a) && !zero(b) {
+                    nans += 1;
+                    continue;
+                }
+                if zero(got) && zero(want) {
+                    zeros += 1;
+                    continue;
+                }
+                // (A denormal factor: the host may take it for 0 in the comparison of the exact
+                // form and not in the product, or the other way; counted and said, not judged.)
+                if !converted && (denormal(a) || denormal(b)) {
+                    denormals += 1;
+                    continue;
+                }
+                wrong.push(format!("{}: {case:08x?}: {got:#010x}, the exact form gives {want:#010x}", p.name));
+            }
+        }
+        eprintln!(
+            "legacy after: {written} codes written, {infinities} cases of 0 times an infinity, {nans} NaNs not carried on, \
+             {zeros} zeros of the other sign, {denormals} with a denormal factor, {} different",
+            wrong.len()
+        );
+        assert!(written > 0, "no other code written: the test says nothing");
+        assert!(infinities > 0, "no case of 0 times an infinity: the test does not prove the driver keeps the comparison");
         assert!(wrong.is_empty(), "{} different:\n{}", wrong.len(), wrong.join("\n"));
     }
 

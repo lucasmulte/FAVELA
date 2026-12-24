@@ -137,9 +137,10 @@ enum Made {
     /// It fell back to its walks past that room (`LARP_RT_LANES_SECONDS`, `LARP_RT_LANES_MB`):
     /// not written; in its place the marker that says so, with the room ([`fell_back`]), so
     /// that later runs with the same room take its walks at once ([`cached_with`]). The time
-    /// is the wall clock's, so a busy machine can mark a program a quiet one would fit; the
-    /// marker stands until the room, the translator or the cache changes (a second more in
-    /// `LARP_RT_LANES_SECONDS` tries every marked program's queries again).
+    /// is the wall clock's unless `LARP_RT_LANES_CLOCK=thread` counts it of the thread that
+    /// plans (FAVELA 23/12), so a busy machine can mark a program a quiet one would fit; the
+    /// marker stands until the room, that clock, the translator or the cache changes (a second
+    /// more in `LARP_RT_LANES_SECONDS` tries every marked program's queries again).
     FellBack,
 }
 
@@ -206,6 +207,25 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        // FAVELA (23/12, s28-guardas): what is asked of the translator by names it takes no more. A
+        // plan written for an older build would measure less than it says, and nothing would tell.
+        {
+            let (bits, after) = larp_shader::emit::asked_in_vain();
+            if bits != 0 {
+                tracing::warn!(
+                    target: "larp_gpu::host",
+                    left_out = bits,
+                    taken = larp_shader::emit::shader_opt(),
+                    "LARP_SHADER_OPT: some of its bits are none of its passes and do nothing (8192, 32768 and 65536 are LARP_ZERO_RULE_ONCE now, 1024 to 4096 LARP_EARLY_READS' own)"
+                );
+            }
+            if after {
+                tracing::warn!(
+                    target: "larp_gpu::host",
+                    "LARP_LEGACY_AFTER is not taken any more and does nothing: LARP_ZERO_RULE_ONCE=todos,p0,depois does what it did, and the proofs besides"
+                );
+            }
+        }
         // FAVELA (lote do tradutor 13/12): the proof line of the translator's switches.
         tracing::info!(
             target: "larp_gpu::host",
@@ -243,10 +263,57 @@ fn build() -> &'static [u8; 32] {
             list_block = larp_shader::emit::lote_switches() & larp_shader::emit::lote::LIST_BLOCK != 0,
             promote_room_exact = larp_shader::emit::promote_room_exact(),
             promote_table_srv = larp_shader::emit::promote_table_srv(),
+            promote_by_chain = larp_shader::emit::promote_by_chain(),
+            lane_constants_raw = larp_shader::emit::lane_constants_raw(),
+            read_check = larp_shader::emit::read_check(),
             "shader translator: unfused multiply-adds (LARP_FMA_SPLIT), fog tile bounds (LARP_FOG_TILE_BOUNDS), water resolve (LARP_WATER_RESOLVE), \
              rounded min/max mips, SSR pre-passes wave-wide, f16 to nearest even without the bit path, \
              mesh groups folded to one wave of 32"
         );
+        // FAVELA s28-pixel: the start line of `LARP_MASK_BY_PATH`, `LARP_PS_KILL` and `LARP_PS_HALVES`
+        let by_path = larp_shader::emit::mask_by_path();
+        let (kills, halves) = (larp_shader::emit::ps_kill(), larp_shader::emit::ps_halves());
+        if by_path.pixels || by_path.programs != larp_shader::emit::Programs::None || kills != 0 || halves != 0 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                pixels = by_path.pixels,
+                programs = ?by_path.programs,
+                kills,
+                halves,
+                "shader translator: lane masks by the path of the lane (LARP_MASK_BY_PATH), where a pixel \
+                 program's dead quads leave (LARP_PS_KILL) and its 16-bit floats made of f32 ones \
+                 (LARP_PS_HALVES)"
+            );
+        }
+        // FAVELA 23/12 (`desenhos`)
+        let [word_root, block] = larp_shader::emit::lists_in_draws_only();
+        if word_root || block {
+            tracing::info!(
+                target: "larp_gpu::host",
+                list_word_root = word_root,
+                list_block = block,
+                "shader translator: list words out of the lists in the draws' programs alone; the compute programs as \
+                 without the switch"
+            );
+        }
+        if *larp_shader::emit::early_reads() != larp_shader::emit::Programs::None {
+            tracing::info!(
+                target: "larp_gpu::host",
+                programs = ?larp_shader::emit::early_reads(),
+                how = larp_shader::emit::early_reads_how(),
+                "shader translator: LARP_EARLY_READS: in these compute programs, reads taken up out of the branches \
+                 that hold them back"
+            );
+        }
+        if *larp_shader::emit::early_reads_mesh() != larp_shader::emit::Programs::None {
+            tracing::info!(
+                target: "larp_gpu::host",
+                programs = ?larp_shader::emit::early_reads_mesh(),
+                how = larp_shader::emit::early_reads_mesh_how(),
+                "shader translator: LARP_EARLY_READS_MESH: in these mesh programs, reads taken up out of the branches \
+                 that hold them back"
+            );
+        }
 //~ ray tracing
         if larp_shader::emit::gi_ultra_cache() {
             tracing::info!(
@@ -277,11 +344,27 @@ fn build() -> &'static [u8; 32] {
                 "LARP_GI_ULTRA_TILES does nothing: it takes 1, corner or record, and needs LARP_GI_ULTRA_FILTER on"
             );
         }
+        let prefilter = larp_shader::emit::gi_ultra_prefilter();
+        if prefilter != larp_shader::emit::Prefilter::Title {
+            tracing::info!(
+                target: "larp_gpu::host",
+                how = ?prefilter,
+                "shader translator: LARP_GI_ULTRA_PREFILTER: the light probes' prefilter (5ed77e9e), Wide: with \
+                 14,336 bytes of group memory, which hold a probe of 32 x 32; Skip: without the two smaller maps"
+            );
+        }
         if larp_shader::emit::light_atlas_groups() {
             tracing::info!(
                 target: "larp_gpu::host",
                 "shader translator: LARP_LIGHT_ATLAS_GROUPS: the particle light atlas' arguments (dc20f390) \
                  in rows of 32,768 groups at most, not 65,536"
+            );
+        }
+        if *larp_shader::emit::tuned_programs() != larp_shader::emit::Programs::None {
+            tracing::info!(
+                target: "larp_gpu::host",
+                programs = ?larp_shader::emit::tuned_programs(),
+                "shader translator: LARP_TUNED_PROGRAMS: these compute programs run a form written for 32-lane waves"
             );
         }
 //~ end
@@ -359,6 +442,12 @@ fn build() -> &'static [u8; 32] {
             hash.update(b"LARP_MESH_COUNTS_HOST=");
             hash.update(value.as_bytes());
             hash.update(&[0]);
+        }
+        // `LARP_ROW_VIEWS` as it comes out on this card (FAVELA 23/12, s28-linha): a translation made
+        // with it reads a slot of the view heap that a host it is not for hands out to other views.
+        // Nothing where it is off.
+        if larp_shader::emit::row_views_wanted() {
+            hash.update(b"LARP_ROW_VIEWS_HOST=1\0");
         }
 //~ ray tracing
         // Mesh programs kept unfolded (a card of waves narrower than 32): nothing elsewhere.
@@ -477,6 +566,22 @@ pub(crate) fn host_shader_unpromoted(container: &[u8], quad_masked: bool) -> Res
     } else {
         let translate = |c: &[u8]| with_promotion_limit(0, || larp_shader::emit::translate(c)).map_err(|e| e.to_string());
         translation(container, "shader-unpromoted.dxil", translate)
+    }
+}
+
+/// The variant of a mesh program that draws its meshlets in pieces
+/// (`larp_shader::emit::translate_meshlet_cut`, `LARP_MESHLET_CUT`), or
+/// with `unpromoted` the same as [`host_shader_unpromoted`] makes a
+/// translation, from the cache when there is one: entries of their own,
+/// beside the program's translation.
+pub(crate) fn host_shader_meshlet_cut(container: &[u8], unpromoted: bool) -> Result<HostShader, String> {
+    use larp_shader::emit::{translate_meshlet_cut, with_promotion_limit};
+    if unpromoted {
+        let translate = |c: &[u8]| with_promotion_limit(0, || translate_meshlet_cut(c)).map_err(|e| e.to_string());
+        translation(container, "shader-meshlet-cut-unpromoted.dxil", translate)
+    } else {
+        let translate = |c: &[u8]| translate_meshlet_cut(c).map_err(|e| e.to_string());
+        translation(container, "shader-meshlet-cut.dxil", translate)
     }
 }
 

@@ -339,7 +339,7 @@ impl Module {
 
     /// Each field taken out of a call's result, right behind the call: results stay in their
     /// block, and only plain numbers go from one block to another.
-    fn extracts_by_their_call(&mut self) {
+    pub(super) fn extracts_by_their_call(&mut self) {
         let mut home = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &i in &blk.body {
@@ -415,8 +415,9 @@ impl Module {
     /// never met: a wave of 32 has at most 32 values, and each turn serves one); what goes round
     /// stays as it is on a turn that is not the lane's own; and what is computed from the first
     /// lane's value, other than the compares, is asked of a value compared with the lane's own
-    /// as it is, and makes no descriptor. Returns how many loops went.
-    fn first_lane_loops_once(&mut self) -> u32 {
+    /// as it is, and makes no descriptor. Returns how many loops went. Also asked of any program
+    /// by itself (`LARP_FIRST_LANE_ONCE`, `Shader::finish`).
+    pub(crate) fn first_lane_loops_once(&mut self) -> u32 {
         let mut gone = 0;
         for b in 0..self.blocks.len() {
             let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else { continue };
@@ -1630,7 +1631,7 @@ impl Jam<'_> {
 thread_local! {
     /// The programs a translation of this thread brings to the fold, with the passes each would
     /// go round, as they are before the jam: for the tests over the title's own.
-    static SEEN: std::cell::RefCell<Option<Vec<(Module, u32, bool)>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static SEEN: std::cell::RefCell<Option<Vec<(Module, u32, bool)>>> = const { std::cell::RefCell::new(None) };
     /// What a test breaks on purpose, to see that the comparison notices: 1, an idle lane keeps
     /// its own values; 2, a lane done with a loop goes on.
     static BROKEN: Cell<u32> = const { Cell::new(0) };
@@ -1646,4 +1647,4 @@ pub(crate) fn seen(m: &Module, passes: u32, counted: bool) {
 }
 
 #[cfg(test)]
-mod jam_tests;
+pub(super) mod jam_tests;

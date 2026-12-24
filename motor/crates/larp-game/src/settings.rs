@@ -770,7 +770,9 @@ pub const REFLECTION_QUALITY_WHEN: &str = "a crash was reported after changing r
 /// f6ce6b9): not at once, though the title takes the value while it runs. Its row keeps
 /// [`When::Now`] while it is in [`HELD_WITH_RAYS_TOO`] (held at "low" at every start, so a
 /// change waits for no start); this is its `when` from then on, and the reason wants a key of
-/// its own in `file::localize_start_reason` (larp-hle) and the locales then.
+/// its own in `file::localize_start_reason` (larp-hle) and the locales then. Where the hold is
+/// released by its switch ([`RT_LOCAL_SHADOWS_HELD_ENV`]) the settings layer already takes
+/// this for the row's (`promoted` in larp-hle), in English.
 pub const RT_LOCAL_SHADOWS_WHEN: When =
     When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again");
 
@@ -793,14 +795,26 @@ pub const HELD_WITHOUT_RAYS: &[(&str, &str)] = &[
 pub const BVH_QUALITY_KEY: &str = "bvh_quality";
 pub const BVH_QUALITY_HELD_ENV: &str = "LARP_BVH_QUALITY_HELD";
 
-/// Those of [`HELD_WITHOUT_RAYS`] held at the same value with the host's rays too, because
-/// programs the title traces with above it do not translate, with ray queries or without: a
-/// dispatch of one is dropped and what it was to write stays as it was. Local lights' shadow
-/// mask: `shadowmask` `CS_TraceShadowRays_Full`, `_FullAdaptive`, `_Half`, `_Quarter` and
-/// `_Eighth` (#07c93bfb77fecebb, #dbdbf36298727135, #002e93a6cc2aa355, #0e64f14fae060d04,
-/// #96ccb14ef981fd85), which read a light's structure from the view heap as data ("a
-/// descriptor read only as data"). To be emptied when they translate.
-pub const HELD_WITH_RAYS_TOO: &[&str] = &["rt_local_shadows"];
+/// Those of [`HELD_WITHOUT_RAYS`] held at the same value with the host's rays too. Local
+/// lights' shadow mask: `shadowmask` `CS_TraceShadowRays_Full`, `_FullAdaptive`, `_Half`,
+/// `_Quarter` and `_Eighth` (#07c93bfb77fecebb, #dbdbf36298727135, #002e93a6cc2aa355,
+/// #0e64f14fae060d04, #96ccb14ef981fd85), which read a light's structure from the view heap.
+///
+/// The list was made on 07/12, when those programs did not translate ("a descriptor read only
+/// as data": a dispatch of one was dropped and what it was to write stayed as it was). Since
+/// 10/12 all five translate with ray queries (structures picked from the heap, `LARP_RT_HEAP`;
+/// every preparation's log says `RT-HOST <hash>: N sites as host ray queries` of each), and the
+/// hold stayed because nothing has run them in the game yet: no picture, no time on the card,
+/// nothing on AMD's or Intel's cards. So it is released by a switch first
+/// ([`RT_LOCAL_SHADOWS_HELD_ENV`], FAVELA 23/12), and emptied once pictures show the shadows.
+pub const HELD_WITH_RAYS_TOO: &[&str] = &[RT_LOCAL_SHADOWS_KEY];
+
+/// The local lights' ray shadows, and the variable that releases their hold with the host's
+/// rays ([`HELD_WITH_RAYS_TOO`]): `0` or `off` gives the title what the settings say of them,
+/// anything else (and unset) holds them at "low" as since 07/12. Read by the settings layer
+/// (`rays_too_held` in larp-hle).
+pub const RT_LOCAL_SHADOWS_KEY: &str = "rt_local_shadows";
+pub const RT_LOCAL_SHADOWS_HELD_ENV: &str = "LARP_RT_LOCAL_SHADOWS_HELD";
 
 /// FAVELA (18/12): the global illumination's key, the value given where no level is
 /// asked for, and the variable of the hold: `1` gives [`GI_HELD_VALUE`] at most, as

@@ -18,8 +18,13 @@
 //! the draws recorded since the frame before, so a frame that should
 //! not count is marked where it is.
 //!
+//! While a scene alternates switches, what the card and the recording threads
+//! did for each frame of the title's is kept too ([`Work`]), as its lists run:
+//! by the title's number of the frame, with the blocks it was recorded in.
+//!
 //! Our own code (GPL-3.0-or-later, as the rest of the engine).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -53,8 +58,139 @@ pub struct Frame {
     pub pipelines: u32,
     /// Draws recorded for the host since the present before it.
     pub draws: u32,
+    /// The title's frame, by the number its lists were sent under
+    /// ([`crate::frame::current`]): the one its [`Work`] is kept by.
+    pub number: u64,
     /// What it ran under while a switch is alternated ([`crate::alternate`]; else nothing).
     pub ab: crate::alternate::Mark,
+}
+
+/// What the card and the recording threads did for one frame of the title's,
+/// by its number ([`Frame::number`]). Kept while a scene alternates switches,
+/// and only with `LARP_CARD_TIMES` or `LARP_CARD_TIMES_LITE`, whose timestamps
+/// these are ([`crate::cardzones`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// The card's time in its lists, by host queue (graphics, compute), each
+    /// list from its first timestamp to its last, in microseconds.
+    pub card_us: [u32; 2],
+    /// From the first list's start on the graphics queue to the last one's
+    /// end there.
+    pub span_us: u32,
+    /// Its lists that ran, the layer's own among them.
+    pub lists: u32,
+    /// The first and the last block (`alternate::Mark::block`; 0: outside
+    /// any) its lists of the title's were opened or closed in: the side it
+    /// was recorded under, which a frame presented after a turn need not be
+    /// presented under.
+    pub blocks: [u32; 2],
+    /// When the first of its lists of the title's was opened, the last closed,
+    /// and the last submission of them sent ([`now_us`]; 0: not known).
+    pub opened_us: u64,
+    pub closed_us: u64,
+    pub sent_us: u64,
+}
+
+/// [`Work`] as it is added up: the card's in its clock's ticks.
+#[derive(Clone, Copy, Default)]
+struct Adding {
+    ticks: [u64; 2],
+    /// The graphics queue's first start and last end.
+    span: Option<(u64, u64)>,
+    lists: u32,
+    recorded: Option<Recording>,
+}
+
+/// How a list of the title's was recorded, or all those of a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Recording {
+    pub(crate) opened_us: u64,
+    pub(crate) closed_us: u64,
+    /// The blocks it was opened and closed in.
+    pub(crate) blocks: [u32; 2],
+    /// When its submission was sent.
+    pub(crate) sent_us: u64,
+}
+
+impl Adding {
+    fn ran(&mut self, queue: usize, from: u64, to: u64) {
+        let Some(ticks) = self.ticks.get_mut(queue) else { return };
+        *ticks += to.saturating_sub(from);
+        self.lists += 1;
+        if queue == crate::queues::GRAPHICS {
+            self.span = Some(self.span.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
+        }
+    }
+
+    fn recorded(&mut self, list: Recording) {
+        self.recorded = Some(self.recorded.map_or(list, |all| Recording {
+            opened_us: all.opened_us.min(list.opened_us),
+            closed_us: all.closed_us.max(list.closed_us),
+            blocks: [all.blocks[0].min(list.blocks[0]), all.blocks[1].max(list.blocks[1])],
+            sent_us: all.sent_us.max(list.sent_us),
+        }));
+    }
+
+    /// `hz`: the queues' clocks (0: not read).
+    fn told(&self, hz: [u64; 2]) -> Work {
+        let us = |queue: usize, ticks: u64| {
+            let us = u128::from(ticks) * 1_000_000 / u128::from(hz[queue].max(1));
+            if hz[queue] == 0 { 0 } else { us.min(u128::from(u32::MAX)) as u32 }
+        };
+        let Recording { opened_us, closed_us, blocks, sent_us } = self.recorded.unwrap_or_default();
+        Work {
+            card_us: [us(0, self.ticks[0]), us(1, self.ticks[1])],
+            span_us: self.span.map_or(0, |(from, to)| us(crate::queues::GRAPHICS, to.saturating_sub(from))),
+            lists: self.lists,
+            blocks,
+            opened_us,
+            closed_us,
+            sent_us,
+        }
+    }
+}
+
+/// Whether [`Work`] is kept now: from the beginning of a scene that alternates
+/// switches until it is taken ([`take_work`]).
+static WORKING: AtomicBool = AtomicBool::new(false);
+static WORK: Mutex<Option<HashMap<u64, Adding>>> = Mutex::new(None);
+
+/// Whether what a list did is asked for ([`Work`]).
+#[inline]
+pub(crate) fn working() -> bool {
+    WORKING.load(Relaxed)
+}
+
+fn of_frame(number: u64, add: impl FnOnce(&mut Adding)) {
+    if working() && number != 0 {
+        let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+        add(work.get_or_insert_default().entry(number).or_default());
+    }
+}
+
+/// A list of the title's frame `number` ran on host queue `queue`, from tick
+/// `from` to tick `to` of the queue's clock.
+pub(crate) fn list_ran(number: u64, queue: usize, from: u64, to: u64) {
+    of_frame(number, |w| w.ran(queue, from, to));
+}
+
+/// A list of the title's own frame `number` was recorded as `list` says.
+pub(crate) fn list_recorded(number: u64, list: Recording) {
+    of_frame(number, |w| w.recorded(list));
+}
+
+/// The [`Work`] of the scene that ended, by the title's frame, and nothing is
+/// kept any more. (A frame's lists run some milliseconds behind its present:
+/// the runner waits for the last.)
+pub fn take_work() -> HashMap<u64, Work> {
+    WORKING.store(false, Relaxed);
+    let work = WORK.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if work.is_empty() {
+        return HashMap::new();
+    }
+    let clock = |queue: usize| crate::host::host_if_made().and_then(|h| h.queue_clock(queue)).map_or(0, |(_, hz)| hz);
+    let hz = [clock(crate::queues::GRAPHICS), clock(crate::queues::COMPUTE)];
+    work.into_iter().map(|(number, w)| (number, w.told(hz))).collect()
 }
 
 /// What a scene recorded.
@@ -131,7 +267,10 @@ pub fn begin_scene(id: u32) -> u64 {
     let t = now_us();
     BEGIN_US.store(t, Relaxed);
     crate::alternate::begin(id.max(1), t);
+    crate::timeline::scene_begins();
     SCENE.store(id.max(1), Relaxed);
+    *WORK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    WORKING.store(crate::alternate::block_now() != 0, Relaxed);
     t
 }
 
@@ -139,19 +278,23 @@ pub fn begin_scene(id: u32) -> u64 {
 /// is taken here, between scenes).
 pub fn end_scene() -> Recorded {
     // (Before the lock: [`frame`] reads it when the lock is taken.)
-    SCENE.store(0, SeqCst);
+    let scene = SCENE.swap(0, SeqCst);
     crate::alternate::end();
     let end_us = now_us();
     let room = CAPACITY.load(Relaxed);
     let mut f = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
     let frames = std::mem::replace(&mut *f, Vec::with_capacity(room));
-    Recorded {
+    let recorded = Recorded {
         frames,
         begin_us: BEGIN_US.load(Relaxed),
         end_us,
         overflow: OVERFLOW.load(Relaxed),
         missed: MISSED.load(Relaxed),
-    }
+    };
+    drop(f);
+    // (Behind the scene's end: writing it is in no frame.)
+    crate::timeline::scene_ends(scene);
+    recorded
 }
 
 /// The runner's flags that hold now ([`FOCUS_LOST`], [`PAUSED`], [`ENDING`],
@@ -172,6 +315,30 @@ pub fn since_present() -> Option<std::time::Duration> {
 /// before it measures).
 pub fn pipelines_queued() -> u64 {
     crate::pipeline::making()
+}
+
+/// Why a route that alternates `switches` cannot run for the folder of a
+/// `LARP_SHADER_TWIN` among them (none: it can).
+pub fn twins_cannot(switches: crate::alternate::Set) -> Option<String> {
+    crate::pipeline::twin::cannot(switches)
+}
+
+/// From now on the host pipelines used are given twins of the programs in
+/// `LARP_SHADER_TWIN`'s folder: before a scene that alternates them settles.
+pub fn want_twins() {
+    crate::pipeline::twin::want();
+}
+
+/// Host pipelines whose twins are not made yet (the runner waits for none
+/// before it measures a scene that alternates them).
+pub fn twins_pending() -> u64 {
+    crate::pipeline::twin::pending()
+}
+
+/// What became of each folder's programs and what it took so far, a line a
+/// folder.
+pub fn twins_said() -> Vec<String> {
+    crate::pipeline::twin::summaries().iter().map(ToString::to_string).collect()
 }
 
 /// FAVELA (20/12): `LARP_BENCH_PRODUTO=1`: this opening is the player's benchmark
@@ -327,7 +494,8 @@ pub(crate) fn frame(now: Instant, interval_us: Option<u32>) {
         flags |= PIPELINES;
     }
     let ab = crate::alternate::frame(us_of(now), interval_us);
-    let record = Frame { t_us: us_of(now), interval_us, generated: generated_now(), flags, pipelines, draws, ab };
+    let number = crate::frame::current();
+    let record = Frame { t_us: us_of(now), interval_us, generated: generated_now(), flags, pipelines, draws, number, ab };
     match FRAMES.try_lock() {
         Ok(mut f) if f.len() < f.capacity() => f.push(record),
         Ok(_) => {
@@ -385,5 +553,64 @@ mod tests {
         assert_eq!(r.frames.len() as u32 + r.overflow, 10);
         frame(t, Some(1));
         assert!(end_scene().frames.is_empty());
+    }
+
+    fn made(opened_us: u64, closed_us: u64, blocks: [u32; 2], sent_us: u64) -> Recording {
+        Recording { opened_us, closed_us, blocks, sent_us }
+    }
+
+    /// A frame's lists add up: the card's time by queue, the graphics queue's
+    /// span, and the recording from the first list opened to the last sent.
+    #[test]
+    fn a_frames_lists_add_up() {
+        let mut w = Adding::default();
+        assert_eq!(w.told([10_000_000; 2]), Work::default());
+        w.ran(crate::queues::GRAPHICS, 5_000, 25_000);
+        w.ran(crate::queues::GRAPHICS, 1_000, 3_000);
+        w.ran(crate::queues::COMPUTE, 0, 40_000);
+        // (Of the layer's own: no recording of the title's.)
+        assert_eq!(w.told([10_000_000; 2]).blocks, [0; 2]);
+        w.recorded(made(500, 900, [2, 2], 1_000));
+        w.recorded(made(400, 800, [1, 2], 950));
+        let told = Work {
+            card_us: [2_200, 4_000],
+            span_us: 2_400,
+            lists: 3,
+            blocks: [1, 2],
+            opened_us: 400,
+            closed_us: 900,
+            sent_us: 1_000,
+        };
+        assert_eq!(w.told([10_000_000; 2]), told);
+        // A clock that was not read: no time of the card's, and the rest.
+        assert_eq!(w.told([0; 2]), Work { card_us: [0; 2], span_us: 0, ..told });
+    }
+
+    #[test]
+    fn work_is_kept_only_for_a_scene_that_alternates() {
+        let _one = crate::alternate::ONE_SCENE.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = crate::alternate::parse("LARP_BUILD_READS_DIRECT").unwrap();
+        for armed in [None, Some(plan)] {
+            crate::alternate::arm(crate::alternate::Pace::USUAL, 7, armed);
+            begin_scene(1);
+            assert_eq!(working(), armed.is_some());
+            list_ran(9, crate::queues::GRAPHICS, 1, 5);
+            list_ran(0, crate::queues::GRAPHICS, 1, 5);
+            list_recorded(9, made(1, 2, [1, 1], 3));
+            end_scene();
+            // (The last lists land behind the last present.)
+            list_ran(10, crate::queues::COMPUTE, 1, 5);
+            let work = take_work();
+            assert!(!working());
+            let mut of: Vec<u64> = work.keys().copied().collect();
+            of.sort_unstable();
+            assert_eq!(of, if armed.is_some() { vec![9, 10] } else { vec![] });
+            if armed.is_some() {
+                assert_eq!((work[&9].lists, work[&9].blocks, work[&9].sent_us), (1, [1, 1], 3));
+            }
+            list_ran(11, crate::queues::GRAPHICS, 1, 5);
+            assert!(take_work().is_empty());
+        }
+        crate::alternate::arm(crate::alternate::Pace::USUAL, 7, None);
     }
 }

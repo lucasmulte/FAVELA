@@ -519,6 +519,12 @@ thread_local! {
     static TEST_ON_HOST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Runs `f` with [`trace_on_host`]'s switch as `on` on this thread, whatever the global says.
+#[cfg(test)]
+pub(crate) fn with_on_host<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&TEST_ON_HOST, Some(on), f)
+}
+
 /// `f`, with every program it translates on this thread translated with its walks kept (no
 /// [`plan`], so no `find`) and keyed as where walks are kept ([`feed`]): [`on_host`] is false
 /// on this thread alone while it runs (put back on a panic too). For the host pipeline a
@@ -642,12 +648,33 @@ const SITES: usize = 256;
 
 /// Whether `code` (a program's console code) holds a walk: a node test among its instructions.
 pub fn walks(code: &[u8]) -> bool {
+    walks_in(code, walks_decoded())
+}
+
+/// [`walks`], by the words alone or, with `decoded`, by the instructions too.
+fn walks_in(code: &[u8], decoded: bool) -> bool {
     // MIMG: opcodes 230 (`image_bvh_intersect_ray`) and 231 (`image_bvh64_intersect_ray`).
     // (a constant that looks like one only gives a program without a walk a key of its own)
-    code.chunks_exact(4).any(|w| {
+    let looks = code.chunks_exact(4).any(|w| {
         let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         w >> 26 == 0x3C && matches!(w >> 18 & 0x7F | (w & 1) << 7, 230 | 231)
-    })
+    });
+    // (code that does not decode: as its words say)
+    looks && (!decoded || crate::gfx10::decode(code).map_or(true, |all| all.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))))
+}
+
+/// `LARP_RT_WALKS_DECODED=1` (FAVELA 23/12; off unless set): a program whose words hold what
+/// looks like a node test is a program with a walk only if one of its instructions, decoded,
+/// is one. By the words alone a literal can pass for it: the title's G-buffer pixel
+/// 74d016634e50b80e has one in the `v_nop` its code begins with and not one ray, and so it is
+/// counted in every run as the one ray program that is not on the RT Cores ("13 de 14",
+/// `EMULADO: translated before this run`), keyed apart with the host's rays, and made as a
+/// walker's pipeline is (report rt-lacunas-2026-12-16). A program with a walk is one with or
+/// without this, so its key does not have it; the false one's key becomes the one it has
+/// without the host's rays.
+fn walks_decoded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("LARP_RT_WALKS_DECODED").ok().as_deref().map(str::trim), Some("1" | "on" | "true" | "yes")))
 }
 
 //~ was
@@ -929,6 +956,11 @@ pub(super) fn feed(code: &[u8], f: &mut super::by_hash::Feed) -> bool {
     let (seconds, mb) = room_asked();
     f.u64(seconds);
     f.u64(mb);
+    // whether that room's time is the thread's own ([`lanes_clock_thread`]); fed only when it
+    // is, so that every key made before there was the choice is the one it was
+    if lanes_clock_thread() {
+        f.u8(1);
+    }
     // whether a sample's level of detail is judged by the host's rule ([`lod_host`])
     f.u8(u8::from(lod_host()));
     // whether reads across lanes of a walk's count are repaired by replay ([`repair_on`])
@@ -1087,6 +1119,59 @@ pub(crate) fn tmin_clamp_on() -> bool {
 thread_local! {
     /// For tests on this thread: [`tmin_clamp_on`], whatever the environment says.
     pub(crate) static TEST_RT_TMIN_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The programs of the sun's traced shadows ([`leaf_shadow`]): the title's
+/// `RTShadowTrace32TemporalHQ` and its kin, whose bodies take a triangle without its texture.
+const LEAF_SHADOWS: [u64; 4] = [0x7ec1_22fc_9eed_f367, 0x693d_1d78_7d4a_22eb, 0xffd9_788b_a9fe_c033, 0xfb51_5ca9_5d69_4c18];
+
+/// `LARP_LEAF_SHADOW=1` (`on`, `true`, `yes` too), off by default: in the programs of
+/// [`LEAF_SHADOWS`], a triangle of a cut-out material the body takes without reading a texture
+/// is tested against the material's own texture and threshold first (`rayquery.rs`
+/// `Lower::leaf_test`), and the sun goes through its holes: a palm's leaves then cast leaves,
+/// where they cast one solid blot. No ray, no size and no reach changes. Off, the code is the
+/// one there was before. Keyed in [`feed_leaves`], for those programs alone.
+fn leaf_shadow_on() -> bool {
+    #[cfg(test)]
+    if let Some(also) = TEST_LEAF_SHADOW.with(|c| c.get()) {
+        return also.is_some();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_LEAF_SHADOW").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+/// Whether the program with this hash is one of [`LEAF_SHADOWS`] with the switch on.
+fn leaves_tested(hash: u64) -> bool {
+    #[cfg(test)]
+    if TEST_LEAF_SHADOW.with(|c| c.get()) == Some(Some(hash)) {
+        return true;
+    }
+    leaf_shadow_on() && LEAF_SHADOWS.contains(&hash)
+}
+
+/// Whether the cut-outs of the site with ordinal `n` are tested ([`leaf_shadow_on`]).
+pub(crate) fn leaf_shadow(n: u32) -> bool {
+    leaf_shadow_on() && program_of(n).is_some_and(|e| leaves_tested(e.hash))
+}
+
+/// Of [`crate::emit::rules_for`], after [`feed`]: a program of [`LEAF_SHADOWS`] with the switch
+/// on has a key of its own, and every other the key it had.
+pub(super) fn feed_leaves(hash: u64, f: &mut super::by_hash::Feed) {
+    if on_host() && leaves_tested(hash) {
+        f.u64(46);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread, whatever the environment says: [`leaf_shadow_on`] off
+    /// (`Some(None)`), or on (`Some(Some(hash))`, with one more program than [`LEAF_SHADOWS`]).
+    pub(crate) static TEST_LEAF_SHADOW: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
 }
 
 //~ was
@@ -1599,7 +1684,9 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
     }
     // (find's lane conditions and the plan's share one time, [`Room`])
     let _begun = Begun::now();
-    Some(found(hash, p)?.and_then(|entry| check_all(entry, native, p)))
+    let planned = found(hash, p)?.and_then(|entry| check_all(entry, native, p));
+    say_plan_time(hash);
+    Some(planned)
 //~ was
 //    let entry = TABLE.iter().find(|e| e.hash == hash)?;
 //    Some(check_all(entry, native, p))
@@ -3422,18 +3509,27 @@ struct Room {
     time: Option<std::time::Duration>,
 }
 
+/// When a [`plan`] began: by the clock, and by the time its thread had run until then
+/// (`crate::structure::thread_time`; `None` where that cannot be asked).
+type Start = (std::time::Instant, Option<std::time::Duration>);
+
+/// [`Start`], now.
+fn start_now() -> Start {
+    (std::time::Instant::now(), crate::structure::thread_time())
+}
+
 thread_local! {
     /// When the [`plan`] this thread is making began, while it makes one: its lane conditions
     /// (`find`'s and the plan's) share one [`Room::time`].
-    static BEGUN: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static BEGUN: std::cell::Cell<Option<Start>> = const { std::cell::Cell::new(None) };
 }
 
 /// Marks a [`plan`] begun on this thread ([`BEGUN`]) until it is dropped.
-struct Begun(Option<std::time::Instant>);
+struct Begun(Option<Start>);
 
 impl Begun {
     fn now() -> Self {
-        Begun(BEGUN.replace(Some(std::time::Instant::now())))
+        Begun(BEGUN.replace(Some(start_now())))
     }
 }
 
@@ -3444,10 +3540,61 @@ impl Drop for Begun {
 }
 
 /// The deadline of lane conditions of `room` made now ([`Room::time`]): `None`, none (also
-/// when it is past what an instant holds).
-fn deadline(room: Room) -> Option<std::time::Instant> {
-    let from = BEGUN.get().unwrap_or_else(std::time::Instant::now);
-    from.checked_add(room.time?)
+/// when it is past what an instant holds). By the clock, or with `LARP_RT_LANES_CLOCK=thread`
+/// by the thread's own time ([`lanes_clock_thread`]) where that can be asked.
+fn deadline(room: Room) -> Option<crate::structure::Deadline> {
+    deadline_from(BEGUN.get().unwrap_or_else(start_now), room.time?, lanes_clock_thread())
+}
+
+/// [`deadline`] of lane conditions that may take `time` from `begun`, by the thread's own time
+/// (`thread`) or by the clock.
+fn deadline_from(begun: Start, time: std::time::Duration, thread: bool) -> Option<crate::structure::Deadline> {
+    use crate::structure::Deadline;
+    match begun {
+        (_, Some(ran)) if thread => ran.checked_add(time).map(Deadline::Thread),
+        (at, _) => at.checked_add(time).map(Deadline::Clock),
+    }
+}
+
+/// A [`plan`] that took this long by the clock says how long it took ([`say_plan_time`]): the
+/// programs of many walks do (some 35 to 65 s each in the preparations read on 23/12), and
+/// few others.
+const PLAN_TIME_SAID_FROM: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Says in the log, once the [`plan`] this thread is making ([`BEGUN`]) is made or refused,
+/// how long it took by the clock and of its thread's own time, where that is
+/// [`PLAN_TIME_SAID_FROM`] or more: what [`Room::time`] is to be judged by on the machine at
+/// hand (the log said only whether the time ran out, never by how much it fit).
+fn say_plan_time(hash: u64) {
+    let Some((at, ran)) = BEGUN.get() else { return };
+    let clock = at.elapsed();
+    if clock < PLAN_TIME_SAID_FROM {
+        return;
+    }
+    let thread = ran.zip(crate::structure::thread_time()).map(|(before, now)| now.saturating_sub(before));
+    eprintln!("{}", plan_time_said(hash, clock, thread, room_asked().0, lanes_clock_thread()));
+}
+
+/// What [`say_plan_time`] says of program `hash`: `clock` and `thread` the time its plan took,
+/// `seconds` what the lane conditions of a program of many walks may take, of the thread's own
+/// time (`by_thread`) or of the clock. Pure, for testing.
+fn plan_time_said(
+    hash: u64,
+    clock: std::time::Duration,
+    thread: Option<std::time::Duration>,
+    seconds: u64,
+    by_thread: bool,
+) -> String {
+    let thread = match thread {
+        Some(t) => format!("{:.1} s of its thread's own time", t.as_secs_f64()),
+        None => "its thread's own time not known".to_string(),
+    };
+    format!(
+        "RT-PLAN {hash:016x}: planned in {:.1} s of the clock, {thread} (the lane conditions of {MANY_WALKS} walks or more \
+         may take {seconds} s of {}: LARP_RT_LANES_SECONDS, LARP_RT_LANES_CLOCK)",
+        clock.as_secs_f64(),
+        if by_thread { "their thread's own time" } else { "the clock" }
+    )
 }
 
 /// [`TOO_LARGE`], with which of the room ran out where it was more than [`NODES`] ([`room`]):
@@ -3458,8 +3605,9 @@ fn too_large(b: &crate::structure::Bools, walks: usize) -> String {
     match room(walks) {
         Room { time: None, .. } => TOO_LARGE.into(),
         Room { nodes, .. } if b.late() => format!(
-            "{TOO_LARGE}: past the {seconds} s they may take ({walks} walks, {} of {nodes} nodes; LARP_RT_LANES_SECONDS)",
-            b.size()
+            "{TOO_LARGE}: past the {seconds} s they may take ({walks} walks, {} of {nodes} nodes; LARP_RT_LANES_SECONDS{})",
+            b.size(),
+            if lanes_clock_thread() { ", of the thread's own time: LARP_RT_LANES_CLOCK=thread" } else { "" }
         ),
         Room { nodes, .. } => {
             format!("{TOO_LARGE}: past the {nodes} nodes they may have ({walks} walks, {mb} MB; LARP_RT_LANES_MB)")
@@ -3488,15 +3636,47 @@ fn room_for(walks: usize, seconds: u64, mb: u64) -> Room {
     }
 }
 
-/// `LARP_RT_LANES_SECONDS` (60 unless set) and `LARP_RT_LANES_MB` (4096): the room of the lane
-/// conditions of a program of [`MANY_WALKS`] or more ([`room_for`]; 0 in either: as below
-/// it). Keyed in [`feed`].
+/// `LARP_RT_LANES_SECONDS` (60 unless set; 180 unless set with `LARP_RT_LANES_CLOCK=thread`)
+/// and `LARP_RT_LANES_MB` (4096): the room of the lane conditions of a program of
+/// [`MANY_WALKS`] or more ([`room_for`]; 0 in either: as below it). Keyed in [`feed`].
 fn room_asked() -> (u64, u64) {
     static ASKED: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let read = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(or);
-        (read("LARP_RT_LANES_SECONDS", 60), read("LARP_RT_LANES_MB", 4096))
+        (read("LARP_RT_LANES_SECONDS", seconds_by_default(lanes_clock_thread())), read("LARP_RT_LANES_MB", 4096))
     })
+}
+
+/// The seconds of [`room_asked`] where none are asked: 60 of the clock, as since 09/12; of the
+/// thread's own time ([`lanes_clock_thread`]) 180. The 60 are a narrow fit on the machine they
+/// were chosen on (a Core Ultra 9 290HX, 8 fast cores and 16 slower ones): of eight
+/// preparations read on 23/12, fb515ca9 planned within them in six and in two had not made
+/// its first 16.8M nodes by then (of some 23M), which is at least 1.4 times slower, with the
+/// two other programs of 36 walks planned beside it in each. A thread's own time does not
+/// count what it waits for a core, and it still takes more of it on a slower core or
+/// processor for the same nodes: hence three times as much.
+fn seconds_by_default(thread: bool) -> u64 {
+    if thread { 180 } else { 60 }
+}
+
+/// `LARP_RT_LANES_CLOCK=thread` (FAVELA 23/12; off unless set, `wall` or anything else: the
+/// clock, as before): the time the lane conditions of a program of many walks may take
+/// ([`Room::time`]) is counted of the thread that makes them, not of the clock, and is 180
+/// seconds where none are asked ([`seconds_by_default`]). The clock also counts what the
+/// thread waits while others have the processor, and those lane conditions are made while the
+/// rest of the title's programs are translated beside them, and the title runs: by it one
+/// program got its queries in some preparations and its walks in others on one machine
+/// (fb515ca9: two of eight; twelve later runs then took its walks by the shader cache's
+/// marker), and with the walks its rays meet nothing. Keyed in [`feed`], as the room: a
+/// translation marked as fallen back by the clock is tried again.
+fn lanes_clock_thread() -> bool {
+    static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THREAD.get_or_init(|| parse_lanes_clock(std::env::var("LARP_RT_LANES_CLOCK").ok().as_deref()))
+}
+
+/// `LARP_RT_LANES_CLOCK`'s value: the thread's own time for `thread` alone. Pure, for testing.
+fn parse_lanes_clock(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("thread"))
 }
 
 //~ end
@@ -7090,6 +7270,64 @@ mod keeping_walks_tests {
         assert!(!std::thread::spawn(take_room_ran_out).join().expect("the other thread"));
         assert!(take_room_ran_out());
         assert!(!take_room_ran_out(), "taken once");
+    }
+
+    /// `LARP_RT_LANES_CLOCK`: the thread's own time for `thread` alone, and then three times
+    /// the seconds where none are asked.
+    #[test]
+    fn the_lanes_clock_is_the_threads_only_when_asked() {
+        for off in [None, Some(""), Some("wall"), Some("0"), Some("1"), Some("on"), Some("threads")] {
+            assert!(!parse_lanes_clock(off), "{off:?}");
+        }
+        for on in ["thread", " Thread ", "THREAD"] {
+            assert!(parse_lanes_clock(Some(on)), "{on:?}");
+        }
+        assert_eq!((seconds_by_default(false), seconds_by_default(true)), (60, 180));
+        // (in this run, where nothing asks: the clock, and the room as it was)
+        if std::env::var_os("LARP_RT_LANES_CLOCK").is_none() && std::env::var_os("LARP_RT_LANES_SECONDS").is_none() {
+            assert!(!lanes_clock_thread());
+            assert_eq!(room_asked().0, 60);
+        }
+    }
+
+    /// The deadline of lane conditions is of the thread's own time only where that is asked and
+    /// the thread's time was read when the plan began; of the clock otherwise.
+    #[test]
+    fn a_deadline_is_of_the_threads_time_only_where_asked_and_known() {
+        use crate::structure::Deadline;
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let ran = Duration::from_millis(1500);
+        let time = Duration::from_secs(60);
+        assert_eq!(deadline_from((at, Some(ran)), time, true), Some(Deadline::Thread(ran + time)));
+        assert_eq!(deadline_from((at, Some(ran)), time, false), Some(Deadline::Clock(at + time)));
+        assert_eq!(deadline_from((at, None), time, true), Some(Deadline::Clock(at + time)), "its time not known: the clock");
+        // (past what a duration holds: none, as with the clock)
+        assert_eq!(deadline_from((at, Some(Duration::MAX)), time, true), None);
+    }
+
+    /// What the log says of the time a plan took ([`plan_time_said`]).
+    #[test]
+    fn a_plans_time_is_said() {
+        use std::time::Duration;
+        let said = plan_time_said(
+            0xFB51_5CA9_5D69_4C18,
+            Duration::from_millis(52_340),
+            Some(Duration::from_millis(49_810)),
+            60,
+            false,
+        );
+        assert_eq!(
+            said,
+            "RT-PLAN fb515ca95d694c18: planned in 52.3 s of the clock, 49.8 s of its thread's own time (the lane \
+             conditions of 36 walks or more may take 60 s of the clock: LARP_RT_LANES_SECONDS, LARP_RT_LANES_CLOCK)"
+        );
+        let said = plan_time_said(1, Duration::from_secs(12), None, 180, true);
+        assert!(
+            said.starts_with("RT-PLAN 0000000000000001: planned in 12.0 s of the clock, its thread's own time not known ("),
+            "{said}"
+        );
+        assert!(said.contains("may take 180 s of their thread's own time"), "{said}");
     }
 
     /// Lane conditions made with the room of a program of many walks that overflow it are

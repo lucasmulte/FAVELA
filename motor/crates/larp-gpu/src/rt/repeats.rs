@@ -147,7 +147,7 @@ fn count(what: usize, n: u64) {
 static SEEN: Mutex<Option<HashMap<u64, Seen>>> = Mutex::new(None);
 
 /// Every field of a triangle geometry description as the host builds it.
-fn words(g: &D3D12_RAYTRACING_GEOMETRY_DESC) -> [u64; 10] {
+pub(super) fn words(g: &D3D12_RAYTRACING_GEOMETRY_DESC) -> [u64; 10] {
     // SAFETY: triangle descriptions (`geometry` makes only those).
     let t = unsafe { g.Anonymous.Triangles };
     [

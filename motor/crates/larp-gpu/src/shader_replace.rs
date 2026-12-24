@@ -508,6 +508,19 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     }
 }
 
+/// FAVELA (s28-gipreco): whether the container `bytes` binds only what the host declares for a
+/// stage translated as `host`, as [`apply`] asks of a replacement; why not otherwise. For the
+/// code the layer has of its own (`crate::gi_own`).
+pub(crate) fn binds_declared(bytes: &[u8], host: &HostShader) -> Result<(), String> {
+    let c = Container::parse(bytes).map_err(|e| format!("its container does not parse ({e})"))?;
+    for b in &bindings(&c)? {
+        if b.upper < b.lower || b.upper - b.lower >= 256 || (b.lower..=b.upper).any(|r| !declared(host, b, r)) {
+            return Err(format!("it binds {b}, which the host does not declare for the translation"));
+        }
+    }
+    Ok(())
+}
+
 /// What the host declares for a stage translated as `host`, for the log.
 fn interface(host: &HostShader) -> String {
     let slots = |s: &[u8]| s.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
@@ -844,6 +857,92 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
     HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+}
+
+/// The first resource the container `c` binds that the host does not declare
+/// for a program translated as `host`: what [`apply`] refuses a file for, asked
+/// for one put in a program's place elsewhere (`crate::pipeline::twin`).
+pub(crate) fn undeclared(c: &Container, host: &HostShader) -> Result<Option<String>, String> {
+    let bindings = bindings(c)?;
+    let first = bindings.iter().find(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        unbounded || (b.lower..=b.upper).any(|r| !declared(host, b, r))
+    });
+    Ok(first.map(Binding::to_string))
+}
+
+/// Everything the host binds for a program translated as `host`, as text: all
+/// a translation says but its code and what is only counted for the log. Two
+/// programs with the same text run under the same root signature, bound the
+/// same way.
+pub(crate) fn face_of(host: &HostShader) -> String {
+    let mut face = HostShader { dxil: Vec::new(), ..host.clone() };
+    (face.half_accesses, face.lds_meetings) = (0, [0; 2]);
+    // (the last of each is how many reads there are at offsets the code computes)
+    for read in &mut face.constant_reads {
+        read.3 = 0;
+    }
+    format!("{face:#?}\n")
+}
+
+/// The field where the faces `a` and `b` ([`face_of`]) first differ (none:
+/// they are the same).
+pub(crate) fn faces_differ(a: &str, b: &str) -> Option<String> {
+    // (a field begins four spaces in; what it holds, farther)
+    let field = |line: &str| {
+        let name = line.strip_prefix("    ").filter(|l| !l.starts_with([' ', ']', '}']))?;
+        Some(name.split(':').next().unwrap_or(name).to_owned())
+    };
+    let (mut a, mut b, mut at) = (a.lines(), b.lines(), "its beginning".to_owned());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return None,
+            (x, y) => {
+                if let Some(name) = x.or(y).and_then(field) {
+                    at = name;
+                }
+                if x != y {
+                    return Some(at);
+                }
+            }
+        }
+    }
+}
+
+/// `LARP_SHADER_SAVE`'s files of a translation: its code, `<name>.dxil`, and
+/// its face beside it, `<name>.face` ([`face_of`]).
+pub fn save(dir: &Path, name: &str, host: &HostShader) {
+    let _ = std::fs::write(dir.join(format!("{name}.dxil")), &host.dxil);
+    let _ = std::fs::write(dir.join(format!("{name}.face")), face_of(host));
+}
+
+/// Every translation the game may run of the program in `container` (its hash
+/// `hash`), made as there and saved in `dir` as `LARP_SHADER_SAVE` saves them:
+/// the program's, a pixel one's quad mask variant, and each of them without
+/// promoted views where it has any. How many. For the offline translator
+/// (`larp translate`): a folder for `LARP_SHADER_TWIN` without the game.
+pub fn save_forms(dir: &Path, container: &[u8], hash: &str) -> Result<usize, String> {
+    use crate::pipeline::{takes_extra_root, twin::Form};
+    use crate::shader_cache::{host_shader, host_shader_quad_masked, host_shader_unpromoted};
+    let first = host_shader(container)?;
+    let stage = stage_name(first.stage).ok_or("a stage the host does not run")?;
+    let mut saved = 0;
+    let mut keep = |form: Form, host: &HostShader| {
+        save(dir, &form.stem(hash, stage), host);
+        saved += 1;
+    };
+    // (One of these that does not translate is not there in the game either.)
+    let masked = if stage == "pixel" { host_shader_quad_masked(container).ok() } else { None };
+    for (quad, host) in [(false, Some(first)), (true, masked)] {
+        let Some(host) = host else { continue };
+        keep(Form { quad, plain: false }, &host);
+        if takes_extra_root(&host)
+            && let Ok(plain) = host_shader_unpromoted(container, quad)
+        {
+            keep(Form { quad, plain: true }, &plain);
+        }
+    }
+    Ok(saved)
 }
 
 /// Programs replaced, files refused and files for programs that do not

@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Cast, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -128,6 +128,13 @@ pub const LIST_BLOCK_MOST: usize = 1024;
 const _: () = assert!(LIST_BLOCK_MOST * 4 <= 1 << 16);
 const _: () = assert!(SLOT_LIST_BLOCK > PROMOTED_CBV_BASE + 14);
 
+/// The root SRV `t<SLOT_MESHLET_CUT>` in [`ROOT_CBV_SPACE`] of a mesh program's variant for
+/// meshlets in pieces ([`super::translate_meshlet_cut`], `LARP_MESHLET_CUT`): a raw view of one of
+/// the buffers of pieces the host made of the title's meshlet buffer ([`super::meshlets::cut`]),
+/// on 16 bytes, set anew for each. The program is drawn once with each.
+pub const SLOT_MESHLET_CUT: u8 = 246;
+const _: () = assert!(SLOT_MESHLET_CUT < SLOT_LIST_BLOCK && SLOT_MESHLET_CUT > PROMOTED_CBV_BASE + 14);
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
@@ -166,6 +173,16 @@ pub const LOOP_REPORT_ENTRIES: u32 = 1 << 16;
 /// does not, the slot is null and the stores do nothing.
 pub fn loop_report_slot() -> u32 {
     heap_view_slot() + 1
+}
+
+/// The view-heap slot of the view of rows (`LARP_ROW_VIEWS`): the bytes the raw view at
+/// [`heap_view_slot`] shows, as structures of 16 bytes, one of which the card fetches at once. The
+/// third slot after that one (the loop report's and the host's empty structure lie between), the
+/// same in every shader translated under one limit. With the switch on the host makes it where it
+/// makes the raw one, before any list's word names a place there; only code behind a test of such
+/// a word reads it.
+pub fn row_view_slot() -> u32 {
+    heap_view_slot() + 3
 }
 
 /// What the loop at console offset `offset` of program `hash` stores when a
@@ -350,6 +367,47 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Where a program finds a 0.0 the host's compiler cannot know (`LARP_ZERO_RULE_ONCE`:
+/// [`super::bitcode::zero_rule`]): a bit that is 0 at every bind of a dword the host sets and the
+/// program reads already, taken as a float's lowest. No root dword and nothing at a bind is new.
+/// Were it ever 1 (an NVIDIA driver can return a stale root constant, [`USER_ZERO`]) the float
+/// would be 1.4e-45, which the card adds as 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenZero {
+    /// Bit `bit` of user-data dword `index`.
+    User { index: u32, bit: u32 },
+    /// Bit [`FREE_WORD_BIT`] of the first word of the program's [`SLOT_LIST_BLOCK`].
+    Block,
+}
+
+/// The bit of a list's word ([`SLOT_TABLES`]) that no word sets: a host slot lies below 2^21, a
+/// place in units of 16 bytes below 2^27, and the marks are bits 29 to 31.
+const FREE_WORD_BIT: u32 = 28;
+const _: () = assert!(SLOT_STRIDES_COUNT <= 1 << FREE_WORD_BIT);
+const _: () = assert!(CONSTANTS_REACH / 16 <= 1 << FREE_WORD_BIT);
+const _: () = assert!((SHIFT_IN_WORD | CONSTANTS_IN_HEAP | BYTES_IN_HEAP) & (1 << FREE_WORD_BIT) == 0);
+
+/// The [`HiddenZero`] of a program that reads the user data `reads`, and its [`SLOT_LIST_BLOCK`]
+/// if `block`: a list word or the host's own 0 before a table's dword, whose lowest bits are 0
+/// (the byte offset of its list times 8, or of its first descriptor in the sampler heap). None
+/// where the program reads none of them.
+pub(crate) fn hidden_zero(reads: &[super::UserData], block: bool) -> Option<HiddenZero> {
+    use crate::native::RootType;
+    let user = |own: bool| {
+        reads
+            .iter()
+            .filter_map(|u| match u.root {
+                RootType::Other(USER_LIST_WORD) if own => Some((u.index, FREE_WORD_BIT)),
+                RootType::Other(USER_ZERO) if own => Some((u.index, 0)),
+                RootType::Table if !own => Some((u.index, 0)),
+                _ => None,
+            })
+            .min()
+            .map(|(index, bit)| HiddenZero::User { index, bit })
+    };
+    user(true).or(block.then_some(HiddenZero::Block)).or_else(|| user(false))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -397,6 +455,9 @@ pub(crate) struct Shader {
     /// FAVELA (`LARP_LDS_JOIN`): the group barriers the lowering made for the host waves of a
     /// split console wave to meet at (instructions of the module), not the title's own.
     pub meetings: Vec<u32>,
+    /// FAVELA (`LARP_ZERO_RULE_ONCE`): where [`Shader::finish`] finds the zero of the products it
+    /// makes multiply-adds. None: it writes them otherwise, or not at all.
+    pub hidden_zero: Option<HiddenZero>,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -500,6 +561,7 @@ impl Shader {
             counts_dynamic: false,
             pair_slot: None,
             meetings: Vec::new(),
+            hidden_zero: None,
             lds: None,
             main,
             entry,
@@ -684,6 +746,13 @@ impl Shader {
         if let Some(&(_, h)) = self.root_cbvs.iter().find(|r| r.0 == slot) {
             return h;
         }
+        let h = self.new_root_cbv_handle(slot);
+        self.root_cbvs.push((slot, h));
+        h
+    }
+
+    /// [`Self::root_cbv_handle`], one more of them.
+    fn new_root_cbv_handle(&mut self, slot: u8) -> V {
         let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -697,9 +766,7 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 13, 65536);
-        self.root_cbvs.push((slot, h));
-        h
+        self.annotate(block, h, 13, 65536)
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -906,12 +973,7 @@ impl Shader {
     /// same dwords.
     pub fn report_loop(&mut self, block: usize, hash: u64, offset: u32) {
         let (entry, d) = loop_report_entry(hash, offset);
-        let slot = self.m.i32(loop_report_slot());
-        let (s, n) = (self.m.bool(false), self.m.bool(false));
-        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
-        // (a raw buffer, writable)
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
-        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        let h = self.report_handle(block);
         let at = self.m.i32(entry * 16);
         let undef = self.m.undef(self.t.i32);
         let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
@@ -920,13 +982,46 @@ impl Shader {
         self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
     }
 
+    /// The handle, made in `block`, of the buffer at [`loop_report_slot`] (a
+    /// raw buffer, writable).
+    fn report_handle(&mut self, block: usize) -> V {
+        let slot = self.m.i32(loop_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        h
+    }
+
+    /// Stores, in `block`, eight dwords at byte `at` of the buffer at
+    /// [`loop_report_slot`] (`LARP_READ_CHECK`, `lower/readcheck.rs`), in two
+    /// stores: a reader may find four of one lane's and four of another's.
+    pub fn store_report(&mut self, block: usize, at: V, d: [V; 8]) {
+        let h = self.report_handle(block);
+        let undef = self.m.undef(self.t.i32);
+        let (all, align) = (self.m.i8(15), self.m.i32(4));
+        let void = self.t.void;
+        let sixteen = self.m.i32(16);
+        let second = self.m.bin(block, super::bitcode::Bin::Add, at, sixteen);
+        for (at, k) in [(at, 0), (second, 4)] {
+            self.op(
+                block,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[h, at, undef, d[k], d[k + 1], d[k + 2], d[k + 3], all, align],
+            );
+        }
+    }
+
     /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
     /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
     /// read from input element `position` (`SV_Position`, the pixel's
     /// centre). A killed pixel goes on as a helper of its quad: it writes no
     /// target, no depth or stencil and stores nothing.
     pub fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
-        use super::bitcode::{Bin, Cast, pred};
+        use super::bitcode::pred;
         self.inputs[position].usage |= 0b11;
         let one = self.m.i32(1);
         let parity = |s: &mut Self, col: u8| {
@@ -1058,11 +1153,68 @@ impl Shader {
                 super::FOLD_CACHE_PROGRAMS.fetch_add(1, Relaxed);
                 super::FOLD_CACHE_MOVED.fetch_add(u64::from(made.moved), Relaxed);
                 super::FOLD_CACHE_WORDS.fetch_add(u64::from(made.words), Relaxed);
+            } else if passes > 1 && let Some(most) = super::mesh_fold_once_for(super::by_hash::current_hash()) {
+                // FAVELA (23/12, s28-malha15; `LARP_MESH_FOLD_ONCE`, off by default): what every
+                // pass computes alike, computed once ahead of them (the group's memory above holds
+                // the same values where a program has both).
+                let done = self.m.fold_once(most);
+                super::note_mesh_fold_once(&done);
+                if done.is_ok() {
+                    self.drop_unused_flags();
+                }
             }
             true
         } else {
             false
         }
+    }
+
+    /// FAVELA (22/12 and 23/12, s28-guardas; `LARP_ZERO_RULE_ONCE`, off by default): the console's
+    /// products written plainly, and asked together whether a zero met an infinity
+    /// ([`super::bitcode::zero_rule`]). On the code as the card gets it, after every pass that moves or
+    /// merges code (behind it only `LARP_ROW_VIEWS`, which splits blocks too, and the alignments):
+    /// what it splits a block into, no other would put together again.
+    fn zero_rule_once(&mut self, mut limits: super::bitcode::zero_rule::Limits) {
+        // (the vertices of a depth pass and of the colour pass behind it must agree to the bit)
+        limits.fused |= !self.pixel && (self.threads.is_none() || self.mesh.is_some());
+        let hidden = self.hidden_zero.filter(|_| self.m.holds_zero_rule());
+        // (the load of the zero makes constants, which no clean-up takes out: a program the pass
+        // leaves as it was gets the module of before the load, and so the bytes the driver knows)
+        let was = hidden.map(|_| self.m.clone());
+        let zero = hidden.map(|at| self.load_hidden_zero(at));
+        #[cfg(test)]
+        super::bitcode::zero_rule::seen(&self.m, limits, zero);
+        let done = self.m.zero_rule_once(limits, zero);
+        super::note_zero_rule_once(&done);
+        if done.is_ok_and(|done| done.changed()) {
+            // (the pass has cleaned up behind itself: a zero that nothing took is gone)
+            self.drop_unused_flags();
+        } else if let Some(was) = was {
+            self.m = was;
+        }
+    }
+
+    /// The zero at `at`, loaded ahead of everything else in the entry block.
+    fn load_hidden_zero(&mut self, at: HiddenZero) -> V {
+        let (entry, before) = (self.entry, self.m.body_len(self.entry));
+        // (handles of its own: the program's may be made anywhere in the block)
+        let (h, dword, bit) = match at {
+            HiddenZero::User { index, bit } => (self.user_data_handle(), index, bit),
+            HiddenZero::Block => (self.new_root_cbv_handle(SLOT_LIST_BLOCK), 0, FREE_WORD_BIT),
+        };
+        let row = self.m.i32(dword / 4);
+        let ret = self.t.cbuf_ret;
+        let r = self.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[h, row]);
+        let mut v = self.m.extract(entry, r, dword % 4);
+        if bit != 0 {
+            let by = self.m.i32(bit);
+            v = self.m.bin(entry, Bin::LShr, v, by);
+        }
+        let one = self.m.i32(1);
+        let v = self.m.bin(entry, Bin::And, v, one);
+        let zero = self.m.cast(entry, Cast::Bitcast, v, self.t.f32);
+        self.m.raise_to_top(entry, before);
+        zero
     }
 
     /// The finished container.
@@ -1081,8 +1233,29 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            // FAVELA (`LARP_EARLY_READS` and `LARP_EARLY_READS_MESH`, both off by default): a
+            // compute or a mesh program's own passes.
+            let hash = super::by_hash::current_hash();
+            let early = match (self.mesh.is_some(), self.threads.is_some()) {
+                (true, _) => super::early_reads_mesh_passes(hash),
+                (false, true) => super::early_reads_passes(hash),
+                (false, false) => 0,
+            };
+            let passes = passes | early;
             self.m.optimise(passes);
             self.drop_unused_flags();
+        }
+        // FAVELA (23/12, s28-formas; `LARP_FIRST_LANE_ONCE`, off by default): the loops that serve
+        // the lanes by the first one's value run once, each lane with its own. After the clean-up,
+        // which leaves them in the shape the proof reads.
+        if super::first_lane_once() {
+            let gone = self.m.first_lane_loops_once();
+            if gone > 0 {
+                // (the compares that now hold, and what they chose between)
+                self.m.optimise(super::bitcode::opt::FOLD | super::bitcode::opt::DEAD);
+                self.drop_unused_flags();
+            }
+            super::note_first_lane_once(gone);
         }
         // FAVELA (`LARP_ROAD_GRADIENTS`, off by default): after every pass that moves or merges
         // a value, so that the gradients stay at the join they are made in.
@@ -1110,6 +1283,33 @@ impl Shader {
             // (unfolded, each thread would call with its own); refused, the lowering makes
             // the program again with the maxima.
             super::lower::mesh_counts_fold_done(folded);
+        }
+        // FAVELA (23/12, s28-nascentes; `LARP_FINITE_SOURCES`, off by default): the infinities
+        // stopped where they are made, and the products under the zero rule left with what they
+        // still have to ask. After the folds, which know the code as the lowering writes it.
+        let position = self.outputs.iter().position(|o| o.kind == 3).map(|k| k as u32);
+        // (the vertices of a depth pass and of the colour pass behind it must agree to the bit)
+        let vertices = !self.pixel && (self.threads.is_none() || self.mesh.is_some());
+        if let Some(limits) = super::finite_sources_for(super::by_hash::current_hash(), position, vertices) {
+            let done = self.m.finite_sources(limits);
+            super::note_finite_sources(&done);
+            if done.is_ok() {
+                self.drop_unused_flags();
+            }
+        }
+        if let Some(limits) = super::zero_rule_once_for(super::by_hash::current_hash()) {
+            self.zero_rule_once(limits);
+        }
+        // FAVELA (23/12, s28-linha; `LARP_ROW_VIEWS`, off by default): the raw reads of the title's
+        // heap take whole rows, through the view of them.
+        if let Some(worth) = super::row_views_for(super::by_hash::current_hash()) {
+            super::note_row_views(self.m.read_whole_rows(worth));
+        }
+        // FAVELA (22/12, s28-dicas; `LARP_RAW_ALIGN`, off by default): the raw reads say what
+        // they begin on. After every pass that moves or merges a read: none of them knows one
+        // in two forms.
+        if let Some(guards) = super::raw_align_for(super::by_hash::current_hash()) {
+            super::note_raw_align(self.m.say_alignments(guards));
         }
         let mut resources = None;
         let mut bindings = Vec::new();

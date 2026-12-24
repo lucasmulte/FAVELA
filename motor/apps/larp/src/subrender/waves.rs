@@ -32,6 +32,23 @@
 //!   dependency, how long they ran and how often one of them ended last.
 //!   With `LARP_CPU_STAGES=1` also how much of the run was calls into our
 //!   lists: what recording those calls later, elsewhere, could take away.
+//!   On a processor with cores of two kinds a second line says how much of
+//!   it, and of each recording thread's time, was on the performance ones.
+//! - `LARP_THIN_TASKS`: the calls the tasks it names make into their lists
+//!   are written down and made by threads of ours (`larp_gpu::list::thin`,
+//!   which is told here what each recording thread runs, and by [`behind`]
+//!   from when on). Ours.
+//! - `LARP_RECORD_CORES`: the recording threads are kept on the performance
+//!   cores (`larp_gpu::recordcores`, which is told here what each of them
+//!   runs, and which thread queues it). The light's task starts where it
+//!   would without the switch, until [`behind`] says that it may go faster.
+//!   Ours.
+//! - `LARP_FRAME_TIMELINE`: measures only. Each task is put on the
+//!   timeline (`larp_gpu::timeline`): from when to when, on which thread,
+//!   and when the thread took it. Ours.
+//! - `LARP_RECORD_BEHIND=1`: a task waits, before it is begun, for the older
+//!   ones that share data with it and that it is behind as a rule ([`behind`]).
+//!   Ours.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -40,6 +57,8 @@ use std::time::Instant;
 
 use larp_game::mips::CallSite;
 
+mod behind;
+
 /// The build whose code is described here (`larp_game::hooks`).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 /// `frame_run_render_phases` in it, the function the waves are in.
@@ -47,6 +66,7 @@ const RUN_PHASES: usize = 0x43C_38A0;
 
 // The title's functions the calls below name.
 const QUEUE_LOCK: usize = 0x4E9_B640;
+const QUEUE_UNLOCK: usize = 0x4E9_B630;
 const SET_EVENT: usize = 0x5930;
 const WAIT_EVENT: usize = 0x17_84D0;
 const RUN_TASK: usize = 0x43C_4370;
@@ -163,6 +183,10 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// What was asked for and is in place.
 static SKIP_YIELD: AtomicBool = AtomicBool::new(false);
 static TIMES: AtomicBool = AtomicBool::new(false);
+static THIN: AtomicBool = AtomicBool::new(false);
+static CORES: AtomicBool = AtomicBool::new(false);
+static KEPT: AtomicBool = AtomicBool::new(false);
+static BEHIND: AtomicBool = AtomicBool::new(false);
 
 /// Microseconds since the first call.
 fn now_us() -> u64 {
@@ -183,6 +207,9 @@ struct Kind {
     waited_us: AtomicU64,
     ran_us: AtomicU64,
     lists_us: AtomicU64,
+    /// Of the time its threads were looked at, that on performance cores.
+    fast_ns: AtomicU64,
+    seen_ns: AtomicU64,
     last: AtomicU64,
 }
 
@@ -195,6 +222,8 @@ impl Kind {
             waited_us: AtomicU64::new(0),
             ran_us: AtomicU64::new(0),
             lists_us: AtomicU64::new(0),
+            fast_ns: AtomicU64::new(0),
+            seen_ns: AtomicU64::new(0),
             last: AtomicU64::new(0),
         }
     }
@@ -227,12 +256,12 @@ fn kind_at(kinds: &[Kind], key: u64) -> Option<usize> {
     None
 }
 
-/// A task's key, from the title's records: `task` points at its phase, which
-/// is {semaphore, function, argument, a word, number}.
+/// A task's function and number, from the title's records: `task` points at
+/// its phase, which is {semaphore, function, argument, a word, number}.
 ///
 /// # Safety
 /// `task` is 0 or a queued record of the title's.
-unsafe fn key_of(task: usize, base: usize) -> Option<u64> {
+unsafe fn phase_of(task: usize) -> Option<(usize, u32)> {
     if task == 0 {
         return None;
     }
@@ -243,15 +272,39 @@ unsafe fn key_of(task: usize, base: usize) -> Option<u64> {
         if phase == 0 {
             return None;
         }
-        let function = ((phase + 8) as *const usize).read().wrapping_sub(base) as u32;
-        let number = ((phase + 0x1C) as *const u32).read();
-        Some(u64::from(number) << 32 | u64::from(function))
+        Some((((phase + 8) as *const usize).read(), ((phase + 0x1C) as *const u32).read()))
     }
+}
+
+/// A task's key: its number, and its function's offset in the image.
+///
+/// # Safety
+/// As [`phase_of`].
+unsafe fn key_of(task: usize, base: usize) -> Option<u64> {
+    // SAFETY: by contract.
+    let (function, number) = unsafe { phase_of(task) }?;
+    Some(u64::from(number) << 32 | u64::from(function.wrapping_sub(base) as u32))
+}
+
+/// Where the code of `function` is: most of the functions the title posts as
+/// tasks are only a jump to it.
+///
+/// # Safety
+/// `function` is code of the title's.
+unsafe fn body_of(function: usize) -> usize {
+    // SAFETY: by contract.
+    let [first, to @ ..] = unsafe { (function as *const [u8; 5]).read_unaligned() };
+    if first != 0xE9 {
+        return function;
+    }
+    (function + 5).wrapping_add_signed(i32::from_le_bytes(to) as isize)
 }
 
 thread_local! {
     /// When this thread took its entry (with `LARP_SUBRENDER_TIMES`).
     static TOOK_AT: Cell<u64> = const { Cell::new(0) };
+    /// The same on the timeline's clock (with `LARP_FRAME_TIMELINE`).
+    static TAKEN: Cell<u64> = const { Cell::new(0) };
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +390,14 @@ fn lock_queue(mutex: usize) -> usize {
     lock(mutex)
 }
 
+fn unlock_queue(mutex: usize) {
+    // SAFETY: the title's unlock of its queue, which the take of an entry
+    // calls (`TAKE_CODE`).
+    let unlock: extern "system" fn(usize) =
+        unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + QUEUE_UNLOCK) };
+    unlock(mutex);
+}
+
 // ---------------------------------------------------------------------------
 // The hooks: each stands in for the function its call named.
 
@@ -402,6 +463,9 @@ extern "system" fn on_take(mutex: usize) -> usize {
     if TIMES.load(Ordering::Relaxed) {
         TOOK_AT.set(now_us());
     }
+    if KEPT.load(Ordering::Relaxed) {
+        TAKEN.set(larp_hle::timeline::begins());
+    }
     result
 }
 
@@ -414,14 +478,34 @@ extern "system" fn on_run(task: usize, context: usize, async_context: usize) -> 
     } else {
         None
     };
+    let keep = BEHIND.load(Ordering::Relaxed);
+    // SAFETY: the record this thread just took.
+    if keep && let Some((function, _)) = unsafe { phase_of(task) } {
+        behind::keep(base, task, function.wrapping_sub(base));
+    }
     let began = if kind.is_some() { now_us() } else { 0 };
     let lists = kind.and_then(|_| larp_hle::cpustages::list_calls());
+    let kept = if KEPT.load(Ordering::Relaxed) { larp_hle::timeline::begins() } else { 0 };
+    // SAFETY: as above. (Before the task runs: the record may be another's after it.)
+    let key = if kept != 0 { unsafe { key_of(task, base) }.unwrap_or(0) } else { 0 };
     // SAFETY: the function the title's call names.
     let run: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + RUN_TASK) };
     let result = {
         let _task = SKIP_YIELD.load(Ordering::Relaxed).then(larp_hle::modules::waits::RecordingTask::enter);
+        let _cores = cores_of(task, base);
+        // (Dropped first, before the title sets the task's event, which the
+        // render thread waits for to submit: the lists are made by then, or
+        // with `LARP_THIN_LATE` waited for as they are submitted.)
+        let _thin = thin_of(task, base);
+        if kind.is_some() {
+            larp_hle::recordcores::begin();
+        }
         run(task, context, async_context)
     };
+    larp_hle::timeline::until_now(larp_hle::timeline::What::Task, kept, key, TAKEN.get());
+    if keep {
+        behind::recorded_one();
+    }
     if let Some(at) = kind {
         let ended = now_us();
         let kind = &KIND[at];
@@ -435,10 +519,51 @@ extern "system" fn on_run(task: usize, context: usize, async_context: usize) -> 
         if let (Some(from), Some(to)) = (lists, larp_hle::cpustages::list_calls()) {
             kind.lists_us.fetch_add(share(ran, from, to), Ordering::Relaxed);
         }
+        if let Some(stretch) = larp_hle::recordcores::end() {
+            kind.fast_ns.fetch_add(stretch.fast, Ordering::Relaxed);
+            kind.seen_ns.fetch_add(stretch.all, Ordering::Relaxed);
+        }
         // The later end wins; the kind's place is in the low bits.
         FRAME_LAST.fetch_max(ended << KIND_BITS | at as u64, Ordering::Relaxed);
     }
     result
+}
+
+/// The function of the task this thread is about to run, as the title posted
+/// it, and where its code is: offsets in the image.
+///
+/// # Safety
+/// As [`phase_of`].
+unsafe fn code_of(task: usize, base: usize) -> Option<[u32; 2]> {
+    // SAFETY: by contract; the function is the one the thread is about to
+    // call.
+    let (function, body) = unsafe {
+        let (function, _) = phase_of(task)?;
+        (function, body_of(function))
+    };
+    Some([function, body].map(|at| at.wrapping_sub(base) as u32))
+}
+
+/// With `LARP_THIN_TASKS`: the task this thread is about to run is told to
+/// `larp_gpu::list::thin` until the guard is dropped.
+fn thin_of(task: usize, base: usize) -> Option<larp_hle::thin::Task> {
+    if !THIN.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the record this thread just took.
+    let [posted, body] = unsafe { code_of(task, base) }?;
+    larp_hle::thin::task(posted, body, || behind::gate(base, task, posted))
+}
+
+/// With `LARP_RECORD_CORES`: the task this thread is about to run is told to
+/// `larp_gpu::recordcores` until the guard is dropped.
+fn cores_of(task: usize, base: usize) -> Option<larp_hle::recordcores::Task> {
+    if !CORES.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the record this thread just took.
+    let [posted, body] = unsafe { code_of(task, base) }?;
+    larp_hle::recordcores::task(body, || behind::gate(base, task, posted))
 }
 
 /// The part of `ran` that was calls into our lists, by two readings of
@@ -460,6 +585,9 @@ const REPORT_FRAMES: u64 = 512;
 
 /// The render thread is about to go through a frame's phases.
 pub(super) fn frame_begins() {
+    if CORES.load(Ordering::Relaxed) {
+        larp_hle::recordcores::feeds();
+    }
     if TIMES.load(Ordering::Relaxed) {
         FRAME_LAST.store(0, Ordering::Relaxed);
         FRAME_BEGAN.store(now_us(), Ordering::Relaxed);
@@ -472,6 +600,9 @@ pub(super) fn frame_ends() {
     // would sleep for good.
     CLOSED.store(false, Ordering::Relaxed);
     wake();
+    if BEHIND.load(Ordering::Relaxed) {
+        behind::frame();
+    }
     if !TIMES.load(Ordering::Relaxed) {
         return;
     }
@@ -490,6 +621,7 @@ pub(super) fn frame_ends() {
 /// One line for the frames since the last: the kinds that ran longest, with
 /// their phase's number and function, in ms a run but for `n`, the runs a
 /// frame, and `last`, the share of frames whose last task was one of them.
+/// And one for the cores they ran on ([`on_fast`]).
 fn report(frames: u64) {
     let take = |sum: &AtomicU64| sum.swap(0, Ordering::Relaxed);
     let rows = KIND.iter().filter(|kind| kind.runs.load(Ordering::Relaxed) != 0).map(|k| Row {
@@ -499,9 +631,12 @@ fn report(frames: u64) {
         waited_us: take(&k.waited_us),
         ran_us: take(&k.ran_us),
         lists_us: take(&k.lists_us),
+        fast_ns: take(&k.fast_ns),
+        seen_ns: take(&k.seen_ns),
         last: take(&k.last),
     });
-    let text = table(rows.collect(), frames);
+    let rows = longest(rows.collect());
+    let text = table(&rows, frames);
     let per_frame = |sum: u64| sum as f64 / frames as f64;
     tracing::info!(
         target: "larp_gpu::host",
@@ -511,6 +646,9 @@ fn report(frames: u64) {
         per_frame(take(&HELD_WAVES)),
         larp_hle::modules::waits::task_yields_skipped(),
     );
+    if let Some(text) = on_fast(&rows, &larp_hle::recordcores::threads(), frames) {
+        tracing::info!(target: "larp_gpu::host", "recording cores (LARP_SUBRENDER_TIMES): frames={frames}{text}");
+    }
 }
 
 struct Row {
@@ -520,16 +658,23 @@ struct Row {
     waited_us: u64,
     ran_us: u64,
     lists_us: u64,
+    fast_ns: u64,
+    seen_ns: u64,
     last: u64,
 }
 
 /// The twelve kinds that take longest a run, longest first: one long task
 /// closes a frame, many short ones do not.
-fn table(mut rows: Vec<Row>, frames: u64) -> String {
-    use std::fmt::Write as _;
+fn longest(mut rows: Vec<Row>) -> Vec<Row> {
     rows.sort_by_key(|row| std::cmp::Reverse(row.ran_us / row.runs.max(1)));
+    rows.truncate(12);
+    rows
+}
+
+fn table(rows: &[Row], frames: u64) -> String {
+    use std::fmt::Write as _;
     let mut text = String::new();
-    for row in rows.iter().take(12) {
+    for row in rows {
         let ms = |us: u64| us as f64 / row.runs.max(1) as f64 / 1000.0;
         let _ = write!(
             text,
@@ -545,6 +690,26 @@ fn table(mut rows: Vec<Row>, frames: u64) -> String {
         );
     }
     text
+}
+
+/// How much of their time the kinds of `rows` ran on a performance core, then
+/// each recording thread: its ms a frame in tasks and that share of them.
+/// `None` where no thread was looked at.
+fn on_fast(rows: &[Row], threads: &[(u64, u64)], frames: u64) -> Option<String> {
+    use std::fmt::Write as _;
+    if threads.is_empty() {
+        return None;
+    }
+    let share = |fast: u64, all: u64| fast as f64 * 100.0 / all.max(1) as f64;
+    let mut text = String::new();
+    for row in rows {
+        let _ = write!(text, " | {}:{:#x} fast={:.0}%", row.key >> 32, row.key as u32, share(row.fast_ns, row.seen_ns));
+    }
+    text.push_str(" | threads");
+    for &(fast, all) in threads {
+        let _ = write!(text, " {:.2}ms:{:.0}%", all as f64 / 1e6 / frames as f64, share(fast, all));
+    }
+    Some(text)
 }
 
 // ---------------------------------------------------------------------------
@@ -607,6 +772,10 @@ struct Asked {
     hold_wakes: bool,
     skip_yield: bool,
     times: bool,
+    thin: bool,
+    cores: bool,
+    kept: bool,
+    behind: bool,
 }
 
 impl Asked {
@@ -615,16 +784,20 @@ impl Asked {
             hold_wakes: larp_core::switch::on("LARP_SUBRENDER_DEFER_WAKE"),
             skip_yield: larp_core::switch::on("LARP_SUBRENDER_SKIP_YIELD"),
             times: larp_core::switch::on("LARP_SUBRENDER_TIMES"),
+            thin: larp_hle::thin::asked(),
+            cores: larp_hle::recordcores::asked(super::BUILT + super::LIVE.get().map_or(0, |live| live.added.len())),
+            kept: larp_hle::timeline::frames() != 0,
+            behind: larp_core::switch::on("LARP_RECORD_BEHIND"),
         }
     }
 
     /// The calls it needs aimed at us.
     fn sites(self) -> Vec<(CallSite, usize)> {
         let mut sites = Vec::new();
-        if self.skip_yield || self.times {
+        if self.skip_yield || self.times || self.thin || self.cores || self.behind || self.kept {
             sites.push((SITE_RUN, on_run as *const () as usize));
         }
-        if self.times {
+        if self.times || self.kept {
             sites.push((SITE_TAKE, on_take as *const () as usize));
         }
         if self.hold_wakes {
@@ -638,11 +811,16 @@ impl Asked {
     /// The code it relies on.
     fn code(self) -> Vec<&'static [Code]> {
         let mut code: Vec<&'static [Code]> = Vec::new();
-        if self.times {
+        // (All of them read the record as the take does: `phase_of`.)
+        if self.times || self.thin || self.cores || self.behind || self.kept {
             code.push(&TAKE_CODE);
         }
-        if self.hold_wakes {
+        // (`behind` reads the queue as this leaves it, and the records.)
+        if self.hold_wakes || self.thin || self.cores {
             code.push(&CLOSE_CODE);
+        }
+        if self.thin || self.cores || self.behind {
+            code.push(&behind::RECORD_CODE);
         }
         if self.skip_yield {
             code.push(&YIELD_CODE);
@@ -681,6 +859,18 @@ pub(super) fn install(blake3_hex: &str, base: usize, run_phases: usize) {
         return;
     }
     TIMES.store(asked.times, Ordering::Relaxed);
+    KEPT.store(asked.kept, Ordering::Relaxed);
+    if (asked.thin || asked.cores || asked.behind)
+        && let Some(order) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.record_order)
+    {
+        behind::install(order);
+    }
+    THIN.store(asked.thin, Ordering::Relaxed);
+    if asked.cores {
+        larp_hle::recordcores::told();
+        CORES.store(true, Ordering::Relaxed);
+    }
+    BEHIND.store(asked.behind, Ordering::Relaxed);
     if asked.skip_yield {
         larp_hle::modules::waits::skip_task_yield_at(YIELD_RETURN);
         SKIP_YIELD.store(true, Ordering::Relaxed);
@@ -690,9 +880,15 @@ pub(super) fn install(blake3_hex: &str, base: usize, run_phases: usize) {
         defer_wake = asked.hold_wakes,
         skip_yield = asked.skip_yield,
         times = asked.times,
-        "recording threads: their waves (LARP_SUBRENDER_DEFER_WAKE, LARP_SUBRENDER_SKIP_YIELD, LARP_SUBRENDER_TIMES)"
+        thin = asked.thin,
+        cores = asked.cores,
+        timeline = asked.kept,
+        behind = asked.behind,
+        "recording threads: their waves (LARP_SUBRENDER_DEFER_WAKE, LARP_SUBRENDER_SKIP_YIELD, LARP_SUBRENDER_TIMES, LARP_THIN_TASKS, \
+         LARP_RECORD_CORES, LARP_FRAME_TIMELINE, LARP_RECORD_BEHIND)"
     );
     if asked.times {
+        larp_hle::recordcores::watch();
         // (The measuring plans look for this line.)
         tracing::info!(
             target: "larp_gpu::host",

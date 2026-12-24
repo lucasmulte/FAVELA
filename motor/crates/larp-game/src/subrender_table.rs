@@ -55,6 +55,11 @@ pub(crate) const TABLES: &[Table] = &[
     Table { rva: 0x9C3D7F0, len: 0x14, stride: 4, rows: &[0x0], by: By::Rank, fill: Fill::Zero, sites: 8, extra: &[], fields: &[], fix: &[] }, // subrender_rank_budget
 ];
 
+// The table of the recording threads (`subrender_workers`, 64 bytes each, by the thread's
+// number): the one before the last. Named by hand (FAVELA 23/12), for the layer to read what
+// each thread's context got.
+pub(crate) const WORKERS_TABLE: usize = 50;
+
 pub(crate) const RESET_TABLE: usize = 47;
 
 pub(crate) const DIRTY_TABLE: usize = 40;

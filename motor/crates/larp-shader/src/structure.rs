@@ -99,7 +99,7 @@ pub struct Bools {
     limit: usize,
     /// When it stops taking nodes once it holds as many as the second, if ever
     /// ([`Self::until`]).
-    deadline: Option<(std::time::Instant, usize)>,
+    deadline: Option<(Deadline, usize)>,
     /// Whether it overflowed for its deadline ([`Self::late`]).
     late: bool,
     /// The results its memo keeps at most ([`Self::remember`]).
@@ -147,6 +147,73 @@ const MAX_NODES: usize = 1 << 21;
 //~ ray tracing
 /// Nodes made between two looks at a table's deadline ([`Bools::until`]).
 const DEADLINE_EVERY: usize = 1 << 16;
+
+/// When a table's deadline passes ([`Bools::until`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Deadline {
+    /// At an instant of the clock, whatever the thread got of the processor until then.
+    Clock(std::time::Instant),
+    /// Once the thread that makes the table has itself run for this long ([`thread_time`]):
+    /// what the other threads take of the processor meanwhile does not count (FAVELA 23/12:
+    /// the lane conditions of a program of many walks are made while every other program is
+    /// translated beside them, and by the clock they ran out of time in some preparations and
+    /// not in others, on the same machine). A thread whose time cannot be read is never late
+    /// by it.
+    Thread(std::time::Duration),
+}
+
+impl Deadline {
+    fn past(self) -> bool {
+        match self {
+            Deadline::Clock(at) => std::time::Instant::now() >= at,
+            Deadline::Thread(at) => thread_time().is_some_and(|ran| ran >= at),
+        }
+    }
+}
+
+impl From<std::time::Instant> for Deadline {
+    fn from(at: std::time::Instant) -> Self {
+        Deadline::Clock(at)
+    }
+}
+
+/// For how long the calling thread has run, in its own code or the system's (the two times
+/// `GetThreadTimes` gives, summed); `None` where it cannot be asked.
+#[cfg(windows)]
+pub(crate) fn thread_time() -> Option<std::time::Duration> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn GetThreadTimes(
+            thread: *mut core::ffi::c_void,
+            created: *mut FileTime,
+            ended: *mut FileTime,
+            system: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let (mut created, mut ended, mut system, mut user) =
+        (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: the calling thread's pseudo-handle, and four times of the size the call writes.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut ended, &mut system, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    // (in units of 100 ns)
+    let ticks = |t: &FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
+    Some(std::time::Duration::from_nanos(ticks(&system).saturating_add(ticks(&user)).saturating_mul(100)))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn thread_time() -> Option<std::time::Duration> {
+    None
+}
 //~ end
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
@@ -612,11 +679,11 @@ impl Bools {
         self.limit = limit;
     }
 
-    /// Has it, once it holds `from` nodes, take no more work from `at` on: it overflows
-    /// ([`Self::overflowed`]) at the first [`DEADLINE_EVERY`]th node or memo result made
-    /// past both. Below `from` nodes it is as without a deadline.
-    pub(crate) fn until(&mut self, at: std::time::Instant, from: usize) {
-        self.deadline = Some((at, from));
+    /// Has it, once it holds `from` nodes, take no more work from `at` on (an instant, or a
+    /// [`Deadline`]): it overflows ([`Self::overflowed`]) at the first [`DEADLINE_EVERY`]th
+    /// node or memo result made past both. Below `from` nodes it is as without a deadline.
+    pub(crate) fn until(&mut self, at: impl Into<Deadline>, from: usize) {
+        self.deadline = Some((at.into(), from));
     }
 
     /// Has its memo of results keep at most `results` of them (more: it starts anew).
@@ -646,7 +713,7 @@ impl Bools {
             && !self.overflow
             && self.nodes.len() >= from
             && n % DEADLINE_EVERY == 0
-            && std::time::Instant::now() >= at
+            && at.past()
         {
             self.late = true;
         }
@@ -695,6 +762,44 @@ impl Bools {
         go(self, b, gone, &mut Map::default())
     }
 
+    /// `f` in the lanes where `care` holds and whatever takes fewer nodes in the others (Coudert
+    /// and Madre's restrict): over no atom `f` does not ask, and a constant where `care` decides
+    /// `f` ([`Reordered::known`]). `memo` holds the results of one `limit`. `None` if it would
+    /// grow the nodes past `limit` ([`Self::mk_bounded`]).
+    fn within(&mut self, f: Bool, care: Bool, memo: &mut Map<(Bool, Bool), Bool>, limit: usize) -> Option<Bool> {
+        let constant = |b: Bool| b == Bool::TRUE || b == Bool::FALSE;
+        // (no lane at all: any function will do, `f` too)
+        if constant(f) || constant(care) {
+            return Some(f);
+        }
+        if f == care {
+            return Some(Bool::TRUE);
+        }
+        if let Some(&r) = memo.get(&(f, care)) {
+            return Some(r);
+        }
+        let ((v, f0, f1), (w, c0, c1)) = (self.nodes[f.0 as usize], self.nodes[care.0 as usize]);
+        let r = if w < v {
+            // an atom `f` does not ask above its first (a lane may have it either way)
+            let either = self.ite_bounded(c0, Bool::TRUE, c1, limit)?;
+            self.within(f, either, memo, limit)?
+        } else {
+            let (c0, c1) = if w == v { (c0, c1) } else { (care, care) };
+            match (c0, c1) {
+                // no lane has this atom clear (set): it is not asked
+                (Bool::FALSE, _) => self.within(f1, c1, memo, limit)?,
+                (_, Bool::FALSE) => self.within(f0, c0, memo, limit)?,
+                _ => {
+                    let lo = self.within(f0, c0, memo, limit)?;
+                    let hi = self.within(f1, c1, memo, limit)?;
+                    self.mk_bounded(v, lo, hi, limit)?
+                }
+            }
+        };
+        memo.insert((f, care), r);
+        Some(r)
+    }
+
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
@@ -734,6 +839,8 @@ pub(crate) struct Reordered {
     /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
     /// this one imported back into it.
     back: Option<(Bools, Map<Bool, Bool>)>,
+    /// What [`Bools::within`] found, by function and care set.
+    within: Map<(Bool, Bool), Bool>,
 }
 
 impl Reordered {
@@ -744,6 +851,7 @@ impl Reordered {
             from: Map::default(),
             rejected: Map::default(),
             back: None,
+            within: Map::default(),
         }
     }
 
@@ -785,6 +893,51 @@ impl Reordered {
             );
         }
         Some(r)
+    }
+
+    /// What is left to ask of `x`, a node of this table, in the lanes where every one of `known`
+    /// holds (nodes of `of`, the table this was made for; the second of a pair says whether the
+    /// node or its opposite does): a function that is `x` in all of those lanes, over atoms `x`
+    /// asks, of no more nodes than `x` that are not `made` already. `x` itself where that finds
+    /// nothing smaller, or takes too many nodes to find. And how many of the nodes of each, `x`
+    /// and what is given back, are still to make.
+    ///
+    /// The lane reached this code by a way of branches on the very atoms the mask is made of: at
+    /// the end of a ladder of `s_andn2 exec, saved, exec` arms EXEC is "none of the tests before",
+    /// a function of all of them, where the branches that led there have already said as much of
+    /// the lane ([`Structured::reach`]). [`Bools::given`] drops an atom only where that settles it
+    /// by itself.
+    pub(crate) fn known(
+        &mut self,
+        of: &Bools,
+        x: Bool,
+        known: &[(Bool, bool)],
+        made: impl Fn(Bool) -> bool,
+    ) -> (Bool, [usize; 2]) {
+        /// Nodes one call may add, nodes it counts to compare the two forms, and results kept.
+        const ROOM: usize = 1 << 12;
+        const COUNTED: usize = 1 << 10;
+        const KEPT: usize = 1 << 18;
+        if x == Bool::TRUE || x == Bool::FALSE || made(x) {
+            return (x, [0, 0]);
+        }
+        let mut care = Bool::TRUE;
+        for &(k, holds) in known {
+            let Some(k) = self.import(of, k) else { continue };
+            let limit = self.b.nodes.len().saturating_add(ROOM);
+            let k = if holds { Some(k) } else { self.b.ite_bounded(k, Bool::FALSE, Bool::TRUE, limit) };
+            let both = k.and_then(|k| self.b.ite_bounded(care, k, Bool::FALSE, limit));
+            // (one that is too large to join is left out: fewer things known is weaker, not wrong)
+            care = both.unwrap_or(care);
+        }
+        let whole = self.b.uncached_ops(x, COUNTED, &made);
+        if self.within.len() > KEPT {
+            self.within.clear();
+        }
+        let limit = self.b.nodes.len().saturating_add(ROOM);
+        let Some(left) = self.b.within(x, care, &mut self.within, limit) else { return (x, [whole, whole]) };
+        let few = self.b.uncached_ops(left, COUNTED, &made);
+        if few <= whole { (left, [whole, few]) } else { (x, [whole, whole]) }
     }
 
     /// [`Bools::node`] of a node of this table.
@@ -2027,6 +2180,43 @@ mod tests {
         assert!(b.same_nodes().late());
     }
 
+    /// A deadline of the thread's own time (FAVELA 23/12) passes once the thread has run that
+    /// long, and not before; where the thread's time cannot be asked, never.
+    #[test]
+    fn a_deadline_of_the_threads_own_time() {
+        let Some(ran) = thread_time() else {
+            let mut b = Bools::new();
+            b.allow(1 << 24);
+            b.until(Deadline::Thread(Duration::ZERO), 0);
+            fill(&mut b, 3 * DEADLINE_EVERY as u32);
+            assert!(!b.overflowed() && !b.late(), "no thread time: never late");
+            return;
+        };
+        // (the time goes forward as the thread works)
+        let mut spin = 0u64;
+        while thread_time().is_some_and(|t| t == ran) {
+            spin = spin.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            std::hint::black_box(spin);
+        }
+        assert!(thread_time().unwrap() > ran);
+
+        let mut b = Bools::new();
+        b.allow(1 << 24);
+        b.until(Deadline::Thread(ran + Duration::from_secs(3600)), 0);
+        fill(&mut b, 3 * DEADLINE_EVERY as u32);
+        assert!(!b.overflowed(), "before the deadline");
+
+        let mut b = Bools::new();
+        b.allow(1 << 24);
+        b.until(Deadline::Thread(ran), 0);
+        fill(&mut b, 3 * DEADLINE_EVERY as u32);
+        assert!(b.overflowed() && b.late(), "past the deadline");
+        assert_eq!(b.size(), DEADLINE_EVERY);
+        // (an instant is still taken, as the clock's)
+        let now = Instant::now();
+        assert_eq!(Deadline::from(now), Deadline::Clock(now));
+    }
+
     /// A deadline counts only once the table holds the nodes it starts from: below them a table
     /// past it is as one without (so a program that fits the old room is as before).
     #[test]
@@ -2122,6 +2312,114 @@ mod tests {
     }
 }
 //~ end
+
+/// `LARP_MASK_BY_PATH`: what is left to ask of a lane boolean ([`Reordered::known`]).
+#[cfg(test)]
+mod known_tests {
+    use super::*;
+
+    /// Functions of five atoms, made at random, against each other as care sets: `within` is `f`
+    /// where `care` holds, asks no atom `f` does not, and is the constant where `care` decides.
+    #[test]
+    fn what_is_left_of_a_function_is_the_function_where_it_is_asked() {
+        const N: u32 = 5;
+        let mut b = Bools::new();
+        let vars: Vec<Bool> = (0..N).map(|n| b.atom(Atom::Lane(Value(n)), n as usize)).collect();
+        // the value of `x` for the lane whose atoms are the bits of `bits`
+        fn value(b: &Bools, x: Bool, bits: u32) -> bool {
+            match b.node(x) {
+                None => x == Bool::TRUE,
+                Some((Atom::Lane(v), lo, hi)) => value(b, if bits >> v.0 & 1 != 0 { hi } else { lo }, bits),
+                Some(_) => unreachable!(),
+            }
+        }
+        // functions made at random of the atoms
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        let mut all = vars.clone();
+        for _ in 0..400 {
+            let (x, y) = (all[next(all.len() as u32) as usize], all[next(all.len() as u32) as usize]);
+            let r = match next(4) {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                _ => b.not(x),
+            };
+            all.push(r);
+        }
+        let (mut smaller, mut constants) = (0, 0);
+        for _ in 0..4000 {
+            let (f, care) = (all[next(all.len() as u32) as usize], all[next(all.len() as u32) as usize]);
+            let r = b.within(f, care, &mut Map::default(), usize::MAX).expect("no limit");
+            for bits in 0..1 << N {
+                if value(&b, care, bits) {
+                    assert_eq!(value(&b, r, bits), value(&b, f, bits), "f {f:?} care {care:?} lane {bits:#x}");
+                }
+            }
+            let asked = b.support(f);
+            assert!(b.support(r).iter().all(|a| asked.contains(a)), "another atom asked");
+            if care != Bool::FALSE {
+                let nf = b.not(f);
+                if b.implies(care, f) {
+                    assert_eq!(r, Bool::TRUE);
+                    constants += 1;
+                } else if b.implies(care, nf) {
+                    assert_eq!(r, Bool::FALSE);
+                    constants += 1;
+                }
+            }
+            smaller += usize::from(b.uncached_ops(r, 99, |_| false) < b.uncached_ops(f, 99, |_| false));
+        }
+        assert!(smaller > 200 && constants > 200, "{smaller} smaller, {constants} settled: the test says little");
+    }
+
+    /// The end of a ladder of arms: EXEC there asks one thing, the last test, and nothing of the
+    /// ones the lane already failed on its way. (A ladder of `n` arms takes some `2 * n * n` nodes on
+    /// its way into the other order, and past four of them that is more than one mask may take: a
+    /// longer one is lowered as the structurisation has it, with `LARP_MASK_BY_PATH` too.)
+    #[test]
+    fn a_ladders_last_arm_asks_only_its_own_test() {
+        const ARMS: u32 = 4;
+        let ladder = |arms: u32| {
+            let mut of = Bools::new();
+            // each arm is taken where two compares hold; past it a lane has failed the test
+            let mut out = Bool::TRUE;
+            for n in 0..arms {
+                let (x, y) = (of.atom(Atom::Lane(Value(2 * n)), n as usize), of.atom(Atom::Lane(Value(2 * n + 1)), n as usize));
+                let test = of.and(x, y);
+                let fails = of.not(test);
+                out = of.and(out, fails);
+            }
+            let last = of.atom(Atom::Lane(Value(99)), 99);
+            let exec = of.and(out, last);
+            (of, out, exec)
+        };
+        let (long, _, exec) = ladder(12);
+        assert_eq!(Reordered::new(&long).import(&long, exec), None, "a long ladder takes more nodes than a mask may");
+        let (mut of, out, exec) = ladder(ARMS);
+        let mut r = Reordered::new(&of);
+        let x = r.import(&of, exec).expect("small");
+        assert!(r.uncached_ops(x, 999, |_| false) > 2 * ARMS as usize - 2);
+        let (left, steps) = r.known(&of, x, &[(out, true)], |_| false);
+        assert_eq!(r.node(left), Some((Atom::Lane(Value(99)), Bool::FALSE, Bool::TRUE)));
+        assert!(steps[0] > 2 * ARMS as usize - 2 && steps[1] == 1, "{steps:?}");
+        // known by its opposite, and with nothing known
+        let not_out = of.not(out);
+        assert_eq!(r.known(&of, x, &[(not_out, false)], |_| false).0, left);
+        assert_eq!(r.known(&of, x, &[], |_| false).0, x);
+        // already made in this block: no other form of it is made
+        assert_eq!(r.known(&of, x, &[(out, true)], |b| b == x).0, x);
+        // the mask itself, where the lane is known to be in it or out of it
+        assert_eq!(r.known(&of, x, &[(exec, true)], |_| false).0, Bool::TRUE);
+        let y = r.import(&of, out).expect("small");
+        assert_eq!(r.known(&of, y, &[(out, false)], |_| false).0, Bool::FALSE);
+    }
+}
 
 // Adapted from hodenbaer's VODKA #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
 #[cfg(all(test, panic = "unwind"))]

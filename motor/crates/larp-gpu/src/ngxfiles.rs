@@ -193,6 +193,35 @@ pub(crate) fn nvidia_default_for(perf_quality: i32) -> u32 {
     }
 }
 
+/// FAVELA (23/12): one setting of a feature that NVIDIA App or a driver
+/// profile decides, as NGX's log reports it when the feature is made
+/// ([`override_report`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Override<'a> {
+    /// The feature by NGX's name (`SuperSampling`, `FrameGeneration`).
+    pub(crate) feature: &'a str,
+    /// What of it (`ModelPreset`, `ScalingFactor`).
+    pub(crate) setting: &'a str,
+    pub(crate) value: &'a str,
+    /// Whether it ran in place of what the program asked.
+    pub(crate) applied: bool,
+}
+
+impl Override<'_> {
+    /// The preset that ran in place of the one asked.
+    pub(crate) fn preset(&self) -> Option<u32> {
+        (self.applied && self.setting == "ModelPreset").then(|| self.value.parse().ok()).flatten()
+    }
+}
+
+/// NGX's line about such a setting, read; None for any other line.
+pub(crate) fn override_report(line: &str) -> Option<Override<'_>> {
+    let (feature, rest) = line.split_once("Feature [")?.1.split_once("] Override Reported: ")?;
+    let (setting, rest) = rest.split_once(", ")?;
+    let word = |name: &str| rest.split(", ").find_map(|part| part.strip_prefix(name)?.strip_prefix(": ")).map(str::trim);
+    Some(Override { feature, setting, value: word("Value")?, applied: word("Applied")? == "Yes" })
+}
+
 /// Each component's folder: its own variable, else `LARP_DLSS_PATH`; empty
 /// values are unset.
 pub(crate) fn folders_from(get: impl Fn(&str) -> Option<String>) -> [Option<PathBuf>; 3] {
@@ -559,6 +588,40 @@ mod tests {
         assert_eq!(nvidia_default_for(5), 11);
         assert_eq!(nvidia_default_for(0), 13);
         assert_eq!(nvidia_default_for(3), 12);
+    }
+
+    /// The lines of NGX 310.9.16 on a PC whose NVIDIA App picks the presets.
+    #[test]
+    fn what_the_driver_runs_in_place_of_the_preset_asked_is_read() {
+        let said = |rest: &str| format!("[2026-12-20 13:35:51] [NGXOverrideStatusCallback:2325] {rest}");
+        let sr = said("Feature [SuperSampling] Override Reported: ModelPreset, Value: 13, Requested: Yes, Applied: Yes, Is Latest: No");
+        let read = override_report(&sr).expect("an override");
+        assert_eq!(read, Override { feature: "SuperSampling", setting: "ModelPreset", value: "13", applied: true });
+        assert_eq!(read.preset().map(preset_name).as_deref(), Some("M"));
+        let fg = said("Feature [FrameGeneration] Override Reported: ModelPreset, Value: 1, Requested: Yes, Applied: Yes, Is Latest: No");
+        let read = override_report(&fg).expect("an override");
+        assert_eq!((read.feature, read.preset()), ("FrameGeneration", Some(1)));
+        // Asked by the App and not taken up; and another setting than the preset.
+        let scale = said("Feature [SuperSampling] Override Reported: ScalingFactor, Value: 0.000000, Requested: Yes, Applied: No, Is Latest: No");
+        let read = override_report(&scale).expect("an override");
+        assert_eq!((read.setting, read.applied, read.preset()), ("ScalingFactor", false, None));
+        let kept = sr.replace("Applied: Yes", "Applied: No");
+        assert_eq!(override_report(&kept).and_then(|read| read.preset()), None);
+        let scaled = scale.replace("Applied: No", "Applied: Yes");
+        assert_eq!(override_report(&scaled).and_then(|read| read.preset()), None);
+        // The line ends the callback leaves, and a value that is no number.
+        let ended = sr.replace(", Requested: Yes, Applied: Yes, Is Latest: No", ", Applied: Yes\r\n");
+        assert_eq!(override_report(&ended).and_then(|read| read.preset()), Some(13));
+        assert_eq!(override_report(&sr.replace("13", "M")).and_then(|read| read.preset()), None);
+        for other in [
+            "",
+            "[2026-12-20 13:34:54] [NGXSecureLoadFeature:1408] Feature dlss override enabled",
+            "[2026-12-20 13:35:51] [NVSDK_NGX_CreateFeature_Validate:762] app id is 141959980",
+            "Feature [SuperSampling] Override Reported: ModelPreset",
+            "Feature [SuperSampling] Override Reported: ModelPreset, Value: 13",
+        ] {
+            assert_eq!(override_report(other), None, "{other:?}");
+        }
     }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {

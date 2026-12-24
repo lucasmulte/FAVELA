@@ -594,6 +594,7 @@ pub(crate) struct DrawScope(bool);
 /// made meanwhile ([`bind`]). Nothing when the census is off.
 #[inline]
 pub(crate) fn drawn(this: This, dispatch: bool) -> DrawScope {
+    crate::timeline::drew(this as usize);
     if !census_on() {
         return DrawScope(false);
     }
@@ -659,9 +660,14 @@ impl Drop for BindScope {
 }
 
 /// The title calls something on its list `this` that ends a run of
-/// draws. Nothing when the census is off.
+/// draws: for the census (nothing when it is off), and for what the host
+/// list keeps over a run (`crate::cardconstants::kept`: every call that
+/// records other work on the card than draws and dispatches comes here).
 #[inline]
 pub(crate) fn broke(this: This, why: Why) {
+    if crate::cardconstants::kept() {
+        crate::list::with_recording_quiet(this, |host, _| host.other_work());
+    }
     if !census_on() {
         return;
     }

@@ -43,8 +43,11 @@
 //! script camera fails: the run fails), `LARP_BENCH_CAMERA_S` (how long the
 //! script camera is waited for, once a run: 20 s; then the fallback),
 //! `LARP_BENCH_LOAD_SCENE=1` (the title's load scene at each cut, unproven),
-//! `LARP_BENCH_ALTERNA` (one switch alternated inside each scene, both sides
-//! measured in the same opening: [`larp_gpu::alternate`]).
+//! `LARP_BENCH_ALTERNA` (switches alternated inside each scene, both sides
+//! measured in the same opening, each scene its own if so asked:
+//! [`larp_gpu::alternate`], and what the frames' rows then say more:
+//! [`ALTERNATED`]), `LARP_BENCH_ALTERNA_SEMENTE` (what the order of the sides
+//! is drawn from), `LARP_BENCH_ALTERNA_BLOCO` (how long each side holds).
 //!
 //! The camera's job is watched each look ([`camera::decide`]), while
 //! settling and while measuring: a script executor that never ticks it (5
@@ -74,6 +77,7 @@ pub mod route;
 pub mod sha;
 pub mod stats;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -117,6 +121,8 @@ const CHECK_STALE: Duration = Duration::from_millis(1500);
 const WORLD_AGAIN: Duration = Duration::from_secs(5);
 /// A picture not written in this time is not waited for any more.
 const CAPTURE_WAIT: Duration = Duration::from_secs(25);
+/// How long the lists of the last frames of a scene that alternates switches are given to run.
+const WORK_LANDS: Duration = Duration::from_millis(400);
 /// The player's benchmark: how many times a scene is tried, how often the window may lose the
 /// focus in a measured scene and how long it is waited for, how many scenes in a row may fail.
 const TRIES: usize = 2;
@@ -223,8 +229,8 @@ struct Run {
     events: Vec<Event>,
     scenes: Vec<SceneResult>,
     frames_csv: Option<std::io::BufWriter<std::fs::File>>,
-    /// The switch alternated inside each scene, if one is (`LARP_BENCH_ALTERNA`).
-    alternates: Option<alternate::Plan>,
+    /// The switches alternated inside each scene, if any are (`LARP_BENCH_ALTERNA`).
+    alternates: Option<Alternates>,
     frame_index: u64,
     started_unix_ms: u64,
     phase: &'static str,
@@ -575,21 +581,14 @@ impl Run {
             "rota",
             format!("{} rev {} ({} cena(s), {} s medidos)", route.id, route.revision, route.scenes.len(), route.total_s()),
         );
-        // One switch alternated inside each scene (engineering only: `product` takes the name away).
-        // A name or a pair not known ends the run: it would measure something else than asked.
+        // Switches alternated inside each scene (engineering only: `product` takes the name away).
+        // A name, a pair or a scene not known ends the run: it would measure something else than asked.
         if let Some(asked) = env("LARP_BENCH_ALTERNA") {
-            let seed = env("LARP_BENCH_ALTERNA_SEMENTE");
-            let plan = match seed.as_deref().map(str::parse::<u64>) {
-                Some(Err(_)) => Err("LARP_BENCH_ALTERNA_SEMENTE nao e um numero inteiro".into()),
-                Some(Ok(seed)) => alternate::parse(&asked, seed),
-                None => alternate::parse(&asked, self.started_unix_ms),
-            };
-            match plan {
-                Ok(plan) => {
-                    alternate::arm(plan);
-                    self.alternates = Some(plan);
-                    let [a, b] = plan.values.map(u8::from);
-                    self.event("alterna", format!("LARP_BENCH_ALTERNA: {} A={a} B={b}, semente {}", plan.switch, plan.seed));
+            let (seed, pace) = (env("LARP_BENCH_ALTERNA_SEMENTE"), env("LARP_BENCH_ALTERNA_BLOCO"));
+            match Alternates::asked(&asked, seed.as_deref(), pace.as_deref(), self.started_unix_ms, &route) {
+                Ok(alternates) => {
+                    self.event("alterna", format!("LARP_BENCH_ALTERNA: {}, semente {}", alternates.text(), alternates.seed));
+                    self.alternates = Some(alternates);
                 }
                 Err(why) => {
                     self.why = format!("LARP_BENCH_ALTERNA: {why}");
@@ -601,7 +600,7 @@ impl Run {
         match std::fs::File::create(self.out.join("quadros.csv")) {
             Ok(f) => {
                 let mut w = std::io::BufWriter::new(f);
-                let _ = writeln!(w, "{}", head_of_frames(&route, self.started_unix_ms, self.alternates));
+                let _ = writeln!(w, "{}", head_of_frames(&route, self.started_unix_ms, self.alternates.as_ref()));
                 self.frames_csv = Some(w);
             }
             Err(e) => {
@@ -998,6 +997,13 @@ impl Run {
                 scene.anchor.as_ref().map_or(String::new(), |a| format!("; ancora {}", a.to_json()))
             ),
         );
+        // (Which of two pipelines a bind sets: the second ones are made from here on, while it
+        // settles.)
+        let plan = self.alternates.as_ref().and_then(|a| a.plan_of(&scene.id));
+        let twins = plan.is_some_and(|p| p.twins());
+        if twins {
+            rec::want_twins();
+        }
         // Settled: its least time, pipelines all made for a while, in play,
         // the camera where it is asked to be.
         self.set_phase("assentando");
@@ -1044,7 +1050,7 @@ impl Run {
                     (quiet_since, reached_since, away_since) = (None, None, None);
                 }
             }
-            if rec::pipelines_queued() == 0 {
+            if rec::pipelines_queued() == 0 && (!twins || rec::twins_pending() == 0) {
                 quiet_since.get_or_insert_with(Instant::now);
             } else {
                 quiet_since = None;
@@ -1100,11 +1106,12 @@ impl Run {
                 self.event(
                     "nao_assentou",
                     format!(
-                        "{}: pipelines na fila {}, flags {} (1 foco, 2 pausa, 8 fim, 16 camera, 32 ancora), carga de cena {:?}",
+                        "{}: pipelines na fila {}, flags {} (1 foco, 2 pausa, 8 fim, 16 camera, 32 ancora), carga de cena {:?}{}",
                         scene.id,
                         rec::pipelines_queued(),
                         stats::flags_of(&s),
-                        camera::shared().load_scene
+                        camera::shared().load_scene,
+                        if twins { format!(", gemeos por fazer {}", rec::twins_pending()) } else { String::new() }
                     ),
                 );
                 break false;
@@ -1191,8 +1198,15 @@ impl Run {
         self.limits.clear();
         self.crowds.clear();
         self.meters.restart();
-        if let Some(plan) = self.alternates {
-            self.event("alterna_ordem", format!("{} {}", scene.id, alternate::order(plan.seed, k as u32 + 1, scene.duration_s)));
+        if twins {
+            for said in rec::twins_said() {
+                self.event("gemeos", format!("{} {said}", scene.id));
+            }
+        }
+        if let Some((pace, seed)) = self.alternates.as_ref().map(|a| (a.pace, a.seed)) {
+            alternate::arm(pace, seed, plan);
+            let said = plan.map_or("nada".into(), |p| format!("{} {}", p.text(), alternate::order(pace, seed, k as u32 + 1, scene.duration_s)));
+            self.event("alterna_ordem", format!("{} {said}", scene.id));
         }
         let begin_us = rec::begin_scene(k as u32 + 1);
         self.event("cena_inicio", format!("{} t_us={begin_us} populacao {population_before:?} relogio {clock:?} clima {weather:?}{}", scene.id, begin_reached.map_or(String::new(), |r| format!(" alcancado {}", r.to_json()))));
@@ -1295,7 +1309,23 @@ impl Run {
             st.draws.map_or(0, |d| d.median),
             verdict.word()
         );
-        self.write_frames(k, &scene.id, &recorded.frames);
+        // What the card and the recording threads did for each frame, once the last ones' lists ran.
+        let mut work = HashMap::new();
+        if plan.is_some() {
+            std::thread::sleep(WORK_LANDS);
+            work = rec::take_work();
+            let known = recorded.frames.iter().filter(|f| work.contains_key(&f.number)).count();
+            self.event(
+                "alterna_trabalho",
+                format!(
+                    "{}: {known} de {} quadros com o trabalho da placa e a gravacao{}",
+                    scene.id,
+                    recorded.frames.len(),
+                    if known == 0 { " (pede LARP_CARD_TIMES_LITE=1)" } else { "" }
+                ),
+            );
+        }
+        self.write_frames(k, &scene.id, &recorded.frames, work);
         // (After the measured seconds: a frame read back is not a frame to time.)
         let captures = if stop.is_none() { self.capture(&scene.id, scene.captures) } else { Vec::new() };
         self.scenes.push(SceneResult {
@@ -1365,12 +1395,17 @@ impl Run {
         done
     }
 
-    fn write_frames(&mut self, k: usize, id: &str, frames: &[rec::Frame]) {
+    /// `work`: what was done for each of the title's frames (nothing: not known), each given to one
+    /// row at the most.
+    fn write_frames(&mut self, k: usize, id: &str, frames: &[rec::Frame], mut work: HashMap<u64, rec::Work>) {
         let Some(w) = self.frames_csv.as_mut() else { return };
         for f in frames {
             self.frame_index += 1;
             let _ = write!(w, "{},{},{},R,{},{},{},{},{},{},{}", self.frame_index, k + 1, id, f.t_us, f.interval_us, f.generated, f.pipelines, f.flags, f.draws, self.try_number);
-            let _ = if self.alternates.is_some() { writeln!(w, "{}", alternated_fields(&f.ab)) } else { writeln!(w) };
+            let _ = match &self.alternates {
+                Some(a) => writeln!(w, "{}", alternated_fields(f, work.remove(&f.number), |block| alternate::side_of(a.seed, k as u32 + 1, block - 1))),
+                None => writeln!(w),
+            };
         }
         let _ = w.flush();
     }
@@ -1677,25 +1712,95 @@ impl Run {
     }
 }
 
-/// The two lines `quadros.csv` begins with.
-/// With a switch alternated they say which, its two values, the seed and the
-/// blocks' measures, and name five columns more ([`alternated_fields`]).
-fn head_of_frames(route: &Route, started_unix_ms: u64, alternates: Option<alternate::Plan>) -> String {
-    let (said, columns) = match alternates {
-        Some(p) => (
-            format!(
-                "; alterna={}; valor_a={}; valor_b={}; semente={}; bloco_us={}; assenta_us={}",
-                p.switch,
-                u8::from(p.values[0]),
-                u8::from(p.values[1]),
-                p.seed,
-                alternate::BLOCK_US,
-                alternate::SETTLE_US
-            ),
-            ",ab_bloco,ab_lado,ab_valor,ab_assenta,ab_leituras",
-        ),
-        None => (String::new(), ""),
-    };
+/// What each scene alternates (`LARP_BENCH_ALTERNA`).
+struct Alternates {
+    /// What the order of each scene's blocks is drawn from.
+    seed: u64,
+    /// How long each is.
+    pace: alternate::Pace,
+    /// By scene, as [`alternate::parse_scenes`] gives them.
+    plans: Vec<(String, alternate::Plan)>,
+}
+
+impl Alternates {
+    /// `text` for `route`, `seed` as `LARP_BENCH_ALTERNA_SEMENTE` has it (else when the run
+    /// began) and `pace` as `LARP_BENCH_ALTERNA_BLOCO` has it.
+    fn asked(text: &str, seed: Option<&str>, pace: Option<&str>, started_unix_ms: u64, route: &Route) -> Result<Alternates, String> {
+        let seed = match seed {
+            Some(seed) => seed.parse().map_err(|_| "LARP_BENCH_ALTERNA_SEMENTE nao e um numero inteiro".to_owned())?,
+            None => started_unix_ms,
+        };
+        let pace = match pace {
+            Some(pace) => alternate::Pace::parse(pace).map_err(|why| format!("LARP_BENCH_ALTERNA_BLOCO: {why}"))?,
+            None => alternate::Pace::USUAL,
+        };
+        let plans = alternate::parse_scenes(text)?;
+        for (at, (scene, _)) in plans.iter().enumerate() {
+            if scene != alternate::ANY_SCENE && !route.scenes.iter().any(|s| s.id == *scene) {
+                return Err(format!("a rota nao tem a cena {scene:?}"));
+            }
+            // (An id is once in a route: a second plan for it would never run.)
+            if plans[..at].iter().any(|(before, _)| before == scene) {
+                return Err(format!("a cena {scene:?} esta duas vezes"));
+            }
+        }
+        let all = alternate::all_of(&plans);
+        if let Some(why) = rec::twins_cannot(all).or_else(|| alternate::cannot(all)) {
+            return Err(why);
+        }
+        Ok(Alternates { seed, pace, plans })
+    }
+
+    fn plan_of(&self, scene: &str) -> Option<alternate::Plan> {
+        alternate::plan_of(&self.plans, scene, 0)
+    }
+
+    /// The one plan every scene has, if one was given for all.
+    fn for_all(&self) -> Option<alternate::Plan> {
+        match &self.plans[..] {
+            [(scene, plan)] if scene == alternate::ANY_SCENE => Some(*plan),
+            _ => None,
+        }
+    }
+
+    /// As it is asked for.
+    fn text(&self) -> String {
+        let each = || self.plans.iter().map(|(scene, plan)| format!("{scene}={}", plan.text())).collect::<Vec<_>>().join(",");
+        self.for_all().map_or_else(each, |plan| plan.text())
+    }
+
+    /// What the first line of `quadros.csv` says of it.
+    fn head(&self) -> String {
+        let plans = match self.for_all() {
+            Some(p) => {
+                let [a, b] = p.values.map(u8::from);
+                format!("alterna={}; valor_a={a}; valor_b={b}", p.switches.text())
+            }
+            None => format!("alterna_cenas={}", self.text()),
+        };
+        format!("; {plans}; semente={}; bloco_us={}; assenta_us={}", self.seed, self.pace.block_us, self.pace.settle_us)
+    }
+}
+
+/// The columns `quadros.csv` has more while switches are alternated.
+///
+/// As the frame was presented: the block, the side (`A`, `B`), the switches' value, `1` in the
+/// block's first moments (not to be counted), the reads `LARP_BUILD_READS_DIRECT` made, how many of
+/// the scene's switches were asked for in the block, and the binds of a pipeline with a twin
+/// (`LARP_SHADER_TWIN`): given its own code, given the twin's, and to be given a twin not made.
+///
+/// As the title made it ([`rec::Work`], with `LARP_CARD_TIMES_LITE=1`; zeros: not known): its number,
+/// the card's time in its lists on the graphics queue and on the compute one, from the first one's
+/// start to the last one's end, how many they were; the block and the side it was RECORDED under
+/// (0 and `M`: under more than one); and when its first list was opened, its last closed and its
+/// last submission sent, on the clock of `t_us`.
+const ALTERNATED: &str = ",ab_bloco,ab_lado,ab_valor,ab_assenta,ab_leituras,ab_visto,ab_gemeo_a,ab_gemeo_b,ab_gemeo_falta\
+    ,quadro_titulo,placa_us,placa_comp_us,placa_extensao_us,placa_listas,ab_grava_bloco,ab_grava_lado,grava_ini_us,grava_fim_us,envio_fim_us";
+
+/// The two lines `quadros.csv` begins with. With switches alternated they say which, their two
+/// values, the seed and the blocks' measures, and name the columns more ([`ALTERNATED`]).
+fn head_of_frames(route: &Route, started_unix_ms: u64, alternates: Option<&Alternates>) -> String {
+    let (said, columns) = alternates.map_or((String::new(), ""), |a| (a.head(), ALTERNATED));
     format!(
         "# favela-bench v1; rota={}; revisao={}; inicio_unix_ms={started_unix_ms}; tempos em microssegundos do relogio do gravador{said}\n\
          quadro,cena,cena_id,tipo,t_us,intervalo_us,gerados,pipelines_fila,flags,desenhos,tentativa{columns}",
@@ -1703,16 +1808,35 @@ fn head_of_frames(route: &Route, started_unix_ms: u64, alternates: Option<altern
     )
 }
 
-/// The end of a frame's row while a switch is alternated: the block, the side
-/// (`A`, `B`), the switch's value, `1` in the block's first moments (not to be
-/// counted), and the reads the switch's path made.
-fn alternated_fields(m: &alternate::Mark) -> String {
-    let side = match (m.block, m.side) {
-        (0, _) => "",
-        (_, 0) => "A",
-        _ => "B",
+/// The end of a frame's row while switches are alternated ([`ALTERNATED`]). `side_of`: the side of a
+/// block of the scene, from 1.
+fn alternated_fields(f: &rec::Frame, work: Option<rec::Work>, side_of: impl Fn(u32) -> u8) -> String {
+    let word = |side: u8| if side == 0 { "A" } else { "B" };
+    let m = &f.ab;
+    let side = if m.block == 0 { "" } else { word(m.side) };
+    let w = work.unwrap_or_default();
+    let (block, recorded) = match w.blocks {
+        [0, 0] => (0, ""),
+        [first, last] if first == last => (first, word(side_of(first))),
+        _ => (0, "M"),
     };
-    format!(",{},{side},{},{},{}", m.block, u8::from(m.value), u8::from(m.settling), m.reads)
+    let [own, twin, missing] = m.twins;
+    format!(
+        ",{},{side},{},{},{},{},{own},{twin},{missing},{},{},{},{},{},{block},{recorded},{},{},{}",
+        m.block,
+        u8::from(m.value),
+        u8::from(m.settling),
+        m.reads,
+        m.seen,
+        f.number,
+        w.card_us[0],
+        w.card_us[1],
+        w.span_us,
+        w.lists,
+        w.opened_us,
+        w.closed_us,
+        w.sent_us
+    )
 }
 
 /// `resultado.json` written aside and put in its place, and its SHA-256 beside it; whether it was.
@@ -2155,7 +2279,7 @@ mod tests {
                 }
                 s.limit = Some(if s.gauges == "cpu" { "cpu" } else { "gpu" });
                 run.try_number = 1;
-                run.write_frames(k, &s.id, &frames);
+                run.write_frames(k, &s.id, &frames, HashMap::new());
                 s.frames = frames;
             }
             if end == DONE_WITH_FAULTS {
@@ -2218,16 +2342,60 @@ mod tests {
         let route = route::parse(product::embedded(product::LONG).unwrap()).unwrap();
         let plain = head_of_frames(&route, 9, None);
         assert!(plain.ends_with(",desenhos,tentativa") && !plain.contains("alterna"));
-        let plan = alternate::parse("LARP_BUILD_READS_DIRECT", 42).unwrap();
-        let with = head_of_frames(&route, 9, Some(plan));
+        let asked = |text: &str| Alternates::asked(text, Some("42"), None, 9, &route);
+        let with = head_of_frames(&route, 9, Some(&asked("LARP_BUILD_READS_DIRECT").unwrap()));
         assert!(with.contains("; alterna=LARP_BUILD_READS_DIRECT; valor_a=0; valor_b=1; semente=42; bloco_us=2500000; assenta_us=500000\n"), "{with}");
         assert_eq!(with.lines().count(), 2);
+        let short = Alternates::asked("LARP_BUILD_READS_DIRECT", Some("42"), Some("1000/300"), 9, &route).unwrap();
+        assert!(short.head().ends_with("; semente=42; bloco_us=1000000; assenta_us=300000"), "{}", short.head());
         // (The columns before stay where they were, for the readers there are.)
-        assert!(with.lines().nth(1).unwrap().starts_with(plain.lines().nth(1).unwrap()));
-        let row = alternated_fields(&alternate::Mark { block: 3, side: 1, value: true, settling: false, reads: 5120 });
-        assert_eq!(row, ",3,B,1,0,5120");
-        assert_eq!(row.matches(',').count(), with.lines().nth(1).unwrap().matches(',').count() - plain.lines().nth(1).unwrap().matches(',').count());
-        assert_eq!(alternated_fields(&alternate::Mark::default()), ",0,,0,0,0");
+        let columns = with.lines().nth(1).unwrap();
+        assert!(columns.starts_with(plain.lines().nth(1).unwrap()));
+        assert!(columns.contains(",tentativa,ab_bloco,ab_lado,ab_valor,ab_assenta,ab_leituras,") && columns.ends_with(",envio_fim_us") && !columns.contains(' '));
+        // Presented under B in block 3, and recorded under A in the one before.
+        let frame = rec::Frame {
+            number: 77,
+            ab: alternate::Mark { block: 3, side: 1, value: true, settling: false, reads: 5120, seen: 2, twins: [4, 90, 0] },
+            ..rec::Frame::default()
+        };
+        let work = rec::Work { card_us: [23_100, 40], span_us: 24_000, lists: 61, blocks: [2, 2], opened_us: 100, closed_us: 19_000, sent_us: 20_500 };
+        let side_of = |block: u32| u8::from(block == 3);
+        let row = alternated_fields(&frame, Some(work), side_of);
+        assert_eq!(row, ",3,B,1,0,5120,2,4,90,0,77,23100,40,24000,61,2,A,100,19000,20500");
+        assert_eq!(row.matches(',').count(), columns.matches(',').count() - plain.lines().nth(1).unwrap().matches(',').count());
+        // A turn in the middle of its recording: neither side's.
+        let row = alternated_fields(&frame, Some(rec::Work { blocks: [2, 3], ..work }), side_of);
+        assert!(row.contains(",61,0,M,100,"), "{row}");
+        assert_eq!(alternated_fields(&rec::Frame::default(), None, side_of), ",0,,0,0,0,0,0,0,0,0,0,0,0,0,0,,0,0,0");
+    }
+
+    /// Each scene of a route its own switches: said so in the file's head, and refused where the
+    /// route has no such scene or the same twice.
+    #[test]
+    fn a_scene_alternates_its_own_switches() {
+        let route = route::parse(product::embedded(product::LONG).unwrap()).unwrap();
+        let [first, second, third] = [0, 1, 2].map(|at| route.scenes[at].id.clone());
+        let text = format!("{first}=LARP_BUILD_READS_DIRECT+LARP_TAKEN_GAP, {second}=LARP_BORROW_COPIES:0/0");
+        let some = Alternates::asked(&text, None, None, 9, &route).unwrap();
+        assert_eq!((some.seed, some.for_all()), (9, None));
+        assert_eq!(some.plan_of(&first).unwrap().text(), "LARP_BUILD_READS_DIRECT+LARP_TAKEN_GAP:0/1");
+        assert_eq!(some.plan_of(&second).unwrap().values, [false, false]);
+        assert_eq!(some.plan_of(&third), None);
+        let said = format!("; alterna_cenas={first}=LARP_BUILD_READS_DIRECT+LARP_TAKEN_GAP:0/1,{second}=LARP_BORROW_COPIES:0/0; semente=9; ");
+        assert!(some.head().starts_with(&said), "{}", some.head());
+        // (What it says of itself is what it is asked with.)
+        assert_eq!(Alternates::asked(&some.text(), None, None, 9, &route).unwrap().text(), some.text());
+        for (wrong, seed, pace) in [
+            (format!("{first}-x=LARP_BORROW_COPIES"), None, None),
+            (format!("{first}=LARP_BORROW_COPIES,{first}=LARP_TAKEN_GAP"), None, None),
+            ("LARP_D16".to_owned(), None, None),
+            ("LARP_BORROW_COPIES".to_owned(), Some("1.5"), None),
+            ("LARP_BORROW_COPIES".to_owned(), None, Some("1000")),
+            // (No folder of programs is given to this process.)
+            ("LARP_SHADER_TWIN".to_owned(), None, None),
+        ] {
+            assert!(Alternates::asked(&wrong, seed, pace, 9, &route).is_err(), "{wrong}");
+        }
     }
 
     #[test]

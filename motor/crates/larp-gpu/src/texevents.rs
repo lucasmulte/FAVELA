@@ -3115,6 +3115,9 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// The arena of the card's memory `buffer` is, for the sender to tell
+    /// it taken (`crate::uploadcard`); none for the PC's memory.
+    pub(crate) arena: Option<usize>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
@@ -3688,13 +3691,22 @@ fn feed_made(
             hash = Some(hash_runs(tiled, &runs));
         }
         for (resource, kind, host, layout, f, _) in jobs {
+            // In the card's memory where asked for and there is room
+            // (`crate::uploadcard`), else in the PC's.
+            let (arena, cut) = match crate::uploadcard::cut(f.total) {
+                Some(p) => (Some(p.arena), Some((p.buffer, p.offset, p.data))),
+                None => (None, upload_then(f.total, |_| true, |_, cut| cut)),
+            };
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+            let Some((buffer, offset, data)) = cut else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            let began = crate::uploadcard::began();
+            let detiled = crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts);
+            crate::uploadcard::written(arena, f.total, began, detiled);
+            if !detiled {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -3715,7 +3727,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies, arena }));
             fed.push((resource, host));
         }
     });

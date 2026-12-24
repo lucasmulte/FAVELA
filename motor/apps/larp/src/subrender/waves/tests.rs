@@ -19,7 +19,7 @@ fn each_call_names_the_function_its_hook_stands_in_for() {
 #[test]
 fn compared_code_does_not_cover_a_call_that_is_replaced() {
     let sites = [SITE_CLOSE, SITE_WAKE, SITE_WAIT, SITE_TAKE, SITE_RUN];
-    for code in TAKE_CODE.iter().chain(&CLOSE_CODE).chain(&YIELD_CODE) {
+    for code in TAKE_CODE.iter().chain(&CLOSE_CODE).chain(&YIELD_CODE).chain(&behind::RECORD_CODE) {
         for site in &sites {
             let apart = site.rva + 5 <= code.rva || code.rva + code.bytes.len() <= site.rva;
             assert!(apart, "{} and the call at {:#x}", code.what, site.rva);
@@ -91,14 +91,21 @@ fn the_report_has_the_longest_tasks_first() {
         waited_us: 0,
         ran_us,
         lists_us: ran_us / 4,
+        fast_ns: ran_us * 750,
+        seen_ns: ran_us * 1000,
         last,
     };
     // Ten short runs add up to more than one long one, and come second.
-    let text = table(vec![row(1, 20, 40_000, 0), row(78, 2, 36_000, 2)], 2);
+    let rows = longest(vec![row(1, 20, 40_000, 0), row(78, 2, 36_000, 2)]);
+    let text = table(&rows, 2);
     assert_eq!(
         text,
         " | 78:0x10 n=1.00 taken=5.80 waited=0.00 ran=18.00 lists=4.50 last=100% | 1:0x10 n=10.00 taken=5.80 waited=0.00 ran=2.00 lists=0.50 last=0%"
     );
+    // (Two threads, of 60 and 16 ms over the two frames.)
+    let cores = on_fast(&rows, &[(45_000_000, 60_000_000), (0, 16_000_000)], 2);
+    assert_eq!(cores.unwrap(), " | 78:0x10 fast=75% | 1:0x10 fast=75% | threads 30.00ms:75% 8.00ms:0%");
+    assert_eq!(on_fast(&rows, &[], 2), None, "no thread was looked at");
 }
 
 #[test]
@@ -144,6 +151,36 @@ fn a_task_is_read_as_the_title_lays_it_out() {
 }
 
 #[test]
+fn a_function_that_only_jumps_is_known_by_the_code_it_jumps_to() {
+    // As the light task's, posted as +0x15b4aa0 with its code at +0x15b4ab0.
+    let ahead = [0xE9u8, 0x0B, 0, 0, 0];
+    let back = [0xE9u8, 0xF0, 0xFF, 0xFF, 0xFF];
+    let code = [0x48u8, 0x8B, 0x0D, 0xE1, 0x27];
+    let [ahead, back, code] = [&ahead, &back, &code].map(|bytes| bytes.as_ptr() as usize);
+    // SAFETY: five bytes each.
+    let bodies = unsafe { [body_of(ahead), body_of(back), body_of(code)] };
+    assert_eq!(bodies, [ahead + 0x10, back - 0xB, code]);
+}
+
+#[test]
+fn the_long_tasks_are_known_by_what_the_title_posts() {
+    // Each function as it is posted, and how its code begins: the ray tracing's reads a word
+    // before its jump, the light's and the third are only one.
+    let posted: [(u32, [u8; 5]); 3] = [
+        (0x93_CD10, [0x48, 0x8B, 0x0D, 0xE1, 0x27]),
+        (0x15B_4AA0, [0xE9, 0x0B, 0, 0, 0]),
+        (0x125_8AD0, [0xE9, 0x0B, 0, 0, 0]),
+    ];
+    let known = posted.each_ref().map(|(rva, code)| {
+        let at = code.as_ptr() as usize;
+        // SAFETY: five bytes.
+        let body = unsafe { body_of(at) };
+        rva.wrapping_add(body.wrapping_sub(at) as u32)
+    });
+    assert_eq!(known, larp_hle::recordcores::LONG);
+}
+
+#[test]
 fn a_switch_places_only_the_calls_it_needs() {
     let sites = |asked: Asked| asked.sites().iter().map(|(site, _)| site.rva).collect::<Vec<_>>();
     assert!(sites(Asked::default()).is_empty());
@@ -154,6 +191,16 @@ fn a_switch_places_only_the_calls_it_needs() {
     assert_eq!(sites(times), [SITE_RUN.rva, SITE_TAKE.rva]);
     let wakes = Asked { hold_wakes: true, ..Asked::default() };
     assert_eq!(sites(wakes), [SITE_CLOSE.rva, SITE_WAKE.rva, SITE_WAIT.rva]);
+    let thin = Asked { thin: true, ..Asked::default() };
+    assert_eq!(sites(thin), [SITE_RUN.rva]);
+    let cores = Asked { cores: true, ..Asked::default() };
+    assert_eq!(sites(cores), [SITE_RUN.rva]);
+    assert_eq!((thin.code().len(), wakes.code().len(), times.code().len(), cores.code().len()), (3, 1, 1, 3));
+    let kept = Asked { kept: true, ..Asked::default() };
+    assert_eq!(sites(kept), sites(times));
+    assert_eq!(kept.code().len(), 1);
+    let behind = Asked { behind: true, ..Asked::default() };
+    assert_eq!((sites(behind), behind.code().len()), (vec![SITE_RUN.rva], 2));
 }
 
 #[test]

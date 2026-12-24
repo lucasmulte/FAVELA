@@ -104,6 +104,33 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     })
 }
 
+/// `LARP_THIN_TASKS`: the thread's note is taken off, whatever table it is of ([`again`]).
+pub(crate) fn lift() -> (u64, u64) {
+    NOTE.replace((0, 0))
+}
+
+/// The thread has the note of a fill of `table` by `layout` (0: none): one it [`lift`]ed, or one
+/// another thread's bind took and left to this one to make.
+pub(crate) fn again(table: u64, layout: u64) {
+    NOTE.set((table, layout));
+}
+
+/// The bytes of a table that `layout` lays out (0: none).
+pub(crate) fn bytes(layout: u64) -> u32 {
+    if layout == 0 {
+        return 0;
+    }
+    // SAFETY: a layout the title's fill was given, title data: its slot count.
+    32 * u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() })
+}
+
+/// Where the persistent table that begins at `table` ends; none where none does.
+pub(crate) fn persistent_end(table: u64) -> Option<u64> {
+    let p = persistent()?;
+    let i = p.tables.partition_point(|t| t.start < table);
+    p.tables.get(i).filter(|t| t.start == table).map(|t| t.end)
+}
+
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
 pub(crate) fn unfilled(table: u64) -> Described {

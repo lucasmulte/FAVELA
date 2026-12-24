@@ -76,6 +76,8 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     if addr == 0 || addr & 7 != 0 {
         return fallback();
     }
+    // (`LARP_FRAME_TIMELINE`: from here to the return, also where there is nothing to wait for.)
+    let _kept = larp_hle::timeline::span(larp_hle::timeline::What::Fence, addr, expected);
     // SAFETY: the fence owns this aligned qword throughout the call.
     let value = unsafe { &*(addr as *const AtomicU64) };
     let mut observed = value.load(Ordering::Acquire);

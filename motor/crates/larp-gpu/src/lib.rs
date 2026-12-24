@@ -21,12 +21,14 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
-// FAVELA (22/12): one switch alternated inside one opening, to measure it (`LARP_BENCH_ALTERNA`).
+// FAVELA (22/12): switches alternated inside one opening, to measure them (`LARP_BENCH_ALTERNA`).
 pub mod alternate;
 mod amdgen;
 mod intelgen;
 mod cardpick;
 mod cardcaps;
+/// FAVELA (23/12): the lists' copies of constants on the card (`LARP_CARD_CONSTANTS_KEPT`).
+mod cardconstants;
 mod vendor_profile;
 pub mod achievements;
 pub mod photo;
@@ -51,6 +53,7 @@ mod sparse;
 pub mod cardmem;
 mod memtrail;
 pub mod safestart;
+pub mod speedset;
 mod hostmem;
 mod hairtables;
 mod poolheap;
@@ -62,13 +65,18 @@ mod outputrate;
 mod ownedslab;
 pub mod heapfeed;
 mod feedahead;
+mod feedaside;
 mod feedrepeats;
 mod passrepeats;
 mod uploadaside;
+mod uploadcard;
+mod twinhold;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
+/// The title's meshlets drawn in pieces of 32 (`LARP_MESHLET_CUT`).
+mod meshcuts;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
@@ -97,6 +105,8 @@ mod nr_final;
 mod bars;
 /// FAVELA (10/12): the swap chain on a queue of its own (`LARP_FG_PRESENT_QUEUE=1`).
 mod presentqueue;
+/// FAVELA (23/12), measuring only: the way of the presented frames to the screen (`LARP_PRESENT_PATH`).
+mod presentpath;
 /// FAVELA: which DLSS models and presets the run takes (the launcher's DLSS manager).
 mod ngxfiles;
 pub mod ffx;
@@ -138,6 +148,8 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
+/// FAVELA (23/12): our own code for programs of the global illumination (`LARP_GI_ULTRA_OWN`).
+mod gi_own;
 mod halves;
 pub mod display_mode;
 pub mod hdr;
@@ -157,9 +169,14 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+/// FAVELA (23/12): the threads that record the title's lists on the performance cores (`LARP_RECORD_CORES`).
+pub mod recordcores;
 pub mod reflex;
 mod reflexauto;
+/// FAVELA (23/12): promoted views read both ways on the card (`LARP_READ_CHECK`), to find a fault.
+mod readcheck;
 mod reflexpace;
+mod reflexroom;
 /// FAVELA: NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod regions;
@@ -200,6 +217,8 @@ mod stall;
 pub use stall::write_dump;
 pub mod streamed;
 pub mod tablefill;
+// FAVELA (23/12): what each thread does in a benchmark scene's last frames (`LARP_FRAME_TIMELINE`).
+pub mod timeline;
 mod vmcalls;
 mod watch;
 pub mod wcheap;

@@ -53,10 +53,11 @@ fn asked(value: Option<&std::ffi::OsStr>) -> bool {
 /// Whether anything of the title's barriers may be held on a host list:
 /// its global waits ([`on`]) or its barrier calls
 /// (`LARP_BARRIER_COALESCE`, `LARP_SYNC_AFTER_COMPUTE`: [`super::coalesce`],
-/// which shares this module's flush points). The callers of [`flush`] ask it
-/// first.
+/// which shares this module's flush points), or the copies of depth textures
+/// into their twins behind them (`LARP_TWIN_HOLD`: [`crate::twinhold`], which
+/// shares them too). The callers of [`flush`] ask it first.
 pub(crate) fn active() -> bool {
-    on() || super::coalesce::holds() || crate::rt::hold::on()
+    on() || super::coalesce::holds() || crate::rt::hold::on() || crate::twinhold::on()
 }
 
 /// What a host list holds of the title's waits ([`on`]) and barrier calls
@@ -70,6 +71,9 @@ pub(crate) struct Waits {
     pending: Mutex<super::coalesce::Pending>,
     /// The title's structure updates held (`LARP_RT_BUILD_MERGE`).
     pub(crate) builds: crate::rt::hold::Builds,
+    /// The copies of depth textures into their twins held
+    /// (`LARP_TWIN_HOLD`), with a note of their own that there are any.
+    pub(crate) twins: crate::twinhold::Held,
 }
 
 impl Waits {
@@ -101,6 +105,7 @@ impl Waits {
         *self.held() = None;
         self.pending().clear();
         self.builds.opened();
+        self.twins.opened();
     }
 }
 
@@ -174,9 +179,22 @@ fn put(list: &HostList, g: Global) {
 }
 
 /// Before a call on `list` that may record work, or anything else that is
-/// not a title wait: the kept wait is recorded.
+/// not a title wait: the kept wait is recorded, behind the copies held of
+/// depth textures into their twins ([`crate::twinhold`]). Those are the older
+/// in the title's order: the barrier call they stand behind has a texture in
+/// it, and records what was kept before it.
 #[inline]
 pub(crate) fn flush(list: &HostList) {
+    crate::twinhold::flush(list);
+    flush_waits(list);
+}
+
+/// [`flush`] for a compute dispatch, which itself says what becomes of the
+/// copies held of depth textures into their twins (`crate::draw`,
+/// `State::twins_held`). A wait recorded ahead of such a copy orders nothing
+/// of it: its twin's own transitions do.
+#[inline]
+pub(crate) fn flush_waits(list: &HostList) {
     let waits = list.waits();
     if !waits.kept.load(Relaxed) {
         return;
@@ -196,7 +214,7 @@ pub(crate) fn flush(list: &HostList) {
     waits.kept.store(false, Relaxed);
 }
 
-/// [`flush`] before the title's `Dispatch` or `DispatchX`: a kept wait it
+/// [`flush_waits`] before the title's `Dispatch` or `DispatchX`: a kept wait it
 /// meets is counted. A cut that proved a dispatch's memory apart from the
 /// work before the wait could leave only such waits for later (not made;
 /// `ExecuteIndirect` and the ray dispatches are left out of the count, so
@@ -208,7 +226,7 @@ pub(crate) fn flush_before_dispatch(list: &HostList) {
     }
     count(MET_DISPATCH);
     if !super::coalesce::sync_after_compute() {
-        flush(list);
+        flush_waits(list);
         return;
     }
     // `LARP_SYNC_AFTER_COMPUTE=1`: the held calls narrowed for the dispatch,

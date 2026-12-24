@@ -68,7 +68,14 @@ pub fn run(
         tracing::warn!(target: "larp_gpu::host", "the card was lost in the last runs: a careful start sets {var}={value} (LARP_SAFE_START=0: never)");
         println!("careful start  {var}={value}");
     }
-    // After both, which set switches (the F10's may turn the PC's rules off), and before any of the
+    // FAVELA (24/12): the speed work measured as one set, where nothing above or outside set the
+    // switches (`LARP_SPEED_SET`).
+    let set = larp_hle::speedset::begin();
+    if !set.is_empty() {
+        let words: Vec<String> = set.iter().map(|(var, value)| format!("{var}={value}")).collect();
+        tracing::info!(target: "larp_gpu::host", "the speed set: {} switches on (LARP_SPEED_SET=0: none): {}", set.len(), words.join(" "));
+    }
+    // After the three, which set switches (the F10's may turn the PC's rules off), and before any of the
     // title's code is there.
     #[cfg(windows)]
     larp_loader::configure_instructions();

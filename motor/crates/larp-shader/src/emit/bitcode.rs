@@ -7,13 +7,18 @@
 
 use std::collections::HashMap;
 
+pub(crate) mod aligned;
 mod banks;
+pub(crate) mod finite;
 pub(crate) mod helper_exit;
 pub(crate) mod jam;
 mod listing;
 mod meetings;
+pub(crate) mod once;
 pub mod opt;
 mod pairs;
+pub(crate) mod rows;
+pub(crate) mod zero_rule;
 
 pub(crate) use banks::{Banked, Xchg};
 
@@ -122,9 +127,9 @@ pub(crate) mod pred {
     pub const OGE: u8 = 3;
     pub const OLT: u8 = 4;
     pub const OLE: u8 = 5;
-    // Not emitted: the AMD D3D12 driver treats it as UNE, so `v_cmp_lg`
-    // lowers as OLT | OGT instead.
-    #[allow(dead_code)]
+    // The AMD D3D12 driver treats it as UNE, so `v_cmp_lg` lowers as OLT | OGT instead.
+    // Emitted only by `LARP_ZERO_RULE_ONCE` with `after` ([`zero_rule`]) and by `LARP_FINITE_SOURCES`
+    // ([`finite`], `Limits::after`), never for an AMD host.
     pub const ONE: u8 = 6;
     pub const ORD: u8 = 7;
     pub const UNO: u8 = 8;
@@ -1385,6 +1390,10 @@ impl Module {
         if depth == 0 {
             return false;
         }
+        // FAVELA fa-gi (16/12): a value that is never a NaN is none of another kind either.
+        if self.never_nan_f32(v, depth) {
+            return true;
+        }
         let V::Inst(idx) = v else {
             return false;
         };
@@ -1408,7 +1417,62 @@ impl Module {
                 let op = args.first().and_then(|&a| self.int_value(a));
                 (name == "dx.op.tertiary.f32" && op == Some(46))
                     || (name == "dx.op.unary.f32" && matches!(op, Some(7 | 21 | 23 | 24 | 25)))
+                    // FAVELA fa-gi (16/12): the host's FMax/FMin (35/36) give one of their
+                    // operands, or the canonical NaN.
+                    || (name == "dx.op.binary.f32"
+                        && matches!(op, Some(35 | 36))
+                        && args.len() == 3
+                        && self.nan_only_from_arithmetic_f32(args[1], depth - 1)
+                        && self.nan_only_from_arithmetic_f32(args[2], depth - 1))
             }
+            // FAVELA fa-gi (16/12): a select gives one of its two values.
+            Op::Select(_, x, y) if float => {
+                self.nan_only_from_arithmetic_f32(*x, depth - 1) && self.nan_only_from_arithmetic_f32(*y, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// FAVELA fa-gi (16/12): whether the f32 `v` is never a NaN on the host: a constant that is
+    /// none; the host's FMax or FMin (`dx.op.binary.f32` 35/36) of which one operand is never a
+    /// NaN (DXIL's are IEEE maxNum/minNum: of a NaN and a number, the number; the translator's
+    /// `med3` relies on the same, and NVIDIA's `FMNMX` swallows a NaN, see `fract`); a select of
+    /// two such values. It looks through bitcast pairs (f32 -> i32 -> f32). The console clamps a
+    /// value with `v_med3_f32(x, -65504, limit)` before `v_cvt_f16_f32` (the GI programs
+    /// 17e73620 and 0a5d4f90): such a value needs no NaN repair in the safe native 16-bit form.
+    pub fn never_nan_f32(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return !k.is_nan();
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else {
+            return false;
+        };
+        let inst = &self.insts[idx as usize];
+        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+            return false;
+        }
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, x) => {
+                let V::Inst(j) = *x else { return false };
+                match self.insts[j as usize].op {
+                    Op::Cast(Cast::Bitcast, y) if matches!(self.types[self.type_of(y).0 as usize], TypeDef::Float) => {
+                        self.never_nan_f32(y, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let op = args.first().and_then(|&a| self.int_value(a));
+                name == "dx.op.binary.f32"
+                    && matches!(op, Some(35 | 36))
+                    && args.len() == 3
+                    && (self.never_nan_f32(args[1], depth - 1) || self.never_nan_f32(args[2], depth - 1))
+            }
+            Op::Select(_, x, y) => self.never_nan_f32(*x, depth - 1) && self.never_nan_f32(*y, depth - 1),
             _ => false,
         }
     }

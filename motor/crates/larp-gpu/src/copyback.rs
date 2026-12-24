@@ -20,7 +20,9 @@
 //! and the byte grids alternate between two targets, so what it reads on
 //! the console is the previous write of the same target), and a wait at
 //! the Map would hold the recording thread until the card finished the
-//! frame before.
+//! frame before. Nor may their copies come any later than behind the
+//! submission: they never take the two steps of `LARP_COPY_BACK_HOP`
+//! ([`hop`]).
 //!
 //! In diagnostics builds the title's read points
 //! judge the buffer they read: a read Map, the water's samplers and the
@@ -52,6 +54,7 @@ use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
 
 pub mod buffers;
+pub(crate) mod hop;
 pub(crate) mod readbacks;
 
 macro_rules! once {
@@ -218,12 +221,15 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. A submission that is not waited for gives
+/// `through`: its copies may take two steps ([`hop`]), and the plan it is
+/// left with says which, for the caller to send the second.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    through: Option<&mut hop::Plan>,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -263,10 +269,11 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let plan = if through.is_some() { hop::Plan::of(&kept, number) } else { hop::Plan::default() };
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        buffers::record(list, &kept, &plan);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
@@ -279,6 +286,9 @@ pub(crate) fn behind(
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    }
+    if let Some(through) = through {
+        *through = plan;
     }
     Some(list)
 }

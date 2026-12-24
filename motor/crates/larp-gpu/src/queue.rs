@@ -704,8 +704,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // What was only written down of them is made first (`LARP_THIN_TASKS`).
+        crate::list::thin::submitting(lists);
         // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): which submission takes each list, and when.
         crate::prepparts::submitted(lists);
+        crate::timeline::sent(lists);
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         // The lists of the title's structure updates (`LARP_RT_TRAIL`).
@@ -805,6 +808,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     let _part = crate::hitch::time(crate::hitch::Part::Queue);
     crate::framewaits::signalled(fence as usize, value);
+    crate::timeline::mark(crate::timeline::What::Signalled, crate::fence::gpu_address(fence), value);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -1031,6 +1035,7 @@ extern "system" fn present(
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): the frame whose recording is looked at ends here.
     crate::prepparts::presented();
+    crate::timeline::presents();
     let _part = crate::hitch::time(crate::hitch::Part::Present);
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::QPresent);
     #[cfg(feature = "diagnostics")]

@@ -319,6 +319,44 @@ fn masks_the_observed_word_only() {
     assert!(zero_reference.holds_for(u64::MAX));
 }
 
+/// A wait behind structure updates of the title's held back, of which
+/// nothing on the host list shows yet (`LARP_RT_AHEAD`), stands behind
+/// them: the list is cut. With none held it joins the waits before the list.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_wait_stands_behind_the_updates_held_back() {
+    use super::{ValueWait, cut};
+    host().expect("a D3D12 device with enhanced barriers");
+    assert!(crate::rt::hold::on(), "test requires LARP_RT_BUILD_MERGE");
+    static WORD: AtomicU64 = AtomicU64::new(1);
+    // The parts cut off, the waits before each, and those before the host list.
+    let asked = |held: bool| {
+        let list = list(DIRECT, false);
+        if held {
+            crate::rt::hold::hold_a_call(super::host_list(list.0).expect("a host list"));
+        }
+        cut(
+            list.0,
+            ValueWait {
+                address: WORD.as_ptr() as u64,
+                comparison: EQUAL,
+                reference: 1,
+                mask: None,
+            },
+        );
+        let parts = {
+            // SAFETY: one of our lists, which this thread alone records.
+            let ours = unsafe { &*list.0.cast::<List>() };
+            let before: Vec<usize> = ours.earlier.iter().map(|p| p.waits.len()).collect();
+            (before, ours.gate.len())
+        };
+        assert_eq!(close(list.0), S_OK);
+        parts
+    };
+    assert_eq!(asked(false), (vec![], 1));
+    assert_eq!(asked(true), (vec![0], 1));
+}
+
 /// `LARP_LIST_JOIN` (M7 of `integ/BOLHAS-PLACA-PLANO-1213.md`): a value
 /// write waited for only by its own host queue stays in its list; one
 /// waited for by the other queue or by the CPU, or by no wait seen yet,

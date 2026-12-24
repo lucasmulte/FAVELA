@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -233,6 +233,11 @@ pub(crate) struct OnList {
     /// With [`census`]: whether the recording charged an indirect budget
     /// (`HostList::budget`), said at its close ([`close`]).
     budget: AtomicBool,
+    /// While a measured scene alternates switches (`crate::bench::working`):
+    /// when the recording was opened, at its first mark, and closed
+    /// (`crate::bench::now_us`; 0: not said), and the blocks it was so in.
+    when: [AtomicU64; 2],
+    blocks: [AtomicU32; 2],
 }
 
 impl OnList {
@@ -253,6 +258,25 @@ impl OnList {
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+    }
+
+    /// The recording's place `at` (0: opened, 1: closed) is now.
+    fn passes(&self, at: usize) {
+        let now = if crate::bench::working() { crate::bench::now_us().max(1) } else { 0 };
+        self.when[at].store(now, Ordering::Relaxed);
+        self.blocks[at].store(if now == 0 { 0 } else { crate::alternate::block_now() }, Ordering::Relaxed);
+    }
+
+    /// How a list of the title's was recorded, sent as `sent`: none where that
+    /// was not all noted.
+    fn recording(&self, sent: &Sending) -> Option<crate::bench::Recording> {
+        let [opened_us, closed_us] = self.when.each_ref().map(|t| t.load(Ordering::Relaxed));
+        (opened_us != 0 && closed_us != 0 && sent.at_us != 0).then(|| crate::bench::Recording {
+            opened_us,
+            closed_us,
+            blocks: self.blocks.each_ref().map(|b| b.load(Ordering::Relaxed)),
+            sent_us: sent.at_us,
+        })
     }
 }
 
@@ -456,6 +480,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
+        zones.passes(0);
         m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
@@ -486,6 +511,7 @@ pub(crate) fn close(list: &HostList) {
     if census() {
         list.zones.budget.store(list.budget_charged(), Ordering::Relaxed);
     }
+    list.zones.passes(1);
     close_on(&list.list, &list.zones);
 }
 
@@ -641,13 +667,7 @@ pub(crate) fn own_close(list: &ID3D12GraphicsCommandList, layer: &Layer) {
 /// its queues), with the waits `waits` (`WAIT_` bits) put on the queue
 /// right ahead of it by the sender itself ([`WAIT_FG`]).
 pub(crate) fn own_sending_on(host: &crate::host::Host, queue: usize, waits: u8) -> Sending {
-    Sending {
-        submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-        clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
-        behind: untimed_taken(queue) | waits,
-        copies: 0,
-        frame: crate::frame::current(),
-    }
+    Sending::next(host, queue, || untimed_taken(queue) | waits, 0)
 }
 
 /// `layer` ([`own_open`]) is of a list that runs on a queue whose
@@ -868,26 +888,46 @@ pub(crate) struct Sending {
     /// yet run carried (larpcity/larp #6532).
     copies: u8,
     frame: u64,
+    /// The same clock for the timeline (`LARP_FRAME_TIMELINE`).
+    kept: crate::timeline::CardClock,
+    /// When it was sent, while a measured scene alternates switches
+    /// (`crate::bench::now_us`; else 0).
+    at_us: u64,
 }
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         let (behind, copies) = take_queue_waits(&WAITS[queue]);
+        Sending::next(host, queue, || behind | untimed_taken(queue), copies)
+    }
+
+    /// The next number, for a submission to host queue `queue` behind the waits `behind` tells of,
+    /// asked once the clock is read.
+    fn next(host: &crate::host::Host, queue: usize, behind: impl FnOnce() -> u8, copies: u8) -> Self {
+        let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let clock = host.queue_clock(queue);
+        let behind = behind();
         Sending {
-            submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
-            behind: behind | untimed_taken(queue),
+            submission,
+            clock: clock.map_or(0, |(now, _)| now),
+            behind,
             copies,
             frame: crate::frame::current(),
+            kept: crate::timeline::sends(submission, queue, behind, clock),
+            at_us: if crate::bench::working() { crate::bench::now_us() } else { 0 },
         }
     }
 }
 
+/// No submission.
+const UNSENT: Sending =
+    Sending { submission: 0, clock: 0, behind: 0, copies: 0, frame: 0, kept: crate::timeline::CardClock::UNREAD, at_us: 0 };
+
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, copies: 0, frame: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(UNSENT) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -1012,6 +1052,9 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
         return;
     }
     census_add(&list.zones);
+    if let Some(recording) = list.zones.recording(&sent) {
+        crate::bench::list_recorded(sent.frame, recording);
+    }
     landed_on(queue, &list.zones, sent);
 }
 
@@ -1046,6 +1089,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     if times() {
         sum(queue, &m.marks, t);
         sum_frame(queue, sent.frame, &m.marks, t);
+        crate::bench::list_ran(sent.frame, queue, t[0], t[m.closed - 1]);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -1054,6 +1098,11 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
             end = end.max(t[m.closed]);
         }
+        // (Named by what it did longest.)
+        crate::timeline::card(queue, sent.submission, sent.kept, (t[0], end), || {
+            let longest = (0..m.marks.len()).max_by_key(|&k| t[k + 1].saturating_sub(t[k])).unwrap_or(0);
+            m.marks[longest].name.clone()
+        });
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
             start: t[0],
             end,
@@ -1710,8 +1759,39 @@ pub(crate) fn fg_compute_ms() -> [Option<f64>; 2] {
 /// The opt-in passes of the shader translator (`LARP_SHADER_OPT` 128 LICM,
 /// 256 BARRIERS; `LARP_MOVREL_WATERFALL=1`): what they did since the start,
 /// in the translations made in this run (those read from the disk cache
-/// run no pass). Said only when one of them is asked for.
+/// run no pass). Said only when one of them is asked for. FAVELA: `LARP_EARLY_READS`' in a line
+/// of its own, when it names a program, or `LARP_EARLY_READS_MESH` does (of both together).
 fn shader_passes() {
+    // FAVELA s28-pixel: `LARP_MASK_BY_PATH`, `LARP_PS_KILL` and `LARP_PS_HALVES`, in a line of their own
+    let done = larp_shader::emit::pixel_masks_done();
+    if done != [0; 8] {
+        let [programs, whole, left, at_once, last, together, inputs, nans] = done;
+        tracing::info!(
+            target: "larp_gpu::host",
+            "LARP_MASK_BY_PATH, LARP_PS_KILL and LARP_PS_HALVES, since the start, in the translations made in this run: \
+             {programs} programs, {whole} steps of lane masks made as {left}; {at_once} kills discarded at once, {last} whose \
+             quad was not asked, {together} places where dead quads leave; {inputs} interpolated halves without the bit path, \
+             {nans} halves with the host's NaN"
+        );
+    }
+    let named = [
+        ("LARP_EARLY_READS", larp_shader::emit::early_reads()),
+        ("LARP_EARLY_READS_MESH", larp_shader::emit::early_reads_mesh()),
+    ];
+    let named: Vec<&str> = named.iter().filter(|x| *x.1 != larp_shader::emit::Programs::None).map(|x| x.0).collect();
+    if !named.is_empty() {
+        let [programs, anyway, guessed, with] = larp_shader::emit::early_reads_done();
+        tracing::info!(
+            target: "larp_gpu::host",
+            "{}, since the start, in the translations made in this run: {programs} programs changed, {anyway} \
+             reads that were made anyway and {guessed} of branches that may not be taken went up, {with} instructions of \
+             their places with them",
+            named.join(" and ")
+        );
+    }
+    if crate::meshcuts::on() {
+        crate::meshcuts::say();
+    }
     const LICM_OR_BARRIERS: u32 = 128 | 256;
     let (all, list) = larp_shader::emit::mesh_fold_jam();
     if *all || !list.is_empty() {
@@ -1721,6 +1801,67 @@ fn shader_passes() {
              {} programs ({} of them four at a time), {} reads made once for both lanes and {} once for each, {} first-lane loops \
              run once; left as they were: {:?}",
             j.programs, j.four, j.once, j.each, j.loops_once, j.refused
+        );
+    }
+    let asked = larp_shader::emit::mesh_fold_once();
+    if asked.all || !asked.programs.is_empty() {
+        let o = larp_shader::emit::mesh_fold_onces();
+        tracing::info!(
+            "the meshes whose passes share what they compute alike (LARP_MESH_FOLD_ONCE; LARP_CARD_TIMES), in the translations made \
+             in this run: {} programs; {} memory reads in the text of their passes before, {} now, {} ahead of the passes; {} registers \
+             kept through them; left as they were: {:?}",
+            o.programs, o.reads, o.left, o.ahead, o.kept, o.refused
+        );
+    }
+    if larp_shader::emit::finite_sources().asked() {
+        let f = larp_shader::emit::finite_done();
+        tracing::info!(
+            "infinities stopped where they are made (LARP_FINITE_SOURCES; LARP_CARD_TIMES), in the translations made in this run: \
+             {} programs; {} sources stopped by {} instructions, {} left because something asks for the infinity and {} because \
+             the program makes a NaN of it; of {} products \
+             under the zero rule {} plain ({} with + 0), {} with one factor asked, {} asked of the product, {} as they were; {} \
+             values written may be an infinity still; left as they were: the programs {:?}",
+            f.programs, f.sources, f.clamps, f.asked, f.nans, f.ruled, f.plain, f.signed, f.one, f.after, f.left, f.leaks, f.refused
+        );
+    }
+    let asked = larp_shader::emit::raw_align();
+    if asked.all || !asked.programs.is_empty() {
+        let [programs, always, guarded, tests] = larp_shader::emit::raw_align_done();
+        tracing::info!(
+            "the raw reads that say what they begin on (LARP_RAW_ALIGN; LARP_CARD_TIMES), in the translations made in this run: \
+             {programs} programs; {always} reads always say it, {guarded} on one side of {tests} tests of a view's shift"
+        );
+    }
+    if larp_shader::emit::row_views_wanted() {
+        let [programs, reads, dwords, rows, tests] = larp_shader::emit::row_views_done();
+        tracing::info!(
+            "the title's heap read by whole rows (LARP_ROW_VIEWS; LARP_CARD_TIMES), in the translations made in this run: {programs} \
+             programs; {reads} reads behind {tests} tests of a list's word, {dwords} dwords fetched as {rows} rows where it names a \
+             place in the heap"
+        );
+    }
+    if larp_shader::emit::zero_rule_once().asked() {
+        let z = larp_shader::emit::zero_rules();
+        tracing::info!(
+            "the zero rule asked once (LARP_ZERO_RULE_ONCE; LARP_CARD_TIMES), in the translations made in this run: {} programs, \
+             {} products with nothing to ask, {} asked about by {} questions of {} values ({} of both with a zero made + 0), \
+             {} instructions in the copies, {} memory reads brought ahead; with a rule of their own: {} products ({} with the \
+             zero asked of the product); left as they were: the programs {:?}",
+            z.programs, z.plain, z.asked, z.questions, z.values, z.signed, z.again, z.ahead, z.left, z.after, z.refused
+        );
+    }
+    if larp_shader::emit::first_lane_once() {
+        let [programs, loops] = larp_shader::emit::first_lanes_once();
+        tracing::info!(
+            "the loops that serve the lanes by the first one's value (LARP_FIRST_LANE_ONCE; LARP_CARD_TIMES), in the translations \
+             made in this run: {loops} of them run once now, in {programs} programs"
+        );
+    }
+    if larp_shader::emit::short_recipes() != 0 {
+        let [norm, rcp, rtz, rne] = larp_shader::emit::short_recipes_written();
+        tracing::info!(
+            "the console's conversions written short (LARP_SHORT_RECIPES; LARP_CARD_TIMES), in the translations made in this run: \
+             {norm} normalized codes, {rcp} reciprocals, {rtz} halves toward zero, {rne} halves to nearest"
         );
     }
     let hits = larp_shader::emit::opt_hits();
@@ -1796,14 +1937,14 @@ mod tests {
 
     use super::{
         ORIGIN_LAYER, ORIGIN_NONE, ORIGIN_OWN, ORIGIN_PRELUDE, ORIGIN_RESET, ORIGIN_WAIT, ORIGINS, START, Sending, Span, Spans,
-        UNTIMED, WAIT_COPY, between_of, census_class, layer_origin,
+        UNSENT, UNTIMED, WAIT_COPY, between_of, census_class, layer_origin,
     };
     use std::borrow::Cow;
 
     /// A list landed from `start` to `end`, of submission `submission` sent
     /// at clock `clock` behind `behind`, its last mark `last`.
     fn span(start: u64, end: u64, submission: u64, clock: u64, behind: u8, last: &'static str) -> Span {
-        Span { start, end, sent: Sending { submission, clock, behind, copies: 0, frame: 0 }, last: Cow::Borrowed(last) }
+        Span { start, end, sent: Sending { submission, clock, behind, ..UNSENT }, last: Cow::Borrowed(last) }
     }
 
     fn spans(landed: Vec<Span>) -> Spans {

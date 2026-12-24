@@ -1,8 +1,10 @@
-//! Programs lowered under the opt-in passes and switches (`LARP_SHADER_OPT` 128 and 256,
-//! `LARP_LICM_CBUF`, `LARP_MOVREL_WATERFALL=1`), each validated by `dxil.dll` (CPU only: no
-//! device is made). Without `dxil.dll` (`LARP_DXIL` or the Windows SDK) the programs are
-//! still lowered and compared, not validated; `LARP_REQUIRE_DXIL=1` makes that a failure.
+//! Programs lowered under the opt-in passes and switches (`LARP_SHADER_OPT` 128, 256 and 16384,
+//! `LARP_LICM_CBUF`, `LARP_MOVREL_WATERFALL=1`, `LARP_ZERO_RULE_ONCE`), each validated by
+//! `dxil.dll` (CPU only: no device is made). Without `dxil.dll` (`LARP_DXIL` or the Windows SDK)
+//! the programs are still lowered and compared, not validated; `LARP_REQUIRE_DXIL=1` makes that a
+//! failure.
 //! Not among `crate::sources()`. GPL-3.0-or-later (see LICENSE).
+//! `LARP_FIRST_LANE_ONCE=1` and `LARP_SHORT_RECIPES` are asked here too.
 
 use super::bitcode::opt::{ALL, BARRIERS, DEFAULT, HIT_BARRIER, HIT_LICM, LICM, thread_hits};
 use super::{lower, validator, with_shader_opt};
@@ -198,6 +200,37 @@ fn movrel_program() -> NativeProgram {
     cs(&w)
 }
 
+/// Legacy products: eight of factors nothing is known of, each of the ones before, one of a
+/// constant and two of a reciprocal; and their sum, or 0 where it is a NaN (a class test).
+fn guarded_program() -> NativeProgram {
+    let mul = |vdst: u8, src0: u16, vsrc1: u8| vop2(0x07, vdst, src0, vsrc1); // v_mul_legacy_f32
+    let add = |vdst: u8, src0: u16, vsrc1: u8| vop2(0x03, vdst, src0, vsrc1); // v_add_f32
+    let mut w = vec![
+        mul(5, V + 1, 2),
+        mul(6, V + 5, 3),
+        mul(7, V + 6, 4),
+        add(5, V + 5, 7),
+        mul(6, V + 6, 2),
+        mul(7, V + 7, 1),
+        add(5, V + 5, 6),
+        mul(6, V + 6, 7),
+        mul(7, V + 7, 3),
+        add(5, V + 5, 7),
+        mul(6, V + 6, 7),
+        add(5, V + 5, 6),
+        mul(5, 0xF4, 5),      // 2.0
+        vop1(0x2A, 6, V + 3), // v_rcp_f32 v6, v3
+        mul(7, V + 6, 1),
+        mul(6, V + 6, 2),
+        add(7, V + 7, 6),
+        add(0, V + 5, 7),
+    ];
+    w.extend(vop3(0x88, 13, V, 0x83)); // v_cmp_class_f32_e64 s13, v0, 3
+    let [op, src] = vop3(0x101, 0, V, 0x80); // v_cndmask_b32_e64 v0, v0, 0, s13
+    w.extend([op, src | 13 << 18]);
+    cs(&w)
+}
+
 #[test]
 fn a_loop_lowered_with_every_pass_mask_validates() {
     let native = loop_program();
@@ -232,6 +265,182 @@ fn a_loop_lowered_with_every_pass_mask_validates() {
     for (passes, _, dxil) in seen.iter().filter(|s| s.0 & LICM == 0 && s.1 == 3) {
         assert_eq!(dxil, at(*passes, 1), "passes {passes}: LARP_LICM_CBUF read without LICM");
     }
+}
+
+#[test]
+fn products_under_the_zero_rule_validate_in_every_form() {
+    use super::bitcode::opt::{CLASS, SIBLINGS};
+    use super::with_zero_rule_once;
+    let native = guarded_program();
+    let mut v = dxil_validator();
+    let mut made = |words: &str, forms: u32| {
+        with_zero_rule_once(words, || {
+            with_shader_opt(DEFAULT | SIBLINGS | forms, || lower_validated(&native, v.as_mut())).0
+        })
+    };
+    let forms = [
+        ("0", 0),
+        ("0", CLASS),
+        ("todos p0", 0),
+        ("todos p0 depois", 0),
+        ("todos", 0),
+        ("todos", CLASS),
+        ("todos cauto", 0),
+        ("todos depois", 0),
+        ("todos mad", 0),
+    ];
+    let all: Vec<Vec<u8>> = forms.iter().map(|&(words, f)| made(words, f)).collect();
+    for (k, (form, dxil)) in forms.iter().zip(&all).enumerate() {
+        println!("{form:?}: {} bytes", dxil.len());
+        for (other, code) in forms.iter().zip(&all).take(k) {
+            assert_ne!(dxil, code, "{form:?} and {other:?} write the same code");
+        }
+    }
+}
+
+#[test]
+fn the_zero_of_the_multiply_adds_is_in_a_dword_the_program_reads_already() {
+    use super::shader::{HiddenZero, hidden_zero};
+    use super::{USER_GROUP_BASE, USER_LIST_WORD, USER_ZERO, UserData};
+    let read = |index: u32, root: RootType| UserData {
+        index,
+        slot: 0,
+        root,
+        dword: 0,
+    };
+    let mut reads = vec![
+        read(1, RootType::Constants),
+        read(2, RootType::ResourceHeap),
+        read(3, RootType::Other(USER_GROUP_BASE)),
+    ];
+    assert_eq!(hidden_zero(&reads, false), None, "no dword of these has a bit that is always 0");
+    assert_eq!(hidden_zero(&reads, true), Some(HiddenZero::Block));
+    reads.push(read(5, RootType::Table));
+    assert_eq!(hidden_zero(&reads, false), Some(HiddenZero::User { index: 5, bit: 0 }));
+    assert_eq!(hidden_zero(&reads, true), Some(HiddenZero::Block));
+    reads.push(read(9, RootType::Other(USER_LIST_WORD)));
+    assert_eq!(hidden_zero(&reads, true), Some(HiddenZero::User { index: 9, bit: 28 }));
+    reads.push(read(7, RootType::Other(USER_ZERO)));
+    assert_eq!(hidden_zero(&reads, true), Some(HiddenZero::User { index: 7, bit: 0 }));
+}
+
+/// `LARP_FIRST_LANE_ONCE`: the M0 waterfall, lowered as it stands, loses its loop, its first-lane
+/// read and its compare to the pass over the module; a program without one is left as it was.
+#[test]
+fn a_first_lane_loop_run_once_validates() {
+    let mut v = dxil_validator();
+    let mut made = |native: &NativeProgram, on: bool, passes: u32| {
+        super::with_first_lane_once(on, || with_shader_opt(passes, || lower_validated(native, v.as_mut()))).0
+    };
+    for passes in [DEFAULT, ALL] {
+        let native = movrel_program();
+        let before = super::first_lanes_once();
+        let off = made(&native, false, passes);
+        assert_eq!(super::first_lanes_once(), before, "off, nothing is done");
+        let on = made(&native, true, passes);
+        assert_ne!(on, off, "the loop runs once");
+        assert!(on.len() < off.len(), "passes {passes}: {} bytes, {} as it stands", on.len(), off.len());
+        let done = super::first_lanes_once();
+        assert!(done[0] > before[0] && done[1] > before[1], "{before:?} -> {done:?}");
+        for native in [loop_program(), guarded_program()] {
+            assert_eq!(made(&native, true, passes), made(&native, false, passes), "no first-lane loop in it");
+        }
+        println!("passes {passes}: first-lane loop {} bytes as it stands, {} once", off.len(), on.len());
+    }
+}
+
+/// `LARP_SHORT_RECIPES`: a reciprocal a rounding reads, and halves toward zero and to nearest, each
+/// valid and shorter in the short form, and untouched by the words for the others.
+#[test]
+fn the_short_recipes_validate() {
+    use super::recipe::{ALL as EVERY, RCP, RNE, RTZ};
+    let mut v = dxil_validator();
+    let mut made = |body: &[u32], mask: u32| {
+        let lowered = || super::with_short_recipes(mask, || lower_validated(&cs(body), v.as_mut())).0;
+        let (dxil, listed) = super::with_listing(lowered);
+        (dxil, listed.map_or(0, |(_, kinds, _)| kinds.values().sum::<usize>()))
+    };
+    let clear = |r: u8| vop1(0x01, r, 128);
+    // v_rcp_f32 v0, v1; v_ceil_f32 v0, v0
+    let ceil = [vop1(0x2A, 0, V + 1), vop1(0x22, 0, V)];
+    // v_cvt_pkrtz_b32_f16 v0, v1, v2
+    let toward = [vop2(0x2F, 0, V + 1, 2)];
+    // v_cvt_f16_f32 of v1, v2 and v3, and their v_xor_b32
+    let cvt = |r: u8, from: u16| vop1(0x0A, r, from);
+    let xor = [vop2(0x1D, 0, V, 5), vop2(0x1D, 0, V, 6)];
+    let near = [clear(0), cvt(0, V + 1), clear(5), cvt(5, V + 2), clear(6), cvt(6, V + 3), xor[0], xor[1]];
+    // the same of v1 * v2, v1 * v3 and v2 * v3, which can be a NaN only as the multiply makes one
+    let mul = |r: u8, a: u16, b: u8| vop2(0x08, r, a, b);
+    let made_here = [
+        mul(4, V + 1, 2),
+        mul(5, V + 1, 3),
+        mul(6, V + 2, 3),
+        clear(0),
+        cvt(0, V + 4),
+        clear(1),
+        cvt(1, V + 5),
+        clear(2),
+        cvt(2, V + 6),
+        vop2(0x1D, 0, V, 1),
+        vop2(0x1D, 0, V, 2),
+    ];
+    for (what, body, own) in [
+        ("the reciprocal", &ceil[..], RCP),
+        ("the halves toward zero", &toward[..], RTZ),
+        ("the halves", &near[..], RNE),
+        ("the halves of products", &made_here[..], RNE),
+    ] {
+        let (off, on) = (made(body, 0), made(body, own));
+        assert!(on.1 < off.1, "{what}: {} instructions, {} as it stands", on.1, off.1);
+        assert_eq!(made(body, EVERY & !own), off, "{what}: another's word");
+        println!("{what}: {} instructions as it stands, {} short", off.1, on.1);
+    }
+}
+
+/// The programs of the folder `LARP_TEST_SHORT_RECIPES` (containers as the title brings them, of
+/// any stage), as a host of 32-lane waves that is not AMD translates them, as they stand and with
+/// `LARP_SHORT_RECIPES`: every program that changes is validated where `dxil.dll` is and must be
+/// shorter; its line has what each word takes from it.
+#[test]
+#[ignore = "reads the title's shaders from LARP_TEST_SHORT_RECIPES"]
+fn the_short_recipes_of_a_folder() {
+    use super::recipe::{ALL as EVERY, NORM, RCP, RNE, RTZ};
+    let dir = std::env::var("LARP_TEST_SHORT_RECIPES").expect("LARP_TEST_SHORT_RECIPES: a folder of containers");
+    super::set_host_max_wave(32);
+    super::set_host_amd(false);
+    let mut v = dxil_validator();
+    let made = |bytes: &[u8], mask: u32| {
+        let (made, listed) = super::with_listing(|| super::with_short_recipes(mask, || super::translate(bytes)));
+        made.map(|m| (m, listed.map_or(0, |(_, kinds, _)| kinds.values().sum::<usize>())))
+    };
+    let mut files: Vec<_> = std::fs::read_dir(dir).expect("the folder").flatten().map(|e| e.path()).collect();
+    files.sort();
+    let (mut programs, mut changed, mut wrong) = (0u32, 0u32, Vec::new());
+    for path in files {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok((mut off, long)) = made(&bytes, 0) else { continue };
+        programs += 1;
+        let (mut on, short) = made(&bytes, EVERY).unwrap_or_else(|e| panic!("{name}: not translated with the short forms: {e}"));
+        if on.dxil == off.dxil {
+            continue;
+        }
+        changed += 1;
+        let less = [NORM, RCP, RTZ, RNE].map(|which| made(&bytes, which).map_or(0, |(_, n)| long as i64 - n as i64));
+        println!("{name}: {:?}: {long} instructions, {short} short; norm, rcp, rtz and rne take {less:?}", off.stage);
+        if short >= long {
+            wrong.push(format!("{name}: {short} instructions, {long} as it stands"));
+        }
+        if let Some(v) = v.as_mut()
+            && let Err(e) = v.validate(&mut on.dxil)
+            && v.validate(&mut off.dxil).is_ok()
+        {
+            wrong.push(format!("{name}: not valid: {e}"));
+        }
+    }
+    println!("{programs} programs, {changed} changed, {} wrong", wrong.len());
+    assert!(programs > 0, "no program in the folder");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]

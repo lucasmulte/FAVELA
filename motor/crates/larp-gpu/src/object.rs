@@ -147,6 +147,12 @@ pub(crate) fn hand_out<T>(
     answer(kind, iid, Some(Box::into_raw(object).cast()), out)
 }
 
+/// Whether the reference the caller is about to let go of is the last one.
+pub(crate) fn is_last(this: This) -> bool {
+    // SAFETY: one of our objects, which the caller's reference keeps.
+    unsafe { &*this }.refs.load(Ordering::Acquire) == 1
+}
+
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
     release_boxed_held::<T, ()>(this, || ())

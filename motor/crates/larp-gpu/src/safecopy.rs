@@ -516,7 +516,8 @@ pub(crate) fn build_reads() -> u64 {
 /// writable memory of ours of `len` bytes.
 pub(crate) fn build_read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // (Held on or off block by block only while a benchmark alternates it: `crate::alternate`.)
-    crate::alternate::build_reads_direct().unwrap_or_else(build_reads_direct) && build_read_now(src, dst, len)
+    crate::alternate::held(crate::alternate::Switch::BuildReadsDirect).unwrap_or_else(build_reads_direct)
+        && build_read_now(src, dst, len)
 }
 
 /// [`build_read`] with the switch on.

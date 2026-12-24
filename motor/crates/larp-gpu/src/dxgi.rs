@@ -207,6 +207,7 @@ static FACTORY_FUNCTIONS: Table<32> = {
 
 /// A display mode as the console lists it: size, refresh rate (numerator,
 /// denominator), format, scanline order, scaling, flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 struct Mode {
     width: u32,
@@ -233,9 +234,42 @@ fn display_size() -> (u32, u32) {
     })
 }
 
+/// FAVELA (23/12): whether the display is listed at 120 Hz too
+/// (`LARP_DISPLAY_120HZ=1`; off unless set, read once).
+///
+/// The title takes its display for one of 60 Hz, or of 120 where this list
+/// has such a mode, and the frame interval it asks for is a whole number of
+/// that display's refreshes: its rate over the frame-rate cap, from 1 to 4
+/// (the notes on the title's own functions in VIctory-NVIDIA's
+/// `frame_rate.rs`; CREDITOS.md). So with the 60 Hz mode alone a cap of 120 or
+/// unlimited asks for 16,667 us as one of 60 does (each log up to 22/12), the
+/// title's flips wait for that clock (`crate::frame`) and no frame is
+/// shorter: 17 ms with no draws at all (`LARP_NO_DRAWS`). With the 120 Hz
+/// mode those two ask for 8,333 us, a cap of 40 for 25,000, and 60 and 30 for
+/// what they did. The title's own limiter and the shortest step of its game
+/// clock are its cap's either way.
+fn lists_120hz() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_DISPLAY_120HZ");
+        if on {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_DISPLAY_120HZ=1: the display is listed to the title at 60 and at 120 Hz, so that a frame-rate cap above 60 can ask for frames shorter than 16.67 ms"
+            );
+        }
+        on
+    })
+}
+
+/// The rates the display is listed at, in Hz: the 60 every build lists first.
+fn rates(with_120hz: bool) -> &'static [u32] {
+    if with_120hz { &[60, 120] } else { &[60] }
+}
+
 /// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
+/// for a 120 Hz one to allow 120 Hz frame intervals: [`lists_120hz`]).
+/// shortcut: fixed modes, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(
     _: This,
@@ -244,31 +278,55 @@ extern "system" fn modes(
     count: *mut u32,
     out: *mut Mode,
 ) -> HRESULT {
+    if !lists_120hz() {
+        return list(rates(false), count, out);
+    }
+    // SAFETY: as in `list`.
+    let room = unsafe { count.as_ref() }.copied();
+    let answer = list(rates(true), count, out);
+    // (Whether the title has room for the second mode: said for a few calls.)
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        tracing::info!(
+            target: "larp_gpu::host",
+            "LARP_DISPLAY_120HZ: the title asks for the display's modes, {} (count {room:?}): {answer:#x}",
+            if out.is_null() { "how many there are" } else { "with an array for them" }
+        );
+    }
+    answer
+}
+
+/// The mode of each of `rates`, as many as the title has room for; with no
+/// room given, how many there are.
+fn list(rates: &[u32], count: *mut u32, out: *mut Mode) -> HRESULT {
     // SAFETY: the title passes its count (null is tolerated).
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
     if out.is_null() {
-        *count = 1;
+        *count = rates.len() as u32;
         return S_OK;
     }
     if *count < 1 {
         return MORE_DATA;
     }
-    *count = 1;
     let (width, height) = display_size();
-    let mode = Mode {
-        width,
-        height,
-        refresh: [60, 1],
-        format: 0,
-        scanlines: 1, // progressive
-        scaling: 0,
-        flags: 0,
-    };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
-    S_OK
+    let room = rates.len().min(*count as usize);
+    for (i, &hz) in rates[..room].iter().enumerate() {
+        let mode = Mode {
+            width,
+            height,
+            refresh: [hz, 1],
+            format: 0,
+            scanlines: 1, // progressive
+            scaling: 0,
+            flags: 0,
+        };
+        // SAFETY: checked non-null; room for `count` >= `room` modes.
+        unsafe { out.add(i).write(mode) };
+    }
+    *count = room as u32;
+    if room < rates.len() { MORE_DATA } else { S_OK }
 }
 
 /// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).
@@ -279,3 +337,52 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
+
+#[cfg(test)]
+mod mode_tests {
+    use super::{E_INVALIDARG, MORE_DATA, Mode, S_OK, list, rates};
+
+    const NONE: Mode = Mode { width: 7, height: 7, refresh: [7, 7], format: 7, scanlines: 7, scaling: 7, flags: 7 };
+
+    /// What a title with room for `count` modes in an array of four gets.
+    fn asked(rates: &[u32], mut count: u32) -> (i32, u32, [Mode; 4]) {
+        let mut out = [NONE; 4];
+        let hr = list(rates, &raw mut count, out.as_mut_ptr());
+        (hr, count, out)
+    }
+
+    fn at(hz: u32) -> Mode {
+        Mode { width: 3840, height: 2160, refresh: [hz, 1], format: 0, scanlines: 1, scaling: 0, flags: 0 }
+    }
+
+    /// Off, the list is the one every build had: one mode, 3840x2160 at 60 Hz.
+    #[test]
+    fn the_list_is_the_one_60_hz_mode_unless_asked() {
+        assert_eq!(rates(false), [60]);
+        let mut count = 9;
+        assert_eq!(list(rates(false), &raw mut count, std::ptr::null_mut()), S_OK);
+        assert_eq!(count, 1);
+        assert_eq!(asked(rates(false), 0), (MORE_DATA, 0, [NONE; 4]));
+        for room in [1, 2, 4] {
+            assert_eq!(asked(rates(false), room), (S_OK, 1, [at(60), NONE, NONE, NONE]), "{room}");
+        }
+        assert_eq!(list(rates(false), std::ptr::null_mut(), std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    /// On, the 60 Hz mode is still the first and the 120 Hz one comes after
+    /// it, the same in all but the rate; one too many is never written.
+    #[test]
+    fn the_120_hz_mode_comes_after_the_one_there_was() {
+        let both = rates(true);
+        assert_eq!(both, [60, 120]);
+        let mut count = 0;
+        assert_eq!(list(both, &raw mut count, std::ptr::null_mut()), S_OK);
+        assert_eq!(count, 2);
+        for room in [2, 3, 4] {
+            assert_eq!(asked(both, room), (S_OK, 2, [at(60), at(120), NONE, NONE]), "{room}");
+        }
+        assert_eq!(asked(both, 1), (MORE_DATA, 1, [at(60), NONE, NONE, NONE]));
+        assert_eq!(asked(both, 0), (MORE_DATA, 0, [NONE; 4]));
+        assert_eq!(list(both, std::ptr::null_mut(), std::ptr::null_mut()), E_INVALIDARG);
+    }
+}

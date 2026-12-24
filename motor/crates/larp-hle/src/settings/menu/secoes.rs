@@ -506,7 +506,8 @@ fn idle_with(s: &State, o: usize, run: Run) -> Option<&'static str> {
             let asked = opt.env.as_ref().map(|e| e.1).or_else(|| opt.wanted.map(|i| opt.def.choices[i].value));
             why(super::super::gi_held_elsewhere(opt.def, asked), "status.gi_ultra_held")
         }
-        "rt_local_shadows" if !off("host_rt") => Some("menu.idle.held_low"),
+        // (FAVELA 23/12: only while its hold with the rays stands, `rays_too_held`)
+        "rt_local_shadows" if !off("host_rt") && super::super::rays_too_held() => Some("menu.idle.held_low"),
         key if key.starts_with("rt_") || key == "bvh_quality" => why(off("host_rt"), "menu.idle.rays"),
         "hdr_max_nits" | "hdr_paper_white" | "exp_hdr_linear_ui" | "exp_hdr_metadata" => why(!hdr, "menu.idle.hdr"),
         "overlay_position" | "overlay_size" => why(off("fps_counter"), "menu.idle.counter"),

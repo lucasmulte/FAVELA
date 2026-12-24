@@ -40,9 +40,18 @@
 //! Does nothing with `LARP_WAIT_MERGE` or the barrier calls held by
 //! `LARP_BARRIER_COALESCE`/`LARP_SYNC_AFTER_COMPUTE`, which hold at the same
 //! points.
+//!
+//! With `LARP_RT_AHEAD` a call is held before its builds are made ready, which
+//! threads of ours do ([`ahead`], [`push_ahead`]); they join the others where
+//! they are recorded, or where a call held the old way comes behind them.
+//!
+//! With `LARP_RT_UPDATES_LEAN` the updates held are flat ([`lean`], [`push_lean`])
+//! and recorded so, unless a call held the old way stands among them: then all
+//! are recorded the old way ([`Held::as_jobs`]).
 
 use super::*;
 use crate::barriers::{Global, merge};
+use std::collections::HashSet;
 
 /// Whether updates are held: unless `LARP_RT_BUILD_MERGE` (`asked`) says no,
 /// and nothing else holds at the same points (`free`).
@@ -75,6 +84,18 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Index the already held destinations and skip scratch searches beyond the furthest end.
+fn indexed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_RT_HOLD_INDEX");
+        if on {
+            tracing::info!(target: "larp_gpu::host", "LARP_RT_HOLD_INDEX=1: held destinations indexed and rising scratch ranges checked by their end");
+        }
+        on
+    })
+}
+
 /// The most structures held on a list: past it they are recorded.
 const MOST: usize = 1024;
 
@@ -94,11 +115,94 @@ struct Held {
     /// one: sealed as it goes from here.
     trail: Option<trail::Trail>,
     jobs: Vec<Job>,
+    /// A membership index only: `jobs` still owns order, multiplicity and length.
+    destinations: Option<HashSet<u64>>,
+    /// The calls held whose jobs threads of ours make (`LARP_RT_AHEAD`), all behind `jobs`.
+    ahead: ahead::Calls<ahead::Updates>,
+    /// The updates held flat (`LARP_RT_UPDATES_LEAN`): only where there are no `jobs`.
+    lean: lean::Batch,
+    /// The calls held made flat beside their jobs (its `check` alone).
+    beside: Option<Box<lean::check::Beside>>,
     calls: u64,
-    /// The scratch of `jobs`.
+    /// The scratch of `jobs`, or of `lean`.
     taken: Taken,
     /// The title's global barriers since the first call held.
     behind: Vec<Global>,
+}
+
+impl Held {
+    fn writes(&self, dest: u64) -> bool {
+        if !self.lean.is_empty() {
+            self.lean.writes(dest)
+        } else if let Some(destinations) = &self.destinations {
+            destinations.contains(&dest)
+        } else {
+            self.jobs.iter().any(|j| j.dest == dest)
+        }
+    }
+
+    fn append_jobs(&mut self, jobs: &mut Vec<Job>, index: bool) {
+        if index {
+            self.destinations.get_or_insert_with(HashSet::new).extend(jobs.iter().map(|j| j.dest));
+        }
+        self.jobs.append(jobs);
+    }
+
+    /// Whether builds are held.
+    fn builds(&self) -> bool {
+        !self.jobs.is_empty() || !self.ahead.is_empty() || !self.lean.is_empty()
+    }
+
+    /// Holds `jobs` behind the others, each on the title's scratch if it has it ([`Taken::give`]).
+    fn hold(&mut self, jobs: &mut Vec<Job>, take: fn(&mut Taken, u64, u64) -> bool) {
+        for job in jobs.iter_mut() {
+            let Some(titles) = job.scratch else { continue };
+            job.scratch = self.taken.give(titles, job.info.UpdateScratchDataSizeInBytes, take);
+            if job.scratch.is_none() {
+                count(OWN_SCRATCH, 1);
+            }
+        }
+        self.append_jobs(jobs, indexed());
+    }
+
+    /// Holds the updates of `call` behind the others, each on the title's scratch if it has it.
+    /// `call` is empty then.
+    fn hold_lean(&mut self, call: &mut lean::Batch) {
+        count(OWN_SCRATCH, lean::on_titles(call, &mut self.taken));
+        if self.jobs.is_empty() {
+            self.lean.append(call);
+        } else {
+            self.append_jobs(&mut std::mem::take(call).into_jobs(), indexed());
+        }
+    }
+
+    /// The updates held flat become jobs, each with the scratch it has: one held the old way
+    /// comes behind them.
+    fn as_jobs(&mut self) {
+        if !self.lean.is_empty() {
+            let mut jobs = std::mem::take(&mut self.lean).into_jobs();
+            self.append_jobs(&mut jobs, indexed());
+        }
+    }
+
+    /// The jobs of the calls left to threads of ours, in the title's order, held on `l` behind
+    /// the others as [`push`] holds a call's.
+    fn settle(&mut self, l: &HostList) {
+        if self.ahead.is_empty() {
+            return;
+        }
+        for ahead::Jobs { mut jobs, copies } in std::mem::take(&mut self.ahead).jobs() {
+            refresh(l, &copies);
+            self.hold(&mut jobs, Taken::take_behind);
+        }
+    }
+}
+
+/// The host copies a call's jobs read, brought up to date with `l`.
+fn refresh(l: &HostList, copies: &[(Arc<crate::shadow::Shadow>, u64, u64)]) {
+    for (copy, at, len) in copies {
+        copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+    }
 }
 
 impl Builds {
@@ -111,6 +215,11 @@ impl Builds {
         if on() {
             *self.held() = Held::default();
         }
+    }
+
+    /// Whether builds are held.
+    fn any(&self) -> bool {
+        self.held().builds()
     }
 
     /// Whether a batch is open here of which `is` says yes, with no build held behind it.
@@ -132,17 +241,44 @@ impl Builds {
 
 /// The ranges of the title's scratch held builds use: none is given twice.
 #[derive(Default)]
-pub(super) struct Taken(Vec<(u64, u64)>);
+pub(super) struct Taken {
+    ranges: Vec<(u64, u64)>,
+    /// The furthest end of one.
+    most: u64,
+}
 
 impl Taken {
     /// Takes `[at, at + len)` if no range taken meets it.
     pub(super) fn take(&mut self, at: u64, len: u64) -> bool {
+        self.take_impl(at, len, indexed())
+    }
+
+    fn take_impl(&mut self, at: u64, len: u64, index: bool) -> bool {
         let end = at + len;
-        if self.0.iter().any(|&(a, e)| at < e && a < end) {
+        // If at is beyond every accepted end, `at < e` is false for every range.
+        if (!index || at < self.most) && self.ranges.iter().any(|&(a, e)| at < e && a < end) {
             return false;
         }
-        self.0.push((at, end));
+        self.ranges.push((at, end));
+        self.most = self.most.max(end);
         true
+    }
+
+    /// The title's scratch `titles` (where, how many bytes) as an update that needs `needs` of
+    /// them has it: none, and it gets scratch of the layer's, where `take` finds some of them
+    /// given already. A range too short for the update is left with it and nothing of it is
+    /// taken: it is refused where it is recorded, as in a call that is not held ([`takes`]).
+    /// Threads of ours know what an update needs only once they have made it, behind the call,
+    /// so they cannot leave such a call to the old way.
+    pub(super) fn give(&mut self, titles: (u64, u64), needs: u64, take: fn(&mut Taken, u64, u64) -> bool) -> Option<(u64, u64)> {
+        let (at, range) = titles;
+        (needs > range || take(self, at, needs)).then_some(titles)
+    }
+
+    /// [`Taken::take`], the same answer, with nothing looked through for a range behind all
+    /// taken: the title hands the builds of a batch rising ones.
+    pub(super) fn take_behind(&mut self, at: u64, len: u64) -> bool {
+        self.take_impl(at, len, true)
     }
 }
 
@@ -168,7 +304,7 @@ fn count(what: usize, n: u64) {
 /// Whether the call of `jobs` may be held: every one an update in place of
 /// a bottom level that stands and takes it, within its range and the
 /// scratch the title gave it, with no compacted size asked.
-fn takes(jobs: &[Job]) -> bool {
+pub(super) fn takes(jobs: &[Job]) -> bool {
     let m = map_read();
     let Some(m) = m.as_ref() else { return false };
     !jobs.is_empty()
@@ -184,7 +320,13 @@ fn takes(jobs: &[Job]) -> bool {
 
 /// Whether `s` takes the update `j` in place.
 fn stands(s: &Structure, j: &Job) -> bool {
-    !s.top && s.updatable && s.gpu == j.dest && s.lease.is_none() && update_keeps_counts(j.cleared, s.cleared)
+    takes_in_place(s, j.dest, j.cleared)
+}
+
+/// Whether `s` takes an update of the structure `dest` in place; `cleared`: one with a geometry
+/// built empty ([`Job::cleared`]).
+pub(super) fn takes_in_place(s: &Structure, dest: u64, cleared: bool) -> bool {
+    !s.top && s.updatable && s.gpu == dest && s.lease.is_none() && update_keeps_counts(cleared, s.cleared)
 }
 
 /// The updates of `jobs` whose structure is gone, or takes them no more, are left out.
@@ -207,8 +349,10 @@ pub(super) fn push(list: usize, mut jobs: Vec<Job>) -> Option<Vec<Job>> {
     let this = list as crate::object::This;
     // A structure held already is updated again: the first update is recorded first.
     let again = crate::list::with_recording_quiet(this, |l, _| {
-        let held = l.waits().builds.held();
-        held.jobs.len() + jobs.len() > MOST || jobs.iter().any(|j| held.jobs.iter().any(|h| h.dest == j.dest))
+        let mut held = l.waits().builds.held();
+        held.settle(l);
+        held.as_jobs();
+        held.jobs.len() + jobs.len() > MOST || jobs.iter().any(|j| held.writes(j.dest))
     });
     match again {
         // Not one of our lists: the caller counts it.
@@ -218,26 +362,74 @@ pub(super) fn push(list: usize, mut jobs: Vec<Job>) -> Option<Vec<Job>> {
     }
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
     crate::list::with_recording_quiet(this, move |l, _| {
-        for (copy, at, len) in &copies {
-            copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
-        }
+        refresh(l, &copies);
         let waits = l.waits();
         let mut held = waits.builds.held();
-        for job in &mut jobs {
-            if let Some((at, _)) = job.scratch
-                && !held.taken.take(at, job.info.UpdateScratchDataSizeInBytes)
-            {
-                job.scratch = None;
-                count(OWN_SCRATCH, 1);
-            }
-        }
         count(CALLS, 1);
         count(JOBS, jobs.len() as u64);
         held.calls += 1;
-        held.jobs.append(&mut jobs);
+        held.hold(&mut jobs, Taken::take);
+        lean::check::held(&mut held.beside);
         waits.keep();
     });
     None
+}
+
+/// [`push`] of a call whose jobs threads of ours make (`LARP_RT_AHEAD`): updates in place of the
+/// structures `names`, each standing and none twice. `leave` leaves it to them, once what is held
+/// on the title's list `list` lets it in. Whether it is held: not on a list that is none of ours.
+pub(super) fn push_ahead(list: usize, names: &[u64], leave: impl FnOnce() -> Arc<ahead::Call>) -> bool {
+    let this = list as crate::object::This;
+    // (As in [`push`]: a second update of a structure, or more than are held at once.)
+    let again = crate::list::with_recording_quiet(this, |l, _| {
+        let held = l.waits().builds.held();
+        let writes = |&name: &u64| held.ahead.writes(name) || held.writes(name);
+        held.jobs.len() + held.ahead.structures() + names.len() > MOST || names.iter().any(writes)
+    });
+    match again {
+        None => return false,
+        Some(true) => before(list),
+        Some(false) => {}
+    }
+    crate::list::with_recording_quiet(this, |l, _| {
+        let waits = l.waits();
+        let mut held = waits.builds.held();
+        count(ASKED, 1);
+        count(CALLS, 1);
+        count(JOBS, names.len() as u64);
+        held.calls += 1;
+        held.ahead.add(names, leave());
+        waits.keep();
+    });
+    true
+}
+
+/// [`push`] of a call whose updates are made flat (`LARP_RT_UPDATES_LEAN`), each of a structure
+/// that stands and none twice. Whether it is held: not on a list that is none of ours. `call`'s
+/// updates are gone from it then.
+pub(super) fn push_lean(list: usize, call: &mut lean::Call) -> bool {
+    let done = crate::list::with_recording_quiet(list as crate::object::This, |l, _| {
+        let waits = l.waits();
+        // (As in [`push`]: a second update of a structure, or more than are held at once.)
+        let again = {
+            let held = waits.builds.held();
+            held.jobs.len() + held.lean.len() + call.batch.len() > MOST || call.batch.names().any(|name| held.writes(name))
+        };
+        if again && holding(l) {
+            count(BY_BUILD, 1);
+            merge::flush(l);
+        }
+        refresh(l, &call.copies);
+        refresh(l, &call.scratch);
+        let mut held = waits.builds.held();
+        count(ASKED, 1);
+        count(CALLS, 1);
+        count(JOBS, call.batch.len() as u64);
+        held.calls += 1;
+        held.hold_lean(&mut call.batch);
+        waits.keep();
+    });
+    done.is_some()
 }
 
 /// Whether `list` holds builds.
@@ -245,8 +437,24 @@ pub(super) fn push(list: usize, mut jobs: Vec<Job>) -> Option<Vec<Job>> {
 pub(crate) fn holding(list: &HostList) -> bool {
     on() && {
         let held = list.waits().builds.held();
-        !held.jobs.is_empty() || held.trail.is_some()
+        held.builds() || held.trail.is_some()
     }
+}
+
+/// Whether builds the title asked for stand on `list` that are not recorded: work, though of a call
+/// left to threads of ours nothing is noted on the list yet, so [`HostList::untouched`] does not
+/// tell of it. (A batch open, which [`holding`] tells of too, has a list of its own.)
+pub(crate) fn unrecorded(list: &HostList) -> bool {
+    on() && list.waits().builds.any()
+}
+
+/// For the tests of `crate::list`: a call left to threads of ours, of no update, held on `list` as
+/// [`push_ahead`] holds one.
+#[cfg(test)]
+pub(crate) fn hold_a_call(list: &HostList) {
+    let waits = list.waits();
+    waits.builds.held().ahead.add(&[7], ahead::left_to_nobody());
+    waits.keep();
 }
 
 /// Before a build call that is not held, a rehydrate or a structure copy on
@@ -277,7 +485,7 @@ pub(crate) fn before_textures(list: &HostList) {
 pub(crate) fn passed(list: &HostList, globals: &[Global]) {
     let mut held = list.waits().builds.held();
     count(PASSED, 1);
-    if !held.jobs.is_empty() {
+    if held.builds() {
         for g in globals {
             join(&mut held.behind, *g);
         }
@@ -309,18 +517,25 @@ pub(crate) fn flush(list: &HostList) {
     if !on() {
         return;
     }
-    let Held { trail, mut jobs, calls, behind, .. } = std::mem::take(&mut *list.waits().builds.held());
+    let mut held = std::mem::take(&mut *list.waits().builds.held());
     // (Sealed: work comes, which goes in this list, behind it.)
-    drop(trail);
-    if jobs.is_empty() {
+    drop(held.trail.take());
+    // (What threads of ours make ready is taken, and waited for if it must be.)
+    held.settle(list);
+    let Held { mut jobs, lean, beside, calls, behind, .. } = held;
+    if jobs.is_empty() && lean.is_empty() {
         return;
     }
     // (A structure whose memory the title took back meanwhile, on another thread, is gone:
     // nothing can name what its update would have written.)
-    let all = jobs.len();
-    keep_standing(&mut jobs);
-    count(GONE, (all - jobs.len()) as u64);
-    if !jobs.is_empty()
+    if !jobs.is_empty() {
+        let all = jobs.len();
+        keep_standing(&mut jobs);
+        count(GONE, (all - jobs.len()) as u64);
+    }
+    // (One of the two is empty; what is gone of the flat ones their recording finds.)
+    let structures = jobs.len() + lean.len();
+    if structures > 0
         && let Some(ready) = made()
     {
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -330,12 +545,21 @@ pub(crate) fn flush(list: &HostList) {
                 target: "larp_gpu::host",
                 times = n,
                 calls,
-                structures = jobs.len(),
+                structures,
                 "LARP_RT_BUILD_MERGE: build calls of the title's recorded as one"
             );
         }
         count(BATCHES, 1);
-        if repeats::timed(repeats::RECORD, || record_jobs(ready, list, jobs, false)) {
+        let recorded = || match beside {
+            _ if !lean.is_empty() => {
+                let (gone, passes) = lean::record(ready, list, lean);
+                count(GONE, gone);
+                passes
+            }
+            Some(beside) => lean::check::recorded(ready, list, jobs, *beside),
+            None => record_jobs(ready, list, jobs, false),
+        };
+        if repeats::timed(repeats::RECORD, recorded) {
             // Our passes set the compute root signature and pipeline; the draw state is not at
             // hand here, so the next draw or dispatch sets all of it again.
             list.leave_pass_state();
@@ -392,6 +616,185 @@ mod tests {
     }
 
     #[test]
+    fn a_range_behind_all_taken_is_given_as_one_looked_for() {
+        // The title's cursor: it rises, and begins again within what is held; ranges of no
+        // byte among them.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for _ in 0..200 {
+            let (mut looked, mut behind) = (Taken::default(), Taken::default());
+            let mut at = 0x1000 * next(4);
+            for _ in 0..60 {
+                let len = next(5) * 100;
+                assert_eq!(looked.take_impl(at, len, false), behind.take_behind(at, len), "{at:#x} {len}");
+                assert_eq!((&looked.ranges, looked.most), (&behind.ranges, behind.most));
+                at = if next(12) == 0 { 0x100 * next(80) } else { at + len.next_multiple_of(256) };
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_destinations_preserve_batch_membership_and_order() {
+        let (mut original, mut indexed) = (Held::default(), Held::default());
+        for names in [&[7, 7, 8][..], &[9, 10], &[8, 11], &[10], &[12, 12], &[7]] {
+            let mut a = names.iter().map(|&name| job(name)).collect::<Vec<_>>();
+            let mut b = names.iter().map(|&name| job(name)).collect::<Vec<_>>();
+            let repeat = a.iter().any(|j| original.writes(j.dest));
+            assert_eq!(repeat, b.iter().any(|j| indexed.writes(j.dest)));
+            if repeat {
+                original = Held::default();
+                indexed = Held::default();
+            }
+            original.append_jobs(&mut a, false);
+            indexed.append_jobs(&mut b, true);
+            assert_eq!(original.jobs.iter().map(|j| j.dest).collect::<Vec<_>>(), indexed.jobs.iter().map(|j| j.dest).collect::<Vec<_>>());
+        }
+    }
+
+    /// The update `n` of a frame: of the `n`th structure, its fields made up from `n`, on a
+    /// scratch that comes round.
+    fn job(n: u64) -> Job {
+        let header = Header { top: false, flags: 0x21, count: 0, descs: 0 };
+        let Some(mut job) = job_of(0x100 * (n + 1), Ok(header), |_, _| Err(Refusal::Unreadable)) else { panic!("nothing to refuse") };
+        job.info.ResultDataMaxSizeInBytes = 1000 + n;
+        job.info.UpdateScratchDataSizeInBytes = 100 + 90 * (n % 4);
+        job.scratch = Some((0x9000 + 256 * (n % 70), 512));
+        job.range = 1000 + n;
+        job
+    }
+
+    /// Calls of so many updates from the one of that number on.
+    struct Made;
+    impl ahead::Make for Made {
+        type Note = (u64, u64);
+        type Out = ahead::Jobs;
+        fn make(&(from, many): &(u64, u64)) -> ahead::Jobs {
+            ahead::Jobs { jobs: (from..from + many).map(job).collect(), copies: Vec::new() }
+        }
+    }
+
+    #[test]
+    fn calls_made_by_threads_are_held_as_those_made_at_the_call() {
+        // Sixty calls of 1 to 24 updates, as a frame of the title's.
+        let mut from = 0;
+        let calls: Vec<(u64, u64)> = (0..60)
+            .map(|i| {
+                let many = 1 + (i * 7) % 24;
+                from += many;
+                (from - many, many)
+            })
+            .collect();
+        let mut at_call = Held::default();
+        for &(from, many) in &calls {
+            let mut jobs: Vec<Job> = (from..from + many).map(job).collect();
+            at_call.hold(&mut jobs, Taken::take);
+        }
+        let mut by_threads = Held::default();
+        for mut made in ahead::taken_from_threads::<Made>("hold-test-ahead", 3, &calls) {
+            by_threads.hold(&mut made.jobs, Taken::take_behind);
+        }
+        assert_eq!(at_call.jobs.len() as u64, from);
+        assert_eq!(at_call.jobs.len(), by_threads.jobs.len());
+        for (a, b) in by_threads.jobs.iter().zip(&at_call.jobs) {
+            // (The scratch too: who has the title's, and who the layer's.)
+            assert_eq!(ahead::check::differs(a, b), None, "structure {:#x}", b.dest);
+        }
+        let own = at_call.jobs.iter().filter(|j| j.scratch.is_none()).count();
+        assert!(own > 0 && own < at_call.jobs.len(), "{own}");
+    }
+
+    #[test]
+    fn an_update_too_large_for_its_scratch_is_left_with_it() {
+        let on = |at: u64, range: u64| {
+            let mut job = job(0);
+            job.scratch = Some((at, range));
+            job
+        };
+        let needs = job(0).info.UpdateScratchDataSizeInBytes;
+        let takers: [fn(&mut Taken, u64, u64) -> bool; 2] = [Taken::take, Taken::take_behind];
+        for take in takers {
+            let mut held = Held::default();
+            // The second and the third on the range of the first, the third too large for it; the
+            // fourth too large for a range of its own, which the fifth has then.
+            let ranges = [(0x9000, needs), (0x9000, needs), (0x9000, needs - 1), (0xA000, needs - 1), (0xA000, needs)];
+            let mut jobs: Vec<Job> = ranges.iter().map(|&(at, range)| on(at, range)).collect();
+            held.hold(&mut jobs, take);
+            let left: Vec<Option<(u64, u64)>> = held.jobs.iter().map(|j| j.scratch).collect();
+            assert_eq!(left, [Some(ranges[0]), None, Some(ranges[2]), Some(ranges[3]), Some(ranges[4])]);
+        }
+    }
+
+    /// Whether the recording refuses the update `job` for its scratch ([`record_jobs`]).
+    fn refused(job: &Job) -> bool {
+        job.scratch.is_some_and(|(_, range)| job.info.UpdateScratchDataSizeInBytes > range)
+    }
+
+    /// [`Made`], with every seventh update on a range of the title's too short for it.
+    struct Short;
+    impl Short {
+        fn job(n: u64) -> Job {
+            let mut job = job(n);
+            if n % 7 == 3 {
+                job.info.UpdateScratchDataSizeInBytes = 513 + n;
+            }
+            job
+        }
+    }
+    impl ahead::Make for Short {
+        type Note = (u64, u64);
+        type Out = ahead::Jobs;
+        fn make(&(from, many): &(u64, u64)) -> ahead::Jobs {
+            ahead::Jobs { jobs: (from..from + many).map(Short::job).collect(), copies: Vec::new() }
+        }
+    }
+
+    #[test]
+    fn an_update_too_large_for_its_scratch_is_refused_whoever_made_it() {
+        // What a call that is not held has refused: the title's scratch is with each update.
+        let calls: Vec<(u64, u64)> = (0..40).map(|i| (i * 11, 11)).collect();
+        let all = 40 * 11;
+        let at_call: Vec<u64> = (0..all).map(Short::job).filter(refused).map(|j| j.dest).collect();
+        assert_eq!(at_call.len() as u64, (0..all).filter(|n| n % 7 == 3).count() as u64);
+        // Made by threads behind the call, where the title's scratch comes round (70 ranges).
+        let mut by_threads = Held::default();
+        for mut made in ahead::taken_from_threads::<Short>("hold-test-short", 3, &calls) {
+            by_threads.hold(&mut made.jobs, Taken::take_behind);
+        }
+        assert_eq!(by_threads.jobs.iter().filter(|j| refused(j)).map(|j| j.dest).collect::<Vec<_>>(), at_call);
+        // As the thread of `LARP_RT_TRAIL` gives it, one update after another.
+        let mut taken = Taken::default();
+        let on_trail = (0..all).map(Short::job).filter_map(|mut j| {
+            j.scratch = j.scratch.and_then(|titles| taken.give(titles, j.info.UpdateScratchDataSizeInBytes, Taken::take));
+            refused(&j).then_some(j.dest)
+        });
+        assert_eq!(on_trail.collect::<Vec<_>>(), at_call);
+        // And what fits is given as if those were not there: nothing of theirs is taken.
+        let mut without = Taken::default();
+        for j in (0..all).map(Short::job).filter(|j| !refused(j)) {
+            without.give(j.scratch.expect("the title's"), j.info.UpdateScratchDataSizeInBytes, Taken::take);
+        }
+        assert_eq!(taken.ranges, without.ranges);
+        assert_eq!(by_threads.taken.ranges, without.ranges);
+    }
+
+    #[test]
+    fn a_call_left_to_threads_is_a_build_held() {
+        // (What a wait for a memory value asks: it may not go before one.)
+        let builds = Builds::default();
+        assert!(!builds.any());
+        builds.held().ahead.add(&[7], ahead::left_to_nobody());
+        assert!(builds.any() && builds.held().ahead.writes(7));
+        let builds = Builds::default();
+        builds.held().hold(&mut vec![job(0)], Taken::take);
+        assert!(builds.any());
+    }
+
+    #[test]
     fn the_barriers_behind_order_all_that_each_did() {
         let build = |after: [u32; 2], access: [u32; 2]| Global { sync: after, access };
         let mut all = Vec::new();
@@ -409,5 +812,46 @@ mod tests {
     #[test]
     fn nothing_held_takes_no_call() {
         assert!(!takes(&[]));
+    }
+
+    /// The jobs of the updates `first` to `first + many` ([`lean::some_updates`]).
+    fn flat(first: u64, many: u64) -> Vec<Job> {
+        lean::some_updates(first, many).into_jobs()
+    }
+
+    #[test]
+    fn updates_held_flat_are_held_as_their_jobs_are() {
+        // Calls the one way, the other, and turn about: a call of jobs makes jobs of what is flat,
+        // and what comes behind it stays with them.
+        let calls: Vec<(u64, u64)> = (0..30).map(|i| (i * 13, 1 + (i * 5) % 13)).collect();
+        let mut as_jobs = Held::default();
+        for &(first, many) in &calls {
+            as_jobs.hold(&mut flat(first, many), Taken::take);
+        }
+        for by_jobs in [30, 0, 11, 29] {
+            let mut held = Held::default();
+            for (i, &(first, many)) in calls.iter().enumerate() {
+                assert!(!held.writes(lean::update_name(first)));
+                if i == by_jobs {
+                    held.as_jobs();
+                    held.hold(&mut flat(first, many), Taken::take);
+                } else {
+                    let mut call = lean::some_updates(first, many);
+                    held.hold_lean(&mut call);
+                    assert!(call.is_empty());
+                }
+                assert!(held.builds() && held.writes(lean::update_name(first + many - 1)));
+            }
+            // (Flat to the end only where no call was not.)
+            assert_eq!((held.jobs.is_empty(), held.lean.is_empty()), if by_jobs == 30 { (true, false) } else { (false, true) });
+            assert_eq!(held.taken.ranges, as_jobs.taken.ranges);
+            held.as_jobs();
+            assert!(held.lean.is_empty() && held.jobs.len() == as_jobs.jobs.len());
+            for (a, b) in held.jobs.iter().zip(&as_jobs.jobs) {
+                assert_eq!(ahead::check::differs(a, b), None, "structure {:#x}", b.dest);
+            }
+        }
+        let own = as_jobs.jobs.iter().filter(|j| j.scratch.is_none()).count();
+        assert!(own > 0 && own < as_jobs.jobs.len(), "{own}");
     }
 }

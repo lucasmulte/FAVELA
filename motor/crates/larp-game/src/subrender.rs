@@ -70,6 +70,16 @@ pub struct Site {
     pub old: &'static [u8],
 }
 
+/// Title code rewritten in place by the same instructions on a wider
+/// operand: where, the bytes there, and the bytes put, as many. No
+/// instruction moves or changes its length.
+#[derive(Debug, Clone, Copy)]
+pub struct Widened {
+    pub rva: usize,
+    pub old: &'static [u8],
+    pub new: &'static [u8],
+}
+
 /// What is done for the added threads' elements after a call of the
 /// title's that finishes the build's last element of an array (its rcx).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,9 +196,30 @@ pub struct Subrender {
     pub async_queue: AsyncQueue,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
-    /// is made; a context without one indexes with -1. The mask is a byte,
-    /// so the recording threads are eight at most.
+    /// is made; a context without one has -1 there and is of the kind that
+    /// never indexes by it (the render thread's). The mask is a byte to the
+    /// title, which is eight recording threads at most as it is written.
     pub context_slots: Site,
+    /// FAVELA (23/12), for more than eight: the title's taking of a slot
+    /// from that mask (in the context's start: load, lowest bit, compare
+    /// and exchange, the bit's number) and its giving back (`lock or`), each
+    /// on 32 bits instead of 8. The byte's three neighbours are padding
+    /// before the next global: no instruction of the image addresses them,
+    /// and the four bytes do not cross a cache line.
+    pub context_take: Widened,
+    pub context_give: Widened,
+    /// The mask itself, and the mask of the numbers every context takes
+    /// when it is made (twelve; `ctx+0x12190`), which is only read, to say
+    /// what the recording threads' contexts got.
+    pub context_mask: usize,
+    pub context_numbers: usize,
+    /// The table of the recording threads among `tables` (64 bytes a
+    /// thread, by its number), a thread's context in its element, and the
+    /// slot and the number in a context.
+    pub workers: usize,
+    pub worker_context: usize,
+    pub context_slot_at: usize,
+    pub context_number_at: usize,
     /// A texture's state record has two pointers per queue slot, five of
     /// each (`first_use_rec` at +0, `worker_xrec` at +0x28): the six
     /// instructions that address them by the slot, in this order: in
@@ -246,6 +277,35 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
+    // mov cl, [mask]; mov edx, ecx; mov r8d, ecx; mov eax, ecx; neg dl; and dl, cl;
+    // sub r8b, dl; lock cmpxchg [mask], r8b; cmp cl, al; mov ecx, eax; jne (the second);
+    // movzx eax, dl; lzcnt ecx, eax; mov eax, 31; sub eax, ecx: each with ecx, edx, r8d
+    // and dx where it has cl, dl, r8b and dl.
+    context_take: Widened {
+        rva: 0x583_645C,
+        old: &[
+            0x8A, 0x0D, 0x1A, 0x77, 0xDA, 0x01, 0x89, 0xCA, 0x41, 0x89, 0xC8, 0x89, 0xC8, 0xF6, 0xDA, 0x20, 0xCA, 0x41, 0x28, 0xD0, 0xF0,
+            0x44, 0x0F, 0xB0, 0x05, 0x03, 0x77, 0xDA, 0x01, 0x38, 0xC1, 0x89, 0xC1, 0x75, 0xE3, 0x0F, 0xB6, 0xC2, 0xF3, 0x0F, 0xBD, 0xC8,
+            0xB8, 0x1F, 0x00, 0x00, 0x00, 0x29, 0xC8,
+        ],
+        new: &[
+            0x8B, 0x0D, 0x1A, 0x77, 0xDA, 0x01, 0x89, 0xCA, 0x41, 0x89, 0xC8, 0x89, 0xC8, 0xF7, 0xDA, 0x21, 0xCA, 0x41, 0x29, 0xD0, 0xF0,
+            0x44, 0x0F, 0xB1, 0x05, 0x03, 0x77, 0xDA, 0x01, 0x39, 0xC1, 0x89, 0xC1, 0x75, 0xE3, 0x0F, 0xB7, 0xC2, 0xF3, 0x0F, 0xBD, 0xC8,
+            0xB8, 0x1F, 0x00, 0x00, 0x00, 0x29, 0xC8,
+        ],
+    },
+    // lock or [mask], al, with eax (made in 32 bits by the shlx before it)
+    context_give: Widened {
+        rva: 0x248_3ABF,
+        old: &[0xF0, 0x08, 0x05, 0xB6, 0xA0, 0x15, 0x05],
+        new: &[0xF0, 0x09, 0x05, 0xB6, 0xA0, 0x15, 0x05],
+    },
+    context_mask: 0x75D_DB7C,
+    context_numbers: 0x75E_7EB8,
+    workers: WORKERS_TABLE,
+    worker_context: 0x28,
+    context_slot_at: 0x1_2300,
+    context_number_at: 0x1_2190,
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },
         Site { rva: 0x4DB_D7E0, old: &[0x4D, 0x89, 0x64, 0xFD, 0x00] },
@@ -329,3 +389,98 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
+
+/// FAVELA (23/12): the bytes that let the contexts' slot mask be 32 bits.
+#[cfg(test)]
+mod wide_mask_tests {
+    use super::*;
+
+    /// Where a 32-bit displacement that ends at `end` bytes into the code at `rva` points.
+    fn aimed(rva: usize, code: &[u8], end: usize) -> usize {
+        let rel = i32::from_le_bytes(code[end - 4..end].try_into().unwrap());
+        (rva + end).wrapping_add_signed(rel as isize)
+    }
+
+    /// Every instruction that names the mask names the same four bytes, before and after:
+    /// the initial store, the load and the exchange of the taking, the `or` of the giving back.
+    #[test]
+    fn every_instruction_names_the_mask() {
+        let s = &SUBRENDER;
+        assert_eq!(aimed(s.context_slots.rva, s.context_slots.old, 6) + 1, s.context_mask, "the store's immediate follows");
+        for code in [s.context_take.old, s.context_take.new] {
+            assert_eq!(aimed(s.context_take.rva, code, 6), s.context_mask, "the load");
+            assert_eq!(aimed(s.context_take.rva, code, 29), s.context_mask, "the exchange");
+        }
+        for code in [s.context_give.old, s.context_give.new] {
+            assert_eq!(aimed(s.context_give.rva, code, 7), s.context_mask, "the or");
+        }
+        // (four bytes that cross no cache line, for the locked exchange)
+        assert_eq!(s.context_mask % 4, 0);
+    }
+
+    /// The wide forms are the narrow ones with the operand-size bit of their opcode set, and
+    /// nothing else: seven bytes of the taking, one of the giving back, each as long as before.
+    #[test]
+    fn the_wide_forms_differ_by_the_width_bit_alone() {
+        let s = &SUBRENDER;
+        let differ = |w: &Widened| -> Vec<usize> {
+            assert_eq!(w.old.len(), w.new.len());
+            (0..w.old.len()).filter(|&i| w.old[i] != w.new[i]).collect()
+        };
+        assert_eq!(s.context_take.old.len(), 49);
+        assert_eq!(differ(&s.context_take), [0, 13, 15, 18, 23, 29, 36]);
+        assert_eq!(differ(&s.context_give), [1]);
+        for w in [&s.context_take, &s.context_give] {
+            for i in differ(w) {
+                assert_eq!(w.old[i] & 1, 0, "byte {i}");
+                assert_eq!(w.new[i], w.old[i] | 1, "byte {i}");
+            }
+        }
+        // (the instructions' first bytes, by their lengths: 6 2 3 2 2 2 3 9 2 2 2 3 4 5 2)
+        let starts: Vec<usize> = [6usize, 2, 3, 2, 2, 2, 3, 9, 2, 2, 2, 3, 4, 5, 2]
+            .iter()
+            .scan(0, |at, &len| {
+                let start = *at;
+                *at += len;
+                Some(start)
+            })
+            .collect();
+        assert_eq!(starts.last().copied().map(|s| s + 2), Some(49));
+        // (each changed byte is an opcode byte of its instruction: the first, or the one
+        // after a REX or lock prefix or the 0F escape)
+        let within: Vec<usize> = differ(&s.context_take).iter().map(|&i| i - starts.iter().rev().find(|&&s| s <= i).unwrap()).collect();
+        assert_eq!(within, [0, 0, 0, 1, 3, 0, 1]);
+        // (the loop's jump goes back to the second instruction, which does not move)
+        assert_eq!(s.context_take.old[33..35], [0x75, 0xE3]);
+        assert_eq!((35i64 + i64::from(0xE3u8 as i8)) as usize, starts[1]);
+    }
+
+    /// What the layer rewrites for more than eight threads lies in no table it moves, and the
+    /// three rewrites do not overlap each other nor the mask's other instruction.
+    #[test]
+    fn the_wide_mask_touches_nothing_else_of_the_layers() {
+        let s = &SUBRENDER;
+        let mask = s.context_mask..s.context_mask + 4;
+        for t in s.tables {
+            assert!(t.rva + t.len <= mask.start || mask.end <= t.rva, "the mask in the table at {:#x}", t.rva);
+        }
+        let numbers = s.context_numbers..s.context_numbers + 2;
+        assert!(numbers.end <= mask.start || mask.end <= numbers.start);
+        let spans = [
+            (s.context_slots.rva, s.context_slots.old.len()),
+            (s.context_take.rva, s.context_take.old.len()),
+            (s.context_give.rva, s.context_give.old.len()),
+            (s.count.rva, s.count.old.len()),
+            (s.async_compute.rva, s.async_compute.old.len()),
+        ];
+        for (i, a) in spans.iter().enumerate() {
+            for b in &spans[i + 1..] {
+                assert!(a.0 + a.1 <= b.0 || b.0 + b.1 <= a.0, "{a:x?} and {b:x?}");
+            }
+        }
+        // (the recording threads' table is the one of 64 bytes a thread, by its number)
+        let workers = &s.tables[s.workers];
+        assert_eq!((workers.stride, workers.by, workers.rva), (64, By::Thread, 0x9C3_D670));
+        assert!(s.worker_context + 8 <= workers.stride);
+    }
+}

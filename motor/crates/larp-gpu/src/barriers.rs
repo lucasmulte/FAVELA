@@ -158,11 +158,11 @@ const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
-const MOST_GROUPS: u32 = 256;
-const MOST_RECORDS: u32 = 1024;
+pub(crate) const MOST_GROUPS: u32 = 256;
+pub(crate) const MOST_RECORDS: u32 = 1024;
 
-const GROUP_TEXTURE: u32 = 1;
-const GROUP_BUFFER: u32 = 2;
+pub(crate) const GROUP_TEXTURE: u32 = 1;
+pub(crate) const GROUP_BUFFER: u32 = 2;
 
 /// `D3D12_BARRIER_GROUP` as the title builds it.
 #[repr(C)]
@@ -582,6 +582,20 @@ pub(crate) fn copy_to_all(list: &ID3D12GraphicsCommandList) {
     let g = Global {
         sync: [SYNC_COPY, SYNC_ALL],
         access: [ACCESS_COPY_DEST, ACCESS_COMMON],
+    };
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, &[g], &[]),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
+/// Global enhanced barrier making the stores of the layer's scatter pass
+/// (`crate::host::scatter`) visible to everything after them, as
+/// [`copy_to_all`] does for copies.
+pub(crate) fn scatter_to_all(list: &ID3D12GraphicsCommandList) {
+    let g = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
     };
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, &[g], &[]),
@@ -1544,6 +1558,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
         }
         let at_once = !read.twins.is_empty() || !zeroed.is_empty();
+        // `LARP_TWIN_HOLD=1`: a copy held of a texture this call names goes
+        // first ([`crate::twinhold`]).
+        crate::twinhold::named(list, &read.copies);
         // `LARP_WAIT_MERGE=1`: a wait of global barriers alone is held back
         // ([`merge`]); one with texture barriers is recorded as before,
         // after what was held, in a call of its own.
@@ -1554,7 +1571,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let coalescing = coalesce::holds();
         let globals_only = read.textures.is_empty() && read.twins.is_empty();
         if (merging && !globals_only && !coalescing) || (coalescing && at_once) {
-            merge::flush(list);
+            merge::flush_waits(list);
         }
         // `LARP_RT_BUILD_MERGE=1`: structure builds held are recorded before a
         // call with a texture; global barriers go ahead of them, and again
@@ -1598,7 +1615,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         if !is_compute {
             for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-                list.twin_in(&read.copies[*at], twin, *sub);
+                // (Or held for the first work that may see the twin:
+                // `LARP_TWIN_HOLD=1`.)
+                if !crate::twinhold::hold(list, &read.copies[*at], twin, *sub) {
+                    list.twin_in(&read.copies[*at], twin, *sub);
+                }
             }
         }
         // (The list holds the textures from here: `HostList::stated`.)

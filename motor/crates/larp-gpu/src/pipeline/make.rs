@@ -77,6 +77,9 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// The variant of this one's pipeline that draws meshlets in pieces
+    /// ([`Pending::meshlet_cut_of`]), made with its graphics state.
+    cut_of: Option<Arc<Pending>>,
     /// A quad mask variant queued on a guess (`LARP_QUAD_PREWARM=targets`,
     /// [`listed`]): made for its blob and released, as any listed one, until
     /// a draw asks for it; not kept as those an earlier run drew with are.
@@ -120,6 +123,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            cut_of: None,
             guessed: AtomicBool::new(false),
             walker: OnceLock::new(),
             walks: OnceLock::new(),
@@ -145,11 +149,24 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            cut_of: None,
             guessed: AtomicBool::new(false),
             walker: OnceLock::new(),
             walks: OnceLock::new(),
             kind: crate::prep::kind_of(false, false, true),
         }
+    }
+
+    /// What the variant of `base`'s host pipeline that draws meshlets in
+    /// pieces is made from (`super::meshlet_cut_pipeline`): the same shaders,
+    /// the mesh one in its variant once it is made
+    /// (`super::meshlet_cut_stages`), the same graphics state, and a key of
+    /// its own.
+    pub(crate) fn meshlet_cut_of(base: &Arc<Pending>) -> Pending {
+        let mut cut = Pending::new(base.shaders.clone(), None);
+        cut.key = cut_key(&base.key);
+        cut.cut_of = Some(base.clone());
+        cut
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -178,7 +195,11 @@ impl Pending {
         }
         super::blobs::pipeline_key(&self.key);
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => match &self.cut_of {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => super::meshlet_cut_stages(&self.shaders)
+                    .and_then(|shaders| HostPipeline::new(&shaders, base.graphics.as_deref(), false)),
+            },
             Some(base) => {
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
                 if let Some(p) = &made {
@@ -295,13 +316,17 @@ impl Pending {
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
     /// the shared container (never freed), and the low bit for a quad mask
-    /// variant's pixel stage, which is a program of its own. (larpcity/larp
-    /// 1243a7b, #4434.)
+    /// variant's pixel stage, which is a program of its own (as is the mesh
+    /// stage that draws in pieces). (larpcity/larp 1243a7b, #4434.)
     fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
-        let quad = self.base.is_some();
+        let own = match (&self.base, &self.cut_of) {
+            (Some(_), _) => "pixel",
+            (None, Some(_)) => "mesh",
+            (None, None) => "",
+        };
         self.shaders
             .iter()
-            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(s.stage == own))
     }
 
     /// Its shaders that walk structures where walks are ray queries
@@ -391,6 +416,16 @@ impl Pending {
             .as_ref()
     }
 
+    /// What a twin of its host pipeline is made from (`super::twin`), once that is made (never the
+    /// one with the walks).
+    pub(super) fn twin_parts(&self) -> Option<super::twin::Parts<'_>> {
+        Some(super::twin::Parts {
+            shaders: &self.shaders,
+            graphics: self.base.as_deref().unwrap_or(self).graphics.as_deref(),
+            quad: self.base.is_some(),
+            own: self.made.get()?.as_ref()?,
+        })
+    }
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -992,6 +1027,23 @@ pub(crate) fn waiting() -> u64 {
 /// answer ([`Pending::make`]).
 pub(crate) fn cannot_be_made(p: &Pending) -> bool {
     matches!(p.made.get(), Some(None))
+}
+
+/// The host pipeline of `p`, one a draw can do without
+/// (`super::meshlet_cut_pipeline`), if it is made; its first ask queues it
+/// behind those the draws wait for. Never waits. (Of no title pipeline: none
+/// of what the next start's list takes of a first ask, [`first_ask`], is
+/// noted.)
+pub(crate) fn if_made(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
+    if p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, crate::frame::current(), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        start(p, QUEUED);
+    }
+    None
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -1939,6 +1991,12 @@ fn until_made(p: &Pending, left: Duration) {
 /// The key of the quad mask variant of the pipeline with `key`.
 fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
+}
+
+/// The key of the variant that draws meshlets in pieces of the pipeline
+/// with `key`.
+fn cut_key(key: &str) -> String {
+    blake3::hash(format!("{key} meshlet cut").as_bytes()).to_hex()[..32].to_owned()
 }
 
 /// Title pipelines by key: the title's creation of one the list named
@@ -5332,6 +5390,12 @@ mod tests {
         let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
         assert_eq!(base[0], variant[0]);
         assert_ne!(base[1], variant[1]);
+        // One that draws in pieces, the other way round; and it is a pipeline of its own.
+        let cut = Pending::meshlet_cut_of(&a1);
+        let pieces = cut.stage_keys().collect::<Vec<_>>();
+        assert_ne!(base[0], pieces[0]);
+        assert_eq!(base[1], pieces[1]);
+        assert!(cut.key != a1.key && cut.key != quad.key && cut.base.is_none());
     }
 
     #[test]

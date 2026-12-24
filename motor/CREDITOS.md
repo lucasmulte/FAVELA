@@ -146,6 +146,12 @@ Copyright (C) os autores do larp-more-better. Portado sob a GPL-3.0 do commit 82
 
 - `LARP_ALIAS_OVERLAP_LIMIT`: duas texturas do pool do jogo só se sobrepõem na placa até o tanto de bytes que dividem no jogo.
 
+## larp-more-better v0.8.1 (GPL-3.0): partes de um despacho pelo tamanho de render, 23/12/2026
+
+Copyright (C) os autores do larp-more-better. A ideia (menos partes quando o tamanho de render deixa, e quantos grupos cada programa pede por quadrado da tela) é do commit 82a3657 (`crates/larp-gpu/src/indirect.rs`: `split_parts_for`, `LARP_SMART_SPLIT`); a leitura dos programas foi refeita e o código é nosso, desligado por padrão.
+
+- `LARP_SPLIT_BY_SIZE`: nove programas saem nas partes que o tamanho da imagem pede, lido da textura do próprio despacho, com uma conferência na placa que devolve as quatro partes se um registro passar do limite.
+
 ## larp-more-better v0.8.1 (GPL-3.0): atlas e espaçamento das sondas do GI Ultra, 22/12/2026
 
 Copyright (C) os autores do larp-more-better. Os campos e os valores vêm do commit 82a3657 (`crates/larp-hle/src/rtultra.rs`); a conferência dos bytes e o código são nossos, desligados por padrão.
@@ -302,6 +308,13 @@ Copyright (C) os autores do skuza-oss/vodka e dos projetos citados. Portado sob 
 
 - `LARP_VSYNC_DIVISOR`: com VSync e limite que divide a taxa da tela, cada quadro fica o mesmo número de varreduras. Origem: skuza-oss/vodka `6d9a5d5` (`crates/larp-gpu/src/outputrate.rs` e `host/vblanks.rs`, com os testes), que o tomou do larp-more-better v0.8.0 (`b72e757d06`, GPL-3.0). Lá vem ligado.
 
+## VODKA 0.9.0 (GPL-3.0-or-later), listas de tabela montadas com uma leitura, 22/12/2026
+
+Copyright (C) os autores do skuza-oss/vodka. Três ideias lidas no commit e71f45a e escritas de novo no nosso motor, sob a GPL-3.0, desligadas por padrão.
+
+- `LARP_LIST_ONE_READ`: ler os registros de uma tabela uma vez só antes de montar a lista (`TableSnapshot`), segurar a cópia do heap alimentado uma vez por montagem (`FedBytes`) e pedir adiante a linha por onde cada vista é achada (`prefetch_entry`), de `crates/larp-gpu/src/draw.rs` e `crates/larp-gpu/src/descriptor/stage.rs` de lá. A memória das vistas achadas só pelo endereço, o plano da tabela num lugar só e a conferência (`LARP_LIST_CHECK`) são nossos.
+- `LARP_LIST_STEADY` é nossa: lá as vistas das texturas que o jogo transmite seguem perguntadas a cada uso.
+
 ## VGLALALA/vodka-rdna (GPL-3.0) e skuza-oss/vodka (GPL-3.0-or-later): duas ideias para placas AMD e de pouca memória, 22/12/2026
 
 Lidas pela internet, código nosso.
@@ -343,3 +356,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## skuza-oss/vodka 0.9.0 (GPL-3.0): listas gravadas em forma fina, 22/12/2026
+
+- `LARP_THIN_TASKS` (`crates/larp-gpu/src/list/thin.rs` e a pasta `thin`): do VODKA (<https://github.com/skuza-oss/vodka>, `crates/larp-gpu/src/list/thin.rs`) veio só a ideia geral, a lista do jogo anotada primeiro e traduzida por threads nossas. O desenho (a tarefa como unidade, a fila por lista, o que é copiado, a prova `LARP_THIN_CHECK`) e o código são nossos; nenhum trecho foi copiado.
+
+## VIctory-NVIDIA (GPL-3.0-or-later): como o jogo escolhe o intervalo dos quadros, 23/12/2026
+
+- `LARP_DISPLAY_120HZ` (`crates/larp-gpu/src/dxgi.rs`): das notas de `crates/victory-loader/src/frame_rate.rs` (v2026.11.29.02) veio só o fato de que o jogo procura um modo de 120 Hz na lista da tela e tira dela o intervalo que pede. O código é nosso; nenhum trecho foi copiado.

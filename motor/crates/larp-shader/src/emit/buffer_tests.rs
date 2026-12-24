@@ -527,6 +527,20 @@ pub(super) mod gpu {
         (16, 192),
     ];
 
+    /// The bytes [`build_mixed_cs`] reads besides, each a dword: by a scalar
+    /// load whose offset is in a register, and by a vector load.
+    const MIXED_READS: [(bool, u8); 4] = [(true, 36), (true, 60), (false, 44), (false, 64)];
+
+    /// SMEM `s_buffer_load_dword s<dst>, s[base:base+3], s<offset>`.
+    const fn s_buffer_load_dword_at(dst: u8, base: u8, offset: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (offset as u32) << 25]
+    }
+
+    /// MUBUF `buffer_load_dword v<vdata>, v<vaddr>, s[srsrc:srsrc+3], 0 offen`.
+    const fn buffer_load_dword_at(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        [0x38 << 26 | 0x0C << 18 | 1 << 12, 0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32]
+    }
+
     /// A one-thread console compute program whose table holds a raw UAV at
     /// dword 0 (the output) and a buffer SRV at dword 8, read only by the
     /// scalar buffer loads [`SRV_READS`]; each dword read is stored to the
@@ -534,6 +548,31 @@ pub(super) mod gpu {
     /// says, and `extra` root parameters in its layout; `check` sees what
     /// was lowered. Validated where `dxil.dll` is.
     fn build_srv_cs(srv: bool, room_exact: bool, extra: &[RootParam], check: impl FnOnce(&lower::Lowered)) -> HostShader {
+        build_mixed_cs(srv, room_exact, extra, false, check)
+    }
+
+    /// [`build_srv_cs`], with `mixed` the view read by the loads [`MIXED_READS`] too, which
+    /// no constant view of a shader resource view serves.
+    fn build_mixed_cs(
+        srv: bool,
+        room_exact: bool,
+        extra: &[RootParam],
+        mixed: bool,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
+        build_view_cs(ResourceType::Srv, srv, room_exact, extra, mixed, check)
+    }
+
+    /// [`build_mixed_cs`] with the view at dword 8 of kind `kind`: a constant view's reads, those
+    /// of [`MIXED_READS`] too, are all served by a promoted view.
+    fn build_view_cs(
+        kind: ResourceType,
+        srv: bool,
+        room_exact: bool,
+        extra: &[RootParam],
+        mixed: bool,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(&s_load_dwordx4_off(12, 4, 8 * 4));
@@ -552,6 +591,19 @@ pub(super) mod gpu {
                 words.extend_from_slice(&buffer_store_dword(1, 8, 4 * out));
                 out += 1;
             }
+        }
+        // (an inline constant is 128 plus the number, up to 64)
+        for &(scalar, offset) in MIXED_READS.iter().filter(|_| mixed) {
+            if scalar {
+                words.push(s_mov_b32(20, 0x80 + offset));
+                words.extend_from_slice(&s_buffer_load_dword_at(16, 12, 20));
+                words.push(vop1(0x001, 1, sgpr(16)));
+            } else {
+                words.push(vop1(0x001, 2, 0x80 + u16::from(offset)));
+                words.extend_from_slice(&buffer_load_dword_at(1, 2, 12));
+            }
+            words.extend_from_slice(&buffer_store_dword(1, 8, 4 * out));
+            out += 1;
         }
         words.push(S_ENDPGM);
         let mut layout = vec![
@@ -574,7 +626,7 @@ pub(super) mod gpu {
             wave64: false,
             vgprs: 8,
             layout,
-            used: vec![uav, UsedResource { kind: ResourceType::Srv, table_offset_dwords: 8, ..uav }],
+            used: vec![uav, UsedResource { kind, table_offset_dwords: 8, ..uav }],
             io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -646,9 +698,32 @@ pub(super) mod gpu {
     /// lies on 256 bytes, else a copy of the bytes it shows with zeros
     /// after them. The dwords the program stored.
     fn run_srv(host: &Host, shader: &HostShader, view: SrvView) -> Result<Vec<u32>, String> {
+        run_mixed(host, shader, view, false)
+    }
+
+    /// [`run_srv`] of a program of [`build_mixed_cs`].
+    fn run_mixed(host: &Host, shader: &HostShader, view: SrvView, mixed: bool) -> Result<Vec<u32>, String> {
+        run_bound(host, shader, view, mixed, false).map(|(out, _)| out)
+    }
+
+    /// The byte of the view whose dword [`run_bound`] binds wrong when asked.
+    const STALE: u32 = 56;
+
+    /// [`run_mixed`], and what the program stored in the read check's buffer (`LARP_READ_CHECK`),
+    /// which the view heap shows at its slot. `stale`: the promoted view is bound to a copy whose
+    /// dword at byte [`STALE`] is not the data's, as one made before the last write would be.
+    fn run_bound(
+        host: &Host,
+        shader: &HostShader,
+        view: SrvView,
+        mixed: bool,
+        stale: bool,
+    ) -> Result<(Vec<u32>, Vec<super::super::ReadChecked>), String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
-        let outputs: u64 = SRV_READS.iter().map(|r| u64::from(r.0)).sum();
+        let outputs = SRV_READS.iter().map(|r| u64::from(r.0)).sum::<u64>() + if mixed { MIXED_READS.len() as u64 } else { 0 };
+        let entry = super::super::READ_CHECK_DWORDS as usize;
+        let checked = u64::from(super::super::READ_CHECK_ENTRIES) * entry as u64 * 4;
         let promoted = shader.promoted_cbvs.iter().any(|p| p.0 == super::super::PROMOTED_CBV_BASE);
         let reach = shader
             .constant_reads
@@ -708,6 +783,15 @@ pub(super) mod gpu {
                 },
             };
             device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
+            // The read check's buffer, at the slot the translation stores through.
+            let found = buffer(device, checked, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let found_back = buffer(device, checked, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut found_view = uav;
+            found_view.Anonymous.Buffer.NumElements = (checked / 4) as u32;
+            let slot = super::super::loop_report_slot() as usize;
+            assert!((2..16).contains(&slot), "{slot}");
+            let found_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step };
+            device.CreateUnorderedAccessView(&found, None, Some(&found_view), found_at);
             let srv_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step };
             let raw = |first: u64, count: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
@@ -731,12 +815,16 @@ pub(super) mod gpu {
                 let at = data.GetGPUVirtualAddress() + view.start;
                 if have == 0 {
                     zeros.GetGPUVirtualAddress()
-                } else if tail == 0 && at % 256 == 0 {
+                } else if tail == 0 && at % 256 == 0 && !stale {
                     at
                 } else {
                     let room = u64::from(reach.max(have)).next_multiple_of(256);
                     let from = (view.start / 4) as usize;
-                    let c = upload(&data_words[from..from + (have / 4) as usize], room)?;
+                    let mut words = data_words[from..from + (have / 4) as usize].to_vec();
+                    if stale {
+                        words[STALE as usize / 4] ^= 1;
+                    }
+                    let c = upload(&words[..], room)?;
                     let va = c.GetGPUVirtualAddress();
                     _copy = Some(c);
                     va
@@ -787,8 +875,12 @@ pub(super) mod gpu {
             }
             list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
             list.Dispatch(1, 1, 1);
-            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.ResourceBarrier(&[
+                transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&found, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
             list.CopyBufferRegion(&back, 0, &target, 0, 4 * outputs);
+            list.CopyBufferRegion(&found_back, 0, &found, 0, checked);
             list.Close().map_err(|e| e.to_string())?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
@@ -807,7 +899,81 @@ pub(super) mod gpu {
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             let out = std::slice::from_raw_parts(p.cast::<u32>(), outputs as usize).to_vec();
             back.Unmap(0, None);
-            Ok(out)
+            found_back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            let stored = std::slice::from_raw_parts(p.cast::<u32>(), checked as usize / 4).to_vec();
+            found_back.Unmap(0, None);
+            let read = stored
+                .chunks_exact(entry)
+                .filter(|d| d.iter().any(|&w| w != 0))
+                .map(|d| super::super::read_check_read(d.try_into().expect("an entry")).expect("a whole entry"))
+                .collect();
+            Ok((out, read))
+        }
+    }
+
+    /// `LARP_READ_CHECK`: every read a promoted view serves is made through the table's own view
+    /// too, and both answers are stored; what the program computes stays the promoted view's.
+    /// With the view bound as it should be each read says the same twice. With one dword of it
+    /// older than the data, the reads of that dword say so, and no other does. Of a shader
+    /// resource view and of a constant view (whose reads at computed offsets and by vector loads
+    /// are served too), the table's word from the list or as a root constant.
+    #[test]
+    fn the_read_check_stores_what_each_way_read() {
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        let word = |u: &&super::super::UserData| u.root == RootType::Other(crate::emit::USER_LIST_WORD);
+        let mut made = Vec::new();
+        for kind in [ResourceType::Srv, ResourceType::Cbv] {
+            for words in [false, true] {
+                let srv = kind == ResourceType::Srv;
+                let shader = crate::with_translation_setting(&lower::TEST_READ_CHECK, Some(true), || {
+                    crate::with_translation_setting(&lower::TEST_BY_CHAIN, Some(srv), || {
+                        crate::with_translation_setting(&lower::TEST_LIST_WORD_ROOT, Some(words), || {
+                            build_view_cs(kind, true, false, &[], true, |l| {
+                                assert_eq!(l.promoted_cbvs.len(), 1, "{:?}", l.promoted_cbvs);
+                                let roots: Vec<_> = l.user_data.iter().filter(word).map(|u| (u.slot, u.dword)).collect();
+                                assert_eq!(roots.contains(&(1, 8)), words, "the promoted place keeps its word: {roots:?}");
+                                assert_eq!(l.root_srvs.contains(&super::super::SLOT_TABLES), !words, "{:?}", l.root_srvs);
+                            })
+                        })
+                    })
+                });
+                made.push((srv, shader));
+            }
+        }
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 WARP device ({e}); skipped");
+                return;
+            }
+        };
+        let view = SrvView { start: 256, bytes: 512 };
+        let value = |offset: u32| 0xA500_0000 | (view.start as u32 + offset) / 4;
+        for (srv, shader) in &made {
+            // Every dword the program stores, by its byte and whether the promoted view gives it.
+            let dwords: Vec<(u32, bool)> = SRV_READS
+                .iter()
+                .flat_map(|&(count, offset)| (0..count).map(move |k| (offset + 4 * k, true)))
+                .chain(MIXED_READS.iter().map(|&(_, offset)| (u32::from(offset), !srv)))
+                .collect();
+            // A read is known by its first byte.
+            let mut places: std::collections::BTreeSet<u32> = SRV_READS.iter().map(|r| r.1).collect();
+            if !srv {
+                places.extend(MIXED_READS.iter().map(|r| u32::from(r.1)));
+            }
+            let (out, read) = run_bound(&host, shader, view, true, false).unwrap_or_else(|e| panic!("srv {srv}: {e}"));
+            assert_eq!(out, dwords.iter().map(|d| value(d.0)).collect::<Vec<_>>(), "srv {srv}");
+            assert!(read.iter().all(|r| r.same() && r.raw == value(r.offset)), "srv {srv}: {read:?}");
+            assert!(read.iter().all(|r| (r.table, r.dword, r.srv) == (1, 8, *srv)), "srv {srv}: {read:?}");
+            assert_eq!(read.iter().map(|r| r.offset).collect::<std::collections::BTreeSet<_>>(), places, "srv {srv}");
+            let (out, read) = run_bound(&host, shader, view, true, true).unwrap_or_else(|e| panic!("srv {srv}: {e}"));
+            let got: Vec<u32> = dwords.iter().map(|&(o, promoted)| value(o) ^ u32::from(promoted && o == STALE)).collect();
+            assert_eq!(out, got, "srv {srv}: the promoted view's own answer goes on");
+            let differ: Vec<_> = read.iter().filter(|r| !r.same()).map(|r| (r.offset, r.constant, r.raw)).collect();
+            assert_eq!(differ, [(STALE, value(STALE) ^ 1, value(STALE))], "srv {srv}: {read:?}");
         }
     }
 
@@ -873,6 +1039,144 @@ pub(super) mod gpu {
                 .collect();
             assert_eq!(off, model, "raw view, {view:?}");
             assert_eq!(on, off, "promoted against raw, {view:?}");
+        }
+    }
+
+    /// `LARP_PROMOTE_BY_CHAIN`: a shader resource view the program also reads at offsets it
+    /// computes and by vector loads, which without the switch is not promoted, is promoted for
+    /// its scalar loads at fixed offsets; the other loads go through the table's list as before.
+    /// On WARP it stores what the raw path stored, for the views of the test above.
+    #[test]
+    fn a_table_srv_read_both_ways_is_promoted_for_the_reads_it_serves() {
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        let base = super::super::PROMOTED_CBV_BASE;
+        let srv = super::super::PROMOTED_SRV;
+        let by_chain = |on: bool, words: bool, check: &dyn Fn(&lower::Lowered)| {
+            crate::with_translation_setting(&lower::TEST_BY_CHAIN, Some(on), || {
+                crate::with_translation_setting(&lower::TEST_LIST_WORD_ROOT, Some(words), || {
+                    build_mixed_cs(true, false, &[], true, check)
+                })
+            })
+        };
+        let raw = by_chain(false, false, &|l| {
+            assert!(l.promoted_cbvs.is_empty(), "read both ways: {:?}", l.promoted_cbvs);
+            assert_eq!(l.promotion_eligible, [0, 0]);
+        });
+        let word = |u: &&super::super::UserData| u.root == RootType::Other(crate::emit::USER_LIST_WORD);
+        let mut chained = Vec::new();
+        for words in [false, true] {
+            let s = by_chain(true, words, &|l| {
+                assert_eq!(l.promoted_cbvs, [(base, 1, 8 | srv)]);
+                assert_eq!(l.promotion_eligible, [0, 1]);
+                // the other loads take the entry's word: from the list, or as a root constant
+                let roots: Vec<_> = l.user_data.iter().filter(word).map(|u| (u.slot, u.dword)).collect();
+                assert_eq!(roots.contains(&(1, 8)), words, "{roots:?}");
+                assert_eq!(l.root_srvs.contains(&super::super::SLOT_TABLES), !words, "{:?}", l.root_srvs);
+            });
+            let reach = s.constant_reads.iter().find(|r| (r.0, r.1) == (1, 8)).map(|r| (r.2, r.3));
+            assert_eq!(reach, Some((256, 0)), "the reach of the reads it serves alone");
+            chained.push(s);
+        }
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 WARP device ({e}); skipped");
+                return;
+            }
+        };
+        for view in [
+            SrvView { start: 256, bytes: 512 },
+            SrvView { start: 256, bytes: 60 },
+            SrvView { start: 256 + 20, bytes: 400 },
+            SrvView { start: 256 + 20, bytes: 60 },
+            SrvView { start: SRV_DATA - 40, bytes: 400 },
+            SrvView { start: 0, bytes: 0 },
+        ] {
+            let shows = view.bytes.min(SRV_DATA.saturating_sub(view.start));
+            let model: Vec<u32> = SRV_READS
+                .iter()
+                .flat_map(|&(count, offset)| (0..count).map(move |k| u64::from(offset + 4 * k)))
+                .chain(MIXED_READS.iter().map(|&(_, offset)| u64::from(offset)))
+                .map(|o| if o + 4 <= shows { 0xA500_0000 | ((view.start + o) / 4) as u32 } else { 0 })
+                .collect();
+            let off = run_mixed(&host, &raw, view, true).unwrap_or_else(|e| panic!("raw, {view:?}: {e}"));
+            assert_eq!(off, model, "raw view, {view:?}");
+            for s in &chained {
+                let on = run_mixed(&host, s, view, true).unwrap_or_else(|e| panic!("by chain, {view:?}: {e}"));
+                assert_eq!(on, off, "promoted for its fixed reads against raw, {view:?}");
+            }
+        }
+    }
+
+    /// `LARP_PROMOTE_BY_CHAIN` changes nothing of a program whose places are few enough and have
+    /// no other use: the same views in the same registers, and so the same translation.
+    #[test]
+    fn by_chain_is_the_same_translation_where_there_is_nothing_to_choose() {
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        let made = |on| crate::with_translation_setting(&lower::TEST_BY_CHAIN, Some(on), || build_srv_cs(true, true, &[], |_| {}));
+        assert_eq!(made(true).dxil, made(false).dxil);
+    }
+
+    /// `LARP_LANE_CONSTANTS_RAW`: the vector loads of a promoted constant view go through the
+    /// table's list, as where it is not promoted, and its other reads, those at an offset the
+    /// code computes too, stay on the root constant view; a view read by such loads alone is not
+    /// promoted. On WARP the program stores the same either way.
+    #[test]
+    fn vector_loads_of_a_promoted_constant_view_go_back_to_its_table() {
+        if !super::super::promote_table_cbv() {
+            return;
+        }
+        let base = super::super::PROMOTED_CBV_BASE;
+        let word = |u: &&super::super::UserData| u.root == RootType::Other(crate::emit::USER_LIST_WORD);
+        let made = |raw: bool, words: bool| {
+            crate::with_translation_setting(&lower::TEST_LANE_RAW, Some(raw), || {
+                crate::with_translation_setting(&lower::TEST_LIST_WORD_ROOT, Some(words), || {
+                    build_view_cs(ResourceType::Cbv, false, false, &[], true, |l| {
+                        assert_eq!(l.promoted_cbvs, [(base, 1, 8)], "raw {raw}, words {words}");
+                        // the place has a word of its own for the loads that go through its table
+                        let roots: Vec<_> = l.user_data.iter().filter(word).map(|u| (u.slot, u.dword)).collect();
+                        assert_eq!(roots.contains(&(1, 8)), raw && words, "raw {raw}, words {words}: {roots:?}");
+                    })
+                })
+            })
+        };
+        let shaders = [made(false, true), made(true, false), made(true, true)];
+        assert_ne!(shaders[0].dxil, shaders[2].dxil);
+        // A view with nothing but such loads: byte 16 into v0.
+        let mut body = s_load_dwordx4_off(12, 4, 8 * 4).to_vec();
+        body.push(vop1(0x001, 5, 0x80 + 16));
+        body.extend(buffer_load_dword_at(0, 5, 12));
+        for raw in [false, true] {
+            crate::with_translation_setting(&lower::TEST_LANE_RAW, Some(raw), || {
+                build_cs_used(&body, false, Some((ResourceType::Cbv, 8)), |l| {
+                    assert_eq!(l.promoted_cbvs.is_empty(), raw, "raw {raw}: {:?}", l.promoted_cbvs);
+                })
+            });
+        }
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(true) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 WARP device ({e}); skipped");
+                return;
+            }
+        };
+        for view in [SrvView { start: 256, bytes: 512 }, SrvView { start: 256 + 32, bytes: 400 }] {
+            let model: Vec<u32> = SRV_READS
+                .iter()
+                .flat_map(|&(count, offset)| (0..count).map(move |k| offset + 4 * k))
+                .chain(MIXED_READS.iter().map(|&(_, offset)| u32::from(offset)))
+                .map(|o| 0xA500_0000 | (view.start as u32 + o) / 4)
+                .collect();
+            for (k, s) in shaders.iter().enumerate() {
+                let out = run_mixed(&host, s, view, true).unwrap_or_else(|e| panic!("{k}, {view:?}: {e}"));
+                assert_eq!(out, model, "{k}, {view:?}");
+            }
         }
     }
 
@@ -981,6 +1285,21 @@ pub(super) mod gpu {
                 return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
             }
             Ok(Host { device })
+        }
+    }
+
+    /// The name of the adapter `host`'s device is on ("?" where it cannot be asked). The
+    /// system's default adapter is what [`device`] takes: on a laptop it can be the processor's.
+    pub(in crate::emit) fn adapter_name(host: &Host) -> String {
+        // SAFETY: plain DXGI calls.
+        let desc = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+        };
+        match desc {
+            Ok(d) => String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned(),
+            Err(_) => "?".to_owned(),
         }
     }
 
@@ -1308,6 +1627,92 @@ pub(super) mod gpu {
                 assert_eq!(got, want, "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}");
             });
         }
+    }
+
+    /// `LARP_SHORT_RECIPES=norm`: the same loads in the short form are valid ([`build_valu_cs`]
+    /// asks `dxil.dll`) and shorter, in every normalized format of up to 16 bits a channel. Their
+    /// bits lean on a multiply-add that rounds once, which WARP's does not: `lower.rs`'
+    /// `short_recipe_tests` has them, and the card test below.
+    #[test]
+    fn normalized_buffer_formats_in_the_short_form_are_valid_and_shorter() {
+        use super::super::{recipe, with_short_recipes};
+        for format in [1u8, 2, 7, 8, 50, 51] {
+            let made = |mask: u32| {
+                let (_, listed) = super::super::with_listing(|| with_short_recipes(mask, || tbuffer_load_of_v1(0, format)));
+                listed.map_or(0, |(_, kinds, _)| kinds.values().sum::<usize>())
+            };
+            let (off, on) = (made(recipe::ALL & !recipe::NORM), made(recipe::NORM));
+            assert!(on < off, "format {format}: {on} instructions, {off} as it stands");
+            println!("format {format}: {off} instructions as it stands, {on} short");
+        }
+    }
+
+    /// `LARP_SHORT_RECIPES` on the card: the dword the long form gives, for every code of the
+    /// normalized formats and for hard and spread inputs of the other three. The short forms lean
+    /// on what this maker's multiply-add, quotient and conversion give, so each card and driver
+    /// has to be asked before the switch is turned on.
+    #[test]
+    #[ignore = "requires a NVIDIA card; no title"]
+    fn the_short_recipes_give_the_long_forms_dwords_on_the_card() {
+        use super::super::{recipe, with_short_recipes};
+        const V_MOV: u16 = 0x01;
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a hardware SM 6.6 device");
+        let card = adapter_name(&host);
+        assert!(card.contains("NVIDIA"), "the default adapter is {card}, not the card asked about");
+        let mut x = 0x5EED_2312u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 16) as u32
+        };
+        // the halves' ends and midpoints, infinities, NaNs, denormals and the title's own divisor;
+        // then any bits, and exponents about the halves' range
+        let mut floats: Vec<u32> = vec![
+            0, 0x7F80_0000, 0x8000_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0001, 0x7F80_0001, 0x7FFF_FFFF, 1, 0x007F_FFFF,
+            0x0080_0000, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x477F_E000, 0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x3300_0000,
+            0x3300_0001, 0x3380_0000, 0x387F_C000, 0x387F_DFFF, 0x387F_E000, 0x387F_F000, 0x3880_0000, 0x3F80_1000,
+            0x3F80_3000, 0xBF80_1001, 0x4476_0000, 0x3FFF_FFFF, 0x7E80_0000, 0x7E00_0000,
+        ];
+        floats.extend((0..24576).map(|i| {
+            let r = next();
+            if i % 4 == 0 { r } else { r & 0x807F_FFFF | (100 + (r >> 8) % 50) << 23 }
+        }));
+        // (each beside the next: 0 * infinity among the products)
+        let pairs: Vec<[u32; 4]> = floats.windows(2).map(|w| [w[0], w[1], 0, 0]).collect();
+        let v = vgpr;
+        let vop2 = |op: u32, vdst: u32, src0: u16, vsrc1: u32| op << 25 | vdst << 17 | vsrc1 << 9 | u32::from(src0);
+        let mut programs: Vec<(String, u32, Vec<u32>, Vec<[u32; 4]>)> = vec![
+            // v6 = rcp(v1); v5 = ceil(v6), which has the reciprocal corrected; v0 = v6
+            ("rcp".into(), recipe::RCP, vec![vop1(0x2A, 6, v(1)), vop1(0x22, 5, v(6)), vop1(V_MOV, 0, v(6))], pairs.clone()),
+            // v_cvt_pkrtz_b32_f16 v0, v1, v2
+            ("rtz".into(), recipe::RTZ, vec![vop2(0x2F, 0, v(1), 2)], pairs.clone()),
+            // v0 = v_cvt_f16_f32(v1); and of v1 * v2
+            ("rne".into(), recipe::RNE, vec![vop1(V_MOV, 0, 128), vop1(0x0A, 0, v(1))], pairs.clone()),
+            ("rne of a product".into(), recipe::RNE, vec![vop2(0x08, 5, v(1), 2), vop1(V_MOV, 0, 128), vop1(0x0A, 0, v(5))], pairs),
+        ];
+        for (format, bits) in [(1u8, 8u32), (2, 8), (7, 16), (8, 16), (50, 10), (51, 10)] {
+            let mut body = buffer_store_dword(1, 8, 0).to_vec();
+            body.extend(mtbuf(0, 0, 8, format));
+            programs.push((format!("norm, format {format}"), recipe::NORM, body, (0..1u32 << bits).map(|a| [a, 0, 0, 0]).collect()));
+        }
+        let mut wrong = Vec::new();
+        for (name, which, body, cases) in &programs {
+            let long = with_short_recipes(0, || build_valu_cs(body));
+            let short = with_short_recipes(*which, || build_valu_cs(body));
+            assert_ne!(short.dxil, long.dxil, "{name}: the short form is not written");
+            let want = run(&host, &long, cases, None).unwrap_or_else(|e| panic!("{name}, long: {e}"));
+            let got = run(&host, &short, cases, None).unwrap_or_else(|e| panic!("{name}, short: {e}"));
+            let before = wrong.len();
+            for ((case, got), want) in cases.iter().zip(got).zip(want) {
+                if got != want {
+                    wrong.push(format!("{name}: {:08x?}: {got:#010x}, the long form gives {want:#010x}", &case[..2]));
+                }
+            }
+            println!("{name}: {} cases, {} different", cases.len(), wrong.len() - before);
+        }
+        assert!(wrong.is_empty(), "{} different, first:\n{}", wrong.len(), wrong[..wrong.len().min(20)].join("\n"));
     }
 
     /// A title truncates `x * (2^n - 1)` back to the code it stored (a

@@ -90,6 +90,33 @@ pub struct RecordOrder {
     /// +0x5200150 too: the title posts one or the other, by an option
     /// (+0x84dda00, bit 0). +0x2246990 and +0x2246a40 as above.
     pub before_second: &'static [usize],
+    /// The same for other items, by their functions, lowest first: those that
+    /// share data with each, whichever of the two writes it. An empty list:
+    /// none does (`LARP_THIN_TASKS` may write such an item's calls down from
+    /// the first one on). Many read the pair of buffers +0x2246990 alone turns
+    /// over (+0x7651188, and nine of them +0x6b4d758 too): it is listed as
+    /// above. What each shares was read global by global. Not
+    /// told here, for the order of the two makes no difference to it: an id
+    /// that is looked up once (+0x760e1e2, all that +0x111c540 shares), a flag
+    /// that is only ever set (+0x78a9bd0, all that +0x1353d40 shares), and for
+    /// the third longest the counter that gives numbers out (+0x71be5a8), a
+    /// lock (+0xa9246f0), what is made once under a guard (+0x8d42ab8,
+    /// +0x99fd478) and the state of the random numbers (+0xab4e7c0).
+    pub shares: &'static [(usize, &'static [usize])],
+    /// An item by its function, lowest first, and the older ones that share
+    /// data with it and were recorded before it was begun in four frames of ten
+    /// or more of each of two traces of the title (the balcony, 20/12; in most
+    /// of these pairs in every frame). No signal says so: it is how long the
+    /// items before it take. With those taking less (`LARP_THIN_TASKS`) the two
+    /// would meet where they did not, so `LARP_RECORD_BEHIND` has the younger
+    /// one wait. What two items share was found as for `shares`, and a pair
+    /// whose order makes no difference is left out as there: what is made once
+    /// (under a guard, +0x98cc200; as it is first asked for, +0x9ab3b70), the
+    /// book of the memory's pages behind its lock (+0x71b63b8), and a table in
+    /// which each recording thread has a place (+0x8fcf8e0). +0xd299f0 is told
+    /// as +0x6b6700, for which the title posts it by an option. The pairs that
+    /// share data and are not told here meet in most frames as it is.
+    pub behind: &'static [(usize, &'static [usize])],
 }
 
 pub(crate) const RECORD_ORDER: RecordOrder = RecordOrder {
@@ -126,6 +153,59 @@ pub(crate) const RECORD_ORDER: RecordOrder = RecordOrder {
     before_second: &[
         0x4A_DB60, 0x6B_6700, 0xC4_CE50, 0xD2_99F0, 0xD3_AC60, 0xFD_AAD0, 0x107_CBB0, 0x224_6990, 0x224_6A40,
     ],
+    shares: &[
+        (0x47_DF60, &[]),
+        (0xD6_06A0, &[0x224_6990]),
+        (0xD8_5520, &[0x224_6990]),
+        (0xD8_B440, &[0x224_6990]),
+        (0xDB_6500, &[]),
+        (0xDC_0120, &[0x224_6990]),
+        (0xDC_05C0, &[0x224_6990]),
+        (0xE5_0C80, &[0x224_6990]),
+        (0xEC_9F30, &[0x224_6990]),
+        (0xF0_8D20, &[0x224_6990]),
+        (0xF2_3EA0, &[0x224_6990]),
+        (0x111_C540, &[0x224_6990]),
+        (0x119_1BF0, &[0x224_6990]),
+        (0x11C_E190, &[0x224_6990]),
+        (0x122_D9C0, &[0x224_6990]),
+        (
+            0x125_8AD0,
+            &[
+                0x55_7A90, 0xA8_DD00, 0xCE_F7E0, 0xD3_AC60, 0x107_CBB0, 0x130_4DD0, 0x224_6990, 0x224_6A40,
+            ],
+        ),
+        (0x135_3D40, &[0x224_6990]),
+    ],
+    behind: &[
+        (
+            0x4A_DB60,
+            &[
+                0x44_13B0, 0x6B_6700, 0x98_6AE0, 0xC4_CE50, 0xD3_AC60, 0x107_CBB0, 0x132_B9A0,
+            ],
+        ),
+        (0x55_7A90, &[0xA8_DD00, 0xC4_CE50]),
+        (0x6B_6700, &[0xC4_CE50]),
+        (0x93_CD10, &[0x9A_D240]),
+        (0xC4_CE50, &[0x44_13B0, 0x9A_D240, 0xA8_DD00, 0xCE_F7E0, 0x107_CBB0]),
+        (0xCE_F7E0, &[0xC0_2530]),
+        (0xD2_99F0, &[0xC4_CE50]),
+        (
+            0xFD_AAD0,
+            &[
+                0x44_13B0, 0x6B_6700, 0xC4_CE50, 0xD3_AC60, 0x107_CBB0, 0x132_B9A0,
+            ],
+        ),
+        (0x115_44B0, &[0x55_7A90]),
+        (0x125_8AD0, &[0x55_7A90, 0xA8_DD00, 0xCE_F7E0, 0xD3_AC60, 0x107_CBB0]),
+        (
+            0x130_4DD0,
+            &[
+                0x44_13B0, 0x55_7A90, 0x98_6AE0, 0xC4_CE50, 0xD0_1B10, 0x107_CBB0,
+            ],
+        ),
+        (0x15B_4AA0, &[0x6B_6700, 0xC4_CE50, 0xD2_99F0, 0xD3_AC60, 0x107_CBB0]),
+    ],
 };
 
 #[cfg(test)]
@@ -160,12 +240,43 @@ mod tests {
     #[test]
     fn no_long_item_is_one_that_must_come_first() {
         let t = &RECORD_ORDER;
-        for list in [t.before_ray_tracing, t.before_second] {
+        let others = t.shares.iter().map(|&(_, list)| list);
+        for list in [t.before_ray_tracing, t.before_second].into_iter().chain(others) {
             assert!(list.is_sorted_by(|a, b| a < b));
             for long in [t.ray_tracing, t.second, t.third, t.wait] {
                 assert!(!list.contains(&long.function), "{:#x}", long.function);
             }
         }
+    }
+
+    /// What is told of an item is told once, and of the two that have a list
+    /// of their own nothing is told again.
+    #[test]
+    fn what_an_item_shares_is_told_in_one_place() {
+        let t = &RECORD_ORDER;
+        assert!(t.shares.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(t.shares.iter().any(|&(function, list)| function == t.third.function && !list.is_empty()));
+        for &(function, list) in t.shares {
+            assert!(![t.ray_tracing, t.second, t.wait].iter().any(|long| long.function == function));
+            assert!(!list.contains(&function), "{function:#x}");
+        }
+    }
+
+    /// The light item and the one that turns its texture's pointer over are
+    /// queued in either order, and the light one binds what the other has
+    /// turned over: neither may be held behind the other here.
+    #[test]
+    fn no_item_is_held_behind_itself_or_the_light_one_behind_the_pointers() {
+        let t = &RECORD_ORDER;
+        assert!(t.behind.is_sorted_by(|a, b| a.0 < b.0));
+        let older = |of: usize| t.behind.iter().find(|entry| entry.0 == of).map(|entry| entry.1).unwrap_or_default();
+        for &(function, these) in t.behind {
+            assert!(!these.is_empty() && these.is_sorted_by(|a, b| a < b), "{function:#x}");
+            // (Nor behind ray tracing's, which may be taken ahead of its turn, or the one that
+            // waits for the update.)
+            assert!([function, t.ray_tracing.function, t.wait.function].iter().all(|f| !these.contains(f)), "{function:#x}");
+        }
+        assert!(!older(0x4A_DB60).contains(&t.second.function) && !older(t.second.function).contains(&0x4A_DB60));
     }
 
     #[test]

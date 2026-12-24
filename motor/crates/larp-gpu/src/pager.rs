@@ -1059,6 +1059,10 @@ fn page_charge() -> bool {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    // The pieces and structures there end below: lists that are only written
+    // down find them first (`LARP_THIN_TASKS`), and before the locks, which
+    // the making of a list may take.
+    crate::list::thin::released();
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =

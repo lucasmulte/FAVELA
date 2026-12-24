@@ -208,6 +208,7 @@ pub enum Release {
 /// the title's function runs, so before the range can be handed out again.
 pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     let _zone = larp_tracy::zone_fine!("streamed: released");
+    crate::list::thin::released();
     // Textures the title placed there leave `crate::texevents`.
     crate::texevents::released(windows.bound(title), size.max(1));
     note_windows(windows);

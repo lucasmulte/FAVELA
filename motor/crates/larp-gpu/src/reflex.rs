@@ -254,7 +254,7 @@ fn frame_limit_us_of(value: Option<&str>) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUTO, Asked, AtomicU64, LANDS_WITHIN, Lives, Pacer, Place, Relaxed, Sleeper, first_end, frame_limit_us_of, limit_in_force, limit_us, sleep_most_of};
+    use super::{AUTO, Asked, AtomicU64, LANDS_WITHIN, Lives, Pacer, Place, Relaxed, Sleeper, first_end, frame_limit_left, frame_limit_us_of, limit_in_force, limit_uncut, limit_us, sleep_most_of};
     use crate::reflexpace::{Said, Seen};
     use std::time::{Duration, Instant};
 
@@ -286,6 +286,41 @@ mod tests {
             assert_eq!(limit_in_force(limit, 0), limit);
             assert_eq!(limit_in_force(limit, 33_333), 0);
         }
+    }
+
+    /// Not with `LARP_REFLEX_LIMIT_CUT`, which stands the frame limit itself,
+    /// but with frame generation the driver paces the presents by it.
+    #[test]
+    fn a_frame_limit_takes_the_sleeps_limits_unless_it_is_kept_here() {
+        assert_eq!(limit_uncut(33_333, false, false), 33_333);
+        assert_eq!(limit_uncut(33_333, false, true), 33_333);
+        assert_eq!(limit_uncut(33_333, true, false), 0);
+        assert_eq!(limit_uncut(33_333, true, true), 33_333);
+        assert_eq!(limit_in_force(15, limit_uncut(33_333, true, false)), 15);
+        assert_eq!(limit_in_force(15, limit_uncut(33_333, true, true)), 0);
+    }
+
+    /// Frames shorter than the limit stand it whole and begin on its steps,
+    /// their wake-ups' lateness not added up; one that is late begins at once
+    /// and the next stands the limit from there.
+    #[test]
+    fn a_frame_limit_is_kept_behind_a_sleep_that_was_cut() {
+        let limit = Duration::from_micros(16_667);
+        let start = Instant::now();
+        assert_eq!(frame_limit_left(None, limit, start), (Duration::ZERO, start));
+        let mut began = Some(start);
+        for n in 1..=120_u32 {
+            // 9 ms of work and a sleep that woke 0.4 ms late.
+            let came = start + limit * (n - 1) + Duration::from_micros(9_400);
+            let (left, begins) = frame_limit_left(began, limit, came);
+            assert_eq!((left, begins), (Duration::from_micros(7_267), start + limit * n), "{n}");
+            began = Some(begins);
+        }
+        let on_time = start + limit * 121 + Duration::from_micros(700);
+        assert_eq!(frame_limit_left(began, limit, on_time), (Duration::ZERO, start + limit * 121));
+        let late = start + limit * 121 + Duration::from_millis(12);
+        assert_eq!(frame_limit_left(began, limit, late), (Duration::ZERO, late));
+        assert_eq!(frame_limit_left(Some(late), limit, late + Duration::from_millis(5)), (Duration::from_micros(11_667), late + limit));
     }
 
     #[test]
@@ -661,7 +696,7 @@ pub fn set_sleep_limit(ms: f64) {
     };
     let over = if sleep_most().is_some() {
         " (LARP_REFLEX_SLEEP_MOST_US is set and counts instead)"
-    } else if frame_limit() != 0 {
+    } else if frame_limit_uncut() != 0 {
         " (LARP_REFLEX_LIMIT_US is set: the driver keeps that frame limit with this sleep, so it is not cut)"
     } else {
         ""
@@ -682,15 +717,155 @@ fn limit_in_force(limit: u8, frame_limit_us: u32) -> u8 {
     if frame_limit_us == 0 { limit } else { 0 }
 }
 
+/// FAVELA (23/12): whether the sleep keeps its limits with a frame limit too
+/// (`LARP_REFLEX_LIMIT_CUT=1`, read once). The settings' limit gave way to a
+/// frame limit because the driver keeps that one with the same sleep: a
+/// scene longer than the frame limit then stood in the whole of it, the 7 to
+/// 10 ms a frame that the limit of 15 ms was made for. With this the sleep is
+/// cut as without a frame limit, and what is left of that one since the tick
+/// before is stood here ([`keep_frame_limit`]).
+fn limit_cut() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_REFLEX_LIMIT_CUT");
+        if on && frame_limit() != 0 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_REFLEX_LIMIT_CUT=1: with the frame limit of {} us the driver's sleep before a game tick keeps its own limit, and the update thread stands what is left of the frame limit itself",
+                frame_limit()
+            );
+        }
+        on
+    })
+}
+
+/// The frame limit the sleep's limits give way to: none with [`limit_cut`],
+/// but with frame generation, whose presents the driver paces by it.
+fn frame_limit_uncut() -> u32 {
+    match frame_limit() {
+        0 => 0,
+        limit => limit_uncut(limit, limit_cut(), crate::dlssfg::asked_any()),
+    }
+}
+
+/// [`frame_limit_uncut`] of the frame limit `limit`, with [`limit_cut`] or
+/// not and with frame generation asked for or not.
+fn limit_uncut(limit: u32, cut: bool, generation: bool) -> u32 {
+    if cut && !generation { 0 } else { limit }
+}
+
+/// What a tick at `now` still stands of the frame limit since the one before
+/// began, and when it counts as begun: on the limit's own steps while it
+/// keeps them (a sleep wakes a little late, and that is not to add up), else
+/// now.
+fn frame_limit_left(began: Option<Instant>, limit: Duration, now: Instant) -> (Duration, Instant) {
+    let due = began.map_or(now, |began| began + limit);
+    let late = now.saturating_duration_since(due);
+    (due.saturating_duration_since(now), if late < Duration::from_millis(2) { due } else { now })
+}
+
+/// Behind a sleep that was cut ([`limit_cut`]): the rest of the frame limit.
+fn keep_frame_limit() {
+    static BEGAN: Mutex<Option<Instant>> = Mutex::new(None);
+    if frame_limit() == 0 || frame_limit_uncut() != 0 {
+        return;
+    }
+    let mut began = BEGAN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (left, begins) = frame_limit_left(*began, Duration::from_micros(u64::from(frame_limit())), Instant::now());
+    *began = Some(begins);
+    drop(began);
+    // (std's sleep is on a high resolution timer)
+    std::thread::sleep(left);
+}
+
 /// Whether the automatic limit is at work: it needs the card's clock.
 pub(crate) fn sleep_limit_auto() -> bool {
-    limit_in_force(LIMIT.load(Relaxed), frame_limit()) == AUTO && ACTIVE.load(Relaxed) && sleep_most().is_none()
+    limit_in_force(LIMIT.load(Relaxed), frame_limit_uncut()) == AUTO && ACTIVE.load(Relaxed) && sleep_most().is_none()
 }
 
 /// The longest the next sleep may be, in microseconds: the variable's, else
 /// the settings'.
 fn most_now() -> Option<u64> {
-    sleep_most().or_else(|| limit_us(limit_in_force(LIMIT.load(Relaxed), frame_limit()), CHOSEN.load(Relaxed)))
+    sleep_most().or_else(|| limit_us(limit_in_force(LIMIT.load(Relaxed), frame_limit_uncut()), CHOSEN.load(Relaxed)))
+}
+
+/// FAVELA (23/12): the microseconds of a tick kept for its update
+/// (`LARP_REFLEX_SLEEP_ROOM_US`, read once; unset or 0: none kept), which
+/// the sleep never takes: [`crate::reflexroom`].
+fn sleep_room() -> Option<u64> {
+    static ROOM: OnceLock<Option<u64>> = OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let room = sleep_most_of(std::env::var("LARP_REFLEX_SLEEP_ROOM_US").ok().as_deref()).filter(|&room| room != 0);
+        if let Some(room) = room {
+            tracing::info!(
+                target: "larp_gpu::host",
+                "LARP_REFLEX_SLEEP_ROOM_US={room}: where the card stands empty, the driver's sleep before a game tick ends at the latest {room} us before the time a tick takes to its flip, so that the frame is not held by the sleep and the update"
+            );
+        }
+        room
+    })
+}
+
+/// Whether that limit is at work: it needs the card's clock. (Without Reflex
+/// no tick sleeps, and nobody would read it.)
+pub(crate) fn sleep_room_asked() -> bool {
+    sleep_room().is_some() && ACTIVE.load(Relaxed)
+}
+
+/// The ticks' times for that limit, and its line's counts.
+static ROOM: Mutex<crate::reflexroom::Roomed> = Mutex::new(crate::reflexroom::Roomed::new());
+
+fn roomed() -> std::sync::MutexGuard<'static, crate::reflexroom::Roomed> {
+    ROOM.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The longest the sleep of the tick that comes at `came` may be. The room
+/// gives way to a frame limit, which the driver keeps with the same sleep,
+/// and to our own pace.
+fn most_at(came: Instant) -> Option<u64> {
+    let set = most_now();
+    let Some(room) = sleep_room().filter(|_| frame_limit_uncut() == 0 && !pacing()) else { return set };
+    let (most, said) = roomed().tick(came, crate::host::card_idle_us(), room, set);
+    room_said(said);
+    most
+}
+
+/// The room's gate opened or closed.
+fn room_said(said: Option<crate::reflexroom::Said>) {
+    use crate::reflexroom::Said;
+    let ms = |us: u64| us as f64 / 1e3;
+    match said {
+        None => {}
+        Some(Said::Kept { frame, idle }) => tracing::info!(
+            target: "larp_gpu::host",
+            "LARP_REFLEX_SLEEP_ROOM_US: the card stands empty {:.1} ms of a frame of {:.1} ms: the update's room is kept from here",
+            ms(idle),
+            ms(frame)
+        ),
+        Some(Said::LetGo { before, with }) => tracing::info!(
+            target: "larp_gpu::host",
+            "LARP_REFLEX_SLEEP_ROOM_US: a frame of {:.1} ms without the update's room and of {:.1} with it: the room is let go",
+            ms(before),
+            ms(with)
+        ),
+        Some(Said::Again { with }) => tracing::info!(
+            target: "larp_gpu::host",
+            "LARP_REFLEX_SLEEP_ROOM_US: a frame of {:.1} ms with the update's room: let go to measure it without the room again",
+            ms(with)
+        ),
+    }
+}
+
+/// The room's line, with Reflex's own.
+fn room_line() {
+    let Some(room) = sleep_room() else { return };
+    let crate::reflexroom::Line { ticks, kept, ours, most } = roomed().line();
+    tracing::info!(
+        target: "larp_gpu::host",
+        "LARP_REFLEX_SLEEP_ROOM_US since the last line: kept in {kept} of {ticks} ticks, the shortest limit in {ours}, {:.1} ms on average ({:.1} ms kept for the update)",
+        most as f64 / 1e3 / ours.max(1) as f64,
+        room as f64 / 1e3
+    );
 }
 
 fn limit_us(limit: u8, chosen: u64) -> Option<u64> {
@@ -751,7 +926,7 @@ pub fn sleep_limit_status() -> String {
     if limit != 0 && !ACTIVE.load(Relaxed) {
         return larp_core::i18n::text("status.reflex_sleep_needs").to_owned();
     }
-    if limit != 0 && frame_limit() != 0 {
+    if limit != 0 && frame_limit_uncut() != 0 {
         return larp_core::i18n::format("status.reflex_sleep_env", &[&"LARP_REFLEX_LIMIT_US"]);
     }
     if limit != AUTO {
@@ -883,6 +1058,7 @@ fn live(frame: u64, place: Place) {
 
 /// The card has finished the picture of frame `frame` (0: none).
 pub(crate) fn landed(frame: u64) {
+    crate::framechain::landed(frame);
     if frame != 0 && pacing() {
         lives().land(frame, Instant::now());
     }
@@ -1280,7 +1456,7 @@ pub fn tick_begin() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let cuts = CUT.load(Relaxed);
-        let refused = match (pace_tick(before), most_now()) {
+        let refused = match (pace_tick(before), most_at(before)) {
             (Some(ours), _) => {
                 // (std's sleep is on a high resolution timer)
                 std::thread::sleep(Duration::from_micros(ours).saturating_sub(before.elapsed()));
@@ -1292,6 +1468,7 @@ pub fn tick_begin() {
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
+        keep_frame_limit();
         let slept = before.elapsed().as_micros() as u64;
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
@@ -1328,6 +1505,9 @@ pub fn frame_built() {
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame {
         crate::framechain::pass(frame, crate::framechain::At::Built);
         pace_flip();
+        if sleep_room().is_some() {
+            roomed().flip(Instant::now());
+        }
         if BUILT.swap(frame, Relaxed) != 0 {
             NOT_BEGUN.fetch_add(1, Relaxed);
         }
@@ -1521,4 +1701,5 @@ pub(crate) fn line() {
         tracing::debug!("{text}");
     }
     pace_line();
+    room_line();
 }

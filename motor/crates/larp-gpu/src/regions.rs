@@ -268,11 +268,24 @@ fn gap_use() -> GapUse {
     })
 }
 
-/// Whether `LARP_TAKEN_GAP` is on: the structure builds' reads are then
-/// counted by thread too (`crate::safecopy::build_read`).
+/// [`gap_use`] for a question asked now: a route may alternate it
+/// (`crate::alternate`; a gap kept while it was on is of a count of the map
+/// that goes on counting while it is off).
+#[inline]
+fn gap_use_now() -> GapUse {
+    match (crate::alternate::held(crate::alternate::Switch::TakenGap), gap_use()) {
+        (None, how) | (Some(true), how @ GapUse::Check) => how,
+        (Some(true), _) => GapUse::On,
+        (Some(false), _) => GapUse::Off,
+    }
+}
+
+/// Whether `LARP_TAKEN_GAP` is on, or alternated in this opening: the
+/// structure builds' reads are then counted by thread too
+/// (`crate::safecopy::build_read`).
 #[inline]
 pub(crate) fn taken_gap() -> bool {
-    gap_use() != GapUse::Off
+    gap_use() != GapUse::Off || crate::alternate::listed(crate::alternate::Switch::TakenGap)
 }
 
 /// Addresses `[from, to)` no range of [`OWNED`] had a byte of when it was
@@ -676,7 +689,7 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    match gap_use() {
+    match gap_use_now() {
         GapUse::Off => {}
         how => return touches_taken_by_gap(at, end, how == GapUse::Check),
     }

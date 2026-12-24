@@ -160,7 +160,7 @@ fn optimised(m: &mut Module, passes: u32) {
 /// the same block), a join's values in a block that dominates the edge they
 /// come along; every join has a value for each edge into its block and names
 /// only those edges; every reached block ends.
-fn verify(m: &Module) -> Result<(), String> {
+pub(super) fn verify(m: &Module) -> Result<(), String> {
     if m.blocks.is_empty() {
         return Ok(());
     }
@@ -266,11 +266,16 @@ fn the_verifier_finds_a_use_before_its_definition() {
 #[test]
 fn the_default_mask_is_every_pass_there_was_before_licm_and_barriers() {
     assert_eq!(DEFAULT, 127);
-    assert_eq!(ALL, 1023);
-    assert_eq!(ALL, DEFAULT | LICM | BARRIERS | SIBLINGS);
+    assert_eq!(ALL, 17407);
+    assert_eq!(ALL, DEFAULT | LICM | BARRIERS | SIBLINGS | CLASS);
+    assert_eq!(MODULE | FIRST, 1023);
+    assert_eq!(DEFAULT & CLASS, 0);
+    // (`optimise` does not run it)
+    assert_eq!(MODULE & CLASS, 0);
     assert_eq!(MODULE & DEFAULT, DEAD | FOLD | REUSE | FACTS | LOADS | FIXED);
     assert_eq!(DEFAULT & (LICM | BARRIERS | SIBLINGS), 0);
-    use crate::emit::parse_shader_opt;
+    assert_eq!(ALL & (EARLY | EARLY_UNIFORM | EARLY_LANES), 0);
+    use crate::emit::{parse_shader_opt, shader_opt_left_out};
     assert_eq!(parse_shader_opt(None), DEFAULT);
     assert_eq!(parse_shader_opt(Some("nonsense")), DEFAULT);
     assert_eq!(parse_shader_opt(Some("0")), 0);
@@ -278,8 +283,16 @@ fn the_default_mask_is_every_pass_there_was_before_licm_and_barriers() {
     assert_eq!(parse_shader_opt(Some("511")), DEFAULT | LICM | BARRIERS);
     assert_eq!(parse_shader_opt(Some("0x1ff")), DEFAULT | LICM | BARRIERS);
     assert_eq!(parse_shader_opt(Some("639")), DEFAULT | SIBLINGS);
-    assert_eq!(parse_shader_opt(Some("0x3ff")), ALL);
-    assert_eq!(parse_shader_opt(Some("4095")), ALL);
+    assert_eq!(parse_shader_opt(Some("0x3ff")), DEFAULT | LICM | BARRIERS | SIBLINGS);
+    // (1024 to 4096 cannot be asked for here: `LARP_EARLY_READS` has them, by program)
+    assert_eq!(parse_shader_opt(Some("8191")), MODULE | FIRST);
+    assert_eq!(parse_shader_opt(Some("17023")), DEFAULT | SIBLINGS | CLASS);
+    assert_eq!(parse_shader_opt(Some("0x1ffff")), ALL);
+    assert_eq!(parse_shader_opt(Some("0xffffffff")), ALL);
+    // (what is none of its passes is left out, and the log says which)
+    assert_eq!([None, Some("nonsense"), Some("0"), Some("1023"), Some("17023")].map(shader_opt_left_out), [0; 5]);
+    assert_eq!(parse_shader_opt(Some("90751")), DEFAULT | SIBLINGS | CLASS);
+    assert_eq!([Some("90751"), Some("0x1c00")].map(shader_opt_left_out), [8192 | 65536, 1024 | 2048 | 4096]);
     assert_eq!(crate::emit::with_shader_opt(255, crate::emit::shader_opt), DEFAULT | LICM);
 }
 
@@ -908,6 +921,31 @@ fn the_default_passes_do_not_run_licm_or_barriers() {
     assert!(!holds(&k.m, guarded, q));
 }
 
+/// An instruction that left its block keeps the numbers of the function and of the table it named,
+/// and a later clean-up may find them past the end of the ones that are left.
+#[test]
+fn a_second_clean_up_passes_by_the_numbers_dead_instructions_kept() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let arr = k.m.array(2, i32t);
+    let k0 = k.m.i32(0);
+    let reads = ["one", "two", "three"].map(|name| {
+        let init = k.m.aggregate(arr, &[k0, k0]);
+        let table = k.m.constant_global(name, init);
+        let p = k.m.element(k.b, table, k0);
+        k.m.load(k.b, p)
+    });
+    let late = func(&mut k.m, "dx.op.unary.i32", i32t, vec![i32t, i32t], Some(Attr::ReadNone));
+    k.m.call(k.b, late, vec![k0, k0]);
+    let store = inst_id(k.m.call(k.b, k.writes, vec![k0, reads[0]]));
+    k.m.terminate(k.b, Term::Ret);
+    optimised(&mut k.m, DEAD);
+    assert_eq!((k.m.globals.len(), k.m.funcs.len()), (1, 2), "a table, the store's function and main");
+    k.m.blocks[k.b].body.retain(|&i| i != store);
+    optimised(&mut k.m, DEAD);
+    assert_eq!((k.m.globals.len(), k.m.funcs.len()), (0, 1), "main alone");
+}
+
 // ---- BARRIERS ----
 
 fn barrier_modes(m: &Module, b: usize) -> Vec<u64> {
@@ -1012,8 +1050,19 @@ fn barriers_stay_across_lanes_reads_atomics_and_unknown_modes() {
 /// -1), shifts by its width or more, or reads a constant table outside it:
 /// a panic.
 fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+    run_from(m, inputs, [0; 16], &mut Vec::new())
+}
+
+/// [`run`] with `memory` in the buffers and in the textures at the start. Each read through a view
+/// goes to `reads`: its opcode, its view (the index in the heap, or the register) and its place.
+fn run_from(
+    m: &Module,
+    inputs: &[u32],
+    mut memory: [u64; 16],
+    reads: &mut Vec<[u64; 3]>,
+) -> Vec<(String, Vec<u64>)> {
     let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
-    let mut memory = [0u64; 16];
+    let mut texels = memory;
     let mut trace = Vec::new();
     let eval = |vals: &[Option<u64>], v: V| -> u64 {
         match v {
@@ -1205,6 +1254,24 @@ fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                         "dx.op.createHandleFromHeap" => a[1],
                         "dx.op.annotateHandle" => a[1],
                         "dx.op.bufferLoad.i32" => memory[((a[0] ^ a[1]) % 16) as usize],
+                        // Reads through a view: of bytes, of elements, of texels ([`Views`]).
+                        "dx.op.rawBufferLoad.i32" => {
+                            reads.push([a[0], a[1], a[2]]);
+                            memory[((a[1] ^ (a[2] >> 2)) % 16) as usize]
+                        }
+                        "dx.op.bufferLoad.f32" => {
+                            reads.push([a[0], a[1], a[2]]);
+                            memory[((a[1] ^ a[2]) % 16) as usize]
+                        }
+                        "dx.op.textureLoad.i32" => {
+                            reads.push([a[0], a[1], a[3]]);
+                            texels[((a[1] ^ a[3]) % 16) as usize]
+                        }
+                        "dx.op.textureStore.i32" => {
+                            texels[(a[0] % 16) as usize] = a[1];
+                            trace.push((name.to_owned(), a));
+                            0
+                        }
                         "dx.op.waveReadLaneFirst.i32" => a[1],
                         // A live lane (`helper_exit`'s fuzz test).
                         "dx.op.isHelperLane.i1" => 0,
@@ -1273,6 +1340,70 @@ struct Gen {
     /// The operands of the block's last read (to read the place again,
     /// and to store to it).
     last: Option<(V, V)>,
+    /// What the reads through views are made with (when the program makes them).
+    views: Option<Views>,
+}
+
+/// The calls of reads through read-only views, each giving one dword as an `i32` and not in a
+/// struct, and of stores to a texture; and a root view made in the entry.
+#[derive(Clone, Copy)]
+struct Views {
+    /// `dx.op.rawBufferLoad.i32(139, view, byte, undef, mask, align)`.
+    raw: V,
+    /// `dx.op.bufferLoad.f32(68, view, element, 0)`.
+    typed: V,
+    /// `dx.op.textureLoad.i32(66, view, level, x)`.
+    texel: V,
+    /// `dx.op.textureStore.i32(x, value)`.
+    texture_store: V,
+    heap: V,
+    annotate: V,
+    props: V,
+    root: V,
+}
+
+/// The register of [`Views::root`], past every index the generator gives a view of the heap.
+const ROOT_VIEW: u32 = 40;
+
+fn view_calls(m: &mut Module, b: usize, h: &Handles) -> Views {
+    let (i32t, i8t, void) = (m.int(32), m.int(8), m.void());
+    let raw_params = vec![i32t, i32t, i32t, i32t, i8t, i32t];
+    Views {
+        raw: func(m, "dx.op.rawBufferLoad.i32", i32t, raw_params, Some(Attr::ReadOnly)),
+        typed: func(m, "dx.op.bufferLoad.f32", i32t, vec![i32t; 4], Some(Attr::ReadOnly)),
+        texel: func(m, "dx.op.textureLoad.i32", i32t, vec![i32t; 4], Some(Attr::ReadOnly)),
+        texture_store: func(m, "dx.op.textureStore.i32", void, vec![i32t, i32t], Some(Attr::NoUnwind)),
+        heap: h.heap,
+        annotate: h.annotate,
+        props: h.props,
+        root: root_view(m, b, h, ROOT_VIEW),
+    }
+}
+
+/// The root view of register `slot` of [`ROOT_CBV_SPACE`], made in `b`.
+fn root_view(m: &mut Module, b: usize, h: &Handles, slot: u32) -> V {
+    let (i32t, i8t) = (m.int(32), m.int(8));
+    let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+    let (at, space, srv) = (m.i32(slot), m.i32(ROOT_CBV_SPACE), m.i8(0));
+    let bind = m.aggregate(bind_ty, &[at, at, space, srv]);
+    let (k216, k217, no) = (m.i32(216), m.i32(217), m.bool(false));
+    let made = m.call(b, h.binding, vec![k217, bind, at, no]);
+    m.call(b, h.annotate, vec![k216, made, h.props])
+}
+
+/// The view of the heap at `index`, made in `b`; `own`: marked as one that may differ between
+/// lanes.
+fn heap_view(m: &mut Module, b: usize, v: &Views, index: V, own: bool) -> V {
+    let (k216, k218, no, own) = (m.i32(216), m.i32(218), m.bool(false), m.bool(own));
+    let made = m.call(b, v.heap, vec![k218, index, no, own]);
+    m.call(b, v.annotate, vec![k216, made, v.props])
+}
+
+/// The dword of `view` at byte `at`.
+fn raw_read(m: &mut Module, b: usize, v: &Views, view: V, at: V) -> V {
+    let i32t = m.int(32);
+    let (op, unused, mask, align) = (m.i32(139), m.undef(i32t), m.i8(1), m.i32(4));
+    m.call(b, v.raw, vec![op, view, at, unused, mask, align])
 }
 
 impl Gen {
@@ -1327,6 +1458,9 @@ impl Gen {
     }
 
     fn statement(&mut self) {
+        if self.views.is_some() && self.next(3) == 0 {
+            return self.view_read();
+        }
         let c = self.cur;
         let d = self.next(self.regs.len() as u64) as usize;
         let i32t = self.k.m.int(32);
@@ -1483,6 +1617,80 @@ impl Gen {
         self.regs[d] = r;
     }
 
+    /// A read through a view or, now and then, a store to a texture. The view: one of four of the
+    /// heap, at a place the code names or a register does (marked then), or the root view. The
+    /// place: named, or of a constant row or a register, under the lowering's bound; now and then
+    /// one that may be off the dwords, or past the bound.
+    fn view_read(&mut self) {
+        let v = self.views.expect("views");
+        let c = self.cur;
+        let d = self.next(self.regs.len() as u64) as usize;
+        let (zero, two) = (self.k.m.i32(0), self.k.m.i32(2));
+        let kind = self.next(8);
+        if kind == 0 {
+            let (x, y) = (self.value(), self.value());
+            self.k.m.call(c, v.texture_store, vec![x, y]);
+            return;
+        }
+        let view = if self.next(6) == 0 {
+            v.root
+        } else {
+            let own = self.next(4) == 0;
+            let index = if own {
+                let (x, three) = (self.reg(), self.k.m.i32(3));
+                self.k.m.bin(c, Bin::And, x, three)
+            } else {
+                let n = self.next(4) as u32;
+                self.k.m.i32(n)
+            };
+            heap_view(&mut self.k.m, c, &v, index, own)
+        };
+        let most: u32 = if kind == 1 { 0x07ff_ffff } else { 0x7fff_ffc0 };
+        let (umin, most) = (self.k.m.i32(40), self.k.m.i32(most));
+        let place = match self.next(8) {
+            0 | 1 => {
+                let at = 4 * self.next(16) as u32;
+                self.k.m.i32(at)
+            }
+            2 | 3 => {
+                let row = self.user_row();
+                let at = self.k.m.bin(c, Bin::Shl, row, two);
+                self.k.m.call(c, self.k.pure, vec![umin, at, most])
+            }
+            4 | 5 => {
+                let x = self.reg();
+                let at = self.k.m.bin(c, Bin::Shl, x, two);
+                self.k.m.call(c, self.k.pure, vec![umin, at, most])
+            }
+            6 => {
+                let row = self.user_row();
+                self.k.m.call(c, self.k.pure, vec![umin, row, most])
+            }
+            _ => {
+                let row = self.user_row();
+                self.k.m.bin(c, Bin::Shl, row, two)
+            }
+        };
+        self.regs[d] = match kind {
+            1 => {
+                let op = self.k.m.i32(68);
+                self.k.m.call(c, v.typed, vec![op, view, place, zero])
+            }
+            2 => {
+                let op = self.k.m.i32(66);
+                self.k.m.call(c, v.texel, vec![op, view, zero, place])
+            }
+            _ => raw_read(&mut self.k.m, c, &v, view, place),
+        };
+    }
+
+    /// One of the first rows of the user data.
+    fn user_row(&mut self) -> V {
+        let row = self.next(4) as u32;
+        let (op, row) = (self.k.m.i32(59), self.k.m.i32(row));
+        self.k.m.call(self.cur, self.cb, vec![op, self.handles[0], row])
+    }
+
     /// `if (y != 0 [&& y != -1]) r = x / y`: a division by a register, behind
     /// the test that it cannot trap.
     fn guarded_div(&mut self, d: usize) {
@@ -1628,6 +1836,12 @@ impl Gen {
 }
 
 fn random_program(seed: u64, tables: bool) -> Module {
+    random_program_of(seed, tables, false)
+}
+
+/// [`random_program`]; with `views`, one that also reads through views and stores to a texture,
+/// and for every other seed stores to nothing else.
+fn random_program_of(seed: u64, tables: bool, views: bool) -> Module {
     let mut k = kit();
     let (i32t, void) = (k.m.int(32), k.m.void());
     let input = func(&mut k.m, "dx.op.loadInput.i32", i32t, vec![i32t, i32t], Some(Attr::ReadNone));
@@ -1640,6 +1854,12 @@ fn random_program(seed: u64, tables: bool) -> Module {
     let discard = func(&mut k.m, "dx.op.discard", void, vec![i32t, i1t], Some(Attr::NoUnwind));
     let b = k.b;
     let h = handles(&mut k.m, b);
+    let views = views.then(|| view_calls(&mut k.m, b, &h));
+    if let Some(v) = views
+        && seed % 2 == 0
+    {
+        k.writes = v.texture_store;
+    }
     let table = tables.then(|| {
         let arr = k.m.array(8, i32t);
         let elems: Vec<V> = (0..8u32).map(|n| k.m.i32(n.wrapping_mul(0x9E37_79B9) ^ seed as u32)).collect();
@@ -1663,6 +1883,7 @@ fn random_program(seed: u64, tables: bool) -> Module {
         handles: [h.user, h.heap_cbv, h.root, h.user],
         table,
         last: None,
+        views,
     };
     for r in 0..5 {
         let (x, y) = (g.k.m.i32(r), g.k.m.i32(r * 3));
@@ -1925,6 +2146,510 @@ fn helper_exit_leaves_what_random_programs_store() {
         }
     }
     assert!(done > 300, "{done} programs changed: the generator makes first-lane reads");
+}
+
+// ---- FAVELA (22/12, s28-demora): reads taken up out of the branches that hold them back ----
+// (`Module::early_reads`, `LARP_EARLY_READS`.)
+
+/// How far [`EARLY`] goes, as `LARP_EARLY_READS_HOW` 1, 2 and 3 have it.
+const EARLY_HOW: [u32; 3] = [EARLY, EARLY | EARLY_UNIFORM, EARLY | EARLY_UNIFORM | EARLY_LANES];
+
+/// Random programs that read through views: the same effects as the program as made, for every
+/// input, whatever went up. And a read the program as made does not make is a harmless one: only
+/// where asked for, of a buffer, through a view of the heap that the same run reads in another
+/// place, at a whole dword and under the lowering's bound.
+#[test]
+fn early_reads_leave_what_random_programs_store() {
+    let before = thread_early_done();
+    for seed in 1..=300u64 {
+        let plain = random_program_of(seed, false, true);
+        if let Err(e) = verify(&plain) {
+            panic!("seed {seed}: the generator made {e}");
+        }
+        let memory: [u64; 16] = std::array::from_fn(|n| mesh_mix(seed, 139, n as u64));
+        let inputs = fuzz_inputs(seed);
+        for alone in [0, FOLD | FACTS, DEFAULT, ALL] {
+            // (the other passes may move a read too: `hoist_loops`)
+            let mut other = random_program_of(seed, false, true);
+            with_cbuf(1, || other.optimise(alone));
+            let runs: Vec<_> = inputs
+                .iter()
+                .map(|i| {
+                    let mut reads = Vec::new();
+                    let trace = without_covered_barriers(run_from(&plain, i, memory, &mut reads));
+                    let same = without_covered_barriers(run_from(&other, i, memory, &mut reads));
+                    assert_eq!(same, trace, "seed {seed}, passes {alone}, {i:?}");
+                    (trace, reads)
+                })
+                .collect();
+            for how in EARLY_HOW {
+                let passes = alone | how;
+                let mut m = random_program_of(seed, false, true);
+                with_cbuf(1, || m.optimise(passes));
+                if let Err(e) = verify(&m) {
+                    panic!("seed {seed}, passes {passes}: {e}");
+                }
+                for (i, (want, known)) in inputs.iter().zip(&runs) {
+                    let mut reads = Vec::new();
+                    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        without_covered_barriers(run_from(&m, i, memory, &mut reads))
+                    }))
+                    .unwrap_or_else(|_| panic!("seed {seed}, passes {passes}: the program panicked on {i:?}"));
+                    assert_eq!(&got, want, "seed {seed}, passes {passes}, {i:?}");
+                    for read in reads.iter().filter(|r| !known.contains(r)) {
+                        let [op, view, at] = *read;
+                        let what = format!("seed {seed}, passes {passes}, {i:?}: {read:?}");
+                        assert!(passes & EARLY_UNIFORM != 0, "{what}: not a read of the program");
+                        assert!(op != 66 && view != u64::from(ROOT_VIEW), "{what}: not of a buffer in the heap");
+                        assert!(known.iter().any(|r| r[0] != 66 && r[1] == view), "{what}: a view not read");
+                        let inside = if op == 68 { at <= 0x07ff_ffff } else { at <= 0x7fff_ffc0 && at % 4 == 0 };
+                        assert!(inside, "{what}: past the bound, or off the dwords");
+                    }
+                }
+                m.write();
+            }
+        }
+    }
+    let after = thread_early_done();
+    let [programs, anyway, guessed, with]: [u64; 4] = std::array::from_fn(|n| after[n] - before[n]);
+    // The programs are of the kind the pass is for.
+    assert!(anyway > 1000 && guessed > 500 && with > 3000, "{programs} programs: {anyway}, {guessed}, {with}");
+}
+
+/// A compute program made by hand, and what its reads are made with.
+struct EarlyKit {
+    k: Kit,
+    h: Handles,
+    v: Views,
+    input: V,
+    wave: V,
+    barrier: V,
+    /// The view the condition of [`EarlyKit::branch`] is read through (heap index 7).
+    first: V,
+}
+
+impl EarlyKit {
+    fn new() -> Self {
+        let mut k = kit();
+        let b = k.b;
+        let h = handles(&mut k.m, b);
+        let v = view_calls(&mut k.m, b, &h);
+        let (i32t, void) = (k.m.int(32), k.m.void());
+        let input = func(&mut k.m, "dx.op.loadInput.i32", i32t, vec![i32t, i32t], Some(Attr::ReadNone));
+        let wave = func(&mut k.m, "dx.op.waveReadLaneFirst.i32", i32t, vec![i32t, i32t], Some(Attr::NoUnwind));
+        let barrier = func(&mut k.m, "dx.op.barrier", void, vec![i32t, i32t], Some(Attr::NoDuplicate));
+        let seven = k.m.i32(7);
+        let first = heap_view(&mut k.m, b, &v, seven, false);
+        EarlyKit { k, h, v, input, wave, barrier, first }
+    }
+
+    fn i32(&mut self, x: u32) -> V {
+        self.k.m.i32(x)
+    }
+
+    /// A value of each lane's own.
+    fn lane(&mut self, b: usize, n: u32) -> V {
+        let (x, y) = (self.i32(n), self.i32(0));
+        self.k.m.call(b, self.input, vec![x, y])
+    }
+
+    /// Row `n` of the user data: one value for the group.
+    fn row(&mut self, b: usize, n: u32) -> V {
+        let (op, row) = (self.i32(59), self.i32(n));
+        self.k.m.call(b, self.h.cb, vec![op, self.h.user, row])
+    }
+
+    /// `x` under the lowering's bound for a byte offset.
+    fn bounded(&mut self, b: usize, x: V) -> V {
+        let (op, most) = (self.i32(40), self.i32(0x7fff_ffc0));
+        self.k.m.call(b, self.k.pure, vec![op, x, most])
+    }
+
+    fn view(&mut self, b: usize, index: V, own: bool) -> V {
+        heap_view(&mut self.k.m, b, &self.v, index, own)
+    }
+
+    fn read(&mut self, b: usize, view: V, at: V) -> V {
+        raw_read(&mut self.k.m, b, &self.v, view, at)
+    }
+
+    /// The texel `x` of `view`.
+    fn texel(&mut self, b: usize, view: V, x: V) -> V {
+        let (op, level) = (self.i32(66), self.i32(0));
+        self.k.m.call(b, self.v.texel, vec![op, view, level, x])
+    }
+
+    /// Something that takes `x` and changes no buffer.
+    fn show(&mut self, b: usize, x: V) {
+        let zero = self.i32(0);
+        self.k.m.call(b, self.v.texture_store, vec![zero, x]);
+    }
+
+    /// `if (first[0] != 0) { then } join`: the branch waits for a read.
+    fn branch(&mut self) -> (usize, usize) {
+        let (b, zero) = (self.k.b, self.i32(0));
+        let (then, join) = (self.k.m.new_block(), self.k.m.new_block());
+        let x = self.read(b, self.first, zero);
+        let c = self.k.m.cmp(b, pred::NE, x, zero);
+        self.k.m.terminate(b, Term::CondBr(c, then, join));
+        self.k.m.terminate(then, Term::Br(join));
+        self.k.m.terminate(join, Term::Ret);
+        (then, join)
+    }
+}
+
+/// `make` builds a program and gives one of its reads: whether that one goes up to the entry, for
+/// each reach of the pass.
+fn goes_up(make: impl Fn(&mut EarlyKit) -> V) -> [bool; 3] {
+    EARLY_HOW.map(|how| {
+        let mut e = EarlyKit::new();
+        let v = make(&mut e);
+        optimised(&mut e.k.m, how);
+        holds(&e.k.m, e.k.b, v)
+    })
+}
+
+/// [`goes_up`] of a read every lane of the entry makes anyway: the same for each reach.
+fn goes_up_anyway(make: impl Fn(&mut EarlyKit) -> V) -> bool {
+    let went = goes_up(make);
+    assert!(went == [went[0]; 3], "{went:?}");
+    went[0]
+}
+
+/// A read after a branch goes up above it, every lane there making it anyway; one in the branch
+/// only where asked for; and none unless asked.
+#[test]
+fn early_reads_go_up_out_of_a_branch() {
+    fn build() -> (EarlyKit, usize, usize, [V; 3]) {
+        let mut e = EarlyKit::new();
+        let (then, join) = e.branch();
+        let (two, k16, k32, k36) = (e.i32(2), e.i32(16), e.i32(32), e.i32(36));
+        let inside = e.view(then, two, false);
+        let x = e.read(then, inside, k16);
+        e.show(then, x);
+        let after = e.view(join, two, false);
+        let y = e.read(join, after, k32);
+        let z = e.read(join, after, k36);
+        let sum = e.k.m.bin(join, Bin::Add, y, z);
+        e.show(join, sum);
+        (e, then, join, [x, y, z])
+    }
+    for passes in [DEAD | FACTS, DEFAULT, ALL] {
+        let (mut e, then, join, [x, y, z]) = build();
+        optimised(&mut e.k.m, passes);
+        assert!(holds(&e.k.m, then, x) && holds(&e.k.m, join, y) && holds(&e.k.m, join, z), "{passes}");
+    }
+    let counts = EARLY_HOW.map(|how| {
+        let before = thread_early_done();
+        let (mut e, then, _, [x, y, z]) = build();
+        optimised(&mut e.k.m, how);
+        let after = thread_early_done();
+        let entry = &e.k.m.blocks[e.k.b].body;
+        let at = |v: V| entry.iter().position(|&i| i == inst_id(v));
+        // Side by side, in the order they were in: `coalesce_loads` makes one of such reads.
+        assert!(at(y).is_some() && at(z) == at(y).map(|n| n + 1), "{how}: {entry:?}");
+        assert_eq!(holds(&e.k.m, then, x), how == EARLY, "{how}: the read of the branch");
+        let done: [u64; 4] = std::array::from_fn(|n| after[n] - before[n]);
+        done
+    });
+    // Programs, reads made anyway, reads guessed, and what went with them: the two calls of the
+    // handle the reads after the branch share, and those of the branch's own.
+    assert_eq!(counts, [[1, 2, 0, 2], [1, 2, 1, 4], [1, 2, 1, 4]]);
+    // With the usual passes, what came to one block from two is one value there: the handle.
+    let (mut e, ..) = build();
+    optimised(&mut e.k.m, DEFAULT | EARLY | EARLY_UNIFORM);
+    let entry = &e.k.m.blocks[e.k.b].body;
+    let of_heap = |i: u32| matches!(e.k.m.call_of(V::Inst(i)), Some(("dx.op.createHandleFromHeap", _)));
+    assert_eq!(entry.iter().filter(|&&i| of_heap(i)).count(), 2, "the views 7 and 2: {entry:?}");
+}
+
+/// [`goes_up`] of a read that goes nowhere.
+const NEVER: [bool; 3] = [false; 3];
+/// [`goes_up`] of a read that is guessed, at one place for the whole group.
+const GUESSED: [bool; 3] = [false, true, true];
+
+/// Which places of a read that may not be made at all are harmless.
+#[test]
+fn early_reads_guess_no_place_that_could_do_harm() {
+    // A read in the branch, through the view the entry reads, at the place `place` makes there.
+    fn at(place: impl Fn(&mut EarlyKit, usize) -> V) -> [bool; 3] {
+        goes_up(|e| {
+            let (then, _) = e.branch();
+            let at = place(e, then);
+            let x = e.read(then, e.first, at);
+            e.show(then, x);
+            x
+        })
+    }
+    // Byte `4 n`.
+    fn dword(e: &mut EarlyKit, b: usize, n: V) -> V {
+        let two = e.i32(2);
+        e.k.m.bin(b, Bin::Shl, n, two)
+    }
+    assert_eq!(at(|e, _| e.i32(64)), GUESSED, "a place the code names");
+    assert_eq!(at(|e, _| e.i32(66)), NEVER, "off the dwords");
+    assert_eq!(at(|e, _| e.i32(0x7fff_ffd0)), NEVER, "past the bound");
+    let of_a_row = at(|e, b| {
+        let row = e.row(b, 3);
+        let at = dword(e, b, row);
+        e.bounded(b, at)
+    });
+    assert_eq!(of_a_row, GUESSED, "of a constant row");
+    let unbounded = at(|e, b| {
+        let row = e.row(b, 3);
+        dword(e, b, row)
+    });
+    assert_eq!(unbounded, NEVER, "of a constant row, with no bound");
+    let unaligned = at(|e, b| {
+        let row = e.row(b, 3);
+        e.bounded(b, row)
+    });
+    assert_eq!(unaligned, NEVER, "of a constant row, maybe off the dwords");
+    let of_a_lane = at(|e, b| {
+        let entry = e.k.b;
+        let x = e.lane(entry, 3);
+        let at = dword(e, b, x);
+        e.bounded(b, at)
+    });
+    assert_eq!(of_a_lane, [false, false, true], "of each lane's own");
+    // A word of the host's shifts is 0, 4, 8 or 12; one of its strides is anything.
+    for (slot, want) in [(SLOT_SHIFTS, GUESSED), (SLOT_STRIDES, NEVER)] {
+        let of_a_word = at(|e, b| {
+            let (i32t, i8t, entry) = (e.k.m.int(32), e.k.m.int(8), e.k.b);
+            let ret = e.k.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let params = vec![i32t, i32t, i32t, i32t, i8t, i32t];
+            let wide = func(&mut e.k.m, "dx.op.rawBufferLoad.wide", ret, params, Some(Attr::ReadOnly));
+            let table = root_view(&mut e.k.m, entry, &e.h, u32::from(slot));
+            let (op, zero, mask, align, k64) = (e.i32(139), e.i32(0), e.k.m.i8(1), e.i32(4), e.i32(64));
+            let word = e.k.m.call(entry, wide, vec![op, table, zero, zero, mask, align]);
+            let shift = e.k.m.extract(entry, word, 0);
+            let sum = e.k.m.bin(b, Bin::Add, shift, k64);
+            e.bounded(b, sum)
+        });
+        assert_eq!(of_a_word, want, "of a word of t{slot}");
+    }
+}
+
+/// Which views: only one of a buffer in the heap that the same lane reads for certain.
+#[test]
+fn early_reads_guess_through_no_view_the_lane_may_not_read() {
+    fn through(read_after: bool, root: bool) -> [bool; 3] {
+        goes_up(|e| {
+            let (then, join) = e.branch();
+            let (four, k16, k32) = (e.i32(4), e.i32(16), e.i32(32));
+            let view = if root { e.v.root } else { e.view(then, four, false) };
+            let x = e.read(then, view, k16);
+            e.show(then, x);
+            if read_after {
+                let view = if root { e.v.root } else { e.view(join, four, false) };
+                let y = e.read(join, view, k32);
+                e.show(join, y);
+            }
+            x
+        })
+    }
+    assert_eq!(through(false, false), NEVER, "a view of the branch alone");
+    assert_eq!(through(true, false), GUESSED, "a view read after the branch too");
+    assert_eq!(through(true, true), NEVER, "a root view: nothing bounds it");
+    let texel = goes_up(|e| {
+        let (then, _) = e.branch();
+        let three = e.i32(3);
+        let x = e.texel(then, e.first, three);
+        e.show(then, x);
+        x
+    });
+    assert_eq!(texel, NEVER, "a texture's");
+}
+
+/// What may stand between a read and the place it goes up to.
+#[test]
+fn early_reads_pass_no_store_that_may_change_them() {
+    #[derive(Debug, Clone, Copy)]
+    enum Between {
+        Nothing,
+        TextureStore,
+        BufferStore,
+        Barrier,
+    }
+    // Whether a buffer read and a texture read pass `between`, in the branch above them; `stores`:
+    // in a program that stores to a buffer after them.
+    fn pass(between: Between, stores: bool) -> [bool; 2] {
+        [false, true].map(|texture| {
+            goes_up_anyway(|e| {
+                let (then, join) = e.branch();
+                let (zero, k32, k80, k9) = (e.i32(0), e.i32(32), e.i32(80), e.i32(9));
+                match between {
+                    Between::Nothing => {}
+                    Between::TextureStore => e.show(then, zero),
+                    Between::BufferStore => {
+                        e.k.m.call(then, e.k.writes, vec![zero, zero]);
+                    }
+                    Between::Barrier => {
+                        e.k.m.call(then, e.barrier, vec![k80, k9]);
+                    }
+                }
+                let x = if texture { e.texel(join, e.first, k32) } else { e.read(join, e.first, k32) };
+                if stores {
+                    e.k.m.call(join, e.k.writes, vec![zero, x]);
+                } else {
+                    e.show(join, x);
+                }
+                x
+            })
+        })
+    }
+    for stores in [false, true] {
+        assert_eq!(pass(Between::Nothing, stores), [true, true]);
+        // A store to a texture changes no buffer.
+        assert_eq!(pass(Between::TextureStore, stores), [true, false]);
+        assert_eq!(pass(Between::BufferStore, stores), [false, false]);
+        // A barrier may show what another thread stored, where the program stores.
+        assert_eq!(pass(Between::Barrier, stores), [!stores, false]);
+    }
+}
+
+/// Lanes that did not take a view take it now: its index must be marked, or one for the group.
+#[test]
+fn early_reads_leave_an_unmarked_view_of_each_lanes_own() {
+    fn at(own: bool, lanes: bool) -> bool {
+        goes_up_anyway(|e| {
+            let entry = e.k.b;
+            let x = if lanes { e.lane(entry, 2) } else { e.row(entry, 2) };
+            let (three, k8) = (e.i32(3), e.i32(8));
+            let index = e.k.m.bin(entry, Bin::And, x, three);
+            let (_, join) = e.branch();
+            let view = e.view(join, index, own);
+            let x = e.read(join, view, k8);
+            e.show(join, x);
+            x
+        })
+    }
+    assert!(!at(false, true) && at(true, true), "each lane's own");
+    assert!(at(false, false) && at(true, false), "one for the group");
+}
+
+/// What the place of a read that goes up may be made of behind the branch.
+#[test]
+fn early_reads_take_up_no_division_lane_operation_float_or_join() {
+    // A read after the branch, at the place `place` makes there of a value of the lane's own.
+    fn of(place: impl Fn(&mut EarlyKit, usize, V) -> V) -> bool {
+        goes_up_anyway(|e| {
+            let entry = e.k.b;
+            let x = e.lane(entry, 1);
+            let (_, join) = e.branch();
+            let at = place(e, join, x);
+            let x = e.read(join, e.first, at);
+            e.show(join, x);
+            x
+        })
+    }
+    let product = of(|e, b, x| {
+        let k20 = e.i32(20);
+        e.k.m.bin(b, Bin::Mul, x, k20)
+    });
+    let select = of(|e, b, x| {
+        let (four, nine) = (e.i32(4), e.i32(9));
+        let c = e.k.m.cmp(b, pred::SLT, x, nine);
+        e.k.m.select(b, c, x, four)
+    });
+    let row = of(|e, b, _| e.row(b, 1));
+    assert!(product && select && row, "{product} {select} {row}");
+    let division = of(|e, b, x| {
+        let three = e.i32(3);
+        e.k.m.bin(b, Bin::UDiv, x, three)
+    });
+    let lane_operation = of(|e, b, x| {
+        let op = e.i32(118);
+        e.k.m.call(b, e.wave, vec![op, x])
+    });
+    let input = of(|e, b, _| e.lane(b, 4));
+    let float = of(|e, b, x| {
+        let (f32t, i32t) = (e.k.m.float(), e.k.m.int(32));
+        let f = e.k.m.cast(b, Cast::Bitcast, x, f32t);
+        let f = e.k.m.bin(b, Bin::Mul, f, f);
+        e.k.m.cast(b, Cast::Bitcast, f, i32t)
+    });
+    assert!(!division && !lane_operation && !input && !float, "{division} {lane_operation} {input} {float}");
+    let joined = goes_up_anyway(|e| {
+        let (then, join) = e.branch();
+        let (i32t, four, k8, entry) = (e.k.m.int(32), e.i32(4), e.i32(8), e.k.b);
+        let at = e.k.m.phi(join, i32t);
+        e.k.m.set_phi(at, vec![(four, entry), (k8, then)]);
+        let x = e.read(join, e.first, at);
+        e.show(join, x);
+        x
+    });
+    assert!(!joined, "a join says which way the lane came");
+}
+
+/// In a loop: a read that a `continue` leaves out this time round is not one made anyway, though
+/// every way out of the program passes it; one that is the same every time round leaves the
+/// loop; and none goes into a loop it is not in.
+#[test]
+fn early_reads_know_what_a_round_of_a_loop_makes() {
+    // `for (i = 0;; i++) { a = first[4 i]; if (a != 0) continue; x = first[place]; if (x != 0) break; }`,
+    // then `first[4 i]` again: where x, a and that last read are.
+    fn looped(how: u32, by_round: bool) -> [&'static str; 3] {
+        let mut e = EarlyKit::new();
+        let (i32t, entry) = (e.k.m.int(32), e.k.b);
+        let (head, again) = (e.k.m.new_block(), e.k.m.new_block());
+        let (body, exit) = (e.k.m.new_block(), e.k.m.new_block());
+        assert_eq!([entry, head, again, body, exit], [0, 1, 2, 3, 4]);
+        let (zero, one, two, k12, k64) = (e.i32(0), e.i32(1), e.i32(2), e.i32(12), e.i32(64));
+        e.k.m.terminate(entry, Term::Br(head));
+        let i = e.k.m.phi(head, i32t);
+        let at = e.k.m.bin(head, Bin::Shl, i, two);
+        let at = e.bounded(head, at);
+        let a = e.read(head, e.first, at);
+        let c = e.k.m.cmp(head, pred::NE, a, zero);
+        e.k.m.terminate(head, Term::CondBr(c, again, body));
+        let next = e.k.m.bin(again, Bin::Add, i, one);
+        e.k.m.terminate(again, Term::Br(head));
+        let place = if by_round {
+            let further = e.k.m.bin(body, Bin::Add, at, k64);
+            e.bounded(body, further)
+        } else {
+            k12
+        };
+        let x = e.read(body, e.first, place);
+        let c = e.k.m.cmp(body, pred::NE, x, zero);
+        let next_too = e.k.m.bin(body, Bin::Add, i, one);
+        e.k.m.terminate(body, Term::CondBr(c, exit, head));
+        e.k.m.set_phi(i, vec![(zero, entry), (next, again), (next_too, body)]);
+        let last = e.read(exit, e.first, at);
+        e.show(exit, last);
+        e.show(exit, x);
+        e.k.m.terminate(exit, Term::Ret);
+        optimised(&mut e.k.m, how);
+        [x, a, last].map(|v| {
+            let b = (0..e.k.m.blocks.len()).find(|&b| holds(&e.k.m, b, v)).expect("in a block");
+            ["entry", "head", "again", "body", "exit"][b]
+        })
+    }
+    // At a place of the round's, only a guess goes to the head of the loop.
+    let by_round = EARLY_HOW.map(|how| looped(how, true));
+    assert_eq!(by_round, [["body", "head", "exit"], ["body", "head", "exit"], ["head", "head", "exit"]]);
+    // At one place, it leaves the loop: every lane that comes to the loop makes it at least once.
+    let one_place = EARLY_HOW.map(|how| looped(how, false));
+    assert_eq!(one_place, [["entry", "head", "exit"]; 3]);
+}
+
+/// At most 64 dwords read early wait over a block (`early::HELD_MOST`): the first ones.
+#[test]
+fn early_reads_hold_a_bounded_number_of_dwords() {
+    let mut e = EarlyKit::new();
+    let (_, join) = e.branch();
+    let reads: Vec<V> = (0..70u32)
+        .map(|n| {
+            let at = e.i32(256 + 4 * n);
+            let x = e.read(join, e.first, at);
+            e.show(join, x);
+            x
+        })
+        .collect();
+    optimised(&mut e.k.m, EARLY);
+    let up: Vec<bool> = reads.iter().map(|&x| holds(&e.k.m, e.k.b, x)).collect();
+    assert_eq!(up, (0..70).map(|n| n < 64).collect::<Vec<bool>>());
 }
 
 // ---- FAVELA (16/12, fa-vegetacao): the uniform cache of a folded mesh ----

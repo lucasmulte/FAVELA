@@ -407,13 +407,503 @@ fn screen_filter(code: &[u8]) -> Option<&'static ScreenFilter> {
     GI_ULTRA_FILTER.iter().find(|f| f.len == code.len() && f.fnv == fnv)
 }
 
+/// FAVELA: one change to the [`ProbeFilter`] program, by the instruction's offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeEdit {
+    /// The shift by 4 that makes a texel's entry of its column, `(x << 4) + y`, to 5.
+    Entry(usize),
+    /// The place of an array behind the texels ([`PROBE_ARRAYS`]), [`PROBE_ROOM`] further.
+    Behind(usize),
+    /// A write to group memory: gone.
+    Drop(usize),
+    /// `v_cmpx_gt_u32 exec, n, index`, the threads a loop has work for: none (0 for n).
+    Nobody(usize),
+}
+
+/// FAVELA: the program that filters a light probe's radiance
+/// (`by_hash/gi_ultra_prefilter.rs` says why and how).
+pub(crate) struct ProbeFilter {
+    /// As [`Code`]'s key.
+    pub len: usize,
+    pub fnv: u64,
+    /// The group memory the program's header asks for, and what `wide` takes: bytes.
+    pub console_lds: u32,
+    pub lds: u32,
+    pub wide: &'static [ProbeEdit],
+    pub skip: &'static [ProbeEdit],
+}
+
+const GI_ULTRA_PREFILTER: ProbeFilter = include!("by_hash/gi_ultra_prefilter.rs");
+
+/// The places its code names behind 16 x 16 texels of 12 bytes (0x1000 only as the start of
+/// offsets into the array at 0x1100), and how much further they are behind 32 x 32.
+const PROBE_ARRAYS: [u32; 5] = [0xC00, 0xD00, 0xF00, 0x1000, 0x1100];
+const PROBE_ROOM: u32 = 12 * (32 * 32 - 16 * 16);
+
+/// What `LARP_GI_ULTRA_PREFILTER` makes of [`GI_ULTRA_PREFILTER`]'s program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prefilter {
+    /// Nothing: as the title has it.
+    Title,
+    /// Its group memory holds a map of 32 x 32 too.
+    Wide,
+    /// The two smaller maps are not made.
+    Skip,
+}
+
+impl Prefilter {
+    fn of(asked: Option<&str>) -> Prefilter {
+        match asked.map(str::trim) {
+            Some("1" | "on" | "wide") => Prefilter::Wide,
+            Some("skip") => Prefilter::Skip,
+            _ => Prefilter::Title,
+        }
+    }
+}
+
+/// `LARP_GI_ULTRA_PREFILTER` (off unless `wide` or `skip`).
+pub(super) fn gi_ultra_prefilter() -> Prefilter {
+    #[cfg(test)]
+    if let Some(set) = TEST_PREFILTER.get() {
+        return set;
+    }
+    static ASKED: std::sync::OnceLock<Prefilter> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| Prefilter::of(std::env::var("LARP_GI_ULTRA_PREFILTER").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PREFILTER: std::cell::Cell<Option<Prefilter>> = const { std::cell::Cell::new(None) };
+}
+
+impl ProbeEdit {
+    /// The instruction's offset.
+    fn at(self) -> usize {
+        match self {
+            ProbeEdit::Entry(at) | ProbeEdit::Behind(at) | ProbeEdit::Drop(at) | ProbeEdit::Nobody(at) => at,
+        }
+    }
+
+    /// Makes the change in `code`; `None`, with nothing written, where the instruction there
+    /// is not the one the edit is for.
+    fn apply(self, code: &mut [u8]) -> Option<()> {
+        let at = self.at();
+        let word = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?))
+        };
+        let first = word(at)?;
+        // VOP3 v_lshl_add_u32: the sources in the second dword, 9 bits each (255: a literal,
+        // in the third)
+        let shifts_and_adds = first >> 16 == 0xD746;
+        let (place, new): (usize, Vec<u32>) = match self {
+            ProbeEdit::Entry(_) if shifts_and_adds => {
+                let sources = word(at + 4)?;
+                if sources >> 9 & 0x1FF != 128 + 4 {
+                    return None;
+                }
+                (at + 4, vec![sources + (1 << 9)])
+            }
+            ProbeEdit::Behind(_) => {
+                let (place, bits) = if first >> 23 == 0x160 {
+                    // SOPK s_movk_i32: the number in the low half
+                    (at, 0xFFFF)
+                } else if first >> 25 == 0x25 && first & 0x1FF == 255
+                    || first >> 25 == 0x3F && first & 0x1_FFFF == 1 << 9 | 255
+                {
+                    // VOP2 v_add_nc_u32 and VOP1 v_mov_b32 with a literal
+                    (at + 4, u32::MAX)
+                } else if shifts_and_adds && word(at + 4)? >> 18 & 0x1FF == 255 {
+                    (at + 8, u32::MAX)
+                } else {
+                    return None;
+                };
+                let old = word(place)?;
+                if !PROBE_ARRAYS.contains(&(old & bits)) {
+                    return None;
+                }
+                (place, vec![old + PROBE_ROOM])
+            }
+            // DS ds_write_b32 and ds_write2_b32
+            ProbeEdit::Drop(_) if first >> 26 == 0x36 && matches!(first >> 18 & 0xFF, 0x0D | 0x0E) => {
+                word(at + 4)?;
+                (at, vec![S_NOP; 2])
+            }
+            // VOPC, with a scalar register for n
+            ProbeEdit::Nobody(_) if first >> 17 == 0x3E << 8 | 0xD4 && first & 0x1FF < 106 => {
+                (at, vec![first & !0x1FF | 128])
+            }
+            _ => return None,
+        };
+        for (i, w) in new.iter().enumerate() {
+            code[place + 4 * i..place + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        Some(())
+    }
+}
+
+impl ProbeFilter {
+    /// `code` with the edits of `how`, and the group memory that takes; `None` if one does not
+    /// fit, or where nothing is asked.
+    fn made(&self, code: &[u8], how: Prefilter) -> Option<(Vec<u8>, u32)> {
+        let (edits, lds) = match how {
+            Prefilter::Title => return None,
+            Prefilter::Wide => (self.wide, self.lds),
+            Prefilter::Skip => (self.skip, self.console_lds),
+        };
+        let mut out = code.to_vec();
+        edits.iter().try_for_each(|e| e.apply(&mut out))?;
+        Some((out, lds))
+    }
+}
+
+/// What `LARP_GI_ULTRA_PREFILTER` makes of the program whose code as stored is `code`, and the
+/// group memory that takes; `None` where it stays as it is.
+fn prefiltered(code: &[u8]) -> Option<(Vec<u8>, u32)> {
+    let (how, filter) = (gi_ultra_prefilter(), &GI_ULTRA_PREFILTER);
+    if how == Prefilter::Title || code.len() != filter.len || code_key(code) != filter.fnv {
+        return None;
+    }
+    filter.made(code, how)
+}
+
 /// The group memory of a compute program whose code as stored is `code`: what its header asks
-/// for, or what its [`WideCache`] takes.
+/// for, or what its [`WideCache`], its [`Prefilter::Wide`] or its [`Tuned`] code takes.
 pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if let Some(lds) = tuned_by_code(code).and_then(|t| t.lds) {
+        return lds;
+    }
+    if let Some((_, lds)) = prefiltered(code) {
+        return lds.max(cs.lds_bytes());
+    }
     match wide_cache(code) {
         Some(w) if cs.lds_bytes() == w.console_lds && w.widened(code).is_some() => w.lds,
         _ => cs.lds_bytes(),
     }
+}
+
+/// FAVELA: a piece of the code a [`Tuned`] program runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Piece {
+    /// The title's instructions, by their place in its code as stored: the bytes from the first
+    /// number to the second.
+    Title(usize, usize),
+    /// Ours.
+    Own(&'static [u32]),
+}
+
+/// FAVELA: what the host's 32-lane waves are to a [`Tuned`] program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waves {
+    /// What they are without the entry.
+    Same,
+    /// Waves of their own ([`Rule::LocalWaves`]): of a program whose wave-wide values are the
+    /// allocation idiom's, which `lower::wave_local` checks.
+    Slots,
+    /// Waves of their own (`lower::with_halves_alone`) of a program with other wave-wide values, whose
+    /// results do not depend on which lanes share a wave: the entry's comment says why.
+    Halves,
+}
+
+/// FAVELA: a program with a form written for hosts of 32-lane waves (`by_hash/tuned.rs` says what
+/// each does there and why its results are the same).
+pub(crate) struct Tuned {
+    /// The hash the program is known by ([`hash`]), which `LARP_TUNED_PROGRAMS` names.
+    pub hash: u64,
+    /// As [`Code`]'s key.
+    pub len: usize,
+    pub fnv: u64,
+    pub waves: Waves,
+    /// For local waves of a program with arrays in group memory, the dwords those take
+    /// ([`OWN_BARRIERS`]).
+    pub own_lds: Option<u32>,
+    /// The bytes of group memory `code` takes, where the program's header asks for less.
+    pub lds: Option<u32>,
+    /// The code it runs in place of its own, piece after piece; empty: its own.
+    pub code: &'static [Piece],
+}
+
+const TUNED: &[Tuned] = include!("by_hash/tuned.rs");
+
+impl Tuned {
+    /// The code the program runs in place of `code`, its own as stored; `None` where the entry has
+    /// none, or names a place `code` does not have.
+    fn rebuilt(&self, code: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(code.len());
+        for piece in self.code {
+            match *piece {
+                Piece::Title(from, to) => out.extend_from_slice(code.get(from..to)?),
+                Piece::Own(words) => out.extend(words.iter().flat_map(|w| w.to_le_bytes())),
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// The entry of the program with hash `h`, where `LARP_TUNED_PROGRAMS` names it.
+fn tuned(h: u64) -> Option<&'static Tuned> {
+    TUNED.iter().find(|t| t.hash == h && super::tuned_for(h))
+}
+
+/// Whether each host wave runs the program as a wave of its own ([`Waves::Halves`]).
+pub(super) fn halves_alone(c: &Container) -> bool {
+    tuned(hash(c)).is_some_and(|t| t.waves == Waves::Halves)
+}
+
+/// The entry of the program whose code as stored is `code`, where it has other code to run with
+/// `LARP_TUNED_PROGRAMS`, on a host of 32-lane waves (one with the console's waves runs the title's).
+fn tuned_by_code(code: &[u8]) -> Option<&'static Tuned> {
+    let mut named = TUNED
+        .iter()
+        .filter(|t| t.len == code.len() && !t.code.is_empty() && super::tuned_for(t.hash))
+        .peekable();
+    if named.peek().is_none() || !super::host_uses_wave32() {
+        return None;
+    }
+    let fnv = code_key(code);
+    named.find(|t| t.fnv == fnv)
+}
+
+/// FAVELA: one change to a program of the local lights' shadow mask ([`ShadowMask`]), by the
+/// offset of the instruction it changes (`by_hash/local_shadow_mask.rs` says why and how).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaskEdit {
+    /// A byte read taken apart: `v_and_b32 t, 63, x` (the value's six bits) and right behind it
+    /// `v_bfe_u32 c, x, 6, 2` (the class's two). They become `v_bfe_u32 t, x, 2, 6` and
+    /// `v_and_b32 c, 3, x`, which fill the same twelve bytes.
+    Byte(usize),
+    /// `v_mul_legacy_f32 v, t, t`, the square that undoes the root, of the `t` that the
+    /// multiplication by 1/63 just before it made: `v_mov_b32 v, t`.
+    Square(usize),
+    /// `v_sqrt_f32 a, x`, the root of a value to be written (`v_fma_f32 a, 63.0, a, 0.5`
+    /// follows): `v_min_f32 a, 1.0, x`, the value itself and one at most, so that 63 times it
+    /// stays in six bits.
+    Root(usize),
+    /// `v_lshl_or_b32 d, c, 6, a`, the class over the value that multiplication made:
+    /// `v_lshl_or_b32 d, a, 2, c`, the value over the class.
+    Join(usize),
+    /// A value written with no class over it: from the root made in place (`v_sqrt_f32 a, a`, at
+    /// `root`) to the conversion that ends it (`v_cvt_u32_f32 d, a`, at `cvt`, right behind
+    /// `v_fma_f32 a, 63.0, a, 0.5`), a stretch with no way in but its start. The root goes, what
+    /// follows it moves up by its four bytes, and `v_lshlrev_b32 d, 2, d` comes last.
+    Alone { root: usize, cvt: usize },
+}
+
+/// FAVELA: a program that makes bytes of the local lights' shadow mask or takes them apart.
+pub(crate) struct ShadowMask {
+    /// As [`Code`]'s key.
+    pub len: usize,
+    pub fnv: u64,
+    pub edits: &'static [MaskEdit],
+}
+
+const LOCAL_SHADOW_MASK: &[ShadowMask] = include!("by_hash/local_shadow_mask.rs");
+
+/// FAVELA: sums of nine that the title's two filters of the mask leave undivided: the program's
+/// hash and the offset of the `v_add_f32` that takes the ninth
+/// (`by_hash/local_shadow_mask.rs`). With `LARP_LOCAL_SHADOW_MEAN` the sum made there is a
+/// ninth of it (`lower`, [`mean_of_sum`]).
+const LOCAL_SHADOW_SUMS: &[(u64, usize)] = &[(0xb1eb_5db3_61c1_0621, 0x2418), (0xc078_2359_1d4c_66c0, 0x23e0)];
+
+/// What a sum of [`LOCAL_SHADOW_SUMS`] is multiplied by.
+const NINTH: f32 = 1.0 / 9.0;
+
+/// To be raised with any change to what `lower` makes of such a sum: its lines there are in a
+/// marked part, and the two filters have no walk, so their key has them by this number alone.
+const LOCAL_SHADOW_MEAN_VERSION: u64 = 1;
+
+/// The two switches of the local lights' shadow mask as they hold for the translation being
+/// made on this thread: the process's environment, or what a test sets ([`with_mask_switches`]).
+/// Each is in the key of the programs it changes ([`rules_for`]) and of no other, so neither is
+/// among [`crate::SWITCHES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MaskSwitches {
+    /// `LARP_LOCAL_SHADOW_ATLAS=1` (FAVELA, off unless set): [`LOCAL_SHADOW_MASK`].
+    pub atlas: bool,
+    /// `LARP_LOCAL_SHADOW_MEAN=1` (FAVELA, off unless set): [`LOCAL_SHADOW_SUMS`].
+    pub mean: bool,
+}
+
+pub(super) fn mask_switches() -> MaskSwitches {
+    #[cfg(test)]
+    if let Some(set) = TEST_MASK_SWITCHES.get() {
+        return set;
+    }
+    static ON: std::sync::OnceLock<MaskSwitches> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let said = |name: &str| light_atlas_groups_from(std::env::var(name).ok().as_deref());
+        MaskSwitches { atlas: said("LARP_LOCAL_SHADOW_ATLAS"), mean: said("LARP_LOCAL_SHADOW_MEAN") }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MASK_SWITCHES: std::cell::Cell<Option<MaskSwitches>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with these switches of the mask on this thread, whatever the environment says.
+#[cfg(test)]
+pub(crate) fn with_mask_switches<R>(set: MaskSwitches, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&TEST_MASK_SWITCHES, Some(set), f)
+}
+
+impl MaskEdit {
+    /// Makes the change in `code`; `None`, with nothing written, where the instructions there
+    /// are not the ones the edit is for.
+    fn apply(self, code: &mut [u8]) -> Option<()> {
+        // an inline integer constant as a source operand, the inline floats, a VGPR as one
+        let int = |n: u32| 128 + n;
+        const HALF: u32 = 240;
+        const ONE: u32 = 242;
+        const VGPR: u32 = 0x100;
+        // VOP2 (bit 31 clear): the opcode in bits 25..31, the destination in 17..25, the second
+        // source (a VGPR) in 9..17, the first in 0..9
+        const V_MUL_LEGACY_F32: u32 = 0x07;
+        const V_MUL_F32: u32 = 0x08;
+        const V_MIN_F32: u32 = 0x0F;
+        const V_LSHLREV_B32: u32 = 0x1A;
+        const V_AND_B32: u32 = 0x1B;
+        // VOP1: 0x7E in the top byte's seven bits, the destination in 17..25, the opcode in
+        // 9..17, the source in 0..9
+        const VOP1: u32 = 0x7E00_0000;
+        const VOP1_DST: u32 = 0x01FE_0000;
+        const V_MOV_B32: u32 = 0x01;
+        const V_CVT_U32_F32: u32 = 0x07;
+        const V_SQRT_F32: u32 = 0x33;
+        // VOP3: the opcode in bits 16..26 under 0x35, the destination in 0..8, modifiers in
+        // 8..16; the sources in the second dword, 9 bits each, modifiers from bit 27
+        const V_BFE_U32: u32 = 0xD548;
+        const V_FMA_F32: u32 = 0xD54B;
+        const V_LSHL_OR_B32: u32 = 0xD76F;
+        let word = |code: &[u8], at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(code.get(at..at.checked_add(4)?)?.try_into().ok()?))
+        };
+        let put = |code: &mut [u8], at: usize, w: u32| code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        // the root `v_sqrt_f32 a, x` of a VGPR: (a, x)
+        let root_of = |w: u32| {
+            (w & !(VOP1_DST | 0xFF) == VOP1 | V_SQRT_F32 << 9 | VGPR).then_some((w >> 17 & 0xFF, w & 0xFF))
+        };
+        // `v_fma_f32 a, 63.0, a, 0.5`, which makes the six bits of the value in `a`: its dwords,
+        // and whether they stand at `at`
+        let times_63 = |a: u32| [V_FMA_F32 << 16 | a, 0xFF | (VGPR | a) << 9 | HALF << 18, 0x427C_0000];
+        let stands = |code: &[u8], at: usize, words: [u32; 3]| (0..3).all(|i| word(code, at + 4 * i) == Some(words[i]));
+        match self {
+            MaskEdit::Byte(at) => {
+                let (and, first, second) = (word(code, at)?, word(code, at + 4)?, word(code, at + 8)?);
+                let (t, x) = (and >> 17 & 0xFF, and >> 9 & 0xFF);
+                // (the value goes to a register of its own: the class is still to be taken of `x`)
+                if and >> 25 != V_AND_B32 || and & 0x1FF != int(63) || t == x {
+                    return None;
+                }
+                let class_of_x = second == VGPR | x | int(6) << 9 | int(2) << 18;
+                if first >> 16 != V_BFE_U32 || first & 0xFF00 != 0 || !class_of_x {
+                    return None;
+                }
+                let c = first & 0xFF;
+                put(code, at, V_BFE_U32 << 16 | t);
+                put(code, at + 4, VGPR | x | int(2) << 9 | int(6) << 18);
+                put(code, at + 8, V_AND_B32 << 25 | c << 17 | x << 9 | int(3));
+            }
+            MaskEdit::Square(at) => {
+                let w = word(code, at)?;
+                let (first, t) = (w & 0x1FF, w >> 9 & 0xFF);
+                if !matches!(w >> 25, V_MUL_LEGACY_F32 | V_MUL_F32) || first != VGPR | t {
+                    return None;
+                }
+                // `v_mul_legacy_f32 t, 1/63, s` right before it, or with one instruction between
+                let by_63 = |back: usize| {
+                    let Some(from) = at.checked_sub(back) else { return false };
+                    let times = word(code, from).is_some_and(|m| {
+                        m >> 25 == V_MUL_LEGACY_F32 && m & 0x1FF == 0xFF && m >> 17 & 0xFF == t
+                    });
+                    times && word(code, from + 4) == Some(0x3C82_0821)
+                };
+                if !by_63(8) && !by_63(12) {
+                    return None;
+                }
+                put(code, at, VOP1 | w & VOP1_DST | V_MOV_B32 << 9 | first);
+            }
+            MaskEdit::Root(at) => {
+                let w = word(code, at)?;
+                let (a, x) = root_of(w)?;
+                // (the multiplication by 63 of what it makes, within a dozen dwords)
+                if !(1..=12).any(|n| stands(code, at + 4 * n, times_63(a))) {
+                    return None;
+                }
+                put(code, at, V_MIN_F32 << 25 | w & VOP1_DST | x << 9 | ONE);
+            }
+            MaskEdit::Join(at) => {
+                let (first, second) = (word(code, at)?, word(code, at + 4)?);
+                let (class, shift, value) = (second & 0x1FF, second >> 9 & 0x1FF, second >> 18);
+                let registers = class & VGPR != 0 && value & !0xFF == VGPR;
+                if first >> 16 != V_LSHL_OR_B32 || first & 0xFF00 != 0 || shift != int(6) || !registers {
+                    return None;
+                }
+                // (the value is the one a multiplication by 63 made, within sixteen dwords before)
+                let made = |n: usize| at.checked_sub(4 * n).is_some_and(|from| stands(code, from, times_63(value & 0xFF)));
+                if !(3..=16).any(made) {
+                    return None;
+                }
+                put(code, at + 4, value | int(2) << 9 | class << 18);
+            }
+            MaskEdit::Alone { root, cvt } => {
+                let (a, x) = root_of(word(code, root)?)?;
+                // (the three dwords of the multiplication by 63 at least between the two)
+                if a != x || cvt < root + 16 || !stands(code, cvt - 12, times_63(a)) {
+                    return None;
+                }
+                let converts = word(code, cvt)?;
+                if converts & !VOP1_DST != VOP1 | V_CVT_U32_F32 << 9 | VGPR | a {
+                    return None;
+                }
+                let d = converts >> 17 & 0xFF;
+                code.copy_within(root + 4..cvt + 4, root);
+                put(code, cvt, V_LSHLREV_B32 << 25 | d << 17 | d << 9 | int(2));
+            }
+        }
+        Some(())
+    }
+
+    /// The offset of the first instruction the edit changes, and of the first it leaves alone.
+    #[cfg(test)]
+    fn span(self) -> (usize, usize) {
+        match self {
+            MaskEdit::Square(at) | MaskEdit::Root(at) => (at, at + 4),
+            MaskEdit::Join(at) => (at, at + 8),
+            MaskEdit::Byte(at) => (at, at + 12),
+            MaskEdit::Alone { root, cvt } => (root, cvt + 4),
+        }
+    }
+}
+
+impl ShadowMask {
+    /// `code` with every edit made, or `None` if one does not fit.
+    fn recoded(&self, code: &[u8]) -> Option<Vec<u8>> {
+        let mut out = code.to_vec();
+        self.edits.iter().try_for_each(|e| e.apply(&mut out))?;
+        Some(out)
+    }
+}
+
+/// The entry of the program whose code as stored is `code`, with `LARP_LOCAL_SHADOW_ATLAS`.
+fn shadow_mask(code: &[u8]) -> Option<&'static ShadowMask> {
+    if !mask_switches().atlas || !LOCAL_SHADOW_MASK.iter().any(|m| m.len == code.len()) {
+        return None;
+    }
+    let fnv = code_key(code);
+    LOCAL_SHADOW_MASK.iter().find(|m| m.len == code.len() && m.fnv == fnv)
+}
+
+/// The sums of [`LOCAL_SHADOW_SUMS`] in the program with hash `h`, with `LARP_LOCAL_SHADOW_MEAN`:
+/// their offsets.
+fn mean_sums(h: u64) -> impl Iterator<Item = usize> {
+    let on = mask_switches().mean;
+    LOCAL_SHADOW_SUMS.iter().filter(move |e| on && e.0 == h).map(|e| e.1)
+}
+
+/// What the sum the `v_add_f32` at `offset` makes is multiplied by, in the program being emitted
+/// on this thread: a ninth for a sum of [`LOCAL_SHADOW_SUMS`], with `LARP_LOCAL_SHADOW_MEAN`.
+pub(super) fn mean_of_sum(offset: usize) -> Option<f32> {
+    mean_sums(current_hash()).any(|at| at == offset).then_some(NINTH)
 }
 //~ end
 
@@ -446,7 +936,11 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
+//~ ray tracing
+pub(crate) fn replace_code(code: &mut Vec<u8>) {
+//~ was
+//pub(crate) fn replace_code(code: &mut [u8]) {
+//~ end
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
@@ -462,6 +956,16 @@ pub(crate) fn replace_code(code: &mut [u8]) {
         }
     }
     if let Some(new) = screen_filter(code).and_then(|f| f.at_both_sizes(code, gi_ultra_tiles().corner)) {
+        code.copy_from_slice(&new);
+    }
+    if let Some(new) = tuned_by_code(code).and_then(|t| t.rebuilt(code)) {
+        *code = new;
+    }
+    if let Some((new, _)) = prefiltered(code) {
+        code.copy_from_slice(&new);
+    }
+    // (a program whose edits do not all fit stays as it is, and its key says so)
+    if let Some(new) = shadow_mask(code).and_then(|m| m.recoded(code)) {
         code.copy_from_slice(&new);
     }
 //~ end
@@ -875,7 +1379,11 @@ fn lowering_of(h: u64) -> Lowering {
         batch: BATCHED_LANE_READS.contains(&h),
         counted: COUNTED_VIEWS.contains(&h),
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
-        own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
+//~ ray tracing
+        own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1).or_else(|| tuned(h)?.own_lds),
+//~ was
+//        own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
+//~ end
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
@@ -996,6 +1504,9 @@ fn rule_of(h: u64) -> Option<Rule> {
     let set = shadow_switches();
     if set.wavewide && SHADOW_PAIRS.contains(&h) {
         return Some(Rule::WaveWide);
+    }
+    if tuned(h).is_some_and(|t| t.waves == Waves::Slots) {
+        return Some(Rule::LocalWaves);
     }
     rule_with(h, set.pairs, decal_cb())
 //~ was
@@ -1415,6 +1926,31 @@ fn rules_digest(
         feed_filter(&mut f, filter, &p.code, gi_ultra_tiles().corner);
         any = true;
     }
+    // [`GI_ULTRA_PREFILTER`], by the same code (tag 45), only when it is on: by what the edits
+    // make of the program, as above
+    if let Some((new, lds)) = program.and_then(|p| prefiltered(&p.code)) {
+        push_tag!(45);
+        f.u32(lds);
+        f.u64(code_key(&new));
+        any = true;
+    }
+    // [`LOCAL_SHADOW_MASK`], by the same code (tag 31), only with `LARP_LOCAL_SHADOW_ATLAS`: by
+    // what the edits make of the program, as for the filters above
+    if let Some((p, mask)) = program.and_then(|p| Some((p, shadow_mask(&p.code)?))) {
+        push_tag!(31);
+        let new = mask.recoded(&p.code);
+        f.bool(new.is_some());
+        f.u64(new.map_or(0, |new| code_key(&new)));
+        any = true;
+    }
+    // [`LOCAL_SHADOW_SUMS`] (tag 32), only with `LARP_LOCAL_SHADOW_MEAN`: where, and by what
+    for at in mean_sums(h) {
+        push_tag!(32);
+        f.u64(LOCAL_SHADOW_MEAN_VERSION);
+        f.usize(at);
+        f.u32(NINTH.to_bits());
+        any = true;
+    }
 //~ end
     // [`TABLE`], by the code's key
     if r != Rules::default() {
@@ -1491,6 +2027,8 @@ fn rules_digest(
     // (tag 7)
 //~ ray tracing
     any |= super::sites::feed(program.map_or(&[][..], |p| &p.code[..]), &mut f);
+    // (`LARP_LEAF_SHADOW`, tag 46: only a program that has a walk, so `any` holds already)
+    super::sites::feed_leaves(h, &mut f);
 //~ was
 //    any |= super::sites::feed(h, &mut f);
 //~ end
@@ -1513,6 +2051,16 @@ fn rules_digest(
     if compare_reduction() && program.is_some_and(compares_reduced) {
         push_tag!(15);
         f.u64(COMPARE_REDUCTION_VERSION);
+        any = true;
+    }
+    // [`TUNED`] (tag 29), only where `LARP_TUNED_PROGRAMS` names the program: by its waves, its group
+    // memory and the code its pieces make, which are in no other key (this part of the file is not in
+    // [`crate::sources`]' digest)
+    if let Some(t) = tuned(h) {
+        push_tag!(29);
+        f.u64(t.waves as u64);
+        f.u64(t.lds.map_or(0, u64::from));
+        f.u64(program.and_then(|p| t.rebuilt(&p.code)).map_or(0, |new| code_key(&new)));
         any = true;
     }
 //~ end
@@ -1538,6 +2086,47 @@ fn rules_digest(
     // FAVELA: `LARP_QUAD_EXACT`, only where it is on
     if program.is_some_and(|p| p.stage == crate::native::HwStage::Cs) && super::quad_exact_for(h) {
         push_tag!(22);
+        any = true;
+    }
+    // FAVELA s28-malha15: `LARP_MESH_FOLD_ONCE`, only in a mesh program it names, with the
+    // registers a pass may come to hold (tag 33; 29 to 32 are other branches')
+    if program.is_some_and(|p| p.stage == crate::native::HwStage::Ms)
+        && let Some(most) = super::mesh_fold_once_for(h)
+    {
+        push_tag!(33);
+        f.u32(most);
+        any = true;
+    }
+    // FAVELA s28-demora: `LARP_EARLY_READS`, only where it is on, with how far it goes; of a mesh
+    // program `LARP_EARLY_READS_MESH` (s28-malha15)
+    let early = if program.is_some_and(|p| p.stage == crate::native::HwStage::Cs) {
+        super::early_reads_passes(h)
+    } else if program.is_some_and(|p| p.stage == crate::native::HwStage::Ms) {
+        super::early_reads_mesh_passes(h)
+    } else {
+        0
+    };
+    if early != 0 {
+        push_tag!(28);
+        f.u32(early);
+        any = true;
+    }
+    // FAVELA s28-pixel: `LARP_MASK_BY_PATH`, only for the programs it names, and `LARP_PS_KILL`,
+    // only for pixel programs, with its bits
+    let pixel = program.is_some_and(|p| p.stage == crate::native::HwStage::Ps);
+    if program.is_some() && super::mask_by_path_for(h, pixel) {
+        push_tag!(41);
+        any = true;
+    }
+    if pixel && super::ps_kill_now() != 0 {
+        push_tag!(42);
+        f.u32(u32::from(super::ps_kill_now()));
+        any = true;
+    }
+    // ... and `LARP_PS_HALVES`, likewise
+    if pixel && super::ps_halves_now() != 0 {
+        push_tag!(43);
+        f.u32(u32::from(super::ps_halves_now()));
         any = true;
     }
     // (tags 12 and 13: the sources of the parts only these programs reach)
@@ -1700,7 +2289,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 5);
-        assert_eq!(aux.len(), 18);
+        assert_eq!(aux.len(), 28);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -2008,6 +2597,127 @@ mod tests {
         assert_eq!(met, GI_ULTRA_FILTER.len(), "not every filter is in the folder");
     }
 
+    /// Each edit of the probes' prefilter changes its field; it refuses it once made, and any
+    /// other edit's instruction.
+    #[test]
+    fn a_probe_edit_changes_its_field_and_refuses_anything_else() {
+        let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        // v_lshl_add_u32, its shift and last source
+        let vop3 = |shift: u32, last: u32| vec![0xD746 << 16 | 39, 295 | shift << 9 | last << 18];
+        let with = |mut w: Vec<u32>, literal: u32| {
+            w.push(literal);
+            w
+        };
+        let add = vec![0x25 << 25 | 9 << 17 | 36 << 9 | 255];
+        let mov = vec![0x3F << 25 | 7 << 17 | 1 << 9 | 255];
+        let vopc = |n: u32| vec![0x3E << 25 | 0xD4 << 17 | n];
+        let cases = [
+            (ProbeEdit::Entry(0), vop3(132, 296), vop3(133, 296)),
+            (ProbeEdit::Behind(0), vec![0xB002_0C00], vec![0xB002_3000]),
+            (ProbeEdit::Behind(0), with(add.clone(), 0x1100), with(add, 0x3500)),
+            (ProbeEdit::Behind(0), with(mov.clone(), 0x1000), with(mov, 0x3400)),
+            (ProbeEdit::Behind(0), with(vop3(130, 255), 0xC00), with(vop3(130, 255), 0x3000)),
+            (ProbeEdit::Drop(0), vec![0x36 << 26 | 0x0E << 18 | 0x100, 0x25_2427], vec![S_NOP; 2]),
+            (ProbeEdit::Drop(0), vec![0x36 << 26 | 0x0D << 18 | 8, 0x2627], vec![S_NOP; 2]),
+            (ProbeEdit::Nobody(0), vopc(33), vopc(128)),
+        ];
+        for (edit, old, new) in &cases {
+            let mut code = bytes(old);
+            assert_eq!(edit.apply(&mut code), Some(()), "{edit:?}");
+            assert_eq!(code, bytes(new), "{edit:?}");
+            assert_eq!(edit.apply(&mut code), None, "{edit:?} made twice");
+            assert_eq!(code, bytes(new), "{edit:?} wrote though refused");
+            for (other, old, _) in cases.iter().filter(|c| std::mem::discriminant(&c.0) != std::mem::discriminant(edit)) {
+                let mut code = bytes(old);
+                assert_eq!(edit.apply(&mut code), None, "{edit:?} took {other:?}'s instruction");
+                assert_eq!(code, bytes(old));
+            }
+        }
+        // (a literal that is no array's place, and past the code's end)
+        assert_eq!(ProbeEdit::Behind(0).apply(&mut bytes(&[0x25 << 25 | 255, 0xC04])), None);
+        assert_eq!(ProbeEdit::Drop(0).apply(&mut bytes(&[0x36 << 26 | 0x0D << 18])), None);
+        assert_eq!(ProbeEdit::Entry(4).apply(&mut [0; 4]), None);
+    }
+
+    /// The layouts as the program uses them: whether each texel of a probe is still where it was
+    /// kept once the lanes' sums are written, and nothing lies past the group memory.
+    #[test]
+    fn the_wide_layout_holds_a_probe_of_32_x_32() {
+        let holds = |size: u32, shift: u32, room: u32, lds: u32| {
+            let texels = || (0..size * size).flat_map(move |t| (0..3).map(move |d| (t % size, t / size, d)));
+            let place = |x: u32, y: u32, d: u32| 12 * ((x << shift) + y) + 4 * d;
+            let mut memory: std::collections::HashMap<u32, _> =
+                texels().map(|(x, y, d)| (place(x, y, d), Some((x, y, d)))).collect();
+            // (8 bytes a lane in the first array, 16 in the three others)
+            for (array, bytes) in [(0xC00, 8), (0xD00, 16), (0xF00, 16), (0x1100, 16)] {
+                memory.extend((0..32 * bytes).step_by(4).map(|at| (array + room + at, None)));
+            }
+            memory.keys().all(|&at| at < lds) && texels().all(|(x, y, d)| memory[&place(x, y, d)] == Some((x, y, d)))
+        };
+        let ProbeFilter { console_lds, lds, .. } = GI_ULTRA_PREFILTER;
+        assert!(holds(16, 4, 0, console_lds));
+        assert!(!holds(32, 4, 0, console_lds), "the defect: the console's layout at ultra's atlas");
+        assert!(holds(16, 5, PROBE_ROOM, lds) && holds(32, 5, PROBE_ROOM, lds));
+        assert!(lds.is_multiple_of(512) && lds <= 32_768);
+    }
+
+    fn with_prefilter<R>(how: Prefilter, f: impl FnOnce() -> R) -> R {
+        crate::with_translation_setting(&TEST_PREFILTER, Some(how), f)
+    }
+
+    #[test]
+    fn the_prefilter_is_the_title_s_unless_asked_for() {
+        use Prefilter::{Skip, Title, Wide};
+        for off in [None, Some(""), Some("0"), Some("off"), Some("both")] {
+            assert_eq!(Prefilter::of(off), Title);
+        }
+        assert_eq!([Some("1"), Some(" wide "), Some("skip")].map(Prefilter::of), [Wide, Wide, Skip]);
+        // (a program of another code stays as it is, whatever is asked)
+        let other = vec![0u8; GI_ULTRA_PREFILTER.len];
+        for how in [Title, Wide, Skip] {
+            assert!(GI_ULTRA_PREFILTER.made(&other, how).is_none());
+            with_prefilter(how, || {
+                assert!(prefiltered(&other).is_none());
+                let mut code = other.clone();
+                replace_code(&mut code);
+                assert_eq!(code, other);
+            });
+        }
+    }
+
+    /// The title's program (not in the repository: read from the file `LARP_GI_PREFILTER_PROGRAM`
+    /// names, passed without it): the edits fit and change only the instructions they name, and
+    /// the key, the group memory and the translation follow what is asked.
+    #[test]
+    fn the_prefilter_edits_fit_their_program() {
+        let Some(file) = std::env::var_os("LARP_GI_PREFILTER_PROGRAM") else { return };
+        let bytes = std::fs::read(file).unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        assert_eq!(hash(&c), 0x5ed7_7e9e_8f08_4dea);
+        let p = super::super::translated_program(&c).unwrap();
+        let filter = &GI_ULTRA_PREFILTER;
+        assert_eq!((p.code.len(), code_key(&p.code)), (filter.len, filter.fnv));
+        let crate::native::StageIo::Cs(cs) = p.io else { panic!("not compute") };
+        assert_eq!(cs.lds_bytes(), filter.console_lds);
+        let made = [Prefilter::Title, Prefilter::Wide, Prefilter::Skip].map(|how| {
+            with_prefilter(how, || {
+                let dxil = super::super::translate(&bytes).unwrap().dxil;
+                (p.patched_code(), lds_bytes(&p.code, &cs), rules_for(&bytes), dxil)
+            })
+        });
+        assert_eq!(made[0].0, p.code);
+        assert_eq!([0, 1, 2].map(|i| made[i].1), [filter.console_lds, filter.lds, filter.console_lds]);
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            assert!(made[a].2 != made[b].2 && made[a].3 != made[b].3, "{a} and {b} are the same");
+        }
+        for (new, edits, words) in [(&made[1].0, filter.wide, 23), (&made[2].0, filter.skip, 6)] {
+            let changed: Vec<usize> =
+                (0..new.len()).step_by(4).filter(|&at| new[at..at + 4] != p.code[at..at + 4]).collect();
+            assert_eq!(changed.len(), words);
+            assert!(changed.iter().all(|&at| edits.iter().any(|e| (e.at()..e.at() + 12).contains(&at))));
+        }
+    }
+
     fn with_light_atlas_groups<R>(on: bool, f: impl FnOnce() -> R) -> R {
         crate::with_translation_setting(&TEST_LIGHT_ATLAS_GROUPS, Some(on), f)
     }
@@ -2089,6 +2799,520 @@ mod tests {
         assert_ne!(off.1, on.1);
         assert_ne!(off.2, on.2);
     }
+
+    /// The nine programs of the local lights' shadow mask above its lowest level: the five that
+    /// trace (Full, FullAdaptive, Half, Quarter, Eighth), the two filters (PoissonDisc and its
+    /// Packed), the two of the screen alone (FullRes, Checkerboard).
+    const MASK_NINE: [u64; 9] = [
+        0x07c9_3bfb_77fe_cebb, 0xdbdb_f362_9872_7135, 0x002e_93a6_cc2a_a355, 0x0e64_f14f_ae06_0d04,
+        0x96cc_b14e_f981_fd85, 0xb1eb_5db3_61c1_0621, 0xc078_2359_1d4c_66c0, 0xeb9a_057a_81d1_8c42,
+        0xe6ac_855a_4cdd_b16d,
+    ];
+
+    fn with_mask<R>(atlas: bool, mean: bool, f: impl FnOnce() -> R) -> R {
+        with_mask_switches(MaskSwitches { atlas, mean }, f)
+    }
+
+    /// The instructions each edit of the mask changes, made from their fields, and what they
+    /// become; an edit made twice, or of another's instructions, is refused with nothing written.
+    #[test]
+    fn the_shadow_mask_coding_edits_change_their_instructions_and_refuse_anything_else() {
+        let vop2 = |op: u32, dst: u32, first: u32, second: u32| op << 25 | dst << 17 | second << 9 | first;
+        let vop1 = |op: u32, dst: u32, src: u32| 0x7E00_0000 | dst << 17 | op << 9 | src;
+        let vop3 = |op: u32, dst: u32, src: [u32; 3]| vec![op << 16 | dst, src[0] | src[1] << 9 | src[2] << 18];
+        let v = |n: u32| 0x100 + n;
+        let int = |n: u32| 128 + n;
+        let bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let (and, shl, min, mul, legacy, sub) = (0x1B, 0x1A, 0x0F, 0x08, 0x07, 0x26);
+        let (mov, cvt, ubyte, sqrt) = (0x01, 0x07, 0x11, 0x33);
+        let (bfe, fma, join) = (0xD548, 0xD54B, 0xD76F);
+        // `v_fma_f32 a, 63.0, a, 0.5`; `v_mul_legacy_f32 t, 1/63, s`; any other instruction
+        let times_63 = |a: u32| vec![fma << 16 | a, 0xFF | v(a) << 9 | 240 << 18, 0x427C_0000];
+        let by_63 = |t: u32, s: u32| vec![vop2(legacy, t, 0xFF, s), 0x3C82_0821];
+        let other = vop2(sub, 7, int(0), 4);
+        let all = |parts: &[&[u32]]| -> Vec<u32> { parts.concat() };
+        // a root in place, two other instructions, the multiplication by 63, the conversion (to
+        // `d`), one instruction more: (the title's, what the edit makes of them)
+        let alone = |a: u32, d: u32| {
+            let old = all(&[&[vop1(sqrt, a, v(a)), other, vop2(and, 8, int(7), 0)], &times_63(a), &[vop1(cvt, d, v(a)), other]]);
+            let mut new = old[1..7].to_vec();
+            new.extend([vop2(shl, d, int(2), d), other]);
+            (old, new)
+        };
+        // a byte taken apart, with the registers of a filter's tap and of a tracer's
+        let byte = |t: u32, x: u32| {
+            let old = all(&[&[vop2(and, t, int(63), x)], &vop3(bfe, x, [v(x), int(6), int(2)])]);
+            let new = all(&[&vop3(bfe, t, [v(x), int(2), int(6)]), &[vop2(and, x, int(3), x)]]);
+            (old, new)
+        };
+        let cases: Vec<(MaskEdit, Vec<u32>, Vec<u32>)> = vec![
+            (MaskEdit::Byte(0), byte(12, 5).0, byte(12, 5).1),
+            (MaskEdit::Byte(0), byte(45, 41).0, byte(45, 41).1),
+            // the square right behind the multiplication by 1/63, behind one instruction more, in place
+            (
+                MaskEdit::Square(8),
+                all(&[&by_63(12, 12), &[vop2(legacy, 5, v(12), 12)]]),
+                all(&[&by_63(12, 12), &[vop1(mov, 5, v(12))]]),
+            ),
+            (
+                MaskEdit::Square(12),
+                all(&[&by_63(46, 45), &[vop1(ubyte, 45, v(41)), vop2(mul, 41, v(46), 46)]]),
+                all(&[&by_63(46, 45), &[vop1(ubyte, 45, v(41)), vop1(mov, 41, v(46))]]),
+            ),
+            (
+                MaskEdit::Square(8),
+                all(&[&by_63(36, 39), &[vop2(legacy, 36, v(36), 36)]]),
+                all(&[&by_63(36, 39), &[vop1(mov, 36, v(36))]]),
+            ),
+            (
+                MaskEdit::Root(0),
+                all(&[&[vop1(sqrt, 6, v(5)), other, other], &times_63(6)]),
+                all(&[&[vop2(min, 6, 242, 5), other, other], &times_63(6)]),
+            ),
+            (
+                MaskEdit::Join(16),
+                all(&[&times_63(6), &[other], &vop3(join, 0, [v(7), int(6), v(6)])]),
+                all(&[&times_63(6), &[other], &vop3(join, 0, [v(6), int(2), v(7)])]),
+            ),
+            // (the class's own register receives the byte)
+            (
+                MaskEdit::Join(16),
+                all(&[&times_63(6), &[other], &vop3(join, 5, [v(5), int(6), v(6)])]),
+                all(&[&times_63(6), &[other], &vop3(join, 5, [v(6), int(2), v(5)])]),
+            ),
+            (MaskEdit::Alone { root: 0, cvt: 24 }, alone(5, 5).0, alone(5, 5).1),
+            (MaskEdit::Alone { root: 0, cvt: 24 }, alone(9, 5).0, alone(9, 5).1),
+        ];
+        for (edit, old, new) in &cases {
+            let mut code = bytes(old);
+            assert_eq!(edit.apply(&mut code), Some(()), "{edit:?}");
+            assert_eq!(code, bytes(new), "{edit:?}");
+            let made = code.clone();
+            assert_eq!(edit.apply(&mut code), None, "{edit:?} twice");
+            assert_eq!(code, made, "{edit:?} twice");
+            for (theirs, words, _) in &cases {
+                // (a root in place is a root: the plain edit takes the first of a stretch's too)
+                let same = std::mem::discriminant(theirs) == std::mem::discriminant(edit)
+                    || matches!((edit, theirs), (MaskEdit::Root(_), MaskEdit::Alone { .. }));
+                if !same {
+                    let mut code = bytes(words);
+                    assert_eq!(edit.apply(&mut code), None, "{edit:?} of {theirs:?}'s");
+                    assert_eq!(code, bytes(words), "{edit:?} of {theirs:?}'s");
+                }
+            }
+        }
+        let refused: Vec<(MaskEdit, Vec<u32>)> = vec![
+            // other bits of the byte; a class of other bits, or of another register; a value put
+            // where the byte is
+            (MaskEdit::Byte(0), all(&[&[vop2(and, 12, int(31), 5)], &vop3(bfe, 5, [v(5), int(6), int(2)])])),
+            (MaskEdit::Byte(0), all(&[&[vop2(and, 12, int(63), 5)], &vop3(bfe, 5, [v(5), int(6), int(3)])])),
+            (MaskEdit::Byte(0), all(&[&[vop2(and, 12, int(63), 5)], &vop3(bfe, 5, [v(5), int(5), int(2)])])),
+            (MaskEdit::Byte(0), all(&[&[vop2(and, 12, int(63), 5)], &vop3(bfe, 5, [v(6), int(6), int(2)])])),
+            (MaskEdit::Byte(0), all(&[&[vop2(and, 5, int(63), 5)], &vop3(bfe, 5, [v(5), int(6), int(2)])])),
+            // a product of two values; a square with no 1/63 before it, or of another value than
+            // the one the 1/63 made, or behind two instructions
+            (MaskEdit::Square(8), all(&[&by_63(12, 12), &[vop2(legacy, 5, v(12), 13)]])),
+            (MaskEdit::Square(8), vec![other, other, vop2(legacy, 5, v(12), 12)]),
+            (MaskEdit::Square(8), all(&[&by_63(13, 12), &[vop2(legacy, 5, v(12), 12)]])),
+            (MaskEdit::Square(16), all(&[&by_63(12, 12), &[other, other, vop2(legacy, 5, v(12), 12)]])),
+            // the root of a constant; a root with no multiplication by 63 behind it, or with
+            // another value's
+            (MaskEdit::Root(0), all(&[&[vop1(sqrt, 6, 242), other, other], &times_63(6)])),
+            (MaskEdit::Root(0), vec![vop1(sqrt, 6, v(5)), other, other, other, other, other]),
+            (MaskEdit::Root(0), all(&[&[vop1(sqrt, 6, v(5)), other, other], &times_63(7)])),
+            // a class that is a constant; another shift; a value no multiplication by 63 made
+            (MaskEdit::Join(16), all(&[&times_63(6), &[other], &vop3(join, 0, [int(1), int(6), v(6)])])),
+            (MaskEdit::Join(16), all(&[&times_63(6), &[other], &vop3(join, 0, [v(7), int(4), v(6)])])),
+            (MaskEdit::Join(16), all(&[&times_63(5), &[other], &vop3(join, 0, [v(7), int(6), v(6)])])),
+            // a root that is not made in place; a multiplication by another number; too short a stretch
+            (MaskEdit::Alone { root: 0, cvt: 24 }, {
+                let mut words = alone(5, 5).0;
+                words[0] = vop1(sqrt, 5, v(6));
+                words
+            }),
+            (MaskEdit::Alone { root: 0, cvt: 24 }, {
+                let mut words = alone(5, 5).0;
+                words[5] = 0x437F_0000;
+                words
+            }),
+            (MaskEdit::Alone { root: 0, cvt: 12 }, alone(5, 5).0),
+        ];
+        for (edit, words) in &refused {
+            let mut code = bytes(words);
+            assert_eq!(edit.apply(&mut code), None, "{edit:?} of {words:08x?}");
+            assert_eq!(code, bytes(words), "{edit:?}");
+        }
+        // (past the end of the code, or before its start)
+        assert_eq!(MaskEdit::Byte(0).apply(&mut bytes(&byte(12, 5).0[..2])), None);
+        assert_eq!(MaskEdit::Square(4).apply(&mut bytes(&[other, vop2(legacy, 5, v(12), 12)])), None);
+        assert_eq!(MaskEdit::Join(0).apply(&mut bytes(&vop3(join, 0, [v(7), int(6), v(6)]))), None);
+    }
+
+    /// The two codings as the instructions compute them: the one the edits make gives back what
+    /// was written, class and value, and reads right as a plain byte too; the title's does not,
+    /// and its sum of nine spills into the class where the mean does not.
+    #[test]
+    fn the_shadow_mask_coding_reads_as_it_is_written() {
+        let title = |v: f32, class: u32| class << 6 | (63.0 * v.sqrt() + 0.5) as u32;
+        let title_read = |byte: u32| (((byte & 63) as f32 / 63.0).powi(2), byte >> 6 & 3);
+        let ours = |v: f32, class: u32| ((63.0 * v.min(1.0) + 0.5) as u32) << 2 | class;
+        let ours_read = |byte: u32| ((byte >> 2) as f32 / 63.0, byte & 3);
+        let plain = |byte: u32| byte as f32 / 255.0;
+        for class in 0..4 {
+            for n in 0..=1000 {
+                let v = n as f32 / 1000.0;
+                let byte = ours(v, class);
+                assert!(byte < 256, "{v} of class {class}: {byte}");
+                let (back, kept) = ours_read(byte);
+                assert_eq!(kept, class);
+                assert!((back - v).abs() <= 0.5 / 63.0 + 1e-6, "{v}: {back}");
+                // (a step of the value, what 4 * 63 lacks of 255, the class)
+                assert!((plain(byte) - v).abs() <= 0.5 / 63.0 + 3.0 / 255.0 + 3.0 / 255.0 + 1e-6, "{v}: {}", plain(byte));
+                let (back, kept) = title_read(title(v, class));
+                assert_eq!(kept, class);
+                assert!((back - v).abs() <= 0.02, "{v}: {back}");
+            }
+        }
+        // the defect: all of the light with class 0 is a quarter of it to a reader of plain bytes,
+        // none of it with class 3 is three quarters
+        assert_eq!((title(1.0, 0), title(0.0, 3)), (63, 192));
+        assert!((plain(63) - 0.247).abs() < 1e-3 && (plain(192) - 0.753).abs() < 1e-3);
+        assert_eq!((ours(1.0, 0), ours(0.0, 3), ours(1.0, 3)), (252, 3, 255));
+        // nine values of a quarter each: the title's root of their sum is 1.5, 95 in the byte,
+        // which reads as class 1; a ninth of the sum is the quarter
+        let sum = 9.0 * 0.25;
+        assert_eq!(title(sum, 0), 95);
+        assert_eq!(title_read(95).1, 1);
+        let (back, kept) = title_read(title(sum * NINTH, 0));
+        assert!((back - 0.25).abs() < 0.01 && kept == 0);
+        // (the edits alone keep such a sum at one, inside its six bits)
+        assert_eq!(ours_read(ours(sum, 2)), (1.0, 2));
+        let (back, kept) = ours_read(ours(sum * NINTH, 2));
+        assert!((back - 0.25).abs() <= 0.5 / 63.0 + 1e-6 && kept == 2);
+    }
+
+    /// Both switches are off unless `1`; the mean's is a ninth of the one sum of each filter and
+    /// in the key of those two programs only with it; a program of another code has no edits.
+    #[test]
+    fn the_shadow_mask_coding_switches_are_off_unless_asked_for() {
+        let [(first, at), (second, _)] = LOCAL_SHADOW_SUMS else { panic!("two filters") };
+        assert!(MASK_NINE.contains(first) && MASK_NINE.contains(second) && first != second);
+        let mut keys = Vec::new();
+        for (atlas, mean) in [(false, false), (true, false), (false, true), (true, true)] {
+            with_mask(atlas, mean, || {
+                assert_eq!(mask_switches(), MaskSwitches { atlas, mean });
+                for &(h, sum) in LOCAL_SHADOW_SUMS {
+                    as_program(h, || {
+                        assert_eq!(mean_of_sum(sum), mean.then_some(NINTH));
+                        assert_eq!(mean_of_sum(sum + 4), None);
+                    });
+                    assert_eq!(mean_sums(h).count(), usize::from(mean));
+                }
+                as_program(first ^ 1, || assert_eq!(mean_of_sum(*at), None));
+                assert_eq!(mean_sums(first ^ 1).count(), 0);
+                let mut tags = Vec::new();
+                keys.push(rules_digest(*first, None, Rules::default(), false, &[0; 32], &[0; 32], Some(&mut tags)));
+                assert_eq!(tags.contains(&32), mean, "{tags:?}");
+                assert!(!tags.contains(&31), "no code, no edits");
+                assert!(shadow_mask(&[0u8; 64]).is_none());
+            });
+        }
+        // (the edits' switch alone changes nothing of a key made without the code)
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys[2], keys[3]);
+        assert_ne!(keys[0], keys[2]);
+    }
+
+    /// The table: each program once, its edits apart from each other and inside its code, and a
+    /// byte read is taken apart whole (its value, its class, the square that goes).
+    #[test]
+    fn the_shadow_mask_coding_table_names_each_program_once_and_its_edits_apart() {
+        let mut seen = std::collections::HashSet::new();
+        for m in LOCAL_SHADOW_MASK {
+            assert!(seen.insert((m.len, m.fnv)), "{:#018x} twice", m.fnv);
+            assert!(m.len.is_multiple_of(4) && !m.edits.is_empty(), "{:#018x}", m.fnv);
+            let mut spans: Vec<(usize, usize)> = m.edits.iter().map(|e| e.span()).collect();
+            spans.sort();
+            assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "{:#018x}: edits overlap", m.fnv);
+            assert!(spans.iter().all(|s| s.0.is_multiple_of(4) && s.0 < s.1 && s.1 <= m.len), "{:#018x}", m.fnv);
+            let count = |of: fn(&MaskEdit) -> bool| m.edits.iter().filter(|e| of(e)).count();
+            let read = count(|e| matches!(e, MaskEdit::Byte(_)));
+            assert_eq!(count(|e| matches!(e, MaskEdit::Square(_))), read, "{:#018x}", m.fnv);
+            let written = count(|e| matches!(e, MaskEdit::Root(_) | MaskEdit::Alone { .. }));
+            assert!(written > 0 && count(|e| matches!(e, MaskEdit::Join(_))) <= written, "{:#018x}", m.fnv);
+        }
+    }
+
+    /// The title's nine programs of the mask (not in the repository: read from the folder
+    /// `LARP_SHADOW_MASK_DIR` names, passed without it): every edit fits; the edits are all the
+    /// places where the programs make a byte or take one apart; no jump lands inside a stretch
+    /// that moves; and each switch changes the code, the key and the translation of its programs
+    /// and of no other.
+    #[test]
+    fn the_shadow_mask_coding_edits_fit_the_nine_programs() {
+        let Some(dir) = std::env::var_os("LARP_SHADOW_MASK_DIR") else { return };
+        let mut met = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // (by name first: the folder may hold every program of the title)
+            if !file.ends_with(".cdxil") || !MASK_NINE.iter().any(|h| file.contains(&format!("{h:016x}"))) {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let c = Container::parse(&bytes).unwrap();
+            let p = super::super::translated_program(&c).unwrap();
+            let h = hash(&c);
+            let (len, fnv) = (p.code.len(), code_key(&p.code));
+            let mask = LOCAL_SHADOW_MASK
+                .iter()
+                .find(|m| m.len == len && m.fnv == fnv)
+                .unwrap_or_else(|| panic!("{h:016x}: no entry of {len} B with FNV-1a {fnv:#018x}"));
+            met += 1;
+            let insts = crate::gfx10::decode(&p.code).unwrap();
+            let kinds: Vec<&str> = insts.iter().map(mask_idiom).collect();
+            let found = |kind: &str| kinds.iter().filter(|k| **k == kind).count();
+            let edits = |of: fn(&MaskEdit) -> bool| mask.edits.iter().filter(|e| of(e)).count();
+            // every place with a literal of the coding has its edits, and every joining shift
+            let read = found("inv63");
+            assert_eq!(edits(|e| matches!(e, MaskEdit::Byte(_))), read, "{h:016x}: the bytes read");
+            assert_eq!(edits(|e| matches!(e, MaskEdit::Square(_))), read, "{h:016x}: the squares");
+            assert!(found("and63") >= read && found("bfe62") == read, "{h:016x}: the bytes taken apart");
+            let written =
+                insts.iter().filter(|i| i.name() == Some("v_fma_f32") && i.words.get(2) == Some(&0x427C_0000)).count();
+            let roots = edits(|e| matches!(e, MaskEdit::Root(_) | MaskEdit::Alone { .. }));
+            assert_eq!(roots, written, "{h:016x}: the values written");
+            assert_eq!(edits(|e| matches!(e, MaskEdit::Join(_))), found("join6"), "{h:016x}: the joins");
+            // no jump lands inside what an edit moves: past the first instruction of a stretch,
+            // or between the two that take a byte apart
+            for e in mask.edits {
+                let (from, to) = match *e {
+                    MaskEdit::Alone { root, cvt } => (root + 4, cvt),
+                    MaskEdit::Byte(at) => (at + 4, at + 8),
+                    _ => continue,
+                };
+                for i in &insts {
+                    let name = i.name().unwrap_or("");
+                    if name == "s_branch" || name.starts_with("s_cbranch") {
+                        let lands = i.offset as i64 + 4 + 4 * i64::from(i.words[0] as u16 as i16);
+                        let inside = (from as i64..=to as i64).contains(&lands);
+                        assert!(!inside, "{h:016x}: {:#x} jumps to {lands:#x}", i.offset);
+                        // (nor does a jump move with a stretch: its target is counted from it)
+                        let moves = matches!(*e, MaskEdit::Alone { .. }) && (from..=to).contains(&i.offset);
+                        assert!(!moves, "{h:016x}: the jump at {:#x} would move", i.offset);
+                    }
+                }
+            }
+            // off, the program is the title's; on, what the edits make, with another key
+            let off = with_mask(false, false, || (p.patched_code(), rules_for(&bytes)));
+            assert_eq!(off.0, p.code, "{h:016x}");
+            let on = with_mask(true, false, || (p.patched_code(), rules_for(&bytes)));
+            assert_eq!(Some(&on.0), mask.recoded(&p.code).as_ref(), "{h:016x}: an edit does not fit");
+            assert_ne!(on.0, p.code, "{h:016x}");
+            assert_ne!(on.1, off.1, "{h:016x}: the key");
+            // the code as changed decodes, each edit left the instruction it is for, and no byte
+            // is made or taken apart the title's way any more
+            let new = crate::gfx10::decode(&on.0).unwrap_or_else(|e| panic!("{h:016x}: {e}"));
+            let named = |offset: usize| new.iter().find(|i| i.offset == offset).and_then(|i| i.name()).unwrap_or("?");
+            for e in mask.edits {
+                let (place, name) = match *e {
+                    MaskEdit::Byte(at) => {
+                        assert_eq!(named(at + 8), "v_and_b32", "{h:016x} at {:#x}", at + 8);
+                        (at, "v_bfe_u32")
+                    }
+                    MaskEdit::Square(at) => (at, "v_mov_b32"),
+                    MaskEdit::Root(at) => (at, "v_min_f32"),
+                    MaskEdit::Join(at) => (at, "v_lshl_or_b32"),
+                    MaskEdit::Alone { cvt, .. } => (cvt, "v_lshlrev_b32"),
+                };
+                assert_eq!(named(place), name, "{h:016x} at {place:#x}");
+            }
+            assert_eq!(new.len(), insts.len(), "{h:016x}: an instruction for each");
+            let kinds: Vec<&str> = new.iter().map(mask_idiom).collect();
+            assert!(!kinds.contains(&"join6"), "{h:016x}: a class still joined over a value");
+            assert!(!kinds.contains(&"bfe62"), "{h:016x}: a class still taken of the two high bits");
+            for (n, kind) in kinds.iter().enumerate() {
+                let low_six = *kind == "inv63" && kinds[n.saturating_sub(8)..n].contains(&"and63");
+                assert!(!low_six, "{h:016x}: a byte still read by its six low bits at {:#x}", new[n].offset);
+            }
+            // the translations: each switch changes those of its programs, and no other's
+            let rays = insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")));
+            // (each with what the log said became of the program's walks, where it has any)
+            let translated = |atlas: bool, mean: bool| {
+                let dxil = with_mask(atlas, mean, || {
+                    crate::emit::sites::with_on_host(rays, || super::super::translate(&bytes).map(|s| s.dxil))
+                })
+                .unwrap_or_else(|e| panic!("{h:016x} with the edits {atlas}, the mean {mean}: {e}"));
+                (dxil, crate::emit::sites::why(h))
+            };
+            let sums = LOCAL_SHADOW_SUMS.iter().any(|e| e.0 == h);
+            // (the edits' first: a program's sites are found once a run and kept by its hash,
+            // and it is in the changed code that the title's run with the switch finds them)
+            let recoded = translated(true, false);
+            let plain = translated(false, false);
+            assert_eq!(recoded.1, plain.1, "{h:016x}: what becomes of the walks");
+            assert_ne!(plain.0, recoded.0, "{h:016x}: the edits' translation");
+            assert_eq!(translated(false, true).0 != plain.0, sums, "{h:016x}: the mean's translation");
+            assert_eq!(translated(true, true).0 != recoded.0, sums, "{h:016x}: both");
+            assert_eq!(with_mask(false, true, || rules_for(&bytes)) != off.1, sums, "{h:016x}: the mean's key");
+            println!("{h:016x}: {} edits fit, {read} bytes read, {written} written, rays {rays}", mask.edits.len());
+        }
+        assert_eq!(met, LOCAL_SHADOW_MASK.len(), "not every program of the mask is in the folder");
+    }
+
+    /// What one instruction is to the coding of the local lights' shadow mask (six bits of a
+    /// root, two of a class): the literals 1/63 and 63, the masks and shifts that take a byte
+    /// apart or make one, a square, a root.
+    fn mask_idiom(i: &crate::gfx10::Instruction) -> &'static str {
+        let w = &i.words;
+        let second = w.get(1).copied().unwrap_or(0);
+        match i.name().unwrap_or("") {
+            _ if w.len() > 1 && w[1..].contains(&0x3C82_0821) => "inv63",
+            _ if w.len() > 1 && w[1..].contains(&0x427C_0000) => "k63",
+            "v_and_b32" if (w[0] & 0x1FF) == 0xBF => "and63",
+            "v_bfe_u32" if ((second >> 9) & 0x3FFFF) == (134 | 130 << 9) => "bfe62",
+            "v_lshl_or_b32" if ((second >> 9) & 0x1FF) == 134 => "join6",
+            "v_mul_legacy_f32" | "v_mul_f32" if w.len() == 1 && (w[0] & 0x1FF) == (0x100 | ((w[0] >> 9) & 0xFF)) => {
+                "square"
+            }
+            "v_sqrt_f32" => "root",
+            _ => "",
+        }
+    }
+
+    /// A program's listing: offset, dwords, text.
+    fn listed(p: &crate::native::NativeProgram, insts: &[crate::gfx10::Instruction]) -> String {
+        let mut text = format!("    {:?} code {} B, FNV-1a {:#018x}\n", p.stage, p.code.len(), code_key(&p.code));
+        for i in insts {
+            let words: Vec<String> = i.words.iter().map(|w| format!("{w:08X}")).collect();
+            let said = match i.name() {
+                Some(_) => i.text(p.wave64),
+                None => format!("<{:?} {:#x}>", i.encoding, i.opcode),
+            };
+            text.push_str(&format!("    {:06x}: {:<44} {said}\n", i.offset, words.join(" ")));
+        }
+        text
+    }
+
+    /// A study of the title's programs (not in the repository: the saved containers of the folder
+    /// `LARP_SHADOW_MASK_DIR`, passed without it): which of them, of any stage, take a byte of
+    /// the local lights' shadow mask apart or make one, as the nine programs of the mask do.
+    /// What it finds goes to the folder `LARP_SHADOW_MASK_OUT`, outside the repository: the list,
+    /// and the listings of the nine, of the programs named by their first digits and of the
+    /// first sixty others it finds.
+    #[test]
+    fn the_shadow_mask_coding_in_a_folder() {
+        let (Some(dir), Some(out)) = (std::env::var_os("LARP_SHADOW_MASK_DIR"), std::env::var_os("LARP_SHADOW_MASK_OUT"))
+        else {
+            return;
+        };
+        let out = std::path::PathBuf::from(out);
+        // (the title's listings never go inside the repository)
+        let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("crates/larp-shader");
+        let whole = std::path::absolute(&out).unwrap();
+        assert!(!whole.starts_with(repository), "LARP_SHADOW_MASK_OUT is inside the repository: {}", whole.display());
+        std::fs::create_dir_all(&out).unwrap();
+        // (the lighting that is said to read the mask, and the mask's programs of the lowest level)
+        const ALSO: [&str; 6] = ["1cd9bc63", "559d9f01", "0ea6fac3", "4e816e1e", "5cf00dc3", "0a5ecfee"];
+        let mut report = String::new();
+        let (mut seen, mut literal, mut others_listed) = (0usize, 0usize, 0usize);
+        let mut by_stage: std::collections::BTreeMap<String, [usize; 3]> = std::collections::BTreeMap::new();
+        let mut paths: Vec<std::path::PathBuf> =
+            std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "cdxil")).collect();
+        paths.sort();
+        for path in paths {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Ok(c) = Container::parse(&bytes) else { continue };
+            let Ok(p) = super::super::translated_program(&c) else { continue };
+            seen += 1;
+            let h = hash(&c);
+            let name = format!("{h:016x}");
+            let stage = format!("{:?}", p.stage);
+            by_stage.entry(stage.clone()).or_default()[0] += 1;
+            let ours = MASK_NINE.contains(&h);
+            let also = ALSO.iter().any(|a| name.starts_with(a));
+            let has = p.code.chunks_exact(4).any(|w| matches!(u32::from_le_bytes([w[0], w[1], w[2], w[3]]), 0x3C82_0821 | 0x427C_0000));
+            if !has && !ours && !also {
+                continue;
+            }
+            literal += usize::from(has);
+            let insts = match crate::gfx10::decode(&p.code) {
+                Ok(insts) => insts,
+                Err(e) => {
+                    report.push_str(&format!("== {name} {stage}: does not decode ({e})\n"));
+                    continue;
+                }
+            };
+            let kinds: Vec<&str> = insts.iter().map(mask_idiom).collect();
+            let near = |from: usize, to: usize, kind: &str| kinds[from.min(kinds.len())..to.min(kinds.len())].contains(&kind);
+            let count = |kind: &str| kinds.iter().filter(|k| **k == kind).count();
+            let (mut readers, mut classes, mut writers, mut joins) = (0usize, 0usize, 0usize, 0usize);
+            let mut lines: Vec<String> = Vec::new();
+            let mut windows: Vec<usize> = Vec::new();
+            for (n, kind) in kinds.iter().enumerate() {
+                match *kind {
+                    "inv63" => {
+                        let reads = near(n.saturating_sub(8), n, "and63");
+                        let class = near(n.saturating_sub(8), n + 4, "bfe62");
+                        let squares = near(n + 1, n + 5, "square");
+                        readers += usize::from(reads);
+                        classes += usize::from(reads && class);
+                        lines.push(format!("   1/63 at {:#07x}: and63 {reads}, bfe62 {class}, square {squares}", insts[n].offset));
+                        windows.push(n);
+                    }
+                    "k63" => {
+                        let root = near(n.saturating_sub(12), n, "root");
+                        let join = near(n + 1, n + 12, "join6");
+                        writers += usize::from(root);
+                        joins += usize::from(root && join);
+                        let what = insts[n].name().unwrap_or("?");
+                        lines.push(format!("   63.0 at {:#07x} ({what}): root {root}, join6 {join}", insts[n].offset));
+                        windows.push(n);
+                    }
+                    _ => {}
+                }
+            }
+            let hit = readers + writers > 0;
+            let counts = by_stage.entry(stage.clone()).or_default();
+            counts[1] += usize::from(readers > 0);
+            counts[2] += usize::from(writers > 0);
+            report.push_str(&format!(
+                "== {name} {stage} code {} B fnv {:#018x} | readers {readers} (with class {classes}), writers {writers} (with join {joins}) | and63 {} bfe62 {} join6 {} root {} square {}{}\n",
+                p.code.len(),
+                code_key(&p.code),
+                count("and63"),
+                count("bfe62"),
+                count("join6"),
+                count("root"),
+                count("square"),
+                if ours { " | ONE OF THE NINE" } else if also { " | named" } else { "" },
+            ));
+            for l in &lines {
+                report.push_str(l);
+                report.push('\n');
+            }
+            let whole = ours || also || (hit && others_listed < 60);
+            if whole {
+                others_listed += usize::from(!ours && !also);
+                std::fs::write(out.join(format!("{name}.txt")), listed(&p, &insts)).unwrap();
+            } else if hit {
+                // (past the first sixty: the places alone)
+                for n in windows {
+                    for i in &insts[n.saturating_sub(8)..(n + 6).min(insts.len())] {
+                        let words: Vec<String> = i.words.iter().map(|w| format!("{w:08X}")).collect();
+                        report.push_str(&format!("      {:06x}: {:<36} {}\n", i.offset, words.join(" "), i.text(p.wave64)));
+                    }
+                    report.push_str("      --\n");
+                }
+            }
+        }
+        report.push_str(&format!("\n{seen} programs, {literal} with one of the two literals\n"));
+        for (stage, [all, read, write]) in &by_stage {
+            report.push_str(&format!("{stage}: {all} programs, {read} with a reader of six bits, {write} with a writer\n"));
+        }
+        std::fs::write(out.join("varredura.txt"), &report).unwrap();
+        println!("{seen} programs, {literal} with one of the two literals: {}", out.join("varredura.txt").display());
+    }
 //~ end
 
     fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {
@@ -2109,6 +3333,122 @@ mod tests {
     fn digest(h: u64, p: &crate::native::NativeProgram, host_wave32: bool, tags: &mut Vec<u64>) -> [u8; 32] {
         tags.clear();
         rules_digest(h, Some(p), Rules::default(), host_wave32, &D_ALIKE, &D_OWN_BITS, Some(tags))
+    }
+
+    /// `LARP_EARLY_READS` is in the key of a compute program it names, with how far it goes, and in
+    /// no other program's.
+    #[test]
+    fn early_reads_are_in_the_key_of_the_compute_programs_they_change() {
+        use crate::emit::bitcode::opt::{EARLY, EARLY_LANES, EARLY_UNIFORM};
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let compute = cs_program(false, [8, 8, 1]);
+        let mut pixel = cs_program(false, [8, 8, 1]);
+        pixel.stage = crate::native::HwStage::Ps;
+        let mut tags = Vec::new();
+        let mut keys = Vec::new();
+        for passes in [0, EARLY, EARLY | EARLY_UNIFORM, EARLY | EARLY_UNIFORM | EARLY_LANES] {
+            let key = crate::emit::with_early_reads(passes, || digest(UNLISTED, &compute, true, &mut tags));
+            assert_eq!(tags.contains(&28), passes != 0, "{passes}");
+            assert!(!keys.contains(&key), "{passes} has another's key");
+            keys.push(key);
+            let key = crate::emit::with_early_reads(passes, || digest(UNLISTED, &pixel, true, &mut tags));
+            assert!(!tags.contains(&28), "{passes}");
+            assert_eq!(key, crate::emit::with_early_reads(0, || digest(UNLISTED, &pixel, true, &mut tags)));
+        }
+    }
+
+    /// `LARP_MASK_BY_PATH` is in the key of the programs it names, `LARP_PS_KILL` and `LARP_PS_HALVES`
+    /// in a pixel program's, with their bits; off, none of them is in any.
+    #[test]
+    fn the_masks_of_a_pixel_program_are_in_its_key_only_when_asked() {
+        use crate::emit::with_pixel_masks;
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let compute = cs_program(false, [8, 8, 1]);
+        let mut pixel = cs_program(false, [8, 8, 1]);
+        pixel.stage = crate::native::HwStage::Ps;
+        let mut tags = Vec::new();
+        let off = with_pixel_masks(false, 0, || digest(UNLISTED, &pixel, true, &mut tags));
+        assert_eq!(off, NO_RULES);
+        let mut keys = vec![off];
+        for (path, kills) in [(true, 0), (false, 1), (false, 7), (true, 7)] {
+            let key = with_pixel_masks(path, kills, || digest(UNLISTED, &pixel, true, &mut tags));
+            assert_eq!((tags.contains(&41), tags.contains(&42)), (path, kills != 0));
+            assert!(!keys.contains(&key), "{path} {kills} has another's key");
+            keys.push(key);
+        }
+        let kills_alone = with_pixel_masks(false, 7, || digest(UNLISTED, &compute, true, &mut tags));
+        assert_eq!(kills_alone, NO_RULES, "a compute program has no kill");
+        for bits in 1..=crate::emit::halves::ALL {
+            let key = crate::emit::with_ps_halves(bits, || digest(UNLISTED, &pixel, true, &mut tags));
+            assert!(tags.contains(&43) && !keys.contains(&key), "{bits} has another's key");
+            keys.push(key);
+            let compute = crate::emit::with_ps_halves(bits, || digest(UNLISTED, &compute, true, &mut tags));
+            assert_eq!(compute, NO_RULES, "a compute program has no attribute");
+        }
+    }
+
+    /// `LARP_EARLY_READS_MESH` is in the key of a mesh program it names, with how far it goes, and in
+    /// no other program's; and `LARP_EARLY_READS` in no mesh program's.
+    #[test]
+    fn early_reads_are_in_the_key_of_the_mesh_programs_they_change() {
+        use crate::emit::bitcode::opt::{EARLY, EARLY_LANES, EARLY_UNIFORM};
+        use crate::emit::{with_early_reads, with_early_reads_mesh};
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let compute = cs_program(false, [8, 8, 1]);
+        let mut mesh = cs_program(false, [128, 1, 1]);
+        mesh.stage = crate::native::HwStage::Ms;
+        let mut tags = Vec::new();
+        let plain = digest(UNLISTED, &compute, true, &mut tags);
+        let mut keys = Vec::new();
+        for passes in [0, EARLY, EARLY | EARLY_UNIFORM, EARLY | EARLY_UNIFORM | EARLY_LANES] {
+            let key = with_early_reads_mesh(passes, || digest(UNLISTED, &mesh, true, &mut tags));
+            assert_eq!(tags.contains(&28), passes != 0, "{passes}");
+            assert!(!keys.contains(&key), "{passes} has another's key");
+            keys.push(key);
+            let key = with_early_reads_mesh(passes, || digest(UNLISTED, &compute, true, &mut tags));
+            assert!(!tags.contains(&28), "{passes}, a compute program");
+            assert_eq!(key, plain, "{passes}, a compute program");
+        }
+        assert_eq!(with_early_reads(EARLY, || digest(UNLISTED, &mesh, true, &mut tags)), keys[0]);
+    }
+
+    /// `LARP_MESH_FOLD_ONCE` is in the key of a mesh program it names, with the registers a pass may
+    /// come to hold, and in no other program's: naming one leaves every other translation kept.
+    #[test]
+    fn what_a_folded_mesh_computes_once_is_in_the_key_of_the_programs_named() {
+        use crate::emit::{MeshFoldOnce, TEST_MESH_FOLD_ONCE};
+        const NAMED: u64 = 0xDEAD_BEEF_CAFE_0001;
+        const OTHER: u64 = 0xDEAD_BEEF_CAFE_0002;
+        static OFF: MeshFoldOnce = MeshFoldOnce { all: false, programs: Vec::new(), registers: Some(150) };
+        static EVERY: MeshFoldOnce = MeshFoldOnce { all: true, programs: Vec::new(), registers: None };
+        static FEWER: MeshFoldOnce = MeshFoldOnce { all: true, programs: Vec::new(), registers: Some(150) };
+        let listed: &'static MeshFoldOnce =
+            Box::leak(Box::new(MeshFoldOnce { all: false, programs: vec![NAMED], registers: Some(150) }));
+        let compute = cs_program(false, [8, 8, 1]);
+        let mut pixel = cs_program(false, [8, 8, 1]);
+        pixel.stage = crate::native::HwStage::Ps;
+        let mut mesh = cs_program(false, [128, 1, 1]);
+        mesh.stage = crate::native::HwStage::Ms;
+        let mut tags = Vec::new();
+        let mut under = |asked: &'static MeshFoldOnce, h: u64, p: &crate::native::NativeProgram| {
+            TEST_MESH_FOLD_ONCE.set(Some(asked));
+            let key = digest(h, p, true, &mut tags);
+            TEST_MESH_FOLD_ONCE.set(None);
+            (key, tags.contains(&33))
+        };
+        let off = under(&OFF, NAMED, &mesh);
+        assert!(!off.1, "a limit alone names none");
+        let (every, fewer, named) = (under(&EVERY, NAMED, &mesh), under(&FEWER, NAMED, &mesh), under(listed, NAMED, &mesh));
+        assert!(every.1 && fewer.1 && named.1);
+        assert!(every.0 != off.0 && fewer.0 != off.0 && every.0 != fewer.0, "the limit is in the key");
+        assert_eq!(named, fewer, "listed or one of all of them, the same translation");
+        assert_eq!(under(listed, OTHER, &mesh), under(&OFF, OTHER, &mesh), "a mesh program that is not named");
+        for asked in [&EVERY, &FEWER, listed] {
+            for p in [&compute, &pixel] {
+                let as_it_was = under(&OFF, NAMED, p);
+                assert_eq!(under(asked, NAMED, p), as_it_was, "no mesh program");
+            }
+        }
     }
 
     #[test]
@@ -2420,6 +3760,176 @@ mod tests {
             });
             assert_eq!(uint, TILE_FLAGS[..usize::from(n)]);
         }
+    }
+
+    use crate::emit::with_tuned;
+
+    /// The table of `LARP_TUNED_PROGRAMS`: each program once, all but those in halves named by `padrao`,
+    /// no replaced code besides, pieces that lie in the title's code, and an end of ours or the title's.
+    #[test]
+    fn the_tuned_programs_are_named_once_and_their_pieces_lie_in_the_code() {
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let named: std::collections::BTreeSet<u64> = TUNED.iter().map(|t| t.hash).collect();
+        assert_eq!(named.len(), TUNED.len(), "a program twice");
+        let usual: std::collections::BTreeSet<u64> = crate::emit::TUNED_PROGRAMS_USUAL.iter().copied().collect();
+        let halves: std::collections::BTreeSet<u64> = TUNED.iter().filter(|t| t.waves == Waves::Halves).map(|t| t.hash).collect();
+        assert_eq!(usual, &named - &halves);
+        for t in TUNED {
+            let h = t.hash;
+            assert!(t.waves != Waves::Same || !t.code.is_empty(), "{h:016x}: nothing is another");
+            assert!(t.own_lds.is_none_or(|n| t.waves == Waves::Slots && n <= 8192), "{h:016x}");
+            // (32 KiB is what D3D12 gives a group, and the lowering keeps some dwords past the program's)
+            assert!(t.lds.is_none_or(|n| !t.code.is_empty() && n % 512 == 0 && n <= 16 * 1024), "{h:016x}");
+            assert!(TUNED.iter().all(|o| o.hash == h || (o.len, o.fnv) != (t.len, t.fnv)), "{h:016x}");
+            for table in [CODE, FOG_TILE_BOUNDS, WATER_RESOLVE, LIGHT_ATLAS_GROUPS] {
+                assert!(table.iter().all(|r| (r.len, r.fnv) != (t.len, t.fnv)), "{h:016x} has replaced code too");
+            }
+            // (in halves a program keeps the rule it has, for where that form is refused)
+            assert!(t.waves == Waves::Halves || with_tuned(false, || rule_of(h)).is_none(), "{h:016x} had a form of its own");
+            assert!(OWN_BARRIERS.iter().all(|e| e.0 != h), "{h:016x}");
+            let mut last = None;
+            for piece in t.code {
+                match *piece {
+                    Piece::Title(from, to) => {
+                        assert!(from < to && to <= t.len && from % 4 == 0 && to % 4 == 0, "{h:016x}: {from:#x}..{to:#x}");
+                        last = Some(to == t.len);
+                    }
+                    Piece::Own(words) => {
+                        assert!(!words.is_empty(), "{h:016x}");
+                        last = Some(words.last() == Some(&S_ENDPGM));
+                    }
+                }
+            }
+            assert_ne!(last, Some(false), "{h:016x} runs off its end");
+        }
+    }
+
+    /// The pieces in order, whatever lengths they have; nothing of a program whose code is another,
+    /// and nothing where a piece names a place the code does not have.
+    #[test]
+    fn a_tuned_program_is_its_pieces_in_order() {
+        let entry =
+            |code: &'static [Piece]| Tuned { hash: 1, len: 16, fnv: 0, waves: Waves::Same, own_lds: None, lds: None, code };
+        let code: Vec<u8> = (0..16).collect();
+        let made = entry(&[Piece::Title(8, 16), Piece::Own(&[0xBF81_0000]), Piece::Title(0, 4)]).rebuilt(&code);
+        assert_eq!(made.unwrap(), [8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0x81, 0xBF, 0, 1, 2, 3]);
+        assert_eq!(entry(&[Piece::Title(0, 4), Piece::Title(12, 20)]).rebuilt(&code), None);
+        assert_eq!(entry(&[]).rebuilt(&code), None);
+        for on in [false, true] {
+            with_tuned(on, || {
+                for t in TUNED {
+                    // (a program as long as one of the table's, of another code)
+                    let other = vec![0u8; t.len];
+                    let mut code = other.clone();
+                    replace_code(&mut code);
+                    assert!(code == other, "{:016x}'s rule took another program", t.hash);
+                    let cs = crate::native::ComputeIo { rsrc2: 3 << 15, threads: [8, 8, 1] };
+                    assert_eq!(lds_bytes(&other, &cs), 1536, "{:016x}'s group memory", t.hash);
+                }
+            });
+        }
+    }
+
+    /// `LARP_TUNED_PROGRAMS` off: every program's key, form and lowering as before it was there. On:
+    /// those of the table's programs are others, and no other program's.
+    #[test]
+    fn the_tuned_programs_have_keys_of_their_own_only_when_asked_for() {
+        let p = cs_program(true, [64, 1, 1]);
+        let others = [0xDEAD_BEEF_CAFE_0001, 0x1aa2_47ed_3653_b616, 0x9991_e29f_eaa2_6e3e, OWN_BARRIERS[0].0];
+        let mut tags = Vec::new();
+        for (h, known) in TUNED.iter().map(|t| (t.hash, true)).chain(others.map(|h| (h, false))) {
+            let [off, on] = [false, true].map(|set| {
+                with_tuned(set, || {
+                    let key = digest(h, &p, true, &mut tags);
+                    (key, tags.clone(), rule_of(h), lowering_of(h))
+                })
+            });
+            assert!(!off.1.contains(&29), "{h:016x}");
+            assert_eq!(on.1.contains(&29), known, "{h:016x}");
+            assert_eq!(on.0 != off.0, known, "{h:016x}");
+            if let Some(t) = TUNED.iter().find(|t| t.hash == h) {
+                assert_eq!(on.2, if t.waves == Waves::Slots { Some(Rule::LocalWaves) } else { off.2 }, "{h:016x}");
+                assert_eq!(on.3, Lowering { own_barriers: t.own_lds, ..off.3 }, "{h:016x}");
+            } else {
+                assert_eq!((on.2, on.3), (off.2, off.3), "{h:016x}");
+            }
+        }
+        // (the code the pieces make is in the key: another piece, another key)
+        let key = |code: &[u8]| {
+            let mut p = cs_program(true, [64, 1, 1]);
+            p.code = code.to_vec();
+            with_tuned(true, || digest(TUNED[0].hash, &p, true, &mut Vec::new()))
+        };
+        assert_ne!(key(&vec![0; TUNED[0].len]), key(&vec![1; TUNED[0].len]));
+    }
+
+    /// The title's programs (not in the repository: read from the folder `LARP_TUNED_DIR` names, each
+    /// `<hash>.compute.cdxil`, passed without it), for a host of 32-lane waves: each entry is of its
+    /// program, which runs the title's code and form when the switch is off and the entry's when it is
+    /// on, with the group barriers it says. `LARP_TUNED_OUT`: a folder for both translations, to
+    /// compare off the card (written whatever the test then finds wrong, which it says at the end).
+    #[test]
+    fn the_tuned_programs_translate_with_few_barriers() {
+        let Some(dir) = std::env::var_os("LARP_TUNED_DIR") else { return };
+        super::super::set_host_max_wave(32);
+        // (barriers the module waits at with the entry, of the title's own and ours)
+        let waits: std::collections::BTreeMap<u64, u32> = [
+            (0x4e9b_58cc_637d_9272, 4),
+            (0xb8f3_f797_9d6b_bc50, 4),
+            (0x6735_3810_417f_6c19, 2),
+            (0xeae3_498e_6553_afa8, 2),
+            (0xfd46_5200_3220_8bed, 1),
+            (0xb131_7a69_b110_72be, 5),
+            (0x4842_6bae_580a_080c, 0),
+            (0x10ef_cf59_eb60_cca7, 50),
+            (0x9d1d_228b_02e5_6a96, 1),
+            (0x2809_db6c_31de_483d, 1),
+            (0x2561_af95_77c4_7289, 1),
+            (0x6608_1415_3af4_3185, 4),
+        ]
+        .into();
+        let mut wrong = Vec::new();
+        for t in TUNED {
+            let h = t.hash;
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{h:016x}.compute.cdxil"))).unwrap();
+            let c = Container::parse(&bytes).unwrap();
+            assert_eq!(hash(&c), h);
+            let p = super::super::translated_program(&c).unwrap();
+            assert_eq!((p.code.len(), code_key(&p.code)), (t.len, t.fnv), "{h:016x}");
+            let crate::native::StageIo::Cs(cs) = p.io else { panic!("not compute") };
+            assert!(t.own_lds.is_none_or(|n| 4 * n <= cs.lds_bytes()), "{h:016x}: {} bytes", cs.lds_bytes());
+            assert!(t.lds.is_none_or(|n| cs.lds_bytes() < n), "{h:016x}: {} bytes", cs.lds_bytes());
+            let memory = [false, true].map(|set| with_tuned(set, || lds_bytes(&p.code, &cs)));
+            assert_eq!(memory, [cs.lds_bytes(), t.lds.unwrap_or(cs.lds_bytes())], "{h:016x}");
+            let [off, on] = [false, true].map(|set| {
+                with_tuned(set, || {
+                    let shader = super::super::translate(&bytes).unwrap_or_else(|e| panic!("{h:016x}: {e}"));
+                    (p.patched_code(), rules_for(&bytes), shader.dxil, super::super::waits(), super::super::form_taken())
+                })
+            });
+            eprintln!("{h:016x}: {} barriers, \"{}\" -> {}, \"{}\"", off.3, off.4, on.3, on.4);
+            // (both translations, for a comparison off the card)
+            if let Some(out) = std::env::var_os("LARP_TUNED_OUT") {
+                for (side, dxil) in [("off", &off.2), ("on", &on.2)] {
+                    std::fs::write(std::path::Path::new(&out).join(format!("{h:016x}.{side}.dxil")), dxil).unwrap();
+                }
+            }
+            for (right, what) in [
+                (off.0 == p.code, "another code with the switch off"),
+                ((on.0 == p.code) == t.code.is_empty(), "not the entry's code with it on"),
+                (off.1 != on.1, "one key for both"),
+                (off.2 != on.2, "the same translation"),
+                ((on.4 == "local waves, the idiom (by hash)") == (t.waves == Waves::Slots), "another form"),
+                ((on.4 == "local waves, each half's own (by hash)") == (t.waves == Waves::Halves), "another form"),
+                (on.3 == waits[&h], "other barriers than it says"),
+            ] {
+                if !right {
+                    wrong.push(format!("{h:016x}: {what} ({} barriers, \"{}\")", on.3, on.4));
+                }
+            }
+        }
+        super::super::set_host_max_wave(0);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
 //~ end

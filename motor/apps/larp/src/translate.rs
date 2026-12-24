@@ -210,6 +210,9 @@ pub fn run(
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE").filter(|d| !d.is_empty()) {
+        return save_all(&paths, Path::new(&dir), threads);
+    }
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -346,6 +349,52 @@ pub fn run(
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
+    Ok(())
+}
+
+/// FAVELA (23/12): with `LARP_SHADER_SAVE=<dir>` the translations alone, each as the game makes and
+/// saves it (`shader_replace::save_forms`), and no tally: a folder of a form of the translator for
+/// `LARP_SHADER_TWIN`, made without the game.
+fn save_all(paths: &[PathBuf], dir: &Path, threads: usize) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let files: Vec<PathBuf> = paths
+        .iter()
+        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
+        .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
+        .map(walkdir::DirEntry::into_path)
+        .collect();
+    let next = AtomicUsize::new(0);
+    // Programs saved, their translations, and the containers without a translation.
+    let done = [const { AtomicUsize::new(0) }; 3];
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(files.len()) {
+            s.spawn(|| {
+                while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Ok(data) = std::fs::read(file) else { continue };
+                    for source in sources(&data) {
+                        let Some(bytes) = source.bytes() else { continue };
+                        // (Each container by its own hash, as the game asks for it: two of the same
+                        // code are two programs.)
+                        let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                        match shader_replace::save_forms(dir, &bytes, &hash) {
+                            Ok(forms) => {
+                                done[0].fetch_add(1, Ordering::Relaxed);
+                                done[1].fetch_add(forms, Ordering::Relaxed);
+                            }
+                            Err(_) => {
+                                done[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let [programs, forms, without] = done.map(AtomicUsize::into_inner);
+    println!(
+        "saved        {forms} translations of {programs} programs in {} ({without} containers without a translation)",
+        dir.display()
+    );
     Ok(())
 }
 

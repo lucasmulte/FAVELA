@@ -41,6 +41,8 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+pub(crate) mod by_size;
+
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
 // Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
 // methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
@@ -85,17 +87,18 @@ groupshared uint changed_count;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
-    // Bit 3: the check of one dispatch record executed as made (one group,
-    // diagnostics): budget word 7 counts a record that asks more than
-    // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
-    // tag of a program whose record did. No record is active then: nothing
-    // else is charged or written.
+    // Bit 3: the check of one dispatch record (one group): budget word 7
+    // counts a record that asks more than 65,535 groups in a dimension (in
+    // x, than as many parts of 65,535 as `records` says hold; one where it
+    // is executed as made), word 8 takes the largest x, word 9 the tag of a
+    // program whose record did. No record is active then: nothing else is
+    // charged or written.
     if ((has_count & 8u) != 0) {
         if (id.x == 0) {
             uint at = args_offset / 4u;
             uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
             uint was;
-            if (max(given.x, max(given.y, given.z)) > 65535u) {
+            if (given.x > max(records, 1u) * 65535u || max(given.y, given.z) > 65535u) {
                 InterlockedAdd(budget[7], 1u, was);
                 InterlockedMax(budget[9], count_offset, was);
             }
@@ -543,8 +546,7 @@ pub(crate) fn bound_guarded(
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
-/// The check of a record executed as made ([`record_check`]).
-#[cfg(feature = "diagnostics")]
+/// The check of a record ([`record_check`]).
 const CHECK: u32 = 8;
 
 /// Why an indirect dispatch of a program with a group base is executed as
@@ -561,12 +563,17 @@ pub(crate) enum Bound {
     /// own (the classified gathers, at most 9,180 at 2160p; the
     /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
     Writer = 1,
-    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
+    /// The writer adds once per 16x16 tile of the screen (at most 32,640). For the
+    /// [`REFLECTION_FILTERS`] that is the title's own record alone: at global illumination ultra
+    /// they are dispatched from another one, of four groups a tile, which can pass the limit.
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
     /// every such record ([`record_check`]).
     Unread = 3,
+    /// One of [`OVER`] at a render size that keeps its record at or below
+    /// the limit (`LARP_SPLIT_BY_SIZE`, [`by_size`]).
+    Size = 4,
 }
 
 /// The programs whose indirect dispatches are executed in parts
@@ -590,13 +597,42 @@ const OVER: &[&str] = &[
 /// FAVELA (2026-12-20): the programs that a diagnostics build saw ask more than [`PART`] groups at
 /// global illumination ultra only (up to 174,132, `split_report`), or whose record can by its size
 /// there: executed in parts too with `LARP_GI_ULTRA_SPLIT=1`. By hash, in order.
+///
+/// The Primary light probes (23/12): a group is 32 texels of a probe's radiance map, so a probe of
+/// ultra's 32 x 32 takes 32 groups where one of high's 16 x 16 takes 8, and up to 4,096 are made in
+/// a frame: 131,072 groups (seen in the same logs, up to 3.8 records a frame past the limit; at high
+/// 32,768 at most). A cut there leaves the later half of the probes with the light they had.
+///
+/// What a card makes of such a record Direct3D 12 does not say. An NVIDIA one ran all of it (23/12, an
+/// RTX 50 on driver 621.47, a counter for each group): 65,536, 100,000 and 174,132 groups in x, each
+/// once, in the time the four parts take. In y and z it took the count's low 16 bits: of 65,536 none
+/// ran, of 100,000 the first 34,464. (WARP stops at 65,535 in all three.)
 const OVER_AT_ULTRA: &[&str] = &[
+    "0b66319d2ec8ee68", // Primary_GenerateShaderBins: the rays' own record
+    "27eda70a9b51b1b7", // Primary_SpatialFilter: the probes shaded, in two records
+    "2fe078146e7045ff", // Primary_Shade: the same two
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar, the probes' rays: 32 groups a probe
+    "4a1a6cda9de2974b", // Primary_ShadeCopy: the probes copied
     "6d7fe7745ab9c6d8", // the reflections' trace: 93,600 groups of 32 rays at most (the title's list)
     "cfd83392ec9ae408", // Primary_GatherCopy: seen
     "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH: seen
 ];
 
-/// `LARP_GI_ULTRA_SPLIT=1` (off unless set): [`OVER_AT_ULTRA`].
+/// The reflections' two spatial filters, `CS_SpatialFilter_Std` and `CS_SpatialFilter`. The title
+/// dispatches them from a record of one group a tile at every size ([`Bound::Screen`]: 32,640 at most).
+/// Where the reflections are traced at the screen's resolution (global illumination ultra) the layer
+/// takes the record of four groups a tile instead (`LARP_GI_ULTRA_TILES`, `crate::draw`
+/// `sr_filter_record_on`): 57,600 groups at 2560x1440, 129,600 at 3840x2160 (130,560 with a last row
+/// of tiles begun). That function sends that record in parts by the picture's size where it passes
+/// [`PART`], whatever [`bounded`] says and with no switch of its own; so these two are not among
+/// [`OVER_AT_ULTRA`], which would put them in parts below the limit too.
+pub(crate) const REFLECTION_FILTERS: [&str; 2] = ["63381c3250b287fa", "ff6fdf23ce0b9048"];
+
+/// `LARP_GI_ULTRA_SPLIT=1` (off unless set, on every card): [`OVER_AT_ULTRA`]. For a card that stops at
+/// the limit: an NVIDIA one does not. In parts a record charges the list's budget of work, 64 threads a
+/// group: all of these at their most are 67 million of its 134. NOT TESTED on an AMD card, where the
+/// authors of another engine (Victory Bogdy, their change 349) saw parts of this kind right before the
+/// card hung (RX 6900 XT, RX 7700 XT): never on there by itself.
 fn split_at_ultra() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -604,8 +640,11 @@ fn split_at_ultra() -> bool {
         if on {
             tracing::info!(
                 target: "larp_gpu::host",
-                "gi ultra: LARP_GI_ULTRA_SPLIT: the rays' indirect dispatches that can pass 65,535 groups \
-                 (6d7fe774, cfd83392, f22a76fc) go in parts"
+                programs = OVER_AT_ULTRA.len(),
+                "gi ultra: LARP_GI_ULTRA_SPLIT: the indirect dispatches that can pass 65,535 groups at ultra go in \
+                 parts: the rays of the reflections (6d7fe774) and of the screen's probes (f22a76fc), and the six of \
+                 the light probes (3592426e, 0b66319d, cfd83392, 4a1a6cda, 2fe07814, 27eda70a); not tested on an AMD \
+                 card, where another engine saw such parts right before a hang (RX 6900 XT, RX 7700 XT)"
             );
         }
         on
@@ -641,7 +680,7 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("5d31643ffcd84085", Bound::Writer), // Gather_Classified_27
     ("5d6ccbb896943e8f", Bound::Screen), // NearPlaneTileClassificationSingleRender
     ("5e197ce95da2d6ad", Bound::Writer), // GatherRaymarchedLocalLightsClassified22
-    ("63381c3250b287fa", Bound::Screen), // SpatialFilter_Std
+    ("63381c3250b287fa", Bound::Screen), // SpatialFilter_Std: the title's own record (REFLECTION_FILTERS)
     ("6697dff15287e544", Bound::Writer), // GatherRaymarchedLocalLightsClassified16
     ("6f47c21364591991", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck
     ("7398df71d31fc190", Bound::Writer), // GatherRaymarchedLocalLightsClassified4
@@ -697,7 +736,7 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ede59e0c382bd4d9", Bound::Writer), // Gather_Classified_30
     ("fb251bdc3c450bd3", Bound::Writer), // GatherRaymarchedLocalLightsClassified25
     ("fc5e66f8f873d3bb", Bound::Cpu), // BatchCullMeshlets_Prev
-    ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
+    ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter: the title's own record (REFLECTION_FILTERS)
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
@@ -715,7 +754,7 @@ fn bounded_with(hash: &str, ultra: bool) -> Option<Bound> {
 
 #[cfg(test)]
 mod ultra_tests {
-    use super::{OVER, OVER_AT_ULTRA, PART, SPLIT, bounded_with};
+    use super::{Bound, OVER, OVER_AT_ULTRA, PART, REFLECTION_FILTERS, SPLIT, bounded_with};
 
     #[test]
     fn the_ultra_programs_go_in_parts_only_when_asked() {
@@ -726,26 +765,73 @@ mod ultra_tests {
             assert!(bounded_with(hash, true).is_none(), "{hash}");
         }
         for ultra in [false, true] {
-            assert!(bounded_with("63381c3250b287fa", ultra).is_some());
             assert!(OVER.iter().all(|h| bounded_with(h, ultra).is_none()));
         }
         assert!(174_132 <= SPLIT * PART, "the most seen");
     }
+
+    /// The table's word on the reflections' filters is of the title's own record, one group a tile, with
+    /// the switch and without: the record of four groups a tile is not its to judge (`crate::draw`
+    /// `water_tests` has the other half).
+    #[test]
+    fn the_reflections_filters_are_bounded_by_the_titles_own_record_only() {
+        let tiles = |width: u32, height: u32| width.div_ceil(16) * height.div_ceil(16);
+        assert_eq!((tiles(3840, 2160), tiles(3840, 2176)), (32_400, 32_640));
+        assert!(tiles(3840, 2176) <= PART);
+        for hash in REFLECTION_FILTERS {
+            assert!(!OVER.contains(&hash) && !OVER_AT_ULTRA.contains(&hash), "{hash}");
+            for ultra in [false, true] {
+                assert_eq!(bounded_with(hash, ultra), Some(Bound::Screen), "{hash}");
+            }
+        }
+    }
+
+    /// The Primary probes' records by their size: 4,096 probes of `res` x `res` texels, 32 a group.
+    #[test]
+    fn a_frame_of_light_probes_passes_the_limit_at_ultra_only() {
+        let groups = |res: u32| 4_096 * (res * res / 32);
+        assert!(groups(16) <= PART);
+        assert!(groups(32) > PART && groups(32) <= SPLIT * PART);
+        for hash in [
+            "3592426e3e9142d8", "0b66319d2ec8ee68", "cfd83392ec9ae408", "4a1a6cda9de2974b", "2fe078146e7045ff",
+            "27eda70a9b51b1b7",
+        ] {
+            assert!(OVER_AT_ULTRA.contains(&hash), "{hash}: a record of so many groups");
+        }
+    }
 }
 
-/// Diagnostics: in `list`, before the execution of the record at `src` of a
-/// program [`bounded`] exempts, one group of the clamp's pipeline that reads
-/// the record and notes in the list's budget words whether a dimension
-/// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
+/// In `list`, before the execution of the record at `src` of a program
+/// [`bounded`] exempts (diagnostics), or of one that goes in `parts` parts by
+/// its render size ([`by_size`]), one group of the clamp's pipeline that reads
+/// the record and notes in the list's budget words whether it asks for more
+/// than the parts hold, [`PART`] groups each in x and as many in y and z
+/// (word 7), and the largest x (word 8). It writes no record
 /// and charges no budget: no barrier after it. The title's barrier that
 /// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
 /// orders it. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). False, with nothing recorded, if the
 /// record or the clamp is not there.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
-    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
+pub(crate) fn record_check(list: &HostList, src: (&ID3D12Resource, u64), parts: u32, tag: u32) -> bool {
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
+    if validate_layout((2, 12, 1), src.1, None).is_none() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
+    record_check_at(c, &list.list, budget, src, parts, tag)
+}
+
+/// [`record_check`] into `l`, its budget words at `budget`.
+fn record_check_at(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    parts: u32,
+    tag: u32,
+) -> bool {
+    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
@@ -755,13 +841,11 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
-    list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    let constants = [2u32, 12, parts, args_offset, CHECK, tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
-    // budget's words 7 and 8, by atomics.
+    // budget's words 7 to 9, by atomics.
     unsafe {
-        let l = &list.list;
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
@@ -782,6 +866,20 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
 #[cfg(feature = "diagnostics")]
 pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The budget words 7, 8 and 9 of a list's last run, as [`record_check`]
+/// left them.
+pub(crate) fn checked(words: [u32; 3]) {
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let [over, largest, tag] = words.map(u64::from);
+        EXEMPT_ASKED[0].fetch_add(over, Relaxed);
+        EXEMPT_ASKED[1].fetch_max(largest, Relaxed);
+        EXEMPT_ASKED[2].fetch_max(tag, Relaxed);
+    }
+    by_size::checked(words);
+}
 
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
@@ -915,7 +1013,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{IN_PARTS, SOURCE, make_for, record_check_at, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -947,6 +1045,99 @@ mod clamp_shader_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    /// The check of records on WARP (the processor, never the card): one that asks for more than its
+    /// parts hold is counted with its program's tag, the largest x is kept, and nothing is charged.
+    #[test]
+    fn the_check_counts_the_records_over_their_parts() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+
+        const TAG: u32 = 0xcad2_edef;
+        // (record, parts, whether it asks for more than they hold)
+        let cases: [([u32; 3], u32, bool); 13] = [
+            ([0, 1, 1], 1, false),
+            ([43_368, 1, 1], 1, false),
+            ([65_535, 1, 1], 1, false),
+            ([65_536, 1, 1], 1, true),
+            ([1, 65_536, 1], 1, true),
+            ([86_736, 1, 1], 1, true),
+            ([86_736, 1, 1], 2, false),
+            ([131_070, 1, 1], 2, false),
+            ([131_071, 1, 1], 2, true),
+            ([259_200, 1, 1], 4, false),
+            ([262_141, 1, 1], 4, true),
+            ([1, 1, 65_536], 4, true),
+            ([u32::MAX; 3], 4, true),
+        ];
+        const SLOT: usize = 64;
+        let bytes = (cases.len() * SLOT) as u64;
+        // SAFETY: a device of the test's own, its mapped buffers written before the list runs and read
+        // after the fence says it has.
+        let words = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let clamp = make_for(&device).expect("the clamp's pipeline");
+            let shared = || {
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                    .unwrap();
+                let made = made.unwrap();
+                let mut at = std::ptr::null_mut();
+                made.Map(0, None, Some(&mut at)).unwrap();
+                std::ptr::write_bytes(at.cast::<u8>(), 0, bytes as usize);
+                (made, at.cast::<u32>())
+            };
+            let ((records, records_at), (budget, budget_at)) = (shared(), shared());
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            for (k, (record, parts, _)) in cases.iter().enumerate() {
+                records_at.add(k * SLOT / 4).cast::<[u32; 3]>().write(*record);
+                let own = budget.GetGPUVirtualAddress() + (k * SLOT) as u64;
+                assert!(record_check_at(&clamp, &list, own, (&records, (k * SLOT) as u64), *parts, TAG));
+            }
+            // (An offset that is no record's place records nothing.)
+            assert!(!record_check_at(&clamp, &list, budget.GetGPUVirtualAddress(), (&records, 2), 1, TAG));
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+            cases.iter().enumerate().map(|(k, _)| budget_at.add(k * SLOT / 4).cast::<[u32; 10]>().read()).collect::<Vec<_>>()
+        };
+        for ((record, parts, over), words) in cases.iter().zip(&words) {
+            let said = format!("{record:?} in {parts}: {words:?}");
+            assert_eq!(words[7], u32::from(*over), "{said}");
+            assert_eq!(words[8], record[0], "{said}");
+            assert_eq!(words[9], if *over { TAG } else { 0 }, "{said}");
+            assert_eq!(words[..7], [0; 7], "nothing is charged or counted: {said}");
+        }
     }
 
     #[test]

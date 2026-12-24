@@ -2109,6 +2109,15 @@ impl Shadow {
         self.owned
     }
 
+    /// For the heap pass (`crate::draw::PassCopies`): nothing for a copy
+    /// that an ask brings up to date; for one an ask only holds
+    /// ([`Shadow::only_held`], [`Shadow::owned_use`]), the buffer object it
+    /// is the copy of, if it is one's. The answer is the same for as long as
+    /// the copy lives.
+    pub(crate) fn held_alone(&self) -> Option<Option<Arc<crate::bufobj::Object>>> {
+        self.owned.then(|| self.uploaded.clone())
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -2585,6 +2594,8 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        // (memory of every kind below: the list's own copies of it, `LARP_CARD_CONSTANTS_KEPT`)
+        list.card_wrote(address as usize, len as usize);
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.

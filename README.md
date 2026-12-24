@@ -115,7 +115,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.30**, com o motor <!--motor-0.6.30-->**motor a definir**<!--/motor-->:
+**Versão 0.6.30**, com o motor <!--motor-0.6.30-->**FAVELA-46** (commit [`3be5951`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Motor mais rápido:** 4,5 a 5 ms a menos por quadro em cenas paradas, em 4K com tudo no Ultra, medido em um só PC. Com a cidade cheia, esse PC ainda fica entre 20 e 25 FPS.
 - **Controle certo no Início:** o seu controle aparece com o nome e o desenho dele.

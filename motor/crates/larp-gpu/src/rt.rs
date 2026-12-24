@@ -117,6 +117,10 @@ pub(crate) mod census;
 mod repeats;
 /// `LARP_RT_TRAIL=1`: the title's updates noted at its call and made by a thread of ours.
 pub(crate) mod trail;
+/// `LARP_RT_AHEAD=1`: the title's updates made ready by threads of ours, recorded where they were.
+mod ahead;
+/// `LARP_RT_UPDATES_LEAN=1`: the title's updates made ready, held and recorded with only what they change.
+pub(crate) mod lean;
 mod cards;
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -556,6 +560,11 @@ fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
     }
 }
 
+/// The bytes of a copy of `geometries` geometries with `triangles` triangles.
+fn copy_bytes(geometries: u64, triangles: u64) -> u64 {
+    4 * (geometries + 2) + 36 * triangles
+}
+
 /// The bytes of a copy of `geometries`, with their triangles.
 fn copy_len<'a>(geometries: impl Iterator<Item = &'a D3D12_RAYTRACING_GEOMETRY_DESC>) -> (u64, u64) {
     let (mut n, mut triangles) = (0u64, 0u64);
@@ -563,7 +572,7 @@ fn copy_len<'a>(geometries: impl Iterator<Item = &'a D3D12_RAYTRACING_GEOMETRY_D
         n += 1;
         triangles += u64::from(triangles_of(g));
     }
-    (4 * (n + 2) + 36 * triangles, triangles)
+    (copy_bytes(n, triangles), triangles)
 }
 
 /// Positions' counts ([`POS`]): copies written (and of them in their own range again), their
@@ -851,6 +860,10 @@ fn take_rt_buffer(
     state: D3D12_RESOURCE_STATES,
     what: &'static str,
 ) -> Option<(ID3D12Resource, Option<PooledRtBuffer>)> {
+    #[cfg(all(test, not(feature = "diagnostics")))]
+    if let Some(given) = lean::on_a_list::memory(what, size) {
+        return given.map(|m| (m.buffer, m.pooled));
+    }
     if !rt_pool() {
         return buffer(size, state, what).map(|r| (r, None));
     }
@@ -2588,6 +2601,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
+    let _kept = crate::timeline::span(crate::timeline::What::Build, count, 0);
     repeats::timed(repeats::WHOLE, || built_now(ready, list, count, descs));
     repeats::due();
 }
@@ -2596,6 +2610,26 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 fn built_now(ready: &Ready, list: usize, count: u64, descs: *const u8) {
     // (`LARP_RT_TRAIL=1`: noted, and made by a thread of ours.)
     let Err(_still) = trail::push(list, count, descs as u64) else { return };
+    // (`LARP_RT_AHEAD=1`: noted and held, its jobs left to threads of ours.)
+    if ahead::push(list, count, descs as u64) {
+        return;
+    }
+    // (`LARP_RT_UPDATES_LEAN=1`: made ready with what an update changes alone, and held.)
+    if lean::push(ready, list, count, descs as u64) {
+        return;
+    }
+    let jobs = call_jobs(ready, count, descs);
+    lean::check::call(ready, count, descs as u64, &jobs);
+    // (`LARP_RT_BUILD_MERGE=1`: held to the list's next work.)
+    repeats::timed(repeats::HOLD, || {
+        let Some(jobs) = hold::push(list, jobs) else { return };
+        record(list, jobs, false);
+    });
+}
+
+/// The jobs of a build call's `count` descriptions at `descs`, as they are now; what they read
+/// is in [`COPIES`].
+fn call_jobs(ready: &Ready, count: u64, descs: *const u8) -> Vec<Job> {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
@@ -2637,11 +2671,7 @@ fn built_now(ready: &Ready, list: usize, count: u64, descs: *const u8) {
             jobs.push(job);
         }
     }
-    // (`LARP_RT_BUILD_MERGE=1`: held to the list's next work.)
-    repeats::timed(repeats::HOLD, || {
-        let Some(jobs) = hold::push(list, jobs) else { return };
-        record(list, jobs, false);
-    });
+    jobs
 }
 
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
@@ -3682,7 +3712,7 @@ fn geometry(
         }
         // 53 ([`describe`] takes no other)
         _ => {
-            let len = crate::bvh::packed_indices(ib);
+            let len = lean::packed(ib);
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
@@ -3721,6 +3751,17 @@ fn geometry(
     Ok((desc, decode, positions, transform_bytes, seen))
 }
 
+/// `l`'s upload memory for `n` transforms, 48 bytes each: its card address and where it is
+/// written.
+fn transforms_memory(l: &HostList, n: usize) -> Option<(u64, *mut u8)> {
+    let len = 48 * n as u64;
+    #[cfg(all(test, not(feature = "diagnostics")))]
+    if let Some(given) = lean::on_a_list::memory(lean::on_a_list::TRANSFORMS, len) {
+        return given.map(|m| (m.gpu, m.data));
+    }
+    l.scratch(len)
+}
+
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
 /// 16 bytes, as D3D12 asks), and points their geometries' `Transform3x4` there. Without
 /// upload memory the jobs that have transforms are taken out (counted: no buffer) and their
@@ -3731,7 +3772,7 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
     if n == 0 {
         return;
     }
-    let Some((gpu, data)) = l.scratch(48 * n as u64) else {
+    let Some((gpu, data)) = transforms_memory(l, n) else {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         let mut m = map();
         jobs.retain(|j| {
@@ -3910,6 +3951,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         crate::hitch::tally(crate::hitch::Tally::StructuresBuilt, jobs.len() as u64 - updated);
     }
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    // (`LARP_RT_UPDATES_LEAN=check` alone listens to what the list is given.)
+    let heard = lean::check::listens();
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3945,10 +3988,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     // (the vertex count bounds the decoded indices: larpcity/larp#2004)
                     let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
                     let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    let groups = triangles.div_ceil(2).div_ceil(64).max(1);
+                    if heard {
+                        lean::check::dispatched(&constants, &[source], base + at, groups);
+                    }
                     l.list.SetComputeRoot32BitConstants(0, DECODE_ROOT.constants, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                    l.list.Dispatch(groups, 1, 1);
                     job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
                 at += decoded_indices(triangles);
@@ -3963,10 +4010,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [vertices, stride, bias as u32, 0];
+                    let groups = vertices.div_ceil(64).max(1);
+                    if heard {
+                        lean::check::dispatched(&constants, &[source], base + at, groups);
+                    }
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    l.list.Dispatch(groups, 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -4072,15 +4123,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push((out, pooled));
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.counts));
-        barriers.push(uav_barrier_for(&ready.copies._pool));
-        barriers.extend(written.iter().map(|(w, _)| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
-        // SAFETY: an open list, live buffers in unordered access (a pooled one promoted to it
-        // from the common state by its first use above).
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        wait_for_inputs(ready, l, written.iter().map(|w| &w.0));
     }
     // (Whether the decoded inputs or instances were written above, for the barrier before the
     // builds; the buffers are kept, or held to go back to the pool, by the list.)
@@ -4404,48 +4447,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // have been read by a dispatch before it. Skip the UAV barrier when the decode/instances
     // block above just emitted one with no GPU work in between.
     let narrow = rt_narrow_barriers();
-    let mut before = Vec::with_capacity(3);
-    if !wrote_inputs {
-        if narrow {
-            // All earlier shading (inline ray queries of draws included) and builds before the
-            // shared pools are written again or structures built (larpcity/larp#6316).
-            // SAFETY: an open list.
-            unsafe {
-                rt_global_barrier(
-                    l,
-                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                )
-            };
-        } else {
-            before.push(uav_barrier());
-        }
-    }
-    if scratch_pooled.is_some()
-        && let Some(s) = &scratch
-    {
-        before.push(transition(s, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
     // On RDNA 2 the card writes the sizes in its own memory first ([`cards`]); without that
     // buffer, straight to where the CPU reads them, as on the others.
     let staged = post.as_ref().filter(|_| cards::rdna2() && slots > 0).and_then(|_| {
         buffer(8 * u64::from(slots), D3D12_RESOURCE_STATE_COMMON, "ray tracing sizes")
     });
-    if let Some(p) = &post {
-        let written = staged.as_ref().unwrap_or(&p.resource);
-        before.push(transition(written, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
-    if !before.is_empty() {
-        // SAFETY: an open list; the post-build buffer (and a pooled scratch) is in the common state.
-        unsafe { l4.ResourceBarrier(&before) };
-    }
+    let sizes = post.as_ref().map(|p| staged.as_ref().unwrap_or(&p.resource));
+    wait_before_builds(l, !wrote_inputs, scratch.as_ref().filter(|_| scratch_pooled.is_some()), sizes);
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -4495,33 +4503,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            if heard {
+                lean::check::built(desc, info.as_ref().map(|i| i.DestBuffer));
+            }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        if narrow {
-            // The builds' writes before what reads the structures (top-level builds, ray
-            // queries of any stage, copies and compaction), without holding graphics waves on
-            // everything (larpcity/larp#6316).
-            let sync_before = if writes.is_empty() {
-                D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-            } else {
-                D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            };
-            rt_global_barrier(
-                l,
-                sync_before,
-                D3D12_BARRIER_SYNC_ALL_SHADING
-                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                    | D3D12_BARRIER_SYNC_COPY
-                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                    | D3D12_BARRIER_ACCESS_COPY_SOURCE,
-            );
-        } else {
-            l4.ResourceBarrier(&[uav_barrier()]);
-        }
+        wait_for_builds(l, !writes.is_empty());
         if let (Some(staged), Some(p)) = (&staged, &post) {
             // (every slot under `slots` is a build's of this list; the buffer the CPU reads is
             // left as the builds leave it on the other cards)
@@ -4544,12 +4531,108 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     passes
 }
 
+/// Behind the passes that wrote a call's decoded inputs and instances (`written`): its copies of
+/// positions and its builds read them, and the pool and the counters as earlier passes left them.
+fn wait_for_inputs<'a>(ready: &Ready, l: &HostList, written: impl ExactSizeIterator<Item = &'a ID3D12Resource>) {
+    let mut barriers = Vec::with_capacity(written.len() + 2);
+    barriers.push(uav_barrier_for(&ready.counts));
+    barriers.push(uav_barrier_for(&ready.copies._pool));
+    barriers.extend(
+        written.map(|w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)),
+    );
+    // SAFETY: an open list, live buffers in unordered access (a pooled one promoted to it from
+    // the common state by its first use in the passes).
+    unsafe { l.list.ResourceBarrier(&barriers) };
+}
+
+/// Before a call's copies of positions and its builds: the wait for the work recorded ahead of
+/// them, where they wrote none of their inputs (`ahead`: else [`wait_for_inputs`] waited), and
+/// what the builds write out of the common state, a `scratch` of the pool and the buffer of the
+/// compacted `sizes`.
+fn wait_before_builds(l: &HostList, ahead: bool, scratch: Option<&ID3D12Resource>, sizes: Option<&ID3D12Resource>) {
+    let mut before = Vec::with_capacity(3);
+    if ahead {
+        before.extend(wait_for_work_before(l));
+    }
+    let written = [scratch, sizes].into_iter().flatten();
+    before.extend(written.map(|b| transition(b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)));
+    if !before.is_empty() {
+        // SAFETY: an open list; both buffers are in the common state.
+        unsafe { l.list.ResourceBarrier(&before) };
+    }
+}
+
+/// Before a call's builds and copies of positions that wrote none of their inputs: the wait for
+/// what was recorded ahead of them, recorded here ([`rt_narrow_barriers`]) or given back to go with
+/// the call's others.
+fn wait_for_work_before(l: &HostList) -> Option<D3D12_RESOURCE_BARRIER> {
+    if !rt_narrow_barriers() {
+        return Some(uav_barrier());
+    }
+    // All earlier shading (inline ray queries of draws included) and builds before the
+    // shared pools are written again or structures built (larpcity/larp#6316).
+    // SAFETY: an open list.
+    unsafe {
+        rt_global_barrier(
+            l,
+            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        )
+    };
+    None
+}
+
+/// Behind a call's builds (and its `copies` of positions, if it had any): what reads the
+/// structures waits for them.
+fn wait_for_builds(l: &HostList, copies: bool) {
+    if !rt_narrow_barriers() {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        return;
+    }
+    // The builds' writes before what reads the structures (top-level builds, ray
+    // queries of any stage, copies and compaction), without holding graphics waves on
+    // everything (larpcity/larp#6316).
+    let sync_before = if copies {
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+    } else {
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+    };
+    // SAFETY: an open list.
+    unsafe {
+        rt_global_barrier(
+            l,
+            sync_before,
+            D3D12_BARRIER_SYNC_ALL_SHADING
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        )
+    };
+}
+
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
 fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
+    #[cfg(all(test, not(feature = "diagnostics")))]
+    if let Some(given) = lean::on_a_list::memory(lean::on_a_list::SIZES, qwords * 8) {
+        return given.map(|m| Arc::new(PostBuild { resource: m.buffer, data: m.data }));
+    }
     let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         None
@@ -4723,6 +4806,53 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     made
 }
 
+/// [`TRIANGLES`] for the geometry `d`, number `g` of its structure's `geometries`, whose triangles
+/// begin at `first` in the structure's copy: its constants, what it reads and its groups. `pool`:
+/// where a view that nothing reads may stand; `said`: [`census::note`]'s.
+fn copy_pass(
+    d: &D3D12_RAYTRACING_GEOMETRY_DESC,
+    (g, geometries): (u32, u32),
+    first: u32,
+    pool: u64,
+    said: (u32, u32),
+) -> ([u32; TRIANGLES_ROOT.constants as usize], [u64; TRIANGLES_ROOT.srvs as usize], u32) {
+    let align = |a: u64| (a & !15, (a & 15) as u32);
+    let triangles = triangles_of(d);
+    // SAFETY: triangle descriptions (`geometry` makes only those).
+    let t = unsafe { d.Anonymous.Triangles };
+    let index_size = match t.IndexFormat {
+        DXGI_FORMAT_R16_UINT => 2,
+        DXGI_FORMAT_R32_UINT => 4,
+        _ => 0,
+    };
+    // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
+    // pool's)
+    let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { pool };
+    let (vb, vbias) = align(any);
+    let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
+    let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
+    let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+    let constants = [
+        triangles,
+        first,
+        g,
+        geometries,
+        t.VertexFormat.0 as u32,
+        t.VertexBuffer.StrideInBytes as u32,
+        t.VertexCount,
+        vbias,
+        index_size,
+        ibias,
+        u32::from(t.Transform3x4 != 0),
+        tbias,
+        groups * 64,
+        said.0,
+        said.1,
+        0,
+    ];
+    (constants, [vb, ib, tf], groups)
+}
+
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
@@ -4730,46 +4860,17 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
-    let align = |a: u64| (a & !15, (a & 15) as u32);
+    let heard = lean::check::listens();
     for (k, range) in writes {
         let job = &jobs[*k];
         let said = census::note(l, job, range);
         let geometries = job.geometries.len() as u32;
         let mut first = 0u32;
         for (g, d) in job.geometries.iter().enumerate() {
-            let triangles = triangles_of(d);
-            // SAFETY: triangle descriptions (`geometry` makes only those).
-            let t = unsafe { d.Anonymous.Triangles };
-            let index_size = match t.IndexFormat {
-                DXGI_FORMAT_R16_UINT => 2,
-                DXGI_FORMAT_R32_UINT => 4,
-                _ => 0,
-            };
-            // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
-            // pool's)
-            let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
-            let (vb, vbias) = align(any);
-            let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
-            let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
-            let constants = [
-                triangles,
-                first,
-                g as u32,
-                geometries,
-                t.VertexFormat.0 as u32,
-                t.VertexBuffer.StrideInBytes as u32,
-                t.VertexCount,
-                vbias,
-                index_size,
-                ibias,
-                u32::from(t.Transform3x4 != 0),
-                tbias,
-                groups * 64,
-                said.0,
-                said.1,
-                0,
-            ];
+            let (constants, [vb, ib, tf], groups) = copy_pass(d, (g as u32, geometries), first, copies.gpu, said);
+            if heard {
+                lean::check::dispatched(&constants, &[vb, ib, tf], copies.gpu + range.at, groups);
+            }
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
             // call's decode buffer), the pool as long as the process.
             unsafe {
@@ -4780,7 +4881,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
                 l.list.Dispatch(groups, 1, 1);
             }
-            first += triangles;
+            first += triangles_of(d);
         }
         l.hold(Box::new(range.clone()));
         POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
@@ -6668,7 +6769,7 @@ mod card_tests {
     /// has one) and whether it is opaque.
     type Level = Vec<(Vec<[[f32; 3]; 3]>, bool)>;
 
-    fn buffer_on(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES, uav: bool) -> ID3D12Resource {
+    pub(super) fn buffer_on(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES, uav: bool) -> ID3D12Resource {
         let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,

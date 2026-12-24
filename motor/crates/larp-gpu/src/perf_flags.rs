@@ -189,29 +189,33 @@ pub(crate) fn object_direct() -> bool {
 /// sent (and the copy fence signalled) right after a submission's
 /// preparing, ahead of the refresh work it sets up, instead of after it
 /// (`crate::host::submit_held`). The "send early" part of larpcity/larp
-/// #6200, as PLANO-0616's P3.
+/// #6200, as PLANO-0616's P3. Each submission decides for itself, so a route
+/// may alternate it (`crate::alternate`).
 #[inline]
 pub(crate) fn feed_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let said = || {
         let on = larp_core::switch::on("LARP_FEED_EARLY");
         tracing::info!(on, "perf: fed heap copies sent ahead of the preparing (LARP_FEED_EARLY)");
         on
-    })
+    };
+    crate::alternate::held(crate::alternate::Switch::FeedEarly).unwrap_or_else(|| *ON.get_or_init(said))
 }
 
 /// `LARP_COPY_SEND_EARLY` (opt-in): a submission's batched copies
 /// (`crate::host::small_and_heap_send`) are sent and the copy fence
 /// signalled right after its preparing, and again at the usual place for
-/// what the preparing itself queued (PLANO-0616's P1).
+/// what the preparing itself queued (PLANO-0616's P1). Each submission
+/// decides for itself, so a route may alternate it (`crate::alternate`).
 #[inline]
 pub(crate) fn copy_send_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let said = || {
         let on = larp_core::switch::on("LARP_COPY_SEND_EARLY");
         tracing::info!(on, "perf: batched copies sent ahead of the preparing (LARP_COPY_SEND_EARLY)");
         on
-    })
+    };
+    crate::alternate::held(crate::alternate::Switch::CopySendEarly).unwrap_or_else(|| *ON.get_or_init(said))
 }
 
 /// `LARP_PREP_LAZY_SIG` (opt-in, FAVELA 22/12, RE do preparo): an indirect
@@ -227,6 +231,46 @@ pub(crate) fn prep_lazy_sig() -> bool {
             target: "larp_gpu::host",
             on,
             "perf: the signature of a dispatch in parts asked for only when one is made (LARP_PREP_LAZY_SIG)"
+        );
+        on
+    })
+}
+
+/// `LARP_HEAP_WATCH_INDEX` (opt-in, FAVELA 23/12): the pass over the buffer
+/// views shaders pick by index finds the watched ranges a change of host
+/// copies meets in an index by where they begin (`crate::draw`'s
+/// `WatchIndex`); off: it asks every one of them at every pass. The same
+/// slots are named.
+#[inline]
+pub(crate) fn heap_watch_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_HEAP_WATCH_INDEX");
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            "perf: the heap pass finds the ranges a change of host copies meets in an index by where they begin (LARP_HEAP_WATCH_INDEX)"
+        );
+        on
+    })
+}
+
+/// `LARP_HEAP_HOLD_ONCE` (opt-in, FAVELA 23/12): the pass over the buffer
+/// views shaders pick by index holds for the title's list all the copies it
+/// has only to hold by one count, not by a hold of each at every pass
+/// (`crate::draw`'s `PassCopies`). The same copies are held, for as long.
+/// Not in a diagnostics build, which counts the holds one by one.
+#[inline]
+pub(crate) fn heap_hold_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_HEAP_HOLD_ONCE");
+        let on = asked && !cfg!(feature = "diagnostics");
+        tracing::info!(
+            target: "larp_gpu::host",
+            on,
+            asked,
+            "perf: the heap pass holds the copies it has only to hold by one count (LARP_HEAP_HOLD_ONCE)"
         );
         on
     })

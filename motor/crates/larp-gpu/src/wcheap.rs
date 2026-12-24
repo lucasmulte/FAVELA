@@ -458,6 +458,7 @@ pub fn borrowed_releases_seen() {
 /// borrowed (the creation did not allocate it, so `gbuf_release_parts`
 /// is not told it), the object of `crate::bufobj` on it, if any, goes.
 pub fn buffer_releasing(resource: Resource) {
+    crate::list::thin::released();
     if resource.memory == 0 || resource.mem_flags & 4 != 0 {
         return;
     }
@@ -649,6 +650,10 @@ fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
 /// but read) over the heap ends what is final there before the title has
 /// its pointer, and is noted open.
 pub fn locked(lock: Lock) {
+    // (The title writes there from here on: `LARP_THIN_TASKS`.)
+    if lock.mode != 1 {
+        crate::list::thin::opened();
+    }
     lock_noted(lock);
     // LARP_UPLOAD_COPY_ASIDE: the title may write from here on, so no copy
     // of these bytes to upload memory is under way (asked once the lock is
@@ -964,6 +969,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if memory == 0 {
         return;
     }
+    crate::list::thin::released();
     // LARP_UPLOAD_COPY_ASIDE: no copy reads it once the title's allocator
     // has it back.
     crate::uploadaside::settle(memory, 0, crate::uploadaside::Why::Released);

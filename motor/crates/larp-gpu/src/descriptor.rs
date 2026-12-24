@@ -551,8 +551,20 @@ pub(crate) struct RtvRecord {
 unsafe impl Send for RtvRecord {}
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
+const _: () = assert!(size_of::<RtvRecord>() == size_of::<[u64; RtvRecord::WORDS]>());
 
 impl RtvRecord {
+    /// The record as plain words, and back.
+    pub(crate) const WORDS: usize = 5;
+    pub(crate) fn words(&self) -> [u64; Self::WORDS] {
+        // SAFETY: plain words with none left out between them (asserted: the same size).
+        unsafe { std::mem::transmute_copy(self) }
+    }
+    pub(crate) fn from_words(words: [u64; Self::WORDS]) -> Self {
+        // SAFETY: as above; every value of its fields is one of theirs.
+        unsafe { std::mem::transmute_copy(&words) }
+    }
+
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
@@ -777,7 +789,7 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
-/// `LARP_SHAPE_HASH_WIDE` (read once, off by default): the index is of one
+/// `LARP_SHAPE_HASH_WIDE` (read once, on by default since 0.6.28): the index is of one
 /// hash for the run.
 fn shape_hash_is_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -793,11 +805,22 @@ fn shape_hash_is_wide() -> bool {
     })
 }
 
+/// Where a route alternates `LARP_SHAPE_HASH_WIDE` (`crate::alternate`), the
+/// hash `shape` is looked for by on the other side than the one `h` is of:
+/// its number is put under both, so a shape has one number whichever is on.
+fn shape_hash_other(shape: &Shape, h: u64) -> Option<u64> {
+    let both = crate::alternate::listed(crate::alternate::Switch::ShapeHashWide);
+    both.then(|| [shape_hash_wide(shape), shape_hash_chain(shape)].into_iter().find(|&other| other != h)).flatten()
+}
+
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`]. It only says where to look: a shape is
-/// known by all its words, and its number is the order it came in.
+/// known by all its words, and its number is the order it came in. (A route may
+/// alternate the two hashes, `crate::alternate`: the index is then of both,
+/// [`shape_hash_other`].)
 fn shape_hash(shape: &Shape) -> u64 {
-    if shape_hash_is_wide() { shape_hash_wide(shape) } else { shape_hash_chain(shape) }
+    let wide = crate::alternate::held(crate::alternate::Switch::ShapeHashWide).unwrap_or_else(shape_hash_is_wide);
+    if wide { shape_hash_wide(shape) } else { shape_hash_chain(shape) }
 }
 
 /// The number a word pair of [`shape_hash_wide`] is met with (splitmix64).
@@ -1033,10 +1056,16 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
 
 /// The constant buffer view [`constant_words`] named.
 fn constant_of(i: u32, generation: u32) -> View {
+    let (address, size) = constant_in(i, generation);
+    View::Constant(address, size)
+}
+
+/// [`constant_of`]'s address and size.
+fn constant_in(i: u32, generation: u32) -> (u64, u32) {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
-    View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+    (payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
 /// Zeroes struct padding and unused union tail words in a placed view
@@ -1166,7 +1195,10 @@ impl Views {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
-        if self.shapes >= SHAPES {
+        // (Two places a shape where it is under two hashes: half as many fit.)
+        let other = shape_hash_other(&shape, h);
+        let room = if other.is_some() { SHAPES / 2 } else { SHAPES };
+        if self.shapes >= room {
             return None;
         }
         let at = self.shapes;
@@ -1174,6 +1206,9 @@ impl Views {
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        if let Some(Err(place)) = other.map(|other| shape_indexed(&shape, other)) {
+            SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        }
         Some(at as u32)
     }
 
@@ -2031,6 +2066,33 @@ pub(crate) fn read_raw_and_staged(handle: u64) -> ([u64; 4], Option<Record>) {
     (raw, staged_record_from_words(words))
 }
 
+/// What the 32 bytes of a view heap's slot name.
+pub(crate) enum Names {
+    /// A constant buffer view named whole in its record: its address and
+    /// its bytes.
+    Constant(u64, u32),
+    /// A view the staged views answer for (`stage`).
+    Staged(Record),
+    /// No record of ours.
+    Nothing,
+}
+
+/// What `raw` names, 32 bytes already read of a slot: what [`view`] and
+/// [`staged_record`] find in the same bytes, with nothing read again
+/// (`crate::draw`'s `listfill`, for a table nothing writes any more).
+#[inline]
+pub(crate) fn names_in(raw: &[u64; 4]) -> Names {
+    let [[tag, i], [generation, a], [b, c], [d, e]] = raw.map(|w| [w as u32, (w >> 32) as u32]);
+    if tag != VIEW_TAG {
+        return Names::Nothing;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        let (address, size) = constant_in(i, generation);
+        return Names::Constant(address, size);
+    }
+    Names::Staged(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -2224,6 +2286,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
+    // (A persistent table is not written under calls that are only written down.)
+    if kind == VIEWS_KIND {
+        crate::list::thin::views_written(dst, len);
+    }
     if dst != 0 && src != 0 {
         // Slot by slot, each write counted in its stripe ([`writing`]); from
         // the last slot back where the destination overlaps the source past
@@ -2447,6 +2513,41 @@ mod heap_retry_tests {
         assert!(heap.pending.lock().unwrap().slots.is_empty());
         let again = heap.host_with(|| true, Instant::now, |_, _| panic!("published already")).unwrap();
         assert!(std::ptr::eq(made, again));
+    }
+}
+
+#[cfg(test)]
+mod names_tests {
+    use super::*;
+
+    /// Eight words of a slot as the four a reader of whole records has.
+    fn raw(words: [u32; 8]) -> [u64; 4] {
+        std::array::from_fn(|n| u64::from(words[2 * n]) | u64::from(words[2 * n + 1]) << 32)
+    }
+
+    /// Thirty-two bytes read once name what the readers of the slot itself
+    /// find in them: a constant view its address and size, any other record
+    /// of ours the record, and bytes that are no record nothing.
+    #[test]
+    fn bytes_read_once_name_what_the_slots_readers_find() {
+        for address in [0u64, 0x10, 0x7f12_3456_7890, (1 << CONSTANT_ADDRESS_BITS) - 16] {
+            for size in [0u32, 16, 100, 256, (1 << 14) - 1, 1 << 14, 0xff00, 0x3f_ff00] {
+                let [i, generation] = constant_words(address, size).expect("named whole");
+                let bytes = raw([VIEW_TAG, i, generation, 0, 0, 0, 0, 0]);
+                assert!(matches!(names_in(&bytes), Names::Constant(a, s) if a == address && s == size));
+                assert_eq!(constant_of(i, generation), View::Constant(address, size));
+            }
+        }
+        for generation in [1, GENERATIONS, PLACED << KIND_SHIFT | 5, MIP << KIND_SHIFT | 9] {
+            let words = [VIEW_TAG, 77, generation, 1, 2, 3, 4, 5];
+            let bytes = raw(words);
+            let Names::Staged(found) = names_in(&bytes) else { panic!("a record of ours") };
+            let read = staged_record_from_words(words).expect("a record of ours");
+            assert_eq!((found.i, found.generation, found.carried), (read.i, read.generation, read.carried));
+            assert_eq!((found.i, found.generation, found.carried), (77, generation, [1, 2, 3, 4, 5]));
+        }
+        assert!(matches!(names_in(&raw([0; 8])), Names::Nothing));
+        assert!(matches!(names_in(&raw([VIEW_TAG + 1, 77, 1, 0, 0, 0, 0, 0])), Names::Nothing));
     }
 }
 

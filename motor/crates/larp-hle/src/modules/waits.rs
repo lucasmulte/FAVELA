@@ -27,6 +27,8 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::{HleModule, hle_export, runtime};
 
+mod kept;
+
 /// The place of the `Sleep(0)` a recording task skips (the return address's
 /// offset in the title's image); 0: none.
 static TASK_YIELD_PLACE: AtomicUsize = AtomicUsize::new(0);
@@ -245,7 +247,9 @@ pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    if larp_gpu::timeline::frames() != 0 {
+        exports.extend(kept::exports());
+    } else if wait_spin_us() != 0 {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }

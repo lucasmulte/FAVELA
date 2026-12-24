@@ -45,26 +45,28 @@
 //!   its last byte; the title's own stores are fenced before it is left.
 //!
 //! The queue ([`Aside`]) knows nothing of title memory: the tests drive it
-//! with plain buffers.
+//! with plain buffers. `crate::feedaside` has one of its own.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
+use crate::timeline::{self, What};
+
 /// A copy left to the copier: `len` bytes from `from` to `to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Job {
+pub(crate) struct Job {
     /// Its place in the order they were left, from 1.
-    seq: u64,
-    from: usize,
-    to: usize,
-    len: usize,
+    pub(crate) seq: u64,
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) len: usize,
 }
 
 impl Job {
     /// Whether its source shares a byte with `[at, at + len)` (a `len` of 0
     /// asks about the byte at `at`).
-    fn meets(&self, at: usize, len: usize) -> bool {
+    pub(crate) fn meets(&self, at: usize, len: usize) -> bool {
         self.from < at.saturating_add(len.max(1)) && at < self.from + self.len
     }
 }
@@ -83,13 +85,15 @@ pub(crate) enum Why {
     Released = 3,
     /// The runtime or the layer is about to write the source.
     RuntimeWrite = 4,
+    /// The title's frame ends (`crate::feedaside`).
+    FrameEnds = 5,
 }
 
-const WHYS: usize = 5;
+const WHYS: usize = 6;
 
 /// What a [`Why`] waited since the last [`Aside::counts`]: times it found
 /// a copy not over, nanoseconds until it was, copies it made itself.
-type Waits = [[u64; 3]; WHYS];
+pub(crate) type Waits = [[u64; 3]; WHYS];
 
 struct State {
     /// Left and not begun, in the order left.
@@ -103,7 +107,7 @@ struct State {
 }
 
 /// The copies left and the thread that makes them. `copy` makes one.
-struct Aside<F> {
+pub(crate) struct Aside<F> {
     copy: F,
     state: Mutex<State>,
     /// The copier's: a copy left, or told to stop.
@@ -118,7 +122,7 @@ struct Aside<F> {
 }
 
 impl<F> Aside<F> {
-    const fn new(copy: F) -> Aside<F> {
+    pub(crate) const fn new(copy: F) -> Aside<F> {
         Aside {
             copy,
             state: Mutex::new(State { waiting: VecDeque::new(), running: Vec::new(), last: 0, stop: false }),
@@ -136,7 +140,7 @@ impl<F> Aside<F> {
 
     /// Copies left and their bytes, and what each [`Why`] waited, since the
     /// last call.
-    fn counts(&self) -> ([u64; 2], Waits) {
+    pub(crate) fn counts(&self) -> ([u64; 2], Waits) {
         (
             self.left.each_ref().map(|c| c.swap(0, Ordering::Relaxed)),
             self.waits.each_ref().map(|w| w.each_ref().map(|c| c.swap(0, Ordering::Relaxed))),
@@ -147,7 +151,7 @@ impl<F> Aside<F> {
 impl<F: Fn(&Job)> Aside<F> {
     /// Leaves a copy of `len` bytes from `from` to `to`; its place in the
     /// order. The caller keeps both ends as they are until it is over.
-    fn push(&self, from: usize, to: usize, len: usize) -> u64 {
+    pub(crate) fn push(&self, from: usize, to: usize, len: usize) -> u64 {
         // SAFETY: a store fence: what this thread wrote to the source, past
         // the caches too, is out before another thread reads it.
         unsafe { std::arch::x86_64::_mm_sfence() };
@@ -159,6 +163,7 @@ impl<F: Fn(&Job)> Aside<F> {
         drop(s);
         // Before the caller asks whether a lock opened meanwhile.
         fence(Ordering::SeqCst);
+        timeline::mark(What::Wake, timeline::whose(&self.state), 0);
         self.wake.notify_one();
         self.left[0].fetch_add(1, Ordering::Relaxed);
         self.left[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -169,10 +174,12 @@ impl<F: Fn(&Job)> Aside<F> {
     /// held, and says it is over.
     fn make(&self, job: Job) {
         let under_way = UnderWay { aside: self, job };
+        let kept = timeline::span(What::Worker, timeline::whose(&self.state), job.len as u64);
         (self.copy)(&job);
         // SAFETY: a store fence: the bytes are out of the write-combining
         // buffers before anyone is told the copy is over.
         unsafe { std::arch::x86_64::_mm_sfence() };
+        drop(kept);
         std::mem::forget(under_way);
         let mut s = self.lock();
         s.running.retain(|r| r.seq != job.seq);
@@ -183,7 +190,7 @@ impl<F: Fn(&Job)> Aside<F> {
 
     /// The copier's thread, in a loop until it returns false: waits for a
     /// copy to be left and makes the oldest not begun.
-    fn step(&self) -> bool {
+    pub(crate) fn step(&self) -> bool {
         let mut s = self.lock();
         let job = loop {
             if s.stop {
@@ -203,7 +210,7 @@ impl<F: Fn(&Job)> Aside<F> {
     /// Returns once no copy that `needed` names is left or under way: those
     /// not begun are made here, the oldest first, and those under way
     /// waited for.
-    fn settle(&self, why: Why, needed: impl Fn(&Job) -> bool) {
+    pub(crate) fn settle(&self, why: Why, needed: impl Fn(&Job) -> bool) {
         // After what the caller said (a lock open, the uploads taken).
         fence(Ordering::SeqCst);
         if self.pending.load(Ordering::Acquire) == 0 {
@@ -223,6 +230,7 @@ impl<F: Fn(&Job)> Aside<F> {
                 s = self.lock();
             } else if s.running.iter().any(&needed) {
                 begun.get_or_insert_with(std::time::Instant::now);
+                let _kept = timeline::span(What::WorkerWait, timeline::whose(&self.state), 0);
                 s = self.done.wait(s).unwrap_or_else(|e| e.into_inner());
             } else {
                 break;
@@ -239,7 +247,7 @@ impl<F: Fn(&Job)> Aside<F> {
 
     /// The copier is told to end.
     #[cfg(test)]
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.lock().stop = true;
         self.wake.notify_all();
     }
@@ -284,7 +292,7 @@ static KEPT: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !larp_core::switch::on("LARP_UPLOAD_COPY_ASIDE") {
+        if !crate::alternate::wanted(crate::alternate::Switch::UploadCopyAside, larp_core::switch::on("LARP_UPLOAD_COPY_ASIDE")) {
             return false;
         }
         let spawned =
@@ -312,15 +320,17 @@ fn least() -> u64 {
 }
 
 /// [`least`] of what the variable says: a number of KiB, else the default.
-fn least_of(said: Option<&str>) -> u64 {
+pub(crate) fn least_of(said: Option<&str>) -> u64 {
     said.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64).saturating_mul(1024).max(1)
 }
 
 /// Whether the upload of `[start, start + len)` goes to the copier, with
 /// `may` whether the caller's rules let it (counted where they do not): the
-/// size, and a source that is read with no lock taken.
+/// size, and a source that is read with no lock taken. A route may turn this
+/// alone (`crate::alternate`): the copier and everything that waits for what
+/// it was left are there on both sides.
 pub(crate) fn takes(start: u64, len: u64, may: bool) -> bool {
-    if !on() || len < least() {
+    if !on() || len < least() || !crate::alternate::now(crate::alternate::Switch::UploadCopyAside) {
         return false;
     }
     let takes = may && crate::regions::in_committed_heap(start as usize, len as usize);
@@ -353,6 +363,11 @@ pub(crate) fn settle(at: usize, len: usize, why: Why) {
     }
 }
 
+/// What one [`Why`] waited, per frame, in words.
+pub(crate) fn waited([times, ns, made]: [u64; 3], frames: f64) -> String {
+    format!("{:.2} ({:.3} ms, {:.2} made there)", times as f64 / frames, ns as f64 / 1e6 / frames, made as f64 / frames)
+}
+
 /// The copier's line, with each frame line.
 pub(crate) fn line(frames: f64) {
     if !on() {
@@ -360,10 +375,7 @@ pub(crate) fn line(frames: f64) {
     }
     let ([copies, bytes], waits) = ASIDE.counts();
     let kept = KEPT.swap(0, Ordering::Relaxed);
-    let w = |why: Why| {
-        let [times, ns, made] = waits[why as usize];
-        format!("{:.2} ({:.3} ms, {:.2} made there)", times as f64 / frames, ns as f64 / 1e6 / frames, made as f64 / frames)
-    };
+    let w = |why: Why| waited(waits[why as usize], frames);
     tracing::info!(
         target: "larp_gpu::host",
         "upload copies left to the copier per frame (LARP_UPLOAD_COPY_ASIDE): {:.1} ({:.2} MB), {:.1} as large made by \

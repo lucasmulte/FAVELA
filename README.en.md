@@ -115,7 +115,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.30**, with the engine <!--motor-0.6.30-->**motor a definir**<!--/motor-->:
+**Version 0.6.30**, with the engine <!--motor-0.6.30-->**FAVELA-46** (commit [`3be5951`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Faster engine:** 4.5 to 5 ms less per frame in still scenes, at 4K with everything on Ultra, measured on one PC only. With the city full, that PC still runs at 20 to 25 FPS.
 - **The right controller on Home:** yours shows with its own name and drawing.

@@ -107,11 +107,16 @@
 //! expected. A copy to or from a piece is made on the card (`crate::list`
 //! `copy_owned`).
 //!
+//! **Pieces of the layer's own.** What is made of a piece's bytes for the
+//! card alone (the title's meshlets cut, `crate::meshcuts`,
+//! `LARP_MESHLET_CUT`) lies in a piece too, of no buffer object: made after
+//! the piece it comes from ([`source`], [`add_cut`]) and released with it.
+//!
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -202,6 +207,63 @@ mod lookup_tests {
     }
 }
 
+/// How often the bytes in each 64 KiB of the range may have become others ([`moved`]); places that
+/// far apart share one.
+static MOVES: [AtomicU32; 1 << 16] = [const { AtomicU32::new(0) }; 1 << 16];
+
+fn moves(address: u64) -> &'static AtomicU32 {
+    &MOVES[(address >> 16) as usize % MOVES.len()]
+}
+
+/// The piece `[address, address + len)` is made, filled, written by a shader or released: its bytes
+/// may be others. Called with the state held.
+fn moved(address: u64, len: u64) {
+    if watched() {
+        (address >> 16..=(address + len.max(1) - 1) >> 16).for_each(|part| {
+            moves(part << 16).fetch_add(1, Ordering::Release);
+        });
+    }
+}
+
+/// Whether anything asks [`bytes_as_of`]: `LARP_RT_UPDATES_LEAN` alone.
+fn watched() -> bool {
+    cfg!(test) || crate::rt::lean::asked()
+}
+
+/// A number that stays as it is while the bytes of the piece `address` lies in do: what is read of
+/// them after asking is good for as long as the answer is the same. None outside of the range, in
+/// title memory, which the title writes as it likes.
+pub(crate) fn bytes_as_of(address: u64) -> Option<u32> {
+    (holds(address, 1) && watched()).then(|| moves(address).load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+mod moves_tests {
+    use super::*;
+
+    #[test]
+    fn a_piece_that_changes_is_told_all_over_it_and_not_beside() {
+        // (A place no other test has pieces at.)
+        let base = 0x7E_5700_0000u64;
+        let all = || -> Vec<u32> { (0..6).map(|n| moves(base + (n << 16)).load(Ordering::Acquire)).collect() };
+        let told = |before: &[u32]| -> Vec<u32> { all().iter().zip(before).map(|(a, b)| a.wrapping_sub(*b)).collect() };
+        // Within one part; to the end of one; over an end; of no byte.
+        for (at, len, parts) in [
+            (0x1_0100u64, 0x100u64, [0, 1, 0, 0, 0, 0]),
+            (0x1_0000, 0x1_0000, [0, 1, 0, 0, 0, 0]),
+            (0x1_FF00, 0x200, [0, 1, 1, 0, 0, 0]),
+            (0x1_FF00, 0x2_0200, [0, 1, 1, 1, 1, 0]),
+            (0x3_0000, 0, [0, 0, 0, 1, 0, 0]),
+        ] {
+            let before = all();
+            moved(base + at, len);
+            assert_eq!(told(&before), parts, "{at:#x}+{len:#x}");
+        }
+        // Not a piece's address: nothing is said of it.
+        assert_eq!(bytes_as_of(1 << 40), None);
+    }
+}
+
 /// The address range could not be reserved: no buffer gets a piece (said).
 pub fn not_reserved(len: usize) {
     tracing::warn!(
@@ -237,7 +299,8 @@ pub fn classes(placed: usize, vertex: usize) {
     CLASSES[1].store(vertex, Relaxed);
 }
 
-/// A piece's kind, by its buffer object's class; for the report only.
+/// A piece's kind, by its buffer object's class; for the report, and for
+/// whether the title fills it again ([`source`]).
 /// The class of placed buffers is also that of the title's plain buffer
 /// objects whose bind has no vertex, index or constant bit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -278,6 +341,16 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// What `crate::meshcuts` knows of its bytes ends with them: it asked for
+    /// them once ([`source`]).
+    asked: bool,
+    /// How often its bytes changed since it was made ([`Piece::changed`]).
+    changes: u32,
+    /// The pieces of the layer's own made of its bytes ([`add_cut`]), by
+    /// address: released with it.
+    cuts: Vec<u64>,
+    /// It is one of those (counted in [`State::cut_bytes`]).
+    cut: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -289,6 +362,15 @@ struct Piece {
 impl Piece {
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
+    }
+
+    /// The bytes of the piece, at `address`, are other ones from now on:
+    /// what was made of those it had is used no more.
+    fn changed(&mut self, address: u64) {
+        self.changes = self.changes.wrapping_add(1);
+        if self.asked {
+            crate::meshcuts::left(address, address + self.len.max(1));
+        }
     }
 }
 
@@ -352,6 +434,8 @@ struct State {
     next_id: u64,
     large_made: u64,
     own_made: u64,
+    /// The bytes of the live pieces of the layer's own ([`add_cut`]).
+    cut_bytes: u64,
 }
 // SAFETY: D3D12 objects are free-threaded; the upload mapping is written
 // only by the thread that cut its range.
@@ -518,9 +602,16 @@ struct Stripe<T>(RwLock<Vec<Option<Arc<T>>>>);
 /// ([`write_all`]), so no thread sees a change another does not.
 static SHADOWS: [Stripe<Shadow>; STRIPES] = [const { Stripe(RwLock::new(Vec::new())) }; STRIPES];
 
-/// The tables in use.
+/// The tables in use: written all, where a route may turn the switch
+/// (`crate::alternate`) too.
 fn stripes() -> &'static [Stripe<Shadow>] {
-    if striped() { &SHADOWS } else { &SHADOWS[..1] }
+    if striped() || crate::alternate::listed(crate::alternate::Switch::PiecesStripes) { &SHADOWS } else { &SHADOWS[..1] }
+}
+
+/// The tables a reader has its own among now: those in use, or the first alone
+/// without the switch.
+fn read_stripes() -> &'static [Stripe<Shadow>] {
+    if crate::alternate::held(crate::alternate::Switch::PiecesStripes).unwrap_or_else(striped) { &SHADOWS } else { &SHADOWS[..1] }
 }
 
 /// The table of `tables` the calling thread reads: threads take them in
@@ -855,6 +946,13 @@ impl State {
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
         crate::descriptor::stage::left(address, address + p.len.max(1));
+        if p.asked {
+            crate::meshcuts::left(address, address + p.len.max(1));
+        }
+        if p.cut {
+            self.cut_bytes = self.cut_bytes.saturating_sub(p.len);
+        }
+        moved(address, p.len);
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
                 there.retain(|&a| a != address);
@@ -871,6 +969,10 @@ impl State {
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        // What was made of its bytes goes with it.
+        for cut in p.cuts {
+            self.release(cut);
+        }
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -1132,6 +1234,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                asked: false,
+                changes: 0,
+                cuts: Vec::new(),
+                cut: false,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -1141,6 +1247,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
+        moved(address, plen);
         (address, id)
     };
     if !settled_drop.is_empty() {
@@ -1173,6 +1280,7 @@ pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
+    crate::list::thin::released();
     let mut g = held();
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
@@ -1183,6 +1291,142 @@ pub fn ended(object: usize, system: usize) {
         None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
         None => {}
     }
+}
+
+/// The live piece a view of the title's lies in, for what is made of the
+/// view's bytes ([`source`]): it stands while the piece is that one, with
+/// those bytes.
+pub(crate) struct Source {
+    piece: u64,
+    id: u64,
+    changes: u32,
+    /// The view's bytes in the system copy, those of them the piece's buffer
+    /// uses.
+    system: usize,
+    len: usize,
+    last: bool,
+}
+
+impl Source {
+    /// Whether the bytes are the title's last there: of a buffer it does not
+    /// fill again (a vertex copy) and no program was declared to write.
+    pub(crate) fn last(&self) -> bool {
+        self.last
+    }
+
+    /// The bytes, read from the system copy; none where they cannot be.
+    pub(crate) fn bytes(&self) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; self.len];
+        crate::host::read_title(self.system as *const u8, &mut bytes).then_some(bytes)
+    }
+
+    fn stands(&self, s: &State) -> bool {
+        s.pieces.get(&self.piece).is_some_and(|p| p.id == self.id && p.changes == self.changes)
+    }
+}
+
+/// The live piece the title's view `[address, address + len)` begins in, if
+/// there is one; from now on `crate::meshcuts` is told when it goes or its
+/// bytes change.
+pub(crate) fn source(address: u64, len: u64) -> Option<Source> {
+    let mut g = held();
+    let s = g.as_mut()?;
+    let piece = *s.at(address)?.0;
+    let p = s.pieces.get_mut(&piece)?;
+    p.asked = true;
+    let at = (address - piece) as usize;
+    Some(Source {
+        piece,
+        id: p.id,
+        changes: p.changes,
+        system: p.system + at,
+        len: p.used.saturating_sub(at).min(usize::try_from(len).unwrap_or(usize::MAX)),
+        last: p.kind != Kind::VertexCopy && !p.written && !p.cut,
+    })
+}
+
+/// Runs `note` with the pieces' state held, if `source` still stands: what
+/// it notes is then taken back when the piece goes or its bytes change
+/// (`crate::meshcuts::left`), and never after it.
+pub(crate) fn while_standing(source: &Source, note: impl FnOnce()) -> bool {
+    let g = held();
+    let stands = g.as_ref().is_some_and(|s| source.stands(s));
+    if stands {
+        note();
+    }
+    stands
+}
+
+/// What became of bytes made of a piece's ([`add_cut`]).
+pub(crate) enum Added {
+    Made,
+    /// The piece they were made of went, or its bytes changed.
+    Gone,
+    /// No room on the card, or none under the most.
+    NoRoom,
+}
+
+/// A piece of the layer's own for `bytes`, made of the bytes of `source`:
+/// they go up ahead of the next submission, and `note` is told their address
+/// with the pieces' state held, while `source` stands. It is released with
+/// the piece it was made of. The pieces of the layer's own take `most` bytes
+/// together at the most.
+pub(crate) fn add_cut(source: &Source, bytes: &[u8], most: u64, note: impl FnOnce(u64)) -> Added {
+    let len = (bytes.len() as u64).max(1).next_multiple_of(UNIT);
+    let settled_drop;
+    let (address, id) = {
+        let mut g = held();
+        let Some(s) = g.as_mut() else { return Added::Gone };
+        settled_drop = s.settle();
+        if !source.stands(s) {
+            return Added::Gone;
+        }
+        if s.cut_bytes + len > most {
+            return Added::NoRoom;
+        }
+        let Some((slot, offset, span)) = s.room(len) else { return Added::NoRoom };
+        let address = slot_address(slot) + offset;
+        s.next_id += 1;
+        let id = s.next_id;
+        s.pieces.insert(
+            address,
+            Piece {
+                id,
+                slot,
+                offset,
+                len,
+                // (of no buffer object, and with no system copy: found by its address alone)
+                system: 0,
+                used: 0,
+                object: 0,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                asked: false,
+                changes: 0,
+                cuts: Vec::new(),
+                cut: true,
+                span,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.cut_bytes += len;
+        if let Some(p) = s.pieces.get_mut(&source.piece) {
+            p.cuts.push(address);
+        }
+        (address, id)
+    };
+    if !settled_drop.is_empty() {
+        crate::host::reap_now(0, settled_drop);
+    }
+    // (memory of ours, read as the title's is)
+    if !go_up(address, id, bytes.as_ptr() as usize, bytes.len(), 0) {
+        return Added::NoRoom;
+    }
+    // Any list that takes the address from the note on goes after the copy: a submission takes
+    // the copies queued before it ([`take`]).
+    if while_standing(source, || note(address)) { Added::Made } else { Added::Gone }
 }
 
 /// `LARP_PIECES_ZERO_UNREAD` (off): a piece whose system copy could not be
@@ -1223,10 +1467,10 @@ mod unread_tests {
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// piece is gone by then. Whether they were queued.
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
     wait_for_room(len as u64);
     let upload = upload(len as u64);
@@ -1234,7 +1478,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(state(), len as u64);
-        return;
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
@@ -1247,7 +1491,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         release_room(g, len as u64);
-        return;
+        return false;
     };
     let (to, offset_in) = to;
     s.copies.push(crate::host::CopyUp {
@@ -1259,6 +1503,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         len: len as u64,
     });
     HAS_COPIES.store(true, Ordering::Release);
+    true
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -1351,6 +1596,68 @@ mod room_tests {
         state().as_ref().map_or(0, |s| s.bytes)
     }
 
+    /// A piece of `used` bytes at `address`, put there by hand: no buffer on
+    /// the card. `cut`: one of the layer's own.
+    fn put(address: u64, id: u64, kind: Kind, used: usize, cut: bool) {
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        let len = (used as u64).next_multiple_of(UNIT);
+        s.cut_bytes += if cut { len } else { 0 };
+        s.pieces.insert(
+            address,
+            Piece {
+                id,
+                slot: 0,
+                offset: 0,
+                len,
+                system: if cut { 0 } else { 0x10_0000 },
+                used: if cut { 0 } else { used },
+                object: 0,
+                bind: 0,
+                kind,
+                written: false,
+                asked: false,
+                changes: 0,
+                cuts: Vec::new(),
+                cut,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+    }
+
+    /// What is made of a piece's bytes stands while the piece has them, and
+    /// goes with it (`crate::meshcuts`).
+    #[test]
+    fn what_is_made_of_a_piece_goes_with_it() {
+        let _own = Own::new();
+        put(0x4000, 1, Kind::Placed, 1000, false);
+        put(0x9000, 2, Kind::Other, 512, true);
+        put(0xa000, 3, Kind::VertexCopy, 100, false);
+        let view = source(0x4100, 600).unwrap();
+        assert!(view.last() && view.len == 600 && view.system == 0x10_0100);
+        assert_eq!(source(0x4300, 600).unwrap().len, 1000 - 0x300, "what the buffer uses of it");
+        assert!(!source(0xa000, 100).unwrap().last(), "the title fills it again");
+        assert!(!source(0x9000, 100).unwrap().last(), "one of ours");
+        assert!(source(0x5000, 16).is_none(), "nothing there");
+        let mut noted = 0;
+        assert!(while_standing(&view, || noted += 1));
+        // Cut, and then written by a program: twice said, once changed.
+        state().as_mut().unwrap().pieces.get_mut(&0x4000).unwrap().cuts.push(0x9000);
+        gpu_written(0x4000, 4);
+        gpu_written(0x4000, 4);
+        assert!(!while_standing(&view, || noted += 1));
+        let written = source(0x4100, 600).unwrap();
+        assert!(!written.last() && while_standing(&written, || noted += 1));
+        assert_eq!(noted, 2);
+        state().as_mut().unwrap().release(0x4000);
+        assert!(!while_standing(&written, || noted += 1));
+        let there = [0x4000u64, 0x9000, 0xa000].map(|a| state().as_ref().unwrap().pieces.contains_key(&a));
+        assert_eq!(there, [false, false, true]);
+        assert_eq!(state().as_ref().unwrap().cut_bytes, 0);
+    }
+
     #[test]
     fn a_submission_keeps_room_reserved_by_makings_not_yet_queued() {
         let _own = Own::new();
@@ -1404,6 +1711,7 @@ pub(crate) fn filled(system: usize, len: usize) {
             .into_iter()
             .filter_map(|address| {
                 let p = s.pieces.get_mut(&address)?;
+                moved(address, p.len);
                 #[cfg(feature = "diagnostics")]
                 if p.bound {
                     add(FILLED_BOUND, 1);
@@ -1411,6 +1719,7 @@ pub(crate) fn filled(system: usize, len: usize) {
                 }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
+                p.changed(address);
                 (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
             })
             .collect()
@@ -1447,7 +1756,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = read_slot(stripes(), slot_of(address) as usize);
+    let shadow = read_slot(read_stripes(), slot_of(address) as usize);
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
@@ -1555,7 +1864,11 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         return;
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
+    if !p.written {
+        p.changed(a);
+    }
     p.written = true;
+    moved(a, p.len);
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);

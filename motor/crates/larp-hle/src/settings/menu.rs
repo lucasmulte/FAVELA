@@ -1031,6 +1031,19 @@ fn restore_mine(s: &mut State) {
     }
 }
 
+/// The level the engine runs an option at in this run when it is not the one asked
+/// (`larp_game::profiles::held_level`), as the menu says it of an option and of the preset that
+/// asks for it: of the local lights' ray shadows only while their hold with the host's rays
+/// stands (FAVELA 23/12, `super::rays_too_held`).
+fn held_level(key: &str, value: &str) -> Option<&'static str> {
+    held_level_in(key, value, super::rays_too_held())
+}
+
+/// [`held_level`], with the hold of the local lights' ray shadows standing (`too`) or released.
+fn held_level_in(key: &str, value: &str, too: bool) -> Option<&'static str> {
+    larp_game::profiles::held_level(key, value).filter(|_| too || key != larp_game::settings::RT_LOCAL_SHADOWS_KEY)
+}
+
 /// The word of a step or of a level the engine runs an option at (`menu.preset.<name>`).
 fn step_word(name: &str) -> String {
     larp_core::i18n::text(&format!("menu.preset.{name}")).to_owned()
@@ -1076,7 +1089,7 @@ fn preset_line(s: &State, edit: Option<usize>) -> Line {
     }
     if let Preset::Step(step, rt) = showing {
         for (key, value) in larp_game::profiles::step_set(step, rt) {
-            if let (Some(level), Some(def)) = (larp_game::profiles::held_level(key, &value), larp_game::settings::SETTINGS.iter().find(|d| d.key == key)) {
+            if let (Some(level), Some(def)) = (held_level(key, &value), larp_game::settings::SETTINGS.iter().find(|d| d.key == key)) {
                 status.push(format("menu.preset.held", &[&setting_label(def), &step_word(level)]));
             }
         }
@@ -2354,7 +2367,7 @@ fn line(s: &State, o: usize, edit: Option<usize>) -> Line {
         super::status_of(opt)
     };
     // FAVELA (20/12): what the engine holds below what is asked, said on the option itself.
-    if let Some(level) = shown.and_then(|i| larp_game::profiles::held_level(opt.def.key, opt.def.choices[i].text)) {
+    if let Some(level) = shown.and_then(|i| held_level(opt.def.key, opt.def.choices[i].text)) {
         let held = larp_core::i18n::format("menu.preset.held_here", &[&step_word(level)]);
         line.status = if line.status.is_empty() { held } else { format!("{}  {held}", line.status) };
     }
@@ -4070,6 +4083,25 @@ mod tests {
         mod_state_text, next_in, parse_hold, repeats, tab_of,
     };
     use larp_game::settings::SETTINGS;
+
+    /// FAVELA (23/12): the menu says the local lights' ray shadows run as low only while their
+    /// hold with the host's rays stands; of every other option, what the profiles say either way.
+    #[test]
+    fn the_local_shadows_are_said_held_only_while_their_hold_stands() {
+        use super::held_level_in;
+        let local = larp_game::settings::RT_LOCAL_SHADOWS_KEY;
+        assert_eq!(held_level_in(local, "ultra", true), Some("low"));
+        assert_eq!(held_level_in(local, "ultra", false), None);
+        assert_eq!(held_level_in(local, "low", true), None);
+        // (the global illumination's own hold comes and goes with the branch: as the profiles have it)
+        let gi = larp_game::settings::GI_QUALITY_KEY;
+        for too in [true, false] {
+            assert_eq!(held_level_in(gi, "ultra", too), larp_game::profiles::held_level(gi, "ultra"));
+            assert_eq!(held_level_in("lighting_quality", "ultra", too), None);
+        }
+        // (in the tests nothing releases it)
+        assert_eq!(super::held_level(local, "ultra"), Some("low"));
+    }
 
     #[test]
     fn the_small_window_s_settings_are_written_by_name_and_read_back() {

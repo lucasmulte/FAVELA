@@ -63,9 +63,11 @@ pub mod wanted;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use larp_gpu::alternate;
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::safestart;
+pub use larp_gpu::speedset;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::cpustages;
 pub use larp_gpu::dlss;
@@ -88,6 +90,7 @@ pub use larp_gpu::copyback;
 #[cfg(windows)]
 pub use larp_gpu::write_dump;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::recordcores;
 pub use larp_gpu::reflex;
 pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use larp_gpu::antilag;
@@ -106,8 +109,10 @@ pub use larp_gpu::pager;
 pub use larp_gpu::pieces;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
+pub use larp_gpu::list::thin;
 pub use larp_gpu::texevents;
 pub use larp_gpu::texjobs;
+pub use larp_gpu::timeline;
 pub use larp_gpu::wcheap;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};

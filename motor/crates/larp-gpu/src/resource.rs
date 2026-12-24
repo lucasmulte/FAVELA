@@ -2319,7 +2319,8 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        resource_release(self.0);
+        // (Not as the title's own: this comes from within a list's making.)
+        object::release_boxed::<Resource>(self.0);
     }
 }
 
@@ -3590,6 +3591,11 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
+    // Lists that are only written down find it by its address, or through a
+    // table, while it still has a reference (`LARP_THIN_TASKS`).
+    if object::is_last(this) {
+        crate::list::thin::released();
+    }
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null

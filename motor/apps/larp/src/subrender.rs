@@ -1,5 +1,6 @@
 //! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! `LARP_SUBRENDER_WORKERS` asks (6 to 10; 5 leaves the title as it is; 9
+//! and 10 only when asked, FAVELA 23/12).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -24,9 +25,11 @@
 //!    index byte a thread is given, the waiter's tag in a task's budget
 //!    word (the thread's number, so it stays in four bits), the ranks that
 //!    have a page reservation, and the mask of slots its contexts take in
-//!    the textures' state records (a byte: eight threads at most). A record
-//!    has two pointers for each of five such slots; an added thread's are
-//!    kept here, by the record's address (`track_cell`).
+//!    the textures' state records (a byte to the title: for more than
+//!    eight threads its taking and giving back of a slot are made to work
+//!    on 32 bits, `Subrender::context_take`). A record has two pointers for
+//!    each of five such slots; an added thread's are kept here, by the
+//!    record's address (`track_cell`).
 //! 5. Arrays inside objects (the particle manager's, the async queue's
 //!    events, the render-phase objects' viewports): the object is made
 //!    longer and the added elements lie behind its end, or the array is
@@ -38,7 +41,8 @@
 //! Async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! two each are eleven; so are the render thread's and ten threads' one
+//! each, which is why ten is the most).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -53,6 +57,12 @@ mod waves;
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
+/// The recording threads where nothing asks for a number, and the most that can be asked for
+/// (FAVELA 23/12; eight until then): a context of the title's takes one of twelve numbers when
+/// it is made, the render thread's and one for each recording thread with async compute off.
+const USUAL: usize = 8;
+const MOST: usize = 10;
+
 struct Live {
     table: &'static Subrender,
     base: usize,
@@ -63,6 +73,10 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+
+/// Whether every step of `place` went in: the title has the threads `LIVE` names. (Where one
+/// did not, the title keeps its five, whose contexts take the first slots as ever.)
+static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
@@ -155,7 +169,10 @@ fn shard(hash: usize, cache: bool) -> usize {
     if cache { hash & (SHARDS - 1) } else { 0 }
 }
 
-type Cells = &'static [std::sync::atomic::AtomicU64; 6];
+/// The cells of a record: two pointers for each queue slot behind the build's five.
+const CELLS: usize = 2 * (MOST - BUILT);
+
+type Cells = &'static [std::sync::atomic::AtomicU64; CELLS];
 
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
@@ -182,13 +199,13 @@ fn track_cell_slow(entry: usize, cache: bool) -> Cells {
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     *map.get_or_insert_with(Default::default)
         .entry(entry)
-        .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+        .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; CELLS])))
 }
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
-/// (5 to 7).
+/// (5 to 9).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
-    let at = ((slot - BUILT) * 2 + kind).min(5);
+    let at = ((slot - BUILT) * 2 + kind).min(CELLS - 1);
     if !CACHE.load(Ordering::Relaxed) {
         return &track_cell_slow(entry, false)[at];
     }
@@ -554,10 +571,30 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         let create: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(live.base + s.semaphore_create) };
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         larp_loader::replay_for(live.added);
+        // (FAVELA 23/12) More than eight: the bits of the contexts' slot mask past its
+        // first byte, which the title's initialiser does not store. No context has taken a
+        // slot yet: only the recording threads' do, and the call below makes them. So the
+        // mask is its first byte whole and nothing above it, and only then is it widened:
+        // any other value is left as it is and said (the threads past the eighth then find
+        // no slot, which the line of their contexts says too).
+        let threads = BUILT + live.added.len();
+        if threads > 8 && PLACED.load(Ordering::Acquire) {
+            // SAFETY: four aligned bytes of the title's data in its mapped image, which
+            // only the title's taking and giving back of a slot touch, with locked
+            // instructions as this is.
+            let mask = unsafe { &*((live.base + s.context_mask) as *const std::sync::atomic::AtomicU32) };
+            let (low, whole) = (slot_mask(threads) & 0xFF, slot_mask(threads));
+            if let Err(was) = mask.compare_exchange(low, whole, Ordering::AcqRel, Ordering::Acquire) {
+                tracing::error!(
+                    "recording threads: the contexts' slot mask was {was:#x} before the threads were made, not {low:#x}; left as it was"
+                );
+            }
+        }
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     static RAISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let _kept = larp_hle::timeline::span(larp_hle::timeline::What::Phases, 0, 0);
     waves::frame_begins();
     let result = if crate::few_cores::raises() && !RAISED.swap(true, Ordering::Relaxed) {
         // The threads this first call makes are the recording threads.
@@ -568,7 +605,67 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         original(list, b, c, d)
     };
     waves::frame_ends();
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(say_contexts);
     result
+}
+
+/// Says, once the first call of `frame_run_render_phases` has made the recording threads, the
+/// slot and the number each thread's context took (FAVELA 23/12): each its own, the slots 0 to
+/// the last thread's and the numbers below twelve, or the title's state records are written
+/// out of place. With more than eight threads the slots past 7 are what the widened mask is
+/// for; the line is the proof of it in the log, and an error says what is not so.
+fn say_contexts() {
+    let Some(live) = LIVE.get() else { return };
+    // (the title made the threads `LIVE` names only where `place` went in whole)
+    if !PLACED.load(Ordering::Acquire) {
+        return;
+    }
+    let s = live.table;
+    let threads = BUILT + live.added.len();
+    let workers = live.homes[s.workers];
+    let stride = s.tables[s.workers].stride;
+    let (mut slots, mut numbers) = (Vec::with_capacity(threads), Vec::with_capacity(threads));
+    for k in 0..threads {
+        // SAFETY: the element of thread `k` in the table of the recording threads, which is
+        // ours and has room for sixteen; the title stored the thread's context there in the
+        // call that just returned, and a context is as long as both fields need.
+        let (slot, number) = unsafe {
+            match ((workers + k * stride + s.worker_context) as *const usize).read() {
+                0 => (-1, -1),
+                context => (((context + s.context_slot_at) as *const i32).read(), ((context + s.context_number_at) as *const i32).read()),
+            }
+        };
+        slots.push(slot);
+        numbers.push(number);
+    }
+    // SAFETY: the two masks, in the title's mapped image.
+    let (mask, free) = unsafe { (((live.base + s.context_mask) as *const u32).read(), ((live.base + s.context_numbers) as *const u16).read()) };
+    if contexts_each_their_own(&slots, &numbers) {
+        tracing::info!(
+            "recording threads: their contexts' slots {slots:?} and numbers {numbers:?}, each its own; slots left in the mask {mask:#x}, numbers left {free:#x}"
+        );
+    } else {
+        tracing::error!(
+            "recording threads: their contexts' slots {slots:?} and numbers {numbers:?} are NOT each its own (slots 0 to {}, numbers below 12): \
+             the title's state records are written out of place; slots left in the mask {mask:#x}, numbers left {free:#x}",
+            threads - 1
+        );
+    }
+}
+
+/// Whether the recording threads' contexts took each a slot of its own among 0 to their count
+/// less one, and each a number of its own below twelve.
+fn contexts_each_their_own(slots: &[i32], numbers: &[i32]) -> bool {
+    let own = |all: &[i32], below: i32| {
+        let mut seen = 0u32;
+        all.iter().all(|&x| {
+            let new = (0..below).contains(&x) && seen & (1 << x) == 0;
+            seen |= 1u32.checked_shl(x as u32).unwrap_or(0);
+            new
+        })
+    };
+    own(slots, slots.len() as i32) && own(numbers, 12)
 }
 
 /// The function of `reset` as it was.
@@ -752,11 +849,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`, or fewer on a processor
-/// of few cores with `LARP_FEW_CORES` ([`crate::few_cores`]).
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then(|| crate::few_cores::workers(most));
+/// `LARP_SUBRENDER_WORKERS` asks for (up to `most`), else `usual`, or fewer
+/// on a processor of few cores with `LARP_FEW_CORES` ([`crate::few_cores`]).
+fn asked(usual: usize, most: usize) -> Option<usize> {
+    asked_of(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), usual, most, crate::few_cores::workers)
+}
+
+/// [`asked`] of the variable's value, with `by_itself` saying how many of the usual number
+/// this processor runs where nothing is asked.
+fn asked_of(value: Option<&str>, usual: usize, most: usize, by_itself: impl FnOnce(usize) -> usize) -> Option<usize> {
+    let Some(text) = value else {
+        return (usual > BUILT).then(|| by_itself(usual));
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -766,6 +869,27 @@ fn asked(most: usize) -> Option<usize> {
             None
         }
     }
+}
+
+/// The contexts' slot mask for `threads` recording threads: a bit for each.
+fn slot_mask(threads: usize) -> u32 {
+    (1u32 << threads) - 1
+}
+
+/// The places of the title rewritten for the contexts' slot mask alone, for `threads`
+/// recording threads: the mask's first byte in its initialiser for any number, and for more
+/// than eight (FAVELA 23/12) the taking and the giving back of a slot on 32 bits. With eight
+/// or fewer not a byte more than before.
+fn mask_rewrites(s: &Subrender, threads: usize) -> Vec<(&'static str, usize, &'static [u8], Vec<u8>)> {
+    let first = &s.context_slots;
+    let mut new = first.old.to_vec();
+    *new.last_mut().expect("the store's immediate") = slot_mask(threads) as u8;
+    let mut all = vec![("the contexts' slot mask", first.rva, first.old, new)];
+    if threads > 8 {
+        all.push(("the taking of a context's slot", s.context_take.rva, s.context_take.old, s.context_take.new.to_vec()));
+        all.push(("the giving back of a context's slot", s.context_give.rva, s.context_give.old, s.context_give.new.to_vec()));
+    }
+    all
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -778,8 +902,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
-    // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    // Ten at most: every context of the title's takes one of twelve numbers. Eight unless
+    // more are asked for: nine and ten have not been measured to be worth their threads.
+    let most = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(MOST);
+    let Some(threads) = asked(most.min(USUAL), most) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -817,6 +943,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     CACHE.store(cache, Ordering::Relaxed);
     match place(s, base, tls, threads) {
         Ok(replayed) => {
+            PLACED.store(true, Ordering::Release);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off; added threads' lookups: {} (LARP_SUBRENDER_CACHE)",
                 if cache { "per-thread cache, 64 shards" } else { "one lock" }
@@ -929,7 +1056,11 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     }
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    // (the mask's first byte; for more than eight threads, FAVELA 23/12, its taking and
+    // giving back on 32 bits too; the bits past the byte are stored in `run_phases`)
+    for (what, rva, old, new) in mask_rewrites(s, threads) {
+        patch(what, rva, old, &new)?;
+    }
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
@@ -1019,5 +1150,262 @@ mod tests {
         let key = (0x4000_0000usize, 6, 1);
         assert_eq!(shadow_view_slow(key, 12345, false), shadow_view_slow(key, 0, false));
         assert!(SHADOW_VIEWS[0].read().unwrap().as_ref().is_some_and(|map| map.contains_key(&key)));
+    }
+}
+
+/// FAVELA (23/12): nine and ten recording threads.
+#[cfg(test)]
+mod ten_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    fn table() -> &'static Subrender {
+        larp_game::hooks::hooks(BUILD).and_then(|h| h.subrender).expect("the build's table")
+    }
+
+    /// Eight where nothing is asked, with ten the most; nine and ten only by name.
+    #[test]
+    fn eight_unless_more_are_asked_for() {
+        let same = |n: usize| n;
+        assert_eq!(asked_of(None, USUAL, MOST, same), Some(8));
+        assert_eq!(asked_of(None, USUAL, MOST, |n| n.min(6)), Some(6), "a processor of few cores");
+        for (text, threads) in [("6", Some(6)), ("8", Some(8)), ("9", Some(9)), (" 10 ", Some(10)), ("5", None), ("4", None), ("11", None), ("ten", None)] {
+            assert_eq!(asked_of(Some(text), USUAL, MOST, same), threads, "{text:?}");
+        }
+        // (the most the table's index bytes and the title's twelve context numbers give)
+        let s = table();
+        assert_eq!((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(MOST), 10);
+        assert!(1 + MOST <= 12, "the render thread's context and one for each thread");
+    }
+
+    /// With eight threads or fewer not a byte more of the title is rewritten than before;
+    /// with nine or ten, the taking and the giving back of a slot too.
+    #[test]
+    fn the_mask_is_widened_only_past_eight() {
+        let s = table();
+        for threads in 6..=8 {
+            let all = mask_rewrites(s, threads);
+            assert_eq!(all.len(), 1, "{threads}");
+            let (_, rva, old, new) = &all[0];
+            assert_eq!((*rva, *old), (s.context_slots.rva, s.context_slots.old));
+            assert_eq!(new[..new.len() - 1], old[..old.len() - 1]);
+            assert_eq!(*new.last().unwrap(), ((1u32 << threads) - 1) as u8);
+        }
+        for threads in 9..=10 {
+            let all = mask_rewrites(s, threads);
+            assert_eq!(all.iter().map(|r| r.1).collect::<Vec<_>>(), [s.context_slots.rva, s.context_take.rva, s.context_give.rva]);
+            assert_eq!(*all[0].3.last().unwrap(), 0xFF, "the byte the initialiser stores");
+            assert_eq!((all[1].2, &all[1].3[..]), (s.context_take.old, s.context_take.new));
+            assert_eq!((all[2].2, &all[2].3[..]), (s.context_give.old, s.context_give.new));
+        }
+        assert_eq!((slot_mask(8), slot_mask(9), slot_mask(10)), (0xFF, 0x1FF, 0x3FF));
+    }
+
+    /// A record has cells for the slots 5 to 9, two each and each its own; a record just
+    /// cleared has all ten at zero.
+    #[test]
+    fn a_record_has_cells_for_ten_threads() {
+        let entry = 0x5000_0080usize;
+        let value = |slot: usize, kind: usize| 1 + (slot * 2 + kind) as u64;
+        let mut cells = std::collections::HashSet::new();
+        for slot in BUILT..MOST {
+            for kind in 0..2 {
+                let cell = track_cell(entry, slot, kind);
+                // SAFETY: `track_cell` gives a cell of a leaked record.
+                unsafe { (*cell).store(value(slot, kind), Ordering::Relaxed) };
+                assert!(cells.insert(cell as usize), "slot {slot} kind {kind}");
+            }
+        }
+        assert_eq!(cells.len(), CELLS);
+        for slot in BUILT..MOST {
+            for kind in 0..2 {
+                // SAFETY: as above.
+                assert_eq!(unsafe { (*track_cell(entry, slot, kind)).load(Ordering::Relaxed) }, value(slot, kind));
+            }
+        }
+        track_made(entry, 0);
+        for slot in BUILT..MOST {
+            for kind in 0..2 {
+                // SAFETY: as above.
+                assert_eq!(unsafe { (*track_cell(entry, slot, kind)).load(Ordering::Relaxed) }, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_contexts_slots_and_numbers_are_each_their_own_or_it_is_said() {
+        assert!(contexts_each_their_own(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        assert!(contexts_each_their_own(&[4, 3, 2, 1, 0], &[11, 2, 7, 4, 5]), "in any order");
+        assert!(
+            !contexts_each_their_own(&[0, 1, 2, 3, 4, 5, 6, 7, -1, -1], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            "two without a slot: the mask as a byte"
+        );
+        assert!(!contexts_each_their_own(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 8], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), "a slot twice");
+        assert!(!contexts_each_their_own(&[0, 1, 2, 3, 4], &[1, 2, 3, 4, 12]), "a number past the records' twelve");
+        assert!(!contexts_each_their_own(&[0, 1, 2, 3, 5], &[1, 2, 3, 4, 5]), "a slot past the threads");
+        assert!(!contexts_each_their_own(&[0, 1, 2, 3, 4], &[1, 2, 3, 4, 4]), "a number twice");
+    }
+
+    /// Where the page's word of 32 bits is.
+    const WORD: usize = 0x800;
+
+    /// A page that can be run and written, with a word of 32 bits in it for the title's code
+    /// to take as its mask.
+    struct Page(usize);
+
+    impl Page {
+        fn new() -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            // SAFETY: a page of our own.
+            let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) };
+            assert!(!page.is_null(), "a page to run");
+            Page(page as usize)
+        }
+
+        fn word(&self) -> &AtomicU32 {
+            // SAFETY: four aligned bytes of the page, which lives as long as `self`.
+            unsafe { &*((self.0 + WORD) as *const AtomicU32) }
+        }
+
+        /// Puts `code` at `at` in the page, with each 32-bit displacement that ends an
+        /// instruction at one of `ends` (bytes into `code`) aimed at the page's word.
+        fn put(&self, at: usize, code: &[u8], ends: &[usize]) {
+            let mut code = code.to_vec();
+            for &end in ends {
+                let rel = WORD as i32 - (at + end) as i32;
+                code[end - 4..end].copy_from_slice(&rel.to_le_bytes());
+            }
+            // SAFETY: inside the page.
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (self.0 + at) as *mut u8, code.len()) };
+        }
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            // SAFETY: the page `new` made.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(self.0 as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+    }
+
+    /// The title's taking of a slot (`take`: the bytes of `context_take`, old or new) as a
+    /// function at `at` in the page: the bytes, then a return with the slot in eax.
+    fn taking(page: &Page, at: usize, take: &[u8]) -> extern "C" fn() -> i32 {
+        let mut code = take.to_vec();
+        code.push(0xC3);
+        page.put(at, &code, &[6, 29]);
+        // SAFETY: the code just put: it uses rcx, rdx, r8 and rax, and returns.
+        unsafe { std::mem::transmute(page.0 + at) }
+    }
+
+    /// The title's giving back of a slot as a function at `at` in the page: `cmp ecx, -1; je
+    /// (the return); mov eax, 1; shlx eax, eax, ecx` as the title has them before it, then the
+    /// bytes of `context_give` (`give`, old or new), then the return.
+    fn giving(page: &Page, at: usize, give: &[u8]) -> extern "C" fn(i32) {
+        let mut code = vec![0x83, 0xF9, 0xFF, 0x74, 0x11, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC4, 0xE2, 0x71, 0xF7, 0xC0];
+        code.extend_from_slice(give);
+        code.push(0xC3);
+        assert_eq!(code.len(), 23);
+        page.put(at, &code, &[22]);
+        // SAFETY: the code just put: it uses rcx and rax, and returns.
+        unsafe { std::mem::transmute(page.0 + at) }
+    }
+
+    /// Whether this processor has what the title's two pieces of code use.
+    fn runs_here() -> bool {
+        std::arch::is_x86_feature_detected!("lzcnt") && std::arch::is_x86_feature_detected!("bmi2")
+    }
+
+    /// The widened taking gives the ten slots of a mask of ten bits, lowest first, then -1;
+    /// the title's own, on a byte, does not see the bits past its eight.
+    #[test]
+    fn the_widened_taking_gives_ten_slots() {
+        if !runs_here() {
+            return;
+        }
+        let s = table();
+        let page = Page::new();
+        let wide = taking(&page, 0, s.context_take.new);
+        let narrow = taking(&page, 0x100, s.context_take.old);
+        page.word().store(slot_mask(10), Ordering::SeqCst);
+        let got: Vec<i32> = (0..10).map(|_| wide()).collect();
+        assert_eq!(got, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(page.word().load(Ordering::SeqCst), 0);
+        assert_eq!(wide(), -1, "none left");
+        assert_eq!(page.word().load(Ordering::SeqCst), 0);
+
+        // The title's own: eight of a mask of eight, and nothing of the two bits past them.
+        page.word().store(0xFF, Ordering::SeqCst);
+        assert_eq!((0..8).map(|_| narrow()).collect::<Vec<i32>>(), [0, 1, 2, 3, 4, 5, 6, 7]);
+        page.word().store(0x300, Ordering::SeqCst);
+        assert_eq!(narrow(), -1, "the byte holds no bit");
+        assert_eq!(page.word().load(Ordering::SeqCst), 0x300);
+        // (and the widened one takes them)
+        assert_eq!((wide(), wide(), wide()), (8, 9, -1));
+    }
+
+    /// Ten threads taking at once get the ten slots, each its own.
+    #[test]
+    fn ten_threads_take_ten_slots_at_once() {
+        if !runs_here() {
+            return;
+        }
+        let s = table();
+        let page = Page::new();
+        let wide = taking(&page, 0, s.context_take.new);
+        for _ in 0..200 {
+            page.word().store(slot_mask(10), Ordering::SeqCst);
+            let start = std::sync::Barrier::new(10);
+            let mut got: Vec<i32> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..10)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            wide()
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().expect("a thread")).collect()
+            });
+            got.sort_unstable();
+            assert_eq!(got, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(page.word().load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// The widened giving back sets the bits of the slots 8 and 9, and nothing for -1; the
+    /// title's own, on a byte, loses them.
+    #[test]
+    fn the_widened_giving_back_keeps_the_slots_past_eight() {
+        if !runs_here() {
+            return;
+        }
+        let s = table();
+        let page = Page::new();
+        let wide = giving(&page, 0, s.context_give.new);
+        let narrow = giving(&page, 0x100, s.context_give.old);
+        page.word().store(0, Ordering::SeqCst);
+        wide(8);
+        wide(9);
+        assert_eq!(page.word().load(Ordering::SeqCst), 0x300);
+        wide(-1);
+        assert_eq!(page.word().load(Ordering::SeqCst), 0x300);
+        wide(3);
+        assert_eq!(page.word().load(Ordering::SeqCst), 0x308);
+        // (a taking then a giving back come round)
+        let take = taking(&page, 0x200, s.context_take.new);
+        page.word().store(slot_mask(10), Ordering::SeqCst);
+        let slots: Vec<i32> = (0..10).map(|_| take()).collect();
+        for slot in slots {
+            wide(slot);
+        }
+        assert_eq!(page.word().load(Ordering::SeqCst), slot_mask(10));
+
+        page.word().store(0, Ordering::SeqCst);
+        narrow(8);
+        assert_eq!(page.word().load(Ordering::SeqCst), 0, "the byte takes no bit of the slot 8");
+        narrow(3);
+        assert_eq!(page.word().load(Ordering::SeqCst), 0x8);
     }
 }

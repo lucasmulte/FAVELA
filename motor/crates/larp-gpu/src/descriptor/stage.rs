@@ -121,6 +121,12 @@
 //! them before the fed heap's card buffer is made keep the path above (counted by why,
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
+//!
+//! **Views whose use owes nothing** (`LARP_LIST_STEADY`, [`NOTHING`]): a
+//! shader view of a texture the title streams is kept like any other, and a
+//! list names its slot, but a use of it has nothing to note on the list, at
+//! its first bind or at any other ([`Kept::owes_nothing`]). Its entry's word
+//! says so beside the slot, so a bind asks no more of it than that word.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -880,6 +886,31 @@ pub(crate) struct Kept {
     used: AtomicU64,
 }
 
+impl Kept {
+    /// Whether a use of the view has nothing to do for its list, now or at
+    /// any later use (`LARP_LIST_STEADY`, [`NOTHING`]): a shader view of a
+    /// placed texture that its making found to stand for no texture object
+    /// (`super::host::placed_texture`: the title's texture events show it,
+    /// `crate::texevents`), so with no host side of the list's to note, and
+    /// with no buffer copy to refresh. That is what `crate::draw`'s
+    /// `readable` finds of it, whatever the layout calls the entry: it does
+    /// nothing, and has no steady answer to give, so the entry was asked
+    /// again at every use. It goes by words written once, at the making: a
+    /// change at the view's address ends the view ([`changed`]), and the one
+    /// made after it is looked at anew.
+    fn owes_nothing(&self) -> bool {
+        // (A view whose making noted something is made readable at every use:
+        // the note is counted so.)
+        #[cfg(feature = "diagnostics")]
+        if self.staged.why != 0 {
+            return false;
+        }
+        matches!(&self.view, View::Placed(false, resource, _) if resource[0] != BUFFER)
+            && self.resolved.is_none()
+            && self.texture.as_ref().is_some_and(|t| t.placed.is_none())
+    }
+}
+
 impl Drop for Kept {
     fn drop(&mut self) {
         if let Some(resource) = &self.staged.resource
@@ -899,7 +930,8 @@ impl Drop for Kept {
 #[derive(Default)]
 struct Entry {
     /// The record words it answers and its slot: the generation (with
-    /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
+    /// [`TEXTURE`] and [`NOTHING`] for what it views) above, the heap slot
+    /// below; 0 none.
     key: AtomicU64,
     /// The frame of its last use plus one (written at most once a frame,
     /// [`touch`]); 0: it holds no view.
@@ -941,6 +973,24 @@ static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
+/// The flag beside it: a use of the view owes its list nothing
+/// ([`Kept::owes_nothing`]). Set with `LARP_LIST_STEADY` alone, or where a
+/// measured route may turn it (`crate::alternate`).
+const NOTHING: u32 = 1 << 30;
+// (Generations stay below both, of table entries and of [`PLACED_TABLE`]'s.)
+const _: () = assert!(super::GENERATIONS & (TEXTURE | NOTHING) == 0);
+
+/// The flags of an entry's key for its view `kept`.
+fn key_flags(kept: &Kept) -> u32 {
+    let mut flags = 0;
+    if super::host::is_texture_view(&kept.view) {
+        flags |= TEXTURE;
+    }
+    if crate::draw::listfill::steady() && kept.owes_nothing() {
+        flags |= NOTHING;
+    }
+    flags
+}
 
 /// The table's entry `i`, its page made now if it is not yet; none past the
 /// table.
@@ -955,7 +1005,7 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
 
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
-    key != 0 && (key >> 32) as u32 & !TEXTURE == generation
+    key != 0 && (key >> 32) as u32 & !(TEXTURE | NOTHING) == generation
 }
 
 /// The ranges of the kept views that have one, for [`changed`]: by the
@@ -1202,40 +1252,87 @@ pub(crate) struct Quick {
     pub(crate) texture: bool,
     /// The slot was carried in the record (else the table answered).
     pub(crate) carried: bool,
+    /// A use of the view owes its list nothing, at its first sight either
+    /// ([`Kept::owes_nothing`], `LARP_LIST_STEADY`).
+    pub(crate) nothing: bool,
 }
 
 /// The slot of the view record `r` names, if a kept view of the table
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (A bind whose list named the
-/// slot already names it so; the first use in a list asks [`take`].)
+/// slot already names it so; the first use in a list asks [`take`]. But for
+/// a view whose use owes nothing: its slot is named by this look alone. A
+/// live list may name what it loads here as it may what [`take`] gives it:
+/// a view that ends is stamped after its key is cleared, so a list made live
+/// after the stamp finds no key, and one live before it is waited for.)
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
+    let steady = crate::draw::listfill::steady_now;
     match r.generation >> KIND_SHIFT {
-        0 => {
-            let key = entry_made(r.i)?.key.load(Acquire);
-            let flags = (key >> 32) as u32;
-            answers(key, r.generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
-            })
-        }
+        0 => answered(entry_made(r.i)?, r.generation, steady),
         PLACED | MIP => {
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(Quick { index: c.index, texture: false, carried: true, nothing: false });
             }
             let (i, generation) = carried_entry(r)?;
-            let key = PLACED_TABLE.made(i)?.key.load(Acquire);
-            let flags = (key >> 32) as u32;
-            answers(key, generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
-            })
+            answered(PLACED_TABLE.made(i)?, generation, steady)
         }
         _ => None,
     }
+}
+
+/// [`quick`]'s answer from entry `e`, for records of `generation`; `steady`:
+/// whether [`NOTHING`] is heeded now, asked where it is set alone.
+#[inline]
+fn answered(e: &Entry, generation: u32, steady: impl FnOnce() -> bool) -> Option<Quick> {
+    let key = e.key.load(Acquire);
+    if !answers(key, generation) {
+        return None;
+    }
+    let flags = (key >> 32) as u32;
+    let nothing = flags & NOTHING != 0 && steady();
+    if nothing {
+        // (No list takes the view, so its use is noted here, as [`take`]
+        // notes one: [`sweep`] lets go of what no list uses.)
+        touch(&e.used, now());
+    }
+    Some(Quick { index: key as u32, texture: flags & TEXTURE != 0, carried: false, nothing })
+}
+
+/// Asks the processor for the word [`quick`] will load for record `r`, ahead
+/// of its look (`LARP_LIST_ONE_READ`): the entries lie anywhere in tables of
+/// some megabytes. Nothing is read or made. After skuza-oss/vodka 0.9.0
+/// `prefetch_entry` (GPL-3.0-or-later, CREDITOS.md).
+#[inline]
+pub(crate) fn ahead(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let line: Option<*const i8> = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i).map(|e| std::ptr::from_ref(e).cast()),
+        PLACED | MIP => {
+            let [number, _, _, position, _] = r.carried;
+            if position == ENTRY {
+                PLACED_TABLE.made(number).map(|e| std::ptr::from_ref(e).cast())
+            } else if (position as usize) < FRAMED_MOST {
+                heap().and_then(|h| h.owner.get(number as usize)).map(|o| std::ptr::from_ref(o).cast())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(line) = line {
+        // SAFETY: a hint, of an entry or a word that lives for the run.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line) };
+    }
+}
+
+/// Whether record `r` names its view by its words alone, with no slot,
+/// entry or bytes carried beside them: [`quick`] has no answer for it, and
+/// [`take`] looks its view up by those words ([`take_placed`]).
+#[inline]
+pub(crate) fn by_words(r: &Record) -> bool {
+    matches!(r.generation >> KIND_SHIFT, PLACED | MIP) && r.carried == [0; 5]
 }
 
 /// A slot carried in a record ([`carry`]).
@@ -1423,6 +1520,24 @@ impl Taken {
         }
     }
 
+    /// Whether a use of it owes its list nothing ([`Kept::owes_nothing`]):
+    /// what [`Quick::nothing`] is checked against (`LARP_LIST_CHECK`).
+    pub(crate) fn owes_nothing(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).owes_nothing(),
+            Shows::Framed(_) => false,
+        }
+    }
+
+    /// Whether it was found, not made, among the views kept by address
+    /// ([`SHARED`]), by its record's words. While [`moved`] stands no change
+    /// met it, and within the frame it is not let go as idle: a later look
+    /// for the same record in the live list that found it finds it again
+    /// (`crate::draw`'s `listfill::Known`).
+    pub(crate) fn by_address(&self) -> bool {
+        !self.made && self.found == Found::Fallback && matches!(self.shows, Shows::Kept(_))
+    }
+
     /// Diagnostics: what the making of the view noted
     /// (`crate::nullviews::last`; 0: nothing).
     #[cfg(feature = "diagnostics")]
@@ -1595,11 +1710,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Ok(kept) => kept,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
-        flags |= TEXTURE;
-    }
-    let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
+    let new = u64::from(generation | key_flags(&kept)) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
@@ -1675,11 +1786,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Ok(kept) => kept,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
-        flags |= TEXTURE;
-    }
-    let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
+    let new = u64::from(generation | key_flags(&kept)) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
@@ -2839,6 +2946,70 @@ mod tests {
             texture: None,
             used: AtomicU64::new(0),
         })
+    }
+
+    /// The flags of an entry's key say what the view is and nothing of whom it answers: a
+    /// key answers for its own generation alone, whatever its flags, and none after its end.
+    #[test]
+    fn a_key_answers_for_its_generation_whatever_its_flags() {
+        for generation in [1, 7, super::super::GENERATIONS] {
+            for flags in [0, TEXTURE, NOTHING, TEXTURE | NOTHING] {
+                let key = u64::from(generation | flags) << 32 | 0x1234;
+                assert!(answers(key, generation), "{generation} with {flags:#x}");
+                assert!(!answers(key, generation ^ 2), "{generation} with {flags:#x}");
+            }
+        }
+        assert!(!answers(0, 0));
+    }
+
+    /// What `quick` reads of an entry: the slot and the flags of the view kept there, for its
+    /// own generation; a use of a view that owes nothing is noted there, as no list takes it,
+    /// and that of any other is not.
+    #[test]
+    fn an_entry_says_whether_its_view_owes_a_list_anything() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let generation = 5u32;
+        for (i, flags, nothing) in [(3, 0, false), (4, TEXTURE, false), (5, TEXTURE | NOTHING, true)] {
+            let e = table.entry(i).expect("valid page index");
+            e.key.store(u64::from(generation | flags) << 32 | u64::from(100 + i), Release);
+            // (With the switch turned off for a while the view is one as any other.)
+            let q = answered(e, generation, || false).expect("its own generation");
+            assert_eq!((q.index, q.texture, q.carried, q.nothing), (100 + i, flags & TEXTURE != 0, false, false));
+            assert_eq!(e.used.load(Relaxed), 0);
+            let q = answered(e, generation, || true).expect("its own generation");
+            assert_eq!((q.index, q.texture, q.carried, q.nothing), (100 + i, flags & TEXTURE != 0, false, nothing));
+            assert_eq!(e.used.load(Relaxed) != 0, nothing, "a use noted for a view no list takes, and for no other");
+            assert!(answered(e, generation + 1, || true).is_none());
+            e.key.store(0, Release);
+            assert!(answered(e, generation, || true).is_none(), "a view that ended is not found");
+        }
+    }
+
+    /// A use owes nothing for a shader view of a placed texture that stands for no texture
+    /// object, and for no other: a placed view of a texture object has a host side to note, a
+    /// placed buffer view a copy to refresh, and a view nothing was found of is asked again.
+    #[test]
+    fn only_a_streamed_textures_view_owes_nothing() {
+        let texture = |placed: Option<View>| {
+            Some(super::super::host::TextureUse { placed, side: super::super::host::TextureSide::default() })
+        };
+        let with = |view: View, texture: Option<super::super::host::TextureUse>| {
+            let mut kept = Arc::into_inner(fake_kept(1 << 32, None)).expect("the only holder");
+            kept.view = view;
+            kept.texture = texture;
+            kept.owes_nothing()
+        };
+        let placed = |unordered: bool, dimension: u32| {
+            let mut resource = [0u32; 14];
+            resource[0] = dimension;
+            View::Placed(unordered, resource, [0; 16])
+        };
+        assert!(with(placed(false, 3), texture(None)));
+        assert!(!with(placed(false, 3), texture(Some(View::Shader(0x1000, None)))));
+        assert!(!with(placed(false, 3), None));
+        assert!(!with(placed(true, 3), texture(None)));
+        assert!(!with(placed(false, BUFFER), texture(None)));
+        assert!(!with(View::Shader(0x1000, None), texture(None)));
     }
 
     /// Entry `idx` of `table` holding a kept view of `key`, as `put_kept` leaves it: the

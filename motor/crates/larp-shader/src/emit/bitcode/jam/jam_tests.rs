@@ -16,26 +16,26 @@ const LIMIT: u32 = 30_000;
 
 /// A place of the mesh outputs: the call's code and what says where (signature, row, column,
 /// vertex), or the primitive, or nothing (the counts).
-type Place = (i64, Vec<u64>);
+pub(in crate::emit::bitcode) type Place = (i64, Vec<u64>);
 
 /// What was written to a place: the value there at the end, and each thread's last.
 #[derive(Debug, Default, Clone)]
-struct Written {
-    last: Vec<u64>,
+pub(in crate::emit::bitcode) struct Written {
+    pub(in crate::emit::bitcode) last: Vec<u64>,
     by: BTreeMap<u32, Vec<u64>>,
 }
 
 /// What a group leaves.
 #[derive(Debug, Default)]
-struct Left {
-    outs: BTreeMap<Place, Written>,
+pub(in crate::emit::bitcode) struct Left {
+    pub(in crate::emit::bitcode) outs: BTreeMap<Place, Written>,
     /// Every read, descriptor and division by zero: a digest of what and where.
-    touched: BTreeSet<u64>,
+    pub(in crate::emit::bitcode) touched: BTreeSet<u64>,
     /// Memory reads run, once per wave each.
-    reads: u64,
+    pub(in crate::emit::bitcode) reads: u64,
     /// The slowest wave's time on a plain clock ([`Wave::spend`]), and the instructions run.
-    time: u64,
-    run: u64,
+    pub(in crate::emit::bitcode) time: u64,
+    pub(in crate::emit::bitcode) run: u64,
 }
 
 fn mix(a: u64, b: u64) -> u64 {
@@ -442,7 +442,7 @@ impl Wave<'_> {
 }
 
 /// The instructions that take a value nothing gave: the validator has them in joins only.
-fn take_nothing(m: &Module) -> usize {
+pub(in crate::emit::bitcode) fn take_nothing(m: &Module) -> usize {
     let mut n = 0;
     for i in m.blocks.iter().flat_map(|b| &b.body) {
         for_each_operand(&m.insts[*i as usize].op, |v| n += usize::from(m.is_undef(v)));
@@ -468,7 +468,7 @@ fn meets(m: &Module) -> Vec<usize> {
 }
 
 /// Runs a group of `threads` threads of `m`, wave by wave; none when a wave takes too long.
-fn run(m: &Module, threads: u32, seed: u64) -> Option<Left> {
+pub(in crate::emit::bitcode) fn run(m: &Module, threads: u32, seed: u64) -> Option<Left> {
     let (meet, fx) = (meets(m), m.effects());
     let mut left = Left::default();
     for w in 0..threads / 32 {
@@ -496,7 +496,7 @@ fn run(m: &Module, threads: u32, seed: u64) -> Option<Left> {
 /// Whether `got` leaves what `want` does: every place written and no other, each with what the
 /// program as it is leaves there (any of the threads' last, where several wrote it), and nothing
 /// touched that it does not touch.
-fn same(want: &Left, got: &Left) -> Result<(), String> {
+pub(in crate::emit::bitcode) fn same(want: &Left, got: &Left) -> Result<(), String> {
     for (place, w) in &want.outs {
         let Some(g) = got.outs.get(place) else {
             return Err(format!("{place:?} is not written"));
@@ -517,7 +517,7 @@ fn same(want: &Left, got: &Left) -> Result<(), String> {
 
 // ---- programs ----
 
-struct Fns {
+pub(in crate::emit::bitcode) struct Fns {
     out: V,
     prim: V,
     indices: V,
@@ -528,21 +528,21 @@ struct Fns {
     heap: V,
     annotate: V,
     props: V,
-    user: V,
+    pub(in crate::emit::bitcode) user: V,
     table: V,
 }
 
 /// Makes programs block by block. A block several ways lead to has a join for every register;
 /// their values are named at the end, from what the registers hold on each way in.
-struct Gen {
-    m: Module,
-    f: Fns,
+pub(in crate::emit::bitcode) struct Gen {
+    pub(in crate::emit::bitcode) m: Module,
+    pub(in crate::emit::bitcode) f: Fns,
     rng: u64,
-    regs: Vec<V>,
-    cur: usize,
-    tid: V,
+    pub(in crate::emit::bitcode) regs: Vec<V>,
+    pub(in crate::emit::bitcode) cur: usize,
+    pub(in crate::emit::bitcode) tid: V,
     /// Descriptors made in blocks every way to here passes.
-    views: Vec<V>,
+    pub(in crate::emit::bitcode) views: Vec<V>,
     joins: HashMap<usize, Vec<V>>,
     edges: Vec<(usize, usize, Vec<V>)>,
     /// The loops around: where the next turn starts and where they are left to.
@@ -561,7 +561,7 @@ fn declare(m: &mut Module, name: &str, ret: Ty, params: Vec<Ty>, attr: Attr) -> 
 }
 
 impl Gen {
-    fn new(seed: u64, threads: u32, first_apart: u64) -> Self {
+    pub(in crate::emit::bitcode) fn new(seed: u64, threads: u32, first_apart: u64) -> Self {
         let mut m = Module::default();
         let (i32t, i1t, i8t, void) = (m.int(32), m.int(1), m.int(8), m.void());
         let handle = m.named_struct("dx.types.Handle", vec![i8t]);
@@ -623,7 +623,7 @@ impl Gen {
         g
     }
 
-    fn next(&mut self, n: u64) -> u64 {
+    pub(in crate::emit::bitcode) fn next(&mut self, n: u64) -> u64 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
@@ -641,35 +641,35 @@ impl Gen {
             self.reg()
         }
     }
-    fn set(&mut self, v: V) {
+    pub(in crate::emit::bitcode) fn set(&mut self, v: V) {
         let n = self.next(self.regs.len() as u64) as usize;
         self.regs[n] = v;
     }
-    fn umin(&mut self, a: V, k: u32) -> V {
+    pub(in crate::emit::bitcode) fn umin(&mut self, a: V, k: u32) -> V {
         let (op, k) = (self.m.i32(40), self.m.i32(k));
         self.m.call(self.cur, self.f.binary, vec![op, a, k])
     }
-    fn row(&mut self, r: u32) -> V {
+    pub(in crate::emit::bitcode) fn row(&mut self, r: u32) -> V {
         let (op, r) = (self.m.i32(59), self.m.i32(r));
         let got = self.m.call(self.cur, self.f.cb, vec![op, self.f.user, r]);
         self.m.extract(self.cur, got, 0)
     }
-    fn view(&mut self, at: V) -> V {
+    pub(in crate::emit::bitcode) fn view(&mut self, at: V) -> V {
         let at = self.umin(at, 999);
         let (k218, k216, no) = (self.m.i32(218), self.m.i32(216), self.m.bool(false));
         let made = self.m.call(self.cur, self.f.heap, vec![k218, at, no, no]);
         self.m.call(self.cur, self.f.annotate, vec![k216, made, self.f.props])
     }
-    fn read(&mut self, view: V, at: V) -> V {
+    pub(in crate::emit::bitcode) fn read(&mut self, view: V, at: V) -> V {
         let (op, z, one, four) = (self.m.i32(139), self.m.i32(0), self.m.i8(1), self.m.i32(4));
         let got = self.m.call(self.cur, self.f.raw, vec![op, view, at, z, one, four]);
         self.m.extract(self.cur, got, 0)
     }
-    fn first(&mut self, x: V) -> V {
+    pub(in crate::emit::bitcode) fn first(&mut self, x: V) -> V {
         let op = self.m.i32(118);
         self.m.call(self.cur, self.f.wave, vec![op, x])
     }
-    fn store(&mut self, x: V) {
+    pub(in crate::emit::bitcode) fn store(&mut self, x: V) {
         let (z, z8, row, tid) = (self.m.i32(0), self.m.i8(0), self.m.i32(self.rows), self.tid);
         self.rows += 1;
         match self.next(6) {
@@ -690,7 +690,7 @@ impl Gen {
 
     // -- control flow --
 
-    fn join(&mut self) -> usize {
+    pub(in crate::emit::bitcode) fn join(&mut self) -> usize {
         let b = self.m.new_block();
         let i32t = self.m.int(32);
         let phis = (0..self.regs.len()).map(|_| self.m.phi(b, i32t)).collect();
@@ -700,22 +700,22 @@ impl Gen {
     fn way(&mut self, to: usize) {
         self.edges.push((self.cur, to, self.regs.clone()));
     }
-    fn goto(&mut self, to: usize) {
+    pub(in crate::emit::bitcode) fn goto(&mut self, to: usize) {
         self.way(to);
         self.m.terminate(self.cur, Term::Br(to));
     }
-    fn split(&mut self, c: V, t: usize, f: usize) {
+    pub(in crate::emit::bitcode) fn split(&mut self, c: V, t: usize, f: usize) {
         self.way(t);
         self.way(f);
         self.m.terminate(self.cur, Term::CondBr(c, t, f));
     }
     /// Goes on in `b` (whose one way in, if it is no join, was from where the registers hold
     /// `regs`).
-    fn enter(&mut self, b: usize, regs: &[V]) {
+    pub(in crate::emit::bitcode) fn enter(&mut self, b: usize, regs: &[V]) {
         self.cur = b;
         self.regs = self.joins.get(&b).cloned().unwrap_or_else(|| regs.to_vec());
     }
-    fn cond(&mut self) -> V {
+    pub(in crate::emit::bitcode) fn cond(&mut self) -> V {
         let b = self.cur;
         let (x, y) = (self.reg(), self.value());
         match self.next(4) {
@@ -752,7 +752,7 @@ impl Gen {
     }
 
     /// Code in a place of its own: descriptors made there stay there.
-    fn inside(&mut self, together: bool, depth: u32) {
+    pub(in crate::emit::bitcode) fn inside(&mut self, together: bool, depth: u32) {
         let (views, was) = (self.views.len(), self.together);
         self.together = together;
         self.code(depth);
@@ -829,7 +829,7 @@ impl Gen {
     }
 
     /// A loop of a few turns, left at its top, at its bottom or from inside.
-    fn turns(&mut self, depth: u32) {
+    pub(in crate::emit::bitcode) fn turns(&mut self, depth: u32) {
         let own = self.next(3) != 0;
         let b = self.cur;
         let k3 = self.m.i32(3);
@@ -926,7 +926,7 @@ impl Gen {
         self.set(next);
     }
 
-    fn code(&mut self, depth: u32) {
+    pub(in crate::emit::bitcode) fn code(&mut self, depth: u32) {
         for _ in 0..2 + self.next(5) {
             let b = self.cur;
             match self.next(20) {
@@ -1036,7 +1036,7 @@ impl Gen {
         }
     }
 
-    fn finish(mut self) -> Module {
+    pub(in crate::emit::bitcode) fn finish(mut self) -> Module {
         for v in self.regs.clone() {
             self.store(v);
         }
@@ -1092,7 +1092,7 @@ impl Gen {
     }
 }
 
-fn program(seed: u64, threads: u32) -> Module {
+pub(in crate::emit::bitcode) fn program(seed: u64, threads: u32) -> Module {
     let mut g = Gen::new(seed, threads, seed % 3);
     g.code(3);
     g.code(2);
@@ -1189,6 +1189,51 @@ fn random_programs_leave_the_same_outputs_jammed() {
     eprintln!("fold jam: {taken} of {programs} programs ({four} also twice), {total:?}; refused: {refused:?}");
     assert!(taken > 250 && four > 150, "{taken} of {programs} programs, {four} twice: {refused:?}");
     assert!(total.forks > 1000 && total.turns > 100 && total.taken > 2000 && total.loops_once > 200, "{total:?}");
+}
+
+/// `m` with its first-lane loops run once, as `Shader::finish` writes it with
+/// `LARP_FIRST_LANE_ONCE=1`, and how many there were.
+fn served_once(m: &Module) -> (Module, u32) {
+    let mut once = m.clone();
+    let gone = once.first_lane_loops_once();
+    if gone > 0 {
+        once.optimise(opt::FOLD | opt::DEAD);
+    } else {
+        assert_eq!(once.write(), m.write(), "no loop went, and it is not what it was");
+    }
+    (once, gone)
+}
+
+/// `LARP_FIRST_LANE_ONCE`: the same programs with their first-lane loops run once, and nothing
+/// else done to them, leave the same outputs and read nothing of their own.
+#[test]
+fn random_programs_leave_the_same_outputs_with_their_first_lane_loops_run_once() {
+    let (mut programs, mut loops, mut ran, mut fewer) = (0, 0, 0, 0u32);
+    for seed in 1..=400u64 {
+        let threads = if seed % 5 == 0 { 64 } else { 128 };
+        let m = program(seed, threads);
+        let (once, gone) = served_once(&m);
+        if gone == 0 {
+            continue;
+        }
+        (programs, loops) = (programs + 1, loops + gone);
+        if let Err(e) = once.well_formed() {
+            panic!("seed {seed}: {e}");
+        }
+        assert_eq!(take_nothing(&once), 0, "seed {seed}: it computes with a value nothing gave");
+        for memory in [seed, seed ^ 0xdead_beef] {
+            let Some(want) = run(&m, threads, memory) else { continue };
+            let got = run(&once, threads, memory).unwrap_or_else(|| panic!("{seed}/{memory}: it does not end"));
+            if let Err(e) = same(&want, &got) {
+                panic!("{seed}/{memory}: {e}");
+            }
+            assert!(got.run <= want.run, "{seed}/{memory}: {} instructions run, {} before", got.run, want.run);
+            ran += 1;
+            fewer += u32::from(got.run < want.run);
+        }
+    }
+    eprintln!("first-lane loops run once: {loops} in {programs} programs, {ran} runs compared, {fewer} of them shorter");
+    assert!(programs > 100 && loops > 150 && ran > 200 && fewer > 100, "{loops} loops in {programs} programs, {ran} runs, {fewer} shorter");
 }
 
 /// The fold itself on the same programs: the model and the fold agree on what they leave (so a
@@ -1523,5 +1568,105 @@ fn the_jam_of_a_folder() {
         println!("WRONG {w}");
     }
     assert!(programs > 0, "no mesh program in the folder");
+    assert!(wrong.is_empty() && invalid == 0, "{} wrong, {invalid} not valid", wrong.len());
+}
+
+/// The programs of the folder `LARP_TEST_FIRST_LANE` (containers as the title brings them, of any
+/// stage), as a host of 32-lane waves that is not AMD translates them, with
+/// `LARP_FIRST_LANE_ONCE` off and on (and `LARP_MESH_COUNTS_FOLD=lean`): both validated where
+/// `dxil.dll` is. A program with no such loop must come out byte for byte what it was. The folded
+/// meshes run both ways on made-up memory too, and on the plain clock ([`Wave::spend`]).
+/// `LARP_TEST_JAM_OUT=<folder>`: the containers of the programs that changed, both ways.
+#[test]
+#[ignore = "reads the title's shaders from LARP_TEST_FIRST_LANE"]
+fn the_first_lane_loops_of_a_folder() {
+    use crate::emit::{lower, validator::Validator};
+    let dir = std::env::var("LARP_TEST_FIRST_LANE").expect("LARP_TEST_FIRST_LANE: a folder of containers");
+    let out = std::env::var("LARP_TEST_JAM_OUT").ok();
+    let seeds: u64 = std::env::var("LARP_TEST_JAM_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    crate::emit::set_host_max_wave(32);
+    crate::emit::set_host_amd(false);
+    static NONE: (bool, Vec<u64>) = (false, Vec::new());
+    let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+    println!("the validator is {}", if validator.is_some() { "here" } else { "NOT here" });
+    let translated = |bytes: &[u8], on: bool| {
+        lower::TEST_MESH_COUNTS_FOLD.set(Some(true));
+        lower::TEST_MESH_COUNTS_LEAN.set(Some(true));
+        crate::emit::TEST_MESH_FOLD_JAM.set(Some(&NONE));
+        SEEN.set(Some(Vec::new()));
+        let before = crate::emit::first_lanes_once()[1];
+        let made = crate::emit::with_first_lane_once(on, || crate::emit::translate(bytes));
+        let loops = crate::emit::first_lanes_once()[1] - before;
+        crate::emit::TEST_MESH_FOLD_JAM.set(None);
+        lower::TEST_MESH_COUNTS_LEAN.set(None);
+        lower::TEST_MESH_COUNTS_FOLD.set(None);
+        (made, SEEN.take().unwrap_or_default(), loops)
+    };
+    let mut files: Vec<_> = std::fs::read_dir(dir).expect("the folder").flatten().map(|e| e.path()).collect();
+    files.sort();
+    let (mut programs, mut changed, mut all_loops, mut invalid) = (0u32, 0u32, 0u64, 0u32);
+    let mut wrong: Vec<String> = Vec::new();
+    for path in files {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let (Ok(off), seen_off, _) = translated(&bytes, false) else { continue };
+        programs += 1;
+        let (on, seen_on, loops) = translated(&bytes, true);
+        let on = on.unwrap_or_else(|e| panic!("{name}: not translated with the switch on: {e}"));
+        if (on.dxil != off.dxil) != (loops > 0) {
+            wrong.push(format!("{name}: {loops} loops went, and the bytes are {}the same", if loops > 0 { "" } else { "not " }));
+        }
+        if loops == 0 {
+            continue;
+        }
+        (changed, all_loops) = (changed + 1, all_loops + loops);
+        let mut said = format!("{:?}: {loops} loops; {} bytes off, {} on", off.stage, off.dxil.len(), on.dxil.len());
+        if let Some(v) = validator.as_mut() {
+            match (v.validate(&mut off.dxil.clone()), v.validate(&mut on.dxil.clone())) {
+                (Err(_), Err(_)) => said.push_str(", not valid either way"),
+                (_, Err(e)) => {
+                    invalid += 1;
+                    said.push_str(&format!(", NOT VALID: {e}"));
+                }
+                _ => said.push_str(", valid"),
+            }
+        }
+        // (a mesh the fold takes, as it is before it: the last one stands)
+        if let (Some((a, passes, counted)), Some((b, again, _))) = (seen_off.into_iter().last(), seen_on.into_iter().last()) {
+            assert_eq!(passes, again, "{name}: the same fold");
+            let (mut ran, mut clock) = (0, [0u64; 6]);
+            for seed in 1..=seeds {
+                let Some(mut want) = run(&a, passes * 32, seed) else { continue };
+                ran += 1;
+                let Some(mut got) = run(&b, passes * 32, seed) else {
+                    wrong.push(format!("{name}/{seed}: it does not end"));
+                    continue;
+                };
+                // (counts of the thread's own stand only folded: the group's are the first's)
+                if counted {
+                    want.outs.remove(&(COUNTS, vec![]));
+                    got.outs.remove(&(COUNTS, vec![]));
+                }
+                if let Err(e) = same(&want, &got) {
+                    wrong.push(format!("{name}/{seed}: {e}"));
+                }
+                for (sum, n) in clock.iter_mut().zip([want.time, got.time, want.run, got.run, want.reads, got.reads]) {
+                    *sum += n;
+                }
+            }
+            said.push_str(&format!("; run {ran} of {seeds}: clock, instructions and reads off/on {clock:?}"));
+        }
+        if let Some(out) = &out {
+            for (what, made) in [("off", &off), ("on", &on)] {
+                std::fs::write(format!("{out}/{name}.{what}.dxil"), &made.dxil).expect("the folder for the containers");
+            }
+        }
+        println!("{name}: {said}");
+    }
+    println!("{programs} programs, {changed} with first-lane loops ({all_loops}); {invalid} not valid; {} wrong", wrong.len());
+    for w in &wrong {
+        println!("WRONG {w}");
+    }
+    assert!(programs > 0, "no program in the folder");
     assert!(wrong.is_empty() && invalid == 0, "{} wrong, {invalid} not valid", wrong.len());
 }

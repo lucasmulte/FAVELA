@@ -33,17 +33,18 @@
 //! behind each submission whose lists moved the texture into a write state,
 //! and once behind the next submission for a texture whose host copy
 //! existed before its buffer was asked for (`super::behind` records the
-//! copies in its list behind the runs). Nothing is done when the copy has
-//! run: no landing, no tiling, no write of title memory. A read never
-//! waits: what keeps a reader off a buffer whose copy has not run is the
-//! title's own rule (a ring slot is read two update ticks after its write
-//! was recorded, a query target two calls of its step after its dispatch,
-//! a Mapped target a frame or more after its write with no fence, as on the
-//! console), and the layer lets the title see that its submissions ran
-//! only once the whole submission has run, the copies behind it included
-//! (`crate::host`: the relay lands a flight at the fence signalled behind
-//! its last list, then hands the title its bottom-of-pipe values and fence
-//! signals).
+//! copies in its list behind the runs; with `LARP_COPY_BACK_HOP` the large
+//! ones the title does not Map go in two steps, [`super::hop`]). Nothing is
+//! done when the copy has run: no landing, no tiling, no write of title
+//! memory. A read never waits: what keeps a reader off a buffer whose copy
+//! has not run is the title's own rule (a ring slot is read two update ticks
+//! after its write was recorded, a query target two calls of its step after
+//! its dispatch, a Mapped target a frame or more after its write with no
+//! fence, as on the console), and the layer lets the title see that its
+//! submissions ran only once the whole submission has run, the copies behind
+//! it included (`crate::host`: the relay lands a flight at the fence
+//! signalled behind its last list, then hands the title its bottom-of-pipe
+//! values and fence signals).
 //!
 //! **An item's block** ([`item_block`]): the readback items the title makes
 //! over a texture the card writes (the RGBA8 capture target, the studio
@@ -66,7 +67,7 @@
 //! reads, which names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -187,6 +188,14 @@ pub(crate) struct Kept {
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// A copy writes every byte of the buffer: no gap between its rows.
+    whole: bool,
+    /// The title Maps the texture to read it ([`Case::ReadMap`]), whatever
+    /// the buffer was made for.
+    mapped: AtomicBool,
+    /// Its last copy sent ahead took two steps (`super::hop`, under the
+    /// submission lock).
+    stepped: AtomicBool,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
@@ -195,6 +204,32 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+}
+
+impl Kept {
+    pub(super) fn buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+
+    /// What the way of its copies hangs on (`super::hop`): its bytes, whether
+    /// a copy writes every one of them, and whether the title Maps the
+    /// texture to read it.
+    pub(super) fn run(&self) -> (u64, bool, bool) {
+        (self.size, self.whole, self.mapped.load(Relaxed))
+    }
+
+    /// Whether its last copy sent ahead took two steps, for `super::hop` to
+    /// say.
+    pub(super) fn stepped(&self) -> &AtomicBool {
+        &self.stepped
+    }
+
+    /// The title reads it for `case`.
+    fn read_for(&self, case: Case) {
+        if case == Case::ReadMap && !self.mapped.load(Relaxed) {
+            self.mapped.store(true, Relaxed);
+        }
+    }
 }
 
 /// An item's block.
@@ -295,6 +330,7 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
         add(AGAIN, 1);
+        k.read_for(case);
         return Ok(k.data);
     }
     let made = make_kept(resource, case);
@@ -338,6 +374,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
+    let mut row = 0u64;
     let mut total = 0u64;
     // SAFETY: outputs for one subresource.
     unsafe {
@@ -348,7 +385,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             0,
             Some(&raw mut footprint),
             Some(&raw mut rows),
-            None,
+            Some(&raw mut row),
             Some(&raw mut total),
         )
     };
@@ -386,6 +423,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        whole: row == u64::from(footprint.Footprint.RowPitch),
+        mapped: AtomicBool::new(case == Case::ReadMap),
+        stepped: AtomicBool::new(false),
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -396,6 +436,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         let mut kepts = kept_mut();
         if let Some(other) = kepts.by_resource.get(&resource) {
             // Asked for on two threads at once: the first made stands.
+            other.read_for(case);
             let data = other.data;
             drop(kepts);
             release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
@@ -470,18 +511,23 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 }
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
-/// texture's subresource 0 into its buffer. The textures are in the copy
-/// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    for (k, copy) in work {
+/// texture's subresource 0 into its buffer, or, where it takes two steps,
+/// into the card's memory (`plan`, [`super::hop`]). The textures are in the
+/// copy source state (`super::behind`'s barriers).
+pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)], plan: &super::hop::Plan) {
+    for (i, (k, copy)) in work.iter().enumerate() {
+        let (to, at) = plan.place(i).unwrap_or((&k.buffer, k.footprint.Offset));
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
-        // this submission).
+        // this submission; the card's memory of a first step is kept for
+        // the run).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(to),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, ..k.footprint },
+                },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
@@ -508,6 +554,9 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
     for (k, copy) in work {
+        // (An earlier copy's second step may still be in the air: the next one
+        // that goes straight is to mind it, `super::hop`.)
+        k.stepped.store(true, Relaxed);
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
             kepts.first.push((k.clone(), copy.clone()));
         }

@@ -122,6 +122,61 @@ fn translations_of_a_folder() {
     trace_on_host(false);
 }
 
+/// The programs of `LARP_TEST_WALKS` whose hash holds one of `LARP_TEST_ONLY`, translated with
+/// their walks as host queries as the game does on an NVIDIA card (waves of 32 lanes, native
+/// 16-bit floats), each written to the folder `LARP_TEST_OUT` (`HASH.dxil`, and `HASH.ll`, our
+/// listing) with its length and BLAKE3 printed: to compare a switch's translations with each
+/// other and with an older commit's, byte by byte.
+#[test]
+#[ignore = "reads the title's shaders from LARP_TEST_WALKS"]
+fn queries_of_a_folder_written_out() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+    let (dir, only, out) = (var("LARP_TEST_WALKS"), var("LARP_TEST_ONLY"), std::path::PathBuf::from(var("LARP_TEST_OUT")));
+    std::fs::create_dir_all(&out).expect("the folder to write");
+    crate::emit::set_host_max_wave(32);
+    crate::emit::set_host_native_fp16(true);
+    trace_on_host(true);
+    let mut validator =
+        crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()).ok();
+    for only in only.split(',') {
+        let file = std::fs::read_dir(&dir).expect("the folder").flatten().map(|e| e.path());
+        let Some(file) = file.into_iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(only))) else {
+            println!("{only}: no container");
+            continue;
+        };
+        let bytes = std::fs::read(&file).expect("the container");
+        let hash = crate::emit::by_hash::hash(&Container::parse(&bytes).expect("a container"));
+        let start = std::time::Instant::now();
+        let (r, got) = crate::emit::with_listing(|| crate::emit::translate(&bytes));
+        let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).get(&hash).cloned().unwrap_or_default();
+        let shader = match r {
+            Ok(s) => s,
+            Err(e) => {
+                println!("{hash:016x}: NOT TRANSLATED: {e} | {noted}");
+                continue;
+            }
+        };
+        std::fs::write(out.join(format!("{hash:016x}.dxil")), &shader.dxil).expect("written");
+        let mut counts = String::new();
+        if let Some((text, by_kind, blocks)) = got {
+            counts = format!("{} instructions, {blocks} blocks", by_kind.values().sum::<usize>());
+            std::fs::write(out.join(format!("{hash:016x}.ll")), text).expect("written");
+        }
+        let valid = match validator.as_mut().map(|v| v.validate(&mut shader.dxil.clone())) {
+            Some(Ok(_)) => "valid".to_string(),
+            Some(Err(e)) => format!("NOT VALID: {e}"),
+            None => "no validator".to_string(),
+        };
+        println!(
+            "{hash:016x}: {} bytes {} {valid}, {counts}, {} ms | {noted}",
+            shader.dxil.len(),
+            blake3::hash(&shader.dxil).to_hex(),
+            start.elapsed().as_millis()
+        );
+    }
+    trace_on_host(false);
+}
+
 /// What a kept translation is told by does not see the marked parts ([`crate::without_marked`]):
 /// none is left in a source, and one line of each kind goes where it should.
 #[test]
@@ -148,6 +203,32 @@ fn a_walk_is_told_by_its_node_tests() {
     assert!(!walks(&code(&[nop, nop, end])));
     // (opcode 229 is another image instruction)
     assert!(!walks(&code(&[(ray & !(127 << 18)) | (229 & 127) << 18, 0, end])));
+}
+
+/// FAVELA (23/12, `LARP_RT_WALKS_DECODED`): a literal that looks like a node test is none. The
+/// title's G-buffer pixel 74d016634e50b80e begins with a `v_nop` of three words whose last,
+/// 0xF399AEB7, passes for `image_bvh_intersect_ray` by the words alone; by its instructions the
+/// program has no walk. A node test that is an instruction is one either way.
+#[test]
+fn a_literal_that_looks_like_a_node_test_is_none_by_the_instructions() {
+    let code = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let end: u32 = 0xBF81_0000;
+    // (the three words that program begins with, then the end of a program)
+    let looks = code(&[0xD580_E340, 0x03FF_5D75, 0xF399_AEB7, end]);
+    let decoded = crate::gfx10::decode(&looks).expect("the v_nop and the end decode");
+    assert_eq!(decoded.len(), 2, "one instruction of three words, and the end");
+    assert!(walks_in(&looks, false), "by the words alone");
+    assert!(!walks_in(&looks, true), "by the instructions");
+    let ray: u32 = 0xF000_0000 | (230 & 127) << 18 | (230 >> 7);
+    let nop: u32 = 0xBF80_0000;
+    for by_instructions in [false, true] {
+        assert!(walks_in(&code(&[nop, ray, 0, end]), by_instructions));
+        assert!(!walks_in(&code(&[nop, nop, end]), by_instructions));
+    }
+    // (code that does not decode is taken by its words)
+    let short = &code(&[ray, 0])[..7];
+    assert!(crate::gfx10::decode(short).is_err());
+    assert!(walks_in(short, true) && walks_in(short, false));
 }
 
 /// The key of a program without a walk does not depend on the rays, and that of one with a walk
@@ -968,6 +1049,12 @@ mod wave64 {
 
     /// [`container`], its table's used resources `used` ([`USED`] there).
     pub(super) fn container_used(code: &[u32], wave64: bool, rsrc2: u32, vgprs: u16, pad: usize, heap: bool, used: &[(u8, u32, u8)]) -> Vec<u8> {
+        let used: Vec<(u8, u32, u8, u32)> = used.iter().map(|&(kind, dword, dwords)| (kind, dword, dwords, 0)).collect();
+        container_strides(code, wave64, rsrc2, vgprs, pad, heap, &used)
+    }
+
+    /// [`container_used`], each used resource with the bytes of its elements besides.
+    fn container_strides(code: &[u32], wave64: bool, rsrc2: u32, vgprs: u16, pad: usize, heap: bool, used: &[(u8, u32, u8, u32)]) -> Vec<u8> {
         fn write_word(bytes: &mut [u8], at: usize, value: u32) {
             bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -1012,11 +1099,12 @@ mod wave64 {
             payload[at + 17] = slot;
         }
         // The used resources, all in the table.
-        for (k, &(kind, dword, dwords)) in used.iter().enumerate() {
+        for (k, &(kind, dword, dwords, stride)) in used.iter().enumerate() {
             let at = used_at + 20 * k;
             payload[at] = kind;
             payload[at + 1] = 3;
             write_word(&mut payload, at + 4, dword);
+            write_word(&mut payload, at + 12, stride);
             payload[at + 16] = dwords;
             payload[at + 17] = 4;
             payload[at + 18] = 1;
@@ -1286,6 +1374,238 @@ mod wave64 {
 
     fn length_and_hash(d: &[u8]) -> (usize, String) {
         (d.len(), blake3::hash(d).to_hex().to_string())
+    }
+
+    /// The candidate's triangle pointer and t in [`leaf_words`]' walk, and its decision register.
+    const LEAF_CANDIDATE: u8 = 50;
+    const LEAF_T: u8 = 51;
+    const LEAF_DECISION: u8 = 52;
+
+    /// A walk with a body as the sun's shadow walks have (wave32): of the records of a buffer of
+    /// 88 bytes each (s[24:27], table byte 96) the body reads the words at 4, 0 and `told`, and
+    /// takes the triangle, without a texture, where the first word's low three bits are 3 and the
+    /// second has not bit 0x20. Its words, and the offsets of the body's first instruction and of
+    /// the walk's after it. (The record's index is the lane's here: `rayquery.rs` `leaf_test`
+    /// makes its own.) With `told` 84 it is the form that test takes, else another.
+    fn leaf_words(told: u32) -> (Words, usize, usize) {
+        let at = |w: &Vec<u32>| w.len() * 4;
+        // MUBUF `buffer_load_dword v<data>, v<addr>, s[24:27], 0 idxen offset:<offset>`.
+        let record = |data: u8, addr: u8, offset: u32| {
+            [0xE000_0000 | 0x0C << 18 | 1 << 13 | offset, 0x80 << 24 | (24 >> 2) << 16 | u32::from(data) << 8 | u32::from(addr)]
+        };
+        let v = |r: u8| 256 + u32::from(r);
+        let mut w: Vec<u32> = Vec::new();
+        w.push(sop1(0x03, 20, 5)); // s_mov_b32 s20, s5 (the group's x)
+        w.push(sop1(0x03, 5, 128)); // s_mov_b32 s5, 0 (the table's high address)
+        w.extend(load_x4(8, 4, 0)); // the rays' view
+        w.extend(load_x4(12, 4, 32)); // the answers'
+        let view = at(&w);
+        w.extend(load_x4(16, 4, 64)); // the structure view
+        w.extend(load_x4(24, 4, 96)); // the materials' records
+        w.push(sop2(0x1E, 21, 20, 134)); // s_lshl_b32 s21, s20, 6
+        w.push(vop2(0x25, 1, 21, 0)); // v_add_nc_u32 v1, s21, v0
+        w.push(vop2(0x1A, 2, 133, 1)); // v_lshlrev_b32 v2, 5, v1
+        w.push(WAIT);
+        w.extend(mubuf(0x0E, RAY, 2, 8, 0)); // buffer_load_dwordx4 v[10:13]: t max, origin
+        w.extend(mubuf(0x0E, RAY + 4, 2, 8, 16)); // buffer_load_dwordx4 v[14:17]: direction
+        w.push(WAIT);
+        for k in 0..3 {
+            w.push(vop1(0x2A, RAY + 7 + k, v(RAY + 4 + k))); // v_rcp_f32
+        }
+        w.push(vop1(0x01, NODE, 16));
+        w.push(vop1(0x01, NODE + 1, 17));
+        w.push(vop1(0x01, HIT, 128));
+        for (k, s) in SENTINELS.into_iter().enumerate() {
+            w.push(vop1(0x01, T + k as u8, 255));
+            w.push(s);
+        }
+        w.push(vop1(0x01, ONE, 129));
+        w.push(sop1(0x03, SAVED, 126)); // s_mov_b32 s30, exec_lo
+        // E: the node test; the candidate's pointer and t; then the body, in a block of its own.
+        let entry = at(&w);
+        w.extend(bvh64(RESULT, NODE, 16));
+        w.push(WAIT);
+        w.push(vop1(0x01, LEAF_CANDIDATE, v(RESULT)));
+        w.push(vop1(0x01, LEAF_T, v(RESULT + 1)));
+        w.push(sopp(2, 0)); // s_branch to the next instruction
+        // C.
+        let c = at(&w);
+        w.push(vop1(0x01, 57, 0xC1)); // v_mov_b32 v57, -1
+        w.extend(record(53, 0, 4));
+        w.extend(record(54, 0, 0));
+        w.extend(record(55, 0, told));
+        w.push(WAIT);
+        w.push(vop2(0x1B, 53, 160, 53)); // v_and_b32 v53, 32, v53
+        w.push(vop2(0x1B, 54, 135, 54)); // v_and_b32 v54, 7, v54
+        w.push(vop2(0x1B, 55, 128, 55)); // v_and_b32 v55, 0, v55
+        w.push(vop2(0x1C, 54, v(53), 54)); // v_or_b32 v54, v53, v54
+        w.push(vop2(0x1C, 54, v(55), 54)); // v_or_b32 v54, v55, v54
+        w.push(vopc(0xC2, 131, 54)); // v_cmp_eq_u32 vcc, 3, v54
+        w.push(vop2(0x01, LEAF_DECISION, 128, 57)); // v_cndmask_b32 v52, 0, v57, vcc
+        // J: the candidate committed where the decision is -1.
+        let j = at(&w);
+        w.push(vopc(0xC2, 0xC1, LEAF_DECISION)); // v_cmp_eq_u32 vcc, -1, v52
+        w.push(vop2(0x01, HIT, v(HIT), LEAF_CANDIDATE)); // v_cndmask_b32 v24, v24, v50, vcc
+        w.push(vop2(0x01, T, v(T), LEAF_T)); // v_cndmask_b32 v25, v25, v51, vcc
+        w.push(vop1(0x01, NODE, v(RESULT)));
+        w.push(vop1(0x01, NODE + 1, v(RESULT + 1)));
+        w.push(vopc(0xC2, 0xC1, RESULT)); // v_cmp_eq_u32 vcc, -1, v20
+        w.push(sop2(0x14, 126, 126, 106)); // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+        let back = (entry as i64 - at(&w) as i64 - 4) / 4;
+        w.push(sopp(9, back as i16)); // s_cbranch_execnz E
+        // X.
+        let exit = at(&w);
+        w.push(sop1(0x03, 126, SAVED)); // s_mov_b32 exec_lo, s30
+        w.push(vopc(0xC5, 128, HIT)); // v_cmp_ne_u32 vcc, 0, v24
+        w.push(vop2(0x01, STATUS, 128, ONE)); // v_cndmask_b32 v30, 0, v31, vcc
+        for (k, src) in [1, STATUS, T, BARY_I, BARY_J, KIND, EXTRA, 0].into_iter().enumerate() {
+            w.push(vop1(0x01, OUT + k as u8, v(src)));
+        }
+        w.extend(mubuf(0x1E, OUT, 2, 12, 0)); // buffer_store_dwordx4 v[40:43]
+        w.extend(mubuf(0x1E, OUT + 4, 2, 12, 16)); // buffer_store_dwordx4 v[44:47]
+        w.push(END);
+        (Words { words: w, entry, exit, view }, c, j)
+    }
+
+    /// [`leaf_words`]' program as a container whose site is registered, its bytes and hash.
+    fn made_leaf(told: u32) -> (Vec<u8>, u64) {
+        let (w, c, j) = leaf_words(told);
+        let used = [(0, 0, 4, 0), (3, 8, 4, 0), (0, 16, 4, 0), (0, 24, 4, 88)];
+        let bytes = container_strides(&w.words, false, rsrc2(Variant::Plain), 64, 0, false, &used);
+        let hash = crate::emit::by_hash::hash(&Container::parse(&bytes).expect("the container"));
+        let mut all = FOUND.write().unwrap_or_else(|e| e.into_inner());
+        if !all.iter().any(|e| e.hash == hash) {
+            let body = super::super::Body {
+                c,
+                j,
+                decision: LEAF_DECISION,
+                commit: super::super::Commit::Eq(u32::MAX),
+                candidates: &[(LEAF_CANDIDATE, Meaning::Hit), (LEAF_T, Meaning::T)],
+                loads: &[],
+                scalars: &[],
+                own: &[],
+            };
+            let site = Site {
+                entry: w.entry,
+                exit: w.exit,
+                test: w.entry,
+                bottom: None,
+                ray: [RAY, RAY + 1, RAY + 2, RAY + 3, RAY + 4, RAY + 5, RAY + 6],
+                view: w.view,
+                same: w.view,
+                view_at: ViewAt::Table,
+                roots: &[],
+                flags: 0,
+                mask: 0xFF,
+                flags_of: None,
+                mask_of: None,
+                tmin: Tmin::Const(0.0),
+                outputs: &LEAN,
+                loads: &[],
+                body: Some(body),
+                pair: None,
+                facing: None,
+                every: false,
+            };
+            all.push(Box::leak(Box::new(Entry { hash, sites: vec![site].leak() })));
+        }
+        (bytes, hash)
+    }
+
+    /// The DXIL of [`made_leaf`]'s program on a host of 32-lane waves, its site replaced.
+    fn leaf_dxil(told: u32) -> Vec<u8> {
+        let (bytes, hash) = made_leaf(told);
+        NOTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&hash);
+        let shader = on_32(|| crate::emit::translate(&bytes));
+        let note = NOTED.lock().unwrap_or_else(|e| e.into_inner()).get(&hash).cloned().unwrap_or_default();
+        let shader = shader.unwrap_or_else(|e| panic!("records read at {told}: not translated: {e} | {note}"));
+        assert!(note.starts_with("1 sites as host ray queries"), "records read at {told}: {note}");
+        shader.dxil
+    }
+
+    /// For the life of the guard, `LARP_LEAF_SHADOW` on this thread is off (`None`), or on with
+    /// one more program than the title's; what it was before comes back after (on a panic too).
+    struct LeafShadow(Option<Option<u64>>);
+
+    impl LeafShadow {
+        fn new(on: Option<u64>) -> Self {
+            LeafShadow(crate::emit::sites::TEST_LEAF_SHADOW.with(|c| c.replace(Some(on))))
+        }
+    }
+
+    impl Drop for LeafShadow {
+        fn drop(&mut self) {
+            crate::emit::sites::TEST_LEAF_SHADOW.with(|c| c.set(self.0));
+        }
+    }
+
+    /// The DXIL of [`leaf_words`]' programs before there was `LARP_LEAF_SHADOW` (cf3dbd8, a host
+    /// of 32-lane waves): the list word root constant, the third word's byte, length and BLAKE3.
+    /// They pin the bytes, as [`TODAY_PLUS_ZERO`] does: to be captured again, with the switch
+    /// off, when the lowering changes elsewhere.
+    const TODAY_LEAVES: [(bool, u32, usize, &str); 4] = [
+        (false, 84, 4252, "14a6504cacd056b22e2893b0048f28638c4f12d2ca2dff7c32be3836e431bf7e"),
+        (false, 80, 4252, "594834b530318df8af9515bf4f23ada77ffcf1deb3ba65cebaac1f11ebdb1fed"),
+        (true, 84, 4044, "7794366d82e9cfd60cd34ef479972ae844ac67d2659c27c03792f6a570c5e3d6"),
+        (true, 80, 4044, "2fd4c2d854185f946b3638f9d9c070cdace408dcbad3e511f206fd05c4acd04c"),
+    ];
+
+    /// The sun's leaves (`LARP_LEAF_SHADOW`): off, a walk of the sun's form translates to the very
+    /// DXIL and key it did before the switch ([`TODAY_LEAVES`]); on, so does a program that is
+    /// not listed, and a listed one whose body does not read the records so; a listed one of that
+    /// form reads one texture, at the triangles its body took, has a key of its own, and
+    /// validates where `dxil.dll` is.
+    #[test]
+    fn leaf_shadow_leaves_today_s_dxil_with_the_switch_off() {
+        let _on = OnHost32::new();
+        let _rq = RqBranchOff::new();
+        let mut validator =
+            crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()).ok();
+        println!("validator: {}", if validator.is_some() { "dxil.dll" } else { "none" });
+        for (t2, told, length, blake3) in TODAY_LEAVES {
+            let _t2 = ListWordRootOn::new(t2);
+            let what = format!("records read at {told}, list word root {t2}");
+            let (bytes, hash) = made_leaf(told);
+            let with = |on: Option<u64>| {
+                let _leaves = LeafShadow::new(on);
+                let (dxil, listing) = crate::emit::with_listing(|| leaf_dxil(told));
+                let samples = listing.map_or(0, |l| l.0.matches("dx.SampleLevel.").count());
+                (dxil, samples, crate::emit::rules_for(&bytes))
+            };
+            let (off, none, key) = with(None);
+            assert_eq!(length_and_hash(&off), (length, blake3.to_string()), "{what}: off");
+            assert_eq!(none, 0, "{what}: off");
+            let (other, _, other_key) = with(Some(!hash));
+            assert_eq!((&other, other_key), (&off, key), "{what}: on, not listed");
+            let (on, samples, on_key) = with(Some(hash));
+            assert_ne!(on_key, key, "{what}: on, the key");
+            println!("{what}: {} -> {} bytes, {samples} texture reads", off.len(), on.len());
+            if told != 84 {
+                assert_eq!(on, off, "{what}: on, a body of another form");
+                continue;
+            }
+            assert_eq!(samples, 1, "{what}: on");
+            assert_ne!(on, off, "{what}: on");
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut on.clone()).unwrap_or_else(|e| panic!("{what}, on: not valid: {e}"));
+            }
+        }
+    }
+
+    /// The switch reaches the four programs of the sun's shadows, by hash, and no other.
+    #[test]
+    fn leaf_shadow_is_of_the_sun_s_programs_alone() {
+        let listed = |on: Option<u64>, hash: u64| {
+            let _leaves = LeafShadow::new(on);
+            crate::emit::sites::leaves_tested(hash)
+        };
+        let sun = [0x7ec122fc9eedf367, 0x693d1d787d4a22eb, 0xffd9788ba9fec033, 0xfb515ca95d694c18];
+        // (a lamp's shadows, which have the test already)
+        let lamp = 0x07c93bfb77fecebb;
+        for hash in sun {
+            assert!(listed(Some(0), hash) && !listed(None, hash), "{hash:016x}");
+        }
+        assert!(!listed(Some(0), lamp) && !listed(None, lamp));
     }
 
     /// The clamp of t min (`rayquery.rs` `TminClamp`, larpcity/larp 67f33f4, #3586): with
@@ -5465,7 +5785,10 @@ fn a_deadline_is_from_the_plan() {
     assert_eq!(deadline(room(None)), None);
     assert_eq!(deadline(room(Some(Duration::from_secs(u64::MAX)))), None, "past what an instant holds");
     let before = Instant::now();
-    let at = deadline(room(Some(Duration::from_secs(60)))).unwrap();
+    // (by the clock: the tests run without `LARP_RT_LANES_CLOCK`)
+    let crate::structure::Deadline::Clock(at) = deadline(room(Some(Duration::from_secs(60)))).unwrap() else {
+        panic!("a deadline of the clock");
+    };
     assert!(at >= before + Duration::from_secs(60));
 
     assert_eq!(BEGUN.get(), None);
@@ -5477,7 +5800,12 @@ fn a_deadline_is_from_the_plan() {
         let first = deadline(room(Some(Duration::from_secs(60))));
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(deadline(room(Some(Duration::from_secs(60)))), first);
-        assert_eq!(first, Some(start + Duration::from_secs(60)));
+        assert_eq!(first, Some(crate::structure::Deadline::Clock(start.0 + Duration::from_secs(60))));
+        // (and of the thread's own time where that is asked: from what the thread had run then)
+        if let Some(ran) = start.1 {
+            let of_thread = deadline_from(start, Duration::from_secs(60), true);
+            assert_eq!(of_thread, Some(crate::structure::Deadline::Thread(ran + Duration::from_secs(60))));
+        }
         {
             // (a plan within one keeps its own start, and gives the outer one back)
             let _inner = Begun::now();

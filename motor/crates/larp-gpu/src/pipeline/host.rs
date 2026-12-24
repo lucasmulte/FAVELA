@@ -211,6 +211,30 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether the order of its triangles shows in what it draws, but for two
+    /// at the very same depth (`super::meshlet_cut`): it has targets, and
+    /// either mixes a triangle's color with what is there or keeps the last
+    /// one over a pixel, not the nearest.
+    pub(crate) fn order_shows(&self) -> bool {
+        let count = (self.targets.NumRenderTargets as usize).min(8);
+        let per_target = self.blend.IndependentBlendEnable.as_bool();
+        let mixes = (0..count).any(|i| {
+            let target = &self.blend.RenderTarget[if per_target { i } else { 0 }];
+            target.LogicOpEnable.as_bool()
+                || (target.BlendEnable.as_bool() && !integer_format(self.targets.RTFormats[i]))
+        });
+        let nearest = [
+            D3D12_COMPARISON_FUNC_LESS,
+            D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            D3D12_COMPARISON_FUNC_GREATER,
+            D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        ];
+        let kept = self.depth.DepthEnable.as_bool()
+            && (self.depth.DepthFunc == D3D12_COMPARISON_FUNC_EQUAL
+                || (self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL && nearest.contains(&self.depth.DepthFunc)));
+        count != 0 && (mixes || !kept)
+    }
+
     /// What it draws to: its render targets' count and formats and its depth
     /// format (`LARP_QUAD_PREWARM=targets`, `super::make::listed`).
     pub(crate) fn target_set(&self) -> TargetSet {
@@ -464,6 +488,9 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// What a bind reads of each of `tables`, in one place
+    /// (`LARP_LIST_ONE_READ`; empty without it).
+    pub(crate) slim: Box<[crate::draw::listfill::Slim]>,
 }
 
 /// One table of a [`Plan`].
@@ -523,7 +550,7 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let tables: Vec<TablePlan> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -587,6 +614,11 @@ impl Plan {
             biased,
             structure_user,
             table_used,
+            slim: if crate::draw::listfill::one_read() {
+                tables.iter().map(crate::draw::listfill::Slim::of).collect()
+            } else {
+                Box::default()
+            },
             tables,
         }
     }
@@ -682,6 +714,9 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// FAVELA (23/12), measuring only: other state objects for it, with another folder's programs
+    /// (`LARP_SHADER_TWIN`, [`HostPipeline::bound`]). Empty without it.
+    pub(super) twins: super::twin::Twins,
     /// FAVELA: counts it in [`LIVE`] while it lives (only for the line of a device removal).
     pub(crate) _live: Live,
 }
@@ -729,6 +764,17 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        HostPipeline::new_like(shaders, g, quad, None)
+    }
+
+    /// [`HostPipeline::new`]; with `like`, under that root signature object in place of one of its
+    /// own of the same description (`super::twin`, whose programs are bound as another pipeline's).
+    pub(super) fn new_like(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        like: Option<&ID3D12RootSignature>,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -1026,6 +1072,7 @@ impl HostPipeline {
                 return None;
             }
         };
+        let root = like.cloned().unwrap_or(root);
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, unpromoted)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1087,6 +1134,7 @@ impl HostPipeline {
                 quad_stage: false,
                 group_base,
                 card_name: std::sync::OnceLock::new(),
+                twins: Default::default(),
                 _live: Live::new(true),
             });
         }
@@ -1151,6 +1199,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 group_base: None,
                 card_name: std::sync::OnceLock::new(),
+                twins: Default::default(),
                 _live: Live::new(false),
             });
         }
@@ -1281,6 +1330,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             group_base: None,
             card_name: std::sync::OnceLock::new(),
+            twins: Default::default(),
             _live: Live::new(false),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1726,6 +1776,36 @@ mod quad_mask_tests {
             g.samples.Count = count;
             assert!(!g.takes_quad_mask(), "{count} samples");
         }
+    }
+
+    /// The nearest triangle over a pixel stays whatever their order, unless
+    /// colors are mixed or the depth does not choose.
+    #[test]
+    fn the_order_of_triangles_shows_where_the_nearest_does_not_win() {
+        let mut g = eligible();
+        assert!(!g.order_shows(), "no targets");
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[..2].fill(DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(!g.order_shows(), "less, writes depth");
+        g.blend.IndependentBlendEnable = true.into();
+        g.blend.RenderTarget[1].BlendEnable = true.into();
+        assert!(g.order_shows(), "mixes into its second target");
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8_UINT;
+        assert!(!g.order_shows(), "no blending into an integer target");
+        g.targets.NumRenderTargets = 1;
+        g.blend.RenderTarget[0].LogicOpEnable = true.into();
+        assert!(g.order_shows(), "a logic operation");
+        g.blend = GraphicsState::default().blend;
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert!(g.order_shows(), "no depth written: the last one stays");
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        assert!(!g.order_shows(), "only the one at the depth there");
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        assert!(g.order_shows(), "every one passes");
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        g.depth.DepthEnable = false.into();
+        assert!(g.order_shows(), "no depth test");
     }
 
     #[test]

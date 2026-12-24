@@ -40,6 +40,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+use crate::timeline::{self, What};
+
 /// Since the last [`Ahead::counts`]: rounds that packed a batch, rounds that
 /// found nothing, sends that waited for a round under way and the
 /// nanoseconds they waited, rounds asked for that a send took back.
@@ -146,6 +148,7 @@ impl<B, G> Ahead<B, G> {
         let mut s = self.lock();
         s.asked = true;
         drop(s);
+        timeline::mark(What::Wake, timeline::whose(self), 0);
         self.wake.notify_one();
     }
 
@@ -214,7 +217,9 @@ impl<B, G> Ahead<B, G> {
         self.waiting.store(true, Ordering::Release);
         drop(s);
         let under_way = UnderWay(self);
+        let kept = timeline::span(What::Worker, timeline::whose(self), 0);
         let packed = pack();
+        drop(kept);
         let mut s = self.lock();
         let work = match packed {
             Some((batch, work)) => {
@@ -231,6 +236,7 @@ impl<B, G> Ahead<B, G> {
         drop(s);
         self.done.notify_all();
         if let Some(work) = work {
+            let _kept = timeline::span(What::Worker, timeline::whose(self), 1);
             then(work);
         }
         std::mem::forget(under_way);
@@ -260,9 +266,11 @@ impl<B, G> Ahead<B, G> {
         let mut s = self.lock();
         if s.busy {
             let waiting = std::time::Instant::now();
+            let kept = timeline::span(What::WorkerWait, timeline::whose(self), 0);
             while s.busy {
                 s = self.done.wait(s).unwrap_or_else(|e| e.into_inner());
             }
+            drop(kept);
             self.count(WAITS, 1);
             self.count(WAIT_NS, waiting.elapsed().as_nanos() as u64);
         }

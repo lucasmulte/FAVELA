@@ -134,6 +134,7 @@ pub(crate) extern "system" fn create(
 }
 
 fn set_event(event: usize) {
+    crate::timeline::mark(crate::timeline::What::Wake, event as u64, crate::timeline::FENCE);
     // SAFETY: the title passed an event handle.
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
@@ -304,6 +305,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // (`LARP_FRAME_TIMELINE`: before anyone can see it.)
+    crate::timeline::mark(crate::timeline::What::Reached, gpu_address(this), value);
     fence.value.store(value, Ordering::Release);
     wake_address((&raw const fence.value).cast());
     crate::framewaits::reached(this as usize, value);
@@ -335,7 +338,7 @@ extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
 /// Where the value lives (GPU addresses are CPU addresses).
-extern "system" fn gpu_address(this: This) -> u64 {
+pub(crate) extern "system" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 

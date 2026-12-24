@@ -8,7 +8,9 @@
 //! Its whole range goes up once when it is made ([`fill`]). After that the
 //! title-side hooks call [`written`] with each range the title announces:
 //! the bytes are taken from title memory into upload memory at once, on the
-//! caller's thread, and a copy of them into the card buffer is queued.
+//! caller's thread, and a copy of them into the card buffer is queued. (With
+//! `LARP_FEED_COPY_ASIDE` the bytes of the title's large write-backs are
+//! taken by a thread of ours: `crate::feedaside`.)
 //! Ahead of every host submission the copies queued so far go to the copy
 //! queue (`crate::host`, `Host::copy_send`), and the submission's queue
 //! waits for them (`Host::behind_copies`). Nothing comes back from the card
@@ -196,6 +198,10 @@ pub(crate) struct Queued {
     /// order of every staged write (0 otherwise, and for a send's own
     /// copies of small writes).
     pub(crate) order: u64,
+    /// With LARP_FEED_COPY_ASIDE: the place of the last piece of its bytes
+    /// among those left to the copier (`crate::feedaside`), which the send
+    /// that takes it waits for ([`bytes_in`]). 0: its bytes are in.
+    pub(crate) aside: u64,
 }
 
 /// The card buffer and what it is of.
@@ -434,7 +440,8 @@ fn join_lanes(taken: Vec<TakenLane>, bytes: &mut Vec<u8>, spans: &mut Vec<SmallS
 /// small writes are staged in their threads' lanes outside the feed's lock
 /// whether or not that switch is asked for, and its sequences under the
 /// feed's lock are not used. Not with the check, `LARP_HEAP_COALESCE_WIDE`
-/// or `LARP_HEAP_DIRECT`, as `LARP_FEED_SPLIT`.
+/// or `LARP_HEAP_DIRECT`, as `LARP_FEED_SPLIT`. `LARP_FEED_AHEAD` gives way
+/// to it unless `LARP_FEED_LANES_AHEAD` asks for both ([`lanes_ahead`]).
 ///
 /// Ported from Kelvaroq (GPL-3.0-or-later),
 /// engine/crates/kelvaroq-gpu/src/memory/fed_heap/lanes.rs (adapted: the
@@ -712,22 +719,25 @@ enum Fell {
     Off,
 }
 
-/// The card's own ranges as a thread last saw them, and their generation.
+/// The card's own ranges as a thread last saw them, and their generation;
+/// and the ticket of the last write the thread's lane took.
 struct OwnSeen {
     generation: u64,
     ranges: Option<Arc<[(usize, usize)]>>,
+    ticket: u64,
 }
 
 impl OwnSeen {
     /// (An odd generation: none is ever seen as current, so the first
     /// announcement reads the ranges.)
     const fn new() -> OwnSeen {
-        OwnSeen { generation: u64::MAX, ranges: None }
+        OwnSeen { generation: u64::MAX, ranges: None, ticket: 0 }
     }
 }
 
 /// The ticket counter on lines of its own: every announcing thread writes
-/// it, and what lies beside it in [`Lanes`] is mostly read.
+/// it, and what lies beside it in [`Lanes`] is mostly read. (And
+/// [`Lanes::marked`], which every announcing thread reads.)
 #[repr(align(128))]
 struct Padded(AtomicU64);
 
@@ -738,6 +748,10 @@ struct Lanes {
     /// The next ticket (from 1): one order for every staged write, in a
     /// lane or under the feed's lock.
     ticket: Padded,
+    /// With the packer beside the lanes: the cut of the last taking, or the
+    /// ticket of the announcement that asked for a round since
+    /// ([`Lanes::round_due`]).
+    marked: Padded,
     /// The generation of `own`: odd while the ranges change
     /// ([`Lanes::own_change`]).
     own_gen: AtomicU64,
@@ -777,6 +791,7 @@ impl Lanes {
     const fn new() -> Lanes {
         Lanes {
             ticket: Padded(AtomicU64::new(1)),
+            marked: Padded(AtomicU64::new(0)),
             own_gen: AtomicU64::new(0),
             own: RwLock::new(None),
             lanes: Mutex::new(Vec::new()),
@@ -799,6 +814,24 @@ impl Lanes {
     /// The ticket counter as it is: a send's cut.
     fn cut(&self) -> u64 {
         self.ticket.0.load(Ordering::SeqCst)
+    }
+
+    /// With the packer beside the lanes ([`lanes_ahead`]): whether the
+    /// announcement that had `ticket` asks for a round. One does each time
+    /// `most` tickets went by since the last taking's cut or since the last
+    /// that asked (0: none ever does). The word is written only then, and
+    /// by one of the announcements that see it due.
+    fn round_due(&self, ticket: u64, most: usize) -> bool {
+        let last = self.marked.0.load(Ordering::Relaxed);
+        most != 0
+            && ticket.saturating_sub(last) >= most as u64
+            && self.marked.0.compare_exchange(last, ticket, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+
+    /// A round or a send takes everything before `cut`: the next round is
+    /// due from there on ([`Lanes::round_due`]).
+    fn taken_to(&self, cut: u64) {
+        self.marked.0.fetch_max(cut, Ordering::Relaxed);
     }
 
     fn list(&self) -> std::sync::MutexGuard<'_, Vec<&'static TicketLane>> {
@@ -941,6 +974,7 @@ impl Lanes {
                 lane.count(LC_REFUSED, 1);
                 lane.count(LC_REFUSED + 1, (to - from - kept) as u64);
             }
+            seen.ticket = ticket;
             return Ok(kept);
         }
         Err(Fell::Changed)
@@ -1053,19 +1087,25 @@ fn lane_written(start: usize, from: usize, to: usize, event: Event) -> bool {
         // (Held already only if an announcement were made from inside one.)
         let mut hold = cell.try_borrow_mut().ok()?;
         let hold = hold.get_or_insert_with(|| LaneHold { lane: TICKETS.register(), seen: OwnSeen::new() });
-        Some((hold.lane, TICKETS.announce(hold.lane, &mut hold.seen, (start, from, to), event, take_append)))
+        let done = TICKETS.announce(hold.lane, &mut hold.seen, (start, from, to), event, take_append);
+        Some((hold.lane, done, hold.seen.ticket))
     });
     match done {
-        Ok(Some((_, Ok(kept)))) => {
+        Ok(Some((_, Ok(kept), ticket))) => {
             // After the ticket was taken: a send that took its cut after
             // clearing this takes the write, and one that took it before
             // cleared this before, so the write is never left unflagged.
             if kept > 0 && !QUEUED.load(Ordering::SeqCst) {
                 QUEUED.store(true, Ordering::SeqCst);
             }
+            // LARP_FEED_AHEAD beside the lanes: enough was announced for a
+            // round of the packer's ahead of the next send.
+            if ahead_now() && TICKETS.round_due(ticket, ahead_spans()) {
+                AHEAD.ask();
+            }
             true
         }
-        Ok(Some((lane, Err(fell)))) => {
+        Ok(Some((lane, Err(fell), _))) => {
             match fell {
                 Fell::Capped => lane.count(LC_CAPPED, 1),
                 Fell::Changed => lane.count(LC_CHANGED, 1),
@@ -1146,8 +1186,27 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
+    if crate::timeline::keeps() {
+        return feed_kept();
+    }
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// [`feed`], with what this thread waited for it kept on the timeline (`LARP_FRAME_TIMELINE`).
+#[cold]
+fn feed_kept() -> std::sync::MutexGuard<'static, Feed> {
+    match FEED.try_lock() {
+        Ok(feed) => feed,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _waits = crate::timeline::span(crate::timeline::What::Locked, 0, 0);
+            FEED.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
+/// The announcements this long, in bytes, are kept on the timeline; the others are too many.
+const KEPT_FROM: usize = 64 << 10;
 
 /// LARP_FEED_LOCKSTAT=1 (telemetry, off by default): the feed's lock
 /// measured where the announcements, the sends and the sends' staging take
@@ -1300,13 +1359,14 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// showed whole when the card buffer was made and which stays reserved for
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
-fn take(src: usize, dst: *mut u8, len: usize) {
+pub(crate) fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // by this thread, under the feed's lock or as the copy left to it
+    // (`crate::feedaside`).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -1319,8 +1379,10 @@ impl Feed {
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    /// made, and nothing was taken or queued. `aside`
+    /// (LARP_FEED_COPY_ASIDE): its upload memory is cut and its copy queued
+    /// here all the same, and its bytes are left to a thread of ours.
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, aside: bool) -> Result<(), Want> {
         let n = to - from;
         // Fast path: small runtime announcements stage in cached RAM and coalesce
         // (overlap-deduplicated + touching ranges merged) in `send()`, avoiding
@@ -1329,10 +1391,15 @@ impl Feed {
         // them in ticket order, so a small write stays small behind a larger
         // copy. Its ticket is had before its bytes are read ([`lanes`]).
         let lanes = lanes();
-        if !k5() && (lanes || self.queued.is_empty()) && n <= SMALL_LIMIT && self.small_bytes.len() + n <= SMALL_BATCH_MAX {
+        if !aside
+            && !k5()
+            && (lanes || self.queued.is_empty())
+            && n <= SMALL_LIMIT
+            && self.small_bytes.len() + n <= SMALL_BATCH_MAX
+        {
             let ticket = if lanes { TICKETS.ticket() } else { 0 };
             let off = self.small_bytes.len();
-            if coalesce_wide() || no_zero() {
+            if coalesce_wide() || no_zero_now() {
                 take_append(from, &mut self.small_bytes, n);
             } else {
                 self.small_bytes.resize(off + n, 0);
@@ -1389,7 +1456,7 @@ impl Feed {
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&bytes);
             }
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order });
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order, aside: 0 });
             QUEUED.store(true, Ordering::Release);
             crate::feedrepeats::large((from - start) as u64, bytes);
             return Ok(());
@@ -1403,12 +1470,19 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `n` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, n) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order });
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order, aside: 0 });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
-        take(from, data, n);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order });
+        // LARP_FEED_COPY_ASIDE: left in this section of the lock, so the
+        // pieces left are in the order of the copies queued.
+        let aside = if aside {
+            crate::feedaside::push(from, data, n)
+        } else {
+            take(from, data, n);
+            0
+        };
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, order, aside });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -1537,7 +1611,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, &mut made, false) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -1611,7 +1685,7 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 }
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+pub(crate) fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = from;
     for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
@@ -1698,6 +1772,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    let _kept = (len >= KEPT_FROM).then(|| crate::timeline::span(crate::timeline::What::Announced, event as u64, len as u64));
     // LARP_FEED_LANES: a small announcement, once the heap's range is known,
     // goes into this thread's lane with the feed's lock never taken. One
     // that cannot (the lane full, the card's own ranges changing, too
@@ -1706,6 +1781,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         if len > LANE_SMALL {
             TICKETS.large.fetch_add(1, Ordering::Relaxed);
         } else if lane_written(start, address.max(start), end.min(stop), event) {
+            crate::feedaside::told(address.max(start), end.min(stop) - address.max(start));
             return;
         }
     }
@@ -1784,6 +1860,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                         feed.lane_seq += 1;
                         feed.lane_bytes += n;
                         later.push(((a - start) as u64, a, n, seq));
+                        crate::feedaside::told(a, n);
                         QUEUED.store(true, Ordering::Release);
                         kept += n;
                         count(2 * event as usize, 1);
@@ -1794,12 +1871,17 @@ pub fn written(address: usize, len: usize, event: Event) {
                 let n = b - a;
                 let full = feed.small_bytes.len() + n > SMALL_BATCH_MAX;
                 let staged = feed.small_spans.len();
-                match feed.queue(start, a, b, &mut made) {
+                // LARP_FEED_COPY_ASIDE: a large range of the write-back job's.
+                let aside = event == Event::WriteBack && crate::feedaside::takes(n);
+                match feed.queue(start, a, b, &mut made, aside) {
                     Ok(()) => {
                         if crate::feedrepeats::on() {
                             crate::feedrepeats::said(event as u8, feed.small_spans.len() > staged);
                         }
-                        if ls.is_some() {
+                        if !aside {
+                            crate::feedaside::told(a, n);
+                        }
+                        if ls.is_some() && !aside {
                             if n > SMALL_LIMIT {
                                 LS[LS_LARGE].fetch_add(1, Ordering::Relaxed);
                                 LS[LS_LARGE_BYTES].fetch_add(n as u64, Ordering::Relaxed);
@@ -1842,11 +1924,18 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         // LARP_FEED_AHEAD: enough is staged for a round of the packer's ahead
-        // of the next send; asked for once the feed's lock is let go.
-        let round = ahead() && ahead_due(ahead_spans(), feed.small_spans.len(), feed.queued.len());
+        // of the next send; asked for once the feed's lock is let go. (With
+        // the lanes beside it the tickets say how much, and a larger copy
+        // asks for nothing: no small write goes another way behind one.)
+        let round = ahead()
+            && if lanes() {
+                TICKETS.round_due(TICKETS.cut(), ahead_spans())
+            } else {
+                ahead_due(ahead_spans(), feed.small_spans.len(), feed.queued.len())
+            };
         drop(feed);
         ls_done(if slow { LS_SLOW } else { LS_SMALL }, ls);
-        if round {
+        if round && ahead_now() {
             AHEAD.ask();
         }
         if direct {
@@ -1918,9 +2007,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
-/// and pools, as the hooks know them): the check reports the bytes that
+/// and pools, as the hooks know them): the checks report the bytes that
 /// differ by them. The hooks tell it at each frame flip.
 pub fn regions(named: &[Region]) {
+    crate::feedaside::parts(named);
     #[cfg(feature = "diagnostics")]
     if check_on() {
         let mut feed = feed();
@@ -1928,8 +2018,6 @@ pub fn regions(named: &[Region]) {
             feed.regions = named.to_vec();
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = named;
 }
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
@@ -1937,6 +2025,8 @@ pub fn regions(named: &[Region]) {
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
+    // LARP_FEED_COPY_ASIDE: no bytes of the ending frame are still to be read.
+    crate::feedaside::frame_ends();
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
@@ -2826,6 +2916,8 @@ pub(crate) fn line(frames: f64) {
     if ahead() {
         ahead_line(frames);
     }
+    crate::host::scatter::line(frames);
+    crate::feedaside::line(frames);
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
@@ -2998,6 +3090,18 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire) || AHEAD.waiting() || ANY_LOST.load(Ordering::Acquire)
 }
 
+/// LARP_FEED_COPY_ASIDE: a send is about to hand `copies` to the host:
+/// returns once the bytes of each are in its upload memory.
+fn bytes_in(copies: &[Queued]) {
+    if !crate::feedaside::on() {
+        return;
+    }
+    let last = copies.iter().map(|q| q.aside).max().unwrap_or(0);
+    if last != 0 {
+        crate::feedaside::sent_up_to(last);
+    }
+}
+
 fn lie_queued(copies: &[Queued]) {
     let mut order: Vec<&Queued> = copies.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
@@ -3062,7 +3166,7 @@ fn coalesce_wide() -> bool {
     })
 }
 
-/// `LARP_FEED_NO_ZERO=1` (off unless asked for, read once): a small write's
+/// `LARP_FEED_NO_ZERO` (on by default since 0.6.28, read once): a small write's
 /// bytes are staged without zeroing their room first, as `coalesce_wide`
 /// does ([`take_append`]), and nothing else changes: the same bytes end up in
 /// the same place.
@@ -3078,6 +3182,12 @@ fn no_zero() -> bool {
         }
         on
     })
+}
+
+/// [`no_zero`] for a write now: a route may alternate it (`crate::alternate`).
+#[inline]
+fn no_zero_now() -> bool {
+    crate::alternate::held(crate::alternate::Switch::FeedNoZero).unwrap_or_else(no_zero)
 }
 
 /// The largest gap between two small writes' runs bridged ([`coalesce_wide`]).
@@ -3335,10 +3445,18 @@ fn in_ticket_order(spans: &mut [SmallSpan], bytes: &[u8], orders: &[u64], mut la
 /// ticket before the cut was staged in the section that took the ticket, so
 /// it is there when the send has the lock. A write with a ticket at the cut
 /// or later set [`QUEUED`] after the send cleared it.
-fn gather(number: u64) -> Option<(Batch, Vec<Queued>, ID3D12Resource)> {
+///
+/// With no `number` the taking is a round of the packer's
+/// (`LARP_FEED_LANES_AHEAD`, [`lanes_ahead`]): the same, and the larger
+/// copies' staging pieces are taken by no submission yet
+/// ([`Packed::waiting`]).
+fn gather(number: Option<u64>) -> Option<(Batch, Vec<Queued>, ID3D12Resource)> {
     let mut pool = TICKETS.sender.lock().unwrap_or_else(|e| e.into_inner());
     QUEUED.store(false, Ordering::SeqCst);
     let cut = TICKETS.cut();
+    if ahead() {
+        TICKETS.taken_to(cut);
+    }
     let mut joined = pool.pop().unwrap_or_default();
     TICKETS.take_below(cut, &mut pool, &mut joined);
     let mut locked = Batch::new();
@@ -3363,8 +3481,10 @@ fn gather(number: u64) -> Option<(Batch, Vec<Queued>, ID3D12Resource)> {
         let keep = feed.queued.partition_point(|q| q.order < cut);
         let later = feed.queued.split_off(keep);
         let queued = std::mem::replace(&mut feed.queued, later);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
+        if let Some(number) = number {
+            for q in &queued {
+                feed.staging.taken(q.arena, number);
+            }
         }
         cut_direct(&mut feed);
         drop(feed);
@@ -3388,21 +3508,9 @@ fn gather(number: u64) -> Option<(Batch, Vec<Queued>, ID3D12Resource)> {
 /// Small writes' runs packed into as few staging pieces as may be, each
 /// piece taken by submission `number`, and their copies appended to `out`
 /// in the runs' order; pieces with a buffer of their own to `own_buffers`.
-fn stage_runs(
-    runs: &[SmallRun],
-    bytes: &[u8],
-    merged: &[u8],
-    number: u64,
-    out: &mut Vec<Queued>,
-    own_buffers: &mut Vec<(ID3D12Resource, usize)>,
-) {
-    stage_runs_for(runs, bytes, merged, Some(number), out, own_buffers, &mut Vec::new());
-}
-
-/// [`stage_runs`]; with no `number` (LARP_FEED_AHEAD, a round of the
-/// packer's) the pieces are taken by no submission yet, and the arenas of
-/// those cut from one are appended to `waiting`, once a piece
-/// ([`cut_staging_for`]).
+/// With no `number` (LARP_FEED_AHEAD, a round of the packer's) the pieces
+/// are taken by no submission yet, and the arenas of those cut from one are
+/// appended to `waiting`, once a piece ([`cut_staging_for`]).
 fn stage_runs_for(
     runs: &[SmallRun],
     bytes: &[u8],
@@ -3446,6 +3554,7 @@ fn stage_runs_for(
                     at,
                     len: len as u64,
                     order: 0,
+                    aside: 0,
                 });
                 cursor += len;
             }
@@ -3459,30 +3568,40 @@ fn stage_runs_for(
     }
 }
 
+/// Small writes and larger copies as copies in ticket (or sequence) order
+/// ([`in_ticket_order`]), the small ones' pieces cut as [`stage_runs_for`]
+/// says.
 fn stage_ordered(
     spans: &mut [SmallSpan],
     bytes: &[u8],
     queued: Vec<Queued>,
-    number: u64,
+    number: Option<u64>,
     out: &mut Vec<Queued>,
     own_buffers: &mut Vec<(ID3D12Resource, usize)>,
+    waiting: &mut Vec<usize>,
 ) {
     debug_assert!(queued.windows(2).all(|pair| pair[0].order < pair[1].order));
     let orders: Vec<u64> = queued.iter().map(|q| q.order).collect();
     let mut larger: Vec<Option<Queued>> = queued.into_iter().map(Some).collect();
     in_ticket_order(spans, bytes, &orders, |laid| match laid {
-        Laid::Runs(runs, merged) => stage_runs(runs, bytes, merged, number, out, own_buffers),
+        Laid::Runs(runs, merged) => stage_runs_for(runs, bytes, merged, number, out, own_buffers, waiting),
         Laid::Large(k) => out.extend(larger[k].take()),
     });
 }
 
-/// [`take_for_send`] with LARP_FEED_LANES: what [`gather`] took, as copies
-/// in ticket order ([`in_ticket_order`]).
-fn take_for_send_lanes(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<(ID3D12Resource, usize)>)> {
+/// LARP_FEED_LANES: what [`gather`] took, as copies in ticket order
+/// ([`stage_ordered`]). `number`: the submission whose send this is, which
+/// takes the pieces; none for a round of the packer's, whose pieces wait
+/// ([`Packed::waiting`]). `None`: nothing was staged.
+fn pack_lanes(number: Option<u64>) -> Option<Packed> {
     let (mut small, queued, buffer) = gather(number)?;
     let mut out: Vec<Queued> = Vec::with_capacity(small.spans.len() + queued.len());
     let mut own_buffers: Vec<(ID3D12Resource, usize)> = Vec::new();
-    stage_ordered(&mut small.spans, &small.bytes, queued, number, &mut out, &mut own_buffers);
+    let mut waiting: Vec<usize> = Vec::new();
+    if number.is_none() {
+        waiting.extend(queued.iter().filter_map(|q| q.arena));
+    }
+    stage_ordered(&mut small.spans, &small.bytes, queued, number, &mut out, &mut own_buffers, &mut waiting);
     small.clear();
     {
         let mut pool = TICKETS.sender.lock().unwrap_or_else(|e| e.into_inner());
@@ -3493,6 +3612,13 @@ fn take_for_send_lanes(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<
     if out.is_empty() {
         return None;
     }
+    Some(Packed { out, own_buffers, waiting, buffer, recording: None })
+}
+
+/// [`take_for_send`] with LARP_FEED_LANES and no packer ([`pack_lanes`]).
+fn take_for_send_lanes(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<(ID3D12Resource, usize)>)> {
+    let Packed { out, own_buffers, buffer, .. } = pack_lanes(Some(number))?;
+    bytes_in(&out);
     if crate::cardzones::times() {
         lie_queued(&out);
     }
@@ -3533,15 +3659,21 @@ fn take_for_send_lanes(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<
 /// number ([`take_for_send_ahead`]), so no arena is cut from again before
 /// that submission has finished.
 ///
-/// Not with `LARP_FEED_LANES`, `LARP_FEED_SPLIT`, `LARP_FEED_K5` (their
-/// sends lay the writes by ticket or sequence, which the rounds do not
-/// carry), `LARP_HEAP_COALESCE_WIDE` (its gaps are read from title memory
-/// at the send) or `LARP_HEAP_DIRECT`.
+/// Not with `LARP_FEED_SPLIT`, `LARP_FEED_K5` (their sends lay the writes by
+/// sequence, which the rounds do not carry), `LARP_HEAP_COALESCE_WIDE` (its
+/// gaps are read from title memory at the send) or `LARP_HEAP_DIRECT`; with
+/// `LARP_FEED_LANES` only where `LARP_FEED_LANES_AHEAD` asks for both
+/// ([`lanes_ahead`]).
 pub(crate) fn ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = larp_core::switch::on("LARP_FEED_AHEAD");
-        let on = asked && !lanes() && !split() && !k5() && !coalesce_wide() && !crate::perf_flags::heap_direct();
+        let asked = crate::alternate::wanted(crate::alternate::Switch::FeedAhead, larp_core::switch::on("LARP_FEED_AHEAD"));
+        let on = asked
+            && ahead_allowed(
+                split() || k5() || coalesce_wide() || crate::perf_flags::heap_direct(),
+                lanes(),
+                lanes_ahead(),
+            );
         let mut packer = false;
         if on {
             AHEAD.started();
@@ -3568,6 +3700,59 @@ pub(crate) fn ahead() -> bool {
         }
         on
     })
+}
+
+/// `LARP_FEED_LANES_AHEAD=1` (off unless asked for, read once; FAVELA):
+/// `LARP_FEED_LANES` and `LARP_FEED_AHEAD` run together, where the packer
+/// gave way to the lanes: the small announcements take no lock of the
+/// feed's, and the sends find most of the writes packed.
+///
+/// A round of the packer's is then a taking like a lanes' send
+/// ([`gather`], [`pack_lanes`]): it reads its cut of the ticket counter,
+/// waits for the announcements in flight before it, takes every write with
+/// a ticket before the cut and lays them in ticket order. What the two
+/// switches each promise still holds, and that is all that is needed:
+///
+/// - Takings go one at a time, a send's own behind every round, with no
+///   round under way ([`crate::feedahead`]); and the counter only grows. So
+///   a batch holds the tickets from the cut before it to its own, no batch
+///   misses one or has one of another's, and the batches one after the
+///   other are the writes in ticket order from the first to the last, as
+///   one send without the packer lays them.
+/// - A write is always asked for: a taking clears [`QUEUED`] before it reads
+///   its cut, so a write past the cut finds it cleared and sets it; and one
+///   a round took is said by the round before that ([`queued`] asks both,
+///   in that order).
+/// - Nobody waits in a circle: an announcement in a lane holds that lane
+///   alone and waits for nothing; the packer waits for announcements in
+///   flight, and then for the feed's lock; a send waits for the round under
+///   way, as it waited for the same announcements itself. A change of the
+///   card's own ranges waits for announcements alone, as before.
+///
+/// The announcements ask for a round by their tickets
+/// ([`Lanes::round_due`]), since nobody holds the count of the writes staged
+/// in all lanes; no larger copy asks for one, since behind one the small
+/// writes stay small. `LARP_FEED_AHEAD_BRIDGE` bridges nothing here.
+fn lanes_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on("LARP_FEED_LANES_AHEAD");
+        if asked {
+            tracing::info!(
+                target: "larp_gpu::host",
+                lanes = lanes(),
+                "the fed graphics heap: the packer's rounds take the lanes' writes too, in ticket order (LARP_FEED_LANES_AHEAD)"
+            );
+        }
+        asked
+    })
+}
+
+/// Whether the packer may run ([`ahead`]) beside what else is on: `others`,
+/// a switch whose sends lay the writes another way; `lanes`; and whether
+/// the lanes and the packer are asked for `together` ([`lanes_ahead`]).
+fn ahead_allowed(others: bool, lanes: bool, together: bool) -> bool {
+    !others && (!lanes || together)
 }
 
 /// The small writes staged that ask for a round ahead of the next send
@@ -3622,12 +3807,21 @@ static AHEAD: crate::feedahead::Ahead<Packed, Vec<Queued>> = crate::feedahead::A
 /// copies the sends packed themselves and their bytes.
 static AHEAD_PACKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Whether rounds are asked for now: [`ahead`], unless a route holds the
+/// switch off (`crate::alternate`; the thread is there from the start where
+/// one may). Then the packer's thread only waits, and each send, which takes
+/// what earlier rounds packed first and in order either way ([`take_ahead`]),
+/// packs all that was staged since itself.
+fn ahead_now() -> bool {
+    ahead() && crate::alternate::now(crate::alternate::Switch::FeedAhead)
+}
+
 /// LARP_FEED_AHEAD: at the start of a submission's preparing, under the
 /// submission lock: what is staged now is packed by a round while the
 /// submission prepares its lists; its send takes the batch
 /// ([`take_for_send_ahead`]).
 pub(crate) fn submitting() {
-    if ahead() && QUEUED.load(Ordering::Acquire) {
+    if ahead_now() && QUEUED.load(Ordering::Acquire) {
         AHEAD.ask();
     }
 }
@@ -3635,9 +3829,11 @@ pub(crate) fn submitting() {
 /// LARP_FEED_AHEAD: a send's copies, once the host has recorded them: their
 /// references to the upload buffers are let go on the packer's thread (the
 /// buffers are kept by their arenas, and those of their own by what the
-/// send retired).
+/// send retired). Held off ([`ahead_now`]), here, as without the switch.
 pub(crate) fn spent(copies: Vec<Queued>) {
-    AHEAD.spent(copies);
+    if ahead_now() {
+        AHEAD.spent(copies);
+    }
 }
 
 /// The cleared staging of a batch, kept for the next ([`SPARE_SMALL`]).
@@ -3658,8 +3854,12 @@ fn spare_small(mut bytes: Vec<u8>, mut spans: Vec<SmallSpan>) {
 /// ([`take_for_send`]): the small writes as runs in upload memory, then the
 /// larger copies in the order queued. `number`: the submission whose send
 /// this is, which takes the pieces; none for a round of the packer's, whose
-/// pieces wait ([`Packed::waiting`]). `None`: the feed held nothing.
+/// pieces wait ([`Packed::waiting`]). `None`: the feed held nothing. With
+/// the lanes, as they pack it ([`pack_lanes`]).
 fn pack_staged(number: Option<u64>) -> Option<Packed> {
+    if lanes() {
+        return pack_lanes(number).inspect(|packed| packed_counted(number, &packed.out));
+    }
     let (spare_bytes, spare_spans) = {
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
@@ -3714,10 +3914,15 @@ fn pack_staged(number: Option<u64>) -> Option<Packed> {
     if out.is_empty() {
         return None;
     }
+    packed_counted(number, &out);
+    Some(Packed { out, own_buffers, waiting, buffer, recording: None })
+}
+
+/// Counts the copies of a round's batch, or of a send's own ([`AHEAD_PACKED`]).
+fn packed_counted(number: Option<u64>, out: &[Queued]) {
     let at = if number.is_none() { 0 } else { 2 };
     AHEAD_PACKED[at].fetch_add(out.len() as u64, Ordering::Relaxed);
     AHEAD_PACKED[at + 1].fetch_add(out.iter().map(|q| q.len).sum(), Ordering::Relaxed);
-    Some(Packed { out, own_buffers, waiting, buffer, recording: None })
 }
 
 /// `LARP_FEED_AHEAD_RECORD=1` (off unless asked for, read once; only with
@@ -3743,7 +3948,11 @@ pub(crate) fn ahead_record() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = larp_core::switch::on("LARP_FEED_AHEAD_RECORD");
-        let on = asked && ahead() && !AHEAD.gone();
+        // (LARP_FEED_SCATTER does away with the same recording. A scene that
+        // alternates it would have it away on both sides, and the side without
+        // the scatter would be this switch's no more: such a run ends with the
+        // reason, `crate::alternate::cannot`.)
+        let on = asked && ahead() && !AHEAD.gone() && !crate::host::scatter::on();
         if asked {
             tracing::info!(
                 target: "larp_gpu::host",
@@ -3772,7 +3981,7 @@ fn ahead_bridge() -> u64 {
     *GAP.get_or_init(|| {
         let said = std::env::var("LARP_FEED_AHEAD_BRIDGE").ok();
         let asked = ahead_bridge_of(said.as_deref());
-        let gap = if ahead() { asked } else { 0 };
+        let gap = if ahead() && !lanes() { asked } else { 0 };
         if asked != 0 {
             tracing::info!(
                 target: "larp_gpu::host",
@@ -4037,6 +4246,14 @@ fn take_ahead(number: u64, recorded: bool) -> (Option<RecordedSend>, Option<Take
             host.copy_unrecord(lists);
         }
     }
+    // LARP_FEED_COPY_ASIDE: the lists recorded ahead read this memory only
+    // once the send runs them.
+    if let Some(head) = &head {
+        bytes_in(&head.copies);
+    }
+    if let Some((out, _, _)) = &rest {
+        bytes_in(out);
+    }
     if crate::cardzones::times() {
         if let Some(head) = &head {
             lie_queued(&head.copies);
@@ -4208,11 +4425,12 @@ fn ahead_line(frames: f64) {
 /// with disjoint `pieces_send` / `small_send` copies in one zero-clone send.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<(ID3D12Resource, usize)>)> {
     take_lost_again();
-    if lanes() {
-        return take_for_send_lanes(number);
-    }
+    // (Before the lanes: with both, the rounds took part of their writes.)
     if ahead() {
         return take_for_send_ahead(number);
+    }
+    if lanes() {
+        return take_for_send_lanes(number);
     }
     let (spare_bytes, spare_spans) = {
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4268,7 +4486,15 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
 
     let mut queued = queued;
     if k5() && !queued.is_empty() {
-        stage_ordered(&mut small_spans, &small_bytes, std::mem::take(&mut queued), number, &mut out, &mut own_buffers);
+        stage_ordered(
+            &mut small_spans,
+            &small_bytes,
+            std::mem::take(&mut queued),
+            Some(number),
+            &mut out,
+            &mut own_buffers,
+            &mut Vec::new(),
+        );
     } else if !small_spans.is_empty() {
         let mut merged_bytes: Vec<u8> = Vec::new();
         let runs = small_runs(&mut small_spans, &small_bytes, &mut merged_bytes, bridge.as_ref());
@@ -4305,6 +4531,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
                         at,
                         len: len as u64,
                         order: 0,
+                        aside: 0,
                     });
                     cursor += len;
                 }
@@ -4337,6 +4564,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
     if out.is_empty() {
         return None;
     }
+    bytes_in(&out);
     if crate::cardzones::times() {
         lie_queued(&out);
     }
@@ -4486,6 +4714,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
         }
     }
 
+    bytes_in(&queued);
     copies.extend(queued.iter().map(|q| CopyUp {
         class: CopyClass::Heap,
         to: buffer.clone(),
@@ -4732,11 +4961,20 @@ mod wide_tests {
     }
 
     /// LARP_FEED_AHEAD stays off beside the switches whose sends lay the
-    /// writes another way.
+    /// writes another way, and beside the lanes unless both are asked for.
     #[test]
     fn the_packer_respects_the_other_feeds_switches() {
+        use super::ahead_allowed;
+        for others in [false, true] {
+            // Without the lanes the switch for both changes nothing; with them and
+            // without it the packer gives way, as before there was one.
+            assert_eq!(ahead_allowed(others, false, false), !others);
+            assert_eq!(ahead_allowed(others, false, true), !others);
+            assert!(!ahead_allowed(others, true, false));
+            assert_eq!(ahead_allowed(others, true, true), !others);
+        }
         let expected = larp_core::switch::on("LARP_FEED_AHEAD")
-            && !super::lanes()
+            && (!super::lanes() || super::lanes_ahead())
             && !super::split()
             && !super::k5()
             && !super::coalesce_wide()
@@ -5209,6 +5447,244 @@ mod wide_tests {
         });
         assert!(model[..] == plain[..], "the send's join differs from the replay in ticket order");
         *last_cut = cut;
+    }
+
+    /// LARP_FEED_LANES_AHEAD: one announcement in so many asks for a round,
+    /// counted from the last that asked or from the last taking's cut,
+    /// whichever came later; and one alone of those that see it due at once.
+    #[test]
+    fn one_announcement_asks_for_a_round_each_so_many_tickets() {
+        let tl = Lanes::new();
+        assert!(!(1..5000).any(|ticket| tl.round_due(ticket, 0)), "0: at the start of a submission's preparing alone");
+        let asked: Vec<u64> = (1..=100).filter(|&ticket| tl.round_due(ticket, 32)).collect();
+        assert_eq!(asked, [32, 64, 96]);
+        // A send took everything before 120: the next is due 32 further on.
+        tl.taken_to(120);
+        assert_eq!((101..=200).filter(|&ticket| tl.round_due(ticket, 32)).collect::<Vec<u64>>(), [152, 184]);
+        // The round the 184th asked for takes up to 190, and an older cut changes nothing.
+        tl.taken_to(190);
+        tl.taken_to(150);
+        assert!(!tl.round_due(221, 32));
+        assert!(tl.round_due(222, 32));
+        // Announcements that come late, or two that see it due at once: no second round.
+        assert!(!tl.round_due(222, 32) && !tl.round_due(180, 32));
+        let tl: &'static Lanes = Box::leak(Box::new(Lanes::new()));
+        let asked: usize = (0..4)
+            .map(|_| std::thread::spawn(move || (0..20_000).filter(|_| tl.round_due(tl.ticket(), 100)).count()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .sum();
+        assert!((1..=800).contains(&asked), "{asked} rounds asked for by 80,000 tickets, one each 100");
+    }
+
+    /// LARP_FEED_LANES_AHEAD, the takings whole: four threads write the
+    /// words of a title memory they share and announce them, the small
+    /// writes in their lanes, some larger ones and some small ones under a
+    /// lock that stands for the feed's, each with its ticket. They ask for
+    /// rounds by their tickets; a packer takes a batch at each; sends come
+    /// when the feed says it holds something ([`super::queued`]'s two
+    /// questions) and lay the batches on a "card buffer" in the order given.
+    /// Checked: each batch holds tickets from the cut before to its own, in
+    /// ticket order; when the feed says it holds nothing nothing is left in
+    /// it; and the card buffer is then title memory: no older bytes landed
+    /// over newer ones, whatever the threads did.
+    #[test]
+    fn rounds_and_sends_over_the_lanes_leave_the_card_as_title_memory() {
+        use crate::feedahead::{Ahead, ROUNDS};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+        const WORDS: usize = 512;
+        const WRITERS: usize = 4;
+        const WRITES: usize = 12_000;
+        const SPANS: usize = 64;
+
+        /// The feed's side: what [`super::Feed`] holds under its lock (small
+        /// writes; larger copies as ticket, offset and bytes), the lanes,
+        /// [`super::QUEUED`] and the packer.
+        struct Fed {
+            title: Vec<AtomicU64>,
+            lanes: Lanes,
+            locked: Mutex<(Batch, Vec<(u64, usize, Vec<u8>)>)>,
+            queued: AtomicBool,
+            ahead: Ahead<Taking, ()>,
+        }
+
+        /// A batch: its cut, its writes' tickets, and its copies in the
+        /// order to lay them (offset, bytes).
+        struct Taking {
+            cut: u64,
+            tickets: Vec<u64>,
+            copies: Vec<(usize, Vec<u8>)>,
+        }
+
+        impl Fed {
+            fn start(&self) -> usize {
+                self.title.as_ptr() as usize
+            }
+
+            /// Title bytes as they are now, whole words, onto `into`.
+            fn read(src: usize, into: &mut Vec<u8>, n: usize) {
+                for at in (src..src + n).step_by(8) {
+                    // SAFETY: a word of `title`, which lives for the test.
+                    let word = unsafe { &*(at as *const AtomicU64) };
+                    into.extend_from_slice(&word.load(Ordering::SeqCst).to_ne_bytes());
+                }
+            }
+
+            /// [`super::gather`] and [`super::stage_ordered`] over this feed.
+            fn take(&self) -> Option<Taking> {
+                let mut pool = self.lanes.sender.lock().unwrap();
+                self.queued.store(false, Ordering::SeqCst);
+                let cut = self.lanes.cut();
+                self.lanes.taken_to(cut);
+                let mut joined = Batch::new();
+                self.lanes.take_below(cut, &mut pool, &mut joined);
+                let (mut small, larger) = {
+                    let mut feed = self.locked.lock().unwrap();
+                    let mut rest = Batch::new();
+                    feed.0.split(cut, &mut rest);
+                    let small = std::mem::replace(&mut feed.0, rest);
+                    let keep = feed.1.partition_point(|q| q.0 < cut);
+                    let later = feed.1.split_off(keep);
+                    (small, std::mem::replace(&mut feed.1, later))
+                };
+                drop(pool);
+                small.join_into(&mut joined);
+                if joined.spans.is_empty() && larger.is_empty() {
+                    return None;
+                }
+                let orders: Vec<u64> = larger.iter().map(|q| q.0).collect();
+                let mut tickets: Vec<u64> = joined.spans.iter().map(|s| s.3).chain(orders.iter().copied()).collect();
+                tickets.sort_unstable();
+                let (bytes, mut copies) = (joined.bytes, Vec::new());
+                in_ticket_order(&mut joined.spans, &bytes, &orders, |laid| match laid {
+                    Laid::Runs(runs, merged) => copies.extend(runs.iter().map(|&(at, from_merged, off, n)| {
+                        let src = if from_merged { merged } else { &bytes[..] };
+                        (at as usize, src[off..off + n].to_vec())
+                    })),
+                    Laid::Large(k) => copies.push((larger[k].1, larger[k].2.clone())),
+                });
+                Some(Taking { cut, tickets, copies })
+            }
+
+            /// [`super::queued`].
+            fn holds_something(&self) -> bool {
+                self.queued.load(Ordering::Acquire) || self.ahead.waiting()
+            }
+        }
+
+        let fed: &'static Fed = Box::leak(Box::new(Fed {
+            title: (0..WORDS).map(|_| AtomicU64::new(0)).collect(),
+            lanes: Lanes::new(),
+            locked: Mutex::new((Batch::new(), Vec::new())),
+            queued: AtomicBool::new(false),
+            ahead: Ahead::new(),
+        }));
+        fed.ahead.started();
+        let packer = std::thread::spawn(move || while fed.ahead.round(&mut || fed.take()) {});
+        let writers: Vec<_> = (0..WRITERS as u64)
+            .map(|w| {
+                std::thread::spawn(move || {
+                    let lane = fed.lanes.register();
+                    let mut seen = OwnSeen::new();
+                    let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (w + 1);
+                    for i in 0..WRITES as u64 {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        // The writers share the words: the last announcement of a word reads it
+                        // after every write of it that an announcement followed.
+                        let words = 1 + (seed >> 40) as usize % 12;
+                        let first = (seed % (WORDS - words) as u64) as usize;
+                        for word in &fed.title[first..first + words] {
+                            word.store((w << 60) | (i << 8) | (seed >> 56), Ordering::SeqCst);
+                        }
+                        let (at, n) = (8 * first, 8 * words);
+                        let from = fed.start() + at;
+                        // One in eight goes under the lock, by halves small and larger.
+                        let ticket = if i % 8 != 0
+                            && fed.lanes.announce(lane, &mut seen, (fed.start(), from, from + n), Event::Layer, Fed::read).is_ok()
+                        {
+                            if !fed.queued.load(Ordering::SeqCst) {
+                                fed.queued.store(true, Ordering::SeqCst);
+                            }
+                            seen.ticket
+                        } else {
+                            let mut feed = fed.locked.lock().unwrap();
+                            let ticket = fed.lanes.ticket();
+                            if i % 16 == 0 {
+                                let mut bytes = Vec::new();
+                                Fed::read(from, &mut bytes, n);
+                                feed.1.push((ticket, at, bytes));
+                            } else {
+                                let off = feed.0.bytes.len();
+                                Fed::read(from, &mut feed.0.bytes, n);
+                                feed.0.spans.push((at as u64, off, n, ticket));
+                            }
+                            fed.queued.store(true, Ordering::Release);
+                            ticket
+                        };
+                        if fed.lanes.round_due(ticket, SPANS) {
+                            fed.ahead.ask();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let mut card = vec![0u8; 8 * WORDS];
+        let (mut last_cut, mut laid, mut sends, mut batches) = (0, 0, 0, 0);
+        let mut send = || {
+            for batch in fed.ahead.collect(|| fed.take()) {
+                assert!(batch.cut >= last_cut, "a batch was cut behind the one before it");
+                assert!(batch.tickets.iter().all(|&t| last_cut <= t && t < batch.cut), "a ticket out of its batch");
+                assert!(batch.tickets.windows(2).all(|t| t[0] < t[1]), "a ticket twice");
+                laid += batch.tickets.len();
+                last_cut = batch.cut;
+                for (at, bytes) in batch.copies {
+                    card[at..at + bytes.len()].copy_from_slice(&bytes);
+                }
+                batches += 1;
+            }
+            sends += 1;
+        };
+        let limit = Instant::now() + Duration::from_secs(60);
+        // The first send comes once a round has begun: at least one runs, however busy the PC is.
+        while !fed.ahead.waiting() {
+            assert!(Instant::now() < limit, "no round began: the announcements asked for none");
+            std::thread::yield_now();
+        }
+        while writers.iter().any(|w| !w.is_finished()) {
+            assert!(Instant::now() < limit, "the writers did not end: a wait of the lanes hangs");
+            if fed.holds_something() {
+                send();
+            }
+            // (The rounds get their turn between two sends.)
+            let next = Instant::now() + Duration::from_micros(300);
+            while Instant::now() < next {
+                std::thread::yield_now();
+            }
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        while fed.holds_something() {
+            send();
+        }
+        assert_eq!(laid, WRITERS * WRITES, "every write came to a send, once");
+        assert!(fed.lanes.list().iter().all(|lane| lane.batch().spans.is_empty()));
+        {
+            let feed = fed.locked.lock().unwrap();
+            assert!(feed.0.spans.is_empty() && feed.1.is_empty());
+        }
+        let now: Vec<u8> = fed.title.iter().flat_map(|word| word.load(Ordering::SeqCst).to_ne_bytes()).collect();
+        assert!(card == now, "the card's copy is not title memory");
+        let rounds = fed.ahead.counts()[ROUNDS];
+        println!("lanes and packer: {laid} writes in {batches} batches, {rounds} of them the packer's, {sends} sends");
+        assert!(rounds > 0, "no round ran: the test looked at sends alone");
+        fed.ahead.stop();
+        packer.join().unwrap();
     }
 
     /// LARP_FEED_LANES, the race of the card's own ranges changing under

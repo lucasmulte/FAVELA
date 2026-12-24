@@ -319,22 +319,22 @@ pub(crate) struct Made(HostList, Vec<check::Seen>);
 unsafe impl Send for Made {}
 
 /// One update as the call left it.
-struct Update {
-    dest: u64,
-    flags: u32,
+pub(super) struct Update {
+    pub(super) dest: u64,
+    pub(super) flags: u32,
     /// The geometries, and each one's transform.
-    geometries: Vec<(Described, Option<[u32; 12]>)>,
+    pub(super) geometries: Vec<(Described, Option<[u32; 12]>)>,
     /// Its place in the title's scratch.
-    scratch: u64,
+    pub(super) scratch: u64,
     /// What the geometries name, as it was at the call (`check` alone).
     looks: Vec<check::Look>,
 }
 
 /// Where a standing structure lies.
-struct Place {
-    block: ID3D12Resource,
-    span: Option<Arc<Span>>,
-    size: u64,
+pub(super) struct Place {
+    pub(super) block: ID3D12Resource,
+    pub(super) span: Option<Arc<Span>>,
+    pub(super) size: u64,
 }
 
 /// A call noted.
@@ -475,8 +475,8 @@ fn prepared(
     }
     let mut job = job?;
     size_job(ready, &mut job);
-    let (at, len) = title_scratch(dest, scratch, scratches)?;
-    job.scratch = taken.take(at, job.info.UpdateScratchDataSizeInBytes).then_some((at, len));
+    let titles = title_scratch(dest, scratch, scratches)?;
+    job.scratch = taken.give(titles, job.info.UpdateScratchDataSizeInBytes, Taken::take);
     job.block = Some(place.block);
     job.span = place.span.map(|s| (s, place.size));
     // (The title's range is not asked for, whose entries are the title's code: the bytes the
@@ -487,7 +487,7 @@ fn prepared(
 
 /// Why a call goes the old way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Why {
+pub(super) enum Why {
     /// A description not readable.
     Unreadable,
     /// A top level, a full build, one that asks for a size, of no geometry or of a layout the
@@ -502,18 +502,74 @@ enum Why {
     /// Not a list of ours, or no list for the title to go on in.
     List,
 }
-const WHYS: usize = 6;
+pub(super) const WHYS: usize = 6;
+
+fn dword(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn qword(b: &[u8], at: usize) -> u64 {
+    u64::from(dword(b, at)) | u64::from(dword(b, at + 4)) << 32
+}
+
+/// `len` bytes of the title's at `at`, all of `into`.
+pub(super) fn bytes(at: u64, len: usize, into: &mut Vec<u8>) -> Result<(), Why> {
+    into.resize(len, 0);
+    (at != 0 && crate::host::read_build(at as *const u8, into)).then_some(()).ok_or(Why::Unreadable)
+}
+
+/// The update a build description asks for.
+pub(super) struct Asked {
+    pub(super) dest: u64,
+    pub(super) flags: u32,
+    /// Its geometry descriptions: how many, and where.
+    pub(super) many: u32,
+    pub(super) geometries: u64,
+    /// Its place in the title's scratch.
+    pub(super) scratch: u64,
+}
+
+/// The update the 80 bytes of the build description `d` ask for.
+pub(super) fn asked(d: &[u8]) -> Result<Asked, Why> {
+    let (dest, kind, flags, many, layout) = (qword(d, 0), dword(d, 8), dword(d, 12) & 0x3F, dword(d, 16), dword(d, 20));
+    let asks = dword(d, 0x30);
+    if dest == 0 || kind == 0 || flags & 0x20 == 0 || many == 0 || many > MOST_GEOMETRIES || layout != 0 || asks != 0 {
+        return Err(Why::Other);
+    }
+    Ok(Asked { dest, flags, many, geometries: qword(d, 24), scratch: qword(d, 0x28) })
+}
+
+/// The 56 bytes of the geometry description `g` in host form, with the bytes of its transform.
+pub(super) fn described(g: &[u8]) -> Result<(Described, Option<[u32; 12]>), Why> {
+    let g = RawGeometry {
+        kind: dword(g, 0),
+        flags: dword(g, 4),
+        transform: qword(g, 8),
+        index_format: dword(g, 16),
+        vertex_format: dword(g, 20),
+        indices: dword(g, 24),
+        vertices: dword(g, 28),
+        ib: qword(g, 32),
+        vb: qword(g, 40),
+        stride_word: qword(g, 48),
+    };
+    // (1, not null: [`triangles_of`] looks at whether there is a vertex buffer. The
+    // addresses are set by [`geometry`].)
+    let g = if geometry_sanitize() { describe_raw(g, 1) } else { describe_raw_unsanitized(g, 1) }.map_err(|_| Why::Geometry)?;
+    let placed = match g.transform {
+        0 => None,
+        at => Some(super::read::<[u32; 12]>(at).ok_or(Why::Unreadable)?),
+    };
+    if placed.is_some_and(|words| !transform_finite(&words)) {
+        return Err(Why::Geometry);
+    }
+    Ok((g, placed))
+}
 
 /// The updates of the title's build call of `n` descriptions at `descs`, copied out of its
 /// memory (nothing here points back there but what the card reads), and the call's scratch
-/// addresses.
-fn read(n: u64, descs: u64) -> Result<(Vec<Update>, Vec<u64>), Why> {
-    fn bytes(at: u64, len: usize, into: &mut Vec<u8>) -> Result<(), Why> {
-        into.resize(len, 0);
-        (at != 0 && crate::host::read_build(at as *const u8, into)).then_some(()).ok_or(Why::Unreadable)
-    }
-    let dword = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-    let qword = |b: &[u8], at: usize| u64::from(dword(b, at)) | u64::from(dword(b, at + 4)) << 32;
+/// addresses. ([`ahead`] notes its calls by this too.)
+pub(super) fn read(n: u64, descs: u64) -> Result<(Vec<Update>, Vec<u64>), Why> {
     if n == 0 {
         return Err(Why::Other);
     }
@@ -522,42 +578,13 @@ fn read(n: u64, descs: u64) -> Result<(Vec<Update>, Vec<u64>), Why> {
     let scratches: Vec<u64> = all.chunks_exact(80).map(|d| qword(d, 0x28)).collect();
     let mut updates: Vec<Update> = Vec::with_capacity(n as usize);
     for d in all.chunks_exact(80) {
-        let (dest, kind, flags, many, layout) = (qword(d, 0), dword(d, 8), dword(d, 12) & 0x3F, dword(d, 16), dword(d, 20));
-        let asks = dword(d, 0x30);
-        if dest == 0 || kind == 0 || flags & 0x20 == 0 || many == 0 || many > MOST_GEOMETRIES || layout != 0 || asks != 0 {
-            return Err(Why::Other);
-        }
+        let Asked { dest, flags, many, geometries: at, scratch } = asked(d)?;
         if updates.iter().any(|u| u.dest == dest) {
             return Err(Why::Twice);
         }
-        bytes(qword(d, 24), many as usize * 56, &mut raw)?;
-        let mut geometries = Vec::with_capacity(many as usize);
-        for g in raw.chunks_exact(56) {
-            let g = RawGeometry {
-                kind: dword(g, 0),
-                flags: dword(g, 4),
-                transform: qword(g, 8),
-                index_format: dword(g, 16),
-                vertex_format: dword(g, 20),
-                indices: dword(g, 24),
-                vertices: dword(g, 28),
-                ib: qword(g, 32),
-                vb: qword(g, 40),
-                stride_word: qword(g, 48),
-            };
-            // (1, not null: [`triangles_of`] looks at whether there is a vertex buffer. The
-            // addresses are set by [`geometry`].)
-            let g = if geometry_sanitize() { describe_raw(g, 1) } else { describe_raw_unsanitized(g, 1) }.map_err(|_| Why::Geometry)?;
-            let placed = match g.transform {
-                0 => None,
-                at => Some(super::read::<[u32; 12]>(at).ok_or(Why::Unreadable)?),
-            };
-            if placed.is_some_and(|words| !transform_finite(&words)) {
-                return Err(Why::Geometry);
-            }
-            geometries.push((g, placed));
-        }
-        updates.push(Update { dest, flags, geometries, scratch: qword(d, 0x28), looks: Vec::new() });
+        bytes(at, many as usize * 56, &mut raw)?;
+        let geometries = raw.chunks_exact(56).map(described).collect::<Result<Vec<_>, Why>>()?;
+        updates.push(Update { dest, flags, geometries, scratch, looks: Vec::new() });
     }
     Ok((updates, scratches))
 }
@@ -566,12 +593,19 @@ fn read(n: u64, descs: u64) -> Result<(Vec<Update>, Vec<u64>), Why> {
 /// at its name in a block, none of its geometries built empty, and a copy of positions that
 /// holds the update's (`copy`: its bytes; then the bytes and triangles it must hold), so that
 /// the update moves nothing a top level reads.
-fn stands(top: bool, updatable: bool, at_name: bool, cleared: bool, copy: Option<u64>, (len, triangles): (u64, u64)) -> bool {
+pub(super) fn stands(
+    top: bool,
+    updatable: bool,
+    at_name: bool,
+    cleared: bool,
+    copy: Option<u64>,
+    (len, triangles): (u64, u64),
+) -> bool {
     !top && updatable && at_name && !cleared && (triangles == 0 || copy.is_some_and(|c| c >= len))
 }
 
 /// Where the structures of `updates` stand, all of them or none.
-fn places(updates: &[Update]) -> Option<Vec<Place>> {
+pub(super) fn places(updates: &[Update]) -> Option<Vec<Place>> {
     let m = map_read();
     let m = m.as_ref()?;
     updates
@@ -605,6 +639,11 @@ fn line() -> Option<&'static Line<Updates>> {
         line
     })
     .as_ref()
+}
+
+/// Whether the title's updates go to that thread.
+pub(super) fn on() -> bool {
+    line().is_some()
 }
 
 /// The most structures of a batch: past it the list is cut again.

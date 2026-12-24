@@ -11,8 +11,10 @@
 //! per-monitor aware). Per-monitor aware (v2), every window size, place and
 //! cursor position is in physical pixels, as Windows' "Override high DPI
 //! scaling behavior: Application" makes it. Not ported from #2600: the
-//! framed window's size scaled by the system DPI and `WM_DPICHANGED` (a
-//! framed window is physically as many pixels as the title asks).
+//! framed window's size scaled by the system DPI and `WM_DPICHANGED` (moved
+//! to a monitor of another scale, the window keeps its pixels). Since 23/12
+//! `larp-hle`'s `lifecycle` makes the title's window larger by the screen's
+//! scale itself, so that a framed one is as large as Windows showed it.
 //!
 //! The proof line is `larp_gpu::display_mode`'s, at the first display mode
 //! applied: the window's awareness, its DPI, its rectangle and its monitor's.

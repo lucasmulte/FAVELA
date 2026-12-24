@@ -12,6 +12,10 @@
 //!   compilers know as the DX9 multiply (inexact: the zero's sign).
 //! - `M0`: `M` plus +0.0.
 //! - `U`: one compare, for a second factor known not to be 0 (exact there only).
+//! - `A`: the product, then one compare of the product with 0 (`fcmp one`) and a `select` of the
+//!   product or +0: `LARP_ZERO_RULE_ONCE`'s `depois` (inexact: a no-number factor with the other not 0
+//!   gives +0 where `H` carries it on, and the zero's sign of an underflow; both count under
+//!   "outra" and "sinal do zero" against `H`).
 //!
 //! The modules are built here, not translated, and written with no clean-up pass
 //! (`with_shader_opt(0)`), so each form reaches the driver as spelled. No float operation has
@@ -37,7 +41,8 @@
 //! Run (nothing else on the card):
 //! `cargo test -p larp-shader --release guarda_na_placa -- --ignored --nocapture --test-threads=1`,
 //! with `S27_BANCADA=<file.csv>` to keep the table, and every sample in `<file.csv>.amostras.csv`.
-//! Not among `crate::sources()`.
+//! Not among `crate::sources()`. (Its card, its loop's count and its table of times serve
+//! `align_bench` and `rows_bench` too.)
 //! GPL-3.0-or-later (see LICENSE).
 
 use std::cell::{Cell, RefCell};
@@ -55,27 +60,27 @@ use super::{HostShader, validator, with_shader_opt};
 use crate::native::HwStage;
 
 /// Root view slots: what the threads read, what they write, the loop's count.
-const DATA: u8 = 0;
+pub(super) const DATA: u8 = 0;
 const OUT: u8 = 1;
-const COUNT: u8 = 2;
+pub(super) const COUNT: u8 = 2;
 
 /// Threads in a group.
-const GROUP: u32 = 64;
+pub(super) const GROUP: u32 = 64;
 /// Records of the timed loads' input; a thread takes the one of its number modulo this.
 const RECORDS: u32 = 4096;
 /// Groups of the largest dispatch.
-const MOST_GROUPS: u32 = 16384;
+pub(super) const MOST_GROUPS: u32 = 16384;
 /// Dwords in a record: 8 chain starts, 8 factors, then the light's 12 (and 4 unused).
 const RECORD: u32 = 32;
 const LIGHT_AT: u32 = 16;
 
 /// What the slowest form's dispatch is made to take, in ms. A round (a warm-up and one
-/// dispatch of each program) is one submission, so at most eight times this.
-const TARGET_MS: f64 = 20.0;
+/// dispatch of each program) is one submission, so at most nine times this.
+pub(super) const TARGET_MS: f64 = 20.0;
 /// No dispatch may come near the 2 s after which the system resets the card.
-const MOST_MS: f64 = 200.0;
+pub(super) const MOST_MS: f64 = 200.0;
 /// Timed rounds.
-const ROUNDS: usize = 21;
+pub(super) const ROUNDS: usize = 21;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
@@ -85,14 +90,15 @@ enum Form {
     M,
     M0,
     U,
+    A,
 }
 
-const FORMS: [Form; 6] = [Form::H, Form::P, Form::Z, Form::M, Form::M0, Form::U];
+const FORMS: [Form; 7] = [Form::H, Form::P, Form::Z, Form::M, Form::M0, Form::U, Form::A];
 /// Positions in [`FORMS`].
 const AT_H: usize = 0;
 const AT_P: usize = 1;
 /// What is timed in a round: each form, then `P` again (the control).
-const TIMED: usize = FORMS.len() + 1;
+pub(super) const TIMED: usize = FORMS.len() + 1;
 const AGAIN: &str = "P'";
 
 /// The name of the timed program at `i`, and the form it is.
@@ -170,11 +176,17 @@ fn product(s: &mut Shader, b: usize, form: Form, a: V, f: V) -> V {
             let az = s.m.cmp(b, pred::OEQ, a, zero);
             s.m.select(b, az, zero, m)
         }
+        // (As `bitcode::zero_rule` writes it with `depois`.)
+        Form::A => {
+            let m = s.m.bin(b, Bin::Mul, a, f);
+            let kept = s.m.cmp(b, pred::ONE, m, zero);
+            s.m.select(b, kept, m, zero)
+        }
     }
 }
 
 /// A compute shader of groups of [`GROUP`] threads, and the thread's number.
-fn begin() -> (Shader, V) {
+pub(super) fn begin() -> (Shader, V) {
     let mut s = Shader::new(false);
     s.threads = Some([GROUP, 1, 1]);
     let (e, x, i32t) = (s.entry, s.m.i32(0), s.t.i32);
@@ -183,7 +195,7 @@ fn begin() -> (Shader, V) {
 }
 
 /// `n` dwords (at most 4) of raw buffer `from` at byte `base` plus `4 * first`.
-fn read(s: &mut Shader, from: V, base: V, first: u32, n: u32) -> Vec<V> {
+pub(super) fn read(s: &mut Shader, from: V, base: V, first: u32, n: u32) -> Vec<V> {
     let e = s.entry;
     let k = s.m.i32(4 * first);
     let at = s.m.bin(e, Bin::Add, base, k);
@@ -203,7 +215,7 @@ fn as_int(s: &mut Shader, b: usize, x: V) -> V {
 
 /// Writes dword `x` at the thread's place in the output, ends the program in block `b` and
 /// gives its container, checked by `dxil.dll` where there is one.
-fn finish(mut s: Shader, b: usize, id: V, x: V) -> Vec<u8> {
+pub(super) fn finish(mut s: Shader, b: usize, id: V, x: V) -> Vec<u8> {
     let out = s.root_uav_handle(OUT);
     let (i32t, void) = (s.t.i32, s.t.void);
     let two = s.m.i32(2);
@@ -385,10 +397,10 @@ fn host_shader() -> HostShader {
 }
 
 /// A fixed sequence of numbers (xorshift): every run has the same input and orders.
-struct Random(u32);
+pub(super) struct Random(pub(super) u32);
 
 impl Random {
-    fn draw(&mut self) -> u32 {
+    pub(super) fn draw(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
@@ -471,14 +483,14 @@ impl Differences {
     }
 }
 
-struct Bench {
-    host: Host,
+pub(super) struct Bench {
+    pub(super) host: Host,
     queue: ID3D12CommandQueue,
     frequency: f64,
     fence: ID3D12Fence,
     submitted: Cell<u64>,
     root: ID3D12RootSignature,
-    heap: ID3D12DescriptorHeap,
+    pub(super) heap: ID3D12DescriptorHeap,
     queries: ID3D12QueryHeap,
     stamps: ID3D12Resource,
     /// The loop's count, in the card's memory ([`Bench::set_passes`]).
@@ -520,8 +532,11 @@ fn wait_for_writes(list: &ID3D12GraphicsCommandList, r: &ID3D12Resource) {
 }
 
 impl Bench {
-    fn new() -> Self {
-        let host = device(false).expect("a hardware SM 6.6 device");
+    pub(super) fn new() -> Self {
+        Self::on(device(false).expect("a hardware SM 6.6 device"))
+    }
+
+    pub(super) fn on(host: Host) -> Self {
         // (One root signature for every shader here: they read and write the same slots.)
         let root = host
             .root_signature_for(&[(&host_shader(), D3D12_SHADER_VISIBILITY_ALL)])
@@ -575,7 +590,7 @@ impl Bench {
     }
 
     /// The card's name.
-    fn adapter(&self) -> String {
+    pub(super) fn adapter(&self) -> String {
         // SAFETY: plain DXGI calls.
         let desc = unsafe {
             CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -588,7 +603,7 @@ impl Bench {
         }
     }
 
-    fn pipeline(&self, dxil: &[u8]) -> ID3D12PipelineState {
+    pub(super) fn pipeline(&self, dxil: &[u8]) -> ID3D12PipelineState {
         self.host.compute_pipeline_with(&self.root, dxil).expect("compute pipeline")
     }
 
@@ -619,20 +634,32 @@ impl Bench {
     }
 
     /// `words` in the card's memory.
-    fn upload(&self, words: &[u32]) -> ID3D12Resource {
+    pub(super) fn upload(&self, words: &[u32]) -> ID3D12Resource {
+        self.upload_at(words, 0, 4 * words.len() as u64)
+    }
+
+    /// `words` in the card's memory, at byte `at` of a buffer of `all` bytes, the others 0 (as a
+    /// buffer made so begins).
+    pub(super) fn upload_at(&self, words: &[u32], at: u64, all: u64) -> ID3D12Resource {
         let bytes = 4 * words.len() as u64;
+        assert!(at + bytes <= all);
         let from = buffer(&self.host.device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         write(&from, words);
-        let to = buffer(&self.host.device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-        // SAFETY: a live list; both buffers hold that many bytes.
-        self.submit(|list| unsafe { list.CopyBufferRegion(&to, 0, &from, 0, bytes) });
+        let to = buffer(&self.host.device, all, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        // SAFETY: a live list; both buffers hold that many bytes there.
+        self.submit(|list| unsafe { list.CopyBufferRegion(&to, at, &from, 0, bytes) });
         to
     }
 
-    /// The passes of the loop, from the next dispatch on. (In the card's memory: every thread
-    /// reads it, and from an upload buffer each read would go over the bus.)
+    /// The passes of the loop, from the next dispatch on.
     fn set_passes(&self, passes: u32) {
-        let made = self.upload(&[passes; 4]);
+        self.set_count([passes; 4]);
+    }
+
+    /// What the count buffer holds, the passes first, from the next dispatch on. (In the card's
+    /// memory: every thread reads it, and from an upload buffer each read would go over the bus.)
+    pub(super) fn set_count(&self, words: [u32; 4]) {
+        let made = self.upload(&words);
         // (The one before is let go here: `submit` waited for every list that used it.)
         *self.count.borrow_mut() = made;
     }
@@ -652,7 +679,7 @@ impl Bench {
     }
 
     /// What the threads of one dispatch of `pso` write.
-    fn outputs(&self, pso: &ID3D12PipelineState, data: &ID3D12Resource, groups: u32) -> Vec<u32> {
+    pub(super) fn outputs(&self, pso: &ID3D12PipelineState, data: &ID3D12Resource, groups: u32) -> Vec<u32> {
         let n = (groups * GROUP) as usize;
         // SAFETY: a live list; the output holds a dword for each thread.
         self.submit(|list| unsafe {
@@ -674,7 +701,7 @@ impl Bench {
 
     /// One submission: the first of `order` untimed, then each of `order` between two
     /// timestamps. The milliseconds, by place in `psos`.
-    fn round(&self, psos: &[ID3D12PipelineState], order: &[usize], data: &ID3D12Resource, groups: u32) -> Vec<f64> {
+    pub(super) fn round(&self, psos: &[ID3D12PipelineState], order: &[usize], data: &ID3D12Resource, groups: u32) -> Vec<f64> {
         // SAFETY: a live list, queries within the heap, a read-back buffer that holds them.
         self.submit(|list| unsafe {
             self.bind(list, data);
@@ -710,13 +737,13 @@ impl Bench {
 }
 
 /// The value at `share` (0 to 1) of `values` in order, the nearest one.
-fn at_share(values: &[f64], share: f64) -> f64 {
+pub(super) fn at_share(values: &[f64], share: f64) -> f64 {
     let mut v = values.to_vec();
     v.sort_by(f64::total_cmp);
     v[((v.len() - 1) as f64 * share).round() as usize]
 }
 
-fn slowest(ms: &[f64]) -> f64 {
+pub(super) fn slowest(ms: &[f64]) -> f64 {
     ms.iter().copied().fold(0.0, f64::max)
 }
 

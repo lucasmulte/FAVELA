@@ -380,6 +380,8 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::texjobs::frame();
+        crate::uploadcard::frame();
+        crate::copyback::hop::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

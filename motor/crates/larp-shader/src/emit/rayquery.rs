@@ -37,8 +37,16 @@ use super::Shader;
 //~ was
 //use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
 //~ end
-use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Reg, Source, Term, V, Why, pred};
 use crate::native::RootType;
+
+/// The bytes of a material's record a shadow walk's body reads: the material's kind, its bits,
+/// and its cut-out threshold ([`Lower::leaf_records`]).
+const LEAF_TOLD: [u32; 3] = [0, 4, 84];
+/// The bytes of a material's record [`Lower::leaf_test`] reads go up to here.
+const LEAF_RECORD: u32 = 88;
+/// The sampler the title's lamp shadows read a cut-out's texture with: wrapped, trilinear.
+const LEAF_SAMPLER: [u32; 4] = [0, 0x00C0_0000, 0x1850_0000, 0];
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
@@ -820,13 +828,271 @@ impl<'a> Lower<'a> {
             None => yes,
         };
         let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(yes, commit, join));
+        // `LARP_LEAF_SHADOW`: of the triangles the body takes without reading a texture, those
+        // of a cut-out material are tested first
+        let leaf = if sites::leaf_shadow(s.site) { self.leaf_records(body) } else { None };
+        if let Some((record, stride)) = leaf {
+            let test = self.s.m.new_block();
+            self.s.m.terminate(c, Term::CondBr(yes, test, join));
+            self.cur = test;
+            self.leaf_test(rq, record, stride, commit, join)?;
+        } else {
+            self.s.m.terminate(c, Term::CondBr(yes, commit, join));
+        }
         self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
         if sites::counted() {
             self.body_count(commit, s, 2);
         }
         self.s.m.terminate(commit, Term::Br(join));
         self.cur = join;
+        Ok(())
+    }
+
+    /// The load in `body` of the materials' records (its place, which names their buffer) and
+    /// the bytes of a record, where the body reads the words [`LEAF_TOLD`] of them, one record a
+    /// geometry, from one structured buffer: the form of the sun's shadow walks. None for any
+    /// other body, which is left as it is.
+    fn leaf_records(&self, body: &sites::Body) -> Option<((usize, usize), u32)> {
+        let mut told = Vec::new();
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !(body.c..body.j).contains(&inst.machine.offset) || inst.name() != "buffer_load_dword" {
+                    continue;
+                }
+                let Fields::Buffer { offset, idxen: true, offen: false, .. } = &inst.fields else {
+                    continue;
+                };
+                let Some(k) = LEAF_TOLD.iter().position(|&o| o == u32::from(*offset)) else {
+                    continue;
+                };
+                let Some(&src) = self.descriptors.get(&((b, i), false)) else {
+                    continue;
+                };
+                if let Some(u) = self.used_kind(src).filter(|_| !matches!(src, Source::Built { .. })) {
+                    told.push((k, (u.user_data, u.table_offset_dwords, u.stride), (b, i)));
+                }
+            }
+        }
+        let &(_, records, _) = told.iter().find(|t| t.0 == 2)?;
+        let has = |k: usize| told.iter().find(|t| t.0 == k && t.1 == records).map(|t| t.2);
+        let (at, _) = (has(1)?, has(0)?);
+        let stride = records.2;
+        (stride >= LEAF_RECORD && stride.is_multiple_of(4)).then_some((at, stride))
+    }
+
+    /// `n` dwords (1 to 4) at byte `at + k` of the raw view `h`, which begins `shift` bytes
+    /// before the console's, in the current block.
+    fn leaf_dwords(&mut self, h: V, shift: Option<V>, at: V, k: u32, n: u32) -> Vec<V> {
+        let c = self.cur;
+        let k = self.s.m.i32(k);
+        let mut at = self.s.m.bin(c, Bin::Add, at, k);
+        if let Some(shift) = shift {
+            at = self.shifted(at, shift);
+        }
+        let undef = self.s.m.undef(self.s.t.i32);
+        let (mask, align) = (self.s.m.i8((1u8 << n) - 1), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, undef, mask, align]);
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, k);
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// The raw view of the buffer at `index` of the view heap (each lane its own), and the bytes
+    /// it begins before the console's, in the current block.
+    fn leaf_view(&mut self, index: V) -> (V, Option<V>) {
+        let five = self.s.m.i32(5);
+        let at = self.s.m.bin(self.cur, Bin::Shl, index, five);
+        let slot = self.heap_slot(RootType::ResourceHeap, at, false);
+        let shift = self.shift_at(slot);
+        (self.s.heap_handle(self.cur, slot, false, true, (11, 0)), Some(shift))
+    }
+
+    /// `LARP_LEAF_SHADOW` ([`sites::leaf_shadow`]), in the current block, of a triangle the body
+    /// took: to `commit`, but where its material is a cut-out whose texture lets light through
+    /// at the hit, to `join`, and the ray goes on.
+    ///
+    /// The sun's shadow walks take a triangle whose material has not bit 0x20 of its record's
+    /// second word without reading any texture; the title's lamp shadows read the texture of
+    /// the same records. The test is theirs, word for word as its code reads the record (bytes
+    /// from the record's start), but for the texture's level:
+    /// - a cut-out: a threshold (84) above 0, and none of the bits 0x3C000 of the first word;
+    /// - its triangle's corners: from the buffer (12) of its indices, packed in pieces of up to
+    ///   128 corners (where the sign bit of the word at 24 is set, as the sun's own code after
+    ///   the hit tests it; a mesh of plain indices is taken as before);
+    /// - their coordinates: from the buffer (16) of its corners, two floats, or two signed
+    ///   halves times the buffer's own scale (124); in the order bit 0x40 of the second word says;
+    /// - scaled (68, 72) and moved (76, 80), the alpha of the texture (52) there is at least the
+    ///   threshold: a hit.
+    ///
+    /// The lamps take a level from the ray's width; here it is level 0, as the sun's own reads
+    /// of a texture in the same bodies are (`image_sample_lz`): a coarser level's alpha under
+    /// the same threshold closes or opens the leaf, and with it its shadow, with distance. The
+    /// lamps' second test, of a tint (bit 18 of the first word), is left out: it needs constants
+    /// this program does not have, and without it a triangle is only taken as before.
+    fn leaf_test(&mut self, rq: V, record: (usize, usize), stride: u32, commit: usize, join: usize) -> Result<(), Why> {
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let src = self.descriptors.get(&(record, false)).copied().ok_or("an untracked record")?;
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        let zero = k(self, 0);
+        let c = self.cur;
+        // The record's index, as the body makes it: the instance's (its low 14 bits) and the
+        // geometry's (CandidateInstanceContributionToHitGroupIndex, CandidateGeometryIndex).
+        let own = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 214, &[rq]);
+        let geometry = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]);
+        let low = k(self, 0x3FFF);
+        let own = self.s.m.bin(c, Bin::And, own, low);
+        let index = self.s.m.bin(c, Bin::Add, own, geometry);
+        let bytes = k(self, stride);
+        let at = self.s.m.bin(c, Bin::Mul, index, bytes);
+        let h = self.handle(record, src, false, (11, 0))?;
+        let shift = self.view_shift(src)?;
+        let told = self.leaf_dwords(h, shift, at, 0, 2);
+        let packed = self.leaf_dwords(h, shift, at, 24, 1)[0];
+        let threshold = self.leaf_dwords(h, shift, at, 84, 1)[0];
+        let threshold = self.as_float(threshold);
+        let none_of = |l: &mut Self, word: V, bits: u32| {
+            let bits = l.s.m.i32(bits);
+            let x = l.s.m.bin(c, Bin::And, word, bits);
+            l.s.m.cmp(c, pred::EQ, x, zero)
+        };
+        let plain = none_of(self, told[0], 0x3C000);
+        let unread = none_of(self, told[1], 0x20);
+        let sign = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, packed, sign);
+        let packed = self.s.m.cmp(c, pred::NE, sign, zero);
+        let nothing = self.s.m.f32(0);
+        let cut = self.s.m.cmp(c, pred::OLT, nothing, threshold);
+        let mut all = self.s.m.bin(c, Bin::And, plain, unread);
+        all = self.s.m.bin(c, Bin::And, all, packed);
+        all = self.s.m.bin(c, Bin::And, all, cut);
+        let read = self.s.m.new_block();
+        self.s.m.terminate(c, Term::CondBr(all, read, commit));
+
+        self.cur = read;
+        let c = read;
+        let meshes = self.leaf_dwords(h, shift, at, 12, 2);
+        let texture = self.leaf_dwords(h, shift, at, 52, 1)[0];
+        let place = self.leaf_dwords(h, shift, at, 68, 4);
+        let and = |l: &mut Self, a: V, b: u32| {
+            let b = l.s.m.i32(b);
+            l.s.m.bin(c, Bin::And, a, b)
+        };
+        let shl = |l: &mut Self, a: V, b: u32| {
+            let b = l.s.m.i32(b);
+            l.s.m.bin(c, Bin::Shl, a, b)
+        };
+        let shr = |l: &mut Self, a: V, b: u32| {
+            let b = l.s.m.i32(b);
+            l.s.m.bin(c, Bin::LShr, a, b)
+        };
+        // The triangle's three corners: its word names a piece of the mesh and three places in
+        // the piece's list of 16-bit indices.
+        let (ih, is) = self.leaf_view(meshes[0]);
+        let head = self.leaf_dwords(ih, is, zero, 0, 2);
+        let list = shl(self, head[0], 4);
+        let list = and(self, list, 0x001F_FFF0);
+        let twelve = k(self, 12);
+        let list = self.s.m.bin(c, Bin::Or, list, twelve);
+        // (CandidatePrimitiveIndex)
+        let triangle = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq]);
+        let four = shl(self, triangle, 2);
+        let word = self.s.m.bin(c, Bin::Add, list, four);
+        let word = self.leaf_dwords(ih, is, word, 0, 1)[0];
+        let piece = shr(self, word, 17);
+        let piece = and(self, piece, 0x7FF0);
+        let piece = self.leaf_dwords(ih, is, piece, 12, 2);
+        let high = shl(self, piece[0], 2);
+        let high = and(self, high, 0x1_0000);
+        let low = and(self, piece[1], 0xFFFF);
+        let first = self.s.m.bin(c, Bin::Or, high, low);
+        let first = shl(self, first, 1);
+        let after = shl(self, head[1], 2);
+        let first = self.s.m.bin(c, Bin::Add, first, after);
+        let first = self.s.m.bin(c, Bin::Add, first, list);
+        let twice = shl(self, word, 1);
+        let places = [twice, shr(self, word, 6), shr(self, word, 13)];
+        let corners = places.map(|p| {
+            let p = and(self, p, 0xFE);
+            let p = self.s.m.bin(c, Bin::Add, first, p);
+            let dword = and(self, p, 0x7FFF_FFFC);
+            let two = self.leaf_dwords(ih, is, dword, 0, 1)[0];
+            let half = and(self, p, 2);
+            let half = shl(self, half, 3);
+            let one = self.s.m.bin(c, Bin::LShr, two, half);
+            and(self, one, 0xFFFF)
+        });
+        let turned = and(self, told[1], 0x40);
+        let turned = self.s.m.cmp(c, pred::NE, turned, zero);
+        let corners = [
+            self.s.m.select(c, turned, corners[2], corners[0]),
+            corners[1],
+            self.s.m.select(c, turned, corners[0], corners[2]),
+        ];
+        // Their texture coordinates.
+        let (vh, vs) = self.leaf_view(meshes[1]);
+        let form = self.leaf_dwords(vh, vs, zero, 12, 1)[0];
+        let scale = self.leaf_dwords(vh, vs, zero, 124, 1)[0];
+        let scale = self.as_float(scale);
+        let kind = and(self, form, 15);
+        let two = k(self, 2);
+        let floats = self.s.m.cmp(c, pred::EQ, kind, two);
+        let step = shr(self, form, 3);
+        let step = and(self, step, 60);
+        let start = shr(self, form, 7);
+        let start = and(self, start, 0x01FF_FFFC);
+        let coords = corners.map(|corner| {
+            let at = self.s.m.bin(c, Bin::Mul, corner, step);
+            let at = self.s.m.bin(c, Bin::Add, at, start);
+            let words = self.leaf_dwords(vh, vs, at, 0, 2);
+            [0u32, 1].map(|n| {
+                // (a signed half as a normalized one: over 32767, the lowest code -1 too)
+                let up = shl(self, words[0], 16 * (1 - n));
+                let sixteen = self.s.m.i32(16);
+                let half = self.s.m.bin(c, Bin::AShr, up, sixteen);
+                let half = self.s.m.cast(c, Cast::SiToFp, half, f32t);
+                let most = self.s.m.f32(32767f32.to_bits());
+                let half = self.s.m.bin(c, Bin::SDiv, half, most);
+                let least = self.s.m.f32((-1f32).to_bits());
+                let half = self.binary(35, half, least);
+                let half = self.s.m.bin(c, Bin::Mul, half, scale);
+                let float = self.as_float(words[n as usize]);
+                self.s.m.select(c, floats, float, half)
+            })
+        });
+        // At the hit, scaled and moved as the material says.
+        let [bi, bj] = self.query_barycentrics(c, rq, false);
+        let one = self.s.m.f32(1f32.to_bits());
+        let rest = self.s.m.bin(c, Bin::Sub, one, bi);
+        let rest = self.s.m.bin(c, Bin::Sub, rest, bj);
+        let uv = [0usize, 1].map(|n| {
+            let mut sum = self.s.m.bin(c, Bin::Mul, coords[0][n], rest);
+            for (corner, weight) in [(1, bi), (2, bj)] {
+                let x = self.s.m.bin(c, Bin::Mul, coords[corner][n], weight);
+                sum = self.s.m.bin(c, Bin::Add, sum, x);
+            }
+            let (by, to) = (self.as_float(place[n]), self.as_float(place[2 + n]));
+            let x = self.s.m.bin(c, Bin::Mul, sum, by);
+            self.s.m.bin(c, Bin::Add, x, to)
+        });
+        let entry = shl(self, texture, 5);
+        let slot = self.heap_slot(RootType::ResourceHeap, entry, false);
+        let texture = self.s.heap_handle(c, slot, false, true, (2, 0x409));
+        let sampler = self.handle(record, &Source::Constant(LEAF_SAMPLER.to_vec()), true, (14, 0))?;
+        let (fu, iu) = (self.s.m.undef(f32t), self.s.m.undef(i32t));
+        let r = self.s.op(
+            c,
+            "sampleLevel.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            62,
+            &[texture, sampler, uv[0], uv[1], fu, fu, zero, zero, iu, nothing],
+        );
+        let alpha = self.s.m.extract(c, r, 3);
+        let solid = self.s.m.cmp(c, pred::OGE, alpha, threshold);
+        self.s.m.terminate(c, Term::CondBr(solid, commit, join));
         Ok(())
     }
 

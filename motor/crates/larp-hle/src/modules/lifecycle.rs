@@ -409,7 +409,11 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let fitted = fit_into(&area, width, height);
+    // FAVELA (23/12): in a process that knows the screen's scale
+    // (`LARP_DPI_AWARE=1`) sizes are the monitor's pixels, which Windows does
+    // not enlarge any more: the window is made as large as it was seen.
+    let dpi = if parent.is_null() && larp_core::switch::on("LARP_DPI_AWARE") { system_dpi() } else { 96 };
+    let fitted = fit_into(&area, at_dpi(width, dpi), at_dpi(height, dpi));
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
@@ -418,6 +422,23 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// The primary monitor's dots per inch as this process is told them (96 for
+/// one that knows no scale).
+fn system_dpi() -> u32 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForSystem() -> u32;
+    }
+    // SAFETY: a plain query.
+    unsafe { GetDpiForSystem() }
+}
+
+/// A side of a window for a screen of `dpi` (100%: 96); as it is where it
+/// is no length (`CW_USEDEFAULT`).
+fn at_dpi(side: i32, dpi: u32) -> i32 {
+    if side <= 0 { side } else { i32::try_from(i64::from(side) * i64::from(dpi.max(96)) / 96).unwrap_or(side) }
 }
 
 /// `width` x `height` scaled down to fit `area`, or unchanged if it fits
@@ -847,6 +868,40 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{RECT, at_dpi, fit_into, wm};
+
+    /// The title's window by its console, the work area and the screen's
+    /// scale: what a process that knows the scale makes is as large on the
+    /// screen as what Windows made of the other's, and what the screen holds
+    /// at 100% is as before.
+    #[test]
+    fn a_window_is_as_large_whether_the_scale_is_known_or_not() {
+        for (width, height) in [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)] {
+            for dpi in [96, 120, 144, 192] {
+                // The same screen, 3840x2160 with a task bar, as each process is told it.
+                let seen = RECT { left: 0, top: 0, right: 3840 * 96 / dpi, bottom: 2060 * 96 / dpi };
+                let known = RECT { left: 0, top: 0, right: 3840, bottom: 2060 };
+                let (w, h) = fit_into(&seen, width, height);
+                let (kw, kh) = fit_into(&known, at_dpi(width, dpi as u32), at_dpi(height, dpi as u32));
+                assert!((w * dpi / 96).abs_diff(kw) <= 3, "{width}x{height} at {dpi}: {w} and {kw}");
+                assert!((h * dpi / 96).abs_diff(kh) <= 3, "{width}x{height} at {dpi}: {h} and {kh}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_size_left_to_windows_stays_so() {
+        assert_eq!(at_dpi(wm::CW_USEDEFAULT, 144), wm::CW_USEDEFAULT);
+        assert_eq!(at_dpi(0, 144), 0);
+        assert_eq!(at_dpi(2560, 144), 3840);
+        assert_eq!(at_dpi(2560, 96), 2560);
+        // (none told)
+        assert_eq!(at_dpi(2560, 0), 2560);
     }
 }
 

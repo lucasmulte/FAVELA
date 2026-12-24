@@ -2,7 +2,7 @@
 //! six fast cores or fewer.
 //!
 //! The title's recording threads are eight here ([`crate::subrender`]) on
-//! every processor. With fewer fast cores than that they wait for a
+//! every processor, unless more or fewer are asked for. With fewer fast cores than that they wait for a
 //! processor instead of recording, beside the title's own job threads,
 //! some of which it runs at `THREAD_PRIORITY_HIGHEST` (its
 //! `SetThreadPriority` calls, in our logs). So with the switch on:

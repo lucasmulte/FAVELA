@@ -8,6 +8,9 @@
 //! inner stage's time is also its outer stage's (the report says which are
 //! inside which). Off, a scope is one relaxed load and a branch.
 //!
+//! With `LARP_FRAME_TIMELINE` the `S*` stages, and those alone, are also kept
+//! one by one (`crate::timeline`), with the sums or without them.
+//!
 //! The report ([`line`], next to the frame line) gives, per frame, each
 //! stage's ms and calls summed over threads (and µs a call), then each
 //! thread that spent time in the layer: its CPU time by the system's count,
@@ -46,6 +49,8 @@ pub(crate) enum Stage {
     DMemory,
     DUserData,
     DRootViews,
+    DHeapPass,
+    DHeapCopies,
     DPromoted,
     DRootUav,
     DInput,
@@ -71,7 +76,7 @@ const N: usize = Stage::SInline as usize + 1;
 /// The `L*` stages: the title's list calls, which do not nest in each other.
 const LIST_CALLS: std::ops::Range<usize> = Stage::LDraw as usize..Stage::LOther as usize + 1;
 
-const NAMES: [&str; N] = [
+pub(crate) const NAMES: [&str; N] = [
     "list: draw/draw_indexed",
     "list: dispatch/mesh",
     "list: execute_indirect",
@@ -94,6 +99,8 @@ const NAMES: [&str; N] = [
     "      bind: memory by address",
     "      bind: user data (+ root constants)",
     "      bind: root CBV/SRV",
+    "        root CBV/SRV: the heap pass (buffer views picked by index, once a frame)",
+    "          heap pass: the copies held or brought up to date",
     "      bind: promoted table CBVs",
     "      bind: root UAVs",
     "    draw: vertex/index buffers",
@@ -115,23 +122,52 @@ const NAMES: [&str; N] = [
     "  small_send: flush_inline_copies",
 ];
 
-fn on() -> bool {
-    // 0: not read yet, 1: off, 2: on.
-    static ON: AtomicU8 = AtomicU8::new(0);
-    match ON.load(Relaxed) {
+/// What a scope does, as bits: 0 until the environment is read, then [`READ`] and the others.
+static ASKED: AtomicU8 = AtomicU8::new(0);
+const READ: u8 = 1;
+/// Of [`asked`]: the stages are summed (`LARP_CPU_STAGES`).
+const SUMMED: u8 = 2;
+/// Of [`asked`]: those from [`Stage::SBatch`] on are kept one by one (`LARP_FRAME_TIMELINE`).
+const KEPT: u8 = 4;
+/// Of [`asked`]: a call into a list is told to [`crate::recordcores`] ([`tell_list_calls`]).
+const TELLS: u8 = 8;
+
+/// What a scope does: [`SUMMED`], [`KEPT`], [`TELLS`], or 0 for nothing.
+fn asked() -> u8 {
+    match ASKED.load(Relaxed) {
         0 => {
             let on = std::env::var("LARP_CPU_STAGES").is_ok_and(|v| v.trim() == "1");
-            ON.store(if on { 2 } else { 1 }, Relaxed);
+            let kept = crate::timeline::frames() != 0;
+            let asked = if on { SUMMED } else { 0 } | if kept { KEPT } else { 0 };
+            ASKED.fetch_or(READ | asked, Relaxed);
             if on {
                 tracing::info!(
                     "cpu stages: the layer's CPU time by stage and thread is counted (LARP_CPU_STAGES=1, a measurement \
                      switch)"
                 );
             }
-            on
+            asked
         }
-        v => v == 2,
+        v => v & !READ,
     }
+}
+
+/// Whether the stages are summed.
+fn on() -> bool {
+    asked() & SUMMED != 0
+}
+
+/// Whether `stage` is timed at all with `asked`.
+#[inline(always)]
+fn timed(stage: Stage, asked: u8) -> bool {
+    asked & SUMMED != 0 || asked & KEPT != 0 && stage as u8 >= Stage::SBatch as u8
+}
+
+/// From now on the title's calls into a list are told to
+/// [`crate::recordcores::call`], timed or not.
+pub(crate) fn tell_list_calls() {
+    asked();
+    ASKED.fetch_or(TELLS, Relaxed);
 }
 
 /// A thread's sums: written by its thread alone (a load and a store), read
@@ -197,6 +233,8 @@ fn stamp() -> u64 {
 /// A stage being timed until it is dropped.
 pub(crate) struct Scope {
     at: u64,
+    /// When it began for the timeline (0: not kept there).
+    kept: u64,
     stage: u8,
 }
 
@@ -204,10 +242,19 @@ pub(crate) struct Scope {
 /// off).
 #[inline(always)]
 pub(crate) fn scope(stage: Stage) -> Scope {
-    if !on() {
-        return Scope { at: 0, stage: u8::MAX };
+    let asked = asked();
+    if asked == 0 {
+        return Scope { at: 0, kept: 0, stage: u8::MAX };
     }
-    Scope { at: stamp(), stage: stage as u8 }
+    if asked & TELLS != 0 && LIST_CALLS.contains(&(stage as usize)) {
+        crate::recordcores::call();
+    }
+    if !timed(stage, asked) {
+        return Scope { at: 0, kept: 0, stage: u8::MAX };
+    }
+    // (Known where this is called: most stages never ask.)
+    let kept = if stage as u8 >= Stage::SBatch as u8 { crate::timeline::begins() } else { 0 };
+    Scope { at: stamp(), kept, stage: stage as u8 }
 }
 
 impl Drop for Scope {
@@ -217,6 +264,12 @@ impl Drop for Scope {
             return;
         }
         let d = stamp().wrapping_sub(self.at);
+        if self.kept != 0 {
+            crate::timeline::until_now(crate::timeline::What::Stage, self.kept, u64::from(self.stage), 0);
+        }
+        if !on() {
+            return;
+        }
         let r = row();
         let i = usize::from(self.stage);
         r.ticks[i].store(r.ticks[i].load(Relaxed).wrapping_add(d), Relaxed);
@@ -338,4 +391,33 @@ pub(crate) fn line(frames: f64) -> Vec<String> {
         out.push(format!("cpu stages per frame (LARP_CPU_STAGES), {t}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_timeline_alone_times_only_the_sends_stages() {
+        for stage in [Stage::LDraw, Stage::DBind, Stage::QExecute, Stage::QPresent] {
+            assert!(!timed(stage, 0) && !timed(stage, KEPT));
+            assert!(timed(stage, SUMMED) && timed(stage, SUMMED | KEPT));
+        }
+        for stage in [Stage::SBatch, Stage::SHeapFeed, Stage::SInline] {
+            assert!(!timed(stage, 0));
+            assert!(timed(stage, KEPT) && timed(stage, SUMMED) && timed(stage, SUMMED | KEPT));
+        }
+        // The names stand by the stages' numbers, in the reports and in the timeline's file.
+        assert_eq!(NAMES[Stage::SHeapFeed as usize].trim(), "small_send: heapfeed::take_for_send");
+        assert_eq!(NAMES[Stage::SInline as usize].trim(), "small_send: flush_inline_copies");
+    }
+
+    #[test]
+    fn a_scope_is_nothing_with_both_switches_unset() {
+        // (Neither is set in the tests.)
+        assert_eq!(asked(), 0);
+        let scope = scope(Stage::SHeapFeed);
+        assert_eq!((scope.at, scope.kept, scope.stage), (0, 0, u8::MAX));
+        assert!(list_calls().is_none());
+    }
 }

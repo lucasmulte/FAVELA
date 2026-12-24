@@ -201,6 +201,13 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
     size
 }
 
+/// `LARP_THIN_CHECK`: a size [`bound`] took is there again for the next bind of `address` on this
+/// thread, which is the same one made a second time.
+pub(crate) fn again(compute: bool, address: u64, size: u64) {
+    let frame = crate::frame::current();
+    SET.with(|set| set[usize::from(compute)].set((address, size, frame)));
+}
+
 /// Diagnostics: a bind as [`bound`] answered it, counted.
 #[cfg(feature = "diagnostics")]
 fn tally_bind(compute: bool, uav: bool, slot: u32, address: u64, size: Option<u64>) {

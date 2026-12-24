@@ -140,6 +140,9 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// `LARP_THIN_TASKS`: how many times the list stands written down and is
+    /// not made to the end yet ([`thin`]); 0 without it.
+    noted: std::sync::atomic::AtomicU32,
 }
 
 // ilovetoscam, skuza-oss/vodka #1143 (v0.7.1 0585b408): a list dropped before its submission
@@ -181,6 +184,21 @@ pub(crate) fn with_state_dispatch(this: This, f: impl FnOnce(&crate::host::HostL
         if crate::barriers::merge::active() {
             crate::barriers::merge::flush_before_dispatch(list);
         }
+        f(list, state)
+    });
+}
+
+/// [`with_state`] for the title's indirect executions. One of dispatches
+/// (`dispatch`) says itself what becomes of the copies held of depth textures
+/// into their twins, as a direct one does (`LARP_TWIN_HOLD=1`,
+/// [`crate::twinhold`]): the title's waits alone are recorded here.
+fn with_state_indirect(this: This, dispatch: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    if !dispatch || !crate::twinhold::on() {
+        with_state(this, f);
+        return;
+    }
+    with_state_at(this, true, |list, state| {
+        crate::barriers::merge::flush_waits(list);
         f(list, state)
     });
 }
@@ -254,6 +272,8 @@ pub(crate) fn host_list_quiet<'a>(this: This) -> Option<&'a crate::host::HostLis
     if this.is_null() {
         return None;
     }
+    // (What was only written down of the list is made first: `LARP_THIN_TASKS`.)
+    thin::before(this);
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
@@ -303,9 +323,14 @@ pub(crate) fn with_recording_quiet<R>(
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
-    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+    if table != LIST_FUNCTIONS.0.as_ptr().cast()
+        && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
+        && !thin::ours(table)
+    {
         return None;
     }
+    // (As in `host_list_quiet`.)
+    thin::before(this);
     // SAFETY: one of our lists, by its table; single-threaded recording access.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -534,7 +559,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 ///
 /// A wait before any work (the first call after a reset, or a wait right
 /// after another) cuts nothing: it joins the waits before the current
-/// host list.
+/// host list. The title's structure updates held back are work: with
+/// `LARP_RT_AHEAD` nothing else on the list shows them before they are
+/// recorded, which the cut does.
 ///
 /// The host list after a wait begins with no barrier: what another queue
 /// wrote before the value, ordered on the console by the signal and the
@@ -561,7 +588,7 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    if current.untouched() {
+    if current.untouched() && !crate::rt::hold::unrecorded(current) {
         list.gate.push(wait);
         return;
     }
@@ -1168,7 +1195,9 @@ fn new_list(
     }
     tracing::debug!(kind, "command lists: made");
     let list = Box::new(List {
-        object: if crate::device::newer() {
+        object: if thin::on() {
+            Object::new(thin::functions(crate::device::newer()))
+        } else if crate::device::newer() {
             Object::new(&NEWER_LIST_FUNCTIONS)
         } else {
             Object::new(&LIST_FUNCTIONS)
@@ -1204,6 +1233,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        noted: std::sync::atomic::AtomicU32::new(0),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -1238,19 +1268,32 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): the list's census joins its thread's sums.
     crate::prepparts::closed(this);
+    crate::timeline::closed(this as usize);
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LOther);
     // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): the list's census joins its thread's sums.
     crate::prepparts::opened(this);
+    crate::timeline::opened(this as usize);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    resets(this);
+    begin(this, pipeline);
+    S_OK
+}
+
+/// The part of [`reset`] that is the calling thread's: one of the title's that records lists.
+fn resets(this: This) {
     // (a recording thrown away: its frame generation inputs too, VODKA #1143)
     crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
     recording_priority();
+}
+
+/// The part of [`reset`] that is the list's: it begins again, with `pipeline`.
+fn begin(this: This, pipeline: This) {
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists (single-threaded recording).
@@ -1274,7 +1317,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
-    S_OK
 }
 
 /// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, opt-in): a
@@ -2477,12 +2519,22 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    clear_rtv_of(this, || crate::descriptor::rtv_record(handle), color, count, rects);
+}
+
+/// [`clear_rtv`] of the view `named` gives.
+fn clear_rtv_of(
+    this: This,
+    named: impl FnOnce() -> Option<crate::descriptor::RtvRecord>,
+    color: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LClear);
     // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
     crate::prepparts::broke(this, crate::prepparts::Why::Clear);
     let _zone = larp_tracy::zone_fine!("list: clear");
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-    else {
+    let (Some(list), Some(record)) = (host_list(this), named()) else {
         return;
     };
     let (Some(copy), Some(host)) = (
@@ -2537,6 +2589,17 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    clear_dsv_of(this, || crate::descriptor::dsv_record(handle), (flags, depth, stencil), count, rects);
+}
+
+/// [`clear_dsv`] of the view `named` gives.
+fn clear_dsv_of(
+    this: This,
+    named: impl FnOnce() -> Option<crate::descriptor::RtvRecord>,
+    (flags, depth, stencil): (u32, f32, u8),
+    count: u32,
+    rects: *const Rect,
+) {
     let _cs = crate::cpustages::scope(crate::cpustages::Stage::LClear);
     // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): a run of draws ends here.
     crate::prepparts::broke(this, crate::prepparts::Why::Clear);
@@ -2546,8 +2609,7 @@ extern "system" fn clear_dsv(
     let Some(clear_flags) = dsv_clear_flags(flags).or_else(|| (!list_guards()).then_some(0)) else {
         return;
     };
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-    else {
+    let (Some(list), Some(record)) = (host_list(this), named()) else {
         return;
     };
     let (Some(texture), Some(host)) = (
@@ -2997,7 +3059,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `LARP_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
         {
@@ -3066,6 +3128,19 @@ mod state {
     ) {
         let _cs = crate::cpustages::scope(crate::cpustages::Stage::LTargets);
         let _zone = larp_tracy::zone_fine!("list: targets");
+        // SAFETY: the title passes a handle or null.
+        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        target_handles(count, handles, one_range, |handles| {
+            with_state(this, |list, s| s.set_targets(list, handles, depth));
+        });
+    }
+    /// Gives `with` the render target handles of a call's `(count, handles, one range)`.
+    pub(super) fn target_handles<R>(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        with: impl FnOnce(&[u64]) -> R,
+    ) -> R {
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
         let mut fixed = [0u64; 8];
@@ -3098,9 +3173,7 @@ mod state {
                 }
             }
         };
-        // SAFETY: the title passes a handle or null.
-        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with(handles)
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -3276,7 +3349,7 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
         let _census = crate::prepparts::drawn(this, kind == DISPATCH);
-        with_state(this, |list, s| {
+        with_state_indirect(this, kind == DISPATCH, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
@@ -3729,6 +3802,8 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+
+pub mod thin;
 
 #[cfg(test)]
 mod wait_tests;

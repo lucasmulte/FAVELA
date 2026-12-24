@@ -395,6 +395,14 @@ const STAGED: u32 = 1 << 18;
 /// Never handed out.
 const EMPTY_STRUCTURE_AT: u32 = 2;
 
+/// FAVELA (`LARP_ROW_VIEWS`): the dynamic slot, counted the same way, that
+/// holds the view of rows for good, what the translator calls
+/// `larp_shader::emit::row_view_slot`: the bytes the heap view shows, as
+/// structures of 16 bytes, made right after it ([`HostHeap::heap_view`]).
+/// Never handed out with the switch on; with it off, a single slot like the
+/// ones after it.
+const ROW_VIEW_AT: u32 = 3;
+
 /// The slot of the empty structure's view ([`EMPTY_STRUCTURE_AT`]) in a
 /// view heap whose title's slots end at `end` (a null slot; the dynamic
 /// slots start after it), what the translator is told.
@@ -404,9 +412,29 @@ pub(super) fn empty_structure_slot(end: u32) -> u32 {
 
 /// Which of a heap's `dynamic` slots are never handed out, as
 /// `HostHeap::next` starts: the first `fixed` (the heap view's, and the
-/// loop report's with it) and the empty structure's ([`EMPTY_STRUCTURE_AT`]).
-fn reserved_dynamic(dynamic: u32, fixed: u32) -> Vec<bool> {
-    (0..dynamic).map(|at| at < fixed || at == EMPTY_STRUCTURE_AT).collect()
+/// loop report's with it), the empty structure's ([`EMPTY_STRUCTURE_AT`])
+/// and, if translated shaders read one, the view of `rows`' ([`ROW_VIEW_AT`]).
+fn reserved_dynamic(dynamic: u32, fixed: u32, rows: bool) -> Vec<bool> {
+    (0..dynamic).map(|at| at < fixed || at == EMPTY_STRUCTURE_AT || (rows && at == ROW_VIEW_AT)).collect()
+}
+
+/// The view of the first `len` bytes of a buffer as structures of a row of 16
+/// bytes: with `len` a multiple of that, the bytes a raw view of them shows
+/// ([`HostHeap::raw_at`]), and zeros past the same one.
+fn view_of_rows(len: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: (len / 16).clamp(1, u64::from(u32::MAX)) as u32,
+                StructureByteStride: 16,
+                Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+            },
+        },
+    }
 }
 
 /// A view heap whose empty structure's slot ([`EMPTY_STRUCTURE_AT`]) is not
@@ -677,8 +705,9 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
-        let reserved = reserved_dynamic(dynamic, fixed);
+        let report = (cfg!(feature = "diagnostics") && larp_shader::emit::loop_report()) || larp_shader::emit::read_check();
+        let fixed = if report { 2 } else { 1 };
+        let reserved = reserved_dynamic(dynamic, fixed, larp_shader::emit::row_views_wanted());
         let unreserved = reserved.iter().filter(|&&r| !r).count() as u32;
         let h = HostHeap {
             heap,
@@ -700,8 +729,10 @@ impl HostHeap {
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`; its third the empty
-            // structure's, `show_empty_structures`.)
+            // the report's, `crate::loopreport`, or with `LARP_READ_CHECK`
+            // the check's, `crate::readcheck`; its third the empty
+            // structure's, `show_empty_structures`; its fourth, with
+            // `LARP_ROW_VIEWS`, the view of rows', `HostHeap::heap_view`.)
             next: Mutex::new((0, reserved)),
             free: std::sync::atomic::AtomicU32::new(unreserved),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -748,6 +779,7 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            crate::readcheck::show(&h, dynamic_base);
             // The empty structure's slot, written once the host's
             // ray-tracing side is ready (`show_empty_structures`); none with
             // no limit told to the translator, which then traces no slot of it.
@@ -1328,6 +1360,18 @@ impl HostHeap {
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        // FAVELA (`LARP_ROW_VIEWS`): the same bytes by rows, before anyone can name a place in
+        // them (the range told below): a word that names one is what sends a shader there.
+        // (The title's heap is of whole pages: both views end with the same row.)
+        if larp_shader::emit::row_views_wanted() {
+            self.rows_at(larp_shader::emit::row_view_slot(), &buffer, len);
+            tracing::info!(
+                "LARP_ROW_VIEWS: the title's graphics heap in the card's memory ({len:#x} bytes) has its view of rows of 16 \
+                 bytes at view heap slot {}, beside the raw one at {}",
+                larp_shader::emit::row_view_slot(),
+                self.dynamic_base
+            );
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1336,6 +1380,18 @@ impl HostHeap {
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
+    }
+
+    /// The title addresses the heap view shows, `[start, end)`, once it is
+    /// made ([`Self::heap_view`]; never made here): bytes that lie in them on
+    /// 16 bytes are named by their place, a subtraction, and stand there for
+    /// the run (`crate::draw`'s `listfill`).
+    pub(crate) fn heap_view_span(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let (range, _) = &self.heap_view;
+        // (The end is stored last: with it, the start is there.)
+        let end = range[1].load(Acquire);
+        (end != 0).then(|| (range[0].load(Acquire), end))
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -1982,6 +2038,15 @@ impl HostHeap {
             },
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        self.set_shift(index, 0);
+        self.keep_shown(index, buffer);
+    }
+
+    /// Makes slot `index` (a dynamic one) the view of rows ([`view_of_rows`])
+    /// of the first `len` bytes of `buffer`.
+    fn rows_at(&self, index: u32, buffer: &ID3D12Resource, len: u64) {
+        let Some(host) = host() else { return };
+        crate::byteviews::srv(&host.device, buffer, &view_of_rows(len), 16, self.cpu(index));
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
     }
@@ -5318,14 +5383,18 @@ mod tests {
     #[test]
     fn the_empty_structure_slot_is_reserved_past_the_heap_view_and_the_loop_report() {
         for fixed in [1, 2] {
-            let reserved = reserved_dynamic(SINGLES, fixed);
+            let reserved = reserved_dynamic(SINGLES, fixed, false);
             assert!(reserved[EMPTY_STRUCTURE_AT as usize], "fixed {fixed}");
             assert!(reserved[..fixed as usize].iter().all(|&r| r), "fixed {fixed}");
             let taken = reserved.iter().filter(|&&r| r).count();
             assert_eq!(taken, if fixed == 1 { 2 } else { 3 }, "fixed {fixed}");
             assert!(reserved[EMPTY_STRUCTURE_AT as usize + 1..].iter().all(|&r| !r), "fixed {fixed}");
+            // (with a view of rows, that slot too and no other)
+            let mut with_rows = reserved_dynamic(SINGLES, fixed, true);
+            assert!(std::mem::take(&mut with_rows[ROW_VIEW_AT as usize]), "fixed {fixed}");
+            assert_eq!(with_rows, reserved, "fixed {fixed}");
         }
-        assert!(reserved_dynamic(0, 1).is_empty());
+        assert!(reserved_dynamic(0, 1, true).is_empty());
         // (the translator's slots past the title's end: the heap view's, the loop report's, and
         // the empty structure's after them, among the single slots)
         let end = title_end(PORTABLE_VIEWS);
@@ -5333,6 +5402,25 @@ mod tests {
         let empty = empty_structure_slot(end);
         assert_eq!(empty, 606_785);
         assert!(empty > end + 2 && empty < end + 1 + SINGLES);
+    }
+
+    /// `LARP_ROW_VIEWS`: the view of rows is where shaders read it, a slot past the title's of its
+    /// own, and shows the bytes of the raw view beside it: as many, and no more than a view may.
+    #[test]
+    fn the_view_of_rows_is_where_shaders_read_it_and_ends_with_the_raw_one() {
+        use larp_shader::emit::{CONSTANTS_REACH, heap_view_slot, loop_report_slot, row_view_slot};
+        assert_eq!(row_view_slot() - heap_view_slot(), ROW_VIEW_AT);
+        assert!(ROW_VIEW_AT != EMPTY_STRUCTURE_AT && ROW_VIEW_AT != loop_report_slot() - heap_view_slot());
+        for len in [16, 0x1_0000, CONSTANTS_REACH] {
+            let desc = view_of_rows(len);
+            // SAFETY: a buffer view's union member.
+            let view = unsafe { desc.Anonymous.Buffer };
+            assert_eq!((desc.Format, desc.ViewDimension), (DXGI_FORMAT_UNKNOWN, D3D12_SRV_DIMENSION_BUFFER));
+            assert_eq!((view.FirstElement, view.StructureByteStride, view.Flags), (0, 16, D3D12_BUFFER_SRV_FLAG_NONE));
+            assert_eq!(u64::from(view.NumElements) * 16, len);
+            assert!(view.NumElements <= 1 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP);
+            assert!(buffer_view_ok(desc.Format, 0, view.NumElements, 16, false, len, false));
+        }
     }
 
     /// The empty structure's slots: the ones written leave the list; one not

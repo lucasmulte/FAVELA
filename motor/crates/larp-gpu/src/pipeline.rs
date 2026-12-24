@@ -236,7 +236,8 @@ impl Shader {
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        // (and what the host binds for it beside it, which `twin` compares)
+                        crate::shader_replace::save(&dir, &stem, &t.host);
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -276,6 +277,14 @@ impl Shader {
                         }
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
+                }
+                // FAVELA (s28-gipreco): our own code for a few programs of the global
+                // illumination (`LARP_GI_ULTRA_OWN`, off), with all the translation binds.
+                if let Ok(t) = &mut done
+                    && self.stage == "compute"
+                    && !t.replaced
+                {
+                    crate::gi_own::apply(&self.hash, &mut t.host);
                 }
                 if let Ok(t) = &done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
@@ -392,6 +401,7 @@ impl Shader {
                     "shader: translated again without promoted constant views, for a pipeline whose root \
                      signature would not hold them or that runs without them"
                 );
+                self.save_form(twin::Form { quad, plain: true }, &plain);
                 Some(plain)
             }
             Err(e) => {
@@ -443,6 +453,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        self.save_form(twin::Form { quad: true, plain: false }, &t);
                         Some(t)
                     }
                     Err(e) => {
@@ -456,6 +467,15 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// With `LARP_SHADER_SAVE`, `t`, another of its translations, beside the first ([`Shader::translated`]).
+    fn save_form(&self, form: twin::Form, t: &Translated) {
+        if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            crate::shader_replace::save(&dir, &form.stem(&self.hash, self.stage), &t.host);
+        }
     }
 }
 
@@ -538,6 +558,69 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     }))
 }
 
+/// The stages `shaders` of a mesh pipeline with the mesh one in its variant that
+/// draws its meshlets in pieces ([`meshlet_cut_stage`]): what [`make`] makes the
+/// pipeline's own variant from. None where the program has no such variant.
+pub(crate) fn meshlet_cut_stages(shaders: &[Arc<Shader>]) -> Option<Vec<Arc<Shader>>> {
+    shaders.iter().map(|s| if s.stage == "mesh" { meshlet_cut_stage(s) } else { Some(s.clone()) }).collect()
+}
+
+/// The mesh program `mesh` with, as its translation, the variant that draws its
+/// meshlets in pieces (`shader_cache::host_shader_meshlet_cut`, `LARP_MESHLET_CUT`):
+/// one for all the pipelines with the program, under the program's name, and kept as
+/// the program is ([`SHADERS`]). None (said once) where it does not translate so, and
+/// for a replaced program. Translated here, on the worker that makes the pipeline.
+fn meshlet_cut_stage(mesh: &Arc<Shader>) -> Option<Arc<Shader>> {
+    // By the program's address: a program is never let go.
+    static STAGES: Mutex<Option<HashMap<usize, Option<Arc<Shader>>>>> = Mutex::new(None);
+    let program = Arc::as_ptr(mesh) as usize;
+    let stages = || STAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let known = stages().as_ref().and_then(|s| s.get(&program).cloned());
+    if let Some(stage) = known {
+        return stage;
+    }
+    let made = meshlet_cut_translated(mesh);
+    // (two workers may have made it at once: the first one's stays)
+    stages().get_or_insert_with(HashMap::new).entry(program).or_insert(made).clone()
+}
+
+/// [`meshlet_cut_stage`], made.
+fn meshlet_cut_translated(mesh: &Shader) -> Option<Arc<Shader>> {
+    if mesh.translated()?.replaced {
+        return None;
+    }
+    let translate = |unpromoted: bool| {
+        translate_meshlet_cut(&mesh.container, unpromoted)
+            .inspect_err(|e| {
+                tracing::warn!(
+                    target: "larp_gpu::host",
+                    hash = %mesh.hash,
+                    unpromoted,
+                    error = %e,
+                    "LARP_MESHLET_CUT: a mesh program does not translate for meshlets in pieces; its draws are whole"
+                );
+            })
+            .ok()
+    };
+    let cut = translate(false)?;
+    // (the way back of a pipeline past the root signature's 64 dwords, [`Shader::unpromoted`]:
+    // made here, as there it would be the program's plain translation, which draws whole meshlets)
+    let unpromoted: [OnceLock<Option<Translated>>; 2] = Default::default();
+    if takes_extra_root(&cut.host) {
+        let _ = unpromoted[0].set(translate(true));
+    }
+    Some(Arc::new(Shader {
+        stage: mesh.stage,
+        hash: mesh.hash.clone(),
+        cull: mesh.cull,
+        container: mesh.container.clone(),
+        translated: OnceLock::from(Some(cut)),
+        quad: OnceLock::new(),
+        unpromoted,
+        ambient: OnceLock::new(),
+    }))
+}
+
 /// For a program that does not translate, what its replacement binds when
 /// the folder has one with an interface (`shader_replace::without_translation`),
 /// and the console resources its code reads, as [`translate`] gives them.
@@ -581,6 +664,20 @@ fn translate_unpromoted(container: &[u8], quad_masked: bool) -> Result<Translate
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader_unpromoted(container, quad_masked)?;
+    Ok(native_half(host, programs))
+}
+
+/// [`translate`] in the variant that draws meshlets in pieces
+/// (`shader_cache::host_shader_meshlet_cut`).
+fn translate_meshlet_cut(container: &[u8], unpromoted: bool) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = crate::shader_cache::host_shader_meshlet_cut(container, unpromoted)?;
     Ok(native_half(host, programs))
 }
 
@@ -710,6 +807,10 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
+    /// Its variant that draws meshlets in pieces, and where its mesh program has what
+    /// that asks of a draw ([`meshlet_cut`]); none for a pipeline that takes none.
+    /// Looked at at its first mesh draw with `LARP_MESHLET_CUT`.
+    cut: OnceLock<Option<MeshletCutOf>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
     /// Precomputed result of `skipped_shader(&shaders).is_some()` so `is_skipped`
@@ -717,6 +818,10 @@ struct Pipeline {
     skipped: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// [`Pipeline::cut`]: the program's entry of `larp_shader::emit::meshcut`'s table, and
+/// what the variant is made from.
+type MeshletCutOf = (larp_shader::emit::meshcut::MeshletCut, Arc<make::Pending>);
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -751,7 +856,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() || no_draws() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    used(&pipeline(this).host)
+}
+
+/// `p`'s host pipeline, if it is made, for a draw or dispatch: its twins are made from then on
+/// where a route alternates one ([`twin`]).
+fn used(p: &Arc<make::Pending>) -> Option<&host::HostPipeline> {
+    let made = make::ready(p)?;
+    if twin::on() {
+        twin::ask(p, made);
+    }
+    Some(made)
 }
 
 /// `LARP_NO_DRAWS=1` (diagnostic only, off by default; FAVELA 16/12): no title pipeline gets a
@@ -798,7 +913,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    used(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
 /// Whether the quad mask variant of a title pipeline's host pipeline was
@@ -806,6 +921,57 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// only while a worker makes it.
 pub(crate) fn quad_cannot_be_made(this: This) -> bool {
     !this.is_null() && pipeline(this).quad.get().is_some_and(|q| make::cannot_be_made(q))
+}
+
+/// Where the mesh program of a title pipeline has what its variant for meshlets in
+/// pieces asks of a draw (`crate::meshcuts`, `LARP_MESHLET_CUT`), `made` being the
+/// pipeline's own host pipeline. None where it takes no variant: another program than
+/// the table's or a replaced one, a pipeline whose order of triangles shows
+/// (`host::GraphicsState::order_shows`: a draw of several groups has the first piece of
+/// each before the second of any) or that stores, and one past the most variants.
+pub(crate) fn meshlet_cut(this: This, made: &host::HostPipeline) -> Option<larp_shader::emit::meshcut::MeshletCut> {
+    meshlet_cut_of(this, made).map(|cut| cut.0)
+}
+
+/// The host pipeline of that variant if it is made; queued at the first ask, and not
+/// waited for.
+pub(crate) fn meshlet_cut_pipeline<'a>(this: This, made: &host::HostPipeline) -> Option<&'a host::HostPipeline> {
+    let cut = make::if_made(&meshlet_cut_of(this, made)?.1)?;
+    if twin::on() {
+        twin::has_none(cut);
+    }
+    Some(cut)
+}
+
+fn meshlet_cut_of<'a>(this: This, made: &host::HostPipeline) -> Option<&'a MeshletCutOf> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    /// The variants made at the most: each is one more mesh program in the driver's
+    /// shader memory.
+    const MOST: usize = 1024;
+    static VARIANTS: AtomicUsize = AtomicUsize::new(0);
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    p.cut
+        .get_or_init(|| {
+            let mesh = p.shaders.iter().find(|s| s.stage == "mesh")?;
+            let place = larp_shader::emit::meshcut::meshlet_cut(u64::from_str_radix(&mesh.hash, 16).ok()?)?;
+            // (of the other stages: no mesh program of the table writes memory)
+            let stores = |s: &host::Stage| {
+                let t = s.translated();
+                s.shader.stage != "mesh" && (t.stores || t.stores_by_address || t.stores_images)
+            };
+            let takes = !made.rects
+                && !mesh.translated()?.replaced
+                && !made.stages.iter().any(stores)
+                && p.host.graphics.as_deref().is_some_and(|g| !g.order_shows());
+            if !takes || VARIANTS.fetch_add(1, Relaxed) >= MOST {
+                return None;
+            }
+            Some((place, make::shared(make::Pending::meshlet_cut_of(&p.host))))
+        })
+        .as_ref()
 }
 
 /// Host pipelines queued and not made yet.
@@ -1049,6 +1215,7 @@ fn hand_out(
         packet: [0; 8],
         host,
         quad,
+        cut: OnceLock::new(),
         builder,
         skipped: skipped_shader(&shaders).is_some(),
         shaders,
@@ -1254,6 +1421,8 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+/// FAVELA (23/12), measuring only: a second pipeline with another folder's programs (`LARP_SHADER_TWIN`).
+pub(crate) mod twin;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

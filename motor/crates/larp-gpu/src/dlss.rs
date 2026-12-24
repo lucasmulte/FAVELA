@@ -79,6 +79,11 @@ use crate::object::This;
 /// in place of nothing ([`recover`], `LARP_DLSS_RECOVERY`).
 mod recovery;
 
+/// FAVELA (23/12): what Super Resolution's call costs on this card with
+/// nothing around it.
+#[cfg(test)]
+mod price;
+
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LARP_UPSCALER=off` leaves the title's own, unhooked.
@@ -1074,14 +1079,53 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// NGX's own log lines (`LARP_DLSS_LOG=1`).
+/// FAVELA (23/12): `LARP_DLSS_SAY_MODEL`: NGX's log is read for the preset
+/// the driver runs in place of the one asked ([`say_driver_model`]); off by
+/// default. Read once.
+fn say_model() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_DLSS_SAY_MODEL").ok().as_deref()))
+}
+
+/// The preset the driver ran Super Resolution's last feature with in place
+/// of the one asked; [`RECOMMENDED`]: none that is known.
+static DRIVER_PRESET: AtomicU32 = AtomicU32::new(RECOMMENDED);
+
+/// FAVELA (23/12): the letter of the preset the driver runs Super Resolution
+/// with in place of the one asked (NVIDIA App's DLSS override, or a driver
+/// profile). None where it runs the one asked, and where nobody looks
+/// (`LARP_DLSS_SAY_MODEL` off).
+pub fn driver_model() -> Option<String> {
+    Some(DRIVER_PRESET.load(Relaxed)).filter(|&preset| preset != RECOMMENDED).map(preset_name)
+}
+
+/// Says the preset the driver put in place of the one asked, where `line` of
+/// NGX's log reports one: "DLSS: feature made" only knows the one asked.
+fn say_driver_model(line: &str) {
+    let Some(report) = crate::ngxfiles::override_report(line) else { return };
+    let Some(preset) = report.preset() else { return };
+    if report.feature == "SuperSampling" {
+        DRIVER_PRESET.store(preset, Relaxed);
+    }
+    tracing::info!(
+        feature = report.feature,
+        "DLSS: the driver runs preset {} in place of the one asked (NVIDIA App's DLSS override or a driver profile)",
+        preset_name(preset)
+    );
+}
+
+/// NGX's own log lines (`LARP_DLSS_LOG=1`, `LARP_DLSS_SAY_MODEL=1`).
 unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     if message.is_null() {
         return;
     }
     // SAFETY: NGX passes a terminated string, valid for the call.
     let text = unsafe { std::ffi::CStr::from_ptr(message.cast()) };
-    tracing::debug!("NGX: the library says: {}", text.to_string_lossy().trim_end());
+    let text = text.to_string_lossy();
+    tracing::debug!("NGX: the library says: {}", text.trim_end());
+    if say_model() {
+        say_driver_model(text.trim_end());
+    }
 }
 
 /// Which layout the core's parameter maps have: an integer and a float set
@@ -1163,7 +1207,7 @@ pub fn prepare() -> Result<String, String> {
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect(),
     );
-    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1") || say_model();
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -2244,6 +2288,9 @@ fn make_feature(
     } else {
         "right before the DLSS feature is made"
     });
+    if packed.is_none() {
+        DRIVER_PRESET.store(RECOMMENDED, Relaxed);
+    }
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
     memory(if packed.is_some() {

@@ -13,6 +13,14 @@
 //! ("In-Game GPU Profiling for DirectX 12 Using SetBackgroundProcessingMode"), which is most of
 //! this title. `keep` is the call that page gives to have the driver go on whatever it sees.
 //! What the driver makes gives the same picture: it is its own compiler, run a second time.
+//!
+//! Switching the background work off is not all there is to switch off. The runtime's words for
+//! that mode are that the background work stops and takes no processor time; for the fourth mode,
+//! that every dynamic optimization is off, the watching of the title's own work included ("disable
+//! profiling by system"). `still` asks for that one: what the driver does for its watching inside
+//! the calls the title records with goes too, if it does anything there. Both modes need Windows'
+//! developer mode; without it Windows refuses the call, the log says so, and the way of before is
+//! asked for as always.
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +34,9 @@ use windows::core::{BOOL, Interface};
 enum Work {
     /// Nothing said, or `0`: none (needs Windows' developer mode).
     Off,
+    /// `still`: none, and no watching of the title's work either (needs Windows' developer mode;
+    /// refused, it is as `0`).
+    Still,
     /// `1`: as the driver sees fit, which is what a program gets that says nothing.
     Left,
     /// `keep`: the driver measures and makes programs again for as long as the game runs, even
@@ -54,6 +65,7 @@ fn parse(text: Option<&str>) -> Work {
     let (word, seconds) = text.split_once(':').map_or((text, None), |(w, s)| (w.trim(), s.trim().parse().ok()));
     match word.to_ascii_lowercase().as_str() {
         "1" => Work::Left,
+        "still" => Work::Still,
         "keep" => Work::Keep,
         "train" => Work::Train(Duration::from_secs(seconds.unwrap_or(TRAIN).clamp(30, 3600))),
         "swing" => Work::Swing(Duration::from_secs(seconds.unwrap_or(SWING).clamp(20, 3600))),
@@ -61,6 +73,8 @@ fn parse(text: Option<&str>) -> Work {
     }
 }
 
+const NONE: D3D12_BACKGROUND_PROCESSING_MODE = D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK;
+const UNWATCHED: D3D12_BACKGROUND_PROCESSING_MODE = D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM;
 const ALLOWED: D3D12_BACKGROUND_PROCESSING_MODE = D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED;
 const MEASURE: D3D12_BACKGROUND_PROCESSING_MODE = D3D12_BACKGROUND_PROCESSING_MODE_ALLOW_INTRUSIVE_MEASUREMENTS;
 const KEEP: D3D12_MEASUREMENTS_ACTION = D3D12_MEASUREMENTS_ACTION_KEEP_ALL;
@@ -73,13 +87,12 @@ pub(crate) fn start(device: &ID3D12Device) {
         return;
     };
     match work {
-        Work::Off => match set(&device, D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, KEEP, None) {
-            Ok(_) => tracing::info!("host device: the driver's background shader work is switched off"),
-            Err(error) => tracing::warn!(
-                %error,
-                "host device: the driver's background shader work could not be switched off (Windows' developer mode is needed)"
-            ),
-        },
+        Work::Off => {
+            quiet(false, |mode| set(&device, mode, KEEP, None).map(|_| ()));
+        }
+        Work::Still => {
+            quiet(true, |mode| set(&device, mode, KEEP, None).map(|_| ()));
+        }
         Work::Left => {
             tracing::info!("host device: the driver's background shader work is left on (LARP_D3D12_BACKGROUND=1)");
             watch(device, ALLOWED, None);
@@ -104,6 +117,45 @@ pub(crate) fn start(device: &ID3D12Device) {
             if let Err(error) = std::thread::Builder::new().name("larp-driver-work".into()).spawn(move || swing(&device, turn)) {
                 tracing::warn!(%error, "host device: no thread for the turns of the driver's background shader work");
             }
+        }
+    }
+}
+
+/// `0` and `still`: asks for no background work, with `unwatched` first for the mode that leaves out
+/// the driver's watching of the title's work too. Where Windows refuses that one (no developer mode)
+/// the log has its answer, and what is asked for from there on is what `0` asks for, refused by the
+/// same rule: the driver then does as it sees fit. The mode it took, if it took one.
+fn quiet(
+    unwatched: bool,
+    ask: impl Fn(D3D12_BACKGROUND_PROCESSING_MODE) -> windows::core::Result<()>,
+) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
+    if unwatched {
+        match ask(UNWATCHED) {
+            Ok(()) => {
+                tracing::info!(
+                    "host device: Windows took the mode with no background shader work and no watching of the title's work by \
+                     the driver (LARP_D3D12_BACKGROUND=still, D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM)"
+                );
+                return Some(UNWATCHED);
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                "host device: Windows refused the mode with no watching of the title's work by the driver \
+                 (LARP_D3D12_BACKGROUND=still; Windows' developer mode is needed); asked as without it"
+            ),
+        }
+    }
+    match ask(NONE) {
+        Ok(()) => {
+            tracing::info!("host device: the driver's background shader work is switched off");
+            Some(NONE)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "host device: the driver's background shader work could not be switched off (Windows' developer mode is needed)"
+            );
+            None
         }
     }
 }
@@ -242,6 +294,8 @@ mod tests {
         assert_eq!(parse(Some("0")), Work::Off);
         assert_eq!(parse(Some("yes")), Work::Off, "only what the page of the switches says");
         assert_eq!(parse(Some(" 1 ")), Work::Left);
+        assert_eq!(parse(Some("still")), Work::Still);
+        assert_eq!(parse(Some(" Still ")), Work::Still);
         assert_eq!(parse(Some("Keep")), Work::Keep);
         assert_eq!(parse(Some("train")), Work::Train(Duration::from_secs(TRAIN)));
         assert_eq!(parse(Some("Train:180")), Work::Train(Duration::from_secs(180)));
@@ -249,5 +303,31 @@ mod tests {
         assert_eq!(parse(Some("train:x")), Work::Train(Duration::from_secs(TRAIN)));
         assert_eq!(parse(Some("swing")), Work::Swing(Duration::from_secs(SWING)));
         assert_eq!(parse(Some("swing: 105")), Work::Swing(Duration::from_secs(105)));
+    }
+
+    /// What `0` and `still` ask Windows for, by what it takes: `0` asks for one mode, as it always
+    /// did; `still` for its own, and only where that is refused for the mode of `0`.
+    #[test]
+    fn still_asks_for_the_way_of_before_where_it_is_refused() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        assert_eq!((ALLOWED.0, MEASURE.0, NONE.0, UNWATCHED.0), (0, 1, 2, 3), "the runtime's four modes");
+        // (With the developer mode; an older runtime that knows no fourth mode; without the developer mode.)
+        let windows: [&[D3D12_BACKGROUND_PROCESSING_MODE]; 3] = [&[NONE, UNWATCHED], &[NONE], &[]];
+        for takes in windows {
+            for unwatched in [false, true] {
+                let asked = std::cell::RefCell::new(Vec::new());
+                let took = quiet(unwatched, |mode| {
+                    asked.borrow_mut().push(mode);
+                    if takes.contains(&mode) { Ok(()) } else { Err(E_INVALIDARG.into()) }
+                });
+                let want: &[D3D12_BACKGROUND_PROCESSING_MODE] = match (unwatched, takes.contains(&UNWATCHED)) {
+                    (false, _) => &[NONE],
+                    (true, true) => &[UNWATCHED],
+                    (true, false) => &[UNWATCHED, NONE],
+                };
+                assert_eq!(asked.into_inner(), want);
+                assert_eq!(took, want.last().copied().filter(|mode| takes.contains(mode)));
+            }
+        }
     }
 }

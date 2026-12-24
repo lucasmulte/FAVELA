@@ -130,12 +130,26 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+/// The mesh programs whose meshlets can be drawn in pieces (`LARP_MESHLET_CUT`, FAVELA s28-malha32, 23/12).
+pub mod meshcut;
+/// The title's meshlet buffers cut into pieces, for those.
+pub mod meshlets;
 /// Programs lowered under the opt-in passes, validated by `dxil.dll` (CPU only).
 #[cfg(all(test, windows))]
 mod opt_validate;
 /// What the zero guard of `v_mul_legacy_f32` costs on the card, form by form (FAVELA s27-shader, 22/12).
 #[cfg(all(test, windows))]
 mod guarda_bench;
+/// FAVELA s28-pixel (23/12): `LARP_MASK_BY_PATH`, `LARP_PS_KILL` and `LARP_PS_HALVES`, and the
+/// listing of saved programs with and without them.
+#[cfg(test)]
+mod pixel_mask_tests;
+/// What a raw read of a row costs on the card by what it says it begins on (FAVELA s28-dicas, 22/12).
+#[cfg(all(test, windows))]
+mod align_bench;
+/// What reading the title's heap by whole rows gives on the card (FAVELA s28-linha, 23/12).
+#[cfg(all(test, windows))]
+mod rows_bench;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -155,8 +169,10 @@ pub use lower::{
     mesh_counts_fold, mesh_counts_lean, MESH_COUNTS_FOLDED, MESH_COUNTS_FOLD_BACK,
     set_host_max_wave, set_host_native_fp16,
     list_word_root, promote_room_exact, promote_table_cbv, promote_table_srv, promoted_srv_fill, set_host_rdna2, user_zero, wave32_relax, with_list_word_limit,
+    lane_constants_raw, promote_by_chain,
+    READ_CHECK_DWORDS, READ_CHECK_ENTRIES, ReadChecked, read_check, read_check_read, read_check_sites,
     with_promotion_limit,
-    lote, lote_counts, lote_switches, with_lote_switches, LOTE_COUNTS,
+    lists_in_draws_only, lote, lote_counts, lote_switches, with_lote_switches, LOTE_COUNTS,
 };
 //~ ray tracing
 pub use lower::rq_branch;
@@ -165,8 +181,8 @@ pub use lower::{mesh_fold_held, set_host_min_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_CBV_BASE, PROMOTED_SRV, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    LIST_BLOCK_MOST, SLOT_LIST_BLOCK, SLOT_STRIDES_COUNT, SLOT_TABLES, SHIFT_IN_WORD, SHIFT_IN_WORD_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_LIST_WORD, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    LIST_BLOCK_MOST, SLOT_LIST_BLOCK, SLOT_MESHLET_CUT, SLOT_STRIDES_COUNT, SLOT_TABLES, SHIFT_IN_WORD, SHIFT_IN_WORD_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_LIST_WORD, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, row_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -293,7 +309,9 @@ pub fn join_edges() -> bool {
 ///   and 256, `511` every pass of before). FAVELA: 512 the host's table reads
 ///   and the arithmetic of their places that sibling branches repeat, moved up
 ///   to the block above them, discards or not (`bitcode::opt::SIBLINGS`, off
-///   unless asked: `639` the default and 512, `1023` every pass).
+///   unless asked: `639` the default and 512, `1023` every pass over the module).
+///   FAVELA (22/12, off unless asked): 16384 a float class test of a constant mask
+///   as one comparison (`bitcode::opt::CLASS`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -334,13 +352,32 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 /// `LARP_SHADER_OPT`'s value; the default passes when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    shader_opt_asked(value).map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+}
+
+/// The number `LARP_SHADER_OPT` gives, whatever its bits.
+fn shader_opt_asked(value: Option<&str>) -> Option<u32> {
+    let v = value?.trim();
+    match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    }
+}
+
+/// The bits of `LARP_SHADER_OPT`'s value that are none of its passes, which [`shader_opt`] leaves
+/// out.
+fn shader_opt_left_out(value: Option<&str>) -> u32 {
+    shader_opt_asked(value).map_or(0, |n| n & !bitcode::opt::ALL)
+}
+
+/// What the environment asks of the translator by a name it takes no more (FAVELA, 23/12,
+/// s28-guardas), for the log to say: the bits of `LARP_SHADER_OPT` that are none of its passes, and
+/// whether `LARP_LEGACY_AFTER` is asked for ([`ZeroRule`] has what it did). Nothing here changes a
+/// translation.
+pub fn asked_in_vain() -> (u32, bool) {
+    let var = |name: &str| std::env::var(name).ok();
+    let after = var("LARP_LEGACY_AFTER").is_some_and(|v| !matches!(v.trim(), "" | "0"));
+    (shader_opt_left_out(var("LARP_SHADER_OPT").as_deref()), after)
 }
 
 /// What the opt-in passes did since the process started, in the translations
@@ -811,6 +848,14 @@ pub fn gi_ultra_tiles_refused() -> Option<String> {
     by_hash::gi_ultra_tiles_refused()
 }
 
+pub use by_hash::Prefilter;
+
+/// What `LARP_GI_ULTRA_PREFILTER` makes of the program that filters a light probe's radiance
+/// (`by_hash/gi_ultra_prefilter.rs`).
+pub fn gi_ultra_prefilter() -> Prefilter {
+    by_hash::gi_ultra_prefilter()
+}
+
 /// Whether `LARP_LIGHT_ATLAS_GROUPS` is on: the particle light atlas' dispatches in rows of at
 /// most 32,768 groups (`by_hash/light_atlas_groups.rs`).
 pub fn light_atlas_groups() -> bool {
@@ -852,10 +897,18 @@ pub fn native_fp16() -> bool {
 /// (TemporalResolve2). What `LARP_NATIVE_FP16_PROGRAMS=padrao` names.
 pub const NATIVE_FP16_VETTED: &[u64] = &[0x4a39_9c41_7a23_9bc8, 0x7188_3e40_620a_567a];
 
+/// FAVELA fa-gi (16/12): the GI programs whose 16-bit work is all exact in the safe form
+/// (`LARP_NATIVE_FP16_SAFE`; only `v_cvt_f16_f32` of clamped values and `v_fma_mix_f32`, under
+/// MODE's round to nearest even): 17e73620 (ScreenProbes PrefilterRadianceMips, 139 narrowings
+/// by bits) and 0a5d4f90 (IntegrateIrradianceSH, 390). What `LARP_NATIVE_FP16_PROGRAMS=gi`
+/// names (`muse/relatorios/fa-gi-2026-12-16.md`).
+pub const NATIVE_FP16_GI: &[u64] = &[0x17e7_3620_4a05_a105, 0x0a5d_4f90_47b3_dce4];
+
 /// `LARP_NATIVE_FP16_PROGRAMS`'s value: program hashes (the 16 hex digits a program is known by,
 /// `by_hash::hash`), separated by commas, spaces or semicolons; `padrao` (or `default`) stands for
-/// [`NATIVE_FP16_VETTED`]. Unreadable entries are left out. Empty, `0`, `off`, `nenhum` or `none`:
-/// none. FAVELA (16/12, build de teste do dono): unset is `padrao` ([`native_fp16_programs`]).
+/// [`NATIVE_FP16_VETTED`], `gi` for [`NATIVE_FP16_GI`]. Unreadable entries are left out. Empty, `0`,
+/// `off`, `nenhum` or `none`: none. FAVELA (16/12, build de teste do dono): unset is `padrao`
+/// ([`native_fp16_programs`]).
 fn parse_native_fp16_programs(value: Option<&str>) -> Vec<u64> {
     let mut out = Vec::new();
     for item in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|s| !s.is_empty()) {
@@ -864,6 +917,8 @@ fn parse_native_fp16_programs(value: Option<&str>) -> Vec<u64> {
         }
         if item.eq_ignore_ascii_case("padrao") || item.eq_ignore_ascii_case("default") {
             out.extend_from_slice(NATIVE_FP16_VETTED);
+        } else if item.eq_ignore_ascii_case("gi") {
+            out.extend_from_slice(NATIVE_FP16_GI);
         } else if let Ok(h) = u64::from_str_radix(item.trim_start_matches("0x").trim_start_matches('#'), 16) {
             out.push(h);
         }
@@ -945,6 +1000,42 @@ pub fn with_native_fp16_safe<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// FAVELA (22/12, pilha): with the safe form on, whether the programs `LARP_NATIVE_FP16_PROGRAMS`
+/// lists keep the full form they are translated in without it (`LARP_NATIVE_FP16_LISTED_FULL=1`,
+/// off by default; nothing without `LARP_NATIVE_FP16_SAFE=1`). The listed programs were measured
+/// and checked in the full form; `LARP_NATIVE_FP16=1` with the safe form, meant for all the others,
+/// took them out of it: more instructions than today's, and not today's results.
+pub fn native_fp16_listed_full() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_FP16_LISTED_FULL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_native_fp16_listed_full(std::env::var("LARP_NATIVE_FP16_LISTED_FULL").ok().as_deref()))
+}
+
+/// `LARP_NATIVE_FP16_LISTED_FULL`'s value, read as `LARP_NATIVE_FP16_SAFE`'s is. Pure, for testing.
+fn parse_native_fp16_listed_full(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`native_fp16_listed_full`] for the tests of this thread.
+    pub(crate) static TEST_NATIVE_FP16_LISTED_FULL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the program `hash` takes the safe form of the native 16-bit codegen: every program
+/// with [`native_fp16_safe`], but those listed with [`native_fp16_listed_full`].
+pub fn native_fp16_safe_for(hash: u64) -> bool {
+    native_fp16_safe_in(hash, native_fp16_safe(), native_fp16_listed_full(), native_fp16_programs())
+}
+
+/// [`native_fp16_safe_for`] with its inputs given. 0 (no program entered) is never in the list.
+fn native_fp16_safe_in(hash: u64, safe: bool, listed_full: bool, list: &[u64]) -> bool {
+    safe && !(listed_full && hash != 0 && list.binary_search(&hash).is_ok())
+}
+
 #[cfg(test)]
 mod native_fp16_programs_tests {
     use super::*;
@@ -964,6 +1055,12 @@ mod native_fp16_programs_tests {
             "prefixes and repeats; an unreadable entry is left out"
         );
         assert_eq!(parse_native_fp16_programs(Some("2af15279e972b948")), vec![0x2af1_5279_e972_b948]);
+        let mut gi = NATIVE_FP16_GI.to_vec();
+        gi.sort_unstable();
+        assert_eq!(parse_native_fp16_programs(Some("GI")), gi);
+        let mut both = [NATIVE_FP16_VETTED, NATIVE_FP16_GI].concat();
+        both.sort_unstable();
+        assert_eq!(parse_native_fp16_programs(Some("padrao,gi")), both);
     }
 
     #[test]
@@ -985,6 +1082,44 @@ mod native_fp16_programs_tests {
         static LIST: &[u64] = &[1, 2];
         TEST_NATIVE_FP16_PROGRAMS.set(Some(LIST));
         assert_eq!(native_fp16_programs(), LIST);
+        TEST_NATIVE_FP16_PROGRAMS.set(None);
+    }
+
+    #[test]
+    fn only_listed_programs_leave_the_safe_form_and_only_when_asked() {
+        let list = parse_native_fp16_programs(Some("padrao"));
+        let (pixel, compute, other) = (0x4a39_9c41_7a23_9bc8, 0x7188_3e40_620a_567a, 0x2af1_5279_e972_b948);
+        for hash in [pixel, compute, other, 0] {
+            assert!(native_fp16_safe_in(hash, true, false, &list), "off: the safe form is every program's, as before");
+            assert!(!native_fp16_safe_in(hash, false, false, &list) && !native_fp16_safe_in(hash, false, true, &list), "nothing without the safe form");
+        }
+        assert!(!native_fp16_safe_in(pixel, true, true, &list) && !native_fp16_safe_in(compute, true, true, &list));
+        assert!(native_fp16_safe_in(other, true, true, &list), "a program outside the list stays safe");
+        assert!(native_fp16_safe_in(0, true, true, &[0]), "no program entered");
+        assert!(native_fp16_safe_in(pixel, true, true, &[]), "an empty list keeps none");
+    }
+
+    #[test]
+    fn the_listed_full_switch_is_read_and_keyed() {
+        for on in ["1", " 1 ", "on", "TRUE"] {
+            assert!(parse_native_fp16_listed_full(Some(on)), "{on:?}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+            assert!(!parse_native_fp16_listed_full(off), "{off:?}");
+        }
+        assert!(crate::SWITCHES.contains(&"LARP_NATIVE_FP16_LISTED_FULL"), "the shader cache keys on it");
+    }
+
+    #[test]
+    fn the_program_entered_is_looked_up_in_the_list_read() {
+        static LIST: &[u64] = &[7];
+        TEST_NATIVE_FP16_PROGRAMS.set(Some(LIST));
+        TEST_NATIVE_FP16_LISTED_FULL.set(Some(true));
+        assert!(with_native_fp16_safe(true, || !native_fp16_safe_for(7) && native_fp16_safe_for(8)));
+        assert!(with_native_fp16_safe(false, || !native_fp16_safe_for(7) && !native_fp16_safe_for(8)));
+        TEST_NATIVE_FP16_LISTED_FULL.set(Some(false));
+        assert!(with_native_fp16_safe(true, || native_fp16_safe_for(7) && native_fp16_safe_for(8)));
+        TEST_NATIVE_FP16_LISTED_FULL.set(None);
         TEST_NATIVE_FP16_PROGRAMS.set(None);
     }
 }
@@ -1235,6 +1370,178 @@ pub fn mesh_fold_jam_for(hash: u64) -> bool {
     *all || (hash != 0 && list.binary_search(&hash).is_ok())
 }
 
+/// `LARP_FIRST_LANE_ONCE` (FAVELA, 23/12/2026, s28-formas; off unless `1`): the loops that serve
+/// the lanes by the first one's value run once, each lane with its own
+/// ([`bitcode::Module::first_lane_loops_once`], the proof `LARP_MESH_FOLD_JAM` uses, here asked of
+/// every program and with nothing else changed).
+///
+/// The console reads a descriptor from scalar registers, so where a branch of the lanes chose it,
+/// its compiler loops: the first lane's dwords, a compare, the access for the lanes that hold the
+/// same, and round again for the rest. Here the handle is the same for all of them however it was
+/// chosen (a sampler of the host, say) and the access needs none of it, but the loop stayed: four
+/// first-lane reads, the compares and the count of the turns for every sample; and, because each
+/// sample is awaited inside its own loop, up to sixteen samples in a row that could wait together
+/// waited one after the other. The vegetation's meshes and the sun shadow's have 5 to 16 of these
+/// loops, four times over in the fold.
+///
+/// Exact: a lane's results are those of the turn that serves it, where the first lane's value is
+/// its own. Part of [`crate::SWITCHES`].
+pub fn first_lane_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FIRST_LANE_ONCE_FOR_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_first_lane_once(std::env::var("LARP_FIRST_LANE_ONCE").ok().as_deref()))
+}
+
+/// `LARP_FIRST_LANE_ONCE`'s value: on for `1` alone. Pure, for testing.
+fn parse_first_lane_once(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// See [`with_first_lane_once`].
+    static FIRST_LANE_ONCE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`first_lane_once`] giving `on` on this thread, whatever the environment.
+#[cfg(test)]
+pub(crate) fn with_first_lane_once<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&FIRST_LANE_ONCE_FOR_TEST, Some(on), f)
+}
+
+static FIRST_LANES_ONCE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts the `loops` of a program that now run once ([`first_lanes_once`]).
+fn note_first_lane_once(loops: u32) {
+    for (sum, n) in FIRST_LANES_ONCE.iter().zip([u32::from(loops > 0), loops]) {
+        sum.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What [`first_lane_once`] did in the translations made since the process started: the programs
+/// it changed, and their loops that now run once.
+pub fn first_lanes_once() -> [u64; 2] {
+    std::array::from_fn(|k| FIRST_LANES_ONCE[k].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod first_lane_once_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_off_unless_one() {
+        for off in [None, Some(""), Some("0"), Some("2"), Some("on")] {
+            assert!(!parse_first_lane_once(off), "{off:?}");
+        }
+        assert!(parse_first_lane_once(Some("1")) && parse_first_lane_once(Some(" 1 ")));
+        assert!(crate::SWITCHES.contains(&"LARP_FIRST_LANE_ONCE"), "the shader cache keys it");
+        with_first_lane_once(true, || assert!(first_lane_once()));
+        with_first_lane_once(false, || assert!(!first_lane_once()));
+    }
+}
+
+/// The conversions `LARP_SHORT_RECIPES` writes short, as bits of [`short_recipes`].
+pub mod recipe {
+    /// `norm`: a normalized buffer code of up to 16 bits to the float nearest its quotient.
+    pub const NORM: u32 = 1;
+    /// `rcp`: the reciprocal rounded to nearest, where a rounding to a whole number reads it.
+    pub const RCP: u32 = 2;
+    /// `rtz`: an f32 narrowed to an f16 toward zero.
+    pub const RTZ: u32 = 4;
+    /// `rne`: an f32 narrowed to an f16 to nearest even.
+    pub const RNE: u32 = 8;
+    pub const ALL: u32 = NORM | RCP | RTZ | RNE;
+}
+
+/// `LARP_SHORT_RECIPES` (FAVELA, 23/12/2026, s28-formas; off unless set): four conversions the
+/// console does in one instruction, which the translation writes in 17 to 31 operations so that
+/// any host gives its bits, in 1 to 17 meant to give the same bits on a NVIDIA card. They lean on
+/// what DXIL leaves to the host: that a multiply-add rounds once (NVIDIA's does; WARP's does
+/// not), how far its reciprocal may be off, and that its narrowing goes to nearest even. Words
+/// separated by commas: `norm`, `rcp`, `rtz`, `rne` ([`recipe`]), or `1` (`todos`, `all`) for the
+/// four. Part of [`crate::SWITCHES`].
+pub fn short_recipes() -> u32 {
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| parse_short_recipes(std::env::var("LARP_SHORT_RECIPES").ok().as_deref()))
+}
+
+/// `LARP_SHORT_RECIPES`'s value; words not understood ask for nothing. Pure, for testing.
+fn parse_short_recipes(value: Option<&str>) -> u32 {
+    let of = |word: &str| match word.trim().to_ascii_lowercase().as_str() {
+        "1" | "todos" | "all" => recipe::ALL,
+        "norm" => recipe::NORM,
+        "rcp" => recipe::RCP,
+        "rtz" => recipe::RTZ,
+        "rne" => recipe::RNE,
+        _ => 0,
+    };
+    value.unwrap_or("").split(',').fold(0, |mask, word| mask | of(word))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// See [`with_short_recipes`].
+    static SHORT_RECIPES_FOR_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`short_recipe`] answering by `mask` on this thread, whatever the host and the
+/// environment.
+#[cfg(test)]
+pub(crate) fn with_short_recipes<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&SHORT_RECIPES_FOR_TEST, Some(mask), f)
+}
+
+/// How many of each conversion were written short in the translations made since the process
+/// started, by the bits of [`recipe`].
+static SHORT_RECIPES_WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The conversions `LARP_SHORT_RECIPES` wrote short in the translations made since the process
+/// started: normalized codes, reciprocals, halves toward zero and halves to nearest.
+pub fn short_recipes_written() -> [u64; 4] {
+    std::array::from_fn(|k| SHORT_RECIPES_WRITTEN[k].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether the conversion `which` ([`recipe`]) is written short here: asked for, on a host of
+/// 32-lane waves that is neither AMD (which narrows in one instruction as it is) nor Intel. Asked
+/// once for each conversion written, and counted.
+fn short_recipe(which: u32) -> bool {
+    #[cfg(test)]
+    let asked = SHORT_RECIPES_FOR_TEST.get();
+    #[cfg(not(test))]
+    let asked: Option<u32> = None;
+    let here = || lower::host_runs_wave32() && !host_amd() && !host_intel();
+    let short = asked.unwrap_or_else(|| if here() { short_recipes() } else { 0 }) & which != 0;
+    if short {
+        SHORT_RECIPES_WRITTEN[which.trailing_zeros() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    short
+}
+
+#[cfg(test)]
+mod short_recipes_tests {
+    use super::*;
+
+    #[test]
+    fn off_by_default_and_by_name() {
+        for none in [None, Some(""), Some("0"), Some("off"), Some("2"), Some("norma")] {
+            assert_eq!(parse_short_recipes(none), 0, "{none:?}");
+        }
+        for all in ["1", "todos", " ALL ", "norm,rcp,rtz,rne"] {
+            assert_eq!(parse_short_recipes(Some(all)), recipe::ALL, "{all:?}");
+        }
+        assert_eq!(parse_short_recipes(Some("norm, rtz")), recipe::NORM | recipe::RTZ);
+        assert_eq!(parse_short_recipes(Some("rne,x")), recipe::RNE);
+        assert!(crate::SWITCHES.contains(&"LARP_SHORT_RECIPES"), "the shader cache keys it");
+        let before = short_recipes_written()[1];
+        with_short_recipes(recipe::RCP, || assert!(short_recipe(recipe::RCP) && !short_recipe(recipe::NORM)));
+        assert!(short_recipes_written()[1] > before, "counted");
+        with_short_recipes(0, || assert!(!short_recipe(recipe::RCP)));
+    }
+}
+
 /// What [`mesh_fold_jam`] did in the translations made since the process started.
 #[derive(Debug, Clone, Default)]
 pub struct MeshFoldJams {
@@ -1299,6 +1606,403 @@ mod mesh_fold_jam_tests {
     }
 }
 
+/// FAVELA (22/12 and 23/12: s28-zero, s28-idiomas, s28-solto, s28-guardas): the programs whose
+/// products under the console's zero rule are written plainly and asked about together
+/// ([`bitcode::zero_rule`]; `LARP_ZERO_RULE_ONCE`, off by default). The words of its value, between
+/// commas or spaces: `1` or `todos` (every program), a hash of 16 hex digits (that one), `-` and a
+/// hash (not that one), and [`bitcode::zero_rule::Limits`]: `v` (values kept alive), `p` (products
+/// to a question; `p0`: no questions), `r` (reads ahead of one) and `m` (what a stretch saves for
+/// each hundred its question costs) with a number; `depois` or `after` (the zero asked of the
+/// product where a rule stays), `cauto` or `wary` (the products with a factor that an ordinary 0
+/// makes infinite keep their rule), and `mad` (every plain product a multiply-add).
+///
+/// `p0 depois` is what `LARP_LEGACY_AFTER` did (FAVELA, s28-solto) and the proofs besides, which it
+/// had not: no question and no copy, a plain product where one is proven the same, and where a rule
+/// stays, the product `m`, one comparison (`m` ordered and not equal to 0) and a `select` of `m` or
+/// +0.0. Against the console's rule, for every pair of factors, that last form gives
+/// (`the_zero_asked_of_the_product_differs_by_a_nan_carried_on_and_an_underflowed_zero`):
+/// - a zero factor: +0, whether the plain product is a zero of either sign or no number;
+/// - no zero factor and a product that is a number other than 0: the product;
+/// - no zero factor and a product that underflows to a zero: +0, where the console gives the
+///   product's own zero (-0 from factors of unlike signs);
+/// - no zero factor and one of them no number: +0, where the console gives no number.
+///
+/// So with `depois` a NaN the console would carry on becomes +0: for where a difference that
+/// cannot be seen is allowed (the owner's rule of 22/12). Not written for an AMD host, whose
+/// driver runs `fcmp one` as unordered (`bitcode::pred::ONE`): the rule stays as it was there.
+/// Without `depois` the values are the console's to the bit, but for the sign of a zero nothing
+/// asks for, and of a zero left by a product too small for the card's floats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZeroRule {
+    all: bool,
+    only: Vec<u64>,
+    not: Vec<u64>,
+    limits: bitcode::zero_rule::Limits,
+}
+
+impl ZeroRule {
+    fn parse(value: Option<&str>) -> Self {
+        let hash = |w: &str| u64::from_str_radix(w.trim_start_matches("0x").trim_start_matches('#'), 16).ok();
+        let mut rule = Self::default();
+        for word in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|w| !w.is_empty()) {
+            let limit = |letter: char| word.strip_prefix(letter).and_then(|n| n.parse::<usize>().ok());
+            let is = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+            if is(&["1", "todos", "all"]) {
+                rule.all = true;
+            } else if word == "0" {
+                rule.all = false;
+            } else if is(&["depois", "after"]) {
+                rule.limits.after = true;
+            } else if is(&["cauto", "wary"]) {
+                rule.limits.wary = true;
+            } else if is(&["mad"]) {
+                rule.limits.fused = true;
+            } else if let Some(n) = limit('v') {
+                rule.limits.live = n;
+            } else if let Some(n) = limit('p') {
+                rule.limits.products = n;
+            } else if let Some(n) = limit('r') {
+                rule.limits.reads = n;
+            } else if let Some(n) = limit('m') {
+                rule.limits.margin = n;
+            } else if let Some(h) = word.strip_prefix('-').and_then(hash) {
+                rule.not.push(h);
+            } else if let Some(h) = hash(word) {
+                rule.only.push(h);
+            }
+        }
+        rule
+    }
+
+    /// Whether any program is asked for.
+    pub fn asked(&self) -> bool {
+        self.all || !self.only.is_empty()
+    }
+
+    /// The limits for program `hash`, if it is one of those asked for. 0 (no program entered)
+    /// only with every one asked for.
+    fn of(&self, hash: u64) -> Option<bitcode::zero_rule::Limits> {
+        let on = (self.all || (hash != 0 && self.only.contains(&hash))) && !self.not.contains(&hash);
+        on.then_some(self.limits)
+    }
+}
+
+/// See [`ZeroRule`].
+pub fn zero_rule_once() -> &'static ZeroRule {
+    #[cfg(test)]
+    if let Some(rule) = TEST_ZERO_RULE_ONCE.with(std::cell::Cell::get) {
+        return rule;
+    }
+    static RULE: std::sync::OnceLock<ZeroRule> = std::sync::OnceLock::new();
+    RULE.get_or_init(|| ZeroRule::parse(std::env::var("LARP_ZERO_RULE_ONCE").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`zero_rule_once`] for the tests of this thread.
+    pub(crate) static TEST_ZERO_RULE_ONCE: std::cell::Cell<Option<&'static ZeroRule>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`zero_rule_once`] as `words` say on this thread, whatever the environment.
+#[cfg(test)]
+pub(crate) fn with_zero_rule_once<R>(words: &str, f: impl FnOnce() -> R) -> R {
+    let rule: &'static ZeroRule = Box::leak(Box::new(ZeroRule::parse(Some(words))));
+    crate::with_translation_setting(&TEST_ZERO_RULE_ONCE, Some(rule), f)
+}
+
+pub(crate) fn zero_rule_once_for(hash: u64) -> Option<bitcode::zero_rule::Limits> {
+    zero_rule_once().of(hash).map(|limits| limits.on(host_amd()))
+}
+
+/// What [`zero_rule_once`] did in the translations made since the process started.
+#[derive(Debug, Clone, Default)]
+pub struct ZeroRules {
+    /// The programs it changed.
+    pub programs: u64,
+    /// Products with nothing to ask, products asked about together, and those of both whose zero
+    /// is made +0.
+    pub plain: u64,
+    pub asked: u64,
+    pub signed: u64,
+    /// The questions, the values they ask, and the instructions of the copies behind them.
+    pub questions: u64,
+    pub values: u64,
+    pub again: u64,
+    /// The memory reads brought ahead of a question.
+    pub ahead: u64,
+    /// Products that keep a rule of their own, and those of them with the zero asked of the
+    /// product.
+    pub left: u64,
+    pub after: u64,
+    /// The programs that could not be written so, by why.
+    pub refused: std::collections::BTreeMap<&'static str, u64>,
+}
+
+static ZERO_RULES: std::sync::Mutex<Option<ZeroRules>> = std::sync::Mutex::new(None);
+
+/// See [`ZeroRules`].
+pub fn zero_rules() -> ZeroRules {
+    ZERO_RULES.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn note_zero_rule_once(done: &Result<bitcode::zero_rule::Once, &'static str>) {
+    let mut all = ZERO_RULES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    match done {
+        Ok(done) => {
+            all.programs += u64::from(done.changed());
+            for (sum, n) in [
+                (&mut all.plain, done.plain),
+                (&mut all.asked, done.asked),
+                (&mut all.signed, done.signed),
+                (&mut all.questions, done.stretches),
+                (&mut all.values, done.values),
+                (&mut all.again, done.again),
+                (&mut all.ahead, done.ahead),
+                (&mut all.left, done.left),
+                (&mut all.after, done.after),
+            ] {
+                *sum += u64::from(n);
+            }
+        }
+        Err(why) => *all.refused.entry(why).or_default() += 1,
+    }
+}
+
+#[cfg(test)]
+mod zero_rule_once_tests {
+    use super::*;
+
+    #[test]
+    fn off_by_default_every_program_by_hash_all_but_one_and_the_limits() {
+        const TILE: u64 = 0x915e_d81e_a580_a276;
+        let of = |value: &str, hash: u64| ZeroRule::parse(Some(value)).of(hash);
+        let usual = bitcode::zero_rule::Limits::default();
+        assert_eq!(ZeroRule::parse(None), ZeroRule::default());
+        assert!(!ZeroRule::default().asked() && ZeroRule::default().of(TILE).is_none());
+        assert_eq!((of("0", TILE), of("", TILE), of("nada", TILE)), (None, None, None));
+        assert_eq!((of("1", TILE), of(" todos ", 0), of("ALL", 7)), (Some(usual), Some(usual), Some(usual)));
+        assert_eq!((of("915ed81ea580a276", TILE), of("#915ed81ea580a276 5", 5)), (Some(usual), Some(usual)));
+        assert_eq!((of("915ed81ea580a276", 1), of("915ed81ea580a276", 0)), (None, None));
+        assert_eq!((of("todos,-915ed81ea580a276", TILE), of("todos,-915ed81ea580a276", 1)), (None, Some(usual)));
+        assert!(!ZeroRule::parse(Some("-915ed81ea580a276")).asked(), "nothing asked for, nothing left out");
+        let limits = of("todos v12 p0 r3 m100", TILE).unwrap();
+        assert_eq!((limits.live, limits.products, limits.reads, limits.margin), (12, 0, 3, 100));
+        assert!(!usual.after && !usual.wary && !usual.fused && limits == of("m100 p0 v12 1 r3", 7).unwrap());
+        assert!(of("1 depois", TILE).unwrap().after && of("1,After", TILE).unwrap().after);
+        assert!(of("1 cauto", TILE).unwrap().wary && of("Wary all", TILE).unwrap().wary);
+        assert!(of("1,mad", TILE).unwrap().fused && !of("1 depois cauto", TILE).unwrap().fused);
+        assert_eq!(with_zero_rule_once("0", || (zero_rule_once_for(TILE), zero_rule_once().asked())), (None, false));
+        assert_eq!(with_zero_rule_once("todos", || zero_rule_once_for(TILE)), Some(usual));
+        assert!(crate::SWITCHES.contains(&"LARP_ZERO_RULE_ONCE"), "the shader cache keys it");
+    }
+
+    /// (AMD's driver runs the comparison of a product with 0 as unordered.)
+    #[test]
+    fn no_zero_is_asked_of_a_product_on_an_amd_host() {
+        let limits = ZeroRule::parse(Some("todos depois mad")).of(1).unwrap();
+        assert!(limits.after && limits.on(false) == limits);
+        assert_eq!(limits.on(true), bitcode::zero_rule::Limits { after: false, ..limits });
+    }
+
+    /// The console's rule and the form that asks the zero of the product, on the processor (IEEE,
+    /// no flush).
+    fn legacy(a: f32, b: f32) -> u32 {
+        if a == 0.0 || b == 0.0 { 0 } else { (a * b).to_bits() }
+    }
+
+    /// `m` where it is ordered and not equal to 0 (`fcmp one m, 0.0`), else +0.
+    fn form(a: f32, b: f32) -> u32 {
+        let m = a * b;
+        if m < 0.0 || m > 0.0 { m.to_bits() } else { 0 }
+    }
+
+    /// One pair: what the form may differ by, and nothing else.
+    fn checked(a: f32, b: f32) -> (bool, bool) {
+        let (l, f) = (legacy(a, b), form(a, b));
+        if a.is_nan() || b.is_nan() {
+            // A zero factor gives +0 both ways; else the console carries the NaN on and the
+            // form gives +0.
+            assert_eq!(f, 0, "{:#010x} x {:#010x}", a.to_bits(), b.to_bits());
+            if a == 0.0 || b == 0.0 {
+                assert_eq!(l, 0);
+                return (false, false);
+            }
+            assert!(f32::from_bits(l).is_nan());
+            return (true, false);
+        }
+        if l == f {
+            return (false, false);
+        }
+        // Only the sign of a zero that two non-zero factors underflow to.
+        assert!(
+            a != 0.0 && b != 0.0 && l == 0x8000_0000 && f == 0,
+            "{:#010x} x {:#010x}: the console gives {l:#010x}, the form {f:#010x}",
+            a.to_bits(),
+            b.to_bits()
+        );
+        (false, true)
+    }
+
+    #[test]
+    fn the_zero_asked_of_the_product_differs_by_a_nan_carried_on_and_an_underflowed_zero() {
+        let hard: [u32; 22] = [
+            0x0000_0000, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x3F00_0000, 0xC040_0000, 0x437F_0000, 0x7F7F_FFFF,
+            0xFF7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001, 0x0000_0001, 0x8000_0001,
+            0x007F_FFFF, 0x0080_0000, 0x8080_0000, 0x0DA2_4260, 0x8DA2_4260, 0x3F7F_FFFF,
+        ];
+        let (mut nans, mut zeros) = (0usize, 0usize);
+        for &a in &hard {
+            for &b in &hard {
+                let (n, z) = checked(f32::from_bits(a), f32::from_bits(b));
+                nans += usize::from(n);
+                zeros += usize::from(z);
+            }
+        }
+        // (Both differences are there among the hard values: the test says something.)
+        assert!(nans > 0 && zeros > 0, "{nans} NaNs carried on, {zeros} underflowed zeros");
+        // The cases the forms without a guard got wrong: 0 times an infinity, either way round.
+        for (a, b) in [(0.0f32, f32::INFINITY), (f32::NEG_INFINITY, -0.0), (-0.0, f32::INFINITY), (f32::INFINITY, 0.0)] {
+            assert_eq!(form(a, b), 0);
+            assert_eq!(legacy(a, b), 0);
+        }
+        // And a sweep of bit patterns.
+        let mut s: u32 = 0x9E37_79B9;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        for _ in 0..200_000 {
+            let (a, b) = (f32::from_bits(next()), f32::from_bits(next()));
+            let _ = checked(a, b);
+            // (And each against the hard values, where the differences live.)
+            let _ = checked(a, f32::from_bits(hard[(next() % 22) as usize]));
+        }
+    }
+}
+
+/// What `LARP_MESH_FOLD_ONCE` asks for ([`mesh_fold_once`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeshFoldOnce {
+    /// Every folded mesh program, or the listed hashes.
+    pub all: bool,
+    pub programs: Vec<u64>,
+    /// The registers a pass may come to hold (`regs<N>` among the words), where it is said.
+    pub registers: Option<u32>,
+}
+
+impl MeshFoldOnce {
+    /// The registers a pass may come to hold.
+    pub fn most(&self) -> u32 {
+        self.registers.unwrap_or(bitcode::once::REGISTERS)
+    }
+}
+
+/// FAVELA (23/12, s28-malha15): the folded mesh programs that compute once, ahead of their passes,
+/// what every pass computes alike ([`bitcode::once`]; `LARP_MESH_FOLD_ONCE`, the words of
+/// [`fold_cache_programs`], `1` for every one, and `regs<N>`; empty by default). The same
+/// outputs and no read of memory that was not made: a group waits once for what it waited for in
+/// each of its passes, for registers that hold it through them. In the key of the mesh programs it
+/// names, with the limit ([`by_hash::rules_for`]), and of no other.
+pub fn mesh_fold_once() -> &'static MeshFoldOnce {
+    #[cfg(test)]
+    if let Some(asked) = TEST_MESH_FOLD_ONCE.with(std::cell::Cell::get) {
+        return asked;
+    }
+    static ASKED: std::sync::OnceLock<MeshFoldOnce> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_mesh_fold_once(std::env::var("LARP_MESH_FOLD_ONCE").ok().as_deref()))
+}
+
+fn parse_mesh_fold_once(value: Option<&str>) -> MeshFoldOnce {
+    let words = || value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim);
+    let (all, programs) = parse_fold_cache_programs(value);
+    // (`1` and `0` are words here, not hashes)
+    let programs = programs.into_iter().filter(|&h| h > 1).collect();
+    let registers = words().filter_map(|w| w.strip_prefix("regs")?.parse().ok()).next_back();
+    MeshFoldOnce { all: all || words().any(|w| w == "1"), programs, registers }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`mesh_fold_once`] for the tests of this thread.
+    pub(crate) static TEST_MESH_FOLD_ONCE: std::cell::Cell<Option<&'static MeshFoldOnce>> = const { std::cell::Cell::new(None) };
+}
+
+/// The registers a pass of the mesh program `hash` may come to hold for what its passes compute
+/// alike; none where it is not asked for. 0 (no program entered) only with every one asked for.
+pub fn mesh_fold_once_for(hash: u64) -> Option<u32> {
+    let asked = mesh_fold_once();
+    (asked.all || (hash != 0 && asked.programs.binary_search(&hash).is_ok())).then(|| asked.most())
+}
+
+/// What [`mesh_fold_once`] did in the translations made since the process started.
+#[derive(Debug, Clone, Default)]
+pub struct MeshFoldOnces {
+    pub programs: u64,
+    /// The memory reads in the text of their passes, before and after, and of the code put ahead.
+    pub reads: u64,
+    pub left: u64,
+    pub ahead: u64,
+    /// The registers kept through the passes.
+    pub kept: u64,
+    /// The programs asked for that could not be written so, by why.
+    pub refused: std::collections::BTreeMap<&'static str, u64>,
+}
+
+static MESH_FOLD_ONCES: std::sync::Mutex<Option<MeshFoldOnces>> = std::sync::Mutex::new(None);
+
+/// See [`MeshFoldOnces`].
+pub fn mesh_fold_onces() -> MeshFoldOnces {
+    MESH_FOLD_ONCES.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn note_mesh_fold_once(done: &Result<bitcode::once::Once, &'static str>) {
+    let mut all = MESH_FOLD_ONCES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    match done {
+        Ok(done) => {
+            all.programs += 1;
+            all.reads += u64::from(done.reads);
+            all.left += u64::from(done.left);
+            all.ahead += u64::from(done.ahead);
+            all.kept += u64::from(done.kept);
+        }
+        Err(why) => *all.refused.entry(why).or_default() += 1,
+    }
+}
+
+#[cfg(test)]
+mod mesh_fold_once_tests {
+    use super::*;
+
+    #[test]
+    fn empty_by_default_one_for_every_mesh_by_hash_and_with_a_limit() {
+        let asked = |v: &str| parse_mesh_fold_once(Some(v));
+        assert_eq!(parse_mesh_fold_once(None), MeshFoldOnce::default());
+        assert_eq!(asked("0"), MeshFoldOnce::default());
+        assert_eq!(asked(" , ;"), MeshFoldOnce::default());
+        let every = MeshFoldOnce { all: true, ..Default::default() };
+        assert_eq!(asked(" 1 "), every);
+        assert_eq!(asked("todos"), every);
+        assert_eq!(asked("1,regs150"), MeshFoldOnce { registers: Some(150), ..every.clone() });
+        assert_eq!(asked("regs"), MeshFoldOnce::default());
+        let listed = MeshFoldOnce { programs: vec![0xfd08_d25a_8c75_5b78], registers: Some(90), ..Default::default() };
+        assert_eq!(asked("regs90 fd08d25a8c755b78"), listed);
+        static NONE: MeshFoldOnce = MeshFoldOnce { all: false, programs: Vec::new(), registers: Some(90) };
+        TEST_MESH_FOLD_ONCE.set(Some(&NONE));
+        assert_eq!((mesh_fold_once_for(0xfd08_d25a_8c75_5b78), mesh_fold_once_for(0)), (None, None), "a limit asks for none");
+        TEST_MESH_FOLD_ONCE.set(Some(Box::leak(Box::new(listed))));
+        assert_eq!(mesh_fold_once_for(0xfd08_d25a_8c75_5b78), Some(90));
+        assert_eq!((mesh_fold_once_for(0), mesh_fold_once_for(1)), (None, None));
+        TEST_MESH_FOLD_ONCE.set(Some(Box::leak(Box::new(every))));
+        assert_eq!(mesh_fold_once_for(0), Some(bitcode::once::REGISTERS));
+        TEST_MESH_FOLD_ONCE.set(None);
+        assert!(!crate::SWITCHES.contains(&"LARP_MESH_FOLD_ONCE"), "in the key of the programs it names alone (`rules_for`)");
+    }
+}
+
 #[cfg(test)]
 mod mesh_fold_skip_tests {
     use super::*;
@@ -1316,6 +2020,486 @@ mod mesh_fold_skip_tests {
         assert!(mesh_fold_skip_for(0xfd08_d25a_8c75_5b78) && !mesh_fold_skip_for(0) && !mesh_fold_skip_for(1));
         TEST_MESH_FOLD_SKIP.set(None);
         assert!(crate::SWITCHES.contains(&"LARP_MESH_FOLD_SKIP"), "the shader cache keys it");
+    }
+}
+
+/// FAVELA (23/12, s28-nascentes): the programs whose infinities are stopped where they are made, so
+/// that fewer of their products are asked about under the console's zero rule
+/// ([`bitcode::finite`]; `LARP_FINITE_SOURCES`, off by default). The words of its value, between
+/// commas or spaces: `1` or `todos` (every program), a hash of 16 hex digits (that one), `-` and a
+/// hash (not that one), what is taken for granted: `n1` (nothing), `n2` (memory holds numbers;
+/// the usual) or `n3` (a sum or a product of numbers is one, too), `nan` (the infinities the
+/// program itself makes a NaN of are stopped too), and `dois` (a product that still asks about
+/// both factors stays as it is, for a pass behind this one that asks about many together).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FiniteSources {
+    all: bool,
+    only: Vec<u64>,
+    not: Vec<u64>,
+    trust: bitcode::finite::Trust,
+    nans: bool,
+    two: bool,
+}
+
+impl FiniteSources {
+    fn parse(value: Option<&str>) -> Self {
+        let hash = |w: &str| u64::from_str_radix(w.trim_start_matches("0x").trim_start_matches('#'), 16).ok();
+        let mut asked = Self::default();
+        for word in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|w| !w.is_empty()) {
+            match word.to_ascii_lowercase().as_str() {
+                "1" | "on" | "todos" | "all" => asked.all = true,
+                "0" | "off" => asked.all = false,
+                "n1" => asked.trust = bitcode::finite::Trust::Nothing,
+                "n2" => asked.trust = bitcode::finite::Trust::Memory,
+                "n3" => asked.trust = bitcode::finite::Trust::Sums,
+                "nan" => asked.nans = true,
+                "dois" => asked.two = true,
+                word => {
+                    if let Some(h) = word.strip_prefix('-').and_then(hash) {
+                        asked.not.push(h);
+                    } else if let Some(h) = hash(word) {
+                        asked.only.push(h);
+                    }
+                }
+            }
+        }
+        asked
+    }
+
+    /// Whether any program is asked for.
+    pub fn asked(&self) -> bool {
+        self.all || !self.only.is_empty()
+    }
+
+    /// What is taken for granted in program `hash`, if it is one of those asked for. 0 (no program
+    /// entered) only with every one asked for.
+    fn of(&self, hash: u64) -> Option<bitcode::finite::Trust> {
+        let on = (self.all || (hash != 0 && self.only.contains(&hash))) && !self.not.contains(&hash);
+        on.then_some(self.trust)
+    }
+}
+
+/// See [`FiniteSources`].
+pub fn finite_sources() -> &'static FiniteSources {
+    #[cfg(test)]
+    if let Some(asked) = TEST_FINITE_SOURCES.with(std::cell::Cell::get) {
+        return asked;
+    }
+    static ASKED: std::sync::OnceLock<FiniteSources> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| FiniteSources::parse(std::env::var("LARP_FINITE_SOURCES").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`finite_sources`] for the tests of this thread.
+    static TEST_FINITE_SOURCES: std::cell::Cell<Option<&'static FiniteSources>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`finite_sources`] reading `value` on this thread, whatever the environment.
+#[cfg(test)]
+pub(crate) fn with_finite_sources<R>(value: &str, f: impl FnOnce() -> R) -> R {
+    let asked: &'static FiniteSources = Box::leak(Box::new(FiniteSources::parse(Some(value))));
+    crate::with_translation_setting(&TEST_FINITE_SOURCES, Some(asked), f)
+}
+
+/// What the pass may do in program `hash`, whose output `position` is a vertex's position, and
+/// which is one of `vertices` or not; `None`: it is not asked for.
+fn finite_sources_for(hash: u64, position: Option<u32>, vertices: bool) -> Option<bitcode::finite::Limits> {
+    let asked = finite_sources();
+    let after = !asked.two && !host_amd();
+    Some(bitcode::finite::Limits { trust: asked.of(hash)?, after, position, vertices, nans: asked.nans })
+}
+
+/// What [`finite_sources`] did in the translations made since the process started.
+#[derive(Debug, Clone, Default)]
+pub struct FiniteDone {
+    /// The programs it changed.
+    pub programs: u64,
+    /// The sources stopped, the instructions that took, and the sources left because something
+    /// asks for their infinity, or because the program makes a NaN of it.
+    pub sources: u64,
+    pub clamps: u64,
+    pub asked: u64,
+    pub nans: u64,
+    /// The products under the zero rule: all of them, those with nothing to ask (and with `+ 0`
+    /// for the sign of a zero), with one factor asked for two, with the zero asked of the product,
+    /// and as they were.
+    pub ruled: u64,
+    pub plain: u64,
+    pub signed: u64,
+    pub one: u64,
+    pub after: u64,
+    pub left: u64,
+    /// The values written that may be an infinity still.
+    pub leaks: u64,
+    /// The programs that could not be written so, by why.
+    pub refused: std::collections::BTreeMap<&'static str, u64>,
+}
+
+static FINITE_DONE: std::sync::Mutex<Option<FiniteDone>> = std::sync::Mutex::new(None);
+
+/// See [`FiniteDone`].
+pub fn finite_done() -> FiniteDone {
+    FINITE_DONE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn note_finite_sources(done: &Result<bitcode::finite::Stopped, &'static str>) {
+    let mut all = FINITE_DONE.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    match done {
+        Ok(done) => {
+            all.programs += u64::from(done.sources + done.plain + done.one + done.after > 0);
+            for (sum, n) in [
+                (&mut all.sources, done.sources),
+                (&mut all.clamps, done.clamps),
+                (&mut all.asked, done.asked),
+                (&mut all.nans, done.nans),
+                (&mut all.ruled, done.ruled),
+                (&mut all.plain, done.plain),
+                (&mut all.signed, done.signed),
+                (&mut all.one, done.one),
+                (&mut all.after, done.after),
+                (&mut all.left, done.left),
+                (&mut all.leaks, done.leaks),
+            ] {
+                *sum += u64::from(n);
+            }
+        }
+        Err(why) => *all.refused.entry(*why).or_default() += 1,
+    }
+}
+
+#[cfg(test)]
+mod finite_sources_tests {
+    use super::*;
+    use bitcode::finite::Trust;
+
+    #[test]
+    fn off_by_default_every_program_by_hash_all_but_one_and_what_is_taken_for_granted() {
+        const TILE: u64 = 0x915e_d81e_a580_a276;
+        let of = |value: &str, hash: u64| FiniteSources::parse(Some(value)).of(hash);
+        assert_eq!(FiniteSources::parse(None), FiniteSources::default());
+        assert!(!FiniteSources::default().asked() && FiniteSources::default().of(TILE).is_none());
+        for value in ["", "0", "off", "nada", "n2", "n3", "nan", "dois", "-915ed81ea580a276", "1,0"] {
+            assert!(!FiniteSources::parse(Some(value)).asked() && of(value, TILE).is_none() && of(value, 0).is_none(), "{value:?}");
+        }
+        let usual = Some(Trust::Memory);
+        assert_eq!((of("1", TILE), of(" todos ", 0), of("ALL", 7), of("on;n2", 7)), (usual, usual, usual, usual));
+        assert_eq!((of("1 n1", TILE), of("N3,todos", TILE)), (Some(Trust::Nothing), Some(Trust::Sums)));
+        assert_eq!((of("915ed81ea580a276", TILE), of("#915ed81ea580a276 5", 5)), (usual, usual));
+        assert_eq!((of("915ed81ea580a276", 1), of("915ed81ea580a276", 0)), (None, None));
+        assert_eq!((of("todos,-915ed81ea580a276", TILE), of("todos,-915ed81ea580a276", 1)), (None, usual));
+        with_finite_sources("0", || assert!(finite_sources_for(TILE, None, false).is_none() && !finite_sources().asked()));
+        with_finite_sources("n3 915ed81ea580a276", || {
+            let limits = finite_sources_for(TILE, Some(2), true).expect("a program asked for");
+            assert_eq!((limits.trust, limits.position, limits.after, limits.nans), (Trust::Sums, Some(2), !host_amd(), false));
+            assert!(limits.vertices && finite_sources_for(0, None, false).is_none());
+        });
+        with_finite_sources("todos dois", || {
+            assert!(finite_sources_for(TILE, None, false).is_some_and(|limits| !limits.after && !limits.nans));
+        });
+        with_finite_sources("todos,NaN", || {
+            assert!(finite_sources_for(TILE, None, false).is_some_and(|limits| limits.nans && !limits.vertices));
+        });
+        assert!(crate::SWITCHES.contains(&"LARP_FINITE_SOURCES"), "the shader cache keys it");
+    }
+}
+
+/// What `LARP_RAW_ALIGN` asks for ([`raw_align`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawAlign {
+    /// Every program.
+    pub all: bool,
+    /// Or these, by hash, in order.
+    pub programs: Vec<u64>,
+    /// The reads that only a view's shift holds back too, each in two forms behind a test of it.
+    pub guards: bool,
+}
+
+/// FAVELA (22/12, s28-dicas): the programs whose raw reads through the view heap say what they begin on
+/// ([`bitcode::aligned`]; `LARP_RAW_ALIGN`, off by default). Four dwords from a multiple of 16
+/// bytes lie in one row, which one fetch gives. The lowering says every offset is a multiple of 4,
+/// as HLSL has to, and NVIDIA's compiler then fetches the dwords apart. The same reads of the
+/// same bytes: only what is said of them changes.
+pub fn raw_align() -> &'static RawAlign {
+    #[cfg(test)]
+    if let Some(asked) = TEST_RAW_ALIGN.with(std::cell::Cell::get) {
+        return asked;
+    }
+    static ASKED: std::sync::OnceLock<RawAlign> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_raw_align(std::env::var("LARP_RAW_ALIGN").ok().as_deref()))
+}
+
+/// `LARP_RAW_ALIGN`'s value: `1` (`on`, `todos`, `all`) for every program, else program hashes (16
+/// hex digits) separated by commas, spaces or semicolons. With `ditas` (`told`) among the words,
+/// only what is known before the program runs; of every program where nothing else is said, and of
+/// none beside `0`, `off` or a hash that cannot be read. Unreadable words are left out; `0`, `off`,
+/// empty or unset: none.
+fn parse_raw_align(value: Option<&str>) -> RawAlign {
+    let mut asked = RawAlign { guards: true, ..RawAlign::default() };
+    let mut nothing_else = true;
+    for word in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|w| !w.is_empty()) {
+        match word.to_ascii_lowercase().as_str() {
+            "0" | "off" => nothing_else = false,
+            "1" | "on" | "todos" | "all" => asked.all = true,
+            "ditas" | "told" => asked.guards = false,
+            word => {
+                nothing_else = false;
+                if let Ok(h) = u64::from_str_radix(word.trim_start_matches("0x").trim_start_matches('#'), 16) {
+                    asked.programs.push(h);
+                }
+            }
+        }
+    }
+    asked.all |= !asked.guards && nothing_else;
+    asked.programs.sort_unstable();
+    asked.programs.dedup();
+    asked
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`raw_align`] for the tests of this thread.
+    static TEST_RAW_ALIGN: std::cell::Cell<Option<&'static RawAlign>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`raw_align`] reading `value` on this thread, whatever the environment.
+#[cfg(test)]
+pub(crate) fn with_raw_align<R>(value: &str, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<&'static RawAlign>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RAW_ALIGN.set(self.0);
+        }
+    }
+    let asked: &'static RawAlign = Box::leak(Box::new(parse_raw_align(Some(value))));
+    let _before = Reset(TEST_RAW_ALIGN.replace(Some(asked)));
+    f()
+}
+
+/// Whether the reads of program `hash` say what they begin on, and if so with the tests of the
+/// views' shifts or without. 0 (no program entered) only with every one asked for. Not for AMD or
+/// Intel, whose compilers read a row at once as it is: the tests would only be more code.
+pub fn raw_align_for(hash: u64) -> Option<bool> {
+    let asked = raw_align();
+    let named = asked.all || (hash != 0 && asked.programs.binary_search(&hash).is_ok());
+    (named && !host_amd() && !host_intel()).then_some(asked.guards)
+}
+
+static RAW_ALIGN_DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What [`raw_align`] did in the translations made since the process started: the programs with a
+/// read that says more, the reads that always say it, those that say it on one side of a test of a
+/// view's shift, and the tests.
+pub fn raw_align_done() -> [u64; 4] {
+    std::array::from_fn(|k| RAW_ALIGN_DONE[k].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn note_raw_align(said: bitcode::aligned::Said) {
+    let counts = [u32::from(said.always + said.guarded > 0), said.always, said.guarded, said.tests];
+    for (all, n) in RAW_ALIGN_DONE.iter().zip(counts) {
+        all.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod raw_align_tests {
+    use super::*;
+
+    #[test]
+    fn off_by_default_every_program_or_by_hash_with_or_without_the_tests() {
+        let of = |value: &str| parse_raw_align(Some(value));
+        let none = RawAlign { all: false, programs: vec![], guards: true };
+        assert_eq!(parse_raw_align(None), none);
+        for value in ["", "0", "off", " , ;", "x"] {
+            assert_eq!(of(value), none, "{value:?}");
+        }
+        for value in ["1", " on ", "todos", "ALL"] {
+            assert_eq!(of(value), RawAlign { all: true, ..none.clone() }, "{value:?}");
+        }
+        for value in ["told", "ditas", "1,told"] {
+            assert_eq!(of(value), RawAlign { all: true, guards: false, ..none.clone() }, "{value:?}");
+        }
+        // (switched off, or a hash mistyped: no program, not all of them)
+        for value in ["0,ditas", "told off", "ditas,x", "told;2dc364df5d3278bg"] {
+            assert_eq!(of(value), RawAlign { guards: false, ..none.clone() }, "{value:?}");
+        }
+        let two = vec![0x2dc3_64df_5d32_78b8, 0x7c64_9c42_2f62_08e4];
+        assert_eq!(of("7c649c422f6208e4, 0x2dc364df5d3278b8"), RawAlign { programs: two.clone(), ..none.clone() });
+        assert_eq!(of("told;#7c649c422f6208e4 2dc364df5d3278b8"), RawAlign { programs: two, guards: false, ..none });
+        assert!(crate::SWITCHES.contains(&"LARP_RAW_ALIGN"), "the shader cache keys it");
+    }
+
+    #[test]
+    fn only_the_programs_asked_for() {
+        const ONE: u64 = 0x2dc3_64df_5d32_78b8;
+        for value in ["0", "0,ditas", "ditas,x"] {
+            with_raw_align(value, || assert!(raw_align_for(ONE).is_none() && raw_align_for(0).is_none(), "{value:?}"));
+        }
+        with_raw_align("1", || assert!(raw_align_for(ONE) == Some(true) && raw_align_for(0) == Some(true)));
+        with_raw_align("told", || assert_eq!(raw_align_for(ONE), Some(false)));
+        with_raw_align("2dc364df5d3278b8", || {
+            assert!(raw_align_for(ONE) == Some(true) && raw_align_for(0).is_none() && raw_align_for(1).is_none());
+        });
+    }
+}
+
+/// What `LARP_ROW_VIEWS` asks for ([`row_views`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowViews {
+    /// Every program.
+    pub all: bool,
+    /// Or these, by hash, in order.
+    pub programs: Vec<u64>,
+    /// The fewest fetches a test of a list's word must spare.
+    pub worth: u32,
+}
+
+impl RowViews {
+    /// Whether any program is asked for.
+    pub fn asked(&self) -> bool {
+        self.all || !self.programs.is_empty()
+    }
+}
+
+/// FAVELA (23/12, s28-linha): the programs that read the title's heap by whole rows
+/// ([`bitcode::rows`]; `LARP_ROW_VIEWS`, off by default). NVIDIA's compiler fetches the dwords of a
+/// raw read one by one, and a structure of 16 bytes at once. The same bytes, through a second view
+/// of the heap ([`row_view_slot`]), behind a test of the word that says they lie there.
+pub fn row_views() -> &'static RowViews {
+    #[cfg(test)]
+    if let Some(asked) = TEST_ROW_VIEWS.with(std::cell::Cell::get) {
+        return asked;
+    }
+    static ASKED: std::sync::OnceLock<RowViews> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_row_views(std::env::var("LARP_ROW_VIEWS").ok().as_deref()))
+}
+
+/// Whether some program of this process reads [`row_view_slot`], so that the host makes the view.
+/// Not for AMD or Intel, whose compilers read a row at once as it is: the tests would only be more
+/// code.
+pub fn row_views_wanted() -> bool {
+    row_views().asked() && !host_amd() && !host_intel()
+}
+
+/// `LARP_ROW_VIEWS`'s value: `1` (`on`, `todos`, `all`) for every program, else program hashes (16
+/// hex digits) separated by commas, spaces or semicolons; and `w<n>` among them for the fewest
+/// fetches a test must spare. Unreadable words are left out; `0`, `off`, empty or unset: none.
+fn parse_row_views(value: Option<&str>) -> RowViews {
+    let mut asked = RowViews { all: false, programs: Vec::new(), worth: bitcode::rows::WORTH };
+    for word in value.unwrap_or("").split([',', ';', ' ', '\t']).map(str::trim).filter(|w| !w.is_empty()) {
+        match word.to_ascii_lowercase().as_str() {
+            "1" | "on" | "todos" | "all" => asked.all = true,
+            word => {
+                if let Some(n) = word.strip_prefix('w') {
+                    asked.worth = n.parse().unwrap_or(asked.worth).max(1);
+                } else if let Ok(h) = u64::from_str_radix(word.trim_start_matches("0x").trim_start_matches('#'), 16) {
+                    // (0 is no program: the word that switches it off)
+                    asked.programs.extend((h != 0).then_some(h));
+                }
+            }
+        }
+    }
+    asked.programs.sort_unstable();
+    asked.programs.dedup();
+    asked
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`row_views`] for the tests of this thread.
+    static TEST_ROW_VIEWS: std::cell::Cell<Option<&'static RowViews>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`row_views`] reading `value` on this thread, whatever the environment.
+#[cfg(test)]
+pub(crate) fn with_row_views<R>(value: &str, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<&'static RowViews>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ROW_VIEWS.set(self.0);
+        }
+    }
+    let asked: &'static RowViews = Box::leak(Box::new(parse_row_views(Some(value))));
+    let _before = Reset(TEST_ROW_VIEWS.replace(Some(asked)));
+    f()
+}
+
+/// If program `hash` reads the title's heap by rows, the fewest fetches a test must spare in it. 0
+/// (no program entered) only with every one asked for.
+pub fn row_views_for(hash: u64) -> Option<u32> {
+    let asked = row_views();
+    let named = asked.all || (hash != 0 && asked.programs.binary_search(&hash).is_ok());
+    (named && row_views_wanted()).then_some(asked.worth)
+}
+
+static ROW_VIEWS_DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// What [`row_views`] did in the translations made since the process started: the programs with a
+/// read made of rows, those reads, the dwords taken out of them (the fetches they were), the rows
+/// (the fetches they are where the word names a place in the heap), and the tests.
+pub fn row_views_done() -> [u64; 5] {
+    std::array::from_fn(|k| ROW_VIEWS_DONE[k].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What was done in the last program this thread translated with [`row_views`].
+    pub(crate) static LAST_ROWED: std::cell::Cell<bitcode::rows::Rowed> = std::cell::Cell::default();
+}
+
+fn note_row_views(done: bitcode::rows::Rowed) {
+    #[cfg(test)]
+    LAST_ROWED.set(done);
+    let counts = [u32::from(done.tests > 0), done.reads, done.dwords, done.rows, done.tests];
+    for (all, n) in ROW_VIEWS_DONE.iter().zip(counts) {
+        all.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod row_views_tests {
+    use super::*;
+
+    #[test]
+    fn off_by_default_every_program_or_by_hash() {
+        let of = |value: &str| parse_row_views(Some(value));
+        let none = RowViews { all: false, programs: vec![], worth: bitcode::rows::WORTH };
+        assert_eq!(parse_row_views(None), none);
+        for value in ["", "0", "off", " , ;", "x", "0,0x0"] {
+            assert_eq!(of(value), none, "{value:?}");
+        }
+        for value in ["1", " on ", "todos", "ALL"] {
+            assert_eq!(of(value), RowViews { all: true, ..none.clone() }, "{value:?}");
+        }
+        let two = vec![0x2dc3_64df_5d32_78b8, 0x7c64_9c42_2f62_08e4];
+        assert_eq!(of("7c649c422f6208e4, 0x2dc364df5d3278b8"), RowViews { programs: two.clone(), ..none.clone() });
+        assert_eq!(of("w4;#7c649c422f6208e4 2dc364df5d3278b8"), RowViews { programs: two, worth: 4, ..none.clone() });
+        assert_eq!(of("1,W3"), RowViews { all: true, worth: 3, ..none.clone() });
+        // (a number alone switches nothing on; none, or one that cannot be read, is the usual one)
+        assert_eq!((of("w3").asked(), of("1 w0").worth, of("1 wx").worth), (false, 1, none.worth));
+        assert!(crate::SWITCHES.contains(&"LARP_ROW_VIEWS"), "the shader cache keys it");
+    }
+
+    #[test]
+    fn only_the_programs_asked_for() {
+        const ONE: u64 = 0x2dc3_64df_5d32_78b8;
+        for value in ["0", "off", "w2"] {
+            with_row_views(value, || {
+                assert!(!row_views_wanted() && row_views_for(ONE).is_none() && row_views_for(0).is_none(), "{value:?}");
+            });
+        }
+        with_row_views("1", || assert!(row_views_for(ONE) == Some(bitcode::rows::WORTH) && row_views_for(0).is_some()));
+        with_row_views("2dc364df5d3278b8,w3", || {
+            assert!(row_views_wanted() && row_views_for(ONE) == Some(3));
+            assert!(row_views_for(0).is_none() && row_views_for(1).is_none());
+        });
+    }
+
+    /// The slot of the view of rows is one of the heap's own, and no other's.
+    #[test]
+    fn the_view_of_rows_has_a_slot_of_its_own() {
+        assert!(row_view_slot() > loop_report_slot() + 1, "the host's empty structure lies after the loop report");
     }
 }
 
@@ -1634,6 +2818,402 @@ pub fn lds_join_for(hash: u64) -> bool {
     lds_join().has(hash)
 }
 
+/// What `LARP_EARLY_READS=padrao` names: the compute programs whose reads stand furthest behind
+/// branches, by the rough clock of `bitcode::opt::EARLY` weighed with their time on the card (three
+/// places of the city, 22/12): of about 180 programs that change at all, the first few make most
+/// of it. A guess to start from: the card has not been asked yet.
+pub const EARLY_READS_USUAL: &[u64] = &[
+    0x915e_d81e_a580_a276, 0xf0c9_1b4d_2578_f5bf, 0x2dc3_64df_5d32_78b8, 0xbad0_1f53_f532_48e5,
+    0x2561_af95_77c4_7289, 0xaff8_936d_b591_82b7, 0x8bbc_bda6_008e_aa37, 0xfd46_5200_3220_8bed,
+    0x5a51_983c_7d66_607b, 0x2f03_a2df_1050_3cef, 0x7188_3e40_620a_567a, 0x1171_43a2_78e9_a631,
+    0xa53a_7977_fe76_2268, 0x488b_12f5_81b3_7bfc, 0xba8d_7e91_86d1_3c60, 0x6d7f_e774_5ab9_c6d8,
+    0x34fb_51b8_a031_2e82, 0xf22a_76fc_b967_ee59, 0x940c_2635_dc13_12f4, 0x2fe0_7814_6e70_45ff,
+    0x4e65_e428_0be4_7b4b, 0x7168_dd78_1ca7_efb9, 0x6a62_009b_c6a4_146e, 0x6bb4_93a3_9685_ddcc,
+    0x4268_3eeb_ec08_1520, 0x7800_2af1_74ef_11fc, 0xab61_9d0b_7b76_84d2, 0x3b47_1c12_2be7_9b3e,
+];
+
+/// `LARP_EARLY_READS` (FAVELA s28-demora, 22/12; off unless set): in the compute programs named, the
+/// reads that wait for a branch only because of where they stand go up above it
+/// (`bitcode::opt::EARLY`). In the key of the programs it names ([`rules_for`]) and of no other.
+pub fn early_reads() -> &'static Programs {
+    static LIST: std::sync::OnceLock<Programs> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_programs(std::env::var("LARP_EARLY_READS").ok().as_deref(), EARLY_READS_USUAL))
+}
+
+/// `LARP_EARLY_READS_HOW`: which reads [`early_reads`] is about. 1: those every lane above the
+/// branch makes anyway. 2 (unset): those of a branch that may not be taken too, at one place for
+/// the whole group, through a view that is read there anyway. 3: at a place of each lane's own too.
+pub fn early_reads_how() -> u32 {
+    static HOW: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *HOW.get_or_init(|| parse_early_reads_how(std::env::var("LARP_EARLY_READS_HOW").ok().as_deref()))
+}
+
+fn parse_early_reads_how(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("3") => 3,
+        _ => 2,
+    }
+}
+
+/// The passes of [`early_reads`] for the program `hash`; 0 where it is not named.
+pub(crate) fn early_reads_passes(hash: u64) -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_EARLY_READS.with(std::cell::Cell::get) {
+        return passes;
+    }
+    if early_reads().has(hash) { early_passes(early_reads_how()) } else { 0 }
+}
+
+fn early_passes(how: u32) -> u32 {
+    use bitcode::opt::{EARLY, EARLY_LANES, EARLY_UNIFORM};
+    match how {
+        1 => EARLY,
+        3 => EARLY | EARLY_UNIFORM | EARLY_LANES,
+        _ => EARLY | EARLY_UNIFORM,
+    }
+}
+
+/// What `LARP_EARLY_READS_MESH=padrao` names: the mesh programs of two places of the city with
+/// something to gain by the rough clock of `bitcode::opt::EARLY`, past the reads every lane makes
+/// anyway (those a driver takes up by itself), weighed with the time on the card of the draws they
+/// are in, their pixel programs' too (the map of 21/12: the balcony on Ultra, the gas station with
+/// the sun's shadows on low, so that the shadow's programs weigh too little there). The rule: reach
+/// 3 takes 0.05 or more of the clock of reach 1 off that reach 2 does not, for 30 guessed reads at
+/// most. Left out are those whose branches are the material's to take (the wind of the vegetation,
+/// above all): where none is taken, their reads would be for nothing.
+///
+/// By hand: `4adfa13b` and `fa746ce8`, two shadow meshes of the vegetation
+/// ([`FOLD_CACHE_VEGETATION`]), are out though the rule has them (9 and 18 reads on a guess).
+/// `b7a81f5b`, of that family too, is in: one read on a guess. The last three are in just under the
+/// rule (0.037 to 0.039), for one or two reads on a guess in the first two, which are among the
+/// draws that take longest. A guess to start from, as [`EARLY_READS_USUAL`] is.
+pub const EARLY_READS_MESH_USUAL: &[u64] = &[
+    0x29f7_805f_fefc_2e63, 0x867e_5203_05f7_03b2, 0xe59d_263e_a2af_2987, 0xda22_b2ad_fd4f_76d3,
+    0x18bb_b989_c875_c8fb, 0xba98_65c7_1b8d_1947, 0xc894_89af_d89e_e7f0, 0x45f0_8139_6c2c_59ba,
+    0x674e_860f_9713_b8ce, 0xb683_7618_1e9c_8b2f, 0xf0c7_efd2_aceb_2aaa, 0xc7ed_e3ef_60c9_fa72,
+    0xb7a8_1f5b_96f4_ca93, 0x6b57_e37f_e499_c6e7, 0xba8d_52f4_ea1a_1bac, 0x8c8f_0165_ddd5_199d,
+    0xdb87_5f50_a166_bd91, 0x3b40_8d7e_675f_ddc5, 0xcf43_bdbf_c75c_9296, 0x690b_1a0a_50bf_cbe1,
+    0x38ad_582f_523f_d7cf, 0xdbbc_6ccc_5696_3935, 0x8883_8524_63c3_c70d, 0xaf6d_42b8_0481_c3a5,
+    0xf698_acc9_d4fa_6bba, 0xadb3_ace5_98f9_5ee2, 0xea2e_adde_5509_0b27, 0x3c58_e939_3d9e_4736,
+    0x5987_4b28_fd64_363d, 0xa03d_ed4d_f6fa_7f8e, 0x0bd4_d80a_d23b_106b, 0x480d_53fc_4810_7a50,
+    0x1205_b8f2_c7f6_b1ad, 0xc962_201c_ddbd_d7dd, 0x9d63_a413_75b8_2d3e, 0x6308_3c77_7948_927a,
+    0x857b_2e13_c9cc_107f, 0x53a2_a19c_f91c_6088, 0x3033_2cf8_7c4e_0eae, 0x4f23_fd8d_9948_2703,
+    0x80e6_426b_cce9_ceb7, 0x005f_e88e_c1bd_c0c7, 0x0a2e_a81c_a59d_6510, 0xfd08_d25a_8c75_5b78,
+    0x235e_5686_9c1e_a883,
+];
+
+/// `LARP_EARLY_READS_MESH` (FAVELA s28-malha15, 23/12; off unless set): [`early_reads`] in the mesh
+/// programs named. Few mesh groups live on the card at a time (their outputs take the room), so a
+/// draw too lasts as long as its groups wait for their reads. The matrices of a vertex's second,
+/// third and fourth bone stand each behind the test of its weight, and so behind the bone before,
+/// though their places are known long before. In the key of the programs it names
+/// ([`rules_for`]) and of no other.
+pub fn early_reads_mesh() -> &'static Programs {
+    static LIST: std::sync::OnceLock<Programs> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_programs(std::env::var("LARP_EARLY_READS_MESH").ok().as_deref(), EARLY_READS_MESH_USUAL))
+}
+
+/// `LARP_EARLY_READS_MESH_HOW`: which reads [`early_reads_mesh`] is about, by the numbers of
+/// [`early_reads_how`]; 3 unless set (a bone's matrix is at a place of each lane's own).
+pub fn early_reads_mesh_how() -> u32 {
+    static HOW: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *HOW.get_or_init(|| parse_early_reads_mesh_how(std::env::var("LARP_EARLY_READS_MESH_HOW").ok().as_deref()))
+}
+
+fn parse_early_reads_mesh_how(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 3,
+    }
+}
+
+/// The passes of [`early_reads_mesh`] for the program `hash`; 0 where it is not named.
+pub(crate) fn early_reads_mesh_passes(hash: u64) -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_EARLY_READS_MESH.with(std::cell::Cell::get) {
+        return passes;
+    }
+    if early_reads_mesh().has(hash) { early_passes(early_reads_mesh_how()) } else { 0 }
+}
+
+/// What [`early_reads`] and [`early_reads_mesh`] did since the start, in the translations made in
+/// this run (one read from the disk cache runs no pass): programs changed, reads that went up and
+/// are made anyway, reads that went up out of a branch that may not be taken, and instructions of
+/// their places that went with them.
+pub fn early_reads_done() -> [u64; 4] {
+    bitcode::opt::early_done()
+}
+
+/// Runs `f` with [`early_reads_passes`] saying `passes` for every program on the current thread
+/// (tests only; restores what was before on unwind).
+#[cfg(test)]
+pub(crate) fn with_early_reads<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_EARLY_READS.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Reset(TEST_EARLY_READS.with(|c| c.replace(Some(passes))));
+    f()
+}
+
+/// [`with_early_reads`], for [`early_reads_mesh_passes`].
+#[cfg(test)]
+pub(crate) fn with_early_reads_mesh<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_EARLY_READS_MESH.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Reset(TEST_EARLY_READS_MESH.with(|c| c.replace(Some(passes))));
+    f()
+}
+
+#[cfg(test)]
+mod early_reads_tests {
+    use super::bitcode::opt::{ALL, EARLY, EARLY_LANES, EARLY_UNIFORM};
+    use super::{EARLY_READS_USUAL, Programs, early_passes, parse_early_reads_how, parse_programs};
+
+    #[test]
+    fn nothing_is_named_unless_asked_and_the_reach_is_read_from_its_own_switch() {
+        for none in [None, Some(""), Some("0"), Some("off"), Some("nenhum")] {
+            assert_eq!(parse_programs(none, EARLY_READS_USUAL), Programs::None);
+        }
+        let usual = parse_programs(Some("padrao"), EARLY_READS_USUAL);
+        let Programs::These(list) = &usual else { panic!("{usual:?}") };
+        assert_eq!(list.len(), EARLY_READS_USUAL.len(), "a program named twice");
+        assert!(usual.has(0x915e_d81e_a580_a276) && !usual.has(0));
+        for (value, how) in [(None, 2), (Some(""), 2), (Some("lixo"), 2), (Some("2"), 2), (Some(" 1 "), 1), (Some("3"), 3)] {
+            assert_eq!(parse_early_reads_how(value), how, "{value:?}");
+        }
+        assert_eq!([1, 2, 3].map(early_passes), [EARLY, EARLY | EARLY_UNIFORM, EARLY | EARLY_UNIFORM | EARLY_LANES]);
+        assert_eq!(early_passes(3) & ALL, 0, "LARP_SHADER_OPT cannot ask for it");
+    }
+
+    /// `LARP_EARLY_READS_MESH`: off unless asked for, with a list and a reach of its own.
+    #[test]
+    fn the_meshes_have_a_list_and_a_reach_of_their_own() {
+        use super::{
+            EARLY_READS_MESH_USUAL, early_reads_mesh, early_reads_mesh_passes, parse_early_reads_mesh_how, with_early_reads_mesh,
+        };
+        for none in [None, Some(""), Some("0"), Some("off")] {
+            assert_eq!(parse_programs(none, EARLY_READS_MESH_USUAL), Programs::None);
+        }
+        let usual = parse_programs(Some("padrao"), EARLY_READS_MESH_USUAL);
+        let Programs::These(list) = &usual else { panic!("{usual:?}") };
+        assert_eq!(list.len(), EARLY_READS_MESH_USUAL.len(), "a program named twice");
+        assert!(usual.has(0x29f7_805f_fefc_2e63) && !usual.has(0));
+        assert!(!usual.has(0x4adf_a13b_ea1c_556a) && !usual.has(0xfa74_6ce8_f67d_ac96), "the vegetation's shadow");
+        assert!(EARLY_READS_MESH_USUAL.iter().all(|h| !EARLY_READS_USUAL.contains(h)));
+        for (value, how) in [(None, 3), (Some(""), 3), (Some("lixo"), 3), (Some("1"), 1), (Some(" 2 "), 2), (Some("3"), 3)] {
+            assert_eq!(parse_early_reads_mesh_how(value), how, "{value:?}");
+        }
+        assert_eq!((early_reads_mesh(), early_reads_mesh_passes(list[0])), (&Programs::None, 0), "off unless asked for");
+        assert_eq!(with_early_reads_mesh(EARLY, || early_reads_mesh_passes(0)), EARLY);
+        assert_eq!(early_reads_mesh_passes(0), 0);
+    }
+}
+
+/// The programs `LARP_MASK_BY_PATH` names ([`mask_by_path`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskByPath {
+    /// Every pixel program.
+    pub pixels: bool,
+    /// These besides, of any stage.
+    pub programs: Programs,
+}
+
+/// `LARP_MASK_BY_PATH` (FAVELA s28-pixel, 23/12; off unless set): in the programs named, a lane
+/// mask (EXEC as an instruction's guard, a branch's condition, the mask of a select) is lowered
+/// as what is left to ask of it in the lanes that get to where it is read
+/// (`structure::Reordered::known`), not as the whole function of every compare it was made of.
+///
+/// The console keeps EXEC in a register: `s_andn2 exec, saved, exec` is one scalar instruction
+/// for the wave. Here each lane works its bit out of the compares, and at the end of a ladder of
+/// tests (which of twenty materials packs its extra channels) that bit is "none of the tests
+/// before", asked again at each read of it, though the branches the lane came by have said all of
+/// it: a car's pixel program had 1,600 `select i1` of 14,300 instructions, a quarter of the
+/// card's own code for it, 480 of them for one mask (counted 23/12).
+///
+/// The same in every lane that gets there (the function is exact where the block's path
+/// condition holds, and no other lane runs the block), over no value the mask did not read. (A lane
+/// the iteration limit put out of a loop is one the path condition is wrong of; the guards and
+/// branches made without this switch take it at its word too, `structure::Bools::given`.)
+/// `1` (or `pixel`): every pixel program; `todos`: every program; or hashes. In the key of the
+/// programs it names ([`rules_for`]) and of no other.
+pub fn mask_by_path() -> &'static MaskByPath {
+    static ASKED: std::sync::OnceLock<MaskByPath> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_mask_by_path(std::env::var("LARP_MASK_BY_PATH").ok().as_deref()))
+}
+
+fn parse_mask_by_path(value: Option<&str>) -> MaskByPath {
+    let words = |s: &str| ["1", "on", "padrao", "pixel"].iter().any(|w| s.eq_ignore_ascii_case(w));
+    let all = value.unwrap_or("").split([',', ';', ' ', '\t']).filter(|s| !s.is_empty());
+    let (pixels, others): (Vec<&str>, Vec<&str>) = all.partition(|s| words(s));
+    MaskByPath { pixels: !pixels.is_empty(), programs: parse_programs(Some(&others.join(",")), &[]) }
+}
+
+/// [`mask_by_path`] for the program `hash`, a pixel program or not.
+pub fn mask_by_path_for(hash: u64, pixel: bool) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MASK_BY_PATH.with(std::cell::Cell::get) {
+        return on;
+    }
+    let asked = mask_by_path();
+    asked.pixels && pixel || asked.programs.has(hash)
+}
+
+/// The bits of `LARP_PS_KILL` ([`ps_kill`]).
+pub mod kill {
+    /// A kill in a branch only some lanes of a quad took, where a lane cannot ask the others and
+    /// all of them went on to the end: the killed ones are discarded there.
+    pub const AT_ONCE: u8 = 1;
+    /// A kill with next to nothing behind it: its quad is not asked there. The killed lanes go on
+    /// to the export right behind, which discards them as it does with the switch off.
+    pub const LAST: u8 = 2;
+    /// The first join of the live mask past such a kill as `AT_ONCE`'s where the lanes of a quad are
+    /// together again: the lanes of a quad with no live lane leave there. That the console has them
+    /// out of EXEC by then (`s_wqm` of the live mask) is taken as given: nothing here looks for it.
+    /// Not on an AMD host (`ps_kill_for`).
+    pub const TOGETHER: u8 = 4;
+    pub const ALL: u8 = AT_ONCE | LAST | TOGETHER;
+}
+
+/// `LARP_PS_KILL` (FAVELA s28-pixel, 23/12; off unless set): where a pixel program's killed lanes
+/// stop, a sum of [`kill`]'s bits (`1` + `2` + `4`; `7` all of them).
+///
+/// The console clears the killed lanes from its live mask at the kill, leaves when the wave has
+/// none left, and goes on with EXEC widened to the quads that still have one: the pixels of a dead
+/// quad cost nothing from there on. Here a lane leaves with its quad where the four are together
+/// at the kill (`Lower::quad_live`); a kill in a branch only some of them took (a leaf's alpha
+/// test: a third of the way into a tree's program) left them all running to the end, and a kill
+/// just before the export asked the quad (four lane reads) for nothing.
+///
+/// What is drawn is the same: a killed pixel writes nothing either way, and the ones that go on
+/// for their quad's derivatives still do (a discarded pixel runs on as a helper). In the key of
+/// the pixel programs ([`rules_for`]) and of no other. An AMD host does not get all of it
+/// (`ps_kill_for`).
+pub fn ps_kill() -> u8 {
+    static ASKED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| parse_ps_kill(std::env::var("LARP_PS_KILL").ok().as_deref()));
+    ps_kill_for(asked, lower::host_amd())
+}
+
+/// What a host does of the bits `asked`: an AMD one leaves [`kill::TOGETHER`] out. That bit asks a
+/// quad for its live lanes (`isHelperLane`, four `QuadReadLaneAt`) and has dead ones leave, in
+/// programs that did not before: the form that removed AMD devices under Windows ([`NoLiveQuads`]),
+/// which only the programs of a short list are kept from.
+fn ps_kill_for(asked: u8, amd: bool) -> u8 {
+    if amd { asked & !kill::TOGETHER } else { asked }
+}
+
+/// A sum of [`kill`]'s bits; anything else is off.
+fn parse_ps_kill(value: Option<&str>) -> u8 {
+    value.and_then(|v| v.trim().parse::<u8>().ok()).filter(|&v| v <= kill::ALL).unwrap_or(0)
+}
+
+/// [`ps_kill`] for this thread's tests or this run.
+pub(crate) fn ps_kill_now() -> u8 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_PS_KILL.with(std::cell::Cell::get) {
+        return bits;
+    }
+    ps_kill()
+}
+
+/// The bits of `LARP_PS_HALVES` ([`ps_halves`]).
+pub mod halves {
+    /// An interpolated half (`v_interp_p2_f16`) is the f32 the host interpolates with the 13 bits a
+    /// half has no room for cleared (MODE's round toward zero, which the title sets there) or as
+    /// the host's conversion rounds it, and what reads it as an f32 takes the f32. Where that saves
+    /// something (`inputs_pay`).
+    pub const INPUTS: u8 = 1;
+    /// An f32 narrowed to a native half that is a NaN is the host's NaN (the safe form,
+    /// [`native_fp16_safe`](super::native_fp16_safe), puts the console's sign and payload back).
+    pub const NANS: u8 = 2;
+    pub const ALL: u8 = INPUTS | NANS;
+
+    /// Whether [`INPUTS`] has anything to save where MODE rounds toward zero (`rtz`) or to nearest
+    /// even and the program's halves are native ones or numbers: not to nearest even without native
+    /// halves, nor on an AMD host without them, whose own conversion rounds toward zero in one
+    /// operation (`Lower::f16_bits`), which the cut would only be added to.
+    pub(crate) fn inputs_pay(rtz: bool, native: bool, amd: bool) -> bool {
+        native || rtz && !amd
+    }
+}
+
+/// `LARP_PS_HALVES` (FAVELA s28-pixel, 23/12; off unless set): how a pixel program's 16-bit floats
+/// are made of f32 ones, a sum of [`halves`]' bits (`1` + `2`; `3` both).
+///
+/// The title interpolates most of a material's attributes as halves rounded toward zero, which no
+/// host instruction does, so each of them went by the bits of the number: 26 operations with six
+/// compares and six selects, at the head of the program, for every pixel. That was a fifth of the
+/// instructions of a grass pixel, and the NaN put back after each `fptrunc` a fifth of a program
+/// of 16-bit arithmetic (counted 23/12).
+///
+/// `1` gives the console's half bit for bit where it is a normal one (from 2^-14 on); below that it
+/// may be its neighbour, 2^-24 away, and from 65,536 on it is infinite, not the largest half (only a
+/// helper lane, which interpolates past the triangle's edge, can get there from vertices that are
+/// halves). An attribute read flat keeps its bits as they are (it may be a packed number). `2`
+/// changes only which NaN a NaN is. In the key of the pixel programs ([`rules_for`]) and of no other.
+pub fn ps_halves() -> u8 {
+    static ASKED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| parse_ps_halves(std::env::var("LARP_PS_HALVES").ok().as_deref()))
+}
+
+/// A sum of [`halves`]' bits; anything else is off.
+fn parse_ps_halves(value: Option<&str>) -> u8 {
+    value.and_then(|v| v.trim().parse::<u8>().ok()).filter(|&v| v <= halves::ALL).unwrap_or(0)
+}
+
+/// [`ps_halves`] for this thread's tests or this run.
+pub(crate) fn ps_halves_now() -> u8 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_PS_HALVES.with(std::cell::Cell::get) {
+        return bits;
+    }
+    ps_halves()
+}
+
+/// Runs `f` with [`ps_halves`] saying `bits` on the current thread (tests only).
+#[cfg(test)]
+pub(crate) fn with_ps_halves<R>(bits: u8, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&TEST_PS_HALVES, Some(bits), f)
+}
+
+/// What `LARP_MASK_BY_PATH`, `LARP_PS_KILL` and `LARP_PS_HALVES` did since the start, in the
+/// translations made in this run (one read from the disk cache makes none): programs lowered with
+/// masks by path, the steps their masks would have taken, the steps they took, kills discarded at
+/// once, kills whose quad was not asked, places a dead quad now leaves from, interpolated halves
+/// made without the bit path, and halves whose NaN is the host's.
+static PIXEL_MASKS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// [`PIXEL_MASKS`] as they stand.
+pub fn pixel_masks_done() -> [u64; 8] {
+    std::array::from_fn(|k| PIXEL_MASKS[k].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(crate) fn count_pixel_masks(done: [u64; 8]) {
+    for (total, n) in PIXEL_MASKS.iter().zip(done) {
+        if n != 0 {
+            total.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Runs `f` with [`mask_by_path_for`] saying `path` for every program and [`ps_kill`] saying
+/// `kills` on the current thread (tests only).
+#[cfg(test)]
+pub(crate) fn with_pixel_masks<R>(path: bool, kills: u8, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&TEST_MASK_BY_PATH, Some(path), || {
+        crate::with_translation_setting(&TEST_PS_KILL, Some(kills), f)
+    })
+}
+
 /// `LARP_PAIRS_OVER_SPLIT` (FAVELA s27-shader, 22/12; off unless set): a console wave64 compute
 /// program named, whose exact form for a host of 32-lane waves waits at more group barriers
 /// than the title's, runs as lane pairs instead ([`lane_pairs`]: exact, no barrier of its own)
@@ -1655,6 +3235,52 @@ pub fn pairs_over_split_for(hash: u64) -> bool {
     pairs_over_split().has(hash)
 }
 
+//~ ray tracing
+/// What `LARP_TUNED_PROGRAMS=padrao` names: the programs with a form written for them
+/// (`by_hash/tuned.rs`) but the two that run in halves, which are the particles'
+/// (`2561af9577c47289`, `660814153af43185`: by name or with `todos`). The sun shadows' classifiers,
+/// with ray tracing and without (CS_WriteRTClassificationResults,
+/// CS_WriteRasterClassificationResults, CS_CalcRTClassificationListCounts,
+/// CS_CalcRasterClassificationListCounts), CS_ComputeLuminanceBilateralGrid, CS_VirtualTable_SortJobs,
+/// CSGenerateHairIB, CS_MinMaxDilate5x5, and the two builds of CS_GenerateRayBinOffsets.
+pub const TUNED_PROGRAMS_USUAL: &[u64] = &[
+    0x4e9b_58cc_637d_9272, 0xb8f3_f797_9d6b_bc50, 0x6735_3810_417f_6c19, 0xeae3_498e_6553_afa8,
+    0xfd46_5200_3220_8bed, 0xb131_7a69_b110_72be, 0x4842_6bae_580a_080c, 0x10ef_cf59_eb60_cca7,
+    0x9d1d_228b_02e5_6a96, 0x2809_db6c_31de_483d,
+];
+
+/// `LARP_TUNED_PROGRAMS` (FAVELA s28-campeoes, 23/12; off unless set): of the programs with a form
+/// written for hosts of 32-lane waves (`by_hash/tuned.rs`: the same results without the group
+/// barriers, the group memory accesses, the repeated work and the waits for one read after another
+/// that the title's code costs there), those named run it. In the key of the programs it names
+/// ([`rules_for`]) and of no other.
+pub fn tuned_programs() -> &'static Programs {
+    static LIST: std::sync::OnceLock<Programs> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_programs(std::env::var("LARP_TUNED_PROGRAMS").ok().as_deref(), TUNED_PROGRAMS_USUAL))
+}
+
+/// [`tuned_programs`] for the program `hash`.
+pub fn tuned_for(hash: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TUNED.with(std::cell::Cell::get) {
+        return on;
+    }
+    tuned_programs().has(hash)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`tuned_for`] for the tests of this thread.
+    static TEST_TUNED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`tuned_for`] saying `on` for every program on the current thread.
+#[cfg(test)]
+pub(crate) fn with_tuned<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&TEST_TUNED, Some(on), f)
+}
+
+//~ end
 thread_local! {
     /// The group barriers that wait in the last module finished on this thread.
     static WAITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1663,6 +3289,20 @@ thread_local! {
     static TEST_LDS_JOIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static TEST_PAIRS_OVER_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`early_reads_passes`] for the tests of this thread.
+    #[cfg(test)]
+    static TEST_EARLY_READS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// [`with_pixel_masks`].
+    #[cfg(test)]
+    static TEST_MASK_BY_PATH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static TEST_PS_KILL: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// [`with_ps_halves`].
+    #[cfg(test)]
+    static TEST_PS_HALVES: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// [`early_reads_mesh_passes`] for the tests of this thread.
+    #[cfg(test)]
+    static TEST_EARLY_READS_MESH: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn note_waits(n: u32) {
@@ -1776,6 +3416,22 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] of a mesh program of [`meshcut`]'s table, as the variant that draws its
+/// meshlets in pieces (`LARP_MESHLET_CUT`): a group of one host wave, [`meshcut::PIECE`]
+/// vertices and triangles, that reads the meshlets from the root view [`SLOT_MESHLET_CUT`] (a
+/// buffer of pieces of the host's, [`meshlets::cut`]) and all else as the program does. An error
+/// for any other program, and for one that reads its meshlets in a way that view does not serve.
+pub fn translate_meshlet_cut(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let what = |what| ShaderError::Unsupported { offset: 0, what };
+    let c = Container::parse(container)?;
+    let place = meshcut::meshlet_cut(by_hash::hash(&c)).ok_or(what("a program with no place in the table of pieces"))?;
+    let shader = lower::with_meshlet_cut((place.table, place.entry), || translate(container))?;
+    if !shader.root_srvs.contains(&SLOT_MESHLET_CUT) {
+        return Err(what("a program for pieces that reads no meshlets"));
+    }
+    Ok(shader)
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -2628,6 +4284,23 @@ fn choose_form(
             return local.map(|(shader, _)| shader);
         }
     }
+//~ ray tracing
+    // FAVELA (`LARP_TUNED_PROGRAMS`): a program whose results do not depend on which lanes share a
+    // wave ([`by_hash::Waves::Halves`]): each host wave as a wave of its own, the quads of its
+    // samples with derivatives whole if a form comes of it.
+    if by_hash::halves_alone(c) && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
+        let form = || lower::with_halves_alone(|| widen(c, native, p, false));
+        let done = |r: &Result<(Form, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let mut local = lower::with_whole_quads(form);
+        if !done(&local) {
+            local = form();
+        }
+        if done(&local) {
+            FORM.set(("local waves, each half's own (by hash)", Fit::Exact));
+            return local.map(|(shader, _)| shader);
+        }
+    }
+//~ end
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host that runs the console's waves (64 lanes,
     // AMD) refused where not every lane runs: once more without its early-outs, then
@@ -3335,6 +5008,9 @@ fn emit_program(
         lower::forget_quads_away();
         lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
     };
+    // (`LARP_PROMOTE_BY_CHAIN`: the places are ranked once for the lowerings below, and once
+    // more where the block of list words is given up: a word read from the list waits longer)
+    let _ranking = lower::by_chain_wanted().then(lower::Kept::new);
     let mut l = lowered()?;
     // Promoted table constant views (`LARP_PROMOTE_TABLE_CBV`) where the
     // stage's real root signature cost passes its room (the planner only
@@ -3351,27 +5027,50 @@ fn emit_program(
         // whose root view costs a dword more than the lists' table: where the
         // stage does not fit with it and no word left, it is lowered as with
         // that switch off, so no promoted view is given up for the block.
+        // With `LARP_PROMOTE_BY_CHAIN` the promoted views ranked last go before the block,
+        // down to one: what they save is less than the lists read again for want of it.
+        // (`None`: no limit of these is set, so one in force around this translation stays, as
+        // that of the unpromoted translations.)
+        let again = |views: Option<usize>, block: bool, kept: Option<usize>| {
+            let lists = || {
+                lower::with_list_block_allowed(block, || match kept {
+                    Some(most) => lower::with_list_word_limit(most, lowered),
+                    None => lowered(),
+                })
+            };
+            match views {
+                Some(most) => lower::with_promotion_limit(most, lists),
+                None => lists(),
+            }
+        };
         let mut kept = words(&l);
         let mut block = true;
+        let mut views = None;
         loop {
             while kept > 0 && cost(&l) > cap {
                 kept = kept.saturating_sub(((cost(&l) - cap) as usize).max(1));
-                l = lower::with_list_block_allowed(block, || lower::with_list_word_limit(kept, lowered))?;
+                l = again(views, block, Some(kept))?;
                 kept = kept.min(words(&l));
             }
             if cost(&l) <= cap || l.list_block.is_empty() {
                 break;
             }
+            if lower::by_chain_wanted() && l.promoted_cbvs.len() > 1 {
+                let over = (cost(&l) - cap).div_ceil(2) as usize;
+                views = Some(l.promoted_cbvs.len().saturating_sub(over).max(1));
+                l = again(views, block, Some(kept))?;
+                kept = kept.min(words(&l));
+                continue;
+            }
             block = false;
-            l = lower::with_list_block_allowed(false, lowered)?;
+            l = again(views, block, None)?;
             kept = words(&l);
         }
-        let lowered = || lower::with_list_block_allowed(block, || lower::with_list_word_limit(kept, lowered));
         let mut most = l.promoted_cbvs.len();
         while most > 0 && cost(&l) > cap {
             let over = (cost(&l) - cap).div_ceil(2) as usize;
             most = most.saturating_sub(over.max(1));
-            l = lower::with_promotion_limit(most, lowered)?;
+            l = again(Some(most), block, Some(kept))?;
             most = most.min(l.promoted_cbvs.len());
         }
     }
