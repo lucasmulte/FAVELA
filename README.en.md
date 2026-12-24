@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.6.29" src="https://img.shields.io/badge/version-0.6.29-107c10">
+  <img alt="Version 0.6.30" src="https://img.shields.io/badge/version-0.6.30-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Engine licensed under GPL-3.0" src="https://img.shields.io/badge/engine-GPL--3.0-2f6fb5">
 </p>
@@ -115,7 +115,12 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.29**, with the engine <!--motor-0.6.29-->**FAVELA-45** (commit [`9ff13c6`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Version 0.6.30**, with the engine <!--motor-0.6.30-->**motor a definir**<!--/motor-->:
+
+- **Faster engine:** 4.5 to 5 ms less per frame in still scenes, at 4K with everything on Ultra, measured on one PC only. With the city full, that PC still runs at 20 to 25 FPS.
+- **The right controller on Home:** yours shows with its own name and drawing.
+
+In 0.6.29:
 
 - **Comparison pictures** beside the options, in the launcher and in F10.
 - **Your controller, drawn**, with every button clickable: DualSense, Xbox, keyboard and mouse, and others.
@@ -151,7 +156,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 **The first start of this version takes longer than usual:** the shaders are prepared again, once.
 
-Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.29) and the [changelog](CHANGELOG.md).
+Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.30) and the [changelog](CHANGELOG.md).
 
 <a id="problems"></a>
 
@@ -188,7 +193,7 @@ FAVELA is free for everyone and stays that way. If you want to help, it is optio
 The engine is **GPL-3.0-or-later** and exists thanks to the community's free projects: VIctory, larp, ReLarpory, Darner, VODKA and many others. **Every name, with what each one brought, is in [CREDITOS.md](CREDITOS.md) and, for the benchmark places, in [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-In 0.6.28 and 0.6.29: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage.<!--/creditos-versao-->
+From 0.6.28 to 0.6.30: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage.<!--/creditos-versao-->
 
 The source that matches the installer is in [`motor/`](motor/), at the commit named in [`LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md). The launcher is distributed as a binary, with its terms in the installation's `licenses` folder. The NVIDIA (DLSS, Reflex, Streamline) and AMD (FidelityFX) components are official and follow their own licences. The Manrope font uses the SIL OFL 1.1.
 

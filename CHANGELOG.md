@@ -2,8 +2,83 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.30
+Lançador 0.6.30 + motor <!--motor-0.6.30-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.30/motor)).
+
+Quem está na 0.6.29, na 0.6.28, na 0.6.26 ou na 0.6.25 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+**O motor ficou mais rápido.** São 44 cortes de trabalho repetido, ligados de fábrica, sem baixar nenhuma opção gráfica.
+
+Medido em **um só PC** (processador Intel, NVIDIA RTX 5090 de notebook), em 4K, tudo no Ultra com ray tracing no Ultra, DLSS Equilibrado, sem geração de quadros:
+
+| Cena parada | Antes | Agora |
+|---|---|---|
+| Posto | 35,4 ms (28 FPS) | 30,9 ms (32 FPS) |
+| Varanda | 39,8 ms (25 FPS) | 35,2 ms (28 FPS) |
+| Deque | 42,9 ms (23 FPS) | 37,7 ms (26 a 27 FPS) |
+
+**Com a cidade cheia de trânsito e pessoas, o mesmo PC ainda fica entre 20 e 25 FPS com tudo no Ultra em 4K.** Não medimos quanto a 0.6.30 melhora nesse caso. É o próximo alvo.
+
+### Conserta
+
+- **Controle no Início:** um DualSense, um controle de Xbox ou qualquer outro aparecia como um controle genérico. Agora aparece com o nome e o desenho certos.
+
+### Ainda não foi provado
+
+- **Imagem:** os cortes foram feitos para não mudar a imagem, mas a comparação de fotos desta versão ainda não terminou. Se você vir algo diferente da 0.6.29, use **Reportar problema** no lançador.
+- **Partida longa:** esta versão ainda não passou pelo nosso teste de partida longa.
+- **Ritmo:** no deque, o tempo entre um quadro e outro variou mais do que antes nas nossas medidas.
+- **Benchmark:** o jogo pode fechar logo no começo, quando o benchmark muda de lugar. Já acontecia antes desta versão.
+- **Placas AMD e Intel e processadores AMD:** nada foi testado neles. Nas placas que não são NVIDIA, só entram os cortes do processador.
+- **Online entre dois PCs:** ainda não fizemos uma partida real de ponta a ponta.
+
+Se esta versão for pior no seu PC, instale a [0.6.29](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.29) por cima.
+
+### Instalar
+
+Baixe o `FAVELA-Setup-0.6.30.exe`. A primeira abertura demora mais, porque o motor novo prepara os shaders outra vez. O instalador não tem assinatura digital, então o Windows pode mostrar um aviso. O SHA-256 está nesta página, para você conferir o arquivo. Você precisa da sua própria cópia do jogo, obtida legalmente: não há arquivo do jogo aqui nem no instalador.
+
+Motor **FAVELA-46**, commit `3be5951`.
+
+### English
+
+If you are on 0.6.29, 0.6.28, 0.6.26 or 0.6.25, update with one click in the launcher. Saves, settings and mods stay as they are.
+
+**The engine is faster.** 44 cuts of repeated work, on from the start, without lowering any graphics option.
+
+Measured on **one PC only** (Intel processor, NVIDIA RTX 5090 Laptop), at 4K, everything on Ultra with ray tracing on Ultra, DLSS Balanced, no frame generation:
+
+| Still scene | Before | Now |
+|---|---|---|
+| Gas station | 35.4 ms (28 FPS) | 30.9 ms (32 FPS) |
+| Balcony | 39.8 ms (25 FPS) | 35.2 ms (28 FPS) |
+| Deck | 42.9 ms (23 FPS) | 37.7 ms (26 to 27 FPS) |
+
+**With the city full of traffic and people, the same PC still runs at 20 to 25 FPS with everything on Ultra at 4K.** We have not measured how much 0.6.30 helps there. It is the next target.
+
+**Fixes**
+
+- **Controller on Home:** a DualSense, an Xbox controller or any other showed as a generic controller. It now shows with the right name and drawing.
+
+**Not proven yet**
+
+- **Picture:** the cuts were made not to change the picture, but the photo comparison of this version is not finished. If you see anything different from 0.6.29, use **Report a problem** in the launcher.
+- **Long session:** this version has not been through our long session test yet.
+- **Pacing:** on the deck, the time from one frame to the next varied more than before in our measurements.
+- **Benchmark:** the game may close at the very start, when the benchmark changes place. It already happened before this version.
+- **AMD and Intel graphics cards, and AMD processors:** nothing was tested on them. On cards other than NVIDIA only the processor's cuts are on.
+- **Online between two PCs:** we have not yet played a real session from end to end.
+
+If this version is worse on your PC, install [0.6.29](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.29) over it.
+
+**Install**
+
+Download `FAVELA-Setup-0.6.30.exe`. The first start takes longer, because the new engine prepares the shaders again. The installer is not digitally signed, so Windows may show a warning. Its SHA-256 is on this page, so you can check the file. You need your own copy of the game, obtained legally: there are no game files here or in the installer.
+
+Engine **FAVELA-46**, commit `3be5951`.
+
 ## 0.6.29
-Lançador 0.6.29 + motor <!--motor-0.6.29-->**FAVELA-45** (commit [`9ff13c6`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.29/motor)).
+Lançador 0.6.29 + motor **FAVELA-45** (commit [`9ff13c6`](https://github.com/lucasmulte/FAVELA/tree/v0.6.29/motor)), GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.29/motor)).
 
 Quem está na 0.6.28, na 0.6.26 ou na 0.6.25 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 

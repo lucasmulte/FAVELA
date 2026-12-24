@@ -8,7 +8,7 @@ Repository: https://github.com/lucasmulte/FAVELA
 Download: https://github.com/lucasmulte/FAVELA/releases/latest
 License: GPL-3.0-or-later (engine); launcher distributed in binary form with its terms in the install folder
 Languages: Portuguese (pt-BR) and English
-Current version: 0.6.29
+Current version: 0.6.30
 
 ## What it is
 

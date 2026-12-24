@@ -3,7 +3,7 @@
 *[Versão em português](PROBLEMAS-CONHECIDOS.md) · [Back to the start](../README.en.md)*
 
 <!--conhecidos-->
-List for version **0.6.29**. If you see another defect, use **Report a problem** in the launcher.
+List for version **0.6.30**. If you see another defect, use **Report a problem** in the launcher.
 
 - **A car that turns black for a moment:** in one of our tests on December 20, with an earlier version, two cars lost their texture, turned almost black and came back right away. It was seen once, we do not know the cause yet and there is no fix in this version. If you see it, tell us through **Report a problem**.
 - **Noisy reflections in the rain:** on wet ground, reflections can come out as broken patches and loose dots. Seen with Ray Reconstruction off.

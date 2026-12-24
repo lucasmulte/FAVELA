@@ -14,7 +14,7 @@ body:
     attributes:
       label: Versão do FAVELA / FAVELA version
       description: Aparece no rodapé do lançador. / Shown at the bottom of the launcher.
-      placeholder: "0.6.29"
+      placeholder: "0.6.30"
     validations:
       required: true
   - type: dropdown
