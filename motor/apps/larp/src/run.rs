@@ -21,7 +21,11 @@ pub fn run(
 
     // FAVELA: crashes are reported from the first line on (to the crash log once its place
     // is known, below), not only once the title is about to run.
-    larp_loader::report_crashes();
+    larp_loader::report_crashes();    // FAVELA (noite de 25/12, bloco 3): the crash dump's arena lines read
+    // the pager's map through this pointer; only used with
+    // `LARP_CRASH_ARENA_DUMP` set.
+    larp_loader::describe_arena_with(larp_hle::pager::describe);
+
     // Before anything else lands below 4 GiB: room for the title's
     // 32-bit graphics heap (`LARP_LOW_WINDOW_MB`).
     if execute {

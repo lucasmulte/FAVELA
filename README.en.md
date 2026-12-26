@@ -115,7 +115,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.31**, with the engine <!--motor-0.6.31-->**motor a definir**<!--/motor-->:
+**Version 0.6.31**, with the engine <!--motor-0.6.31-->**FAVELA-47** (commit [`519084c`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **No more closing by itself mid-game:** the internal completion line was unstuck; in the 480-second test at the gas station, no freeze and no closing.
 - **Black buildings with ray tracing on Low:** the fix is in this version; in-game verification is still in progress.

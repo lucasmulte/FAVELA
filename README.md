@@ -115,7 +115,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.31**, com o motor <!--motor-0.6.31-->**motor a definir**<!--/motor-->:
+**Versão 0.6.31**, com o motor <!--motor-0.6.31-->**FAVELA-47** (commit [`519084c`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Sem fechar sozinho no meio da partida:** a fila interna de conclusão foi destravada; no teste de 480 segundos no posto, nenhum congelamento e nenhuma queda.
 - **Prédios pretos no ray tracing Baixo:** a correção entrou nesta versão; a verificação em jogo segue em andamento.

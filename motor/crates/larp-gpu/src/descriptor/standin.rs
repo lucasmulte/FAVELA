@@ -125,7 +125,30 @@ pub(super) fn shown(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     if is_occlusion_image(&asked) {
         return occlusion_far() && far_shown(at);
     }
-    neutral() && Neutral::of(&asked).is_some_and(|kind| title_wrote(view) && kind.shown(&asked, at))
+    neutral() && covered(view).is_some_and(|kind| kind.shown(&asked, at))
+}
+
+/// The stand-in that covers `view`, if one does: [`shown`]'s choice
+/// before the device is asked, kept apart so it is seen without one.
+fn covered(view: &View) -> Option<Neutral> {
+    let kind = Neutral::of(&Asked::of(view)?)?;
+    wrote_enough(kind, view).then_some(kind)
+}
+
+/// Whether a view's zeros would be a missing texture's and not its
+/// contents, for a stand-in of `kind`: [`title_wrote`], except that a
+/// palette ([`Neutral::D1`]) is not asked whether its write was told.
+/// A palette's zeros are never its contents — they are black houses —
+/// and the telling is the tracker's word for a write it can have missed
+/// the way it missed the texture itself; that the host neither renders
+/// to nor writes the texture is still asked, as there.
+fn wrote_enough(kind: Neutral, view: &View) -> bool {
+    match (kind, view) {
+        (Neutral::D1, View::Shader(r, _)) => {
+            crate::resource::title_fills(*r as crate::object::This)
+        }
+        _ => title_wrote(view),
+    }
 }
 
 /// The stand-ins of colour textures, one for each kind of view: gray, half
@@ -136,7 +159,10 @@ pub(super) fn shown(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
 /// unpacking of colour). Not for a view of one channel (a mask), of 16 bits
 /// a channel or more (data), of integers, of signed values (zero is their
 /// middle) or of depth, nor for 3D textures (grids of lights and fires,
-/// where zero is nothing here): they keep the null view.
+/// where zero is nothing here): they keep the null view. A 1D view is
+/// the palette itself, not a mask: it is covered in any format a palette
+/// is held in ([`palette_format`]), and without being asked whether its
+/// write was told ([`wrote_enough`]).
 ///
 /// From this project's old engine (94e0df2f, a41ce482, 8fdf4fe6 and the
 /// slices), which has the array's slices and the formats from VIctory-xmem
@@ -206,14 +232,30 @@ fn component_mapping(holds: [bool; 4], mapping: u32) -> u32 {
     })
 }
 
+/// Whether a format can hold a palette: a colour format, or a colour
+/// carrier of one or two channels — a weight (R8, R16: float, unorm,
+/// snorm), a pair (R8G8), a float (R32), a block of one channel (BC4).
+/// Not integers (an index table's zeros are its own), not depth, not
+/// data of several channels.
+fn palette_format(format: u32) -> bool {
+    colour(format).is_some() || matches!(format, 41 | 49 | 54 | 56 | 58 | 61 | 63 | 80 | 81)
+}
+
 impl Neutral {
     const ALL: [Neutral; 4] = [Neutral::D1, Neutral::D2, Neutral::D2Array, Neutral::Cube];
 
     /// The stand-in for a view; none: its null view.
     fn of(asked: &Asked) -> Option<Neutral> {
+        let dimension = D3D12_SRV_DIMENSION(asked.dimension as i32);
+        // A 1D texture is a palette: in one channel, in half floats, in
+        // a block of one channel it is a palette still, and a null one
+        // is black houses. The formats `colour` refuses are refused as
+        // 2D masks and data; a palette is neither.
+        if matches!(dimension, D3D12_SRV_DIMENSION_TEXTURE1D | D3D12_SRV_DIMENSION_TEXTURE1DARRAY) {
+            return palette_format(asked.format).then_some(Neutral::D1);
+        }
         let (_, high) = colour(asked.format)?;
-        match D3D12_SRV_DIMENSION(asked.dimension as i32) {
-            D3D12_SRV_DIMENSION_TEXTURE1D | D3D12_SRV_DIMENSION_TEXTURE1DARRAY => Some(Neutral::D1),
+        match dimension {
             D3D12_SRV_DIMENSION_TEXTURE2D => Some(Neutral::D2),
             D3D12_SRV_DIMENSION_TEXTURE2DARRAY => Some(Neutral::D2Array),
             D3D12_SRV_DIMENSION_TEXTURECUBE | D3D12_SRV_DIMENSION_TEXTURECUBEARRAY if !high => Some(Neutral::Cube),
@@ -463,7 +505,7 @@ mod tests {
     }
 
     fn stand_in(view: &View) -> Option<Neutral> {
-        Asked::of(view).and_then(|a| Neutral::of(&a)).filter(|_| title_wrote(view))
+        covered(view)
     }
 
     #[test]
@@ -492,6 +534,28 @@ mod tests {
         let View::Placed(_, resource, desc) = placed((256, 256), 28, 0, 4, 28) else { unreachable!() };
         assert_eq!(stand_in(&View::Placed(true, resource, desc)), None);
         assert_eq!(stand_in(&View::Shader(0, None)), None);
+    }
+
+    #[test]
+    fn a_palette_is_covered_in_a_palette_s_formats() {
+        let of = |dimension, format| stand_in(&placed((256, 1), format, 0, dimension, format));
+        // A palette in one channel (unorm, snorm), in a pair, in half
+        // and full floats, in a block of one channel: covered, as a 1D
+        // view and as a 1D array. (Before, only the colour formats were:
+        // a palette in one of these read zeros, and far houses were black.)
+        for format in [61, 63, 49, 54, 56, 58, 41, 80, 81] {
+            assert_eq!(of(2, format), Some(Neutral::D1), "{format}");
+            assert_eq!(of(3, format), Some(Neutral::D1), "{format}");
+        }
+        // The same formats as 2D views keep the null view: masks and data.
+        for format in [61, 80, 41] {
+            assert_eq!(of(4, format), None, "{format}");
+        }
+        // Integers, several channels and the unknown are not palettes,
+        // in 1D either.
+        for format in [62, 64, 42, 43, 2, 10, 0] {
+            assert_eq!(of(2, format), None, "{format}");
+        }
     }
 
     #[test]

@@ -171,6 +171,93 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     size != 0 && at >= base && at.checked_add(len).is_some_and(|range_end| range_end <= end)
 }
 
+/// What the allocator knows of `address`, in one line, for the crash dump
+/// (`LARP_CRASH_ARENA_DUMP`, whose reporter the front end points here at
+/// startup): the block that holds the address's page, its kind, its
+/// committed pages and where in it the page falls — in the committed part,
+/// or in the reserved tail no hand-out ever committed, which is where a
+/// read at a negative offset from a block's base lands when it falls
+/// before that block, on pages still reserved. `None` before [`open`].
+/// The state is only tried for, never waited on: this runs inside an
+/// exception report, on a thread that may itself hold the allocator.
+pub fn describe(address: usize) -> Option<String> {
+    let base = ARENA[0].load(Ordering::Relaxed);
+    let size = ARENA[1].load(Ordering::Acquire);
+    if base == 0 || size == 0 {
+        return None;
+    }
+    let end = base.checked_add(size)?;
+    if address < base || address >= end {
+        let (dist, side) =
+            if address < base { (base - address, "before") } else { (address - end, "past") };
+        return Some(format!(
+            "arena {base:#x}..{end:#x} ({size:#x} bytes): {address:#x} is {dist:#x} bytes {side} it"
+        ));
+    }
+    let off = address - base;
+    let head =
+        format!("arena {base:#x}..{end:#x}: {address:#x} at offset {off:#x}, page {}", off / PAGE);
+    let Ok(guard) = STATE.try_lock() else {
+        return Some(format!("{head}; the allocator's state was busy, no block map"));
+    };
+    let Some(st) = guard.as_ref() else {
+        return Some(format!("{head}; the allocator is not open"));
+    };
+    let page = st.page_of(address)?;
+    let mut text = head;
+    // The last block starting at or before the page, and the first after it.
+    let below = st.blocks.range(..=page).next_back();
+    let above = st.blocks.range(page + 1..).next();
+    let held = match below {
+        Some((first, b)) if page - *first < (1u32 << b.order) => Some((first, b)),
+        _ => None,
+    };
+    if let Some((first, b)) = held {
+        let span = (PAGE as u64) << b.order;
+        let within = page - *first;
+        let state =
+            if within < b.committed { "committed" } else { "in the RESERVED tail, never committed" };
+        text.push_str(&format!(
+            "; held by the block at {:#x} (page {first}, order {}, {span:#x} bytes, {:?}): \
+             its first {} of {} pages are committed, and this page ({} in) is {state}",
+            st.address(*first),
+            b.order,
+            b.kind,
+            b.committed,
+            1u32 << b.order,
+            within
+        ));
+    } else {
+        text.push_str("; no live block holds it (free, or given back)");
+        if let Some((first, b)) = below {
+            text.push_str(&format!(
+                "; the block below ends at {:#x} (page {first}, order {}, {:?}, {} committed pages)",
+                st.address(*first) + ((PAGE as u64) << b.order) as usize,
+                b.order,
+                b.kind,
+                b.committed
+            ));
+        }
+    }
+    if let Some((first, b)) = above {
+        text.push_str(&format!(
+            "; the block above starts at {:#x} (page {first}, order {}, {:?}, {} committed pages)",
+            st.address(*first),
+            b.order,
+            b.kind,
+            b.committed
+        ));
+    }
+    if let Some(small) = st.small.get(&page) {
+        text.push_str(&format!(
+            "; the page is a small page ({} chunks, slots used {:#06x})",
+            if small.gpu { "GPU" } else { "CPU" },
+            small.used
+        ));
+    }
+    Some(text)
+}
+
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in

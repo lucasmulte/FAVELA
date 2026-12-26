@@ -6952,8 +6952,12 @@ enum Late {
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
     /// A fence signalled behind the flights before it (a reference held:
-    /// larpcity 6e1c82a #3033).
-    Signal(crate::fence::FenceRef, u64),
+    /// larpcity 6e1c82a #3033), and the host queue it was signalled on:
+    /// under `LARP_RELAY_SIGNAL_EARLY` the relay may settle it once the
+    /// flights of that queue ahead of it in the line have run, without
+    /// waiting for a stuck flight of the other queue ahead of it
+    /// ([`take_early_signals`]).
+    Signal(crate::fence::FenceRef, u64, usize),
 }
 
 struct Line {
@@ -7008,17 +7012,128 @@ impl Line {
 
     // Porte de larpcity/larp 6e1c82a (#3033), GPL-3.0-or-later: o sinal
     // adiado segura a fence até ser posto ou descartado.
-    fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
+    fn push_signal(&mut self, fence: crate::object::This, value: u64, queue: usize) -> bool {
         if self.line.is_empty() && !self.settling {
             return false;
         }
-        self.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+        self.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value, queue));
         true
     }
 }
 
 fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
     crate::fence::set(fence.as_this(), value);
+}
+
+/// `LARP_RELAY_SIGNAL_EARLY` as shipped in 0.6.31: on from the start;
+/// only an explicit `0` or `off` turns it off. Read by
+/// [`relay_signal_early`].
+fn relay_signal_early_from(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"),
+    }
+}
+
+/// Whether a `Late::Signal` may be settled ahead of the line's order
+/// (`LARP_RELAY_SIGNAL_EARLY`; on from the start since 0.6.31, read once at
+/// start). On, the relay settles a signal once every flight of the
+/// signal's own host queue ahead of it in the line has run on the card,
+/// even while a flight of the other queue ahead of it has not: a stuck
+/// flight then no longer holds back the completion of everything behind
+/// it on the other queue. Signals of one fence still settle in the
+/// line's order, and flights and bottom-of-pipe writes are never landed
+/// out of order — only the signal, a value on one of the title's fences,
+/// which D3D12 orders only against its own queue's submissions, jumps.
+/// Off, the line lands exactly as before, in order.
+fn relay_signal_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = relay_signal_early_from(std::env::var("LARP_RELAY_SIGNAL_EARLY").ok().as_deref());
+        tracing::info!(on, "LARP_RELAY_SIGNAL_EARLY: a signal settles once its own queue's flights ahead of it in the line have run, ahead of a stuck flight of the other queue");
+        on
+    })
+}
+
+/// Signals settled ahead of the line's order under
+/// [`relay_signal_early`], in this run.
+static RELAY_EARLY_SIGNALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The relay's longest single wait for the card in this run, in
+/// microseconds, and how many of its waits reached the freeze threshold
+/// (700 ms). Read by the frame line's relay figures; never reset, so
+/// they are the run's own.
+static RELAY_WAIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RELAY_WAIT_LONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The flight the relay stands behind while it waits for the card: its
+/// number, its host queue, the fence value waited for, whether the wait
+/// is on the flight's copies' second step rather than on its own fence,
+/// and how many things stand in the line. Set by the relay before it
+/// waits and cleared when the wait ends; [`wait_card`] reads it to name
+/// the flight when a wait reaches the freeze threshold (700 ms), where
+/// the first word used to come only at 10 s.
+#[derive(Clone, Copy)]
+struct RelayStuck {
+    flight: u64,
+    queue: usize,
+    target: u64,
+    hop: bool,
+    behind: usize,
+}
+
+static RELAY_STUCK: Mutex<Option<RelayStuck>> = Mutex::new(None);
+
+fn relay_stuck() -> Option<RelayStuck> {
+    *RELAY_STUCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes out of the line, in the line's order, the signals that may be
+/// settled ahead of it under [`relay_signal_early`]: a signal whose own
+/// host queue's flights ahead of it in the line have all run on the
+/// card — the card's fence for that queue reached each flight's value
+/// and each flight's copies' second step has run. A signal is never
+/// taken ahead of an untaken signal of the same fence, so one fence's
+/// values still settle in order; flights and writes are never taken.
+fn take_early_signals(line: &mut Vec<Late>, completed: [u64; 2]) -> Vec<Late> {
+    take_early_signals_with(line, completed, |second| {
+        crate::copyback::hop::landable(std::iter::once(second)) == 1
+    })
+}
+
+/// [`take_early_signals`], with whether a flight's second step has run
+/// asked of `second_done` (the card's hop fence, in the run).
+fn take_early_signals_with(
+    line: &mut Vec<Late>,
+    completed: [u64; 2],
+    second_done: impl Fn(Option<u64>) -> bool,
+) -> Vec<Late> {
+    let mut taken = Vec::new();
+    let mut kept = Vec::with_capacity(line.len());
+    let mut blocked: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Per host queue: every flight of it seen so far, in line order, has run.
+    let mut clear = [true; 2];
+    for item in line.drain(..) {
+        match item {
+            Late::Run(flight) => {
+                if flight.fence > completed[flight.queue] || !second_done(flight.second) {
+                    clear[flight.queue] = false;
+                }
+                kept.push(Late::Run(flight));
+            }
+            Late::Signal(fence, value, queue) => {
+                let key = fence.as_this() as usize;
+                if clear[queue] && !blocked.contains(&key) {
+                    taken.push(Late::Signal(fence, value, queue));
+                } else {
+                    blocked.insert(key);
+                    kept.push(Late::Signal(fence, value, queue));
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    *line = kept;
+    taken
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line::new());
@@ -8061,13 +8176,15 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
-/// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
+/// did; if not the caller sets the fence now. `queue` is the signal's
+/// own host queue ([`crate::queues::for_kind`] of the queue it was
+/// signalled on), remembered in the line for [`take_early_signals`].
+pub(crate) fn late_signal(fence: crate::object::This, value: u64, queue: usize) -> bool {
     if !late() {
         return false;
     }
     let mut line = line();
-    if !line.push_signal(fence, value) {
+    if !line.push_signal(fence, value, queue) {
         return false;
     }
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
@@ -8117,14 +8234,14 @@ mod late_signal_tests {
         let f3 = make_fence(0);
 
         // Idle line does not enqueue or retain.
-        assert!(!line.push_signal(f1, 7));
+        assert!(!line.push_signal(f1, 7, crate::queues::GRAPHICS));
         assert_eq!(refs(f1), 1);
 
         // While a flight is settling, late signals retain their fence.
         line.settling = true;
-        assert!(line.push_signal(f1, 7));
+        assert!(line.push_signal(f1, 7, crate::queues::GRAPHICS));
         assert_eq!(refs(f1), 2);
-        assert!(line.push_signal(f2, 9));
+        assert!(line.push_signal(f2, 9, crate::queues::GRAPHICS));
         assert_eq!(refs(f2), 2);
 
         // Title releases f1 before settle: the deferred Late::Signal keeps it alive.
@@ -8134,7 +8251,7 @@ mod late_signal_tests {
         // Settle both signals: f1 is written safely then freed on drop; f2 reaches 9 and drops to 1.
         for item in line.line.drain(..) {
             match item {
-                Late::Signal(fence, value) => settle_late_signal(fence, value),
+                Late::Signal(fence, value, _) => settle_late_signal(fence, value),
                 _ => unreachable!("only Late::Signal items queued"),
             }
         }
@@ -8143,11 +8260,180 @@ mod late_signal_tests {
         assert_eq!(release_com(f2), 0);
 
         // Dropping an unsettled Late::Signal also releases its fence reference.
-        assert!(line.push_signal(f3, 11));
+        assert!(line.push_signal(f3, 11, crate::queues::GRAPHICS));
         assert_eq!(refs(f3), 2);
         line.line.clear();
         assert_eq!(refs(f3), 1);
         assert_eq!(release_com(f3), 0);
+    }
+}
+
+#[cfg(test)]
+mod relay_early_tests {
+    use super::{Flight, Late, relay_signal_early_from, settle_late_signal, take_early_signals_with};
+    use crate::object::{S_OK, This};
+
+    fn make_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+            S_OK
+        );
+        out
+    }
+
+    fn release(obj: This) -> u32 {
+        let rel: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+        rel(obj)
+    }
+
+    fn flight(number: u64, queue: usize, fence: u64, second: Option<u64>) -> Late {
+        Late::Run(Flight {
+            number,
+            queue,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: crate::cardzones::Sending::default(),
+            second,
+        })
+    }
+
+    fn signal(fence: This, value: u64, queue: usize) -> Late {
+        Late::Signal(crate::fence::FenceRef::retain(fence), value, queue)
+    }
+
+    /// The line's shape, as (kind, mark) pairs: a flight (0, its number),
+    /// a write (1, 0), a signal (2, its value).
+    fn shape(line: &[Late]) -> Vec<(u8, u64)> {
+        line.iter()
+            .map(|l| match l {
+                Late::Run(f) => (0, f.number),
+                Late::Write(..) => (1, 0),
+                Late::Signal(_, v, _) => (2, *v),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_key_is_on_unless_asked_off() {
+        assert!(relay_signal_early_from(None));
+        assert!(!relay_signal_early_from(Some("0")));
+        assert!(!relay_signal_early_from(Some("off")));
+        assert!(relay_signal_early_from(Some("2")));
+        assert!(relay_signal_early_from(Some("1")));
+        assert!(relay_signal_early_from(Some("on")));
+        assert!(relay_signal_early_from(Some(" true ")));
+    }
+
+    #[test]
+    fn a_signal_settles_ahead_of_a_stuck_flight_of_the_other_queue() {
+        let f = make_fence(0);
+        let mut line = vec![
+            flight(1, crate::queues::GRAPHICS, 10, None),
+            signal(f, 5, crate::queues::COMPUTE),
+            flight(2, crate::queues::COMPUTE, 3, None),
+        ];
+        // The graphics flight has not run (0 of 10); the compute queue's
+        // fence has reached 3. The signal's own queue has no flight ahead
+        // of it in the line, so it is taken, and settles for real.
+        let taken = take_early_signals_with(&mut line, [0, 3], |_| true);
+        assert_eq!(shape(&taken), vec![(2, 5)]);
+        assert_eq!(shape(&line), vec![(0, 1), (0, 2)]);
+        for item in taken {
+            match item {
+                Late::Signal(fence, value, _) => settle_late_signal(fence, value),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(crate::fence::value(f), 5);
+        drop(line);
+        assert_eq!(release(f), 0);
+    }
+
+    #[test]
+    fn a_signal_waits_for_a_stuck_flight_of_its_own_queue() {
+        let f = make_fence(0);
+        let mut line = vec![
+            flight(1, crate::queues::GRAPHICS, 10, None),
+            signal(f, 5, crate::queues::GRAPHICS),
+        ];
+        let taken = take_early_signals_with(&mut line, [0, 0], |_| true);
+        assert!(taken.is_empty());
+        assert_eq!(shape(&line), vec![(0, 1), (2, 5)]);
+        drop(line);
+        assert_eq!(release(f), 0);
+    }
+
+    #[test]
+    fn one_fences_signals_never_pass_each_other() {
+        let f = make_fence(0);
+        let mut line = vec![
+            flight(1, crate::queues::GRAPHICS, 10, None),
+            signal(f, 5, crate::queues::GRAPHICS),
+            signal(f, 6, crate::queues::COMPUTE),
+        ];
+        // The second signal's own queue is clear, but the first signal of
+        // the same fence is held by the stuck graphics flight: neither
+        // is taken, and their order stands.
+        let taken = take_early_signals_with(&mut line, [0, 0], |_| true);
+        assert!(taken.is_empty());
+        assert_eq!(shape(&line), vec![(0, 1), (2, 5), (2, 6)]);
+        drop(line);
+        assert_eq!(release(f), 0);
+    }
+
+    #[test]
+    fn writes_are_never_taken_and_stay_in_order() {
+        let f = make_fence(0);
+        let mut line = vec![
+            flight(1, crate::queues::COMPUTE, 3, None),
+            Late::Write(0, crate::queue::Written::Value(7), 8, 3),
+            signal(f, 5, crate::queues::COMPUTE),
+            flight(2, crate::queues::GRAPHICS, 10, None),
+        ];
+        // The compute flight ahead of the signal has run (3 of 3): the
+        // signal is taken; the write before it is not, and stays ahead
+        // of the stuck graphics flight, in order.
+        let taken = take_early_signals_with(&mut line, [0, 3], |_| true);
+        assert_eq!(shape(&taken), vec![(2, 5)]);
+        assert_eq!(shape(&line), vec![(0, 1), (1, 0), (0, 2)]);
+        drop(taken);
+        drop(line);
+        assert_eq!(release(f), 0);
+    }
+
+    #[test]
+    fn a_flights_second_step_holds_its_queues_signals() {
+        let f = make_fence(0);
+        // The card's fence reached the flight (10 of 10), but its
+        // copies' second step has not run: the signal waits.
+        let mut line = vec![
+            flight(1, crate::queues::GRAPHICS, 10, Some(4)),
+            signal(f, 5, crate::queues::GRAPHICS),
+        ];
+        let taken = take_early_signals_with(&mut line, [10, 0], |second| second.is_none());
+        assert!(taken.is_empty());
+        assert_eq!(shape(&line), vec![(0, 1), (2, 5)]);
+        drop(line);
+        // With the step run, the same line gives the signal up.
+        let mut line = vec![
+            flight(1, crate::queues::GRAPHICS, 10, Some(4)),
+            signal(f, 5, crate::queues::GRAPHICS),
+        ];
+        let taken = take_early_signals_with(&mut line, [10, 0], |_| true);
+        assert_eq!(shape(&taken), vec![(2, 5)]);
+        assert_eq!(shape(&line), vec![(0, 1)]);
+        drop(taken);
+        drop(line);
+        assert_eq!(release(f), 0);
     }
 }
 
@@ -8491,6 +8777,17 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                // On from the start (`LARP_RELAY_SIGNAL_EARLY`): the signals the
+                // card has already earned, though a flight ahead of them
+                // in the line has not run, settle now, on their own.
+                if relay_signal_early() {
+                    let early = take_early_signals(&mut line.line, completed);
+                    if !early.is_empty() {
+                        RELAY_EARLY_SIGNALS.fetch_add(early.len() as u64, Ordering::Relaxed);
+                        line.settling = true;
+                        break Ok(early);
+                    }
+                }
                 let n = landable(&fences, completed);
                 // Of those, up to the first whose copies back have a second
                 // step the card has not run (`crate::copyback::hop`).
@@ -8505,10 +8802,29 @@ fn relay_worker() {
                     // The first thing is a flight the card has not run, or
                     // not its second step, which runs behind it.
                     let second = seconds().next().flatten().and_then(crate::copyback::hop::behind);
-                    break Err(second.unwrap_or_else(|| {
+                    let hop = second.is_some();
+                    let (fence, target) = second.unwrap_or_else(|| {
                         let (queue, target) = fences[0].unwrap_or((crate::queues::GRAPHICS, 0));
                         (host.fences[queue].clone(), target)
-                    }));
+                    });
+                    // Named for the wait's word at the freeze threshold
+                    // ([`wait_card`]): the first flight of the line, the
+                    // queue it runs on, and what stands in the line.
+                    let stuck = RelayStuck {
+                        flight: line
+                            .line
+                            .iter()
+                            .find_map(|l| match l {
+                                Late::Run(flight) => Some(flight.number),
+                                _ => None,
+                            })
+                            .unwrap_or(0),
+                        queue: fences.iter().flatten().next().map_or(crate::queues::GRAPHICS, |(q, _)| *q),
+                        target,
+                        hop,
+                        behind: line.line.len(),
+                    };
+                    break Err((fence, target, stuck));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -8524,7 +8840,8 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err((fence, target)) => {
+            Err((fence, target, stuck)) => {
+                *RELAY_STUCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(stuck);
                 let waiting = std::time::Instant::now();
                 // SAFETY: the fence behind the flight and this thread's event.
                 let waited = unsafe {
@@ -8535,7 +8852,13 @@ fn relay_worker() {
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let waited_us = waiting.elapsed().as_micros() as u64;
+                RELAY_STATS[2].fetch_add(waited_us, Ordering::Relaxed);
+                RELAY_WAIT_MAX_US.fetch_max(waited_us, Ordering::Relaxed);
+                if waited_us >= 700_000 {
+                    RELAY_WAIT_LONG.fetch_add(1, Ordering::Relaxed);
+                }
+                *RELAY_STUCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
     }
@@ -8843,6 +9166,12 @@ fn late_line(frames: f64) {
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+        );
+        tracing::debug!(
+            "the relay's longest wait for the card in one go this run: {:.1} ms ({} waits of 700 ms or more; {} signals settled ahead of the line)",
+            RELAY_WAIT_MAX_US.load(Ordering::Relaxed) as f64 / 1000.0,
+            RELAY_WAIT_LONG.load(Ordering::Relaxed),
+            RELAY_EARLY_SIGNALS.load(Ordering::Relaxed),
         );
         if inflight_fetch() {
             let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -12062,7 +12391,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => settle_late_signal(fence, value),
+                Late::Signal(fence, value, _) => settle_late_signal(fence, value),
             }
         }
         if last > 0 {
@@ -16677,6 +17006,50 @@ fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
     let mut warned = false;
+    // The relay's own wait first gets one freeze threshold (700 ms) on
+    // its own: if it ends there, nothing is said, as before; if it does
+    // not, the flight it stands behind ([`RELAY_STUCK`], named by the
+    // relay before it waited) is named now, at the threshold the freeze
+    // watch uses, instead of only at the 10 s word below. Other waits
+    // keep the slices they had.
+    let mut named = false;
+    if what == "the relay"
+        && let Some(stuck) = relay_stuck()
+    {
+        match wait_card_bounded(
+            1,
+            // SAFETY: an event of ours.
+            |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 700) }),
+            || {
+                // SAFETY: a plain query.
+                host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
+            },
+        ) {
+            CardWaitOutcome::Signaled => return,
+            CardWaitOutcome::DeviceRemoved => {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+            CardWaitOutcome::WaitFailed(code) => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                fail(format_args!(
+                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
+                ));
+            }
+            CardWaitOutcome::LongWait => {
+                named = true;
+                tracing::warn!(
+                    what,
+                    flight = stuck.flight,
+                    queue = stuck.queue,
+                    target = stuck.target,
+                    hop = stuck.hop,
+                    behind = stuck.behind,
+                    "card wait: not ended after 700 ms; the relay stands behind this flight"
+                );
+            }
+        }
+    }
     loop {
         let outcome = wait_card_bounded(
             60,
@@ -16698,7 +17071,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
         );
         match outcome {
             CardWaitOutcome::Signaled => {
-                if warned {
+                if warned || named {
                     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
                 }
                 return;

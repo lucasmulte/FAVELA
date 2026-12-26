@@ -451,7 +451,9 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.as_this(), value) {
+                        // SAFETY: a live queue, as above.
+                        let kind = unsafe { (*(q as *const Queue)).kind };
+                        if !crate::host::late_signal(fence.as_this(), value, crate::queues::for_kind(kind)) {
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
@@ -815,7 +817,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
-    if crate::host::late_signal(fence, value) {
+    if crate::host::late_signal(fence, value, crate::queues::for_kind(queue(this).kind)) {
         return S_OK;
     }
     let _ = this;

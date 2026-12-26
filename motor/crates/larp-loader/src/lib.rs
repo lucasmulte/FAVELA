@@ -42,7 +42,8 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    describe_arena_with, locate, log_crash, log_crashes_to, note_title_output, report_crashes,
+    report_unhandled,
 };
 pub use after::call_after;
 #[cfg(windows)]
