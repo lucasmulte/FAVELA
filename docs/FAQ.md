@@ -2,7 +2,7 @@
 
 *[Versão em português](PERGUNTAS-COMUNS.md)*
 
-Short answers to what comes up most, checked for version 0.6.30. If your question is not here, see [How to report a problem](#how-to-report-a-problem).
+Short answers to what comes up most, checked for version 0.6.31. If your question is not here, see [How to report a problem](#how-to-report-a-problem).
 
 - [Will it run on my PC?](#will-it-run-on-my-pc)
 - [The game does not open](#the-game-does-not-open)
