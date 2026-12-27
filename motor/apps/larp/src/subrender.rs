@@ -42,7 +42,10 @@
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
 //! two each are eleven; so are the render thread's and ten threads' one
-//! each, which is why ten is the most).
+//! each, which is why ten is the most). `LARP_TITLE_ASYNC_COMPUTE=1`
+//! leaves the switch and the thread count as the title made them, so its
+//! async work runs on its own queues (which the host runs on its compute
+//! queue).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -140,6 +143,13 @@ const SHADOW_TLS_SIZE: usize = 512;
 /// [`recording_threads`] before any hook that reads it is placed, so
 /// `track_cell` and `track_made` always agree on the shard.
 static CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Reads `LARP_TITLE_ASYNC_COMPUTE` (off when unset): the title keeps its
+/// own async compute, and with it its own five recording threads (see the
+/// module's notes on the twelve context numbers).
+fn title_async_compute() -> bool {
+    larp_core::switch::on("LARP_TITLE_ASYNC_COMPUTE")
+}
 
 /// Reads `LARP_SUBRENDER_CACHE` (on when unset).
 fn cache_asked() -> bool {
@@ -904,6 +914,15 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Ten at most: every context of the title's takes one of twelve numbers. Eight unless
     // more are asked for: nine and ten have not been measured to be worth their threads.
+    // FAVELA (26/12, catalog item 3): with the title's async compute on, a
+    // recording thread takes two of the twelve context numbers, so the
+    // expansion below is what the switch is turned off for. Asked for, the
+    // title keeps its build as it is: nothing below runs, its own
+    // `mov ..., 1` stands, and its async work goes to its own queues.
+    if title_async_compute() {
+        tracing::info!("recording threads: the title keeps its {BUILT} and its async compute (LARP_TITLE_ASYNC_COMPUTE=1)");
+        return;
+    }
     let most = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(MOST);
     let Some(threads) = asked(most.min(USUAL), most) else { return };
     let added = &s.added[..threads - BUILT];

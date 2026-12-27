@@ -115,7 +115,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.32**, com o motor <!--motor-0.6.32-->**motor a definir**<!--/motor-->:
+**Versão 0.6.32**, com o motor <!--motor-0.6.32-->**FAVELA-48** (commit [`2b54490`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Compute assíncrono do jogo (experimental, desligado):** opção nova para quem quiser testar — variável de ambiente `LARP_TITLE_ASYNC_COMPUTE=1`. No nosso teste, o tempo por quadro não mudou e a variação piorou: não é ganho de desempenho.
 - **Correções da 0.6.31 incluídas:** o jogo fechando sozinho e os prédios pretos no ray tracing Baixo, para quem vem da 0.6.30 ou de antes.

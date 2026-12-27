@@ -115,7 +115,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.32**, with the engine <!--motor-0.6.32-->**motor a definir**<!--/motor-->:
+**Version 0.6.32**, with the engine <!--motor-0.6.32-->**FAVELA-48** (commit [`2b54490`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **The game's async compute (experimental, off):** a new option for those who want to test it — environment variable `LARP_TITLE_ASYNC_COMPUTE=1`. In our test, the frame time did not change and pacing got worse: it is not a performance gain.
 - **The 0.6.31 fixes are included:** the game closing by itself and the black buildings with ray tracing on Low, for those coming from 0.6.30 or earlier.
