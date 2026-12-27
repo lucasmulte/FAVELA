@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.6.31" src="https://img.shields.io/badge/version-0.6.31-107c10">
+  <img alt="Version 0.6.32" src="https://img.shields.io/badge/version-0.6.32-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Engine licensed under GPL-3.0" src="https://img.shields.io/badge/engine-GPL--3.0-2f6fb5">
 </p>
@@ -115,16 +115,24 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.31**, with the engine <!--motor-0.6.31-->**FAVELA-47** (commit [`519084c`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Version 0.6.32**, with the engine <!--motor-0.6.32-->**motor a definir**<!--/motor-->:
+
+- **The game's async compute (experimental, off):** a new option for those who want to test it — environment variable `LARP_TITLE_ASYNC_COMPUTE=1`. In our test, the frame time did not change and pacing got worse: it is not a performance gain.
+- **The 0.6.31 fixes are included:** the game closing by itself and the black buildings with ray tracing on Low, for those coming from 0.6.30 or earlier.
+
+In 0.6.31:
 
 - **No more closing by itself mid-game:** the internal completion line was unstuck; in the 480-second test at the gas station, no freeze and no closing.
 - **Black buildings with ray tracing on Low:** the fix is in this version; in-game verification is still in progress.
 - **Fixes only:** nothing changes in the picture or the graphics options; the measured performance is 0.6.30's.
 
-In 0.6.30:
+<details>
+<summary>What came in 0.6.30</summary>
 
 - **Faster engine:** 4.5 to 5 ms less per frame in still scenes, at 4K with everything on Ultra, measured on one PC only. With the city full, that PC still runs at 20 to 25 FPS.
 - **The right controller on Home:** yours shows with its own name and drawing.
+
+</details>
 
 <details>
 <summary>What came in 0.6.29</summary>
@@ -165,7 +173,7 @@ In 0.6.30:
 
 **The first start of this version takes longer than usual:** the shaders are prepared again, once.
 
-Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.31) and the [changelog](CHANGELOG.md).
+Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.32) and the [changelog](CHANGELOG.md).
 
 <a id="problems"></a>
 

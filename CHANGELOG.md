@@ -2,8 +2,85 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.32
+Lançador 0.6.32 + motor <!--motor-0.6.32-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.32/motor)).
+
+Quem está na 0.6.31, na 0.6.30, na 0.6.29, na 0.6.28, na 0.6.26 ou na 0.6.25 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+**Esta versão não promete velocidade nova.** Quem vem da 0.6.31 ganha só uma opção experimental, desligada. Quem vem da 0.6.30 ou de antes recebe também os dois consertos que entraram na 0.6.31, sem mudar a imagem nem as opções gráficas.
+
+### Conserta (entraram na 0.6.31 e estão aqui)
+
+- **O jogo fechando sozinho, e os congelamentos curtos antes dele:** a conclusão de cada trabalho esperava numa fila única, em ordem estrita. Quando um trabalho travava, nada atrás dele concluía: o jogo congelava por um instante e, com a fila seca por tempo demais, fechava de repente. Agora cada conclusão anda quando o seu próprio trabalho termina, sem esperar o travado da outra fila. No nosso teste, uma sessão de 480 segundos no posto, em 4K com tudo no Ultra, passou sem nenhum congelamento e sem fechar; a mesma sessão, sem a correção, teve um congelamento de 0,7 segundo. Foi uma sessão de cada configuração: é uma prova de comportamento, não uma garantia.
+- **Prédios pretos com o ray tracing no Baixo:** com o ray tracing no Baixo, prédios ao fundo podiam aparecer pretos, só a silhueta. A correção desse defeito entrou na 0.6.31, está nesta versão e passa nos testes automáticos. A verificação em jogo está em andamento: na sessão de teste de 480 segundos no Baixo, os prédios saíram normais — mas, com a correção desligada de propósito na mesma cena, o defeito também não apareceu, porque a cena de teste não reproduz a condição que aparece jogando. Quem confirmou o defeito foi o dono, jogando; a confirmação do conserto é jogando também.
+
+### Novo: compute assíncrono do jogo (experimental, desligado)
+
+- O motor sempre desligou o compute assíncrono do próprio jogo, por um limite interno de contextos de gravação. Esta versão traz uma opção que mantém esse compute ligado, com as cinco threads de gravação do jogo. **Ela vem desligada**: sem mexer nela, o jogo roda exatamente como na 0.6.31.
+- No nosso teste, com a opção ligada (480 segundos no posto, 4K, tudo no Ultra): o tempo por quadro não mudou (+0,36 ms, dentro do ruído), o trabalho da placa caiu 1,83 ms por quadro, mas a variação entre quadros piorou (o p95 subiu 7,24 ms). **Não conte com ganho de desempenho**: é uma opção para quem gosta de testar e comparar no próprio PC. O nome da opção está nos destaques desta versão, na página do projeto.
+
+### Ainda não foi provado
+
+- **A confirmação dos prédios no Baixo:** a correção entrou (item acima), mas a prova final em jogo ainda não aconteceu.
+- **Partida longa:** a sessão de teste mais longa desta versão é a de 480 segundos no posto. Sessões de horas, e as outras cenas, ainda não passaram pelo mesmo teste.
+- **Ritmo no deque:** no deque, o tempo entre um quadro e outro variou mais do que o ideal nas nossas medidas da 0.6.30. Nada nesta versão mexe nisso.
+- **Benchmark:** o jogo pode fechar logo no começo, quando o benchmark muda de lugar. Já acontecia antes desta versão.
+- **A opção experimental de compute assíncrono:** só foi medida numa placa e numa cena (posto, Ultra). Em outras placas e cenas, o efeito é desconhecido.
+- **Placas AMD e Intel e processadores AMD:** nada foi testado neles.
+- **Online entre dois PCs:** ainda não fizemos uma partida real de ponta a ponta.
+
+Se esta versão for pior no seu PC, instale a [0.6.31](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.31) por cima.
+
+### Instalar
+
+Baixe o `FAVELA-Setup-0.6.32.exe`. A primeira abertura demora mais, porque o motor novo prepara os shaders outra vez. O instalador não tem assinatura digital, então o Windows pode mostrar um aviso. O SHA-256 está nesta página, para você conferir o arquivo. Você precisa da sua própria cópia do jogo, obtida legalmente: não há arquivo do jogo aqui nem no instalador.
+
+Motor **FAVELA-48**, commit `2b54490`.
+
+### ☕ Apoie o FAVELA
+
+O FAVELA é grátis e continua grátis. Se ele fez seu jogo rodar melhor e você quiser ajudar a manter o trabalho, pode me pagar um café: https://ko-fi.com/favelaa — obrigado!
+
+### English
+
+If you are on 0.6.31, 0.6.30, 0.6.29, 0.6.28, 0.6.26 or 0.6.25, update with one click in the launcher. Saves, settings and mods stay as they are.
+
+**This version does not promise new speed.** If you are coming from 0.6.31, you only get one new experimental option, turned off. If you are coming from 0.6.30 or earlier, you also get the two fixes that landed in 0.6.31, with no change to the picture or the graphics options.
+
+**Fixes (landed in 0.6.31 and included here)**
+
+- **The game closing by itself, and the short freezes before it:** the completion of each job waited in a single line, in strict order. When one job stalled, nothing behind it completed: the game froze for a moment and, with the line dry for too long, closed all of a sudden. Now each completion moves when its own job ends, without waiting for the stalled one in the other queue. In our test, a 480-second session at the gas station, in 4K with everything on Ultra, ran with no freeze and no closing; the same session, without the fix, had a 0.7-second freeze. It was one session of each configuration: a behaviour proof, not a guarantee.
+- **Black buildings with ray tracing on Low:** with ray tracing on Low, distant buildings could show up black, silhouette only. The fix for this defect landed in 0.6.31, is in this version and passes the automated tests. In-game verification is still in progress: in the 480-second test session on Low, the buildings came out normal — but with the fix deliberately turned off in the same scene, the defect did not show up either, because the test scene does not reproduce the condition that appears while playing. The owner confirmed the defect while playing; the fix will be confirmed the same way.
+
+**New: the game's async compute (experimental, off)**
+
+- The engine has always turned off the game's own async compute, because of an internal recording-context limit. This version adds an option that keeps that compute on, with the game's five recording threads. **It ships turned off**: if you do not touch it, the game runs exactly as in 0.6.31.
+- In our test, with the option on (480 seconds at the gas station, 4K, everything on Ultra): the frame time did not change (+0.36 ms, within noise), the graphics card's work dropped by 1.83 ms per frame, but frame pacing got worse (the p95 rose by 7.24 ms). **Do not expect a performance gain**: it is an option for those who like to test and compare on their own PC. The option's name is in this version's highlights, on the project page.
+
+**Not proven yet**
+
+- **Confirming the buildings on Low:** the fix is in (item above), but the final in-game proof has not happened yet.
+- **Long session:** the longest test session of this version is the 480-second one at the gas station. Sessions of hours, and the other scenes, have not been through the same test yet.
+- **Pacing on the deck:** on the deck, the time from one frame to the next varied more than ideal in our 0.6.30 measurements. Nothing in this version touches that.
+- **Benchmark:** the game may close at the very start, when the benchmark changes place. It already happened before this version.
+- **The experimental async compute option:** it was only measured on one graphics card and one scene (gas station, Ultra). On other cards and scenes, the effect is unknown.
+- **AMD and Intel graphics cards, and AMD processors:** nothing was tested on them.
+- **Online between two PCs:** we have not yet played a real session from end to end.
+
+If this version is worse on your PC, install [0.6.31](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.31) over it.
+
+**Install**
+
+Download `FAVELA-Setup-0.6.32.exe`. The first start takes longer, because the new engine prepares the shaders again. The installer is not digitally signed, so Windows may show a warning. Its SHA-256 is on this page, so you can check the file. You need your own copy of the game, obtained legally: there are no game files here or in the installer.
+
+Engine **FAVELA-48**, commit `2b54490`.
+
+**☕ Support FAVELA**
+
+FAVELA is free and stays free. If it made your game run better and you want to help keep the work going, you can buy me a coffee: https://ko-fi.com/favelaa — thank you!
+
 ## 0.6.31
-Lançador 0.6.31 + motor <!--motor-0.6.31-->**FAVELA-47** (commit [`519084c`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.31/motor)).
+Lançador 0.6.31 + motor **FAVELA-47** (commit [`519084c`](motor/LEIA-ME-FAVELA.md)), GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.31/motor)).
 
 Quem está na 0.6.30, na 0.6.29, na 0.6.28, na 0.6.26 ou na 0.6.25 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 
