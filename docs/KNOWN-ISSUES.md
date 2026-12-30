@@ -3,13 +3,14 @@
 *[Versão em português](PROBLEMAS-CONHECIDOS.md) · [Back to the start](../README.en.md)*
 
 <!--conhecidos-->
-List for version **0.6.32**. If you see another defect, use **Report a problem** in the launcher.
+List for version **0.6.33**. If you see another defect, use **Report a problem** in the launcher.
 
 - **A car that turns black for a moment:** in one of our tests on December 20, with an earlier version, two cars lost their texture, turned almost black and came back right away. It was seen once, we do not know the cause yet and there is no fix in this version. If you see it, tell us through **Report a problem**.
 - **Noisy reflections in the rain:** on wet ground, reflections can come out as broken patches and loose dots. Seen with Ray Reconstruction off.
 - **Dark face with some make-up:** in the salon, some make-up leaves the face and ears dark and shiny, and a character can show up like that.
 - **Light that shakes at night**, near lamps and headlights. A possible fix ships off, with no proof yet: **Steadier headlight and street-lamp shadows**, in F10 > Experiments.
 - **Saving causes a short hitch**, of one frame.
+- **The Benchmark may close the game right at the start**, when it changes place. If that happens, open the game again from the launcher and tell us with **Report a problem**.
 - The other known issues remain: without ray tracing, outdoors, a yellowish picture under roofs; turning ray tracing off may not lower the frame time in the Series S and Xbox 360 profiles; blocky shadows in some scenes; sound stutters; an echo of the voice with the DualSense as controller only; the game's voices only in English; some F10 texts in English in the other languages.
 <!--/conhecidos-->
 

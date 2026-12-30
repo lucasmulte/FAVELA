@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="Versão 0.6.32" src="https://img.shields.io/badge/vers%C3%A3o-0.6.32-107c10">
+  <img alt="Versão 0.6.33" src="https://img.shields.io/badge/vers%C3%A3o-0.6.33-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Motor com licença GPL-3.0" src="https://img.shields.io/badge/motor-GPL--3.0-2f6fb5">
 </p>
@@ -93,7 +93,7 @@ O Windows pode avisar que o instalador não é assinado: escolha *Mais informaç
 | **Funciona** | DualSense com gatilhos, vibração e alto-falante; controle de Xbox; teclado e mouse |
 | **Com defeitos** | Jogar sem ray tracing: a luz ao ar livre sai errada |
 | **Não testamos** | Placas AMD (FSR 4, FSR 3.1, Anti-Lag 2) e Intel (XeSS): o código está lá, falta a placa |
-| **Ainda não** | Vozes em português: só há em inglês |
+| **Ainda não** | Dublagem em português: as vozes do jogo são só em inglês. Há leitura das legendas em voz alta |
 | **Experimental** | DLSS 5, desligado de fábrica: só em GeForce RTX 50, com um arquivo da NVIDIA que não vem junto |
 
 A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>Os defeitos de hoje estão em [Problemas conhecidos](docs/PROBLEMAS-CONHECIDOS.md).
@@ -115,16 +115,30 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.32**, com o motor <!--motor-0.6.32-->**FAVELA-48** (commit [`2b54490`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Versão 0.6.33**, com o motor <!--motor-0.6.33-->**motor a definir**<!--/motor-->:
+
+- **Cada personagem com a mesma voz, sempre:** ao ler as legendas em voz alta, Jason tem a dele, Lucia tem a dela, e os outros dividem as que sobram. Um clique no lançador baixa as quatro vozes (perto de 280 MB), que só falam português. A da Lucia (Dii, da TigreGotico, CC BY-NC-ND 4.0) é só para uso pessoal, sem fins comerciais.
+- **Velocidade de leitura corrigida:** acima de 110%, a leitura agora fica bem perto da velocidade escolhida.
+- **Proteções contra quedas e travamentos:** mais espaço e mais cuidado nos pontos em que o jogo fechava com a cidade cheia. Passaram nos nossos testes automáticos; ainda não foram provadas numa partida longa.
+- **Memória de shaders da NVIDIA automática:** 2 GB, ou 1 GB em placa com menos de 12 GB, com a sua permissão no Windows. Dá para desfazer.
+- **Ray tracing médio mais completo:** mais objetos em movimento nos reflexos e nas sombras, no modo Series X e em placas com mais de 10 GB. Usa mais memória de vídeo e ainda não foi medido.
+- **Mods e online atualizados**, e menos pausas no menu F10.
+
+Esta versão não promete mais FPS.
+
+Na 0.6.32:
 
 - **Compute assíncrono do jogo (experimental, desligado):** opção nova para quem quiser testar — variável de ambiente `LARP_TITLE_ASYNC_COMPUTE=1`. No nosso teste, o tempo por quadro não mudou e a variação piorou: não é ganho de desempenho.
 - **Correções da 0.6.31 incluídas:** o jogo fechando sozinho e os prédios pretos no ray tracing Baixo, para quem vem da 0.6.30 ou de antes.
 
-Na 0.6.31:
+<details>
+<summary>O que veio na 0.6.31</summary>
 
 - **Sem fechar sozinho no meio da partida:** a fila interna de conclusão foi destravada; no teste de 480 segundos no posto, nenhum congelamento e nenhuma queda.
 - **Prédios pretos no ray tracing Baixo:** a correção entrou nesta versão; a verificação em jogo segue em andamento.
 - **Só correções:** nada muda na imagem nem nas opções gráficas; o desempenho medido é o da 0.6.30.
+
+</details>
 
 <details>
 <summary>O que veio na 0.6.30</summary>
@@ -173,7 +187,7 @@ Na 0.6.31:
 
 **A primeira abertura desta versão demora mais que o normal:** os shaders são preparados de novo, uma vez só.
 
-Tudo o que mudou está nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.32) e no [histórico](CHANGELOG.md).
+Tudo o que mudou está nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.33) e no [histórico](CHANGELOG.md).
 
 <a id="problemas"></a>
 <a id="relatar"></a>
@@ -211,7 +225,7 @@ O FAVELA é grátis para todos e continua assim. Se quiser ajudar, é opcional e
 O motor é **GPL-3.0-or-later** e existe graças a projetos livres da comunidade: VIctory, larp, ReLarpory, Darner, VODKA e muitos outros. **Todos os nomes, com o que cada um trouxe, estão em [CREDITOS.md](CREDITOS.md) e, para os lugares do benchmark, em [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-Da 0.6.28 à 0.6.30: zeldapkmn, Darner, VIda, VI-Patch de ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity e skuza-oss/vodka; nos lugares do benchmark, AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Novos: larp-more-better e Beer; o VODKA 0.9.0 e quem fez cada conserto trazido dele; VI-Ultrawide de outcome (formato da tela); Larp Universal Rain Fix de KetcappDev, com Enlil, kGierek e CUWF (chuva); VISE de letilav0 (legendas); VIctory Bogdy (ajustes por marca); PengVIn; Kelvaroq; e VIrage.<!--/creditos-versao-->
+Da 0.6.28 à 0.6.30: zeldapkmn, Darner, VIda, VI-Patch de ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity e skuza-oss/vodka; nos lugares do benchmark, AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Novos: larp-more-better e Beer; o VODKA 0.9.0 e quem fez cada conserto trazido dele; VI-Ultrawide de outcome (formato da tela); Larp Universal Rain Fix de KetcappDev, com Enlil, kGierek e CUWF (chuva); VISE de letilav0 (legendas); VIctory Bogdy (ajustes por marca); PengVIn; Kelvaroq; e VIrage. Na 0.6.33: PengVIn, Darner, VODKA e vodka-continued, Tequila, Leonida, QFV, LarpCity, LarpSandwich e champagne, larp-more-better, NEAT e Clancy; vozes do Piper (Rhasspy) e da TigreGotico, publicada pela OpenVoiceOS; ViceHook, FasterMP, AVIator e PortWatch.<!--/creditos-versao-->
 
 O código que corresponde ao instalador está em [`motor/`](motor/), no commit indicado em [`LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md). O lançador é distribuído em binário, com os termos na pasta `licenses` da instalação. Os componentes da NVIDIA (DLSS, Reflex, Streamline) e da AMD (FidelityFX) são oficiais e seguem as licenças deles. A fonte Manrope usa a SIL OFL 1.1.
 

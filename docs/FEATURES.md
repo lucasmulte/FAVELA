@@ -37,6 +37,7 @@
 - **Reflex wait limit** (DLSS tab and F10, NVIDIA only): in heavy scenes it took 5 to 10 ms off each frame, but **added 6 to 17 ms of controller delay**. Measured on a single PC, with few repetitions.
 - **DLSS 5:** experimental and off by default. For GeForce RTX 50 only, with an NVIDIA file that does not come with FAVELA. It is heavy, and its picture is not approved yet.
 - **AI voice:** shows in the launcher, but locked.
+- **Read the subtitles aloud** (Play tab): each character always speaks with the same voice. The local AI voices are downloaded with one click and speak Portuguese only. Lucia's (Dii, CC BY-NC-ND 4.0) is for personal use only, not for commercial use.
 - **Video memory clean-up** when it passes Windows' limit.
 - **Reflex 2**, the mechanics (first person, field of view and others) and community FPS.
 - **Comparing benchmarks online** is not open yet.

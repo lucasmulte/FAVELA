@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.6.32" src="https://img.shields.io/badge/version-0.6.32-107c10">
+  <img alt="Version 0.6.33" src="https://img.shields.io/badge/version-0.6.33-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Engine licensed under GPL-3.0" src="https://img.shields.io/badge/engine-GPL--3.0-2f6fb5">
 </p>
@@ -93,7 +93,7 @@ This is a single PC and a single scene; your result will differ. Frame generatio
 | **Works** | DualSense with triggers, vibration and speaker; Xbox controller; keyboard and mouse |
 | **With defects** | Playing without ray tracing: outdoor light comes out wrong |
 | **Not tested by us** | AMD (FSR 4, FSR 3.1, Anti-Lag 2) and Intel (XeSS) cards: the code is there, we lack the card |
-| **Not yet** | Portuguese voices: only English is available |
+| **Not yet** | Portuguese dubbing: the game's voices are in English only. The subtitles can be read aloud |
 | **Experimental** | DLSS 5, off by default: GeForce RTX 50 only, with an NVIDIA file that is not included |
 
 The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today's defects are in [Known issues](docs/KNOWN-ISSUES.md).
@@ -115,16 +115,30 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.32**, with the engine <!--motor-0.6.32-->**FAVELA-48** (commit [`2b54490`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Version 0.6.33**, with the engine <!--motor-0.6.33-->**motor a definir**<!--/motor-->:
+
+- **Each character always in the same voice:** when the subtitles are read aloud, Jason has his, Lucia has hers, and the others share the rest. One click in the launcher downloads the four voices (about 280 MB), which speak Portuguese only. Lucia's (Dii, by TigreGotico, CC BY-NC-ND 4.0) is for personal use only, not for commercial use.
+- **Reading speed fixed:** above 110%, the reading now comes very close to the speed you chose.
+- **Protections against crashes and freezes:** more room and more care in the places where the game closed in a crowded city. They passed our automated tests; they have not been proven in a long session yet.
+- **Automatic NVIDIA shader memory:** 2 GB, or 1 GB on a card with less than 12 GB, with your permission in Windows. It can be undone.
+- **Fuller medium ray tracing:** more moving objects in reflections and shadows, in Series X mode and on cards with more than 10 GB. It uses more video memory and has not been measured yet.
+- **Mods and online updated**, and fewer pauses in the F10 menu.
+
+This version does not promise more FPS.
+
+In 0.6.32:
 
 - **The game's async compute (experimental, off):** a new option for those who want to test it — environment variable `LARP_TITLE_ASYNC_COMPUTE=1`. In our test, the frame time did not change and pacing got worse: it is not a performance gain.
 - **The 0.6.31 fixes are included:** the game closing by itself and the black buildings with ray tracing on Low, for those coming from 0.6.30 or earlier.
 
-In 0.6.31:
+<details>
+<summary>What came in 0.6.31</summary>
 
 - **No more closing by itself mid-game:** the internal completion line was unstuck; in the 480-second test at the gas station, no freeze and no closing.
 - **Black buildings with ray tracing on Low:** the fix is in this version; in-game verification is still in progress.
 - **Fixes only:** nothing changes in the picture or the graphics options; the measured performance is 0.6.30's.
+
+</details>
 
 <details>
 <summary>What came in 0.6.30</summary>
@@ -173,7 +187,7 @@ In 0.6.31:
 
 **The first start of this version takes longer than usual:** the shaders are prepared again, once.
 
-Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.32) and the [changelog](CHANGELOG.md).
+Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.33) and the [changelog](CHANGELOG.md).
 
 <a id="problems"></a>
 
@@ -210,7 +224,7 @@ FAVELA is free for everyone and stays that way. If you want to help, it is optio
 The engine is **GPL-3.0-or-later** and exists thanks to the community's free projects: VIctory, larp, ReLarpory, Darner, VODKA and many others. **Every name, with what each one brought, is in [CREDITOS.md](CREDITOS.md) and, for the benchmark places, in [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-From 0.6.28 to 0.6.30: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage.<!--/creditos-versao-->
+From 0.6.28 to 0.6.30: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage. In 0.6.33: PengVIn, Darner, VODKA and vodka-continued, Tequila, Leonida, QFV, LarpCity, LarpSandwich and champagne, larp-more-better, NEAT and Clancy; voices from Piper (Rhasspy) and from TigreGotico, published by OpenVoiceOS; ViceHook, FasterMP, AVIator and PortWatch.<!--/creditos-versao-->
 
 The source that matches the installer is in [`motor/`](motor/), at the commit named in [`LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md). The launcher is distributed as a binary, with its terms in the installation's `licenses` folder. The NVIDIA (DLSS, Reflex, Streamline) and AMD (FidelityFX) components are official and follow their own licences. The Manrope font uses the SIL OFL 1.1.
 

@@ -2,7 +2,7 @@
 
 *[Versão em português](PERGUNTAS-COMUNS.md)*
 
-Short answers to what comes up most, checked for version 0.6.32. If your question is not here, see [How to report a problem](#how-to-report-a-problem).
+Short answers to what comes up most, checked for version 0.6.33. If your question is not here, see [How to report a problem](#how-to-report-a-problem).
 
 - [Will it run on my PC?](#will-it-run-on-my-pc)
 - [The game does not open](#the-game-does-not-open)
@@ -178,7 +178,7 @@ If the controller does not respond: close the game, connect the controller again
 
 This code means the **graphics driver took the card away from the game**. Try this, in this order:
 
-1. **NVIDIA's shader memory is at the default 512 MB.** FAVELA needs more. In the launcher, open **Settings → Prepare the PC**, keep **NVIDIA shader memory at 2 GB** ticked and click **Apply**. Windows asks for administrator permission once. It applies **to FAVELA only**.
+1. **NVIDIA's shader memory is at the default 512 MB.** FAVELA needs more and, since 0.6.33, raises it by itself, with your permission in Windows. If you refused, open **Settings → Prepare the PC**, keep **NVIDIA shader memory at 2 GB** ticked and click **Apply**. Windows asks for administrator permission once. It applies **to FAVELA only**.
 2. **Overlay programs** (RTSS, MSI Afterburner): see the question below.
 3. **An overclocked or undervolted card:** go back to factory clocks.
 4. **An old driver:** update the card's driver.
@@ -248,6 +248,8 @@ After an update, the first start can take longer: some shaders may be prepared a
 <!-- id: voz | busca: dubbing audio language subtitles ai -->
 
 **No.** The game's voices are in English only; text and subtitles come in other languages. **AI voice** shows in the launcher but is locked: in tests, it did not work in the cutscenes yet.
+
+What already works is **Read the subtitles aloud**, on the **Play** tab: a voice on your PC reads each subtitle, and one click downloads four local AI voices, which speak Portuguese only. Each character always has the same one. Lucia's (Dii, by TigreGotico, CC BY-NC-ND 4.0) is for personal use only, not for commercial use.
 
 ## Does FAVELA send the game logs?
 

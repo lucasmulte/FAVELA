@@ -2,7 +2,7 @@
 
 *[English version](FAQ.md)*
 
-Respostas curtas para o que mais aparece, conferidas para a versão 0.6.32. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
+Respostas curtas para o que mais aparece, conferidas para a versão 0.6.33. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
 
 - [O meu PC roda?](#o-meu-pc-roda)
 - [O jogo não abre](#o-jogo-não-abre)
@@ -178,7 +178,7 @@ Se o controle não responder: feche o jogo, conecte o controle de novo e abra o 
 
 Esse código quer dizer que o **driver de vídeo tirou a placa do jogo**. Experimente isto, nesta ordem:
 
-1. **A memória de shaders da NVIDIA está no padrão de 512 MB.** O FAVELA precisa de mais. No lançador, abra **Configurações → Preparar o PC**, deixe marcado **Memória de shaders da NVIDIA em 2 GB** e clique em **Aplicar**. O Windows pede permissão de administrador uma vez. Isso vale **só para o FAVELA**.
+1. **A memória de shaders da NVIDIA está no padrão de 512 MB.** O FAVELA precisa de mais e, desde a 0.6.33, aumenta sozinho, com a sua permissão no Windows. Se você recusou, abra **Configurações → Preparar o PC**, deixe marcado **Memória de shaders da NVIDIA em 2 GB** e clique em **Aplicar**. O Windows pede permissão de administrador uma vez. Isso vale **só para o FAVELA**.
 2. **Programas de sobreposição** (RTSS, MSI Afterburner): veja a pergunta abaixo.
 3. **Placa com overclock ou undervolt:** volte aos clocks de fábrica.
 4. **Driver antigo:** atualize o driver da placa.
@@ -248,6 +248,8 @@ Depois de atualizar, a primeira abertura pode demorar mais: parte dos shaders po
 <!-- id: voz | busca: dublagem audio idioma legenda ia -->
 
 **Não.** As vozes do jogo são só em inglês; os textos e as legendas têm outros idiomas. A **voz por IA** aparece no lançador, mas está travada: nos testes, ela ainda não funcionou nas cenas.
+
+O que já funciona é **Ler as legendas em voz alta**, na aba **Jogar**: uma voz do seu PC lê cada legenda, e um clique baixa quatro vozes por IA local, que só falam português. Cada personagem fala sempre com a mesma. A da Lucia (Dii, da TigreGotico, CC BY-NC-ND 4.0) é só para uso pessoal, sem fins comerciais.
 
 ## O FAVELA envia o registro das partidas?
 

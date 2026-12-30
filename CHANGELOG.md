@@ -2,8 +2,147 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.6.33
+Lançador 0.6.33 + motor <!--motor-0.6.33-->**motor a definir**<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.33/motor)).
+
+Quem está na 0.6.32, na 0.6.31, na 0.6.30, na 0.6.29, na 0.6.28, na 0.6.26 ou na 0.6.25 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+**Esta versão não promete mais FPS.** Ela traz vozes para as legendas, proteções contra quedas, mods e online atualizados. As proteções do motor passaram nos nossos testes automáticos. O que falta provar no jogo está na seção "Ainda não foi provado".
+
+### Novo: cada personagem com a mesma voz, sempre
+
+- **Sempre a mesma voz:** com **Ler as legendas em voz alta** ligado (aba Jogar), cada personagem fala sempre com a mesma voz. Jason tem a dele e Lucia tem a dela. Os outros dividem as que sobram, mais graves ou mais agudas, e você pode trocar a de qualquer um.
+- **Um clique baixa tudo:** são quatro vozes por IA que rodam no seu PC, três de homem e uma de mulher, perto de 280 MB. Elas vêm direto da página de quem as fez, não estão no instalador e só falam português. Como só há uma voz de mulher, a da Lucia, as outras mulheres falam com uma voz de homem mais aguda.
+- **A voz da Lucia é só para uso pessoal, sem fins comerciais.** Ela se chama Dii, é da TigreGotico e tem licença própria (CC BY-NC-ND 4.0). Não venda nada feito com ela, nem crie outra voz a partir dela. Se você ganha dinheiro com vídeos ou transmissões, troque a voz da Lucia ou use a do Windows.
+- **Velocidade de leitura corrigida:** quem pedia 200% ouvia perto de 147%. Agora fica bem perto da velocidade escolhida. Até 110%, nada muda.
+- Isso é uma leitura das legendas. As vozes originais do jogo continuam só em inglês.
+
+### Novo: memória de shaders da NVIDIA automática
+
+- O padrão da NVIDIA é pequeno para este jogo. Com ela cheia, o jogo pode fechar sozinho. Na primeira abertura desta versão, ou quando você aperta JOGAR, o FAVELA passa a aumentar essa memória: **2 GB**, ou **1 GB** em placa com menos de 12 GB. Vale só para o FAVELA.
+- O Windows pede a sua permissão. Aceita uma vez, ele só pede de novo se uma atualização apagar o ajuste. Se você recusar, o jogo abre do mesmo jeito; depois de dois "não", o FAVELA para de pedir nesta versão.
+- Dá para desfazer em **Configurações > Preparar o PC**. Em placas AMD e Intel nada é pedido.
+
+### Conserta
+
+- **O jogo fechando com a cidade cheia:** o jogo separa um número fixo de lugares para o que desenha e para o que guarda. Quando a rua enchia, faltava lugar e ele fechava. Agora há mais lugares nos dois casos que vimos acontecer, e uma proteção para quando faltar. Nas duas sessões de prova o jogo não fechou, mas elas foram curtas: ainda não dá para garantir que a queda acabou.
+- **Outras proteções:** cerca de vinte pontos em que o jogo podia parar ou fechar agora são contornados: buscas que não terminavam, áreas com 256 portas ou mais, efeitos de som que já tinham saído e outros. A maioria foi achada por outros projetos e nós conferimos uma por uma; quase nenhuma nós vimos acontecer.
+- **Saves:** se o Windows desligar, ou se a placa de vídeo cair, um salvamento em andamento ganha alguns segundos para terminar.
+- **F10:** ligar a nitidez não congela mais o jogo (congelava cerca de 5 segundos), e passar pelos modos do DLSS faz uma pausa só, no fim da escolha.
+- **Luz depois de mudar os gráficos:** o jogo refaz a luz guardada, em vez de seguir com a antiga.
+- **Cabelo, em placas NVIDIA:** um dos programas que desenham o cabelo era recusado desde a 0.6.30. Ele volta a rodar como o jogo o fez.
+
+### Ray tracing médio mais completo
+
+- Nas duas qualidades do meio do ray tracing, no modo Series X e em placas com **mais de 10 GB**, os reflexos e as sombras passam a ter lugar para tantos objetos em movimento quanto na qualidade mais alta. Antes, com a rua cheia, parte deles ficava de fora.
+- Isso usa mais memória de vídeo: perto de 200 MB, pela conta do próprio jogo. O ajuste já vem ligado, e nós ainda não medimos nem a memória nem o tempo por quadro: com a rua cheia, pode ficar um pouco mais pesado.
+
+### Mods, online e lançador
+
+- **Mods:** a base que carrega os mods foi atualizada, com volta para a anterior num clique. O lançador avisa quando um mod saiu do ar ou mudou de dono.
+- **Online:** jogar com amigos vem primeiro, e o lançador aprende com os próprios servidores qual versão eles pedem. O mod online é o mesmo da 0.6.32: a página do autor saiu do ar e não há versão nova. Um servidor público que peça outra versão pode recusar a sua entrada.
+- **Google Drive:** se o acesso venceu, o lançador avisa em vez de parar de copiar calado.
+- **JOGAR** não fica mais preso sem dizer nada: o lançador mostra que está terminando a cópia dos saves e, se ela passar de 2 minutos, avisa e deixa você tentar de novo.
+
+### Ainda não foi provado
+
+- **As proteções e os consertos do motor:** passaram nos testes automáticos, mas a maioria nunca foi vista agindo no jogo. Isso inclui os consertos dos saves, do F10, da luz e do cabelo. Fizemos duas sessões de prova, de 6 e de 14 minutos, sem queda nem travamento.
+- **Cidade cheia:** não anunciamos ganho de desempenho. Na sessão de prova, em 4K com DLSS Equilibrado e ray tracing no Ultra, cada quadro do jogo levou cerca de 39 ms na rua cheia: uns 25 por segundo, sem contar a geração de quadros.
+- **Opção experimental de trabalho em paralelo na placa:** o motor traz uma, desligada de fábrica. Na nossa comparação, na rua cheia, ela deixou cada quadro cerca de 4 ms mais lento. Não recomendamos ligar.
+- **Partida longa:** sessões de horas ainda não passaram pelo mesmo teste.
+- **Vozes:** baixar todas e ouvir com o jogo aberto ainda não foi testado de ponta a ponta. A velocidade foi medida em uma das quatro.
+- **Benchmark:** o jogo pode fechar logo no começo, quando o benchmark muda de lugar. Já acontecia antes desta versão.
+- **Memória de shaders:** foi testada com um driver simulado. O pedido do Windows e a gravação numa placa de verdade ainda não.
+- **Mods e online com o jogo aberto:** a base nova e uma partida entre dois PCs ainda não foram testadas de ponta a ponta.
+- **Placas AMD e Intel e processadores AMD:** nada foi testado neles.
+
+Se esta versão for pior no seu PC, instale a [0.6.32](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.32) por cima.
+
+### Obrigado a quem fez
+
+Muito desta versão veio de projetos livres da comunidade: PengVIn, Darner, VODKA e vodka-continued, Tequila, Leonida, QFV, LarpCity, LarpSandwich e champagne, larp-more-better, NEAT e Clancy, no motor; ViceHook, FasterMP, AVIator e PortWatch, nos mods e no online. Quem lê as legendas é o Piper, de Michael Hansen e do projeto Rhasspy, com o eSpeak NG. As vozes Faber, Cadu e Jeff são do mesmo projeto, com gravações livres (CC0); a Dii é da TigreGotico, publicada pela OpenVoiceOS (CC BY-NC-ND 4.0, sem fins comerciais). O que cada um trouxe está em [CREDITOS.md](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md).
+
+### Instalar
+
+Baixe o `FAVELA-Setup-0.6.33.exe`. A primeira abertura demora mais, porque o motor novo prepara os shaders outra vez. O instalador não tem assinatura digital, então o Windows pode mostrar um aviso. O SHA-256 está nesta página, para você conferir o arquivo. Você precisa da sua própria cópia do jogo, obtida legalmente: não há arquivo do jogo aqui nem no instalador.
+
+Motor **FAVELA-49**, commit `83f45e1`.
+
+### ☕ Apoie o FAVELA
+
+O FAVELA é grátis e continua grátis. Se ele fez seu jogo rodar melhor e você quiser ajudar a manter o trabalho, pode me pagar um café: https://ko-fi.com/favelaa — obrigado!
+
+### English
+
+If you are on 0.6.32, 0.6.31, 0.6.30, 0.6.29, 0.6.28, 0.6.26 or 0.6.25, update with one click in the launcher. Saves, settings and mods stay as they are.
+
+**This version does not promise more FPS.** It brings voices for the subtitles, protections against crashes, and updated mods and online. The engine's protections passed our automated tests. What is still to be proven in the game is under "Not proven yet".
+
+**New: each character always in the same voice**
+
+- **Always the same voice:** with **Read the subtitles aloud** on (Play tab), each character always speaks with the same voice. Jason has his and Lucia has hers. The others share the rest, lower or higher, and you can change anyone's.
+- **One click downloads them all:** there are four AI voices that run on your PC, three men's and one woman's, about 280 MB. They come straight from their makers' page, are not in the installer, and speak Portuguese only. As there is only one woman's voice, Lucia's, the other women speak in a man's voice made higher.
+- **Lucia's voice is for personal use only, not for commercial use.** It is called Dii, it is by TigreGotico, and it has its own licence (CC BY-NC-ND 4.0). Do not sell anything made with it, nor make another voice from it. If you earn money from videos or streams, change Lucia's voice or use the Windows one.
+- **Reading speed fixed:** asking for 200% gave about 147%. The voice now comes very close to the speed you chose. Up to 110%, nothing changes.
+- This reads the subtitles. The game's own voices are still in English only.
+
+**New: automatic NVIDIA shader memory**
+
+- NVIDIA's default is small for this game. When it is full, the game may close by itself. The first time you open this version, or when you press PLAY, FAVELA now raises that memory: **2 GB**, or **1 GB** on a card with less than 12 GB. It applies to FAVELA only.
+- Windows asks for your permission. Once you accept, it only asks again if an update wipes the setting. If you refuse, the game opens all the same; after two refusals, FAVELA stops asking in this version.
+- You can undo it in **Settings > Prepare the PC**. On AMD and Intel cards nothing is asked.
+
+**Fixes**
+
+- **The game closing in a crowded city:** the game sets aside a fixed number of places for what it draws and for what it keeps. When the street filled up, it ran out of places and closed. There are now more places in the two cases we saw happen, and a protection for when they run out. The game did not close in our two test sessions, but they were short: we cannot promise yet that the crash is gone.
+- **Other protections:** about twenty places where the game could stop or close are now worked around: searches that never ended, areas with 256 doors or more, sound effects that were already gone, and others. Most were found by other projects, and we checked them one by one; we have seen almost none of them happen.
+- **Saves:** if Windows shuts down, or the graphics card fails, a save in progress gets a few seconds to finish.
+- **F10:** turning sharpening on no longer freezes the game (it froze for about 5 seconds), and going through the DLSS modes makes a single pause, once you have chosen.
+- **Light after changing the graphics:** the game makes its stored light again instead of going on with the old one.
+- **Hair, on NVIDIA cards:** one of the programs that draw hair had been refused since 0.6.30. It runs again as the game made it.
+
+**Fuller medium ray tracing**
+
+- On the two middle ray tracing qualities, in Series X mode and on cards with **more than 10 GB**, reflections and shadows now have room for as many moving objects as on the highest quality. Before, in a crowded street, some of them were left out.
+- This uses more video memory: about 200 MB, by the game's own numbers. The setting is on by default, and we have not measured the memory or the frame time yet: in a crowded street it may be a little heavier.
+
+**Mods, online and launcher**
+
+- **Mods:** the base that loads the mods was updated, with one click to go back to the previous one. The launcher tells you when a mod was taken down or changed hands.
+- **Online:** playing with friends comes first, and the launcher learns from the servers themselves which version they ask for. The online mod is the same as in 0.6.32: its author's page went off the air and there is no new version. A public server that asks for another version may refuse you.
+- **Google Drive:** if the access expired, the launcher tells you instead of silently no longer copying.
+- **PLAY** no longer gets stuck without a word: the launcher shows that it is finishing the copy of the saves and, if that takes more than 2 minutes, tells you and lets you try again.
+
+**Not proven yet**
+
+- **The engine's protections and fixes:** they passed the automated tests, but most of them have never been seen at work in the game. That includes the fixes for saves, F10, light and hair. We ran two test sessions, of 6 and 14 minutes, with no crash or freeze.
+- **Crowded city:** we announce no performance gain. In the test session, at 4K with DLSS Balanced and ray tracing on Ultra, each game frame took about 39 ms in the crowded street: around 25 per second, not counting frame generation.
+- **Experimental option for parallel work on the card:** the engine has one, off by default. In our comparison, in the crowded street, it made each frame about 4 ms slower. We do not recommend turning it on.
+- **Long session:** sessions of hours have not been through the same test yet.
+- **Voices:** downloading them all and hearing them with the game open has not been tested end to end. The speed was measured on one of the four.
+- **Benchmark:** the game may close right at the start, when the benchmark changes place. It already happened before this version.
+- **Shader memory:** it was tested with a simulated driver. The Windows prompt and the write on a real card have not been.
+- **Mods and online with the game open:** the new base and a session between two PCs have not been tested end to end.
+- **AMD and Intel graphics cards, and AMD processors:** nothing was tested on them.
+
+If this version is worse on your PC, install [0.6.32](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.32) over it.
+
+**Thanks to those who made it**
+
+Much of this version came from the community's free projects: PengVIn, Darner, VODKA and vodka-continued, Tequila, Leonida, QFV, LarpCity, LarpSandwich and champagne, larp-more-better, NEAT and Clancy, in the engine; ViceHook, FasterMP, AVIator and PortWatch, in mods and online. The subtitles are read by Piper, by Michael Hansen and the Rhasspy project, with eSpeak NG. The voices Faber, Cadu and Jeff are from the same project, with free recordings (CC0); Dii is by TigreGotico, published by OpenVoiceOS (CC BY-NC-ND 4.0, not for commercial use). What each one brought is in [CREDITOS.md](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md).
+
+**Install**
+
+Download `FAVELA-Setup-0.6.33.exe`. The first start takes longer, because the new engine prepares the shaders again. The installer is not digitally signed, so Windows may show a warning. Its SHA-256 is on this page, so you can check the file. You need your own copy of the game, obtained legally: there are no game files here or in the installer.
+
+Engine **FAVELA-49**, commit `83f45e1`.
+
+**☕ Support FAVELA**
+
+FAVELA is free and stays free. If it made your game run better and you want to help keep the work going, you can buy me a coffee: https://ko-fi.com/favelaa — thank you!
+
 ## 0.6.32
-Lançador 0.6.32 + motor <!--motor-0.6.32-->**FAVELA-48** (commit [`2b54490`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.32/motor)).
+Lançador 0.6.32 + motor **FAVELA-48** (commit [`2b54490`](https://github.com/lucasmulte/FAVELA/tree/v0.6.32/motor)), GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.32/motor)).
 
 Quem está na 0.6.31, na 0.6.30, na 0.6.29, na 0.6.28, na 0.6.26 ou na 0.6.25 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 
