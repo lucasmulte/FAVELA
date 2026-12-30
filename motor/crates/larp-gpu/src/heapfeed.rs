@@ -1100,7 +1100,7 @@ fn lane_written(start: usize, from: usize, to: usize, event: Event) -> bool {
             }
             // LARP_FEED_AHEAD beside the lanes: enough was announced for a
             // round of the packer's ahead of the next send.
-            if ahead_now() && TICKETS.round_due(ticket, ahead_spans()) {
+            if ahead_now() && (TICKETS.round_due(ticket, ahead_spans()) | bytes_due(&AHEAD_BYTES, kept as u64, ahead_bytes())) {
                 AHEAD.ask();
             }
             true
@@ -3456,6 +3456,9 @@ fn gather(number: Option<u64>) -> Option<(Batch, Vec<Queued>, ID3D12Resource)> {
     let cut = TICKETS.cut();
     if ahead() {
         TICKETS.taken_to(cut);
+        if ahead_bytes() != 0 {
+            AHEAD_BYTES.store(0, Ordering::Relaxed);
+        }
     }
     let mut joined = pool.pop().unwrap_or_default();
     TICKETS.take_below(cut, &mut pool, &mut joined);
@@ -3772,6 +3775,59 @@ fn ahead_spans() -> usize {
 /// [`ahead_spans`] of what the variable says: a number, else the default.
 fn ahead_spans_of(said: Option<&str>) -> usize {
     said.and_then(|v| v.trim().parse().ok()).unwrap_or(AHEAD_SPANS)
+}
+
+/// `LARP_FEED_AHEAD_BYTES=<bytes>` (0, off, unless asked for; read once;
+/// FAVELA 30/12, not measured in the game; only with the lanes and the packer
+/// together, [`lanes_ahead`]): a round is asked for too each time the lanes'
+/// writes of [`BYTES_COUNTED`] or more add up to that many bytes since the
+/// last taking.
+///
+/// In an hour of play the sends waited about three times a frame for a round
+/// under way, 1.5 ms a frame with 230 copies in it and up to 7 ms in the slow
+/// stretches: what a round costs is its bytes (some 10 to 20 MB of small
+/// writes a frame, copied into upload memory), and the tickets do not see
+/// them, 490 writes being 9.8 MB. Those rounds are asked for by the
+/// submission ([`submitting`]), whose send then comes while they run. Asked
+/// for as the bytes are announced, they run while the title still records.
+///
+/// It changes when a round begins and nothing else: a round may be asked for
+/// at any moment ([`crate::feedahead::Ahead::ask`]), and the batches lie in
+/// the order taken as before.
+fn ahead_bytes() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = std::env::var("LARP_FEED_AHEAD_BYTES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let most = if ahead() && lanes() { asked } else { 0 };
+        if asked != 0 {
+            tracing::info!(
+                target: "larp_gpu::host",
+                most,
+                asked,
+                "the fed graphics heap: rounds of the packer's asked for by the bytes announced too (LARP_FEED_AHEAD_BYTES)"
+            );
+        }
+        most
+    })
+}
+
+/// The smallest write [`bytes_due`] counts: the word it counts in is shared
+/// by the announcing threads, and the smaller ones, most of them, add little.
+const BYTES_COUNTED: u64 = 4096;
+
+/// The bytes counted since the last taking or the last that asked ([`bytes_due`]).
+static AHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an announcement that staged `kept` bytes asks for a round, `most`
+/// being what [`ahead_bytes`] says (0: never): one does each time `most`
+/// were counted in `held`.
+fn bytes_due(held: &AtomicU64, kept: u64, most: u64) -> bool {
+    if most == 0 || kept < BYTES_COUNTED {
+        return false;
+    }
+    let now = held.fetch_add(kept, Ordering::Relaxed) + kept;
+    // (another counted meanwhile: that one sees them due)
+    now >= most && held.compare_exchange(now, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
 /// Whether an announcement that leaves `spans` small writes staged and
@@ -4376,7 +4432,7 @@ pub(crate) fn census(number: u64, first: &[Queued], rest: &[Queued]) {
 
 /// LARP_FEED_AHEAD: the packer's line, with each frame line.
 fn ahead_line(frames: f64) {
-    use crate::feedahead::{EMPTY, ROUNDS, TAKEN_BACK, WAITS, WAIT_NS};
+    use crate::feedahead::{EMPTY, ROUND_NS, ROUNDS, TAKEN_BACK, WAITS, WAIT_NS};
     let c = AHEAD.counts();
     let p = AHEAD_PACKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let n = |v: u64| v as f64 / frames;
@@ -4384,7 +4440,8 @@ fn ahead_line(frames: f64) {
         target: "larp_gpu::host",
         "the fed heap's packer per frame (LARP_FEED_AHEAD): {:.1} rounds packed {:.0} copies ahead of their sends ({:.1} KB), \
          {:.1} rounds found nothing; the sends packed {:.0} copies themselves ({:.1} KB); a send waited {:.2} times for a \
-         round under way ({:.1} microseconds) and took {:.2} rounds back before they began (no packer: {})",
+         round under way ({:.1} microseconds) and took {:.2} rounds back before they began (no packer: {}); the rounds took \
+         {:.1} microseconds in all",
         n(c[ROUNDS]),
         n(p[0]),
         p[1] as f64 / 1e3 / frames,
@@ -4395,6 +4452,7 @@ fn ahead_line(frames: f64) {
         c[WAIT_NS] as f64 / 1e3 / frames,
         n(c[TAKEN_BACK]),
         AHEAD.gone(),
+        c[ROUND_NS] as f64 / 1e3 / frames,
     );
     if ahead_record() {
         let r = AHEAD_RECORDED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -4958,6 +5016,30 @@ mod wide_tests {
         assert_eq!(ahead_spans_of(Some(" 256 ")), 256);
         assert_eq!(ahead_spans_of(Some("0")), 0);
         assert_eq!(ahead_spans_of(Some("many")), AHEAD_SPANS);
+    }
+
+    /// LARP_FEED_AHEAD_BYTES: off it counts nothing; on, one announcement
+    /// asks each time the bytes add up, whatever the threads.
+    #[test]
+    fn a_round_is_due_by_the_bytes_announced() {
+        use super::{BYTES_COUNTED, bytes_due};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let held = AtomicU64::new(0);
+        assert!((0..100).all(|_| !bytes_due(&held, 1 << 20, 0)));
+        assert!((0..100).all(|_| !bytes_due(&held, BYTES_COUNTED - 1, 1)));
+        assert_eq!(held.load(Ordering::Relaxed), 0);
+        let asked: Vec<u32> = (1..=8).filter(|_| bytes_due(&held, 1 << 20, 3 << 20)).collect();
+        assert_eq!(asked, [3, 6]);
+        held.store(0, Ordering::Relaxed);
+        let held = &held;
+        let asked: usize = std::thread::scope(|s| {
+            let threads: Vec<_> =
+                (0..4).map(|_| s.spawn(move || (0..10_000).filter(|_| bytes_due(held, 4096, 100 * 4096)).count())).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        // (never more often than the bytes say, and none forgotten for good)
+        assert!((1..=400).contains(&asked), "{asked}");
+        assert!(held.load(Ordering::Relaxed) < 200 * 4096);
     }
 
     /// LARP_FEED_AHEAD stays off beside the switches whose sends lay the

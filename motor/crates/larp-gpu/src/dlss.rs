@@ -530,15 +530,49 @@ fn taken() -> u64 {
     }
 }
 
+/// How long what is asked stands unchanged, with the menu open, before the
+/// title's frame reset is asked for: the arrows go through several modes on
+/// the way to one, and each of them reset the title's frame.
+const CHOICE_STANDS: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// What the menu asks for that the title has not taken yet, and since when.
+struct Choice {
+    asked: u64,
+    since: Option<std::time::Instant>,
+}
+
+impl Choice {
+    /// Whether the title is to take `asked` in place of `taken` now: once it
+    /// stood for [`CHOICE_STANDS`], or at once where no menu is `open`.
+    fn stands(&mut self, taken: u64, asked: u64, now: std::time::Instant, open: impl FnOnce() -> bool) -> bool {
+        if taken == asked {
+            self.since = None;
+            return false;
+        }
+        let since = match self.since {
+            Some(since) if self.asked == asked => since,
+            _ => now,
+        };
+        *self = Choice { asked, since: Some(since) };
+        now.saturating_duration_since(since) >= CHOICE_STANDS || !open()
+    }
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. Not while the choice is still being made ([`Choice`]): each
+/// reset is a pause of about a second of the title's.
 pub fn render_frame_begins() {
+    static CHOICE: Mutex<Choice> = Mutex::new(Choice { asked: 0, since: None });
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    let asked = asked_for();
+    if request != 0
+        && taken != NOT_TAKEN
+        && CHOICE.lock().unwrap_or_else(|e| e.into_inner()).stands(taken, asked, std::time::Instant::now(), crate::menu::opened)
+    {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -568,6 +602,12 @@ pub(crate) fn mode_now() -> Option<(u32, f32)> {
         OWN => (OWN, TITLE_OWN_SCALE),
         which => (which, f32::from_bits(taken as u32)),
     })
+}
+
+/// For the frame line: the upscaler the title was last told of and the part
+/// of the output's side it draws (`; upscaler dlss 0.667`); empty before.
+pub(crate) fn mode_line() -> String {
+    mode_now().map_or_else(String::new, |(_, scale)| format!("; upscaler {} {scale:.3}", word_now()))
 }
 
 /// DLSS or FSR answers as the title was last told, or as asked before it
@@ -3135,6 +3175,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
+            // (made off this thread, for a later frame that fails: [`recover`])
+            if recovery_on()
+                && let Some(host) = crate::host::host()
+            {
+                recovery::prepare(&host.device);
+            }
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
@@ -3533,6 +3579,39 @@ mod native_tests {
         assert!(!native_refused());
         console::set(was_console);
         ASKED_SCALE.store(was_scale, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::{CHOICE_STANDS, Choice};
+    use std::time::{Duration, Instant};
+
+    /// Four modes on the way to one, half a second apart, are one reset; the
+    /// menu closed, or none open, is at once; and back at what the title
+    /// has, nothing is asked for.
+    #[test]
+    fn the_title_takes_a_choice_once_it_stands_or_the_menu_closes() {
+        let begun = Instant::now();
+        let at = |ms: u64| begun + Duration::from_millis(ms);
+        let stands = CHOICE_STANDS.as_millis() as u64;
+        let mut c = Choice { asked: 0, since: None };
+        assert!(!c.stands(1, 1, at(0), || panic!("nothing is asked")));
+        for (i, asked) in [2, 3, 4, 5].into_iter().enumerate() {
+            let now = 100 + 500 * i as u64;
+            assert!(!c.stands(1, asked, at(now), || true));
+            assert!(!c.stands(1, asked, at(now + 499), || true), "{asked} was left for another");
+        }
+        assert!(!c.stands(1, 5, at(1600 + stands - 1), || true));
+        assert!(c.stands(1, 5, at(1600 + stands), || true));
+        // (asked for at every frame until the reset has taken it)
+        assert!(c.stands(1, 5, at(1600 + stands + 16), || true));
+        assert!(!c.stands(5, 5, at(4000), || true));
+        // The same choice again is a new one.
+        assert!(!c.stands(1, 5, at(4100), || true));
+        assert!(c.stands(1, 5, at(4101), || false), "the menu closed");
+        let mut c = Choice { asked: 0, since: None };
+        assert!(c.stands(1, 2, at(0), || false), "no menu open");
     }
 }
 

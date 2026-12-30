@@ -169,6 +169,34 @@ O defeito foi achado por alien, no patch 973e0a6 do PengVIn. Conferimos os ender
 A ideia é da issue b666414 do PengVIn, com o teste de quem a relatou; o código é nosso, desligado por padrão.
 
 - `LARP_DSP_DRY`: a saída da convolução leva também o som de entrada.
+
+## PengVIn 0.3.3 (GPL-3.0-or-later): proteções contra paradas e travamentos do jogo, 30/12/2026
+
+Copyright (C) os autores do PengVIn. Do commit 868b0c82. Os endereços e as instruções foram conferidos no nosso executável do jogo.
+
+- `LARP_ENTITY_LOOKUP_END`: os dois trechos de código vêm de `entity_lookup.rs`; a contagem de grupos é nossa (`apps/larp/src/guards/entity_lookup.rs`).
+- `LARP_EVENT_SLOTS_FIX`: o defeito foi achado por eles; o código é nosso, escrito a partir das instruções do jogo.
+- `LARP_ASYNC_JOB_SPARE`: a ideia dos lugares de reserva é de `async_job_pool.rs`; o código é nosso.
+- `LARP_POOL_WATCH`: os lugares dos contadores vêm de `constant_heap.rs`; o código é nosso e só lê.
+- `LARP_MAP_TYPES_LIMIT`: portado de `title/map_types.rs`. `LARP_INTERIOR_POOL`: a ideia é deles.
+- `LARP_SPIN_FIXES`: portado de `spin_fixes.rs`, que veio do larp-more-better (GPL-3.0). Desligado por padrão.
+
+`LARP_REFLEX_MIN_QUEUE` usa um campo público da NVAPI; que ele ajuda em cena cheia é achado do larp-more-better (GPL-3.0). O código é nosso.
+
+## Proteções portadas de outros projetos do jogo (GPL-3.0-or-later), 30/12/2026
+
+Copyright (C) os autores de cada projeto. Os endereços e as instruções foram conferidos no nosso executável do jogo; onde não diz "portado", o código é nosso, escrito a partir do achado deles.
+
+- Tequila (68c3becd) e Darner (bc59b57d): os lugares das coisas guardadas por nome e dos objetos do mundo (`LARP_NAMED_ROOM`, `LARP_OBJECT_ROOM`). Darner (7e3f2378): `LARP_UPLOAD_LIST_END` e `LARP_EMPTY_REQUEST_GUARD`. Chegaram a nós pelo LarpSandwich e pela Leonida (Mandy).
+- Leonida, de Mandy: `LARP_RETURN_LISTS`, `LARP_MANY_DOORS`, `LARP_LIGHT_CACHE_CLEAR`, `LARP_SCRIPT_END` e a soltura tardia da memória do gerador de quadros (`LARP_SL_FG_LET_GO_LATER`).
+- QFV, pelo LarpCity: `LARP_ELEMENT_POOL_GUARD`.
+- larp-more-better 0.9.0, Tequila 0.7.2 e NEAT (`ray_pool.rs`): `LARP_RT_ROOM`.
+- champagne, do LarpSandwich: `LARP_SHARED_PAGES`, portado de `engine/shared_pages.rs`.
+- LarpCity: `LARP_STALE_JOB_GUARD` (`stale_job.rs`) e `LARP_SAVE_ON_CARD_LOSS` (fdcc2f0; achado por iTwiixZ e Sinkleberg).
+- LarpSandwich (`engine/visible.rs`), Darner (`instance_list.rs`) e VODKA PR 96, de grosterr e sanleesam: `LARP_VISIBLE_GUARD`, portado.
+- PengVIn (`job_workers.rs`), pelo LarpCity: `LARP_JOB_WAKE`. Desligado por padrão.
+- Clancy (`pipelines.rs`): o programa que `LARP_RTX50_SKIP_GLASS` deixa de fora. Desligado por padrão.
+
 ## Processador por marca, 22/12/2026
 
 Escrito para o FAVELA; as ideias e os limites vieram dos projetos abaixo, todos sob a GPL-3.0. Nada foi copiado linha a linha.
@@ -364,3 +392,42 @@ SOFTWARE.
 ## VIctory-NVIDIA (GPL-3.0-or-later): como o jogo escolhe o intervalo dos quadros, 23/12/2026
 
 - `LARP_DISPLAY_120HZ` (`crates/larp-gpu/src/dxgi.rs`): das notas de `crates/victory-loader/src/frame_rate.rs` (v2026.11.29.02) veio só o fato de que o jogo procura um modo de 120 Hz na lista da tela e tira dela o intervalo que pede. O código é nosso; nenhum trecho foi copiado.
+
+## Darner e vodka-continued (GPL-3.0-or-later): paradas do jogo, leitura de disco e envio, 30/12/2026
+
+Copyright (C) os autores do Darner, do VODKA, do vodka-continued e dos projetos que eles creditam. Código copiado sob a GPL-3.0-or-later e adaptado ao nosso motor. Do repositório deles não veio nenhum binário, chave nem material do jogo.
+
+- `LARP_FRAME_POOL_WAIT` (`crates/larp-loader/src/frame_pools.rs`): Darner 94172d25, de trustno1-coder, `native/crates/darner-loader/src/frame_pools.rs`. São nossos: devolver a trava que o jogo pega antes de parar, esperar também o endereço do reservatório, refazer a leitura inteira e atender a segunda parada (`+0x3202C`).
+- `LARP_DSTORAGE_OWN_HANDLES` (`crates/larp-hle/src/modules/dstorage.rs`): Darner 447b9cb1, de Dr.Jumbled (#3951).
+- `LARP_KIND_LOOKUP_GUARD` (`crates/larp-loader/src/kind_lookup_guard.rs`): skuza-oss/vodka, como está no vodka-continued.
+- `LARP_SCRIPT_LIST_GUARD` (`crates/larp-loader/src/script_list_guard.rs`): Darner e9f9f3601c, de trustno1-coder, pelo porte do vodka-continued 2bfc261, de Sanjxz (`parachute_guard.rs`, só a parte da lista).
+- `LARP_PSO_FIRST_BIND_LOCK` (`crates/larp-gpu/src/pipeline/firstbind.rs`), desligada por padrão: vodka-continued 1f1b23a e 06f72da, de ClemEsBot1, sobre a trava de HombaGay420 (skuza-oss/vodka #2656).
+- Fila dos objetos que esperam a placa, em ordem de envio (`crates/larp-gpu/src/host/retirement.rs`): Darner 497e8ac6, de Jesper-Andersson, porte do PR #274 de MystifiedSky. Só na fila que apenas solta memória; a outra continua com a nossa espera em duas etapas.
+
+## Darner (TrustNo1/Darner, GPL-3.0-or-later): compute em paralelo e espera própria, 30/12/2026
+
+Copyright (C) os autores do Darner. Código copiado sob a GPL-3.0-or-later e adaptado ao nosso motor. Não veio nenhum binário, chave nem material do jogo.
+
+- `LARP_PARALLEL_COMPUTE`, a parte do jogo (`apps/larp/src/subrender/parallel.rs`): pedido 1351 (autor publicado como "Me"), `native/crates/darner-pc/src/engine/parallel.rs`. São nossos: conferir todos os lugares antes de escrever o primeiro, desfazer o que foi escrito se um falhar e ligar e desligar entre dois quadros.
+- `LARP_PARALLEL_COMPUTE`, a espera antes de cada passo do jogo (`crates/larp-gpu/src/reflexlead.rs` e o modo "a placa não segura ninguém" em `crates/larp-gpu/src/reflex.rs`): `native/crates/darner-pc/src/render/lead.rs` e `reflex.rs`, com os pedidos 1351 e 1388 (autor dude-VIctory-lmao).
+- O vigia que desliga os dois e registra uma parada (`crates/larp-gpu/src/parallelpair.rs`) é nosso.
+- Do PengVIn 0.3.3 (GPL-3.0-or-later, commit 868b0c82, `crates/pengvin-game/src/recording_threads/passes.rs`), no mesmo `parallel.rs`: os cinco lugares que perguntam uma vez só se um passe corre em paralelo, e juntar o que o jogo pede enquanto a chave está desligada.
+
+## skuza-oss/vodka 1.0 (GPL-3.0-or-later): o depósito de registros de desenho, 30/12/2026
+
+Copyright (C) os autores do VODKA. Do `apps/larp/src/record_room.rs`, de sanleesam (PR #3802); o Darner traz a mesma ideia em `apps/darner/src/record_room.rs`. Cada endereço foi lido de novo no nosso executável do jogo.
+
+- `LARP_RECORD_GUARD`: o trecho de código que atende o depósito vazio e a memória própria de cada thread são portados. É nosso o conjunto pedir de novo na visita seguinte (`apps/larp/src/guards/draw_records.rs`).
+- `LARP_RECORD_POOL`: portado (o aumento logo depois da divisão da região, o limite de 40.000 e o cálculo do espaço).
+- A contagem de quanto o depósito enche, em `LARP_POOL_WATCH`, é nossa.
+
+## PengVIn (GPL-3.0-or-later): som, geração de quadros e janelas distantes, 30/12/2026
+
+Copyright (C) os autores do PengVIn.
+
+- `LARP_MIXER_EFFECT_GUARD`: portado do patch b7e737a, de bloodbanner (`apps/larp/src/guards/audio_effects.rs`).
+- `LARP_FG_ROOM_RETRY`: a pausa de 30 quadros quando falta memória de vídeo vem do patch 6ec0689, de kot; o limite de tentativas e o código são nossos (`crates/larp-gpu/src/dlssfg.rs`).
+- `LARP_FG_HDR_FLAG`: que o campo da NVIDIA fala do estado da saída foi lido no `dlssg.rs` deles, 868b0c82; o código é nosso.
+- `LARP_WINDOW_FENCE`: o código continua sendo o do VODKA (ae22008, PR #4360 de BUZZARDGTA, desenho da barreira de Obuk0). O mesmo defeito está descrito, por outro caminho, na issue 03c2029 de davidj, com a estimativa de custo que a documentação cita.
+
+`LARP_SAVE_ON_SHUTDOWN` é código nosso; a ideia de tratar o desligamento do Windows está nas notas do VIctory Bogdy 3.3.

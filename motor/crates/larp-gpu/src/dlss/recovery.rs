@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use crate::aside::Aside;
 use crate::host::HostList;
 
 /// Kelvaroq's `recovery/resolve.hlsl` (GPL-3.0-or-later), unchanged: each
@@ -139,7 +140,8 @@ pub(super) fn taps(id: [u32; 2], render: [u32; 2], output: [u32; 2]) -> ([u32; 2
 }
 
 /// What the pass records with: the heap of its views, the root signature
-/// and the pipeline (made at the first failed frame).
+/// and the pipeline (made on a thread of its own from the first DLSS
+/// dispatch on, [`prepare`]).
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -156,20 +158,35 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        Pass::new(device)
-            .map_err(|e| {
-                give_up(format!("its heap, root signature or pipeline ({e})"));
-            })
-            .ok()
-    })
+    static PASS: Aside<Option<Pass>> = Aside::new();
+    PASS.ask(|| {
+        let device = device.clone();
+        crate::aside::thread("dlss recovery", move || {
+            PASS.done(
+                Pass::new(&device)
+                    .map_err(|e| {
+                        give_up(format!("its heap, root signature or pipeline ({e})"));
+                    })
+                    .ok(),
+            );
+        })
+    })?
     .as_ref()
+}
+
+/// Has the pass made, off the title's threads, before a frame needs it (one
+/// that fails before that leaves the output as it was, as without the pass).
+pub(super) fn prepare(device: &ID3D12Device) {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let _ = pass(device);
+    });
 }
 
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         use windows::core::s;
+        let _noted = crate::stall::own_pipeline();
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,

@@ -1185,6 +1185,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    LISTED.fetch_add(1, Release);
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
         return;
@@ -1330,6 +1331,11 @@ pub(crate) fn told() -> u64 {
     RESERVED.load(Relaxed)
 }
 
+/// Changes of [`REGIONS`], counted under its write lock: a list taken from it under the read lock with
+/// this count beside it is as good as asking again while the count stands. ([`told`] counts ahead of the
+/// table's change, so a list by it can miss the reservation being made.)
+static LISTED: AtomicU64 = AtomicU64::new(0);
+
 /// The reservations made with these XMem flags, as (base, bytes).
 pub(crate) fn with_flags(flags: u64) -> Vec<(usize, usize)> {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
@@ -1341,10 +1347,38 @@ const GRAPHICS_HEAP: u64 = 0x27;
 
 /// Whether `[at, end)` lies in the title's graphics heap.
 pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
-    let mut regions = with_flags(GRAPHICS_HEAP);
-    regions.sort_unstable();
+    if !heap_list_kept() {
+        let mut regions = with_flags(GRAPHICS_HEAP);
+        regions.sort_unstable();
+        return covered(&regions, at, end);
+    }
+    thread_local! {
+        /// The heap's reservations in order, and [`LISTED`] as they were taken.
+        static HEAP: std::cell::RefCell<(u64, Vec<(usize, usize)>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+    }
+    HEAP.with_borrow_mut(|(listed, heap)| {
+        if *listed != LISTED.load(Acquire) {
+            let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+            *listed = LISTED.load(Acquire);
+            heap.clear();
+            heap.extend(regions.iter().filter(|r| r.flags == GRAPHICS_HEAP).map(|r| (r.base, r.len)));
+            heap.sort_unstable();
+        }
+        covered(heap, at, end)
+    })
+}
+
+/// `LARP_HEAP_LIST_KEPT` (off unless asked for, not measured; read once): [`in_graphics_heap`] answers from a list each
+/// thread keeps while the reservations stand, not from one made and sorted for each question.
+fn heap_list_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_LIST_KEPT"))
+}
+
+/// Whether `regions`, as (base, bytes) in order, cover `[at, end)` without a gap.
+fn covered(regions: &[(usize, usize)], at: usize, end: usize) -> bool {
     let mut reached = at;
-    for (base, len) in regions {
+    for &(base, len) in regions {
         if base <= reached && base + len > reached {
             reached = base + len;
         }
@@ -1510,6 +1544,23 @@ pub(crate) fn window_over_taken(
         return;
     }
     if nth <= SAID_EACH || nth.is_power_of_two() {
+        // The ask itself outside every such buffer: what was asked for is
+        // title memory's own, and only the window about it, rounded to
+        // megabytes, reaches one.
+        if taken_met(at, len).is_empty() {
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                len,
+                window = format_args!("{start:#x}+{bytes:#x}"),
+                asker = %asker,
+                nth,
+                frame = crate::frame::current(),
+                buffers = %taken_met(start, bytes),
+                "memory the GPU owns: the window made about an ask outside buffers reaches a buffer the GPU owns, \
+                 the ask itself does not: its bytes are right (the first 16 said, then each that doubles the count)"
+            );
+            return;
+        }
         tracing::error!(
             at = format_args!("{at:#x}"),
             len,
@@ -2105,6 +2156,46 @@ mod clamp_tests {
         let mut pool = BTreeMap::new();
         pool.insert(0x3000_4000, (0x3000_8000, Owner::Pool));
         assert_eq!(clamp_window_in_map(&pool, 0x3000_2000, 0x3000_3000, 0x3000_0000, 0x40_0000), (None, false));
+    }
+
+    /// The list a thread keeps is taken again after each reservation, on every thread, and answers as
+    /// one made for the question does.
+    #[test]
+    fn the_graphics_heaps_kept_list_follows_the_reservations() {
+        // (addresses no other test reserves)
+        const AT: usize = 0x5AAA_0000_0000;
+        let fresh = |at, end| {
+            let mut regions = with_flags(GRAPHICS_HEAP);
+            regions.sort_unstable();
+            covered(&regions, at, end)
+        };
+        let ask = |at, end, expected| {
+            assert_eq!(in_graphics_heap(at, end), expected, "{at:#x}..{end:#x}");
+            assert_eq!(fresh(at, end), expected, "{at:#x}..{end:#x}");
+        };
+        ask(AT, AT + 0x1000, false);
+        let (told, asked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        let (told, asked) = (&told, &asked);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                assert!(!in_graphics_heap(AT + 0x2000, AT + 0x3000));
+                asked.wait();
+                told.wait();
+                assert!(in_graphics_heap(AT + 0x2000, AT + 0x3000), "a list from before the reservation");
+            });
+            asked.wait();
+            reserved(AT + 0x2000, 0x2000, 0, GRAPHICS_HEAP, 0, false);
+            told.wait();
+        });
+        ask(AT, AT + 0x3000, false);
+        reserved(AT, 0x2000, 0, GRAPHICS_HEAP, 0, false);
+        ask(AT, AT + 0x4000, true);
+        ask(AT + 0x1FFF, AT + 0x2001, true);
+        ask(AT, AT + 0x4001, false);
+        // The same reservation told again with other flags leaves the heap.
+        reserved(AT, 0x2000, 0, 0, 0, false);
+        ask(AT, AT + 0x1000, false);
+        ask(AT + 0x2000, AT + 0x4000, true);
     }
 
     #[test]

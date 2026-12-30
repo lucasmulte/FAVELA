@@ -250,7 +250,7 @@ pub(super) type Line = (&'static str, &'static str, Page);
 /// The launcher's line of the console's profile (`profile = series-x` or
 /// `series-s`; `custom`), which says the console and its rays were chosen
 /// together.
-const LAUNCHER_PROFILE_KEY: &str = "profile";
+pub(super) const LAUNCHER_PROFILE_KEY: &str = "profile";
 
 const fn console_name(series_s: bool) -> &'static str {
     if series_s { "series-s" } else { "series-x" }

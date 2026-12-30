@@ -162,3 +162,18 @@ fn leitor_copies_only_a_whole_text() {
     assert_eq!(l::texto_em(t.as_ptr() as usize).as_deref(), Some(&b"Oi."[..]));
     assert_eq!((l::texto_em(0), l::texto_em(16)), (None, None));
 }
+
+/// What the log counts: with a name, with a code alone, with neither; a line
+/// put again, a goal and a help text are none.
+#[test]
+fn leitor_counts_the_lines_of_speech_by_what_is_known_of_the_speaker() {
+    let mut r = Roteiro::default();
+    r.legenda(Tipo::Fala, 1, 900, 0xab, Some(b"Ana"), b"um", 1_000);
+    r.legenda(Tipo::Fala, 2, 900, 0xab, None, b"dois", 2_000);
+    r.legenda(Tipo::Fala, 3, 900, 0xab, None, b"dois", 2_100);
+    r.legenda(Tipo::Fala, 4, 900, 0xcd, None, b"tres", 3_000);
+    r.legenda(Tipo::Fala, 5, 900, 0, None, b"quatro", 4_000);
+    r.legenda(Tipo::Ajuda, 6, 900, 0, None, b"cinco", 5_000);
+    r.objetivo(Some(b"seis"), 6_000);
+    assert_eq!(r.falas, [2, 1, 1]);
+}

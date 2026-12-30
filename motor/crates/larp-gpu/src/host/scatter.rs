@@ -195,6 +195,7 @@ struct Pass {
 
 impl Pass {
     fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let _noted = crate::stall::own_pipeline();
         let root = root_signature_from_params(
             device,
             &[

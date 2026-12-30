@@ -1574,6 +1574,10 @@ struct State {
     /// (`DLSSG_RETAIN_RESOURCES_WHEN_OFF`: a menu, a load, a frame without
     /// inputs); the player's off lets them go.
     retained: bool,
+    /// FAVELA (30/12, [`rested`]): the presents in a row DLSS-G was off and not
+    /// asked for, and the last submission sent at the first of them.
+    rests: u32,
+    behind: u64,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -2079,7 +2083,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
     // FAVELA: the player's off (want Off) lets DLSS-G's resources go (the
     // guide's 6.4); an off of a moment (no inputs, a menu, a load, a status
     // not ok) keeps them for the next on.
-    let release = want == Want::Off;
+    // FAVELA (30/12): not with the call that turns it off, [`rested`].
+    let release = want == Want::Off && (!let_go_later() || rested(state, [crate::host::started(), crate::host::finished()]));
+    if want != Want::Off {
+        state.rests = 0;
+    }
     if wanted == given && recompose == state.recomposed && !(release && state.retained && given.mode == abi::DLSSG_OFF) {
         return;
     }
@@ -2106,6 +2114,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
         result = abi::result_name(code),
         "Streamline: DLSS Frame Generation switched"
     );
+    // (`LARP_REFLEX_MIN_QUEUE`: Streamline may have given Reflex a mode of its own with it.)
+    crate::reflex::mode_changed();
     if ok(code) {
         state.given = Some(wanted);
         if state.recomposed != recompose {
@@ -2161,6 +2171,33 @@ fn switch(functions: &Functions, state: &mut State, on: bool, want: Want, size: 
             }
         }
     }
+}
+
+/// FAVELA (30/12): presents DLSS-G stays off for before its resources are let go.
+const RESTS: u32 = 8;
+
+/// FAVELA (30/12, `LARP_SL_FG_LET_GO_LATER`, on; read once): the player's off keeps DLSS-G's
+/// resources at first, as an off of a moment does, and lets them go some presents later
+/// ([`rested`]). Off: with the call that turns it off, as before.
+fn let_go_later() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SL_FG_LET_GO_LATER") != Some(false))
+}
+
+/// Whether DLSS-G's resources may go, asked once at each present that does not ask for it: never at
+/// the one that turns it off, whose work the card may still be doing, but [`RESTS`] presents later
+/// and once what was `sent` by the first of them is `finished`. Nothing waits here. From leonida's
+/// `slfg.rs` (`let_go`, GPL-3.0-or-later).
+fn rested(state: &mut State, [sent, finished]: [u64; 2]) -> bool {
+    if state.on() {
+        state.rests = 0;
+        return false;
+    }
+    if state.rests == 0 {
+        state.behind = sent;
+    }
+    state.rests = state.rests.saturating_add(1);
+    state.rests > RESTS && finished >= state.behind
 }
 
 fn mode_name(mode: u32) -> &'static str {
@@ -2451,6 +2488,19 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resources_go_presents_after_the_off_and_once_the_card_is_through() {
+        let mut state = State { given: Some(Choice { mode: abi::DLSSG_ON, ..Choice::OFF }), ..State::default() };
+        assert!(!rested(&mut state, [10, 10]), "it is on: not with the call that turns it off");
+        state.given = Some(Choice::OFF);
+        assert!((0..RESTS).all(|n| !rested(&mut state, [10 + u64::from(n), 10])));
+        assert!(rested(&mut state, [30, 10]));
+        // The card is behind: it waits for what was sent by the first present without it.
+        state.rests = 0;
+        assert!((0..100).all(|_| !rested(&mut state, [40, 39])));
+        assert!(rested(&mut state, [140, 40]));
+    }
 
     // Port of larpcity/larp#4409 (chrisohearn), GPL-3.0.
     #[test]

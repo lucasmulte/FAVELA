@@ -2021,6 +2021,7 @@ fn make(
     let mut root: Option<ID3D12RootSignature> = None;
     let mut wide_root: Option<ID3D12RootSignature> = None;
     let build = |root: &mut Option<ID3D12RootSignature>, part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+        let _noted = crate::stall::own_pipeline();
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {

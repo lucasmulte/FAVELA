@@ -41,6 +41,7 @@ pub mod antilag;
 pub mod bench;
 /// FAVELA (20/12): the benchmark's panel and its last screen, drawn over the game.
 pub mod bench_panel;
+mod aside;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -175,6 +176,9 @@ pub mod reflex;
 mod reflexauto;
 /// FAVELA (23/12): promoted views read both ways on the card (`LARP_READ_CHECK`), to find a fault.
 mod readcheck;
+/// FAVELA (30/12): the title's async compute beside the added threads and our own wait, one key.
+pub mod parallelpair;
+mod reflexlead;
 mod reflexpace;
 mod reflexroom;
 /// FAVELA: NVIDIA Reflex 2 Frame Warp, experimental, off by default.

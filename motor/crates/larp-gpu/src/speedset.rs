@@ -34,6 +34,14 @@ const PROCESSOR: [(&str, &str); 20] = [
     ("LARP_FEED_LANES_AHEAD", "1"),
 ];
 
+/// The programs with a form written for 32-lane waves (`LARP_TUNED_PROGRAMS`) that the set turns on: what
+/// `padrao` names without the hair's indices (CSGenerateHairIB, `48426bae580a080c`). That form is longer
+/// than the title's code and the translator looks for its table past the title's end, so the whole
+/// program was refused; its own code translates. Left out here and not
+/// mended in the translator, whose sources are in every translation's key: the other programs keep theirs.
+const TUNED: &str = "4e9b58cc637d9272,b8f3f7979d6bbc50,67353810417f6c19,eae3498e6553afa8,\
+    fd46520032208bed,b1317a69b11072be,10efcf59eb60cca7,9d1d228b02e56a96,2809db6c31de483d";
+
 /// The card's side: the forms of the title's programs, and the uploads.
 const CARD: [(&str, &str); 24] = [
     ("LARP_NATIVE_FP16", "1"),
@@ -52,7 +60,7 @@ const CARD: [(&str, &str); 24] = [
     ("LARP_FINITE_SOURCES", "todos,n2,dois"),
     ("LARP_MESHLET_CUT", "1"),
     ("LARP_GI_ULTRA_OWN", "8cb27ccf2d50c606,6bb493a39685ddcc"),
-    ("LARP_TUNED_PROGRAMS", "padrao"),
+    ("LARP_TUNED_PROGRAMS", TUNED),
     ("LARP_SHORT_RECIPES", "norm,rtz"),
     ("LARP_FIRST_LANE_ONCE", "1"),
     ("LARP_EARLY_READS_MESH", "padrao"),
@@ -128,6 +136,28 @@ mod tests {
         assert_eq!(left.len(), all.len() - 1);
         assert!(!left.iter().any(|&(var, _)| var == "LARP_FEED_AHEAD"));
         assert!(picked(Lists { processor: false, card: false }, |_| false).is_empty());
+    }
+
+    /// The hair's program is never in the set's list (its form is refused by the translator), and the list
+    /// is what `padrao` names but for it.
+    #[test]
+    fn the_tuned_programs_of_the_set_leave_the_hair_out() {
+        const HAIR: u64 = 0x4842_6bae_580a_080c;
+        let (_, value) = CARD.into_iter().find(|(var, _)| *var == "LARP_TUNED_PROGRAMS").expect("in the set");
+        // (each a whole hash: no word that names more than itself)
+        let listed: Vec<u64> = value
+            .split(',')
+            .map(|h| {
+                assert_eq!(h.len(), 16, "{h:?}");
+                u64::from_str_radix(h, 16).expect("a hash")
+            })
+            .collect();
+        assert!(!listed.contains(&HAIR));
+        let usual = larp_shader::emit::TUNED_PROGRAMS_USUAL;
+        assert!(usual.contains(&HAIR));
+        let but_hair: Vec<u64> = usual.iter().copied().filter(|&h| h != HAIR).collect();
+        assert_eq!(listed, but_hair);
+        assert_eq!(listed.len(), 9);
     }
 
     /// Each switch once, and each with its line in the documentation.

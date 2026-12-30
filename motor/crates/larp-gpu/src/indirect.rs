@@ -355,6 +355,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let _noted = crate::stall::own_pipeline();
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.

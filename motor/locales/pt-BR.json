@@ -1109,7 +1109,7 @@
     "setting.tree_tessellation_enabled.label": "Tesselação das árvores",
     "setting.upscaler.about": "Quem amplia a imagem: DLSS (NVIDIA), FSR (AMD) ou XeSS (Intel; numa RTX pesa mais que o DLSS). Desligado: o jogo desenha em 2/3 da tela, ou na tela inteira com o modo Nativo. O XeSS precisa da libxess.dll, que o lançador baixa.",
     "setting.upscaler.label": "Ampliação da imagem",
-    "setting.upscaler_mode.about": "O tamanho em que o jogo desenha antes de a ampliação completar. Nativo: 100% da tela (com o DLSS, é o DLAA); só no Series X, e usa mais memória de vídeo. Qualidade 67%, Equilibrado 58%, Desempenho 50%, Ultra desempenho 33%.",
+    "setting.upscaler_mode.about": "O tamanho em que o jogo desenha antes de a ampliação completar. Nativo: 100% da tela (com o DLSS, é o DLAA); só no Series X, e usa mais memória de vídeo. Qualidade 67%, Equilibrado 58%, Desempenho 50%, Ultra desempenho 33%. Trocar pausa o jogo por cerca de um segundo.",
     "setting.upscaler_mode.label": "Modo da ampliação",
     "setting.upscaler_sharpening.about": "Deixa a imagem ampliada mais nítida.",
     "setting.upscaler_sharpening.label": "Nitidez do DLSS / FSR / XeSS",

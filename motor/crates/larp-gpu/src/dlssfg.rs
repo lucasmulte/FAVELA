@@ -114,7 +114,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandList,
     ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -1037,6 +1037,8 @@ static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
+/// Frames that came as far as our pictures ([`Room`]'s clock).
+static TITLE_FRAMES_SEEN: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -1063,6 +1065,9 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
             crate::residency::set_resource(&host.device, t, crate::residency::Priority::Critical);
         }),
         Err(e) => {
+            if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                NO_ROOM.set(true);
+            }
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
@@ -1075,6 +1080,87 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
             }
             None
         }
+    }
+}
+
+thread_local! {
+    /// A [`texture`] this thread asked for was refused for want of video memory.
+    static NO_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The title's frames presented as they are after the card had no room for
+/// our pictures, before they are asked for again; and how often in a row
+/// that is done before frame generation gives up for the run.
+const ROOM_PAUSE: u64 = 30;
+const ROOM_TRIES: u32 = 20;
+
+/// `LARP_FG_ROOM_RETRY` (on; `0`: the first refusal ends frame generation
+/// for the run, as it did). From PengVIn (patch 6ec0689 by kot;
+/// GPL-3.0-or-later), whose pause this is; the limit is ours. Read once.
+fn room_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_FG_ROOM_RETRY") != Some(false))
+}
+
+/// The waits for room on the card for our pictures.
+#[derive(Default)]
+struct Room {
+    /// Not asked for again before this frame of the title's.
+    until: u64,
+    /// The refusals since the pictures were last made.
+    refused: u32,
+}
+
+impl Room {
+    fn waits(&self, frame: u64) -> bool {
+        frame < self.until
+    }
+
+    /// The card had no room at `frame`: whether to ask again later.
+    fn refused(&mut self, frame: u64) -> bool {
+        self.refused += 1;
+        self.until = frame + ROOM_PAUSE;
+        self.refused <= ROOM_TRIES
+    }
+
+    /// The pictures are there: how many refusals came before them.
+    fn made(&mut self) -> u32 {
+        std::mem::take(self).refused
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::{ROOM_PAUSE, ROOM_TRIES, Room};
+
+    #[test]
+    fn a_moment_without_room_is_waited_out() {
+        let mut room = Room::default();
+        assert!(!room.waits(0) && room.refused(100));
+        assert!(room.waits(100) && room.waits(100 + ROOM_PAUSE - 1) && !room.waits(100 + ROOM_PAUSE));
+        assert!(room.refused(100 + ROOM_PAUSE));
+        assert_eq!((room.made(), room.made()), (2, 0));
+        assert!(!room.waits(100 + ROOM_PAUSE + 1));
+    }
+
+    #[test]
+    fn a_card_that_stays_full_is_not_asked_for_ever() {
+        let mut room = Room::default();
+        // Asked for again so often, and no more after the one that gives up.
+        let mut asked_again = 0;
+        for frame in 0..10_000 {
+            if room.waits(frame) {
+                continue;
+            }
+            if !room.refused(frame) {
+                break;
+            }
+            asked_again += 1;
+        }
+        assert_eq!(asked_again, ROOM_TRIES);
+        // Room in between begins the count again.
+        room.made();
+        assert!(room.refused(20_000));
     }
 }
 
@@ -2620,6 +2706,8 @@ struct Presenting {
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
+    /// The waits for room on the card.
+    room: Room,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -2701,6 +2789,7 @@ impl Presenting {
             pictures: None,
             feature: None,
             refused: None,
+            room: Room::default(),
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
@@ -3165,7 +3254,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(colour_is_hdr(e.pictures.made_for.2, hdr_flag() && crate::hdr::hdr_active())));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -3287,6 +3376,36 @@ unsafe fn copy_bars(list: &ID3D12GraphicsCommandList, from: &ID3D12Resource, to:
             list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
         }
     }
+}
+
+/// `LARP_FG_HDR_FLAG=1` (off: not compared on a screen yet): DLSS-G is told
+/// of HDR where the picture is HDR10, too; without it, only where the
+/// picture is in half floats, which our HDR never is. That NVIDIA's flag
+/// means the output's state is PengVIn's reading (`dlssg.rs`, 868b0c82;
+/// GPL-3.0-or-later). Read once.
+fn hdr_flag() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FG_HDR_FLAG");
+        if on {
+            tracing::info!("frame generation (NGX): DLSS-G is told of HDR10 pictures (LARP_FG_HDR_FLAG=1)");
+        }
+        on
+    })
+}
+
+/// Whether DLSS-G is told that pictures of `format` are HDR; `hdr10`: HDR is
+/// on now (`crate::hdr`) and counts.
+fn colour_is_hdr(format: i32, hdr10: bool) -> bool {
+    format == DXGI_FORMAT_R16G16B16A16_FLOAT.0 || hdr10 && format == DXGI_FORMAT_R10G10B10A2_UNORM.0
+}
+
+#[test]
+fn only_an_hdr_picture_is_told_as_one() {
+    assert!(colour_is_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT.0, false));
+    assert!(colour_is_hdr(DXGI_FORMAT_R10G10B10A2_UNORM.0, true) && !colour_is_hdr(DXGI_FORMAT_R10G10B10A2_UNORM.0, false));
+    // DXGI_FORMAT_R8G8B8A8_UNORM: never.
+    assert!(!colour_is_hdr(28, true));
 }
 
 /// FAVELA: `LARP_FG_NGX_JITTER_PX=1`: our NGX path gives DLSS-G the jitter
@@ -3830,10 +3949,28 @@ pub(crate) fn present(
     }
     let made_for = if amd_path { 0 } else { made_for };
     let proxy_hudless_source = if amd_path { hudless.as_ref().map(|h| &h.texture) } else { None };
+    let frame = TITLE_FRAMES_SEEN.fetch_add(1, Relaxed);
+    if p.room.waits(frame) {
+        return aside(p, failed);
+    }
+    NO_ROOM.set(false);
     let Some(pictures) = p.pictures_for(size, format, made_for as usize, over, proxy_hudless_source) else {
+        if NO_ROOM.get() && room_retry() && p.room.refused(frame) {
+            if p.room.refused == 1 {
+                tracing::warn!(
+                    "frame generation: no video memory for our pictures: the title's frames are presented as they are, and it is asked for again \
+                     every {ROOM_PAUSE} frames, {ROOM_TRIES} times (LARP_FG_ROOM_RETRY)"
+                );
+            }
+            return aside(p, failed);
+        }
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
+    let refused = p.room.made();
+    if refused != 0 {
+        tracing::info!(refused, "frame generation: there is video memory for our pictures again");
+    }
     if amd_path && p.feature.as_ref().is_none_or(|f| f.made_for != wanted) {
         p.pause_fsr_proxy();
     }

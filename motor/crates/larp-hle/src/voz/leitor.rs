@@ -354,6 +354,8 @@ pub(super) struct Roteiro {
     ultima: Option<(u32, String, u64)>,
     nomes: HashMap<u32, String>,
     objetivo: String,
+    /// Lines of speech so far: with a name, with a code alone, with neither.
+    pub falas: [u32; 3],
 }
 
 impl Roteiro {
@@ -383,6 +385,9 @@ impl Roteiro {
         // (A time this long is none: the title takes the line off itself.)
         let dura = if dura > 60_000 { 0 } else { dura };
         let nome = self.nomes.get(&quem).map_or("", String::as_str);
+        if tipo == "fala" {
+            self.falas[if !nome.is_empty() { 0 } else if quem != 0 { 1 } else { 2 }] += 1;
+        }
         let ordem = format!("le\t{}\t{dura}\t{tipo}\t{quem:08x}\t{nome}\t{texto}", self.n);
         self.ultima = Some((quem, texto, ms));
         Some(ordem)
@@ -615,10 +620,13 @@ fn trabalha(recebe: &Receiver<Evento>) {
                     if i.sonda {
                         registra(tipo, numero, dura, quem, nome.as_deref(), &texto);
                     }
-                    if let Some(o) = roteiro.legenda(tipo, numero, dura, quem, nome.as_deref(), &texto, ms)
-                        && le_agora()
-                    {
-                        ordens.push(o);
+                    if let Some(o) = roteiro.legenda(tipo, numero, dura, quem, nome.as_deref(), &texto, ms) {
+                        if tipo == Tipo::Fala {
+                            conta_falas(roteiro.falas);
+                        }
+                        if le_agora() {
+                            ordens.push(o);
+                        }
                     }
                 }
                 Evento::Tecla => {
@@ -685,11 +693,30 @@ fn trabalha(recebe: &Receiver<Evento>) {
     }
 }
 
+/// How many lines of speech came with a speaker's name, with only the code
+/// of one, and with neither: at the tenth, then at every fiftieth. No name,
+/// no text.
+fn conta_falas([com_nome, so_codigo, sem_quem]: [u32; 3]) {
+    let falas = com_nome + so_codigo + sem_quem;
+    if falas == 10 || falas % 50 == 0 {
+        tracing::info!(target: "larp_gpu::host", falas, com_nome, so_codigo, sem_quem, "leitor de legendas: quem falou nas linhas ate aqui");
+    }
+}
+
 /// A line of the reader's.
 fn ouve(linha: &str, em_pausa: bool) {
     let campos: Vec<&str> = linha.split('\t').collect();
     match campos[..] {
-        ["pronto", ..] => SITUACAO.store(Situacao::Pronto as u8, Relaxed),
+        ["pronto", ref voz @ ..] => {
+            SITUACAO.store(Situacao::Pronto as u8, Relaxed);
+            // (Said when it is not the one last said: a reader opened again answers the same.)
+            static DITA: AtomicU8 = AtomicU8::new(u8::MAX);
+            let voz = voz.first().and_then(|v| VOZES.iter().position(|w| w == v)).unwrap_or(0);
+            if DITA.swap(voz as u8, Relaxed) != voz as u8 {
+                let voz = if voz == 0 { "outra" } else { VOZES[voz] };
+                tracing::info!(target: "larp_gpu::host", voz, "leitor de legendas: voz pronta");
+            }
+        }
         ["comeca", _, dura] if !em_pausa => {
             let dura = dura.parse::<u64>().unwrap_or(0).min(60_000);
             abaixa::lendo(if dura == 0 { 0 } else { agora() + dura + FOLGA_MS });

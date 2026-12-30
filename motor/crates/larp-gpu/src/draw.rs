@@ -6222,7 +6222,12 @@ impl State {
         let (pso, side) = p.bound();
         if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(pso) };
+            let bind = || unsafe { l.SetPipelineState(pso) };
+            if side == crate::pipeline::twin::Side::Twin {
+                bind();
+            } else {
+                p.first_bind.run(pso.as_raw() as usize, &p.name, bind);
+            }
             crate::pipeline::twin::count(side);
             list.mark_pipeline(p);
             self.host_pipeline = pso.as_raw() as usize;
@@ -8671,6 +8676,17 @@ impl State {
             })
     }
 
+    /// [`State::left_for_later`] of an indirect execution of `kind` (mesh
+    /// ones alone), asked before [`State::execute_indirect`], which then does
+    /// not run: a draw left for the next frame, not one that cannot be.
+    pub(crate) fn indirect_for_later(&self, kind: u32) -> bool {
+        const MESH: u32 = 10;
+        kind == MESH
+            && !crate::pipeline::is_skipped(self.pipeline as This)
+            && !crate::pipeline::is_builder(self.pipeline as This)
+            && self.left_for_later()
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -10886,9 +10902,6 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        if kind == MESH && self.left_for_later() {
-            return false;
-        }
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return true;

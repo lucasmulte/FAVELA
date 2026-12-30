@@ -115,7 +115,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.33**, com o motor <!--motor-0.6.33-->**motor a definir**<!--/motor-->:
+**Versão 0.6.33**, com o motor <!--motor-0.6.33-->**FAVELA-49** (commit [`83f45e1`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Cada personagem com a mesma voz, sempre:** ao ler as legendas em voz alta, Jason tem a dele, Lucia tem a dela, e os outros dividem as que sobram. Um clique no lançador baixa as quatro vozes (perto de 280 MB), que só falam português. A da Lucia (Dii, da TigreGotico, CC BY-NC-ND 4.0) é só para uso pessoal, sem fins comerciais.
 - **Velocidade de leitura corrigida:** acima de 110%, a leitura agora fica bem perto da velocidade escolhida.

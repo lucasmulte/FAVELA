@@ -121,6 +121,9 @@ struct Api {
     streamline: bool,
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
+    /// Through Streamline: whether `set_sleep_mode` is NVAPI's all the same
+    /// ([`min_queue`]).
+    own_mode: bool,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
@@ -145,6 +148,30 @@ static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
+/// FAVELA (30/12): beside a mode that is on: how long a tick waits is our own reckoning ([`crate::reflexlead`], `LARP_PARALLEL_COMPUTE`).
+const OURS: u8 = 4;
+/// Behind Streamline the driver was told to hold nobody, and does ([`holds_nobody`]).
+static HOLDS_NOBODY: AtomicBool = AtomicBool::new(false);
+
+/// Whether ticks wait by our own reckoning now.
+pub(crate) fn ours() -> bool {
+    ACTIVE.load(Relaxed) && leads(GIVEN.load(Relaxed), API.get().is_some_and(|a| a.as_ref().is_ok_and(|a| a.streamline)), HOLDS_NOBODY.load(Relaxed))
+}
+
+/// The same, for a mode that is on. Behind Streamline only once the driver there holds nobody: else a tick would wait twice.
+fn leads(given: u8, streamline: bool, holds_nobody: bool) -> bool {
+    given != NONE && given & OURS != 0 && (!streamline || holds_nobody)
+}
+
+/// `mode`, with who sees to the wait: ours where it is on and `lead` says so.
+fn waited(mode: u8, lead: bool) -> u8 {
+    if lead && mode != Mode::Off as u8 { mode | OURS } else { mode }
+}
+
+/// The frame limit asked for, read once.
+pub(crate) fn frame_limit_us_once() -> u32 {
+    frame_limit()
+}
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
@@ -172,7 +199,10 @@ fn wanted() -> u8 {
     if crate::xefg::live() {
         return Mode::Off as u8;
     }
-    if wanted != Mode::Off as u8 && crate::antilag::reflex_gives_way() { Mode::Off as u8 } else { wanted }
+    if wanted != Mode::Off as u8 && crate::antilag::reflex_gives_way() {
+        return Mode::Off as u8;
+    }
+    waited(wanted, crate::parallelpair::on() && crate::host::lead_watched())
 }
 
 /// For the settings menu: how the mode stands now.
@@ -222,6 +252,39 @@ pub(crate) fn markers_optimize() -> bool {
     })
 }
 
+/// FAVELA: whether the driver is asked to keep some work queued for the card
+/// (`NV_SET_SLEEP_MODE_PARAMS::bUseMinQueueTime`, `LARP_REFLEX_MIN_QUEUE=1`;
+/// off unless set, read once): a shorter sleep where the card would stand
+/// empty within the frame, for a little more latency. Taken back for the run
+/// where the driver refuses it. The field is NVAPI's public one; that a busy
+/// scene gains by it is larp-more-better's finding, not measured here.
+fn min_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_REFLEX_MIN_QUEUE")) && !MIN_QUEUE_REFUSED.load(Relaxed)
+}
+static MIN_QUEUE_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Gives `mode` by `set` (NVAPI's status, 0 for taken); refused with the
+/// minimum queue time asked for, again without it. The last status, and
+/// whether the minimum queue time was taken.
+fn set_with_queue(mode: &mut SleepMode, mut set: impl FnMut(&mut SleepMode) -> i32) -> (i32, bool) {
+    let status = set(mode);
+    if status == 0 || mode.use_min_queue_time == 0 {
+        return (status, status == 0 && mode.use_min_queue_time != 0);
+    }
+    mode.use_min_queue_time = 0;
+    (set(mode), false)
+}
+
+/// Streamline gave the driver a mode of its own (its frame generation was
+/// changed): ours is given again before the next tick, where it holds what
+/// Streamline's options have no word for.
+pub(crate) fn mode_changed() {
+    if min_queue() || crate::parallelpair::is_placed() {
+        GIVEN.store(NONE, Relaxed);
+    }
+}
+
 /// FAVELA (20/12): with Streamline, the submission's end and the present's
 /// markers stand at the swap chain's `Present` itself
 /// (`LARP_REFLEX_PRESENT_MARKS=1`; off unless set, read once), not around the
@@ -254,9 +317,37 @@ fn frame_limit_us_of(value: Option<&str>) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUTO, Asked, AtomicU64, LANDS_WITHIN, Lives, Pacer, Place, Relaxed, Sleeper, first_end, frame_limit_left, frame_limit_us_of, limit_in_force, limit_uncut, limit_us, sleep_most_of};
+    use super::{AUTO, Asked, AtomicU64, LANDS_WITHIN, Lives, Mode, NONE, Pacer, Place, Relaxed, SleepMode, Sleeper, first_end, frame_limit_left, frame_limit_us_of, leads, limit_in_force, limit_uncut, limit_us, set_with_queue, sleep_most_of, version, waited};
     use crate::reflexpace::{Said, Seen};
     use std::time::{Duration, Instant};
+
+    /// The mode as it is given, by a driver that refuses the minimum queue
+    /// time, everything or nothing.
+    #[test]
+    fn a_refused_minimum_queue_time_is_given_again_without_it() {
+        let give = |asked: u8, refuses: fn(&SleepMode) -> bool| {
+            let mut mode = SleepMode {
+                version: version::<SleepMode>(),
+                low_latency: 1,
+                boost: 0,
+                minimum_interval_us: 0,
+                use_markers: 1,
+                use_min_queue_time: asked,
+                reserved: [0; 30],
+            };
+            let mut given = Vec::new();
+            let end = set_with_queue(&mut mode, |m| {
+                given.push(m.use_min_queue_time);
+                if refuses(m) { -5 } else { 0 }
+            });
+            (end, given)
+        };
+        assert_eq!(give(0, |_| false), ((0, false), vec![0]));
+        assert_eq!(give(0, |_| true), ((-5, false), vec![0]));
+        assert_eq!(give(1, |_| false), ((0, true), vec![1]));
+        assert_eq!(give(1, |m| m.use_min_queue_time != 0), ((0, false), vec![1, 0]));
+        assert_eq!(give(1, |_| true), ((-5, false), vec![1, 0]));
+    }
 
     #[test]
     fn a_submission_ended_before_a_hold_is_not_ended_again() {
@@ -330,6 +421,19 @@ mod tests {
         assert_eq!(sleep_most_of(Some("soon")), None);
         assert_eq!(sleep_most_of(Some("0")), Some(0));
         assert_eq!(sleep_most_of(Some(" 4000 ")), Some(4000));
+    }
+
+    #[test]
+    fn behind_streamline_the_wait_is_ours_only_once_the_driver_holds_nobody() {
+        let on = waited(Mode::On as u8, true);
+        assert!(leads(on, false, false) && leads(on, false, true));
+        assert!(!leads(on, true, false) && leads(on, true, true));
+        assert!(leads(waited(Mode::Boost as u8, true), false, false));
+        // Off, the driver's own, or a mode to be given again: nobody waits by our reckoning.
+        for given in [waited(Mode::Off as u8, true), waited(Mode::On as u8, false), waited(Mode::Boost as u8, false), NONE] {
+            assert!(!leads(given, false, true) && !leads(given, true, true), "{given}");
+        }
+        assert_eq!([Mode::Off, Mode::On, Mode::Boost].map(|m| waited(m as u8, false)), [0, 1, 2], "without it the mode is as it was");
     }
 
     /// A sleep that ends in time gives its answer; one that does not is left,
@@ -495,6 +599,8 @@ fn give(wanted: u8) {
     if GIVEN.load(Relaxed) == wanted {
         return;
     }
+    let given = wanted;
+    let (wanted, ours) = (given & !OURS, given & OURS != 0);
     let on = wanted != Mode::Off as u8;
     // Off with NVAPI never loaded: nothing to tell the driver.
     let api = if on { Some(API.get_or_init(load)) } else { API.get() };
@@ -507,27 +613,73 @@ fn give(wanted: u8) {
             false
         }
         Some(Ok(api)) => {
-            let boost = wanted == Mode::Boost as u8;
+            // (The highest clock rests beside our own wait: asked for with the low latency mode off, it held pictures back on an RTX 40, by
+            // Darner's finding.)
+            let boost = wanted == Mode::Boost as u8 && !ours;
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
-                low_latency: u8::from(on),
+                // (The driver's own wait would only come on top of ours, and its frame limit is a part of it: [`keep_frame_limit`].)
+                low_latency: u8::from(on && !ours),
                 boost: u8::from(boost),
-                minimum_interval_us: frame_limit_us(),
+                minimum_interval_us: if ours { 0 } else { frame_limit_us() },
                 use_markers: 1,
-                use_min_queue_time: 0,
+                use_min_queue_time: u8::from(on && !ours && min_queue()),
                 reserved: [0; 30],
             };
+            let queue = mode.use_min_queue_time != 0;
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
             // takes it.
-            let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
+            let nvapi = |mode: &mut SleepMode| unsafe { (api.set_sleep_mode)(api.device as *mut c_void, mode) };
+            let (status, queued) = if api.streamline {
+                let status = crate::slfg::reflex_set(u32::from(on) + u32::from(boost));
+                // The same mode again with the minimum queue time, the markers
+                // as Streamline has them.
+                mode.use_markers = u8::from(markers_optimize());
+                let held = HOLDS_NOBODY.load(Relaxed);
+                let queued = if status == 0 && ours {
+                    let answer = if api.own_mode { nvapi(&mut mode) } else { -1 };
+                    HOLDS_NOBODY.store(answer == 0, Relaxed);
+                    holds_nobody_said(answer);
+                    false
+                } else {
+                    // (Streamline may take a mode it gave before for given: said to the driver again, that it holds as before.)
+                    HOLDS_NOBODY.store(false, Relaxed);
+                    let again = status == 0 && api.own_mode && (queue || held);
+                    again && set_with_queue(&mut mode, nvapi).1
+                };
+                (status, queued)
             } else {
-                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+                set_with_queue(&mut mode, nvapi)
             };
+            if queue && status == 0 {
+                if !queued {
+                    MIN_QUEUE_REFUSED.store(true, Relaxed);
+                }
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    if queued {
+                        tracing::info!(target: "larp_gpu::host", "Reflex: minimum queue time on (LARP_REFLEX_MIN_QUEUE)");
+                    } else {
+                        tracing::warn!(target: "larp_gpu::host", "Reflex: minimum queue time not installed: the driver refused it, the mode stays as without it (LARP_REFLEX_MIN_QUEUE)");
+                    }
+                });
+            }
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
+            } else if ours && api.streamline && !HOLDS_NOBODY.load(Relaxed) {
+                // (Said already: the wait stays Streamline's.)
+                true
+            } else if ours {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(target: "larp_gpu::host", "Reflex: low latency mode on, and how long a tick waits is our own reckoning; the driver's sleep and its limit rest (LARP_PARALLEL_COMPUTE)")
+                });
+                true
+            } else if on && crate::parallelpair::is_placed() {
+                tracing::debug!(boost, "Reflex: low latency mode on, the driver's sleep");
+                true
             } else if on {
                 tracing::info!(
                     boost,
@@ -540,13 +692,28 @@ fn give(wanted: u8) {
             }
         }
     };
+    if ours {
+        crate::reflexlead::anew();
+    }
     ACTIVE.store(active, Relaxed);
-    GIVEN.store(wanted, Relaxed);
+    GIVEN.store(given, Relaxed);
+}
+
+/// The driver's answer to holding nobody behind Streamline, said once each.
+fn holds_nobody_said(answer: i32) {
+    static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    SAID[usize::from(answer != 0)].call_once(|| {
+        if answer == 0 {
+            tracing::info!(target: "larp_gpu::host", "Reflex: Streamline has the mode on for its frame generation, and the driver behind it holds nobody (LARP_PARALLEL_COMPUTE)");
+        } else {
+            tracing::warn!(target: "larp_gpu::host", "Reflex: the wait stays Streamline's: the driver refuses to hold nobody: {answer} (LARP_PARALLEL_COMPUTE)");
+        }
+    });
 }
 
 fn load() -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
+    let device = host.device.as_raw() as usize;
     if crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
             -1
@@ -558,8 +725,24 @@ fn load() -> Result<Api, String> {
             -1
         }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        let unused = Api { streamline: true, device: 0, own_mode: false, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker };
+        if !min_queue() && !crate::parallelpair::is_placed() {
+            return Ok(unused);
+        }
+        return Ok(match nvapi(device) {
+            Ok(api) => Api { streamline: true, own_mode: true, ..api },
+            Err(why) => {
+                tracing::warn!(target: "larp_gpu::host", "Reflex: no NVAPI beside Streamline: {why} (LARP_REFLEX_MIN_QUEUE, LARP_PARALLEL_COMPUTE)");
+                unused
+            }
+        });
     }
+    nvapi(device)
+}
+
+/// NVAPI's own calls for `device`.
+fn nvapi(device: usize) -> Result<Api, String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
@@ -598,7 +781,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api { streamline: false, device, own_mode: true, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -764,10 +947,10 @@ fn frame_limit_left(began: Option<Instant>, limit: Duration, now: Instant) -> (D
     (due.saturating_duration_since(now), if late < Duration::from_millis(2) { due } else { now })
 }
 
-/// Behind a sleep that was cut ([`limit_cut`]): the rest of the frame limit.
-fn keep_frame_limit() {
+/// Behind a sleep that was cut ([`limit_cut`]) or was ours: the rest of the frame limit.
+fn keep_frame_limit(ours: bool) {
     static BEGAN: Mutex<Option<Instant>> = Mutex::new(None);
-    if frame_limit() == 0 || frame_limit_uncut() != 0 {
+    if frame_limit() == 0 || (!ours && frame_limit_uncut() != 0) {
         return;
     }
     let mut began = BEGAN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -780,7 +963,7 @@ fn keep_frame_limit() {
 
 /// Whether the automatic limit is at work: it needs the card's clock.
 pub(crate) fn sleep_limit_auto() -> bool {
-    limit_in_force(LIMIT.load(Relaxed), frame_limit_uncut()) == AUTO && ACTIVE.load(Relaxed) && sleep_most().is_none()
+    limit_in_force(LIMIT.load(Relaxed), frame_limit_uncut()) == AUTO && ACTIVE.load(Relaxed) && sleep_most().is_none() && !ours()
 }
 
 /// The longest the next sleep may be, in microseconds: the variable's, else
@@ -965,7 +1148,7 @@ fn pace_asked() -> Option<bool> {
 /// Whether our own pace is at work. It gives way to a frame limit, which the
 /// driver keeps with its sleep, and to a limit on that sleep.
 pub(crate) fn pacing() -> bool {
-    pace_asked().is_some() && ACTIVE.load(Relaxed) && sleep_most().is_none() && LIMIT.load(Relaxed) == 0 && frame_limit() == 0
+    pace_asked().is_some() && !ours() && ACTIVE.load(Relaxed) && sleep_most().is_none() && LIMIT.load(Relaxed) == 0 && frame_limit() == 0
 }
 
 /// FAVELA (20/12): frames on their way from their tick to the card's end of
@@ -1444,6 +1627,9 @@ fn driver_sleep(api: &Api, early: Option<u64>) -> bool {
     }
 }
 
+/// The longest Streamline's sleep may take beside our own wait, in microseconds.
+const NOBODY_MOST_US: u64 = 5_000;
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
@@ -1451,24 +1637,33 @@ pub fn tick_begin() {
     // Through Streamline the sleep is of the frame about to begin, so its
     // number comes first; NVAPI's takes none.
     let early = api.streamline.then(number);
+    let ours = ours();
+    // (Our own wait is of a frame too.)
+    let waits = if ours { early.unwrap_or_else(number) } else { 0 };
     let came = if crate::framechain::on() { crate::framechain::now() } else { 0 };
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let cuts = CUT.load(Relaxed);
-        let refused = match (pace_tick(before), most_at(before)) {
-            (Some(ours), _) => {
-                // (std's sleep is on a high resolution timer)
-                std::thread::sleep(Duration::from_micros(ours).saturating_sub(before.elapsed()));
-                false
+        let refused = if ours {
+            crate::reflexlead::waits(waits);
+            // (Streamline's sleep is told of each frame all the same; with a driver that holds nobody it ends at once, and no later than this.)
+            api.streamline && sleep_at_most(api, early, NOBODY_MOST_US)
+        } else {
+            match (pace_tick(before), most_at(before)) {
+                (Some(ours), _) => {
+                    // (std's sleep is on a high resolution timer)
+                    std::thread::sleep(Duration::from_micros(ours).saturating_sub(before.elapsed()));
+                    false
+                }
+                (None, Some(most)) => sleep_at_most(api, early, most),
+                (None, None) => sleep_whole(api, early),
             }
-            (None, Some(most)) => sleep_at_most(api, early, most),
-            (None, None) => sleep_whole(api, early),
         };
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        keep_frame_limit();
+        keep_frame_limit(ours);
         let slept = before.elapsed().as_micros() as u64;
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
@@ -1479,7 +1674,10 @@ pub fn tick_begin() {
         }
         pace_awake(slept);
     }
-    let frame = early.unwrap_or_else(number);
+    let frame = if ours { waits } else { early.unwrap_or_else(number) };
+    if ours {
+        crate::reflexlead::begins(frame);
+    }
     TICK.store(frame, Relaxed);
     live(frame, Place::Awake);
     crate::framechain::pass_at(frame, crate::framechain::At::Tick, came);
@@ -1505,6 +1703,9 @@ pub fn frame_built() {
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame {
         crate::framechain::pass(frame, crate::framechain::At::Built);
         pace_flip();
+        if ours() {
+            crate::reflexlead::built(frame);
+        }
         if sleep_room().is_some() {
             roomed().flip(Instant::now());
         }
@@ -1528,6 +1729,9 @@ pub fn frame_posted(token: u64) {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
+    if built != 0 && ours() {
+        crate::reflexlead::drawn(built);
+    }
     crate::framechain::pass(built, crate::framechain::At::Posted);
     live(built, Place::Posted);
     let mut submitting = submitting();
@@ -1666,6 +1870,10 @@ pub(crate) fn present_end(frame: u64) {
     call_begin();
     AT_CALL.store(0, Relaxed);
     live(frame, Place::Returned);
+    // (All of the frame's lists are with the card, our own copy of it to the back buffer too.)
+    if frame != 0 && ours() {
+        crate::reflexlead::whole(frame);
+    }
     if frame != 0
         && CALLED.load(Relaxed) != frame
         && let Some(api) = api()
@@ -1702,4 +1910,7 @@ pub(crate) fn line() {
     }
     pace_line();
     room_line();
+    if let Some(text) = crate::reflexlead::line() {
+        tracing::info!(target: "larp_gpu::host", "{text} (LARP_PARALLEL_COMPUTE)");
+    }
 }

@@ -14,6 +14,7 @@ mod copyback;
 mod dpi;
 mod few_cores;
 mod gi_ultra;
+mod guards;
 mod header;
 mod heap_events;
 mod hooks;

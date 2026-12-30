@@ -1106,7 +1106,7 @@
     "setting.tree_tessellation_enabled.label": "Tree tessellation",
     "setting.upscaler.about": "Who upscales the picture: DLSS (NVIDIA), FSR (AMD) or XeSS (Intel; dearer than DLSS on an RTX). Off: the game draws at two thirds of the screen, or all of it with the mode Native. XeSS needs libxess.dll, which the launcher downloads.",
     "setting.upscaler.label": "Upscaler",
-    "setting.upscaler_mode.about": "The size the game draws at before the upscaler completes it. Native: 100% of the screen (with DLSS, that is DLAA); Series X only, and it uses more video memory. Quality 67%, Balanced 58%, Performance 50%, Ultra performance 33%.",
+    "setting.upscaler_mode.about": "The size the game draws at before the upscaler completes it. Native: 100% of the screen (with DLSS, that is DLAA); Series X only, and it uses more video memory. Quality 67%, Balanced 58%, Performance 50%, Ultra performance 33%. Changing it pauses the game for about a second.",
     "setting.upscaler_mode.label": "Upscaler mode",
     "setting.upscaler_sharpening.about": "Makes the upscaled picture sharper.",
     "setting.upscaler_sharpening.label": "DLSS / FSR / XeSS sharpening",

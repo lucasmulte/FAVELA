@@ -93,6 +93,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use crate::aside::Aside;
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
@@ -458,8 +459,8 @@ void main(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {{
 }
 
 /// What the pass records with: the heap of its views, the root signature,
-/// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
-/// if it could not be), and our texture.
+/// a pipeline for each mode (SDR, linear HDR; made on a thread of its own
+/// from its first pass on, None if it could not be), and our texture.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -467,7 +468,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [Aside<Option<ID3D12PipelineState>>; 2],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -549,24 +550,40 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                pipelines: [Aside::new(), Aside::new()],
                 copy: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
+    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one: none
+    /// until a thread of its own has made it (the picture goes on as DLSS
+    /// left it for those frames: the driver's compiler took 5 s of the
+    /// title's recording thread here).
+    fn pipeline(&'static self, device: &ID3D12Device, hdr: bool) -> Option<&'static ID3D12PipelineState> {
         self.pipelines[usize::from(hdr)]
-            .get_or_init(|| {
-                let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
-            })
+            .ask(|| {
+                let device = device.clone();
+                crate::aside::thread("sharpening", move || {
+                    let begun = std::time::Instant::now();
+                    let made = self.make(&device, hdr);
+                    if made.is_ok() {
+                        tracing::info!(
+                            hdr,
+                            ms = begun.elapsed().as_millis() as u64,
+                            "sharpening: its pipeline is made, off the title's threads; the pictures are sharpened from here on"
+                        );
+                    }
+                    self.pipelines[usize::from(hdr)]
+                        .done(made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok());
+                })
+            })?
             .as_ref()
     }
 
     fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
+        let _noted = crate::stall::own_pipeline();
         // The run's sharpener ([`sharpener`]), fixed for the run: a
         // pipeline for each mode of it.
         let code = crate::host::compile(&shader_source(sharpener(), hdr), s!("main"), s!("cs_5_1"))?;

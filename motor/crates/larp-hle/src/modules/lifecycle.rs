@@ -5,7 +5,8 @@
 //! some 0.3 s more at every end; at the worst the second above, 2 s of the
 //! pipelines' cache, 3 s for routines that do not return and about 10 s of
 //! a save that does not end).
-//! Closing the title's window does the same here; a new launch then starts
+//! Closing the title's window does the same here, and so does Windows when it
+//! shuts down (`session_end`: the answer held for a few seconds); a new launch then starts
 //! `larp` again, which waits for this process to be gone.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -592,6 +593,16 @@ extern "system" fn window_proc(
         end_title("window asked to close", Box::new(|| {}));
         return 0;
     }
+    // Windows is shutting down, restarting or signing out: the same safe end.
+    match session_end(message, wparam) {
+        Some(SessionEnd::Asked) if save_on_shutdown() => return 1,
+        Some(SessionEnd::Now) if save_on_shutdown() => {
+            end_title("Windows is ending the session", Box::new(|| {}));
+            hold_session_end();
+            return 0;
+        }
+        _ => {}
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and
@@ -716,6 +727,86 @@ pub fn typed_take() -> Vec<char> {
     let by_key = std::mem::take(&mut *lock(&TYPED_BY_KEY));
     let typed = std::mem::take(&mut *lock(&TYPED));
     if WM_CHAR_SEEN.load(Ordering::Relaxed) { typed } else { by_key }
+}
+
+/// What Windows says of the session's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionEnd {
+    /// Whether it may end. Nothing is done yet: another program may still say no.
+    Asked,
+    /// It ends. Windows ends the process once its windows have answered.
+    Now,
+}
+
+fn session_end(message: u32, wparam: WPARAM) -> Option<SessionEnd> {
+    match message {
+        wm::WM_QUERYENDSESSION => Some(SessionEnd::Asked),
+        // (0: it does not end after all.)
+        wm::WM_ENDSESSION if wparam != 0 => Some(SessionEnd::Now),
+        _ => None,
+    }
+}
+
+/// `LARP_SAVE_ON_SHUTDOWN` (on; `0`: the title gets these messages, and
+/// Windows cuts it off as it did). Read once.
+fn save_on_shutdown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SAVE_ON_SHUTDOWN") != Some(false))
+}
+
+/// The longest the answer to the session's end is held, over all of the
+/// title's windows together: Windows takes a window for hung after 5 s.
+const SESSION_HOLD: Duration = Duration::from_millis(4500);
+
+/// What is left of [`SESSION_HOLD`], `held` after its beginning.
+fn hold_left(held: Duration) -> Option<Duration> {
+    SESSION_HOLD.checked_sub(held).filter(|left| !left.is_zero())
+}
+
+/// Holds the answer to `WM_ENDSESSION` while [`end_title`]'s threads save
+/// and end the process, which ends this wait too. The window's messages go
+/// on being delivered: the title hands its suspend to this thread and waits
+/// for it (`end_title`). A title that hands it over by other ways than
+/// messages gets no answer in here, and has only the end's own waits.
+fn hold_session_end() {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let began = *BEGAN.get_or_init(std::time::Instant::now);
+    while let Some(left) = hold_left(began.elapsed()) {
+        // SAFETY: waits for this thread's own messages, no handles; `message` is ours.
+        unsafe {
+            wm::MsgWaitForMultipleObjectsEx(0, std::ptr::null(), (left.as_millis() as u32).max(1), wm::QS_ALLINPUT, wm::MWMO_INPUTAVAILABLE);
+            let mut message: wm::MSG = std::mem::zeroed();
+            // (One at a time: the clock is looked at between them. The process ends: a WM_QUIT
+            // says nothing new.)
+            if wm::PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE) != 0 && message.message != wm::WM_QUIT {
+                wm::DispatchMessageW(&message);
+            }
+        }
+    }
+    tracing::warn!("title: Windows is ending the session and the title had not ended {:.1} s on: Windows is let go on", began.elapsed().as_secs_f64());
+}
+
+#[cfg(test)]
+mod session_end_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_session_that_does_end_ends_the_title() {
+        assert_eq!(session_end(wm::WM_QUERYENDSESSION, 0), Some(SessionEnd::Asked));
+        assert_eq!(session_end(wm::WM_ENDSESSION, 1), Some(SessionEnd::Now));
+        assert_eq!(session_end(wm::WM_ENDSESSION, 0), None);
+        assert_eq!((session_end(wm::WM_CLOSE, 1), session_end(wm::WM_DESTROY, 1)), (None, None));
+    }
+
+    #[test]
+    fn the_answer_is_held_less_than_windows_waits() {
+        assert!(SESSION_HOLD < Duration::from_secs(5));
+        assert_eq!(hold_left(Duration::ZERO), Some(SESSION_HOLD));
+        assert_eq!(hold_left(Duration::from_secs(4)), Some(Duration::from_millis(500)));
+        assert_eq!((hold_left(SESSION_HOLD), hold_left(Duration::from_secs(60))), (None, None));
+        // Long enough for the usual end: the suspend's second and the saves' quiet.
+        assert!(SESSION_HOLD > SUSPEND_DEADLINE + SAVE_QUIET + Duration::from_secs(1));
+    }
 }
 
 static ENDING: AtomicBool = AtomicBool::new(false);

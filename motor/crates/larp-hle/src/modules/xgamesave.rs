@@ -100,6 +100,46 @@ pub(crate) fn idle() -> bool {
     LINE.idle() && !matches!(SAVES.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
+/// FAVELA (30/12, `LARP_SAVE_ON_CARD_LOSS`, on by default): before the process is ended at once with
+/// the title's threads running (a lost graphics card), the save another thread is writing is
+/// finished, with those already handed to a thread of ours, and no new one begins: the lock is kept
+/// to the end of the process. A save takes effect with its last step, so one cut off leaves the save
+/// before it whole, but what was played since was lost. For [`AT_THE_END`] at most: the thread may
+/// wait for something that never comes. After LarpCity's fdcc2f0 (found by iTwiixZ and Sinkleberg;
+/// GPL-3.0-or-later); the code is ours.
+pub(crate) fn finish_before_the_end() {
+    if larp_core::switch::asked("LARP_SAVE_ON_CARD_LOSS") == Some(false) {
+        return;
+    }
+    if !last_turn(&SAVES, || LINE.idle(), std::time::Instant::now() + AT_THE_END) {
+        tracing::warn!(target: "larp_gpu::host", "game save: one was still being written after 2 s; the save before it stays (LARP_SAVE_ON_CARD_LOSS)");
+    }
+}
+
+const AT_THE_END: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Takes `saves` for good once nobody holds it and `idle` says that nothing waits before it; false
+/// if that is not so by `end`.
+fn last_turn(saves: &'static Mutex<()>, idle: impl Fn() -> bool, end: std::time::Instant) -> bool {
+    loop {
+        if idle() {
+            let held = match saves.try_lock() {
+                Ok(held) => Some(held),
+                Err(std::sync::TryLockError::Poisoned(held)) => Some(held.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(held) = held {
+                std::mem::forget(held);
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// FAVELA (22/12, `LARP_SAVE_ASYNC`, off by default): the title's
 /// `XGameSaveSubmitUpdateAsync` returns at once and the update is written by
 /// a thread of ours ([`deferred`]), the call completing when its files are
@@ -1176,6 +1216,31 @@ pub(crate) fn finish() {
     }
     let _saves = saves_lock();
     saveinfo::finish(&saves, &snapshot(&saves));
+}
+
+/// The end waits for the save being written and for those in line, takes the lock for good, and gives
+/// up at its time.
+#[test]
+fn the_end_waits_for_the_save_being_written_and_begins_no_other() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    static ONE: Mutex<()> = Mutex::new(());
+    static WRITTEN: AtomicBool = AtomicBool::new(false);
+    let held = ONE.lock().unwrap();
+    assert!(!last_turn(&ONE, || true, Instant::now() + Duration::from_millis(20)), "not cut");
+    let end = std::thread::spawn(|| {
+        let whole = last_turn(&ONE, || true, Instant::now() + Duration::from_secs(60));
+        (whole, WRITTEN.load(Ordering::SeqCst))
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    WRITTEN.store(true, Ordering::SeqCst);
+    drop(held);
+    assert_eq!(end.join().unwrap(), (true, true));
+    assert!(ONE.try_lock().is_err(), "kept to the end");
+    // One handed to a thread of ours and not written yet.
+    static OTHER: Mutex<()> = Mutex::new(());
+    assert!(!last_turn(&OTHER, || false, Instant::now() + Duration::from_millis(20)));
+    assert!(OTHER.try_lock().is_ok());
 }
 
 #[cfg(test)]

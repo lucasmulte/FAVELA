@@ -104,6 +104,21 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ---
 
+### `+0x4da6315` — Stops While Loading a File of the Game
+- **Exact Cause:** While it loads a resource, the game puts every address inside it in place (`+0x4da62d0`). One of them lies in none of the file's own blocks, and the game stops on purpose. Why it does is not known in general: a changed or damaged file can do it, but in one report (PengVIn's) the file was the right one.
+- **Fix:** Start once without mods, and recheck the game's files. If it stops at the same place both times, send `crashes.log`. This is not `+0x4da5bee`, which is another check.
+
+### Not breakpoints: `0xC0000005` at a known place
+The same line of `crashes.log` with `0xC0000005` (access violation) instead of `0x80000003`:
+
+- **`+0x4f3fc13`** (writing `0x10`): the game had no place left for the records of what it draws, in a very full scene. The engine makes that depot twice as large (`LARP_RECORD_POOL`) and guards the moment it is empty (`LARP_RECORD_GUARD`), both on. If you still see it, look in the log for `title guard: the empty depot of draw records`: it says whether the guard was installed.
+- **`+0x4ffe63`** (reading): the game looked a name up in a table whose address is no good any more, from memory given back or written over. The cause is not known; the reports seen come from one PC (RX 6700 XT). Start once without mods and without overclock; if it comes back, run a memory test.
+- **`+0x4e5984b`** (reading `0x40`): the audio mixer met an effect that was already gone. `LARP_MIXER_EFFECT_GUARD`, on, passes over it.
+
+`crashes.log` says the same in a line of its own (`parada conhecida em +0x...`).
+
+---
+
 ## 4. Visual, Audio & Input Quirks
 
 - **Controller / Keyboard / Mouse Doesn't Respond at Title Screen:**

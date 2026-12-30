@@ -400,6 +400,7 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+        let _noted = crate::stall::own_pipeline();
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
@@ -583,6 +584,7 @@ mod compose {
 
     impl Compose {
         fn new(device: &ID3D12Device) -> windows::core::Result<Compose> {
+            let _noted = crate::stall::own_pipeline();
             use windows::core::s;
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             let range = D3D12_DESCRIPTOR_RANGE {

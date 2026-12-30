@@ -232,6 +232,13 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     Noted { before: Some(before), zone, timed }
 }
 
+/// [`doing`] for a pipeline of our own (the sharpening's, the menu's, ...),
+/// made on this thread until what this returns is dropped: without it a
+/// freeze inside the driver's compiler says that no thread waits.
+pub(crate) fn own_pipeline() -> Noted {
+    doing(Doing::PipelineMake, crate::frame::current())
+}
+
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
 /// the last call, all threads: summed from the slots.
 #[cfg(feature = "diagnostics")]

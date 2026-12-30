@@ -115,7 +115,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.6.33**, with the engine <!--motor-0.6.33-->**motor a definir**<!--/motor-->:
+**Version 0.6.33**, with the engine <!--motor-0.6.33-->**FAVELA-49** (commit [`83f45e1`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Each character always in the same voice:** when the subtitles are read aloud, Jason has his, Lucia has hers, and the others share the rest. One click in the launcher downloads the four voices (about 280 MB), which speak Portuguese only. Lucia's (Dii, by TigreGotico, CC BY-NC-ND 4.0) is for personal use only, not for commercial use.
 - **Reading speed fixed:** above 110%, the reading now comes very close to the speed you chose.

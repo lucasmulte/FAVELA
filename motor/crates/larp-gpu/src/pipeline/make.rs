@@ -4580,7 +4580,13 @@ fn say_drained() {
 /// generation is skuza-oss/vodka 0.9.0's, `vendor.rs`, GPL-3.0-or-later; UNTESTED here.)
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
-/// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
+/// FAVELA (30/12, `LARP_RTX50_SKIP_GLASS=1`, off): the breakable-glass program Clancy's
+/// `pipelines.rs` (GPL-3.0-or-later) leaves out on RTX 50 cards, where its author saw it hang the card
+/// (0x887A0006) in car crashes. For finding out only: its glass is missing from the picture.
+const RTX50_GLASS: &str = "aad44729dfb5ab59";
+
+/// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`, and [`RTX50_GLASS`]
+/// where it is asked for.
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
@@ -4589,6 +4595,7 @@ fn leave_out() -> &'static [String] {
             .split(',')
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .chain((larp_core::switch::asked("LARP_RTX50_SKIP_GLASS") == Some(true)).then(|| RTX50_GLASS.to_owned()))
             .collect()
     })
 }

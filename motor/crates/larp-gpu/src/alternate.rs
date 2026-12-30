@@ -86,6 +86,9 @@ switches! {
     /// The title's code calls our routine on both sides, which prefetches on one
     /// (`apps/larp`, `list_prefetch.rs`).
     RtListPrefetch = "LARP_RT_LIST_PREFETCH",
+    /// `crate::parallelpair`: the room is made on both sides (the title's contexts for it are there, idle on one); a frame's async work
+    /// is decided as it is built, its tick's wait as it begins.
+    ParallelCompute = "LARP_PARALLEL_COMPUTE",
     /// `crate::pipeline::twin`: which of two pipelines a bind sets.
     ShaderTwin = "LARP_SHADER_TWIN",
     /// As above, with another folder.

@@ -18,13 +18,14 @@
 //! BrandonCasa). `EnvBRDFApprox2` is the fit NVIDIA's Ray Reconstruction
 //! integration guide gives for the specular albedo.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::hit::{FAR, Source};
 use super::{Map, Normals, Roughness, Specular};
+use crate::aside::Aside;
 use crate::barriers::{Texture, record_textures, srv_to_uav_around};
 use crate::host::HostList;
 
@@ -241,6 +242,7 @@ unsafe impl Sync for Made {}
 
 impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
+        let _noted = crate::stall::own_pipeline();
         let source = kinds.source();
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
@@ -261,17 +263,22 @@ impl Made {
     }
 }
 
+/// The conversion's pipeline, made on a thread of its own from the first
+/// ask on; until then the frames are Super Resolution's ([`super::fallback`]).
 fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
-    static MADE: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
-    let entry = MADE.get_or_init(|| {
-        let res = Made::new(device, kinds).map(|m| (kinds, m));
-        match &res {
-            Ok(_) => tracing::info!(target: "larp_gpu::host", ?kinds, "Ray Reconstruction: the guides' conversion pass is ready"),
-            Err(why) => tracing::warn!(target: "larp_gpu::host", "Ray Reconstruction: the guides' conversion pass could not be made: {why}"),
-        }
-        res
+    static MADE: Aside<Result<(Kinds, Made), String>> = Aside::new();
+    let entry = MADE.ask(|| {
+        let device = device.clone();
+        crate::aside::thread("rr guides", move || {
+            let res = Made::new(&device, kinds).map(|m| (kinds, m));
+            match &res {
+                Ok(_) => tracing::info!(target: "larp_gpu::host", ?kinds, "Ray Reconstruction: the guides' conversion pass is ready"),
+                Err(why) => tracing::warn!(target: "larp_gpu::host", "Ray Reconstruction: the guides' conversion pass could not be made: {why}"),
+            }
+            MADE.done(res);
+        })
     });
-    match entry {
+    match entry.ok_or(super::pass::BEING_MADE)? {
         Ok((k, m)) if *k == kinds => Ok(m),
         Ok((k, _)) => Err(format!("compiled for {k:?}, asked for {kinds:?}")),
         Err(why) => Err(why.clone()),

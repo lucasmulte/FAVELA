@@ -3340,7 +3340,7 @@ extern "system" fn execute_indirect(
             crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset),
         )
     };
-    let mut ran = false;
+    let (mut ran, mut later) = (false, false);
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -3350,7 +3350,8 @@ extern "system" fn execute_indirect(
         // FAVELA 22/12 (`LARP_PREP_PARTS_CENSUS`): this call and its binds are counted.
         let _census = crate::prepparts::drawn(this, kind == DISPATCH);
         with_state_indirect(this, kind == DISPATCH, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            later = s.indirect_for_later(kind);
+            ran = !later && s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
@@ -3367,6 +3368,16 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if later {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "indirect execution: left out of this frame while a worker makes its pipeline; its target is drawn anew \
+                 the next (said once)"
+            );
+        });
+        return;
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {

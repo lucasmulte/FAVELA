@@ -108,6 +108,7 @@ pub(crate) struct Pipeline {
 
 impl Pipeline {
     pub(crate) fn new(device: &ID3D12Device, format: DXGI_FORMAT, layer: bool) -> windows::core::Result<Pipeline> {
+        let _noted = crate::stall::own_pipeline();
         let vs = crate::host::compile(SOURCE, s!("vs"), s!("vs_5_1"))?;
         let ps = crate::host::compile(SOURCE, s!("ps"), s!("ps_5_1"))?;
         let element = |name, format, at| D3D12_INPUT_ELEMENT_DESC {

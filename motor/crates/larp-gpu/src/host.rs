@@ -1709,8 +1709,11 @@ pub(crate) fn retire_submitted<T: 'static>(object: T) {
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
-type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
-static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+/// (The submission it waited for, then its upload bytes and the object.)
+type ReleaseEntry = (u64, (usize, Box<dyn std::any::Any + Send>));
+/// By the submission each waits for: a drain visits only what it lets go ([`retirement`]).
+static RETIRED_RELEASE: Mutex<retirement::RetirementQueue<(usize, Box<dyn std::any::Any + Send>)>> =
+    Mutex::new(retirement::RetirementQueue::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1727,7 +1730,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     RETIRED_RELEASE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+        .push(started, (bytes, Box::new(object)));
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -1793,10 +1796,8 @@ fn bury_at(frame: u64, started: u64, finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
+        let mut done = Vec::new();
+        retired.select_ready(finished, &mut done);
         done
     };
     if release_done.is_empty() {
@@ -1804,7 +1805,7 @@ fn bury_at(frame: u64, started: u64, finished: u64) {
     }
     let batch_bytes = release_done
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+        .fold(0usize, |acc, (_, (b, _))| acc.saturating_add(*b));
     if crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
@@ -1837,7 +1838,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     {
         let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
+            let entry: ReleaseEntry = (0, (bytes, Box::new(object)));
             if let Err(
                 std::sync::mpsc::TrySendError::Full((b, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
@@ -2218,6 +2219,71 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
     }
 }
 
+/// FAVELA (30/12): the clock's thread that sees every signal of the graphics queue pass, not only the newest: when the card was through with
+/// each batch is what [`crate::reflexlead`] reckons from. Only with `LARP_PARALLEL_COMPUTE`.
+fn card_clock_each(clock: &'static CardClock) {
+    let queue = crate::queues::GRAPHICS;
+    // SAFETY: a plain event of our own.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    LEAD_WATCHED.store(true, Ordering::Release);
+    let mut seen = 0;
+    loop {
+        {
+            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+            while state.sent[queue] == seen {
+                state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        // SAFETY: the clock's fence and this thread's event.
+        let done = unsafe {
+            if clock.fences[queue].SetEventOnCompletion(seen + 1, event).is_ok() {
+                WaitForSingleObject(event, INFINITE);
+            }
+            clock.fences[queue].GetCompletedValue()
+        };
+        // (all ones: the device is gone)
+        if done == u64::MAX {
+            LEAD_WATCHED.store(false, Ordering::Release);
+            return;
+        }
+        if done > seen {
+            seen = done;
+            if crate::reflex::ours() {
+                crate::reflexlead::done(done);
+            }
+        }
+    }
+}
+
+/// [`card_clock_each`] is there: without it our own wait knows nothing of the card, and the driver's stays.
+static LEAD_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn lead_watched() -> bool {
+    LEAD_WATCHED.load(Ordering::Acquire)
+}
+
+/// For the log of a stop (`crate::parallelpair`): how far each host queue has got, and at what wait for the other it stands.
+pub(crate) fn queues_stand() -> String {
+    let Some(clock) = host().and_then(Host::card_clock) else { return "the card's clock does not run".into() };
+    let state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+    let queue = |q: usize| {
+        // SAFETY: plain queries.
+        let (done, host) = unsafe { (clock.fences[q].GetCompletedValue(), clock.host[q].GetCompletedValue()) };
+        format!(
+            "{}: {} of {} sends run, its own fence at {host}, {} waits for the other queue not yet passed{}",
+            crate::queues::name(q),
+            done.min(state.sent[q]),
+            state.sent[q],
+            state.waits[q].len(),
+            state.held[q].map_or(String::new(), |since| format!(", at one for {} ms", since.elapsed().as_millis()))
+        )
+    };
+    format!("{}; {}", queue(crate::queues::GRAPHICS), queue(crate::queues::COMPUTE))
+}
+
 /// Presents sent ahead ([`late`]), since the last frame-rate line: how many
 /// earlier ones the card had not finished at each, how long the swap
 /// chain's `Present` took, and how long after that call the present's own
@@ -2339,7 +2405,7 @@ pub(crate) fn card_clock_enabled() -> bool {
     if let Some(on) = force {
         return on;
     }
-    cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::overlay::perf::whole_shown() || crate::reflex::sleep_limit_auto() || crate::reflex::pacing() || crate::reflex::sleep_room_asked() || crate::bench::product()
+    cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::overlay::perf::whole_shown() || crate::reflex::sleep_limit_auto() || crate::reflex::pacing() || crate::reflex::sleep_room_asked() || crate::parallelpair::is_placed() || crate::bench::product()
 }
 
 fn card_clock_force(value: Option<&str>) -> Option<bool> {
@@ -4095,6 +4161,7 @@ impl PlanePass {
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
         use windows::core::s;
+        let _noted = crate::stall::own_pipeline();
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
         let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
         let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
@@ -9620,6 +9687,11 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
+            if crate::parallelpair::is_placed()
+                && let Err(e) = std::thread::Builder::new().name("larp-card-clock-lead".into()).spawn(move || card_clock_each(clock))
+            {
+                tracing::warn!(error = %e, "card's clock: no thread; the wait before a tick is not ours to reckon (LARP_PARALLEL_COMPUTE)");
+            }
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
@@ -11230,6 +11302,10 @@ impl Host {
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sent[queue] += 1;
+        // (before the signal, which may be reached before it returns)
+        if queue == crate::queues::GRAPHICS && crate::reflex::ours() {
+            crate::reflexlead::sent(state.sent[queue]);
+        }
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { crate::submitzones::queue_call!(Signal, self.queues[queue].Signal(&clock.fences[queue], state.sent[queue])) };
         if state.idle[queue].take().is_some() {
@@ -11242,7 +11318,8 @@ impl Host {
             clock_both(&mut state);
         }
         drop(state);
-        clock.sent[queue].notify_one();
+        // (two threads may wait on it with `LARP_PARALLEL_COMPUTE`: [`card_clock_each`])
+        clock.sent[queue].notify_all();
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -11265,6 +11342,7 @@ impl Host {
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let _noted = crate::stall::own_pipeline();
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         let source = CARD_COMPARE_WIDE;
@@ -18131,7 +18209,9 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{dred}{fg}",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{dred}{fg}; \
+                 the {gpu:.1} ms are the sending thread's wait for the card, not the card's time{mode}",
+                mode = crate::dlss::mode_line(),
                 making = crate::pipeline::making(),
                 // FAVELA: a start that `LARP_D3D12_DRED=auto` turned DRED on for (`dred_by_mark`)
                 // names every draw: its frame times are not to be compared.
@@ -20029,6 +20109,7 @@ mod lazy_touch_and_submit_tests {
 #[cfg(test)]
 pub(crate) mod wait_test_support;
 
+mod retirement;
 pub(crate) mod scatter;
 pub(crate) mod sendprep;
 mod vblanks;

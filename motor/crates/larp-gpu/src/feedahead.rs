@@ -44,13 +44,15 @@ use crate::timeline::{self, What};
 
 /// Since the last [`Ahead::counts`]: rounds that packed a batch, rounds that
 /// found nothing, sends that waited for a round under way and the
-/// nanoseconds they waited, rounds asked for that a send took back.
-pub(crate) const COUNTS: usize = 5;
+/// nanoseconds they waited, rounds asked for that a send took back, the
+/// nanoseconds the rounds took.
+pub(crate) const COUNTS: usize = 6;
 pub(crate) const ROUNDS: usize = 0;
 pub(crate) const EMPTY: usize = 1;
 pub(crate) const WAITS: usize = 2;
 pub(crate) const WAIT_NS: usize = 3;
 pub(crate) const TAKEN_BACK: usize = 4;
+pub(crate) const ROUND_NS: usize = 5;
 
 struct State<B, G> {
     /// The rounds' batches no send has taken, in the order packed.
@@ -218,7 +220,9 @@ impl<B, G> Ahead<B, G> {
         drop(s);
         let under_way = UnderWay(self);
         let kept = timeline::span(What::Worker, timeline::whose(self), 0);
+        let begun = std::time::Instant::now();
         let packed = pack();
+        self.count(ROUND_NS, begun.elapsed().as_nanos() as u64);
         drop(kept);
         let mut s = self.lock();
         let work = match packed {
@@ -358,7 +362,7 @@ mod tests {
         assert!(!ahead.waiting());
         assert_eq!(ahead.collect(|| take(&feed)), vec![vec![1, 2, 3]]);
         assert!(ahead.collect(|| take(&feed)).is_empty());
-        assert_eq!(ahead.counts(), [0, 0, 0, 0, 0]);
+        assert_eq!(ahead.counts(), [0; super::COUNTS]);
     }
 
     #[test]

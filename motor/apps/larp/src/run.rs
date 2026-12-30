@@ -120,6 +120,24 @@ pub fn run(
     } else {
         tracing::info!(target: "larp_gpu::host", "frame batch take: recovery off (LARP_BATCH_TAKE_WAIT=0)");
     }
+    // FAVELA (30/12): three more stops of the title's answered from the exception handler, each on unless
+    // its switch is off, none where the title's bytes are others. Ports of Darner and vodka-continued,
+    // GPL-3.0-or-later (CREDITOS.md).
+    let base = image.base();
+    let stops: [(&str, &str, &dyn Fn() -> bool); 3] = [
+        ("a frame pool asked before it is set up", "LARP_FRAME_POOL_WAIT", &|| larp_loader::enable_frame_pool_wait(base)),
+        ("a kind no table has", "LARP_KIND_LOOKUP_GUARD", &|| larp_loader::enable_kind_lookup_guard(&hash, base)),
+        ("an entry of a missing script list", "LARP_SCRIPT_LIST_GUARD", &|| larp_loader::enable_script_list_guard(&hash, base)),
+    ];
+    for (what, switch, enable) in stops {
+        if larp_core::switch::asked(switch) == Some(false) {
+            tracing::info!(target: "larp_gpu::host", "title guard: {what}: off ({switch}=0)");
+        } else if enable() {
+            tracing::info!(target: "larp_gpu::host", "title guard: {what}: on ({switch})");
+        } else {
+            tracing::warn!(target: "larp_gpu::host", "title guard: {what}: not installed: other code in this title image ({switch})");
+        }
+    }
     // `LARP_FRAME_BATCH_POOL` (by itself on a processor of few threads): more of those contexts.
     // SAFETY: the image is mapped and none of its code has run.
     unsafe { crate::batch_contexts::install(&hash, image.base()) };
@@ -302,6 +320,9 @@ pub fn run(
     // FAVELA: reads only, off unless asked for (`LARP_SCENE_QUEUE_WATCH`).
     // SAFETY: the mapped title image, never unmapped.
     unsafe { crate::scene_queue::install(image.base(), image.info().size_of_image as usize) };
+    // FAVELA: stops and freezes of the title's own in crowded scenes, each with a switch of its own.
+    // SAFETY: as above; no title thread runs yet.
+    unsafe { crate::guards::install(&hash, image.base(), image.info().size_of_image as usize) };
     let pools_enlarged = crate::hooks::capacities(&hash, image.base());
     // 13/12, Series S DLAA (vodka bc10254c): the render pools and the back buffers' block all patched for
     // the output this run asks for, the upscaler may render natively there (larp_gpu::dlss::native_allowed).

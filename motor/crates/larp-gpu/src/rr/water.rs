@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::convert;
 use super::pass::{Pass, said_once};
+use crate::aside::Aside;
 use crate::host::HostList;
 
 const SURFACE: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -267,7 +268,7 @@ pub(crate) fn keep(list: &HostList, bound: Bound) -> bool {
 }
 
 fn record_keep(list: &HostList, bound: Bound) -> Result<bool, String> {
-    static MADE: OnceLock<Result<Pass, String>> = OnceLock::new();
+    static MADE: Aside<Result<Pass, String>> = Aside::new();
     // The conversion runs on the graphics queue. A write from another could meet its read.
     if list.is_compute() {
         return Err("its rays are prepared on the compute queue".to_owned());
@@ -295,7 +296,7 @@ fn record_keep(list: &HostList, bound: Bound) -> Result<bool, String> {
     if !water.turns.wanted(size, now) {
         return Ok(false);
     }
-    let pass = MADE.get_or_init(|| keep_pass(&host.device)).as_ref().map_err(String::clone)?;
+    let pass = super::pass::made_aside(&MADE, &host.device, keep_pass)?;
     let Some(turn) = water.turns.next(now) else {
         return Err("two views of its size have water in one frame".to_owned());
     };
@@ -373,7 +374,7 @@ fn record_write(
     view: Option<super::View>,
     guides: &convert::Outputs,
 ) -> Result<(), String> {
-    static MADE: OnceLock<Result<Pass, String>> = OnceLock::new();
+    static MADE: Aside<Result<Pass, String>> = Aside::new();
     let host = crate::host::host().ok_or("host device unavailable")?;
     let scene = scene_depth.ok_or("the upscaling names no depth")?;
     // SAFETY: a live D3D12 resource.
@@ -381,7 +382,7 @@ fn record_write(
     let scene_view = depth_view(&desc)
         .filter(|_| desc.Width >= u64::from(render[0]) && desc.Height >= render[1])
         .ok_or_else(|| format!("the scene's depth is {}x{} format {}", desc.Width, desc.Height, desc.Format.0))?;
-    let pass = MADE.get_or_init(|| write_pass(&host.device)).as_ref().map_err(String::clone)?;
+    let pass = super::pass::made_aside(&MADE, &host.device, write_pass)?;
     let mut words = convert::constants(render, view, guides.hit.is_some(), false);
     words[15] |= taken.turn << TURN_AT;
     pass.record(

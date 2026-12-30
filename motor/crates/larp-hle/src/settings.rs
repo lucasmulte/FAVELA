@@ -1613,6 +1613,17 @@ mod layer_tests {
         assert_eq!(layer_value_in("[picture]\n", "pipeline_cache_dir"), None);
     }
 
+    /// The keys the file has that are no option and are not said unknown.
+    #[test]
+    fn the_keys_of_others_are_passed_over_and_no_option_is_one() {
+        for key in [super::api::LAUNCHER_PROFILE_KEY, "profile", larp_game::profiles::KEPT_KEY, crate::voz::CHAVE] {
+            assert!(super::of_others(key), "{key}");
+        }
+        assert!(LAYER_KEYS.iter().chain(super::MENU_KEYS).all(|key| super::of_others(key)));
+        assert!(!super::of_others("profil"));
+        assert!(SETTINGS.iter().all(|s| !super::of_others(s.key)));
+    }
+
     #[test]
     fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
         let text = file::default_text();
@@ -1989,14 +2000,7 @@ pub fn load(path: PathBuf) {
     }
     let has_display_mode = file.entries().any(|e| e.key == larp_game::settings::DISPLAY_MODE_KEY);
     for e in file.entries() {
-        // Read by `larp run` before the title starts; the menu's own, by the menu.
-        // (And custom graphics kept through a change of console: `api`.)
-        if LAYER_KEYS.contains(&e.key)
-            || MENU_KEYS.contains(&e.key)
-            || e.key == larp_game::profiles::KEPT_KEY
-            // (The voice's language: the launcher's, read by `crate::voz`.)
-            || e.key == crate::voz::CHAVE
-        {
+        if of_others(e.key) {
             continue;
         }
         // FAVELA: the old borderless switch, read as the display mode.
@@ -3066,6 +3070,19 @@ unsafe fn hand_over(manager: usize) {
         }
     );
     drop(copy);
+}
+
+/// Whether a key of the file is no option and another part's to read.
+fn of_others(key: &str) -> bool {
+    // Read by `larp run` before the title starts; the menu's own, by the menu.
+    // (And custom graphics kept through a change of console: `api`.)
+    LAYER_KEYS.contains(&key)
+        || MENU_KEYS.contains(&key)
+        || key == larp_game::profiles::KEPT_KEY
+        // (The console's profile: the launcher's, followed by `api`.)
+        || key == api::LAUNCHER_PROFILE_KEY
+        // (The voice's language: the launcher's, read by `crate::voz`.)
+        || key == crate::voz::CHAVE
 }
 
 /// The calling thread, for the log.

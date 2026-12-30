@@ -46,6 +46,8 @@
 //! leaves the switch and the thread count as the title made them, so its
 //! async work runs on its own queues (which the host runs on its compute
 //! queue).
+//! `LARP_PARALLEL_COMPUTE=1` makes room for the second contexts beside eight
+//! threads instead ([`parallel`]).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -55,6 +57,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
+mod parallel;
 mod waves;
 
 /// The build's recording threads, and the elements it has by slot.
@@ -831,6 +834,8 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
             ((this + q.events_at + slot * 8) as *mut usize).write(create());
         }
+        // (`LARP_PARALLEL_COMPUTE`: a ring of the queue's for each added thread's compute context)
+        parallel::queue_made(this, std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(live.base + live.table.slot_viewports.allocate));
         result
     }
 }
@@ -964,12 +969,33 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(replayed) => {
             PLACED.store(true, Ordering::Release);
             tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off; added threads' lookups: {} (LARP_SUBRENDER_CACHE)",
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}; added threads' lookups: {} (LARP_SUBRENDER_CACHE)",
+                if larp_hle::parallelpair::asked() { "as LARP_PARALLEL_COMPUTE says" } else { "off" },
                 if cache { "per-thread cache, 64 shards" } else { "one lock" }
             );
             waves::install(blake3_hex, base, s.run_phases);
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+    }
+}
+
+/// Whether the title's async compute stays, with room for a second context of each of `threads` ([`parallel`]).
+fn parallel_compute(base: usize, threads: usize) -> Result<bool, String> {
+    use larp_hle::parallelpair;
+    if !parallelpair::asked() {
+        return Ok(false);
+    }
+    // SAFETY: the table [`place`] goes by is for this exact image, mapped at `base`, and so are the places there; no title code runs yet.
+    match unsafe { parallel::install(base, threads) } {
+        Ok(()) => {
+            parallelpair::placed(threads);
+            Ok(true)
+        }
+        Err((false, why)) => {
+            parallelpair::refused(&why);
+            Ok(false)
+        }
+        Err((true, why)) => Err(format!("room for the async compute went in by half and could not be taken back: {why}")),
     }
 }
 
@@ -1081,7 +1107,10 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         patch(what, rva, old, &new)?;
     }
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    // FAVELA (30/12): off, or room made for it (`LARP_PARALLEL_COMPUTE`); where that cannot be had whole, off as ever.
+    if !parallel_compute(base, threads)? {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

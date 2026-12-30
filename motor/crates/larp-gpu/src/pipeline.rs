@@ -1418,6 +1418,7 @@ mod blobs;
 pub(crate) mod samplers;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity, windows_folder};
 mod created;
+mod firstbind;
 pub(crate) mod host;
 mod known;
 mod make;

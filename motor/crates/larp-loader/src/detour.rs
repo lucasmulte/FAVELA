@@ -366,3 +366,121 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
 }
+
+/// The code of a jump to `to`, wherever it lies; no register is touched.
+/// What a stub of [`jump_stub`] leaves through.
+pub fn absolute_jump(to: usize) -> [u8; JUMP_LEN] {
+    let mut code = [0; JUMP_LEN];
+    code[..JUMP.len()].copy_from_slice(&JUMP);
+    code[JUMP.len()..].copy_from_slice(&(to as u64).to_le_bytes());
+    code
+}
+
+/// Puts `stub` (position-independent code that leaves by jumps of its own,
+/// [`absolute_jump`]) in a page of ours near `target` and writes a jump to
+/// it over the instructions `old` there (whole instructions, five bytes or
+/// more; traps over what is left of them). Unlike [`call_stub`]'s, the stub
+/// runs on the function's own stack as it stands, and may be longer than a
+/// slot. It has no unwind data: a stack walk from inside it is wrong. On an
+/// error the code is as it was.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions that no
+/// branch enters but at their first; `stub` may run in their place and goes
+/// on where the function can; no thread is executing those bytes (stubs go
+/// in before the title runs).
+pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    if old.len() < 5 {
+        return Err(DetourError::Length(old.len()));
+    }
+    let room = stub.len().next_multiple_of(16);
+    if stub.is_empty() || room > PAGE {
+        return Err(DetourError::Length(stub.len()));
+    }
+    // SAFETY: mapped code, by contract. (Before a page is touched for it.)
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let at = {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + room <= PAGE;
+        let index = match pages.iter().position(serves) {
+            Some(index) => index,
+            None => {
+                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+                pages.push((page as usize, 0));
+                pages.len() - 1
+            }
+        };
+        let (page, used) = pages[index];
+        // SAFETY: our page, executable whenever code in it can run.
+        unsafe {
+            let mut was = 0u32;
+            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+                return Err(DetourError::Protect(page));
+            }
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
+            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+        }
+        pages[index].1 = used + room;
+        page + used
+    };
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0xCCu8; old.len()];
+    new[0] = 0xE9;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DetourError, PAGE, SLOT, absolute_jump, jump_stub};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+
+    /// `code` in memory of its own that may run (never freed).
+    fn code(code: &[u8]) -> usize {
+        // SAFETY: a fresh allocation at an address of the host's choice,
+        // written within its bounds.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!at.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), at.cast(), code.len());
+            at as usize
+        }
+    }
+
+    // mov eax, ecx; add eax, 1; ret
+    const ADD_ONE: [u8; 6] = [0x89, 0xC8, 0x83, 0xC0, 0x01, 0xC3];
+
+    #[test]
+    fn a_stub_longer_than_a_slot_runs_in_place_and_goes_on_behind() {
+        let at = code(&ADD_ONE);
+        // Sixty no-ops, eax = ecx + 7, back to the function's `ret`.
+        let mut stub = vec![0x90; SLOT + 12];
+        stub.extend([0x89, 0xC8, 0x83, 0xC0, 0x07]);
+        stub.extend(absolute_jump(at + 5));
+        // SAFETY: the five bytes are two whole instructions of a leaf that
+        // nothing runs yet.
+        unsafe { jump_stub(at, &ADD_ONE[..5], &stub) }.unwrap();
+        // SAFETY: a leaf of this signature.
+        let f: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(at) };
+        assert_eq!((f(1), f(40)), (8, 47));
+    }
+
+    #[test]
+    fn other_code_and_wrong_lengths_are_left_as_they_were() {
+        let at = code(&ADD_ONE);
+        let stub = absolute_jump(at);
+        // SAFETY: nothing is written over code that is not `old`.
+        unsafe {
+            let other = jump_stub(at, &[0x89, 0xC8, 0x83, 0xC0, 0x02], &stub);
+            assert!(matches!(other, Err(DetourError::OtherCode(a)) if a == at));
+            assert!(matches!(jump_stub(at, &ADD_ONE[..2], &stub), Err(DetourError::Length(2))));
+            assert!(matches!(jump_stub(at, &ADD_ONE[..5], &[]), Err(DetourError::Length(0))));
+            assert!(matches!(jump_stub(at, &ADD_ONE[..5], &vec![0x90; PAGE + 1]), Err(DetourError::Length(_))));
+            assert_eq!(std::slice::from_raw_parts(at as *const u8, 6), ADD_ONE);
+        }
+    }
+}

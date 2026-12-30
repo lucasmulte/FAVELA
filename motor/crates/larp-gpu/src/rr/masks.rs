@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::convert::create_texture;
 use super::pass::Pass;
+use crate::aside::Aside;
 use crate::host::HostList;
 
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
@@ -107,7 +108,7 @@ pub(crate) fn join(list: &HostList, given: &ID3D12Resource, transparency: &ID3D1
 }
 
 fn record(list: &HostList, given: &ID3D12Resource, transparency: &ID3D12Resource, render: [u32; 2]) -> Result<ID3D12Resource, String> {
-    static MADE: OnceLock<Result<Pass, String>> = OnceLock::new();
+    static MADE: Aside<Result<Pass, String>> = Aside::new();
     let host = crate::host::host().ok_or("host device unavailable")?;
     let read = |texture: &ID3D12Resource, name: &str| {
         // SAFETY: a live texture.
@@ -117,7 +118,7 @@ fn record(list: &HostList, given: &ID3D12Resource, transparency: &ID3D12Resource
         })
     };
     let formats = [read(given, "the mask given")?, read(transparency, "it")?];
-    let pass = MADE.get_or_init(|| pass(&host.device)).as_ref().map_err(String::clone)?;
+    let pass = super::pass::made_aside(&MADE, &host.device, pass)?;
     let joined = {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         // (The old size's goes first.)

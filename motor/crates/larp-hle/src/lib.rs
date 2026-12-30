@@ -63,6 +63,7 @@ pub mod wanted;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use larp_gpu::adapter_memory_mb;
 pub use larp_gpu::alternate;
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
@@ -92,6 +93,7 @@ pub use larp_gpu::write_dump;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::recordcores;
 pub use larp_gpu::reflex;
+pub use larp_gpu::parallelpair;
 pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use larp_gpu::antilag;
 pub use modules::xmem::alias_pool_pages;

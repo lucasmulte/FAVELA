@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use crate::aside::Aside;
 use super::convert::{HeldRing, ring_slot, view_heap};
 use crate::barriers::{Texture, record_textures, srv_to_uav_around};
 use crate::host::HostList;
@@ -39,6 +40,7 @@ impl Pass {
     /// `counts` of each, and names its root signature `RS`.
     pub(super) fn new(device: &ID3D12Device, source: &str, entry: PCSTR, counts: [usize; 2]) -> Result<Pass, String> {
         let [reads, writes] = counts;
+        let _noted = crate::stall::own_pipeline();
         let source = format!(
             "#define RS \"RootConstants(num32BitConstants=16, b0), \
              DescriptorTable(SRV(t0, numDescriptors={reads}), UAV(u0, numDescriptors={writes}))\"\n{source}"
@@ -155,6 +157,22 @@ impl Pass {
         record_textures(&list.list, &to_srv);
         Ok(())
     }
+}
+
+/// Why a pass is not there while a thread of its own makes it.
+pub(super) const BEING_MADE: &str = "a pass of ours is being made";
+
+/// The pass `make` makes, made on a thread of its own from the first ask on.
+pub(super) fn made_aside(
+    cell: &'static Aside<Result<Pass, String>>,
+    device: &ID3D12Device,
+    make: fn(&ID3D12Device) -> Result<Pass, String>,
+) -> Result<&'static Pass, String> {
+    let made = cell.ask(|| {
+        let device = device.clone();
+        crate::aside::thread("rr pass", move || cell.done(make(&device)))
+    });
+    made.ok_or(BEING_MADE)?.as_ref().map_err(String::clone)
 }
 
 /// A reason a guide goes without what a switch asked for, each said once.

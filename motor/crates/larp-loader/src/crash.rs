@@ -60,11 +60,11 @@ fn arena_dump_on() -> bool {
 }
 
 /// Whether an access violation on a null page also dumps the title's
-/// 48-byte record allocator's two free lists: `LARP_CRASH_POOL_DUMP`, set
-/// to anything but empty or `0`, read once. A bench switch for the crash
-/// of 25/12 (the title's own lock-free record allocator writing through
-/// RDI = 0 when both of its free lists stood empty at once), off by
-/// default; with it unset, the report is the one it has always been.
+/// 48-byte record allocator's free list and the lock it takes:
+/// `LARP_CRASH_POOL_DUMP`, set to anything but empty or `0`, read once. A
+/// bench switch for the crash of 25/12 (that allocator writing through
+/// RDI = 0 after it found its one free list empty twice), off by default;
+/// with it unset, the report is the one it has always been.
 fn pool_dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_CRASH_POOL_DUMP") {
@@ -73,24 +73,56 @@ fn pool_dump_on() -> bool {
     })
 }
 
-/// Where the title's record allocator keeps its pools, as RVAs in the
-/// title's image (from the symbolised crash of 25/12: the allocator at
-/// title 0x4f3fad0, called by the handle resolver at 0x4f3f640). Pool A's
-/// struct is pointed to by the global at [`POOL_A_GLOBAL_RVA`]; pool B's
-/// struct sits at [`POOL_B_RVA`] itself, beside it in the pool table's
-/// region of `.data`.
-const POOL_A_GLOBAL_RVA: usize = 0x8f23_7c8;
-const POOL_B_RVA: usize = 0x8f23_7d0;
+/// Where the title's record allocator (title 0x4f3fad0, called by the
+/// handle resolver at 0x4f3f640) keeps its pool, as RVAs in the title's
+/// image. There is one pool, whose struct the global at
+/// [`POOL_GLOBAL_RVA`] points to. What lies beside that global, at
+/// [`POOL_LOCK_RVA`], is the lock the allocator takes before it looks at
+/// the same list a second time; until 30/12 it was read here as a second
+/// pool, which the title does not have.
+const POOL_GLOBAL_RVA: usize = 0x8f23_7c8;
+const POOL_LOCK_RVA: usize = 0x8f23_7d0;
 
-/// One of the allocator's pool structs, read at the fault: the flags
-/// array's pointer at +0x00, the records' base at +0x10, the packed head
-/// word at +0x18 and the record stride at +0x20.
+/// What a crash at `rva` of the title's image is known to be, for the
+/// player: build 1.0.2.1 only ([`KNOWN_IMAGE`]). What was read in the
+/// title's code is said as such, and what is not known is said to be so.
+fn known_place(rva: usize) -> Option<&'static str> {
+    Some(match rva {
+        0x4f3_fc13 => {
+            "o jogo ficou sem lugar para os registros de textura do que desenha (cena muito cheia) e escreveu no \
+             endereço 0x10. A proteção LARP_RECORD_GUARD, ligada por padrão, evita esta parada: confira no registro \
+             se ela foi instalada"
+        }
+        0x4da_6315 => {
+            "o jogo carregou um arquivo e um endereço dentro dele não cai em nenhuma das partes do próprio arquivo; ele \
+             para de propósito aqui. Primeiro teste sem mods e verifique os arquivos do jogo. Não quer dizer que o \
+             arquivo esteja estragado: já aconteceu com o arquivo certo, e a causa desse caso não é conhecida"
+        }
+        0x4f_fe63 => {
+            "o jogo procurou um nome numa tabela cujo endereço não vale mais (memória já devolvida ou escrita por cima). A \
+             causa não é conhecida. Teste sem mods e sem overclock; se voltar a acontecer, passe um teste de memória no PC"
+        }
+        0x4e5_984b => {
+            "um efeito de som do jogo já tinha sido desfeito quando o misturador o usou. A proteção \
+             LARP_MIXER_EFFECT_GUARD, ligada por padrão, evita esta parada: confira no registro se ela foi instalada"
+        }
+        _ => return None,
+    })
+}
+
+/// The title image whose places [`known_place`] names, by its file's name.
+const KNOWN_IMAGE: &str = "larp-image-b99f876b74d4a77f";
+
+/// The allocator's pool struct, read at the fault: the flags array's
+/// pointer at +0x00, the records' base at +0x10, the packed head word at
+/// +0x18, the record stride at +0x20 and the number of records at +0x24.
 #[derive(Clone, Copy)]
 struct Pool {
     flags: u64,
     base: u64,
     head: u64,
-    stride: u64,
+    stride: u32,
+    count: u32,
 }
 
 /// The list index a pool's packed head word names: its low 17 bits. All
@@ -452,7 +484,7 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
@@ -471,7 +503,20 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes valid exception pointers; the context is the
     // faulting thread's, for this exception.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT
-        && unsafe { crate::frame_batch_take::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) }
+        && unsafe {
+            crate::frame_batch_take::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord)
+                || crate::frame_pools::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord)
+        }
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // Two reads of a null the title itself has an answer for (`kind_lookup_guard`, `script_list_guard`).
+    // SAFETY: as above.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ACCESS_VIOLATION
+        && unsafe {
+            crate::kind_lookup_guard::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord)
+                || crate::script_list_guard::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord)
+        }
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -608,6 +653,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         );
         line(format!("  watchdog do jogo: {why}"));
         crate::erro::write(crate::erro::Code::Watchdog, &why);
+    }
+    if let Some((image, name)) = title_image(at)
+        && name.starts_with(KNOWN_IMAGE)
+        && let Some(what) = known_place(at - image)
+    {
+        line(format!("  parada conhecida em +{:#x}: {what}", at - image));
     }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
@@ -754,12 +805,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // FAVELA (noite de 25/12, camada 1 da queda nova): with
     // `LARP_CRASH_POOL_DUMP` set, an access violation on a null page whose
     // instruction sits in the title's image also dumps the title's own
-    // 48-byte record allocator's two free lists. The crash of 25/12 (a
-    // write at 0x10 in the installed 0.6.30) was that allocator's
-    // unguarded tail running with RDI never assigned, both lists empty
-    // (NIL) at once; one capture with the heads read at the fault shows
-    // NIL in both and closes the mechanism. With the key unset none of
-    // this runs.
+    // 48-byte record allocator's free list. The crash of 25/12 (a write at
+    // 0x10 in the installed 0.6.30) was that allocator's unguarded tail
+    // running with RDI = 0: it takes from its one list, finds it empty
+    // (NIL), takes the lock beside it, looks once more and goes on all the
+    // same. (A record given back in the meantime may show a live index
+    // here.) With the key unset none of this runs.
     if code == EXCEPTION_ACCESS_VIOLATION && p[1] < 0x1000 && pool_dump_on() {
         line(format!(
             "  pool dump: fault {:#x} ({}), instruction at {}",
@@ -777,21 +828,19 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         ));
         match title_image_base(at) {
             Some(image) => {
-                match read_qword(image + POOL_A_GLOBAL_RVA) {
+                match read_qword(image + POOL_GLOBAL_RVA) {
                     Some(ptr) => line(pool_line(
-                        "A",
-                        &format!("pool at {ptr:#x}, from the global at image+{POOL_A_GLOBAL_RVA:#x}"),
+                        &format!("at {ptr:#x}, from the global at image+{POOL_GLOBAL_RVA:#x}"),
                         read_pool(ptr as usize),
                     )),
                     None => line(format!(
-                        "  pool dump: A: the global at image+{POOL_A_GLOBAL_RVA:#x} is not readable"
+                        "  pool dump: the global at image+{POOL_GLOBAL_RVA:#x} is not readable"
                     )),
                 }
-                line(pool_line(
-                    "B",
-                    &format!("the struct at image+{POOL_B_RVA:#x}"),
-                    read_pool(image + POOL_B_RVA),
-                ));
+                line(match read_qword(image + POOL_LOCK_RVA) {
+                    Some(word) => format!("  pool dump: its lock at image+{POOL_LOCK_RVA:#x}: first word {word:#x}"),
+                    None => format!("  pool dump: its lock at image+{POOL_LOCK_RVA:#x} is not readable"),
+                });
             }
             None => line(format!(
                 "  pool dump: the faulting instruction is not in the title's image (at {})",
@@ -813,9 +862,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 
 /// The base of the title's image (the translated `larp-image-*.dll`)
 /// when `address` lies inside it, by the module the address belongs to:
-/// the pool dump reads the allocator's pools through the image's RVAs,
+/// the pool dump reads the allocator's pool through the image's RVAs,
 /// which only that image carries.
 fn title_image_base(address: usize) -> Option<usize> {
+    title_image(address).map(|(base, _)| base)
+}
+
+/// [`title_image_base`] with the image's file name, in lower case.
+fn title_image(address: usize) -> Option<(usize, String)> {
     let mut module: HMODULE = null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -832,12 +886,8 @@ fn title_image_base(address: usize) -> Option<usize> {
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path);
-    if name.to_ascii_lowercase().starts_with("larp-image") {
-        Some(module as usize)
-    } else {
-        None
-    }
+    let name = path.rsplit('\\').next().unwrap_or(&path).to_ascii_lowercase();
+    name.starts_with("larp-image").then_some((module as usize, name))
 }
 
 /// One word of this process's memory at `address`, when it is committed
@@ -851,25 +901,27 @@ fn read_qword(address: usize) -> Option<u64> {
     Some(unsafe { (address as *const u64).read_unaligned() })
 }
 
-/// A pool struct's four words at `at` (the fields of [`Pool`]), when the
+/// A pool struct's words at `at` (the fields of [`Pool`]), when the
 /// whole struct is readable.
 fn read_pool(at: usize) -> Option<Pool> {
     if !readable(at, 0x28) {
         return None;
     }
+    let sizes = read_qword(at + 0x20)?;
     Some(Pool {
         flags: read_qword(at)?,
         base: read_qword(at + 0x10)?,
         head: read_qword(at + 0x18)?,
-        stride: read_qword(at + 0x20)?,
+        stride: sizes as u32,
+        count: (sizes >> 32) as u32,
     })
 }
 
-/// One pool of the pool dump, as a line: where the struct was read from,
-/// and its flags, base, head and stride, with the head's index spelled
-/// out and NIL marked — a NIL head in both lists at once is the crash's
-/// proof, so it is never left to be read off the raw word.
-fn pool_line(name: &str, read_from: &str, pool: Option<Pool>) -> String {
+/// The pool of the pool dump, as a line: where the struct was read from,
+/// and its flags, base, head, stride and count, with the head's index
+/// spelled out and NIL marked: a NIL head is the crash's proof, so it is
+/// never left to be read off the raw word.
+fn pool_line(read_from: &str, pool: Option<Pool>) -> String {
     match pool {
         Some(pool) => {
             let index = pool_head_index(pool.head);
@@ -879,17 +931,36 @@ fn pool_line(name: &str, read_from: &str, pool: Option<Pool>) -> String {
                 format!("record {index}")
             };
             format!(
-                "  pool dump: {name} ({read_from}): flags {:#x}, base {:#x}, head {:#x} (index {:#x}: {state}), stride {:#x} ({})",
-                pool.flags, pool.base, pool.head, index, pool.stride, pool.stride
+                "  pool dump: the pool ({read_from}): flags {:#x}, base {:#x}, head {:#x} (index {:#x}: {state}), {} records of {} bytes",
+                pool.flags, pool.base, pool.head, index, pool.count, pool.stride
             )
         }
-        None => format!("  pool dump: {name} ({read_from}): not readable"),
+        None => format!("  pool dump: the pool ({read_from}): not readable"),
     }
 }
 
 #[cfg(test)]
 mod pool_tests {
-    use super::{pool_head_index, pool_head_is_nil, pool_line, Pool};
+    use super::{known_place, pool_head_index, pool_head_is_nil, pool_line, read_pool, Pool};
+
+    #[test]
+    fn known_places_are_exact() {
+        for rva in [0x4f3fc13, 0x4da6315, 0x4ffe63, 0x4e5984b] {
+            let what = known_place(rva).unwrap();
+            // One line, without the source's own line breaks.
+            assert!(!what.contains('\n') && !what.contains("  "), "{what}");
+            assert!(known_place(rva + 1).is_none() && known_place(rva - 1).is_none());
+        }
+        // Another stop of the title's, near the second in the code only.
+        assert!(known_place(0x4da5bee).is_none());
+    }
+
+    #[test]
+    fn the_struct_holds_its_stride_and_count_in_one_word() {
+        let words = [0x1000_u64, 0, 0x2000, 0x1_ffff, 20_000 << 32 | 48];
+        let pool = read_pool(words.as_ptr() as usize).unwrap();
+        assert_eq!((pool.flags, pool.base, pool.head, pool.stride, pool.count), (0x1000, 0x2000, 0x1_ffff, 48, 20_000));
+    }
 
     #[test]
     fn a_nil_head_is_all_ones_in_the_low_17_bits() {
@@ -906,16 +977,16 @@ mod pool_tests {
 
     #[test]
     fn the_pool_line_marks_nil_and_names_a_live_index() {
-        let empty = Pool { flags: 0x1000, base: 0x2000, head: 0x1_ffff, stride: 0x30 };
-        let line = pool_line("A", "test", Some(empty));
-        assert!(line.contains("pool dump: A"), "{line}");
+        let empty = Pool { flags: 0x1000, base: 0x2000, head: 0x1_ffff, stride: 0x30, count: 20_000 };
+        let line = pool_line("test", Some(empty));
+        assert!(line.contains("pool dump: the pool (test)"), "{line}");
         assert!(line.contains("NIL (list empty)"), "{line}");
-        assert!(line.contains("stride 0x30 (48)"), "{line}");
+        assert!(line.contains("20000 records of 48 bytes"), "{line}");
         let live = Pool { head: 7, ..empty };
-        let line = pool_line("B", "test", Some(live));
+        let line = pool_line("test", Some(live));
         assert!(line.contains("record 7"), "{line}");
         assert!(!line.contains("NIL"), "{line}");
-        assert!(pool_line("B", "test", None).contains("not readable"));
+        assert!(pool_line("test", None).contains("not readable"));
     }
 }
 

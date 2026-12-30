@@ -68,7 +68,7 @@ fn matches_image(base: usize) -> bool {
     base != 0 && base.checked_add(RETEST_RVA).and_then(read::<22>) == Some(RETEST_CODE)
 }
 
-fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(crate) fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     let mut copied = 0;
     // SAFETY: the OS checks the source range. The destination is a live N-byte array.

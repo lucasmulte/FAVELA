@@ -717,6 +717,8 @@ pub(crate) struct HostPipeline {
     /// FAVELA (23/12), measuring only: other state objects for it, with another folder's programs
     /// (`LARP_SHADER_TWIN`, [`HostPipeline::bound`]). Empty without it.
     pub(super) twins: super::twin::Twins,
+    /// Whether a thread has finished binding `pso` yet (`LARP_PSO_FIRST_BIND_LOCK`).
+    pub(crate) first_bind: super::firstbind::FirstBind,
     /// FAVELA: counts it in [`LIVE`] while it lives (only for the line of a device removal).
     pub(crate) _live: Live,
 }
@@ -1135,6 +1137,7 @@ impl HostPipeline {
                 group_base,
                 card_name: std::sync::OnceLock::new(),
                 twins: Default::default(),
+                first_bind: Default::default(),
                 _live: Live::new(true),
             });
         }
@@ -1200,6 +1203,7 @@ impl HostPipeline {
                 group_base: None,
                 card_name: std::sync::OnceLock::new(),
                 twins: Default::default(),
+                first_bind: Default::default(),
                 _live: Live::new(false),
             });
         }
@@ -1331,6 +1335,7 @@ impl HostPipeline {
             group_base: None,
             card_name: std::sync::OnceLock::new(),
             twins: Default::default(),
+            first_bind: Default::default(),
             _live: Live::new(false),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

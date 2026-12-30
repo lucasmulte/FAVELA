@@ -642,12 +642,13 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// [`player_changing_seat`]) read the image at `base` for the gameplay mechanics
 /// (`crate::mechanics`), mouse and keyboard on or off: the seat without `LARP_MNK=1` (milestone M4
 /// of the first-person plan; larpcity/larp `vehicle::know_image` for its FOV). Whether the build's
-/// bytes are there: the look function's prologue, as [`install`] compares it.
+/// bytes are there: the look function's prologue, as [`install`] compares it, or [`install`] having
+/// found them already (its own detour stands there from then on).
 ///
 /// # Safety
 /// `base` is the mapped title image.
 pub unsafe fn know_image(base: usize) -> bool {
-    if bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) != LOOK_PULL_PROLOGUE {
+    if READ_BASE.load(Ordering::Acquire) != base && bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) != LOOK_PULL_PROLOGUE {
         return false;
     }
     OTHER_READ_BASE.store(base, Ordering::Release);
