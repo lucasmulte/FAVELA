@@ -339,3 +339,17 @@ fn disk_blob_rejects_invalid_entries_before_exposing_bytes() {
     entry.push(0);
     assert!(CachedBlob::from_disk(entry).is_none());
 }
+
+/// Só as cargas do disco com o jogo já aberto são somadas.
+#[test]
+fn a_load_counts_in_play_and_from_a_file_only() {
+    let sum = Timed::new();
+    let disk = CachedBlob::from_disk([header(BLOB_A).as_slice(), BLOB_A].concat()).unwrap();
+    let queued = CachedBlob::Pending(Arc::from(BLOB_A));
+    note_load(&sum, &disk, false, Duration::from_millis(500));
+    note_load(&sum, &queued, true, Duration::from_millis(500));
+    assert_eq!(sum.n(), 0);
+    note_load(&sum, &disk, true, Duration::from_millis(7));
+    note_load(&sum, &disk, true, Duration::from_millis(12));
+    assert_eq!(sum.text(), "2 in 19.0 ms, longest 12.0 ms");
+}

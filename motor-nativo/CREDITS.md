@@ -1,0 +1,138 @@
+# Credits & GPL-3.0-or-Later Attribution (`CREDITS.md`)
+
+**The native part of the FAVELA engine** is built on **Tequila-FPS 1.0** by Skalle-Per (commit `582d2f7`, GPL-3.0-or-later), which this document was written for. What the FAVELA took from others besides is said at the end.
+
+**Tequila-FPS** (`custom/tequila-fps-v100`) is free and open-source software licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** ([LICENSE](LICENSE)). This document credits upstream Tequila and all open-source donor projects whose code, algorithms, or designs informed Wave 1 through Wave 4 (`9e63b205`). For upstream Tequila's own complete third-party and community attribution, see [ATTRIBUTION.md](ATTRIBUTION.md).
+
+---
+
+## Upstream Base
+
+- **`recompdev/tequila`** — Upstream **Tequila Native v1.0.0** ([`https://git.gtahub.st/recompdev/tequila`](https://git.gtahub.st/recompdev/tequila), tag `v1.0.0`, commit `e5ae11a5`, GPL-3.0-or-later). All changes in `custom/tequila-fps-v100` are host-only CPU, memory, I/O, and D3D12 optimizations built directly on top of upstream `v1.0.0` with zero shader, `.dxil`, or `render.pack` modifications.
+
+---
+
+## Open-Source Donor Projects
+
+| Donor Project | Repository / Reference | Audited Commits / Tags | Contributions Referenced in Tequila-FPS (Waves 1–4) |
+|---|---|---|---|
+| **Nerr / `larp-nerr`** | `https://git.gtahub.st/Nerr/larp-nerr` | `153911b`, `2ae5a4b`, `53e5a53`, `2e2e445`, `33d931a`, `larp-nerr-7.2` (`4738045d`) | Barrier texture layout cache (`tex_cache` / `TEQUILA_BARRIER_TEX_CACHE`), recorder `RunCache` (`TEQUILA_RUN_CACHE`), descriptor `WorthComing`/`told_word` fast reuse check (`TEQUILA_VIEWS_WORTH_FAST`), and earlier Wave 1–3 research. |
+| **polka (`polka-port/polka`)** | `https://git.gtahub.st/polka-port/polka` | `f4d6258c` (`f4d6258`), `18f2cd5` (`v1.2.0-native`), `2731d32b`, `d4371812` | Contiguous VA / row-stride fast path (`Taken::around` / `TEQUILA_SURE_ROW`, adapted with Wine guard and RAII `VirtualFree`), and opt-in Tier 2 4K borderless `Canvas::for_window` downscale + `pace::gameplay_length` cap rounding fix (`TEQUILA_POLKA_PRESENT_FIX`). |
+| **Water (`Champagne/Water`, `water-baseline`)** | `https://git.gtahub.st/Champagne/Water` | `11b47cd` | Fast render-target binding (`TargetBounds` / `TEQUILA_FAST_TARGET_BIND`) and linear scan on small file-texture heap lists (`Heap::places` / `TEQUILA_HEAP_LINEAR_SCAN`). |
+| **LarpSandwich Native FPS (`LarpSandwich_Native-FPS`, `native-baseline`)** | `LarpSandwich_Native-FPS` (`native-baseline/repo`) | `1384bf0`, `44d06ce`, `c2079cc`, `df0d0da`, `1aaf7a9`, `c494090`, `4291a93`, `5fac9b1`, `8f51de5`, `4902d03`, `8adb642` | Lock-free `Acquire` hot-hit pipeline `Made` cache (`LARP_PIPELINES_FAST_MADE`), AVX2+FMA SoA `Convolver` audio reverb (`LARP_REVERB_SIMD`), passive per-game `D3DSCache` SQLite WAL checkpointer (`1384bf0` / `LARP_JOURNAL_WAL`), and Wave 1–4 CPU/memory engineering patterns. |
+| **Beer-FPS-Fixes** | `https://git.gtahub.st/Skalle-Per/Beer-FPS-Fixes` | `31e0c61`, `0661e81`, `1c886a7`, `c476ca0`, `63dad9a` | Soundness gate methodology, sound `MaybeUninit` read-buffer pattern (`TEQUILA_READ_NO_ZERO`), and `0661e81` `DXCache` safety hardening (`BELOW_NORMAL` priority, exact mapped DB path, paired `.bin`/`.toc` pruning; `LARP_DXCACHE_GUARD` kept strictly opt-in `=1`). |
+| **Champagne / PinaColada** | `https://git.gtahub.st/Champagne/Champagne`, `https://git.gtahub.st/Champagne/PinaColada` | `213b88f` (`v2.CHAMPAGNE.35`), `531acde` (`v2.CHAMPAGNE.34`), `b447a27`, `a63b545` | 20 FPS `buffer_deadline`, opt-in Tier 2 4-way sync-pool lighting split (`213b88f` CN-3 / `TEQUILA_SYNC_LIGHTING_SPLIT`), and opt-in 4 GiB NVIDIA `DXCache` overflow guard design (`b447a27`). |
+| **Darner (`TrustNo1/Darner`)** | `https://git.gtahub.st/TrustNo1/Darner` | `v2026.12.28.01` (`738fa445`), `ef80b712`, `e2862ff6` | Upstream-aligned Native build/packaging architecture (`apps/larp/build.rs`), cache/residency research, and Wave 1–3 compatibility reference. |
+| **`fast-bcpack` (`0.2.1`)** | Vendored crate (`native/third-party/fast-bcpack-0.2.1`, **MIT OR Apache-2.0**) | `0.2.1` | Vendored BC7 texture transcoder patched in Wave 4 with safe high-water thread-local scratch reuse (`TEQUILA_BCPACK_FAST_SCRATCH`) without uninitialized `Vec::set_len`. |
+| **Golden Hour / `larp-frontier`** | CuddlyBlanket and contributors (GPL-3.0-or-later) | — | Opt-in deterministic flight benchmark route runner (`native/crates/tequila-pc/src/scene/route/bench.rs`), extended with `LARP_BENCH_END`, `LARP_BENCH_SHOTS`, `LARP_BENCH_BURST`, and `LARP_FRAME_TIMES_CSV`. |
+
+---
+
+## Wave 4 Active Lever Attribution Summary (`9e63b205`)
+
+| Lever / Feature | Tier & Default | Donor / Origin | License |
+|---|---|---|---|
+| `TEQUILA_READ_NO_ZERO` (`system/reads.rs`) | Tier 0, ON | `Beer-FPS-Fixes` pattern + Tequila-FPS | GPL-3.0-or-later |
+| `TEQUILA_STORE_DIRECT_READ`, `TEQUILA_STREAMED_FAST_MAP` (`system/store.rs`, `streamed.rs`) | Tier 0, ON | Tequila-FPS (Wave 4A) | GPL-3.0-or-later |
+| `LARP_PIPELINES_FAST_MADE` (`render/pipelines.rs`) | Tier 0, ON | `LarpSandwich_Native-FPS` | GPL-3.0-or-later |
+| `TEQUILA_COMPILED_ZERO_COPY` (`render/compiled.rs`) | Tier 0, ON | Tequila-FPS (Wave 4A) | GPL-3.0-or-later |
+| `TEQUILA_FAST_TARGET_BIND` (`render/targets.rs`), `TEQUILA_HEAP_LINEAR_SCAN` (`render/files_card.rs`) | Tier 0, ON | `Champagne/Water` (`11b47cd`) | GPL-3.0-or-later |
+| `TEQUILA_BARRIER_TEX_CACHE` (`render/layouts.rs`), `TEQUILA_RUN_CACHE` (`render/recorder.rs`), `TEQUILA_VIEWS_WORTH_FAST` (`render/views.rs`) | Tier 0, ON | `Nerr/larp-nerr` (`153911b`, `2ae5a4b`, `53e5a53`, `2e2e445`) | GPL-3.0-or-later |
+| `TEQUILA_VIEWS_FAST_VACANT` (`render/views.rs`) | Tier 0, ON | Tequila-FPS (Wave 4A) | GPL-3.0-or-later |
+| `TEQUILA_SURE_ROW` (`render/space.rs`) | Tier 0, ON | `polka-port/polka` (`f4d6258`) + Tequila-FPS Wine/RAII safety | GPL-3.0-or-later |
+| `LARP_JOURNAL_WAL` (`render/journal.rs`) | Tier 0, ON | `LarpSandwich_Native-FPS` (`1384bf0`) + `Beer-FPS-Fixes` (`0661e81`) | GPL-3.0-or-later |
+| `LARP_DXCACHE_GUARD` (`render/journal.rs`) | Tier 0, **OFF** (opt-in) | `Champagne/PinaColada` (`b447a27`) + `Beer-FPS-Fixes` (`0661e81`) | GPL-3.0-or-later |
+| `TEQUILA_BCPACK_FAST_SCRATCH` (`third-party/fast-bcpack-0.2.1/src/rans.rs`) | Tier 0, ON | `fast-bcpack 0.2.1` + Tequila-FPS | MIT OR Apache-2.0 |
+| `TEQUILA_XMA_FAST_LOOP`, `TEQUILA_XMA_POOL` (`larp-formats/src/xma.rs`) | Tier 0, ON | Tequila-FPS | GPL-3.0-or-later |
+| `LARP_REVERB_SIMD` (`tequila-sound/src/reverb/convolver.rs`) | Tier 0, ON | `LarpSandwich_Native-FPS` | GPL-3.0-or-later |
+| 20 FPS `buffer_deadline` (`engine/buffer_deadline.rs`) | Tier 0, ON | `Champagne/Champagne` | GPL-3.0-or-later |
+| `TEQUILA_FILES_LOOK_OVER_BACKOFF` (`render/files.rs`) | Tier 1, ON | Tequila-FPS | GPL-3.0-or-later |
+| `TEQUILA_SYNC_LIGHTING_SPLIT` (`engine/split.rs`) | Tier 2, **OFF** (opt-in) | `Champagne/Champagne` (`213b88f` CN-3) | GPL-3.0-or-later |
+| `TEQUILA_POLKA_PRESENT_FIX` (`render/canvas.rs`, `render/pace.rs`) | Tier 2, **OFF** (opt-in) | `polka-port/polka` (`18f2cd5`) | GPL-3.0-or-later |
+
+---
+
+## Packaging & No-Proprietary-DLLs Policy
+
+No retail game assets, patched game executables (`tequila.exe`), `render.pack`, `render.pipelines`, `.rpf` archives, or user savegames are included in this repository or any release package.
+
+## The subtitles read aloud (FAVELA)
+
+- `native/crates/tequila-pc/src/voz` is the FAVELA engine's `larp-hle` `voz` (GPL-3.0-or-later).
+- The two functions through which the title's subtitles come were published by **VISE** by **letilav0** (`github.com/letilav0/VISE`, MIT, Copyright (c) 2026 letilav0). The places were taken from there; the code is ours.
+
+## The mods of people and vehicles (FAVELA)
+
+`native/crates/tequila-pc/src/funcoes/mods_gente` is the FAVELA engine's `larp-hle` (`mods_engine.rs`, `mods_script.rs`, `mods_lista.rs`, `mods_peds.rs`, `mods_vehicles.rs`, GPL-3.0-or-later). In it:
+
+- The making of a vehicle by the title's factory comes from **ReVIctory** (`spawn_vehicle_by_hash`, GPL-3.0-or-later), and what may be taken away from **XTrainerVI** (`clear_area`, GPL-3.0-or-later).
+- The turn after a script's outermost call and the making of a person by the title's own script were found by **ScriptHook VI** by **modpapi** (`github.com/modpapi/scripthook-vi`, GPL-3.0). The names of the models and the script functions' addresses and hashes are its **NativeDB**'s (CC BY 4.0).
+- Becoming someone else and coming back follow **VilocityMod** (`player_ped.rs`, GPL-3.0-or-later) and the **villain-wear** mod of **PengVIn** (`model_swap.rs`, GPL-3.0-or-later): a person made for it and the title's own change of player, with the player's own person kept.
+
+## AMD Radeon Anti-Lag 2 (FAVELA)
+
+`native/crates/tequila-pc/src/render/antilag.rs` was ported, through the FAVELA engine, from AMD's Anti-Lag 2 SDK (`github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK`), under its MIT license:
+
+> Copyright (c) 2024 Advanced Micro Devices, Inc. All rights reserved.
+>
+> Permission is hereby granted, free of charge, to any person obtaining a
+> copy of this software and associated documentation files (the
+> "Software"), to deal in the Software without restriction, including
+> without limitation the rights to use, copy, modify, merge, publish,
+> distribute, sublicense, and/or sell copies of the Software, and to
+> permit persons to whom the Software is furnished to do so, subject to
+> the following conditions:
+> The above copyright notice and this permission notice shall be included
+> in all copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+> OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+> MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+> NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+> DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+> OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+> USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## Pad, keyboard and mouse (FAVELA)
+
+- The light bar, the calls and the police radio on the DualSense's speaker, the wireless fine vibration, the keyboard and mouse settings, the mark in the log and the picture in the trophy notice are the FAVELA engine's own (`larp-hle`, `larp-gpu`, GPL-3.0-or-later).
+- How the wanted level is read (`native/crates/tequila-input/src/favela_procurado.rs`) comes from the work of **El1xr**, **Whiplash** and **cold-project**, through the FAVELA engine; its source names each.
+
+## AMD and Intel cards (FAVELA)
+
+- The ray gathers on AMD cards and the exposure fix on Intel Arc come from **kelvaroq** by **fablinoo**, `0.3.1-test.46` (GPL-3.0-or-later).
+- The empty triangle of a geometry with no triangles comes from **VODKA** by **skuza-oss**, `#3699` (GPL-3.0-or-later).
+
+## Guards and fixes from Mandy and Clancy (FAVELA)
+
+Both are native ports of the game under GPL-3.0-or-later; what was taken keeps that licence.
+
+- A sound that is about to run dry wakes another decoder thread, and a sound frame with a wrong length cannot hold the decoder: **Mandy** `30b4d72e` (OreoFR) and `2a692a0a` (MoonEyes).
+- Compiled pipelines are still read when another program is at their files, and a driver compiler that gives up counts as one that crashed: **Mandy** `f4163bf0` and `60022fb6` (OreoFR); the latter after **Xiaohu Native** 4.1.2 by way of **Suspect** 3.2.1.
+- On AMD cards a photo is laid open before the processor reads it, and the lists that copy the files' textures have no global barrier: **Mandy** `a880ded7`, `bc206d05` (OreoFR) and `00899e89` (underlight3d). Not tested on an AMD card.
+- A save the game is making is let end when its window is closed: **Mandy** `c8bfdef0` (OreoFR), `native/crates/tequila-pc/src/system/leaving.rs`.
+- Known faults of the game's own code go on with the game's own answer for "none": **Clancy** 3.1.11 `4dd41feb` and **Mandy** `ef4e8a9e` (OreoFR), with places first found by KittenSX, larpcity/larp and WingVIn; `native/crates/larp-loader/src/title_faults.rs`.
+- Rays go through structures of instances alone: **Mandy** `cc0e5787` (OreoFR); `render/rays.rs`.
+- A card that is lost while pipelines are prepared does not count as pipelines that cannot be made: **Mandy** `0bea49c4` (underlight3d); `render/prepare.rs`, `render/broken.rs`, `apps/larp/src/native/prepare.rs`.
+- Functions of the game's own that take much of its processor time are done sooner with the same outcome: **Mandy** `0f0b7f41`, `ec214c57` (OreoFR, `leonida-sooner`); `native/crates/favela-sooner`, without the two that change when things load or how far trees are seen.
+- A buffer the engine fills on every frame is looked at only as far as it was written: **Mandy** `6ef00b43` (OreoFR) and **NEAT** `ffa39a9` (clemthohere); `render/written.rs`. Each place was read again in the game's code, and one of NEAT's is left out.
+- The textures the engine draws into are made while a game loads: **Mandy** `28edffc7` (OreoFR), after **Hustler AMD**; `render/targets_ahead.rs`.
+- A thread that waits for its turn in one of the engine's queues sleeps: **Clancy** 2.1, by way of **Hustler AMD** `6c78810` and **Mandy** (OreoFR); `engine/queue_put.rs`.
+- A worker for each job (`engine/job_share.rs`, off) and where a job's time goes (`engine/phases.rs`, off): **Mandy** (OreoFR).
+
+## The launcher's tools (FAVELA)
+
+- The benchmark (`native/crates/tequila-pc/src/funcoes/bench`, `docs/bench`), the previews (`funcoes/previas.rs`, `funcoes/recorte.rs`), the limit on Reflex's wait and XeLL without frame generation (`render/sleep_limit.rs`, `render/sleep_auto.rs`, `render/xell.rs`) are the FAVELA engine's (`larp-hle`, `larp-gpu`, GPL-3.0-or-later).
+- The benchmark's camera on this engine is the scene's, from **PengVIn** (GPL-3.0-or-later).
+- The places of the title's weather and teleport functions were published by **XTrainerVI** (GPL-3.0-or-later); the season's weather types by **VODKA** (GPL-3.0-or-later).
+- DLSS's model by the card is **VODKA** 0.9.0's Auto (`sr_preset`, GPL-3.0-or-later). The driver's profile (`apps/larp/src/nvprofile.rs`) comes from **Darner** (GPL-3.0-or-later).
+
+## Mods of the world, the small window of mods and the third person's field of view (FAVELA)
+
+- `native/crates/tequila-pc/src/funcoes/{nativas,mods_mundo,campo_visao}.rs`, `native/crates/tequila-pc/src/panels/janelinha.rs` and `native/crates/tequila-input/src/favela_janela.rs` were brought over from the FAVELA engine's `larp-hle` (GPL-3.0-or-later).
+- The names and hashes of the script functions are from the GTA VI NativeDB of **ScriptHook VI** by **modpapi** (`github.com/modpapi/scripthook-vi`), CC BY 4.0; only the entries used are taken, unchanged.
+- The field of view in third person was ported there from **larpcity/larp** (GPL-3.0): #3929 by **PsyX84**, #5804, and the fixes of #5886 by **reqlay** and **stygia**.
+
+## What is not in here
+
+**No proprietary redistributable DLLs** (such as Microsoft `D3D12Core.dll`, NVIDIA `nvngx_dlss*.dll` / Streamline `sl.*.dll`, or Intel `libxess*.dll` / `libxell.dll`), **no retail game files**, **no patched game executables (`native\tequila.exe`)**, **no `render.pack` / `render.pipelines`**, and **no user savegames** are included in this repository or any Tequila-FPS release ZIP. Users install the official runtime components through official Tequila Launcher.

@@ -34,16 +34,23 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
-    // FAVELA: the line the launcher reads when the engine stops for a reason it knows
-    // (`larp_loader::erro`); an earlier run's is removed.
-    erro::use_file(cfg.data_dir.join("favela-erro.txt"));
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    // The crash log beside the title's data, as soon as the title's id is known.
     let title_data = cfg.data_subdir(&format!("{:08X}", title.id))?;
+    // FAVELA (30/12): um jogo por vez com os mesmos saves, a mesma trava do motor nativo
+    // (`crate::playing`), antes de tocar em qualquer arquivo da pasta: o `favela-erro.txt` e o registro
+    // de quedas são do jogo que já está aberto, então a recusa sai só no registro desta abertura.
+    #[cfg(windows)]
+    if execute && crate::playing::holds() && !crate::playing::alone(&title_data) {
+        erro::stop(Code::JogoAberto, "o jogo já está aberto com estes saves; feche a outra janela para abrir de novo");
+    }
+    // FAVELA: the line the launcher reads when the engine stops for a reason it knows
+    // (`larp_loader::erro`); an earlier run's is removed.
+    erro::use_file(cfg.data_dir.join("favela-erro.txt"));
+    // The crash log beside the title's data, as soon as the title's id is known.
     larp_loader::log_crashes_to(title_data.join("crashes.log"));
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;

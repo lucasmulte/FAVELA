@@ -35,7 +35,12 @@
 //! it; if none comes in that time, the stand-in stays. A save's photo asked
 //! again is dropped once a newer save's photo is asked for, waiting or being
 //! written; only the newest is asked again.
+//!
+//! FAVELA (30/12): com o HDR ligado o quadro vem em PQ e BT.2020 (HDR10), e a foto é uma imagem comum:
+//! cada cor é convertida ([`hdr10`]), senão a foto sai cinza e apagada. Só a foto passa por isso; o
+//! quadro que vai para a tela não é tocado.
 
+mod hdr10;
 mod jpeg;
 
 use std::path::{Path, PathBuf};
@@ -328,21 +333,24 @@ fn no_picture(rgb: &[u8]) -> bool {
 }
 
 /// How the pixels of a readback row are laid out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Pixels {
     Rgba8,
     Bgra8,
     Rgb10A2,
+    /// 10 bits por cor em HDR10 (PQ, BT.2020), com o branco da interface em nits.
+    Hdr10 { paper_white: f32 },
     Half4,
 }
 
 impl Pixels {
-    /// By DXGI format number: the families `swap_format` presents.
-    fn of(format: i32) -> Option<Pixels> {
+    /// By DXGI format number: the families `swap_format` presents. `hdr`: o branco da interface, em
+    /// nits, se a tela está em HDR10 (só os 10 bits por cor levam PQ, `crate::hdr::apply_swap_chain`).
+    fn of(format: i32, hdr: Option<f32>) -> Option<Pixels> {
         Some(match format {
             27..=32 => Pixels::Rgba8,
             87 | 90 | 91 => Pixels::Bgra8,
-            23..=25 => Pixels::Rgb10A2,
+            23..=25 => hdr.map_or(Pixels::Rgb10A2, |paper_white| Pixels::Hdr10 { paper_white }),
             9..=14 => Pixels::Half4,
             _ => return None,
         })
@@ -360,6 +368,10 @@ impl Pixels {
             Pixels::Rgb10A2 => {
                 let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
                 [(v & 0x3ff) as u32, (v >> 10 & 0x3ff) as u32, (v >> 20 & 0x3ff) as u32].map(|c| (c >> 2) as u8)
+            }
+            Pixels::Hdr10 { paper_white } => {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                hdr10::to_srgb([v & 0x3ff, v >> 10 & 0x3ff, v >> 20 & 0x3ff], paper_white)
             }
             Pixels::Half4 => [0, 2, 4].map(|i| {
                 let v = half(u16::from_le_bytes([p[i], p[i + 1]])).clamp(0.0, 1.0);
@@ -698,7 +710,9 @@ pub(crate) fn take(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE
         return;
     }
     let f = footprint.Footprint;
-    let Some(kind) = Pixels::of(f.Format.0) else {
+    // (Lido aqui, na thread que apresenta: é o estado da tela deste quadro.)
+    let hdr = crate::hdr::hdr_active().then(crate::hdr::paper_white);
+    let Some(kind) = Pixels::of(f.Format.0, hdr) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         for p in &asked {
             // A save's photo is said once; each photo the title takes is.
@@ -958,11 +972,50 @@ mod tests {
         let zero = 0u16.to_le_bytes();
         let p = [zero[0], zero[1], one[0], one[1], zero[0], zero[1], one[0], one[1]];
         assert_eq!(Pixels::Half4.rgb(&p), [0, 255, 0]);
-        assert_eq!(Pixels::of(28), Some(Pixels::Rgba8));
-        assert_eq!(Pixels::of(87), Some(Pixels::Bgra8));
-        assert_eq!(Pixels::of(24), Some(Pixels::Rgb10A2));
-        assert_eq!(Pixels::of(10), Some(Pixels::Half4));
-        assert_eq!(Pixels::of(2), None);
+        assert_eq!(Pixels::of(24, None), Some(Pixels::Rgb10A2));
+        assert_eq!(Pixels::of(24, Some(150.0)), Some(Pixels::Hdr10 { paper_white: 150.0 }));
+        // Os outros formatos não levam PQ: são lidos igual com o HDR ligado ou não.
+        for hdr in [None, Some(150.0)] {
+            assert_eq!(Pixels::of(28, hdr), Some(Pixels::Rgba8));
+            assert_eq!(Pixels::of(87, hdr), Some(Pixels::Bgra8));
+            assert_eq!(Pixels::of(10, hdr), Some(Pixels::Half4));
+            assert_eq!(Pixels::of(2, hdr), None);
+        }
+    }
+
+    /// A mesma cena de cores conhecidas numa tela comum e numa em HDR10 dá a mesma foto, no tamanho
+    /// inteiro (galeria) e no pequeno (save). Antes a de HDR saía com o sinal cru, cinza e apagada.
+    #[test]
+    fn a_photo_in_hdr_has_the_colours_of_the_same_picture_in_sdr() {
+        // Todas até metade do branco: dali para cima a luz é dobrada de propósito (`hdr10::roll_off`).
+        let colours: [[u8; 3]; 6] = [[0, 0, 0], [118, 118, 118], [188, 188, 188], [170, 40, 30], [40, 150, 60], [30, 60, 170]];
+        let (w, h) = (960usize, 540usize);
+        let (mut sdr, mut hdr) = (Vec::new(), Vec::new());
+        for _ in 0..h {
+            for x in 0..w {
+                let c = colours[x * colours.len() / w];
+                sdr.extend([c[0], c[1], c[2], 255]);
+                hdr.extend(hdr10::tests::signal(c, 150.0).to_le_bytes());
+            }
+        }
+        for options in [Options::GALLERY, Options::SAVE] {
+            let of = |rows: &[u8], hdr| {
+                let kind = Pixels::of(if rows == sdr { 28 } else { 24 }, hdr).unwrap();
+                picture_of(rows, w * 4, w as u32, h as u32, kind, &options).unwrap()
+            };
+            let (want, out_w, _) = of(&sdr, None);
+            let far = |got: &[u8]| {
+                // (Fora das emendas entre as faixas, onde a foto pequena mistura as duas.)
+                let near_a_seam = |i: usize| (1..colours.len()).any(|n| (i % out_w as usize).abs_diff(n * out_w as usize / colours.len()) < 3);
+                let pairs = got.chunks_exact(3).zip(want.chunks_exact(3)).enumerate().filter(|(i, _)| !near_a_seam(*i));
+                pairs.flat_map(|(_, (a, b))| (0..3).map(|c| a[c].abs_diff(b[c]))).max().unwrap()
+            };
+            let (converted, ..) = of(&hdr, Some(150.0));
+            assert!(far(&converted) <= 3, "{}: até {} de 255 de diferença", options.of, far(&converted));
+            // O defeito antigo: os mesmos pontos lidos sem converter.
+            let (raw, ..) = of(&hdr, None);
+            assert!(far(&raw) > 40, "o sinal cru deveria destoar: {}", far(&raw));
+        }
     }
 
     #[test]

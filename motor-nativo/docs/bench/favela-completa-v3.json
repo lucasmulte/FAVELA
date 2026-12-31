@@ -1,0 +1,2075 @@
+{
+ "versao": 1,
+ "rota": "favela-completa-v3",
+ "revisao": "3-rc1",
+ "nome": "Benchmark completo v3: a cidade de dia e de noite (10 min medidos)",
+ "nome_en": "Full benchmark v3: the city by day and night (10 min measured)",
+ "total_s": 600,
+ "meta_fps": 30,
+ "espera_mundo_s": 20,
+ "creditos": "Lugares: Open GTA 6 Map (fbritoferreira/gta6 @e3fea66), CC BY 4.0, convertido com x = 32*x_mapa - 16384, y = 16384 - 32*y_mapa (erro mediano 8 m, p90 27 m contra 356 interiores); AvixWinner/open-all-interiors @f7cbb49 (GPL-3.0) para as cotas. Nenhum ponto visto no jogo antes do reconhecimento.",
+ "cenas": [
+  {
+   "id": "catalan_mov",
+   "nome": "Centro, avenida em movimento",
+   "nome_en": "Downtown avenue, moving",
+   "tipo": "centro_denso",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -392.0,
+       -179.0
+      ],
+      "rumo": 176.3,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 2.072,
+      "pos": [
+       -394,
+       -210
+      ],
+      "rumo": 177.6,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 5.208,
+      "pos": [
+       -396,
+       -257
+      ],
+      "rumo": 170.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 8.452,
+      "pos": [
+       -404,
+       -305
+      ],
+      "rumo": 158.4,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 11.535,
+      "pos": [
+       -421,
+       -348
+      ],
+      "rumo": 158.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 14.555,
+      "pos": [
+       -438,
+       -390
+      ],
+      "rumo": 168.7,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 17.955,
+      "pos": [
+       -448,
+       -440
+      ],
+      "rumo": 169.9,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -453.4,
+       -470.2
+      ],
+      "rumo": 169.9,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Catalan Blvd, Downtown (canyon entre Megamundo, Piker Financial Center e ShoreFront) (-404, -305); anda 300 m em 20 s (15 m/s); confianca alta, erro ~10 m."
+  },
+  {
+   "id": "tequesta_a",
+   "nome": "Distrito financeiro",
+   "nome_en": "Business district",
+   "tipo": "distrito_business",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -816,
+       -1028
+      ],
+      "rumo": 158.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -816,
+       -1028
+      ],
+      "rumo": 158.0,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "South Vice Ave, Tequesta (distrito financeiro: Vice Tower, Sahara HQ, Ficroth Capital) (-816, -1028); parada; confianca alta, erro ~10 m."
+  },
+  {
+   "id": "shore_noite_mov",
+   "nome": "Rua dos hotéis à noite, em movimento",
+   "nome_en": "Hotel strip at night, moving",
+   "tipo": "rua_noturna_letreiros",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       1942.3,
+       400.2
+      ],
+      "rumo": 353.4,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 0.389,
+      "pos": [
+       1943,
+       406
+      ],
+      "rumo": 351.9,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 3.689,
+      "pos": [
+       1950,
+       455
+      ],
+      "rumo": 352.7,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 6.847,
+      "pos": [
+       1956,
+       502
+      ],
+      "rumo": 351.2,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 9.883,
+      "pos": [
+       1963,
+       547
+      ],
+      "rumo": 358.8,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 12.951,
+      "pos": [
+       1964,
+       593
+      ],
+      "rumo": 346.8,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 16.169,
+      "pos": [
+       1975,
+       640
+      ],
+      "rumo": 350.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 19.413,
+      "pos": [
+       1983,
+       688
+      ],
+      "rumo": 347.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       1984.9,
+       696.6
+      ],
+      "rumo": 347.5,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Shore Dr, Ocean Beach (strip de hoteis art deco e bares; analoga a Ocean Drive) (1963, 547); anda 300 m em 20 s (15 m/s); confianca alta, erro ~10 m."
+  },
+  {
+   "id": "calcadao_mov",
+   "nome": "Calçadão de lojas com gente",
+   "nome_en": "Shopping promenade with people",
+   "tipo": "multidao",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       1635.0,
+       1329.7
+      ],
+      "rumo": 272.1,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 5.004,
+      "pos": [
+       1670,
+       1331
+      ],
+      "rumo": 270.8,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 15.72,
+      "pos": [
+       1745,
+       1332
+      ],
+      "rumo": 270.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       1775.0,
+       1332.3
+      ],
+      "rumo": 270.5,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Calcadao de lojas de Ocean Beach (rua de pedestres; analoga a Lincoln Rd) (1670, 1331); anda 140 m em 20 s (7 m/s); confianca alta, erro ~6 m."
+  },
+  {
+   "id": "ponte_a",
+   "nome": "Ponte entre as torres",
+   "nome_en": "Bridge between the towers",
+   "tipo": "transito_pesado",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -507,
+       -669,
+       18.0
+      ],
+      "rumo": 341.8,
+      "inclinacao": 0
+     },
+     {
+      "t": 20,
+      "pos": [
+       -507,
+       -669,
+       18.0
+      ],
+      "rumo": 341.8,
+      "inclinacao": 0
+     }
+    ]
+   },
+   "nota": "Catalan Boulevard Bridge (ponte movel na foz do rio, entre o centro e Tequesta) (-507, -669); parada; confianca media, erro ~10 m."
+  },
+  {
+   "id": "rural_noite_mov",
+   "nome": "Estrada do campo à noite",
+   "nome_en": "Country road at night",
+   "tipo": "campo_rural",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -4034.3,
+       5897.2
+      ],
+      "rumo": 85.9,
+      "inclinacao": 0,
+      "altura": 6
+     },
+     {
+      "t": 6.278,
+      "pos": [
+       -4100,
+       5902
+      ],
+      "rumo": 85.9,
+      "inclinacao": 0,
+      "altura": 6
+     },
+     {
+      "t": 12.962,
+      "pos": [
+       -4170,
+       5907
+      ],
+      "rumo": 86.3,
+      "inclinacao": 0,
+      "altura": 6
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -4243.7,
+       5911.8
+      ],
+      "rumo": 86.3,
+      "inclinacao": 0,
+      "altura": 6
+     }
+    ]
+   },
+   "nota": "Rodovia rural de Kelly County, ao norte da Bunch Farms (campo a noite) (-4100, 5902); anda 210 m em 20 s (10 m/s); confianca media, erro ~20 m."
+  },
+  {
+   "id": "catalan_b_noite",
+   "nome": "Centro à noite, outro ângulo",
+   "nome_en": "Downtown at night, other angle",
+   "tipo": "centro_denso",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -404,
+       -305
+      ],
+      "rumo": 348.6,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -404,
+       -305
+      ],
+      "rumo": 348.6,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Catalan Blvd, Downtown (canyon entre Megamundo, Piker Financial Center e ShoreFront) (-404, -305); parada; confianca alta, erro ~10 m."
+  },
+  {
+   "id": "catalan_noite_mov",
+   "nome": "Centro à noite com trânsito",
+   "nome_en": "Downtown at night with traffic",
+   "tipo": "centro_denso",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -453.4,
+       -470.2
+      ],
+      "rumo": 349.9,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 2.045,
+      "pos": [
+       -448,
+       -440
+      ],
+      "rumo": 348.7,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 5.445,
+      "pos": [
+       -438,
+       -390
+      ],
+      "rumo": 338.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 8.465,
+      "pos": [
+       -421,
+       -348
+      ],
+      "rumo": 338.4,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 11.548,
+      "pos": [
+       -404,
+       -305
+      ],
+      "rumo": 350.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 14.792,
+      "pos": [
+       -396,
+       -257
+      ],
+      "rumo": 357.6,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 17.928,
+      "pos": [
+       -394,
+       -210
+      ],
+      "rumo": 356.3,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -392.0,
+       -179.0
+      ],
+      "rumo": 356.3,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Catalan Blvd, Downtown (canyon entre Megamundo, Piker Financial Center e ShoreFront) (-404, -305); anda 300 m em 20 s (15 m/s); confianca alta, erro ~10 m."
+  },
+  {
+   "id": "tequesta_mov",
+   "nome": "Distrito financeiro em movimento",
+   "nome_en": "Business district, moving",
+   "tipo": "distrito_business",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -764.0,
+       -903.3
+      ],
+      "rumo": 149.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 3.289,
+      "pos": [
+       -786,
+       -940
+      ],
+      "rumo": 155.6,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 7.007,
+      "pos": [
+       -806,
+       -984
+      ],
+      "rumo": 167.2,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 10.478,
+      "pos": [
+       -816,
+       -1028
+      ],
+      "rumo": 158.4,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 14.035,
+      "pos": [
+       -833,
+       -1071
+      ],
+      "rumo": 161.2,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 17.854,
+      "pos": [
+       -849,
+       -1118
+      ],
+      "rumo": 155.9,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -860.4,
+       -1143.5
+      ],
+      "rumo": 155.9,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "South Vice Ave, Tequesta (distrito financeiro: Vice Tower, Sahara HQ, Ficroth Capital) (-816, -1028); anda 260 m em 20 s (13 m/s); confianca alta, erro ~10 m."
+  },
+  {
+   "id": "tequesta_b_tarde",
+   "nome": "Distrito financeiro ao entardecer",
+   "nome_en": "Business district at dusk",
+   "tipo": "distrito_business",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 17,
+    "minuto": 30
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -816,
+       -1028
+      ],
+      "rumo": 338.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -816,
+       -1028
+      ],
+      "rumo": 338.0,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "South Vice Ave, Tequesta (distrito financeiro: Vice Tower, Sahara HQ, Ficroth Capital) (-816, -1028); parada; confianca alta, erro ~10 m."
+  },
+  {
+   "id": "shore_a",
+   "nome": "Rua dos hotéis de dia",
+   "nome_en": "Hotel strip by day",
+   "tipo": "rua_noturna_letreiros",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       1963,
+       547
+      ],
+      "rumo": 351.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       1963,
+       547
+      ],
+      "rumo": 351.5,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Shore Dr, Ocean Beach (strip de hoteis art deco e bares; analoga a Ocean Drive) (1963, 547); parada; confianca alta, erro ~10 m."
+  },
+  {
+   "id": "shore_b_noite",
+   "nome": "Letreiros dos hotéis à noite",
+   "nome_en": "Hotel signs at night",
+   "tipo": "rua_noturna_letreiros",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       1963,
+       547
+      ],
+      "rumo": 171.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       1963,
+       547
+      ],
+      "rumo": 171.5,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Shore Dr, Ocean Beach (strip de hoteis art deco e bares; analoga a Ocean Drive) (1963, 547); parada; confianca alta, erro ~10 m."
+  },
+  {
+   "id": "calcadao_noite",
+   "nome": "Calçadão à noite com gente",
+   "nome_en": "Promenade at night with people",
+   "tipo": "multidao",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       1670,
+       1331
+      ],
+      "rumo": 66.2,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 10.0,
+      "pos": [
+       1670,
+       1331
+      ],
+      "rumo": 91.2,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       1670,
+       1331
+      ],
+      "rumo": 116.2,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Calcadao de lojas de Ocean Beach (rua de pedestres; analoga a Lincoln Rd) (1670, 1331); parada, gira 25 graus para cada lado; confianca alta, erro ~6 m."
+  },
+  {
+   "id": "stockyard_noite_mov",
+   "nome": "Bares e murais à noite, em movimento",
+   "nome_en": "Bars and murals at night, moving",
+   "tipo": "rua_noturna_letreiros",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -331.3,
+       1874.2
+      ],
+      "rumo": 160.9,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 4.084,
+      "pos": [
+       -348,
+       1826
+      ],
+      "rumo": 150.3,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 7.954,
+      "pos": [
+       -372,
+       1784
+      ],
+      "rumo": 150.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 12.112,
+      "pos": [
+       -398,
+       1739
+      ],
+      "rumo": 150.8,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 16.051,
+      "pos": [
+       -422,
+       1696
+      ],
+      "rumo": 149.6,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -447.0,
+       1653.4
+      ],
+      "rumo": 149.6,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "NE 5th Ave, Stockyard (bairro de murais, bares e lojas; analogo a Wynwood) (-372, 1784); anda 250 m em 20 s (12 m/s); confianca alta, erro ~8 m."
+  },
+  {
+   "id": "stockyard_a",
+   "nome": "Bares e murais de dia",
+   "nome_en": "Bars and murals by day",
+   "tipo": "rua_noturna_letreiros",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -372,
+       1784
+      ],
+      "rumo": 332.4,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -372,
+       1784
+      ],
+      "rumo": 332.4,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "NE 5th Ave, Stockyard (bairro de murais, bares e lojas; analogo a Wynwood) (-372, 1784); parada; confianca alta, erro ~8 m."
+  },
+  {
+   "id": "cuba_cruzamento_noite",
+   "nome": "Cruzamento com faróis à noite",
+   "nome_en": "Crossing with headlights at night",
+   "tipo": "transito",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -1198,
+       -5
+      ],
+      "rumo": 330,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 10.0,
+      "pos": [
+       -1198,
+       -5
+      ],
+      "rumo": 0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -1198,
+       -5
+      ],
+      "rumo": 30,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Avenida comercial de Little Cuba (Spire Theatre, La Vaca Sabrosa, El Rincon Notorio) e cruzamento (-1199, 20); parada, gira 30 graus para cada lado; confianca alta, erro ~6 m."
+  },
+  {
+   "id": "cuba_mov",
+   "nome": "Avenida comercial em movimento",
+   "nome_en": "Shopping avenue, moving",
+   "tipo": "transito",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -1199,
+       150
+      ],
+      "rumo": 180.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 6.667,
+      "pos": [
+       -1199,
+       100
+      ],
+      "rumo": 180.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 13.333,
+      "pos": [
+       -1199,
+       50
+      ],
+      "rumo": 180.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -1199,
+       0
+      ],
+      "rumo": 180.0,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Avenida comercial de Little Cuba (Spire Theatre, La Vaca Sabrosa, El Rincon Notorio) e cruzamento (-1199, 20); anda 150 m em 20 s (8 m/s); confianca alta, erro ~6 m."
+  },
+  {
+   "id": "boate_noite_mov",
+   "nome": "Rua da boate à noite, em movimento",
+   "nome_en": "Nightclub street at night, moving",
+   "tipo": "rua_noturna_letreiros",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -753.0,
+       1293.3
+      ],
+      "rumo": 233.6,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 3.998,
+      "pos": [
+       -716,
+       1266
+      ],
+      "rumo": 248.9,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 8.1,
+      "pos": [
+       -672,
+       1249
+      ],
+      "rumo": 242.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 11.251,
+      "pos": [
+       -640,
+       1232
+      ],
+      "rumo": 217.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 15.964,
+      "pos": [
+       -607,
+       1189
+      ],
+      "rumo": 231.0,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -570.9,
+       1159.8
+      ],
+      "rumo": 231.0,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Mirimar Dr, Crosstown (boate Jack of Hearts, Hoodwinks Bar, lojas de bebida) (-650, 1228); anda 230 m em 20 s (12 m/s); confianca alta, erro ~8 m."
+  },
+  {
+   "id": "boate_noite_a",
+   "nome": "Fachada da boate à noite",
+   "nome_en": "Nightclub front at night",
+   "tipo": "rua_noturna_letreiros",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -650,
+       1228
+      ],
+      "rumo": 85,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -650,
+       1228
+      ],
+      "rumo": 85,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Mirimar Dr, Crosstown (boate Jack of Hearts, Hoodwinks Bar, lojas de bebida) (-650, 1228); parada; confianca alta, erro ~8 m."
+  },
+  {
+   "id": "rodovias_a",
+   "nome": "Nó de viadutos visto do alto",
+   "nome_en": "Interchange from above",
+   "tipo": "transito_pesado",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -900,
+       640
+      ],
+      "rumo": 130,
+      "inclinacao": -18,
+      "altura": 45
+     },
+     {
+      "t": 20,
+      "pos": [
+       -900,
+       640
+      ],
+      "rumo": 130,
+      "inclinacao": -18,
+      "altura": 45
+     }
+    ],
+    "altura_min": 35
+   },
+   "nota": "No de rodovias do centro (norte-sul x leste-oeste, ao lado dos lagos de Crosstown) (-900, 640); parada; confianca media, erro ~20 m."
+  },
+  {
+   "id": "rodovias_noite_mov",
+   "nome": "Viadutos à noite com faróis",
+   "nome_en": "Interchange at night with headlights",
+   "tipo": "transito_pesado",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -934,
+       667
+      ],
+      "rumo": 173.9,
+      "inclinacao": -12,
+      "altura": 30
+     },
+     {
+      "t": 3.148,
+      "pos": [
+       -939,
+       620
+      ],
+      "rumo": 173.2,
+      "inclinacao": -12,
+      "altura": 30
+     },
+     {
+      "t": 6.501,
+      "pos": [
+       -945,
+       570
+      ],
+      "rumo": 181.1,
+      "inclinacao": -12,
+      "altura": 30
+     },
+     {
+      "t": 9.965,
+      "pos": [
+       -944,
+       518
+      ],
+      "rumo": 174.5,
+      "inclinacao": -12,
+      "altura": 30
+     },
+     {
+      "t": 13.444,
+      "pos": [
+       -949,
+       466
+      ],
+      "rumo": 173.3,
+      "inclinacao": -12,
+      "altura": 30
+     },
+     {
+      "t": 16.864,
+      "pos": [
+       -955,
+       415
+      ],
+      "rumo": 176.3,
+      "inclinacao": -12,
+      "altura": 30
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -958,
+       368
+      ],
+      "rumo": 176.3,
+      "inclinacao": -12,
+      "altura": 30
+     }
+    ],
+    "altura_min": 35
+   },
+   "nota": "No de rodovias do centro (norte-sul x leste-oeste, ao lado dos lagos de Crosstown) (-900, 640); anda 300 m em 20 s (15 m/s); confianca media, erro ~20 m."
+  },
+  {
+   "id": "ponte_mov",
+   "nome": "Atravessando a ponte",
+   "nome_en": "Crossing the bridge",
+   "tipo": "transito_pesado",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       -467,
+       -531,
+       18.0
+      ],
+      "rumo": 170.7,
+      "inclinacao": 0
+     },
+     {
+      "t": 4.07,
+      "pos": [
+       -475,
+       -580,
+       18.0
+      ],
+      "rumo": 159.6,
+      "inclinacao": 0
+     },
+     {
+      "t": 7.832,
+      "pos": [
+       -491,
+       -623,
+       18.0
+      ],
+      "rumo": 160.8,
+      "inclinacao": 0
+     },
+     {
+      "t": 11.824,
+      "pos": [
+       -507,
+       -669,
+       18.0
+      ],
+      "rumo": 159.0,
+      "inclinacao": 0
+     },
+     {
+      "t": 15.95,
+      "pos": [
+       -525,
+       -716,
+       18.0
+      ],
+      "rumo": 158.6,
+      "inclinacao": 0
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       -543,
+       -762,
+       18.0
+      ],
+      "rumo": 158.6,
+      "inclinacao": 0
+     }
+    ]
+   },
+   "nota": "Catalan Boulevard Bridge (ponte movel na foz do rio, entre o centro e Tequesta) (-507, -669); anda 244 m em 20 s (12 m/s); confianca media, erro ~10 m."
+  },
+  {
+   "id": "ponte_b_noite",
+   "nome": "Ponte à noite",
+   "nome_en": "Bridge at night",
+   "tipo": "transito_pesado",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -507,
+       -669,
+       18.0
+      ],
+      "rumo": 161.8,
+      "inclinacao": 0
+     },
+     {
+      "t": 20,
+      "pos": [
+       -507,
+       -669,
+       18.0
+      ],
+      "rumo": 161.8,
+      "inclinacao": 0
+     }
+    ]
+   },
+   "nota": "Catalan Boulevard Bridge (ponte movel na foz do rio, entre o centro e Tequesta) (-507, -669); parada; confianca media, erro ~10 m."
+  },
+  {
+   "id": "sands_mov",
+   "nome": "Praia com gente, em movimento",
+   "nome_en": "Beach with people, moving",
+   "tipo": "praia",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0.0,
+      "pos": [
+       2104.4,
+       368.8
+      ],
+      "rumo": 355.5,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 5.79,
+      "pos": [
+       2108,
+       415
+      ],
+      "rumo": 353.1,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 13.093,
+      "pos": [
+       2115,
+       473
+      ],
+      "rumo": 355.3,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 19.238,
+      "pos": [
+       2119,
+       522
+      ],
+      "rumo": 354.3,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20.0,
+      "pos": [
+       2119.6,
+       528.1
+      ],
+      "rumo": 354.3,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Calcadao da praia de Ocean Beach, ao nivel das pessoas (2108, 415); anda 160 m em 20 s (8 m/s); confianca media, erro ~15 m."
+  },
+  {
+   "id": "sands_tarde",
+   "nome": "Praia e hotéis ao entardecer",
+   "nome_en": "Beach and hotels at dusk",
+   "tipo": "praia",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 17,
+    "minuto": 30
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       2060,
+       395
+      ],
+      "rumo": 270,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       2060,
+       395
+      ],
+      "rumo": 270,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Muscle Sands / Vice Beach Outdoor Gym, Ocean Beach (academia ao ar livre na praia) (2060, 395); parada; confianca media, erro ~15 m."
+  },
+  {
+   "id": "gellhorn_a",
+   "nome": "Cidade pequena, galeria de lojas",
+   "nome_en": "Small town strip mall",
+   "tipo": "cidade_pequena",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -6340,
+       3880
+      ],
+      "rumo": 90,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -6340,
+       3880
+      ],
+      "rumo": 90,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Crossroad Park Minimall, Port Gellhorn (galeria de beira de estrada: bebidas, fliperama, penhor) (-6340, 3880); parada; confianca alta, erro ~6 m."
+  },
+  {
+   "id": "gellhorn_noite",
+   "nome": "Cidade pequena à noite",
+   "nome_en": "Small town at night",
+   "tipo": "cidade_pequena",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -6340,
+       3880
+      ],
+      "rumo": 170,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -6340,
+       3880
+      ],
+      "rumo": 170,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Crossroad Park Minimall, Port Gellhorn (galeria de beira de estrada: bebidas, fliperama, penhor) (-6340, 3880); parada; confianca alta, erro ~6 m."
+  },
+  {
+   "id": "rural_a",
+   "nome": "Estrada do campo de dia",
+   "nome_en": "Country road by day",
+   "tipo": "campo_rural",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -4100,
+       5902
+      ],
+      "rumo": 180,
+      "inclinacao": 0,
+      "altura": 6
+     },
+     {
+      "t": 20,
+      "pos": [
+       -4100,
+       5902
+      ],
+      "rumo": 180,
+      "inclinacao": 0,
+      "altura": 6
+     }
+    ]
+   },
+   "nota": "Rodovia rural de Kelly County, ao norte da Bunch Farms (campo a noite) (-4100, 5902); parada; confianca media, erro ~20 m."
+  },
+  {
+   "id": "financeiro_a",
+   "nome": "Torre mais alta do centro",
+   "nome_en": "Downtown's tallest tower",
+   "tipo": "distrito_business",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -795,
+       -485
+      ],
+      "rumo": 351,
+      "inclinacao": 0,
+      "altura": 4
+     },
+     {
+      "t": 20,
+      "pos": [
+       -795,
+       -485
+      ],
+      "rumo": 351,
+      "inclinacao": 0,
+      "altura": 4
+     }
+    ]
+   },
+   "nota": "Heath Tower / Downtown Metro Station (South), miolo financeiro do centro (-795, -485); parada; confianca media, erro ~12 m."
+  },
+  {
+   "id": "mercado_noite",
+   "nome": "Mercado da beira-mar à noite",
+   "nome_en": "Bayside market at night",
+   "tipo": "multidao",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -330,
+       15
+      ],
+      "rumo": 245,
+      "inclinacao": 0,
+      "altura": 6
+     },
+     {
+      "t": 10.0,
+      "pos": [
+       -330,
+       15
+      ],
+      "rumo": 270,
+      "inclinacao": 0,
+      "altura": 6
+     },
+     {
+      "t": 20,
+      "pos": [
+       -330,
+       15
+      ],
+      "rumo": 295,
+      "inclinacao": 0,
+      "altura": 6
+     }
+    ]
+   },
+   "nota": "Mercado a beira-mar do centro (fila de lojas de lembrancas junto ao Dock Ring; analogo ao Bayside Marketplace) (-330, 15); parada, gira 25 graus para cada lado; confianca media, erro ~15 m."
+  }
+ ]
+}

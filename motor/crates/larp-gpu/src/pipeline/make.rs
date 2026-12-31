@@ -1063,8 +1063,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             .used();
     }
     let frame = crate::frame::current();
+    // (Looked at before the ask is noted: a variant made comes this way too.)
+    let was_made = p.made.get().is_some();
     if first_ask(p, frame) && in_play() {
-        note_late_ask(p);
+        note_late_ask(p, was_made);
     }
     // (a translation of a walker's queries on this thread is counted and
     // said: never meant to be, `shader_cache::QUERIES_ON_TITLE`)
@@ -1361,14 +1363,26 @@ fn first_ask(p: &Pending, frame: u64) -> bool {
     true
 }
 
-/// A draw asked in play for `p`, not made, for the first time: why it is
-/// late, in the ledger ([`crate::prep::motivo`]).
-fn note_late_ask(p: &Pending) {
-    let warmed = p.warmed.load(Ordering::Relaxed);
-    let beyond = warmed && p.base.is_none() && super::created::drawn_beyond_budget(&p.key);
-    if let Some(why) = crate::prep::motivo(p.base.is_some(), warmed, beyond) {
+/// Quad mask variants a draw first asked for in play and found made
+/// ([`note_late_ask`]): none of them late, beside those that were.
+static VARIANTS_READY: AtomicU64 = AtomicU64::new(0);
+
+/// A draw asked in play for `p` for the first time: if it was not made
+/// (`was_made`), why it is late, in the ledger ([`crate::prep::motivo`]).
+fn note_late_ask(p: &Pending, was_made: bool) {
+    if was_made && p.base.is_some() {
+        VARIANTS_READY.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(why) = why_late(p, was_made) {
         crate::prep::late(why, Some(&p.key));
     }
+}
+
+/// [`crate::prep::motivo`] of `p`.
+fn why_late(p: &Pending, was_made: bool) -> Option<crate::prep::Tardio> {
+    let warmed = p.warmed.load(Ordering::Relaxed);
+    let beyond = warmed && p.base.is_none() && super::created::drawn_beyond_budget(&p.key);
+    crate::prep::motivo(p.base.is_some(), was_made, warmed, beyond)
 }
 
 /// Whether a draw with `p` is left out of this frame: `p` is not made, a
@@ -3096,9 +3110,13 @@ pub(crate) fn say_late(at: &str) {
     let misses = crate::shader_cache::counts().1;
     let base = MISSES_AT_PLAY.load(Ordering::Relaxed);
     let translations = if base == u64::MAX { 0 } else { misses.saturating_sub(base) };
+    // FAVELA (30/12): as cargas do disco com o jogo já aberto, em qualquer thread: quantas, a soma e a
+    // mais longa em ms.
+    let (disk_loads, disk_ms, disk_longest_ms) = super::blobs::loads_in_play();
     tracing::info!(
         "prep: late this run new_creations={} from_blob={} beyond_budget={} new_variants={} new_translations={translations} \
-         mesh_left_out={} waits_250ms={} entry_queued={} at={at}",
+         mesh_left_out={} waits_250ms={} entry_queued={} variants_from_disk={} variants_ready={} \
+         disk_loads={disk_loads} disk_load_ms={disk_ms:.1} disk_load_longest_ms={disk_longest_ms:.1} at={at}",
         n(Tardio::CriacaoNova),
         n(Tardio::DoBlob),
         n(Tardio::DoBlobForaDoOrcamento),
@@ -3106,6 +3124,8 @@ pub(crate) fn say_late(at: &str) {
         n(Tardio::MeshOmitido),
         n(Tardio::Espera250),
         ENTRY_QUEUED.load(Ordering::Relaxed),
+        n(Tardio::VarianteDoDisco),
+        VARIANTS_READY.load(Ordering::Relaxed),
     );
     if PHASES_DONE.load(Ordering::Relaxed) {
         crate::prep::save_tardios();
@@ -3114,7 +3134,7 @@ pub(crate) fn say_late(at: &str) {
 
 /// Whether a first ask now is in play: the title has its input and its
 /// render phases are built.
-fn in_play() -> bool {
+pub(super) fn in_play() -> bool {
     PHASES_DONE.load(Ordering::Relaxed) && !HOLD.load(Ordering::Relaxed)
 }
 
@@ -5262,6 +5282,27 @@ mod tests {
             assert!(pipeline.warmed.load(Ordering::Relaxed));
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         }
+    }
+
+    /// Uma variante só é atrasada se não está pronta quando o primeiro desenho a pede, e a que já foi
+    /// feita para o disco não é nova.
+    #[test]
+    fn a_variant_made_is_not_late_and_one_on_disk_is_not_new() {
+        use crate::prep::Tardio;
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        let quad = Pending::quad_of(&base);
+        assert_eq!(why_late(&quad, false), Some(Tardio::VarianteNova));
+        assert_eq!(why_late(&base, false), None, "contada onde o jogo a cria");
+        // Feita antes só para o arquivo e solta (`release_if_unasked`).
+        assert!(quad.release_if_unasked(false));
+        assert_eq!(why_late(&quad, false), Some(Tardio::VarianteDoDisco));
+        // Pronta: conta como pronta e não entra na lista das atrasadas.
+        let late = || crate::prep::late_counts()[3..5].iter().sum::<u64>();
+        assert_eq!(why_late(&quad, true), None);
+        let (ready, before) = (VARIANTS_READY.load(Ordering::Relaxed), late());
+        note_late_ask(&quad, true);
+        note_late_ask(&base, true);
+        assert_eq!((VARIANTS_READY.load(Ordering::Relaxed), late()), (ready + 1, before));
     }
 
     #[test]

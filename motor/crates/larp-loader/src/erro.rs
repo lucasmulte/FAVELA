@@ -17,9 +17,12 @@
 //! | `BUILD_DESCONHECIDA` | 81         | the game's executable is no build the engine knows         |
 //! | `SEM_D3D12`          | 82         | no D3D12 device on any hardware adapter                    |
 //! | `SEM_BARREIRAS`      | 83         | a D3D12 device, but none with enhanced barriers            |
+//! | `JOGO_ABERTO`        | 88         | another game is open with the same saves (`playing`)       |
 //! | `WATCHDOG`           | the fault's (0xC0000005) | the game's watchdog ended it: it saw no progress |
 //!
-//! Exit codes 81 to 83 are ours alone (the title's restart is 75, a Rust
+//! `JOGO_ABERTO` is only printed: the file belongs to the game that is open.
+//!
+//! Exit codes 81 to 83 and 88 are ours alone (the title's restart is 75, a Rust
 //! error 1); the watchdog's kill ends the process with the access violation
 //! it raises, so for it only the file tells it apart.
 
@@ -35,6 +38,9 @@ pub enum Code {
     SemD3d12,
     /// A D3D12 device, but no adapter with enhanced barriers.
     SemBarreiras,
+    /// Another game is open with the same saves (the native engine's `playing` file, `apps/larp`
+    /// `playing.rs`); the native engine ends with the same exit code.
+    JogoAberto,
     /// The game's own watchdog ended the process (`hooks::HEARTBEAT`).
     Watchdog,
 }
@@ -46,6 +52,7 @@ impl Code {
             Code::BuildDesconhecida => "BUILD_DESCONHECIDA",
             Code::SemD3d12 => "SEM_D3D12",
             Code::SemBarreiras => "SEM_BARREIRAS",
+            Code::JogoAberto => "JOGO_ABERTO",
             Code::Watchdog => "WATCHDOG",
         }
     }
@@ -57,6 +64,7 @@ impl Code {
             Code::BuildDesconhecida => Some(81),
             Code::SemD3d12 => Some(82),
             Code::SemBarreiras => Some(83),
+            Code::JogoAberto => Some(88),
             Code::Watchdog => None,
         }
     }
@@ -120,12 +128,12 @@ mod tests {
 
     #[test]
     fn exit_codes_are_ours_alone() {
-        let codes = [Code::BuildDesconhecida, Code::SemD3d12, Code::SemBarreiras, Code::Watchdog];
+        let codes = [Code::BuildDesconhecida, Code::SemD3d12, Code::SemBarreiras, Code::JogoAberto, Code::Watchdog];
         let exits: Vec<_> = codes.iter().filter_map(|c| c.exit_code()).collect();
-        assert_eq!(exits, [81, 82, 83]);
+        assert_eq!(exits, [81, 82, 83, 88]);
         // Not 0, a Rust error's 1, nor the title's restart (75).
         assert!(exits.iter().all(|&e| e != 0 && e != 1 && e != 75));
         let names: Vec<_> = codes.iter().map(|c| c.name()).collect();
-        assert_eq!(names, ["BUILD_DESCONHECIDA", "SEM_D3D12", "SEM_BARREIRAS", "WATCHDOG"]);
+        assert_eq!(names, ["BUILD_DESCONHECIDA", "SEM_D3D12", "SEM_BARREIRAS", "JOGO_ABERTO", "WATCHDOG"]);
     }
 }

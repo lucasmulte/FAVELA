@@ -974,8 +974,10 @@ pub(crate) enum Tardio {
     /// The same, for one earlier runs drew with but past the budget of
     /// those kept (`LARP_KEEP_DRAWN`).
     DoBlobForaDoOrcamento,
-    /// A draw asked for a quad mask variant not made yet.
+    /// A draw asked for a quad mask variant not made yet, and never made before.
     VarianteNova,
+    /// The same, for one made before for its blob only: loaded in play.
+    VarianteDoDisco,
     /// A shader translated in play.
     TraducaoNova,
     /// A mesh draw left out while its pipeline is made.
@@ -984,7 +986,7 @@ pub(crate) enum Tardio {
     Espera250,
 }
 
-pub(crate) const TARDIOS: usize = 7;
+pub(crate) const TARDIOS: usize = 8;
 
 impl Tardio {
     pub(crate) const ALL: [Tardio; TARDIOS] = [
@@ -992,6 +994,7 @@ impl Tardio {
         Tardio::DoBlob,
         Tardio::DoBlobForaDoOrcamento,
         Tardio::VarianteNova,
+        Tardio::VarianteDoDisco,
         Tardio::TraducaoNova,
         Tardio::MeshOmitido,
         Tardio::Espera250,
@@ -1003,6 +1006,7 @@ impl Tardio {
             Tardio::DoBlob => "do_blob",
             Tardio::DoBlobForaDoOrcamento => "do_blob_fora_do_orcamento",
             Tardio::VarianteNova => "variante_nova",
+            Tardio::VarianteDoDisco => "variante_do_disco",
             Tardio::TraducaoNova => "traducao_nova",
             Tardio::MeshOmitido => "mesh_omitido",
             Tardio::Espera250 => "espera_250",
@@ -1018,14 +1022,20 @@ impl Tardio {
     }
 }
 
-/// Why the first ask in play of a pipeline that is not made is late, pure:
-/// a quad mask variant is a new variant; one made before for its blob only
-/// is loaded from it (past the budget of those kept if earlier runs drew
-/// with it); anything else is no late load (a creation of this run is
+/// Why the first ask in play of a pipeline is late, pure: one already made
+/// (`ready`) is not; a quad mask variant made before for its blob only is
+/// loaded from it, any other is a new variant; a pipeline made before for its
+/// blob only is loaded from it (past the budget of those kept if earlier runs
+/// drew with it); anything else is no late load (a creation of this run is
 /// counted where the title creates it).
-pub(crate) fn motivo(quad_variant: bool, made_for_blob: bool, beyond_budget: bool) -> Option<Tardio> {
+///
+/// FAVELA (30/12): até aqui toda variante contava como nova, mesmo pronta: os 160 de uma partida não
+/// provavam travada nenhuma.
+pub(crate) fn motivo(quad_variant: bool, ready: bool, made_for_blob: bool, beyond_budget: bool) -> Option<Tardio> {
     match (quad_variant, made_for_blob, beyond_budget) {
-        (true, _, _) => Some(Tardio::VarianteNova),
+        _ if ready => None,
+        (true, true, _) => Some(Tardio::VarianteDoDisco),
+        (true, false, _) => Some(Tardio::VarianteNova),
         (false, true, true) => Some(Tardio::DoBlobForaDoOrcamento),
         (false, true, false) => Some(Tardio::DoBlob),
         (false, false, _) => None,
@@ -2037,12 +2047,17 @@ mod tests {
 
     #[test]
     fn motivo_table() {
-        assert_eq!(motivo(true, false, false), Some(Tardio::VarianteNova));
-        assert_eq!(motivo(true, true, true), Some(Tardio::VarianteNova));
-        assert_eq!(motivo(false, true, false), Some(Tardio::DoBlob));
-        assert_eq!(motivo(false, true, true), Some(Tardio::DoBlobForaDoOrcamento));
-        assert_eq!(motivo(false, false, true), None);
-        assert_eq!(motivo(false, false, false), None);
+        assert_eq!(motivo(true, false, false, false), Some(Tardio::VarianteNova));
+        assert_eq!(motivo(true, false, true, true), Some(Tardio::VarianteDoDisco));
+        assert_eq!(motivo(true, false, true, false), Some(Tardio::VarianteDoDisco));
+        assert_eq!(motivo(false, false, true, false), Some(Tardio::DoBlob));
+        assert_eq!(motivo(false, false, true, true), Some(Tardio::DoBlobForaDoOrcamento));
+        assert_eq!(motivo(false, false, false, true), None);
+        assert_eq!(motivo(false, false, false, false), None);
+        // Pronta não é atrasada, seja o que for.
+        for n in 0..8 {
+            assert_eq!(motivo(n & 1 != 0, true, n & 2 != 0, n & 4 != 0), None);
+        }
         for t in Tardio::ALL {
             assert_eq!(Tardio::from_name(t.name()), Some(t));
         }

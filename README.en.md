@@ -120,7 +120,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.7.0**, with the engine <!--motor-0.7.0-->**motor a definir**<!--/motor-->:
+**Version 0.7.0**, with the engine <!--motor-0.7.0-->FAVELA native (commit [`2362a1c`](motor-nativo/LEIA-ME-FAVELA.md)) and, in reserve, **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **A native PC engine:** the game runs straight on DirectX 12, with the shaders prepared before you play.
 - **Faster in the busy city:** 28.7 ms per frame, against 39.4 ms in 0.6.33, and the worst 1% was halved. That was an earlier build of the native engine, on a single PC; the final one was not compared again.

@@ -25,6 +25,8 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+#[cfg(windows)]
+mod playing;
 mod prep_check;
 mod rain;
 mod record_order;

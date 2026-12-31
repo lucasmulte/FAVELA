@@ -431,3 +431,10 @@ Copyright (C) os autores do PengVIn.
 - `LARP_WINDOW_FENCE`: o código continua sendo o do VODKA (ae22008, PR #4360 de BUZZARDGTA, desenho da barreira de Obuk0). O mesmo defeito está descrito, por outro caminho, na issue 03c2029 de davidj, com a estimativa de custo que a documentação cita.
 
 `LARP_SAVE_ON_SHUTDOWN` é código nosso; a ideia de tratar o desligamento do Windows está nas notas do VIctory Bogdy 3.3.
+
+## Tequila-FPS (GPL-3.0-or-later): a trava do save e a foto em HDR, 30/12/2026
+
+Copyright (C) os autores do Tequila e do Tequila-FPS. Copiado sob a GPL-3.0-or-later do commit 0328ce9e e adaptado ao nosso motor.
+
+- A trava do save, um jogo por vez com os mesmos saves (`apps/larp/src/playing.rs`): `apps/larp/src/native/saves.rs`, que segue `native/crates/tequila-pc/src/system/alone.rs`. O protocolo é o mesmo nos dois motores; os testes com dois processos são nossos.
+- A foto com o HDR ligado (`crates/larp-gpu/src/photo/hdr10.rs`): `pq_to_nits`, `roll_off` e a troca de cores do `crates/larp-gpu/src/capture.rs`. Os testes com cores conhecidas são nossos.

@@ -1,0 +1,1457 @@
+{
+ "versao": 1,
+ "rota": "favela-completa",
+ "revisao": "2-rc1",
+ "nome": "Benchmark completo (10 min medidos)",
+ "nome_en": "Full benchmark (10 min measured)",
+ "total_s": 600,
+ "meta_fps": 30,
+ "espera_mundo_s": 20,
+ "creditos": "Codigo e pontos dos nossos logs e rotas. Trilhos da cidade, da praia e do pantano: gtadb.org and contributors e Open GTA 6 Map (fbritoferreira), CC BY 4.0, pela nossa rota-camera-completo-v1. loja_posto, parada_caminhoes e fazenda: AvixWinner/open-all-interiors @f7cbb49 (GPL-3.0). lanchonete e bairro: kylepelham/El1xr docs/trainer-script.md (GPL-3.0).",
+ "cenas": [
+  {
+   "id": "varanda_210",
+   "nome": "Varanda do motel",
+   "nome_en": "Motel walkway",
+   "tipo": "primeira_pessoa",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5362.5,
+     3485.6,
+     66.7
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5362.5,
+      3485.6,
+      67.4
+     ],
+     "rumo": 210,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "posto_vivo",
+   "nome": "Posto movimentado",
+   "nome_en": "Busy gas station",
+   "tipo": "transito",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "ancora": {
+    "jogador": [
+     -5303.9,
+     3563.9,
+     64.9
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5303.9,
+      3563.9,
+      65.6
+     ],
+     "rumo": 210,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "trevo_aereo",
+   "nome": "Viaduto e estradas",
+   "nome_en": "Overpass and roads",
+   "tipo": "rodovia",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5303.9,
+     3563.9,
+     64.9
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5397.1,
+      3526.1,
+      111.3
+     ],
+     "rumo": 234.5,
+     "inclinacao": -11.4
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "baia_30",
+   "nome": "Baía vista do deque",
+   "nome_en": "Bay from the deck",
+   "tipo": "campo",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -2352.7,
+     -5522.4,
+     7.0
+    ],
+    "rumo": 30,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -2359.7,
+      -5510.3,
+      9.0
+     ],
+     "rumo": 30,
+     "inclinacao": -2
+    }
+   },
+   "nota": "Camera 14 m a frente do deque, para o entulho da historia ficar fora do quadro."
+  },
+  {
+   "id": "rodovia",
+   "nome": "Rodovia à noite",
+   "nome_en": "Highway at night",
+   "tipo": "rodovia",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -1342.2,
+     -1344.0,
+     17.8
+    ],
+    "rumo": 338.6,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -1342.2,
+      -1344.0,
+      18.8
+     ],
+     "rumo": 338.6,
+     "inclinacao": -4.6
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "cidade_obra",
+   "nome": "Rua da cidade",
+   "nome_en": "City street",
+   "tipo": "cidade",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "fixa": {
+     "pos": [
+      -441.1,
+      1278.2,
+      10.5
+     ],
+     "rumo": 140.9,
+     "inclinacao": 2.1
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "cidade_obra_noite",
+   "nome": "Rua da cidade à noite",
+   "nome_en": "City street at night",
+   "tipo": "cidade",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "fixa": {
+     "pos": [
+      -441.1,
+      1278.2,
+      10.5
+     ],
+     "rumo": 140.9,
+     "inclinacao": 2.1
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "centro_noite",
+   "nome": "Centro à noite",
+   "nome_en": "Downtown at night",
+   "tipo": "cidade",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "altura_min": 55,
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -230,
+       -640
+      ],
+      "altura": 50,
+      "rumo": 45,
+      "inclinacao": -12
+     },
+     {
+      "t": 20,
+      "pos": [
+       -230,
+       -40
+      ],
+      "altura": 50,
+      "rumo": 45,
+      "inclinacao": -12
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "centro",
+   "nome": "Centro da cidade",
+   "nome_en": "Downtown",
+   "tipo": "cidade",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "altura_min": 55,
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -230,
+       -640
+      ],
+      "altura": 50,
+      "rumo": 45,
+      "inclinacao": -12
+     },
+     {
+      "t": 20,
+      "pos": [
+       -230,
+       -40
+      ],
+      "altura": 50,
+      "rumo": 45,
+      "inclinacao": -12
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "via_expressa",
+   "nome": "Via expressa em movimento",
+   "nome_en": "Moving along the expressway",
+   "tipo": "rodovia",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "altura_min": 30,
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       243,
+       457
+      ],
+      "altura": 25,
+      "rumo": 264.4,
+      "inclinacao": -8
+     },
+     {
+      "t": 20,
+      "pos": [
+       1083,
+       472.9
+      ],
+      "altura": 25,
+      "rumo": 269.1,
+      "inclinacao": -8
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "rua_densa",
+   "nome": "Rua comercial em movimento",
+   "nome_en": "Moving down a shopping street",
+   "tipo": "cidade",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       1765,
+       840
+      ],
+      "altura": 4,
+      "rumo": 359.3,
+      "inclinacao": 0
+     },
+     {
+      "t": 20,
+      "pos": [
+       1767,
+       1000
+      ],
+      "altura": 4,
+      "rumo": 359.3,
+      "inclinacao": 0
+     }
+    ]
+   },
+   "nota": "Camera 4 m sobre o chao: o personagem, 3 m abaixo, fica em pe na rua e nao enterrado."
+  },
+  {
+   "id": "praia",
+   "nome": "Praia",
+   "nome_en": "Beach",
+   "tipo": "praia",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       2120,
+       250
+      ],
+      "altura": 20,
+      "rumo": 15,
+      "inclinacao": -10
+     },
+     {
+      "t": 20,
+      "pos": [
+       2120,
+       850
+      ],
+      "altura": 20,
+      "rumo": 15,
+      "inclinacao": -10
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "sobrevoo",
+   "nome": "Sobrevoo rápido da cidade",
+   "nome_en": "Fast flight over the city",
+   "tipo": "cidade",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera+jogador",
+    "altura_min": 320,
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       1700,
+       650
+      ],
+      "altura": 80,
+      "rumo": 90,
+      "inclinacao": -25
+     },
+     {
+      "t": 20,
+      "pos": [
+       300,
+       650
+      ],
+      "altura": 80,
+      "rumo": 90,
+      "inclinacao": -25
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "bairro",
+   "nome": "Bairro da lanchonete",
+   "nome_en": "Diner neighbourhood",
+   "tipo": "cidade",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -1293,
+       200
+      ],
+      "altura": 25,
+      "rumo": 0,
+      "inclinacao": -12
+     },
+     {
+      "t": 20,
+      "pos": [
+       -1293,
+       360
+      ],
+      "altura": 25,
+      "rumo": 0,
+      "inclinacao": -12
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "lanchonete",
+   "nome": "Lanchonete por dentro",
+   "nome_en": "Inside the diner",
+   "tipo": "interior",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -1293.0,
+     399.8,
+     1.9
+    ],
+    "rumo": 90,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false,
+    "local": "interior"
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -1293.0,
+      399.8,
+      2.6
+     ],
+     "rumo": 90,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "rodovia_movimento",
+   "nome": "Rodovia em movimento",
+   "nome_en": "Moving along the highway",
+   "tipo": "rodovia",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "ancora": {
+    "jogador": [
+     -1342.2,
+     -1344.0,
+     17.8
+    ],
+    "rumo": 338.6,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -1342.2,
+       -1344.0,
+       18.8
+      ],
+      "rumo": 338.6,
+      "inclinacao": -4.6
+     },
+     {
+      "t": 20,
+      "pos": [
+       -1320.3,
+       -1288.1,
+       22.8
+      ],
+      "rumo": 338.6,
+      "inclinacao": -4.6
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "rodovia_viva",
+   "nome": "Trânsito na rodovia à noite",
+   "nome_en": "Highway traffic at night",
+   "tipo": "transito",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 22,
+    "minuto": 0
+   },
+   "clima": "clear",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "ancora": {
+    "jogador": [
+     -1342.2,
+     -1344.0,
+     17.8
+    ],
+    "rumo": 338.6,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -1342.2,
+      -1344.0,
+      18.8
+     ],
+     "rumo": 338.6,
+     "inclinacao": -4.6
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "baia_tarde",
+   "nome": "Baía ao entardecer",
+   "nome_en": "Bay at dusk",
+   "tipo": "campo",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 17,
+    "minuto": 45
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -2352.7,
+     -5522.4,
+     7.0
+    ],
+    "rumo": 30,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -2359.7,
+      -5510.3,
+      9.0
+     ],
+     "rumo": 30,
+     "inclinacao": -2
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "pantano",
+   "nome": "Pântano e mata",
+   "nome_en": "Marsh and woods",
+   "tipo": "campo",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -3679.1,
+       -3600.7
+      ],
+      "altura": 12,
+      "rumo": 208.5,
+      "inclinacao": -10
+     },
+     {
+      "t": 20,
+      "pos": [
+       -3488.4,
+       -3952.2
+      ],
+      "altura": 12,
+      "rumo": 208.5,
+      "inclinacao": -10
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "parada_caminhoes",
+   "nome": "Parada de caminhões na estrada",
+   "nome_en": "Roadside truck stop",
+   "tipo": "campo",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -3275.1,
+       -3162.3
+      ],
+      "altura": 25,
+      "rumo": 0,
+      "inclinacao": -12
+     },
+     {
+      "t": 20,
+      "pos": [
+       -3275.1,
+       -3002.3
+      ],
+      "altura": 25,
+      "rumo": 0,
+      "inclinacao": -12
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "fazenda",
+   "nome": "Fazenda",
+   "nome_en": "Farm",
+   "tipo": "campo",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "chaves": [
+     {
+      "t": 0,
+      "pos": [
+       -4003.5,
+       5515.3
+      ],
+      "altura": 25,
+      "rumo": 0,
+      "inclinacao": -12
+     },
+     {
+      "t": 20,
+      "pos": [
+       -4003.5,
+       5675.3
+      ],
+      "altura": 25,
+      "rumo": 0,
+      "inclinacao": -12
+     }
+    ]
+   },
+   "nota": ""
+  },
+  {
+   "id": "cidade_pequena",
+   "nome": "Cidade pequena vista do alto",
+   "nome_en": "Small town from above",
+   "tipo": "cidade",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "camera": {
+    "fov": 60,
+    "foco": "camera",
+    "fixa": {
+     "pos": [
+      -6774.5,
+      3771.9,
+      85.3
+     ],
+     "rumo": 223.9,
+     "inclinacao": -12.2
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "motel_aereo",
+   "nome": "Motel visto do alto",
+   "nome_en": "Motel from above",
+   "tipo": "rua",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5303.9,
+     3563.9,
+     64.9
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5316.1,
+      3544.1,
+      77.0
+     ],
+     "rumo": 163.2,
+     "inclinacao": -4.7
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "varanda_120",
+   "nome": "Janela e vidro",
+   "nome_en": "Window and glass",
+   "tipo": "primeira_pessoa",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5362.5,
+     3485.6,
+     66.7
+    ],
+    "rumo": 120,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5362.5,
+      3485.6,
+      67.4
+     ],
+     "rumo": 120,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "varanda_viva",
+   "nome": "Varanda com gente",
+   "nome_en": "Walkway with people",
+   "tipo": "transito",
+   "mede": "cpu",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 1,
+    "veiculos_aleatorios": 1,
+    "estacionados": 1,
+    "pessoas": 1,
+    "pessoas_cenario": 1
+   },
+   "ancora": {
+    "jogador": [
+     -5362.5,
+     3485.6,
+     66.7
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5362.5,
+      3485.6,
+      67.4
+     ],
+     "rumo": 210,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "quarto_motel",
+   "nome": "Quarto do motel",
+   "nome_en": "Motel room",
+   "tipo": "interior",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5364.4,
+     3480.9,
+     66.7
+    ],
+    "rumo": 0,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false,
+    "local": "interior"
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5364.4,
+      3480.9,
+      67.4
+     ],
+     "rumo": 0,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "patio",
+   "nome": "Pátio do motel",
+   "nome_en": "Motel courtyard",
+   "tipo": "rua",
+   "mede": "geral",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5356.1,
+     3484.4,
+     66.6
+    ],
+    "rumo": 322,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5356.1,
+      3484.4,
+      67.3
+     ],
+     "rumo": 322,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "loja_posto",
+   "nome": "Loja do posto por dentro",
+   "nome_en": "Inside the gas station shop",
+   "tipo": "interior",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 25,
+   "assentar_max_s": 120,
+   "capturas": 0,
+   "relogio": {
+    "hora": 13,
+    "minuto": 0
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5281.3,
+     3579.3,
+     65.3
+    ],
+    "rumo": 0,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false,
+    "local": "interior"
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5281.3,
+      3579.3,
+      66.0
+     ],
+     "rumo": 0,
+     "inclinacao": 0
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "asfalto_17h",
+   "nome": "Asfalto ao entardecer",
+   "nome_en": "Asphalt at dusk",
+   "tipo": "rua",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 17,
+    "minuto": 45
+   },
+   "clima": "sunny",
+   "chuva": null,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5303.9,
+     3563.9,
+     64.9
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5303.9,
+      3563.9,
+      65.6
+     ],
+     "rumo": 210,
+     "inclinacao": -18
+    }
+   },
+   "nota": ""
+  },
+  {
+   "id": "asfalto_chuva",
+   "nome": "Asfalto na chuva",
+   "nome_en": "Asphalt in the rain",
+   "tipo": "rua",
+   "mede": "placa",
+   "duracao_s": 20,
+   "assentar_s": 40,
+   "assentar_max_s": 150,
+   "capturas": 0,
+   "relogio": {
+    "hora": 17,
+    "minuto": 45
+   },
+   "clima": "rain",
+   "chuva": 1.0,
+   "densidade": {
+    "veiculos": 0,
+    "veiculos_aleatorios": 0,
+    "estacionados": 0,
+    "pessoas": 0,
+    "pessoas_cenario": 0
+   },
+   "ancora": {
+    "jogador": [
+     -5303.9,
+     3563.9,
+     64.9
+    ],
+    "rumo": 210,
+    "tolerancia_m": 1.0,
+    "mostrar_jogador": false
+   },
+   "camera": {
+    "fov": 60,
+    "fixa": {
+     "pos": [
+      -5303.9,
+      3563.9,
+      65.6
+     ],
+     "rumo": 210,
+     "inclinacao": -18
+    }
+   },
+   "nota": "Ultima da rota: o chao molhado nao passa para outra cena."
+  }
+ ]
+}

@@ -120,7 +120,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.7.0**, com o motor <!--motor-0.7.0-->**motor a definir**<!--/motor-->:
+**Versão 0.7.0**, com o motor <!--motor-0.7.0-->FAVELA nativo (commit [`2362a1c`](motor-nativo/LEIA-ME-FAVELA.md)) e, de reserva, o **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Motor nativo de PC:** o jogo roda direto em DirectX 12, com os shaders preparados antes de jogar.
 - **Mais rápido na cidade cheia:** 28,7 ms por quadro, contra 39,4 ms da 0.6.33, e o 1% pior caiu pela metade. Foi com uma montagem anterior do motor nativo, num só PC; a final não foi comparada de novo.

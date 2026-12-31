@@ -927,6 +927,23 @@ impl Timed {
     }
 }
 
+/// FAVELA (30/12): as cargas do disco com o jogo já aberto (ler o arquivo e criar a pipeline com ele),
+/// para a linha das atrasadas ([`super::make::say_late`]). As da abertura não entram.
+static LOADS_IN_PLAY: Timed = Timed::new();
+
+/// Soma uma carga em `to` se ela veio de um arquivo (e não da fila de gravação) e o jogo já abriu.
+fn note_load(to: &Timed, blob: &CachedBlob, in_play: bool, took: Duration) {
+    if in_play && matches!(blob, CachedBlob::Disk(_)) {
+        to.add(took);
+    }
+}
+
+/// [`LOADS_IN_PLAY`]: quantas, a soma e a mais longa, em milissegundos.
+pub(crate) fn loads_in_play() -> (u64, f64, f64) {
+    let ms = |i: usize| LOADS_IN_PLAY.0[i].load(Relaxed) as f64 / 1e3;
+    (LOADS_IN_PLAY.n(), ms(1), ms(2))
+}
+
 /// The kinds of pipeline [`pipeline`] is given.
 const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 
@@ -1024,6 +1041,7 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
+                    note_load(&LOADS_IN_PLAY, &blob, super::make::in_play(), began.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
