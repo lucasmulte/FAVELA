@@ -8,22 +8,24 @@ Repository: https://github.com/lucasmulte/FAVELA
 Download: https://github.com/lucasmulte/FAVELA/releases/latest
 License: GPL-3.0-or-later (engine); launcher distributed in binary form with its terms in the install folder
 Languages: Portuguese (pt-BR) and English
-Current version: 0.6.33
+Current version: 0.7.0
 
 ## What it is
 
-FAVELA has two parts:
+FAVELA has three parts:
 
-1. The FAVELA engine (`favela-motor.exe`), written in Rust. While the game runs, it translates what the game asks of the console into Windows and DirectX 12: a PE loader for the game executable, HLE of console system and GDK runtime APIs, console memory management, shader translation to DXIL, command lists, descriptors, texture tiling/swizzle, BCPack texture decoding, DirectStorage-style asset streaming, XMA2 audio decoding, hooks around the game's own Bink video player, and ray tracing acceleration structures mapped to DirectX Raytracing (DXR) so the driver can use the GPU's RT hardware. It is built from community free-software projects of the "larp" family (credits in CREDITOS.md). The engine source matching each installer is in the `motor/` folder of the repository.
-2. The FAVELA launcher (`FAVELA.exe`), C#/WPF. It finds the game, checks the PC, prepares shaders, handles saves (with photos, restore points and undo), photo-mode pictures, file mods and achievements, starts the game with the right options and updates itself with one click.
+1. The native PC engine (`favela-nativo.exe`), written in Rust, the main one since 0.7.0. The game runs straight on DirectX 12, with the shaders prepared before you play. From the user's own copy of the game it builds a Windows program on the user's PC, converts the shaders to DXIL ahead of time, ray tracing included, and has the driver build the pipelines before the first session. Its source is in the `motor-nativo/` folder of the repository.
+2. The reserve engine (`favela-motor.exe`), the previous one, also in Rust. The launcher uses it only when the native one cannot open on the PC, and says why. While the game runs, it translates what the game asks of the console into Windows and DirectX 12: a PE loader for the game executable, HLE of console system and GDK runtime APIs, console memory management, shader translation to DXIL, command lists, descriptors, texture tiling/swizzle, BCPack texture decoding, DirectStorage-style asset streaming, XMA2 audio decoding, hooks around the game's own Bink video player, and ray tracing acceleration structures mapped to DirectX Raytracing (DXR) so the driver can use the GPU's RT hardware. It is built from community free-software projects of the "larp" family (credits in CREDITOS.md). Its source matching each installer is in the `motor/` folder of the repository.
+3. The FAVELA launcher (`FAVELA.exe`), C#/WPF. It finds the game, checks the PC, prepares shaders, handles saves (with photos, restore points and undo), photo-mode pictures, file mods and achievements, starts the game with the right options and updates itself with one click.
 
 ## Requirements
 
-- Windows 11, 64-bit
+- Windows 11, 64-bit, version 24H2 or newer
+- Resizable BAR turned on in the BIOS, a card with mesh shaders and a processor with AVX2. If one is missing, the game opens with the reserve engine
 - DirectX 12 graphics card. NVIDIA RTX recommended (DLSS, DLAA, frame generation 2x to 6x on supported cards, Reflex). AMD Radeon included, not tested by the project (FSR 4 on RX 9000, FSR 3.1 on others, FSR frame generation, Anti-Lag 2)
-- A recent, strong CPU; the game is heavier on the CPU than on the GPU
+- A recent, strong CPU
 - Tested only with 64 GB of RAM; the minimum has not been measured
-- About 10 GB of disk for prepared graphics data
+- 11 GB of free disk for the first preparation of the graphics data
 - .NET 10 Desktop Runtime
 - The user's own copy of the game, obtained legally
 - A BCPack table: not in the installer; since 0.6.18 the launcher downloads it from the project's releases page and checks its size and SHA-256, or the user picks a file. Without it some ground and map textures render black
@@ -38,13 +40,15 @@ FAVELA has two parts:
 5. For DLSS, download NVIDIA's official libraries in the launcher's DLSS tab (signature-checked). AMD FSR ships with the installer.
 6. Choose a graphics preset (Low, Medium, High, Ultra or Maximum) or a console profile (Xbox 360, Xbox One, Xbox Series S, Xbox Series X Medium, Xbox Series X High, PS5 Pro or PC) or "Set up for my PC", then press PLAY.
 
-The first start prepares shaders once; on the project's reference PC this takes about 10 minutes. Later starts take seconds.
+Before the first session the launcher prepares the shaders and the card's pipelines, once. This takes from half an hour to a few hours, depending on the PC (about 29 minutes on the project's reference PC). It can be paused and resumed. Another card, driver or version of FAVELA may ask for it again.
 
 ## Status and what was tested
 
 - Working on the project's reference PC (NVIDIA RTX): launcher, installer and one-click update; saves, photos, achievements, mods; ray tracing; DLSS, frame generation, Reflex, HDR; DualSense, Xbox controller, keyboard and mouse.
-- In progress: speed. <!--fps-curta-->About 29 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on a laptop with an RTX 5090, in version 0.6.26.<!--/fps-curta--> Other PCs will differ.
-- Not yet tested on real hardware: recent AMD-specific ports and Intel XeSS (no AMD or Intel test card available). Reports from Radeon and Arc users are welcome.
+- In progress: speed. <!--fps-curta-->About 35 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on 30 December 2026 on a laptop with an RTX 5090, with a build of the 0.7.0 native engine.<!--/fps-curta--> Other PCs will differ.
+- New in 0.7.0: the native engine; an F10 menu with a search, comparison photos and fps at the top; "My controller" with a large drawing; a small window with 148 mods over the game.
+- Not yet tested on real hardware: AMD and Intel cards and AMD processors (none available). Reports from Radeon and Arc users are welcome.
+- Online and co-op: only in your own room or by invitation; public servers are not promised. Not tested between two PCs.
 
 ## FAQ
 
@@ -58,13 +62,13 @@ Q: Is it free?
 A: Yes. Free download; the engine is free software under GPL-3.0-or-later.
 
 Q: Does it work on AMD?
-A: It should, on AMD Radeon cards with DirectX 12, with FSR and Anti-Lag 2, but the project has no AMD card to test. DLSS, NVIDIA frame generation and Reflex are NVIDIA only.
+A: Not tested: the project has no AMD card. Support for AMD Radeon is included, with FSR and Anti-Lag 2. The native engine needs Resizable BAR turned on. DLSS, NVIDIA frame generation and Reflex are NVIDIA only.
 
 Q: Some textures are black.
 A: The BCPack table is missing.
 
-Q: The first start shows a black screen.
-A: Normal; shaders are being prepared once.
+Q: Why does the first time take so long?
+A: The shaders are being prepared for your card, once. It takes from half an hour to a few hours and can be paused.
 
 Q: The game crashed with "card removed" (0x887A0005).
 A: Use Settings > Prepare the PC in the launcher and close overlay programs. See the FAQ.
@@ -85,4 +89,5 @@ A: Use "Report a problem" in the launcher, which shows exactly what is sent, or 
 - Perguntas comuns: https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md
 - Changelog: https://github.com/lucasmulte/FAVELA/blob/main/CHANGELOG.md
 - Credits: https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md
-- Engine source: https://github.com/lucasmulte/FAVELA/tree/main/motor
+- Native engine source: https://github.com/lucasmulte/FAVELA/tree/main/motor-nativo
+- Reserve engine source: https://github.com/lucasmulte/FAVELA/tree/main/motor

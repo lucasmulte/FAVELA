@@ -44,10 +44,10 @@
       "applicationCategory": "GameApplication",
       "applicationSubCategory": "Camada de compatibilidade / emulador",
       "operatingSystem": "Windows 11 (64 bits)",
-      "softwareVersion": "0.6.33",
-      "softwareRequirements": "Placa de vídeo DirectX 12 (NVIDIA RTX recomendada; suporte a AMD Radeon em testes), .NET 10 Desktop Runtime, a sua própria cópia do jogo e a sua tabela BCPack",
+      "softwareVersion": "0.7.0",
+      "softwareRequirements": "Placa de vídeo DirectX 12 com Resizable BAR (NVIDIA RTX recomendada; AMD Radeon e Intel Arc incluídas, sem teste nosso), .NET 10 Desktop Runtime, a sua própria cópia do jogo e a sua tabela BCPack",
       "memoryRequirements": "Testado só com 64 GB de RAM; mínimo não medido",
-      "storageRequirements": "Cerca de 10 GB para o cache gráfico, além do jogo",
+      "storageRequirements": "11 GB livres para a primeira preparação gráfica, além do jogo",
       "downloadUrl": "https://github.com/lucasmulte/FAVELA/releases/latest",
       "releaseNotes": "https://github.com/lucasmulte/FAVELA/blob/main/CHANGELOG.md",
       "isAccessibleForFree": true,
@@ -75,9 +75,9 @@
         { "@type": "Question", "name": "Posso usar outros jogos de Xbox?",
           "acceptedAnswer": { "@type": "Answer", "text": "Não. O motor foi desenvolvido para um único título." } },
         { "@type": "Question", "name": "Por que a primeira abertura demora?",
-          "acceptedAnswer": { "@type": "Answer", "text": "A preparação inicial dos shaders levou cerca de dez minutos no PC de referência. O tempo varia conforme o hardware." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Antes da primeira partida, o FAVELA prepara os shaders para a sua placa. Isso leva de meia hora a algumas horas, conforme o PC, e pede uns 11 GB livres. Dá para pausar e continuar. Depois é rápido." } },
         { "@type": "Question", "name": "Funciona em placa AMD?",
-          "acceptedAnswer": { "@type": "Answer", "text": "O FSR 4 (RX 9000), o FSR 3.1 e o Anti-Lag 2 já vêm para placas AMD Radeon com DirectX 12, mas o suporte a AMD ainda está em testes porque o PC de referência usa NVIDIA RTX. DLSS, a geração de quadros da NVIDIA e o Reflex são só NVIDIA." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "O FSR 4 (RX 9000), o FSR 3.1 e o Anti-Lag 2 já vêm para placas AMD Radeon com DirectX 12, mas não testamos em AMD: o PC de referência usa NVIDIA RTX. O motor nativo pede o Resizable BAR ligado na BIOS. DLSS, a geração de quadros da NVIDIA e o Reflex são só NVIDIA." } },
         { "@type": "Question", "name": "Por que algumas texturas ficam pretas?",
           "acceptedAnswer": { "@type": "Answer", "text": "Falta a tabela BCPack. O instalador não a inclui; o lançador a baixa da página de versões do projeto e a confere. Sem internet, escolha o seu próprio arquivo no lançador." } },
         { "@type": "Question", "name": "Como relato um problema?",
@@ -97,13 +97,14 @@
 <small>Grátis · Projeto não oficial · Jogo não incluído</small></div></div>
 <div class="wrap">
 <section class="split"><div><div class="tag">01 / FAVELA</div><h2>Como funciona</h2></div>
-<div><p>O FAVELA é um projeto da comunidade para um único título de Xbox Series X da família de projetos larp. O motor traduz os comandos do console para Windows e DirectX 12 enquanto você joga.</p>
-<p>No lançador, escolha a pasta do seu jogo e um perfil gráfico, e clique em Jogar. Na primeira abertura ele prepara os shaders.</p></div></section>
-<section id="requirements" class="split"><div><div class="tag">02 / PC</div><h2>Requisitos</h2><p>A disponibilidade de ray tracing, DLSS e FSR depende da placa e do driver.</p><p><!--fps-curta-->Cerca de 29 fps do jogo em 4K com ray tracing, DLSS Equilibrado, numa cena pesada, sem geração de quadros. Medido num notebook com RTX 5090, na versão 0.6.26.<!--/fps-curta--></p></div>
-<dl><div><dt>Sistema</dt><dd>Windows 11 x64 · .NET 10 Desktop Runtime</dd></div>
-<div><dt>GPU</dt><dd>DirectX 12. NVIDIA RTX recomendada. AMD Radeon e Intel Arc estão incluídas, mas não foram testadas por nós.</dd></div>
+<div><p>O FAVELA é um projeto da comunidade para um único título de Xbox Series X da família de projetos larp. Motor nativo de PC: o jogo roda direto em DirectX 12, com os shaders preparados antes de jogar.</p>
+<p>No lançador, escolha a pasta do seu jogo e um perfil gráfico, e clique em Jogar. A primeira preparação leva de meia hora a algumas horas; depois é rápido. O motor anterior vai junto só como reserva.</p>
+<p>Novo na 0.7.0: menu F10 com busca, fotos de comparação e quadros por segundo no topo; o seu controle em desenho grande; e uma janelinha com 148 mods por cima do jogo. <a href="https://github.com/lucasmulte/FAVELA/releases/latest">Ver as novidades ↗</a></p></div></section>
+<section id="requirements" class="split"><div><div class="tag">02 / PC</div><h2>Requisitos</h2><p>A disponibilidade de ray tracing, DLSS e FSR depende da placa e do driver.</p><p><!--fps-curta-->Cerca de 35 fps do jogo em 4K com ray tracing, DLSS Equilibrado, numa cena pesada, sem geração de quadros. Medido em 30/12/2026 num notebook com RTX 5090, com uma montagem do motor nativo da 0.7.0.<!--/fps-curta--></p></div>
+<dl><div><dt>Sistema</dt><dd>Windows 11 x64 (24H2 ou mais novo) · .NET 10 Desktop Runtime</dd></div>
+<div><dt>GPU</dt><dd>DirectX 12, com Resizable BAR ligado na BIOS (sem ele, o jogo abre com o motor de reserva). NVIDIA RTX recomendada. AMD Radeon e Intel Arc estão incluídas, mas não foram testadas por nós.</dd></div>
 <div><dt>RAM</dt><dd>Testado só com 64 GB. O mínimo ainda não foi medido.</dd></div>
-<div><dt>Espaço</dt><dd>Cerca de 10 GB para o cache gráfico, além do jogo.</dd></div>
+<div><dt>Espaço</dt><dd>11 GB livres para a primeira preparação gráfica, além do jogo.</dd></div>
 <div><dt>Arquivos</dt><dd>Sua cópia do jogo, obtida legalmente. A tabela BCPack também não vem no instalador: o lançador a baixa e confere.</dd></div>
 <div><dt>Controles</dt><dd>DualSense, controle Xbox ou teclado e mouse.</dd></div></dl></section>
 <section id="launcher"><div class="tag">03 / Lançador</div><h2>Por dentro do lançador</h2>
@@ -117,22 +118,23 @@
 <tr><th scope="row">NVIDIA RTX 20 e 30</th><td class="nao">Incluído, não testado por nós</td><td>DLSS e Reflex. A geração de quadros da NVIDIA não existe nessas placas.</td></tr>
 <tr><th scope="row">AMD Radeon</th><td class="nao">Incluído, não testado por nós</td><td>FSR 4 nas RX 9000, FSR 3.1 nas outras, e Anti-Lag 2.</td></tr>
 <tr><th scope="row">Intel Arc</th><td class="nao">Incluído, não testado por nós</td><td>XeSS.</td></tr>
-<tr><th scope="row">Processador Intel</th><td class="sim">Testado</td><td>O jogo pesa mais no processador do que na placa.</td></tr>
+<tr><th scope="row">Processador Intel</th><td class="sim">Testado</td><td>Precisa de AVX2. O jogo pede muito do processador e da placa.</td></tr>
 <tr><th scope="row">Processador AMD</th><td class="nao">Incluído, não testado por nós</td><td>O motor é o mesmo; não temos medida nele.</td></tr>
 <tr><th scope="row">Tela</th><td class="sim">Testado</td><td>Nossos testes são em 4K.</td></tr>
-<tr><th scope="row">DualSense no cabo ou por Bluetooth</th><td class="sim">Testado</td><td>Vibração, gatilhos, luz e alto-falante.</td></tr>
-<tr><th scope="row">Controle de Xbox, teclado e mouse</th><td class="sim">Testado</td><td>Dá para trocar teclas e botões na aba Controle.</td></tr>
+<tr><th scope="row">DualSense no cabo ou por Bluetooth</th><td class="nao">Falta testar no motor novo</td><td>No motor anterior: vibração, gatilhos, luz e alto-falante.</td></tr>
+<tr><th scope="row">Controle de Xbox, teclado e mouse</th><td class="nao">Falta testar no motor novo</td><td>Dá para trocar teclas e botões na aba Controle.</td></tr>
+<tr><th scope="row">Online e co-op</th><td class="nao">Sem teste entre dois PCs</td><td>Só pela sua própria sala ou por convite.</td></tr>
 <tr><th scope="row">Saves de outros programas</th><td class="sim">Testado</td><td>Trazer do VODKA 0.8.1, do Darner e do VIctory. Nos outros, só com saves de teste.</td></tr>
 </tbody></table></div></section>
 <section id="faq" class="split"><div><div class="tag">05 / Ajuda</div><h2>Perguntas comuns</h2><a href="https://github.com/lucasmulte/FAVELA/blob/main/docs/PERGUNTAS-COMUNS.md">Ver todas as perguntas ↗</a></div>
 <div><details><summary>O jogo vem junto?</summary><p>Não. O FAVELA não fornece arquivos do jogo.</p></details>
 <details><summary>Posso usar outros jogos de Xbox?</summary><p>Não. O motor foi desenvolvido para um único título.</p></details>
-<details><summary>Por que a primeira abertura demora?</summary><p>A preparação inicial dos shaders levou cerca de dez minutos no PC de referência. O tempo varia conforme o hardware.</p></details>
-<details><summary>Funciona em placa AMD?</summary><p>O FSR 4 (RX 9000), o FSR 3.1 e o Anti-Lag 2 já vêm para placas AMD Radeon com DirectX 12, mas o suporte a AMD ainda está em testes porque o PC de referência usa NVIDIA RTX. DLSS, a geração de quadros da NVIDIA e o Reflex são só NVIDIA.</p></details>
+<details><summary>Por que a primeira abertura demora?</summary><p>Antes da primeira partida, o FAVELA prepara os shaders para a sua placa. Isso leva de meia hora a algumas horas, conforme o PC, e pede uns 11 GB livres. Dá para pausar e continuar. Depois é rápido.</p></details>
+<details><summary>Funciona em placa AMD?</summary><p>O FSR 4 (RX 9000), o FSR 3.1 e o Anti-Lag 2 já vêm para placas AMD Radeon com DirectX 12, mas não testamos em AMD: o PC de referência usa NVIDIA RTX. O motor nativo pede o Resizable BAR ligado na BIOS. DLSS, a geração de quadros da NVIDIA e o Reflex são só NVIDIA.</p></details>
 <details><summary>Por que algumas texturas ficam pretas?</summary><p>Falta a tabela BCPack. O instalador não a inclui; o lançador a baixa da página de versões do projeto e a confere. Sem internet, escolha o seu próprio arquivo no lançador.</p></details>
 <details><summary>Como relato um problema?</summary><p>Use “Reportar problema” no lançador e revise os dados antes de enviar. Outra opção é o <a href="https://github.com/lucasmulte/FAVELA/issues">GitHub Issues</a>.</p></details></div></section>
 <section id="support" class="split"><div><div class="tag">Apoio opcional</div><h2>Apoie o projeto</h2></div>
 <div><p>O FAVELA é grátis para todos e continua assim. Se quiser ajudar, é opcional e vale qualquer valor. O apoio ajuda a pagar as ferramentas de IA que usamos para corrigir erros, melhorar o desempenho e lançar atualizações. Quem apoia usa o mesmo FAVELA que todo mundo.</p>
 <div class="actions"><a class="cta warm" href="https://livepix.gg/playmulte">Pix, pelo LivePix ↗</a><a class="cta plain" href="https://ko-fi.com/favelaa">Ko-fi, de qualquer país ↗</a></div></div></section>
-<section class="split"><div><div class="tag">06 / Comunidade</div><h2>Créditos e aviso legal</h2></div><div><p>O motor em Rust deriva dos projetos livres da família larp. O lançador é gratuito e distribuído em binário.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Créditos ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Motor GPL-3.0-or-later ↗</a></p><p>Projeto não oficial, sem vínculo com fabricantes de console, estúdios ou publicadoras. As marcas pertencem aos respectivos titulares.</p></div></section>
+<section class="split"><div><div class="tag">06 / Comunidade</div><h2>Créditos e aviso legal</h2></div><div><p>Os motores em Rust derivam de projetos livres da comunidade. O lançador é gratuito e distribuído em binário.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Créditos ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor-nativo">Motor nativo GPL-3.0-or-later ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Motor de reserva ↗</a></p><p>Projeto não oficial, sem vínculo com fabricantes de console, estúdios ou publicadoras. As marcas pertencem aos respectivos titulares.</p></div></section>
 </div></main><footer><div class="wrap"><p>FAVELA · Esta página não usa cookies nem rastreadores.</p><div class="links"><a href="https://discord.gg/cEvWbuRT9K">Dúvidas? Entre no Discord ↗</a><a href="#top">Voltar ao topo ↑</a></div></div></footer></body></html>

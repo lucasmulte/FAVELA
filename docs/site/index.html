@@ -44,10 +44,10 @@
       "applicationCategory": "GameApplication",
       "applicationSubCategory": "Compatibility layer / emulator",
       "operatingSystem": "Windows 11 (64-bit)",
-      "softwareVersion": "0.6.33",
-      "softwareRequirements": "DirectX 12 graphics card (NVIDIA RTX recommended; AMD Radeon support being tested), .NET 10 Desktop Runtime, the user's own copy of the game and BCPack table",
+      "softwareVersion": "0.7.0",
+      "softwareRequirements": "DirectX 12 graphics card with Resizable BAR (NVIDIA RTX recommended; AMD Radeon and Intel Arc included, not tested by us), .NET 10 Desktop Runtime, the user's own copy of the game and BCPack table",
       "memoryRequirements": "Tested only with 64 GB of RAM; minimum not measured",
-      "storageRequirements": "About 10 GB for the graphics cache in addition to the game",
+      "storageRequirements": "11 GB free for the first graphics preparation, in addition to the game",
       "downloadUrl": "https://github.com/lucasmulte/FAVELA/releases/latest",
       "releaseNotes": "https://github.com/lucasmulte/FAVELA/blob/main/CHANGELOG.md",
       "isAccessibleForFree": true,
@@ -75,9 +75,9 @@
         { "@type": "Question", "name": "Can I use other Xbox games?",
           "acceptedAnswer": { "@type": "Answer", "text": "No. The engine is designed for one specific title." } },
         { "@type": "Question", "name": "Why does the first launch take longer?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Initial shader preparation took around ten minutes on the reference PC. Timing varies by hardware." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "Before the first session, FAVELA prepares the shaders for your card. This takes from half an hour to a few hours, depending on the PC, and needs about 11 GB free. You can pause and go on. After that it is quick." } },
         { "@type": "Question", "name": "Does it work on AMD graphics cards?",
-          "acceptedAnswer": { "@type": "Answer", "text": "FSR 4 (RX 9000), FSR 3.1 and Anti-Lag 2 are built in for AMD Radeon cards with DirectX 12, but AMD support is still being tested because the reference PC uses NVIDIA RTX. DLSS, NVIDIA frame generation and Reflex are NVIDIA only." } },
+          "acceptedAnswer": { "@type": "Answer", "text": "FSR 4 (RX 9000), FSR 3.1 and Anti-Lag 2 are built in for AMD Radeon cards with DirectX 12, but we have not tested on AMD: the reference PC uses NVIDIA RTX. The native engine needs Resizable BAR turned on in the BIOS. DLSS, NVIDIA frame generation and Reflex are NVIDIA only." } },
         { "@type": "Question", "name": "Why do some textures render black?",
           "acceptedAnswer": { "@type": "Answer", "text": "The BCPack table is missing. The installer does not include it; the launcher downloads it from the project's releases page and checks it. Without internet, choose your own file in the launcher." } },
         { "@type": "Question", "name": "How do I report a problem?",
@@ -97,13 +97,14 @@
 <small>Free · Unofficial project · Game not included</small></div></div>
 <div class="wrap">
 <section class="split"><div><div class="tag">01 / FAVELA</div><h2>How it works</h2></div>
-<div><p>FAVELA is a community project for the single Xbox Series X title supported by the larp family of projects. Its engine translates console commands for Windows and DirectX 12 as you play.</p>
-<p>Pick your game folder in the launcher, choose a graphics preset and click Play. On first launch it prepares the shaders.</p></div></section>
-<section id="requirements" class="split"><div><div class="tag">02 / PC</div><h2>Requirements</h2><p>Ray tracing, DLSS and FSR availability depends on your graphics card and driver.</p><p><!--fps-curta-->About 29 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on a laptop with an RTX 5090, in version 0.6.26.<!--/fps-curta--></p></div>
-<dl><div><dt>System</dt><dd>Windows 11 x64 · .NET 10 Desktop Runtime</dd></div>
-<div><dt>GPU</dt><dd>DirectX 12. NVIDIA RTX recommended. AMD Radeon and Intel Arc are included, but we have not tested them.</dd></div>
+<div><p>FAVELA is a community project for the single Xbox Series X title supported by the larp family of projects. A native PC engine: the game runs straight on DirectX 12, with the shaders prepared before you play.</p>
+<p>Pick your game folder in the launcher, choose a graphics preset and click Play. The first preparation takes from half an hour to a few hours; after that it is quick. The previous engine comes along only in reserve.</p>
+<p>New in 0.7.0: an F10 menu with a search, comparison photos and the frames per second at the top; your controller in a large drawing; and a small window with 148 mods over the game. <a href="https://github.com/lucasmulte/FAVELA/releases/latest">See what is new ↗</a></p></div></section>
+<section id="requirements" class="split"><div><div class="tag">02 / PC</div><h2>Requirements</h2><p>Ray tracing, DLSS and FSR availability depends on your graphics card and driver.</p><p><!--fps-curta-->About 35 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on 30 December 2026 on a laptop with an RTX 5090, with a build of the 0.7.0 native engine.<!--/fps-curta--></p></div>
+<dl><div><dt>System</dt><dd>Windows 11 x64 (24H2 or newer) · .NET 10 Desktop Runtime</dd></div>
+<div><dt>GPU</dt><dd>DirectX 12, with Resizable BAR turned on in the BIOS (without it, the game opens with the reserve engine). NVIDIA RTX recommended. AMD Radeon and Intel Arc are included, but we have not tested them.</dd></div>
 <div><dt>RAM</dt><dd>Tested only with 64 GB. The minimum has not been measured.</dd></div>
-<div><dt>Storage</dt><dd>About 10 GB for the graphics cache in addition to the game.</dd></div>
+<div><dt>Storage</dt><dd>11 GB free for the first graphics preparation, in addition to the game.</dd></div>
 <div><dt>Files</dt><dd>Your own legally obtained game copy. The BCPack table is not in the installer either: the launcher downloads it and checks it.</dd></div>
 <div><dt>Input</dt><dd>DualSense, Xbox controller or keyboard and mouse.</dd></div></dl></section>
 <section id="launcher"><div class="tag">03 / Launcher</div><h2>Inside the launcher</h2>
@@ -117,22 +118,23 @@
 <tr><th scope="row">NVIDIA RTX 20 and 30</th><td class="nao">Included, not tested by us</td><td>DLSS and Reflex. NVIDIA frame generation does not exist on these cards.</td></tr>
 <tr><th scope="row">AMD Radeon</th><td class="nao">Included, not tested by us</td><td>FSR 4 on RX 9000, FSR 3.1 on the others, and Anti-Lag 2.</td></tr>
 <tr><th scope="row">Intel Arc</th><td class="nao">Included, not tested by us</td><td>XeSS.</td></tr>
-<tr><th scope="row">Intel processor</th><td class="sim">Tested</td><td>The game is heavier on the processor than on the card.</td></tr>
+<tr><th scope="row">Intel processor</th><td class="sim">Tested</td><td>AVX2 is needed. The game asks a lot of the processor and of the card.</td></tr>
 <tr><th scope="row">AMD processor</th><td class="nao">Included, not tested by us</td><td>The engine is the same; we have no measurement on it.</td></tr>
 <tr><th scope="row">Screen</th><td class="sim">Tested</td><td>Our tests are at 4K.</td></tr>
-<tr><th scope="row">DualSense, by cable or Bluetooth</th><td class="sim">Tested</td><td>Vibration, triggers, light and speaker.</td></tr>
-<tr><th scope="row">Xbox controller, keyboard and mouse</th><td class="sim">Tested</td><td>Keys and buttons can be changed in the Controls tab.</td></tr>
+<tr><th scope="row">DualSense, by cable or Bluetooth</th><td class="nao">Not tested in the new engine yet</td><td>In the previous engine: vibration, triggers, light and speaker.</td></tr>
+<tr><th scope="row">Xbox controller, keyboard and mouse</th><td class="nao">Not tested in the new engine yet</td><td>Keys and buttons can be changed in the Controls tab.</td></tr>
+<tr><th scope="row">Online and co-op</th><td class="nao">Not tested between two PCs</td><td>Only in your own room or by invitation.</td></tr>
 <tr><th scope="row">Saves from other programs</th><td class="sim">Tested</td><td>Bring them from VODKA 0.8.1, Darner and VIctory. For the others, only with test saves.</td></tr>
 </tbody></table></div></section>
 <section id="faq" class="split"><div><div class="tag">05 / Help</div><h2>FAQ</h2><a href="https://github.com/lucasmulte/FAVELA/blob/main/docs/FAQ.md">Read the full FAQ ↗</a></div>
 <div><details><summary>Is the game included?</summary><p>No. FAVELA does not supply game files.</p></details>
 <details><summary>Can I use other Xbox games?</summary><p>No. The engine is designed for one specific title.</p></details>
-<details><summary>Why does the first launch take longer?</summary><p>Initial shader preparation took around ten minutes on the reference PC. Timing varies by hardware.</p></details>
-<details><summary>Does it work on AMD graphics cards?</summary><p>FSR 4 (RX 9000), FSR 3.1 and Anti-Lag 2 are built in for AMD Radeon cards with DirectX 12, but AMD support is still being tested because the reference PC uses NVIDIA RTX. DLSS, NVIDIA frame generation and Reflex are NVIDIA only.</p></details>
+<details><summary>Why does the first launch take longer?</summary><p>Before the first session, FAVELA prepares the shaders for your card. This takes from half an hour to a few hours, depending on the PC, and needs about 11 GB free. You can pause and go on. After that it is quick.</p></details>
+<details><summary>Does it work on AMD graphics cards?</summary><p>FSR 4 (RX 9000), FSR 3.1 and Anti-Lag 2 are built in for AMD Radeon cards with DirectX 12, but we have not tested on AMD: the reference PC uses NVIDIA RTX. The native engine needs Resizable BAR turned on in the BIOS. DLSS, NVIDIA frame generation and Reflex are NVIDIA only.</p></details>
 <details><summary>Why do some textures render black?</summary><p>The BCPack table is missing. The installer does not include it; the launcher downloads it from the project's releases page and checks it. Without internet, choose your own file in the launcher.</p></details>
 <details><summary>How do I report a problem?</summary><p>Use “Report a problem” in the launcher and review the data before submitting. You can also use <a href="https://github.com/lucasmulte/FAVELA/issues">GitHub Issues</a>.</p></details></div></section>
 <section id="support" class="split"><div><div class="tag">Optional support</div><h2>Support the project</h2></div>
 <div><p>FAVELA is free for everyone and stays that way. If you want to help, it is optional and any amount is welcome. Support helps pay for the AI tools we use to fix bugs, improve performance and release updates. Supporters use the same FAVELA as everyone else.</p>
 <div class="actions"><a class="cta warm" href="https://ko-fi.com/favelaa">Ko-fi, from any country ↗</a><a class="cta plain" href="https://livepix.gg/playmulte">Pix (Brazil), on LivePix ↗</a></div></div></section>
-<section class="split"><div><div class="tag">06 / Community</div><h2>Credits and legal notice</h2></div><div><p>The Rust engine builds on open-source projects in the larp family. The launcher is free and distributed as a binary.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Credits ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Engine GPL-3.0-or-later ↗</a></p><p>Unofficial project with no affiliation to any console maker, studio or publisher. Trademarks belong to their respective owners.</p></div></section>
+<section class="split"><div><div class="tag">06 / Community</div><h2>Credits and legal notice</h2></div><div><p>The Rust engines build on open-source community projects. The launcher is free and distributed as a binary.</p><p><a href="https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md">Credits ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor-nativo">Native engine GPL-3.0-or-later ↗</a> · <a href="https://github.com/lucasmulte/FAVELA/tree/main/motor">Reserve engine ↗</a></p><p>Unofficial project with no affiliation to any console maker, studio or publisher. Trademarks belong to their respective owners.</p></div></section>
 </div></main><footer><div class="wrap"><p>FAVELA · This page uses no cookies or trackers.</p><div class="links"><a href="https://discord.gg/cEvWbuRT9K">Questions? Join the Discord ↗</a><a href="#top">Back to top ↑</a></div></div></footer></body></html>

@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="Versão 0.6.33" src="https://img.shields.io/badge/vers%C3%A3o-0.6.33-107c10">
+  <img alt="Versão 0.7.0" src="https://img.shields.io/badge/vers%C3%A3o-0.7.0-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Motor com licença GPL-3.0" src="https://img.shields.io/badge/motor-GPL--3.0-2f6fb5">
 </p>
@@ -32,9 +32,10 @@
 ## O que é
 
 - **O lançador** acha o seu jogo, confere o PC, cuida de saves, fotos, mods e conquistas, e se atualiza com um clique.
-- **O motor** traduz, enquanto o jogo roda, o que ele pede ao console para o Windows e o DirectX 12. É software livre, e o código está em [`motor/`](motor/).
+- **O motor nativo de PC:** o jogo roda direto em DirectX 12, com os shaders preparados antes de jogar. É software livre, e o código está em [`motor-nativo/`](motor-nativo/).
+- **O motor anterior** vai junto só como reserva: o lançador o usa sozinho se o novo não abrir no seu PC. O código dele está em [`motor/`](motor/).
 
-<p align="center"><img src="docs/img/como-funciona-pt.webp" alt="O seu jogo passa pelo FAVELA, que traduz os pedidos para a sua placa de vídeo, e a imagem chega à sua tela" width="570"></p>
+<p align="center"><img src="docs/img/como-funciona-pt.webp" alt="O seu jogo passa pelo FAVELA, que o prepara para o Windows e para a sua placa de vídeo, e a imagem chega à sua tela" width="570"></p>
 
 Quer o detalhe técnico? Veja [Como funciona](docs/COMO-FUNCIONA.md).
 
@@ -44,12 +45,13 @@ Quer o detalhe técnico? Veja [Como funciona](docs/COMO-FUNCIONA.md).
 
 | Peça | O que é preciso / Testamos? |
 |---|---|
-| **Windows** | Windows 11 de 64 bits<br><b>Testamos?</b> Sim |
+| **Windows** | Windows 11 de 64 bits, versão 24H2 ou mais nova<br><b>Testamos?</b> Sim |
 | **NVIDIA RTX** | A recomendada. DLSS e Reflex em todas; geração de quadros nas RTX 40 (2x) e RTX 50 (até 6x)<br><b>Testamos?</b> Só a RTX 5090 de notebook |
 | **AMD Radeon** | FSR 4 nas RX 9000, FSR 3.1 nas outras<br><b>Testamos?</b> Não |
 | **Intel Arc** | XeSS<br><b>Testamos?</b> Não |
-| **Processador** | Recente e forte: o jogo pesa mais nele do que na placa<br><b>Testamos?</b> Só Intel |
-| **Memória e disco** | Cerca de 10 GB livres. O mínimo de RAM ainda não foi medido<br><b>Testamos?</b> Só com 64 GB de RAM |
+| **Resizable BAR** | Ligado na BIOS. Sem ele, o jogo abre com o motor de reserva<br><b>Testamos?</b> Só ligado |
+| **Processador** | Recente e forte, com AVX2<br><b>Testamos?</b> Só Intel |
+| **Memória e disco** | 11 GB livres para a primeira preparação. O mínimo de RAM ainda não foi medido<br><b>Testamos?</b> Só com 64 GB de RAM |
 
 "Não" quer dizer que não temos a peça, não que ela não funcione. Se você testar, [conte para nós](https://github.com/lucasmulte/FAVELA/issues/new/choose).
 
@@ -59,7 +61,7 @@ Quer o detalhe técnico? Veja [Como funciona](docs/COMO-FUNCIONA.md).
 
 1. **Baixe** o `FAVELA-Setup` na [página de versões](https://github.com/lucasmulte/FAVELA/releases/latest) e abra. Não precisa de administrador.
 2. **Escolha o seu jogo.** O FAVELA procura sozinho; se não achar, você aponta a pasta.
-3. **Clique em JOGAR.** Na primeira vez ele prepara os shaders, cerca de 10 minutos no nosso PC. Depois o jogo abre bem mais rápido.
+3. **Clique em JOGAR.** Na primeira vez ele prepara os shaders, o que leva **de meia hora a algumas horas**. Dá para pausar e continuar. Depois é rápido.
 
 O Windows pode avisar que o instalador não é assinado: escolha *Mais informações > Executar assim mesmo*. DLSS, <a id="tabela-bcpack"></a>tabela BCPack e outros detalhes estão no [guia de instalação](docs/INSTALAR.md).
 
@@ -68,16 +70,17 @@ O Windows pode avisar que o instalador não é assinado: escolha *Mais informaç
 ## Desempenho
 
 <!--fps-frase-->
-**Cerca de 29 quadros por segundo em 4K, com ray tracing, numa cena pesada.** São quadros do jogo, sem geração de quadros.<!--/fps-frase-->
+**Cerca de 35 quadros por segundo em 4K, com ray tracing, numa cena pesada.** São quadros do jogo, sem geração de quadros.<!--/fps-frase-->
 
 <!--fps-tabela-->
 | O que medimos | Resultado |
 |---|---|
-| Velocidade do jogo | **cerca de 29 fps** (34,6 ms por quadro) |
+| Velocidade do jogo | **cerca de 35 fps** (28,7 ms por quadro) |
+| Na 0.6.33, na mesma cena | cerca de 25 fps (39,4 ms por quadro) |
 | Imagem | 4K, ray tracing ligado, DLSS Equilibrado |
 | Geração de quadros | desligada |
 | PC | notebook com RTX 5090 e Core Ultra 9 290HX Plus |
-| Versão | 0.6.26 |
+| Versão | motor nativo da 0.7.0, numa montagem de 30/12/2026; a final não foi comparada de novo |
 <!--/fps-tabela-->
 
 É um só PC e uma só cena; o seu resultado vai ser outro. A geração de quadros põe mais quadros na tela, mas não deixa o jogo mais rápido, por isso não entra nessa conta. Veja [como medimos](docs/DESEMPENHO.md), ou use o botão **BENCHMARK** do lançador para medir o seu PC.
@@ -89,9 +92,11 @@ O Windows pode avisar que o instalador não é assinado: escolha *Mais informaç
 | Situação | O quê |
 |---|---|
 | **Funciona** | Ray tracing na placa, DLSS, geração de quadros até 6x, Reflex e HDR |
-| **Funciona** | Saves com foto e desfazer, conquistas, mods, modo foto e benchmark |
-| **Funciona** | DualSense com gatilhos, vibração e alto-falante; controle de Xbox; teclado e mouse |
-| **Com defeitos** | Jogar sem ray tracing: a luz ao ar livre sai errada |
+| **Funciona** | Saves, fotos com F12 (também em HDR) e os quadros por segundo na tela (F9) |
+| **Funciona** | Menu F10 com busca, fotos de comparação e o seu controle desenhado; janelinha de mods por cima do jogo |
+| **Falta ver no motor novo** | DualSense e controle de Xbox, conquistas, benchmark, vozes das legendas e os mods novos, um por um. Estão lá e passaram só nos testes automáticos |
+| **Só com convite** | Online e co-op: pela sua própria sala ou por convite. Um PC na própria sala passou na prova; co-op e dois PCs, ainda sem teste |
+| **Com defeitos** | Jogar sem ray tracing: a luz ao ar livre sai errada no motor anterior; no novo ainda não conferimos |
 | **Não testamos** | Placas AMD (FSR 4, FSR 3.1, Anti-Lag 2) e Intel (XeSS): o código está lá, falta a placa |
 | **Ainda não** | Dublagem em português: as vozes do jogo são só em inglês. Há leitura das legendas em voz alta |
 | **Experimental** | DLSS 5, desligado de fábrica: só em GeForce RTX 50, com um arquivo da NVIDIA que não vem junto |
@@ -115,7 +120,19 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.6.33**, com o motor <!--motor-0.6.33-->**FAVELA-49** (commit [`83f45e1`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Versão 0.7.0**, com o motor <!--motor-0.7.0-->**motor a definir**<!--/motor-->:
+
+- **Motor nativo de PC:** o jogo roda direto em DirectX 12, com os shaders preparados antes de jogar.
+- **Mais rápido na cidade cheia:** 28,7 ms por quadro, contra 39,4 ms da 0.6.33, e o 1% pior caiu pela metade. Foi com uma montagem anterior do motor nativo, num só PC; a final não foi comparada de novo.
+- **A primeira preparação demora**, de meia hora a algumas horas, e pede uns 11 GB livres; depois é rápido. O motor anterior vem junto, como reserva.
+- **F10 novo**, no desenho do FAVELA: busca, fotos de comparação e os quadros por segundo no topo.
+- **Meu controle:** o seu controle em desenho grande, com o que cada botão faz.
+- **Janelinha com 148 mods** por cima do jogo. Os mods novos passaram nos testes automáticos, mas ainda não foram vistos no jogo um por um.
+- **Aviso de foto** no alto da tela, também em HDR.
+- **Trazer saves** ficou mais seguro com o outro programa aberto.
+- **Online:** só por sala própria e convite. **AMD e Intel:** sem teste; só testamos numa NVIDIA.
+
+Na 0.6.33:
 
 - **Cada personagem com a mesma voz, sempre:** ao ler as legendas em voz alta, Jason tem a dele, Lucia tem a dela, e os outros dividem as que sobram. Um clique no lançador baixa as quatro vozes (perto de 280 MB), que só falam português. A da Lucia (Dii, da TigreGotico, CC BY-NC-ND 4.0) é só para uso pessoal, sem fins comerciais.
 - **Velocidade de leitura corrigida:** acima de 110%, a leitura agora fica bem perto da velocidade escolhida.
@@ -126,10 +143,13 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 Esta versão não promete mais FPS.
 
-Na 0.6.32:
+<details>
+<summary>O que veio na 0.6.32</summary>
 
 - **Compute assíncrono do jogo (experimental, desligado):** opção nova para quem quiser testar — variável de ambiente `LARP_TITLE_ASYNC_COMPUTE=1`. No nosso teste, o tempo por quadro não mudou e a variação piorou: não é ganho de desempenho.
 - **Correções da 0.6.31 incluídas:** o jogo fechando sozinho e os prédios pretos no ray tracing Baixo, para quem vem da 0.6.30 ou de antes.
+
+</details>
 
 <details>
 <summary>O que veio na 0.6.31</summary>
@@ -185,9 +205,9 @@ Na 0.6.32:
 
 </details>
 
-**A primeira abertura desta versão demora mais que o normal:** os shaders são preparados de novo, uma vez só.
+**A primeira preparação desta versão é longa:** de meia hora a algumas horas, uma vez só.
 
-Tudo o que mudou está nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.33) e no [histórico](CHANGELOG.md).
+Tudo o que mudou está nas [notas da versão](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) e no [histórico](CHANGELOG.md).
 
 <a id="problemas"></a>
 <a id="relatar"></a>
@@ -225,9 +245,9 @@ O FAVELA é grátis para todos e continua assim. Se quiser ajudar, é opcional e
 O motor é **GPL-3.0-or-later** e existe graças a projetos livres da comunidade: VIctory, larp, ReLarpory, Darner, VODKA e muitos outros. **Todos os nomes, com o que cada um trouxe, estão em [CREDITOS.md](CREDITOS.md) e, para os lugares do benchmark, em [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-Da 0.6.28 à 0.6.30: zeldapkmn, Darner, VIda, VI-Patch de ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity e skuza-oss/vodka; nos lugares do benchmark, AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Novos: larp-more-better e Beer; o VODKA 0.9.0 e quem fez cada conserto trazido dele; VI-Ultrawide de outcome (formato da tela); Larp Universal Rain Fix de KetcappDev, com Enlil, kGierek e CUWF (chuva); VISE de letilav0 (legendas); VIctory Bogdy (ajustes por marca); PengVIn; Kelvaroq; e VIrage. Na 0.6.33: PengVIn, Darner, VODKA e vodka-continued, Tequila, Leonida, QFV, LarpCity, LarpSandwich e champagne, larp-more-better, NEAT e Clancy; vozes do Piper (Rhasspy) e da TigreGotico, publicada pela OpenVoiceOS; ViceHook, FasterMP, AVIator e PortWatch.<!--/creditos-versao-->
+Da 0.6.28 à 0.6.30: zeldapkmn, Darner, VIda, VI-Patch de ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity e skuza-oss/vodka; nos lugares do benchmark, AvixWinner, kylepelham, gtadb.org e Open GTA 6 Map (CC BY 4.0). Novos: larp-more-better e Beer; o VODKA 0.9.0 e quem fez cada conserto trazido dele; VI-Ultrawide de outcome (formato da tela); Larp Universal Rain Fix de KetcappDev, com Enlil, kGierek e CUWF (chuva); VISE de letilav0 (legendas); VIctory Bogdy (ajustes por marca); PengVIn; Kelvaroq; e VIrage. Na 0.6.33: PengVIn, Darner, VODKA e vodka-continued, Tequila, Leonida, QFV, LarpCity, LarpSandwich e champagne, larp-more-better, NEAT e Clancy; vozes do Piper (Rhasspy) e da TigreGotico, publicada pela OpenVoiceOS; ViceHook, FasterMP, AVIator e PortWatch. Na 0.7.0, o motor nativo: Tequila-FPS, Mandy (Leonida), PengVIn, Darner, VODKA, NEAT, Clancy, Hustler AMD, kelvaroq, Suspect, Xiaohu Native, larpcity, WingVIn, XTrainerVI, ReVIctory, VilocityMod, ScriptHook VI (modpapi) e VISE (letilav0).<!--/creditos-versao-->
 
-O código que corresponde ao instalador está em [`motor/`](motor/), no commit indicado em [`LEIA-ME-FAVELA.md`](motor/LEIA-ME-FAVELA.md). O lançador é distribuído em binário, com os termos na pasta `licenses` da instalação. Os componentes da NVIDIA (DLSS, Reflex, Streamline) e da AMD (FidelityFX) são oficiais e seguem as licenças deles. A fonte Manrope usa a SIL OFL 1.1.
+O código que corresponde ao instalador está em [`motor-nativo/`](motor-nativo/) e, o do motor de reserva, em [`motor/`](motor/), cada um no commit indicado no seu `LEIA-ME-FAVELA.md` ([nativo](motor-nativo/LEIA-ME-FAVELA.md), [reserva](motor/LEIA-ME-FAVELA.md)). O lançador é distribuído em binário, com os termos na pasta `licenses` da instalação. Os componentes da NVIDIA (DLSS, Reflex, Streamline) e da AMD (FidelityFX) são oficiais e seguem as licenças deles. A fonte Manrope usa a SIL OFL 1.1.
 
 ## Aviso legal
 

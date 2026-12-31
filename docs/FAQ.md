@@ -2,7 +2,7 @@
 
 *[Versão em português](PERGUNTAS-COMUNS.md)*
 
-Short answers to what comes up most, checked for version 0.6.33. If your question is not here, see [How to report a problem](#how-to-report-a-problem).
+Short answers to what comes up most, checked for version 0.7.0. If your question is not here, see [How to report a problem](#how-to-report-a-problem).
 
 - [Will it run on my PC?](#will-it-run-on-my-pc)
 - [The game does not open](#the-game-does-not-open)
@@ -33,8 +33,9 @@ Short answers to what comes up most, checked for version 0.6.33. If your questio
 
 We measured only **one PC**, so we cannot promise anything for the others.
 
-- **What we measured:** <!--fps-curta-->About 29 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on a laptop with an RTX 5090, in version 0.6.26.<!--/fps-curta--> That laptop has the 24 GB RTX 5090 Laptop, the Core Ultra 9 290HX Plus and 64 GB of RAM. It was measured on 12/22, with no monitor and no sound. Other PCs were not measured.
+- **What we measured:** <!--fps-curta-->About 35 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on 30 December 2026 on a laptop with an RTX 5090, with a build of the 0.7.0 native engine.<!--/fps-curta--> That laptop has the 24 GB RTX 5090 Laptop, the Core Ultra 9 290HX Plus and 64 GB of RAM. Other PCs were not measured.
 - **What is required:** 64-bit Windows 11 and a graphics card with DirectX 12 and "enhanced barriers" (a driver feature). Without them, the game does not open.
+- **What the native engine also uses:** Resizable BAR turned on in the BIOS, mesh shaders, Windows 11 24H2 and a processor with AVX2. If something is missing, the launcher says why and the game opens with the previous engine, which comes along in reserve.
 - **Weaker PCs, AMD and Intel cards:** not tested. The game is heavy on the processor.
 
 The launcher's **Requirements** button compares your PC with ours and with a minimum we estimated, not measured yet. To really measure it, use the **Benchmark**: it runs on your PC, with your settings.
@@ -48,6 +49,7 @@ The launcher says why when it knows. The most common reasons:
 - **"The engine does not recognise this game":** your copy is not version **1.0.2.1**, or the wrong folder was chosen. Check the **Play** tab.
 - **"A DLL is missing":** install **Visual C++ 2015-2022 x64** from Microsoft's official page.
 - **"The card offers no DirectX 12" or "enhanced barriers":** update the graphics driver. Very old cards do not have this feature.
+- **The game opened with the reserve engine:** the launcher shows the reason. The most common are Resizable BAR turned off in the BIOS or an old driver. Once it is fixed, click **Check again**.
 - **The launcher does not open:** it needs the **.NET 10 Desktop Runtime**; the installer tells you when it is missing.
 - **Windows warns it does not know the program:** the installer is not signed. Download it only from the [releases page](https://github.com/lucasmulte/FAVELA/releases/latest), check the SHA-256 and choose *More info → Run anyway*.
 
@@ -57,13 +59,13 @@ If none of this helps, use [Report a problem](#how-to-report-a-problem).
 
 <!-- id: primeira-vez | busca: shader preparing slow loading black screen -->
 
-**This is normal.** The first time, FAVELA prepares the *shaders*: the programs your graphics card uses to draw the game. A small window shows this step.
+**This is normal.** The first time, FAVELA prepares the *shaders*: the programs your graphics card uses to draw the game. The launcher's preparation screen shows how far it is.
 
-- On our test PC it takes **about 10 minutes**. On slower processors it can take longer.
+- It takes **from half an hour to a few hours**, depending on your PC, and needs about **11 GB** free. Slower processors take longer. On our PC it took about 29 minutes.
 - It happens **only once**. From the second time on, the game opens in **seconds**.
-- If you change your graphics card or update its driver, part of this step may run again.
-- To avoid waiting at that window, use **Prepare the game now** in the **Play** tab: the launcher prepares everything first, without opening the game.
-- **Do not close** the game meanwhile, even if the screen goes black for a moment. If nothing changes for over an hour, see [How to report a problem](#how-to-report-a-problem).
+- If you change your graphics card or update its driver, the preparation may run again.
+- You can **pause** and **go on** whenever you like, even another day: what is ready is not lost. It starts from the **Prepare** button, in the **Play** tab.
+- If the count does not move for over an hour, see [How to report a problem](#how-to-report-a-problem).
 
 ## "Your BCPack table is missing"
 
@@ -88,11 +90,11 @@ If the file does not fit (empty, wrong size or wrong content), the launcher says
 
 1. In the **Play** tab, pick a lighter **preset**, or use **Set up for my PC**.
 2. Turn on **DLSS** (NVIDIA), **FSR** (AMD) or **XeSS** (Intel) in a mode such as *Balanced* or *Performance*.
-3. Let the **first preparation** finish: while shaders are being prepared, the game stutters more.
+3. See in the launcher whether the game opened with the **reserve engine**. If it did, it says what your PC lacks to use the native one.
 4. Close other heavy programs. On a laptop, play **plugged in**.
 5. **Frame generation** makes the picture smoother, but does not make the game respond faster.
 
-The processor is the heaviest part, so lowering only the resolution may change little. Turning ray tracing off may also give no more frames in the Series S and Xbox 360 profiles.
+The game asks a lot of the processor and of the card: change one thing at a time and compare. Turning ray tracing off may also give no more frames in the Series S and Xbox 360 profiles.
 
 Press **F9** in the game to see frames per second, or run the **Benchmark** before and after a change.
 
@@ -216,7 +218,7 @@ Our test PC has 64 GB of RAM. We have not measured the minimum.
 <!-- id: nao-fecha | busca: froze stuck alt f4 task manager -->
 
 - To close the game at any time, press **Alt+F4**.
-- If the game does not respond to Alt+F4: press **Ctrl+Shift+Esc** to open Task Manager, find **favela-motor** and click **End task**.
+- If the game does not respond to Alt+F4: press **Ctrl+Shift+Esc** to open Task Manager, find **favela-jogo** (or **favela-motor**, if the game opened with the reserve engine) and click **End task**.
 - What the game had already saved stays saved. The launcher also backs up your saves when the game closes (**Saves** tab).
 - The game leaves a **log** (a text file with what happened). After a freeze, use **Report a problem** in the launcher: it gathers that log for you. See [How to report a problem](#how-to-report-a-problem).
 
@@ -241,7 +243,7 @@ When a new version comes out, the launcher tells you. Click **Update now**: it b
 
 If it gets worse, use **Go back to the previous version** in the launcher and [tell us what happened](#how-to-report-a-problem).
 
-After an update, the first start can take longer: some shaders may be prepared again.
+After an update, the game may have to be prepared again before it opens. The launcher says so. For 0.7.0 this is the new engine's preparation, and it takes from half an hour to a few hours.
 
 ## Is there Portuguese voice?
 
@@ -272,7 +274,7 @@ If the game crashed and you left **Send logs** on, the game's log already goes b
 
 1. In the launcher, click **Report a problem** (at the top of the window).
 2. If it is an error FAVELA already knows, the window says what to try first.
-3. Write in *What happened?* what you did and what you saw. The rest of the window is everything that goes with it: you can read, change and delete it.
+3. In *What happened?*, pick the closest one (the game crashed, does not open, is slow…) and, if you like, tell what you did and what you saw. The game's log **goes with it already**: open *See everything that goes with it* to read, change and delete it.
 4. Click **Send the report**. No GitHub account needed.
 
 **How to know it arrived:** you see **It arrived**, with a code (for example, `K7QM-4TXD`). Keep the code if you are talking to someone from the project. If you see **It is waiting**, there was no connection or this hour's limit was reached: the report goes by itself the next time you open the launcher. The window lists this PC's latest reports.

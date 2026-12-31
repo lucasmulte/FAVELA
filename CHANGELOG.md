@@ -2,8 +2,149 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.7.0
+Lançador 0.7.0 + motor <!--motor-0.7.0-->**motor a definir**<!--/motor-->, GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.0/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.0/motor)).
+
+Quem está na 0.6.25 ou mais nova atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+**Motor nativo de PC: o jogo roda direto em DirectX 12, com os shaders preparados antes de jogar.** Os programas que desenham o jogo, inclusive os do ray tracing, são preparados antes, e não no meio da partida. Nas partidas de prova desta versão, todos os pipelines vieram prontos do disco: nenhum foi feito com o jogo andando.
+
+**Quanto melhorou:** numa varanda com a rua cheia, em 4K, Ultra com ray tracing, DLSS Equilibrado e sem geração de quadros, o motor nativo fez **28,7 ms por quadro (cerca de 35 fps)**, contra 39,4 ms (cerca de 25 fps) da 0.6.33. O 1% pior caiu de 65,2 para 33,0 ms.
+
+- Medimos em 30/12, com duas partidas de cada, num notebook com RTX 5090 e com outros programas abertos. Por isso a diferença no seu PC pode ser menor.
+- Foi com uma montagem anterior do motor nativo. Em 31/12, outra mais nova fez 29,3 ms na mesma varanda. A montagem final não foi comparada de novo com a 0.6.33.
+
+### A primeira vez demora
+
+- Antes da primeira partida, o FAVELA prepara os shaders e os pipelines para a sua placa. **Isso leva de meia hora a algumas horas**, conforme o processador e a placa. Aparece uma barra com o que falta. Você pode parar e continuar depois. Precisa de **uns 11 GB livres** no disco. No nosso PC, levou 29 minutos do zero.
+- Da segunda vez em diante é rápido. Trocar de placa ou atualizar o driver pede uma nova preparação.
+- **O cache de texturas cresce enquanto você joga**, como no motor anterior. Ele pode chegar a 256 GB, e para de crescer quando o disco fica com menos de 40 GB livres.
+- Se o motor novo não servir no seu PC, o lançador diz o motivo e abre com o motor anterior, que vem junto como reserva.
+
+### F10 e F9
+
+- **F10 do FAVELA:** no desenho do FAVELA, com busca e os quadros por segundo no topo. Mostra os ajustes que o motor novo usa.
+- **Foto de comparação:** ao lado de muitas opções aparece uma foto do que muda, e ela troca com o valor. Algumas são imagens feitas para explicar, e a própria foto avisa.
+- **Meu controle:** o seu controle em desenho grande, com o que cada botão faz a pé, no carro e voando.
+- **Aviso de foto:** um aviso no alto da tela confirma cada foto, também em HDR.
+- **F9 do FAVELA:** três tamanhos, com um gráfico no maior.
+
+### Mods
+
+**A janelinha de mods** abre por cima do jogo, com busca, recentes e favoritos. São 148: os do motor anterior e outros novos, como número exato de estrelas, cinco lugares guardados, hora do relógio, chuva em %, vida e fantasma. A janelinha foi vista no jogo; os mods novos, um por um, ainda não.
+
+### O resto
+
+- **Fotos** com F12, também em HDR.
+- **DLSS, geração de quadros até 6x e Reflex** nas placas NVIDIA. FSR e XeSS estão incluídos, sem teste nosso.
+
+### Saves mais protegidos
+
+- Cada partida guarda um ponto de volta antes de abrir.
+- Um salvamento em andamento termina antes de a janela fechar. Na prova, o save ficou inteiro depois de jogar, fechar e abrir de novo.
+- **Trazer saves com o outro programa aberto:** o lançador podia trazer só uma parte, ou um save misturado. Agora ele espera o save ficar parado e confere a cópia. Se o save não parar, ele não traz nada e avisa. Para garantir, feche o outro programa antes.
+
+### Ainda não foi provado
+
+- **Placas AMD e Intel, e processadores AMD: sem teste.** O motor novo escolhe o que usar pelo que a placa sabe fazer, não pela marca. Só testamos numa NVIDIA RTX 50 de notebook. Se não funcionar na sua, conte pelo **Reportar problema**.
+- **Online e co-op:** jogue pela sua própria sala ou por convite. Não prometemos entrada em servidor público: os que pedem outra versão recusam a nossa. Na prova, um PC entrou na própria sala e jogou uns 10 minutos, com um segundo jogador de mentira. O co-op e uma partida entre dois PCs ainda não foram testados.
+- **Partida longa:** a maior sessão de prova com esta versão durou cerca de 10 minutos.
+- **Novidades que passaram só nos testes automáticos**, e ninguém viu no jogo ainda: os mods novos; trocar um botão em Meu controle; tamanho e opacidade do menu; exportar e importar os ajustes; a lista dos mods instalados; mudar ajustes no lançador com o jogo aberto; força do gatilho de 0 a 100%; troca de rótulos dos botões; aviso de controle desconectado (vem desligado); campo de visão separado a pé e no veículo; e a trava que impede dois jogos com os mesmos saves.
+- **Controles:** os testes do motor novo foram feitos sem ninguém no controle. DualSense e Xbox passaram só nos testes automáticos.
+- **Vozes das legendas, conquistas, benchmark e prévias dos gráficos:** estão no motor novo, mas não foram conferidos do começo ao fim nele.
+
+### O que ficou de fora
+
+Não vieram: perfis de jogador, as nossas linhas dentro do menu do próprio jogo, a luz ambiente do FAVELA e o mod "limpar a área uma vez" (há o que mantém a área limpa).
+
+Se esta versão for pior no seu PC, instale a [0.6.33](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.33) por cima.
+
+### Obrigado a quem fez
+
+O motor novo parte do **Tequila-FPS** (GPL-3.0), com partes de Mandy (Leonida), PengVIn, Darner, VODKA, NEAT, Clancy, Hustler AMD, LarpCity, WingVIn e XTrainerVI, cada uma com a sua licença e o seu nome. O Codex e o Muse ajudaram no código e nas medidas. Quem trouxe o quê está em [CREDITOS.md](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md).
+
+### Instalar
+
+Baixe o `FAVELA-Setup-0.7.0.exe`. O instalador não tem assinatura digital, então o Windows pode mostrar um aviso. O SHA-256 está nesta página, para você conferir o arquivo. Você precisa da sua própria cópia do jogo, obtida legalmente: não há arquivo do jogo aqui nem no instalador.
+
+Motor nativo, commit `2362a1c`. Motor de reserva **FAVELA-50**, commit `2d17f32`.
+
+### ☕ Apoie o FAVELA
+
+O FAVELA é grátis e continua grátis. Se ele fez seu jogo rodar melhor e você quiser ajudar a manter o trabalho, pode me pagar um café: https://ko-fi.com/favelaa — obrigado!
+
+### English
+
+From 0.6.25 or newer, update with one click in the launcher. Saves, settings and mods stay as they are.
+
+**A native PC engine: the game runs straight on DirectX 12, with the shaders prepared before you play.** The programs that draw the game, ray tracing included, are prepared beforehand, not in the middle of a session. In the test sessions of this version every pipeline came ready from the disk: none was made with the game running.
+
+**How much better:** on a balcony over a crowded street, at 4K, Ultra with ray tracing, DLSS Balanced and no frame generation, the native engine took **28.7 ms per frame (about 35 fps)**, against 39.4 ms (about 25 fps) in 0.6.33. The worst 1% went from 65.2 to 33.0 ms.
+
+- Measured on 30 December, two runs of each, on a laptop with an RTX 5090 and with other programs open. So the difference on your PC may be smaller.
+- That was an earlier build of the native engine. On 31 December, a newer one took 29.3 ms on the same balcony. The final build was not compared with 0.6.33 again.
+
+**The first time takes long**
+
+- Before the first session, FAVELA prepares the shaders and pipelines for your card. **This takes from half an hour to a few hours**, depending on the processor and the card. A bar shows what is left. You can stop and go on later. It needs **about 11 GB free** on the disk. On our PC it took 29 minutes from zero.
+- From the second time on it is quick. Another card or a new driver asks for a new preparation.
+- **The texture cache grows while you play**, as in the previous engine. It can reach 256 GB, and stops growing when the disk has less than 40 GB free.
+- If the new engine does not work on your PC, the launcher says why and opens the game with the previous engine, which comes along in reserve.
+
+**F10 and F9**
+
+- **FAVELA's F10:** in FAVELA's own design, with a search and the frames per second at the top. It shows the settings the new engine uses.
+- **Comparison photo:** beside many options there is a photo of what changes, and it follows the value. Some are pictures made to explain, and the photo itself says so.
+- **My controller:** your controller in a large drawing, with what each button does on foot, in the car and flying.
+- **Photo notice:** a notice at the top of the screen confirms each photo, in HDR too.
+- **FAVELA's F9:** three sizes, with a graph in the largest.
+
+**Mods**
+
+**The small window of mods** opens over the game, with a search, recent ones and favourites. There are 148: the previous engine's and new ones, such as the exact number of stars, five saved places, time on the clock, rain in %, health and ghost. The window was seen in the game; the new mods, one by one, not yet.
+
+**The rest**
+
+- **Photos** with F12, in HDR too.
+- **DLSS, frame generation up to 6x and Reflex** on NVIDIA cards. FSR and XeSS are included, not tested by us.
+
+**Better protected saves**
+
+- Each session keeps a restore point before it opens.
+- A save in progress ends before the window closes. In the test, the save was whole after playing, closing and opening again.
+- **Bringing saves with the other program open:** the launcher could bring only a part, or a mixed save. Now it waits for the save to settle and checks the copy. If the save does not settle, it brings nothing and tells you. To be sure, close the other program first.
+
+**Not proven yet**
+
+- **AMD and Intel graphics cards, and AMD processors: not tested.** The new engine chooses what to use by what the card can do, not by its brand. We tested only on a notebook NVIDIA RTX 50. If it does not work on yours, tell us with **Report a problem**.
+- **Online and co-op:** play in your own room or by invitation. We do not promise public servers: those that ask for another version refuse ours. In the test, one PC joined its own room and played for about 10 minutes, with a pretend second player. Co-op and a session between two PCs have not been tested yet.
+- **Long session:** the longest test session of this version lasted about 10 minutes.
+- **New things that passed only the automated tests**, and nobody has seen in the game yet: the new mods; changing a button in My controller; menu size and opacity; exporting and importing the settings; the list of installed mods; changing settings in the launcher with the game open; trigger strength from 0 to 100%; swapped button labels; the controller disconnected notice (it comes turned off); separate field of view on foot and in the vehicle; and the lock against two games with the same saves.
+- **Controllers:** the tests of the new engine were made with nobody at the controller. DualSense and Xbox passed only the automated tests.
+- **Voices for the subtitles, achievements, benchmark and previews of the graphics:** they are in the new engine, but were not checked in it from start to end.
+
+**What was left out**
+
+Not here: player profiles, our own lines inside the game's menu, FAVELA's ambient light, and the mod that "clears the area once" (there is one that keeps the area clear).
+
+If this version is worse on your PC, install [0.6.33](https://github.com/lucasmulte/FAVELA/releases/tag/v0.6.33) over it.
+
+**Thanks to those who made it**
+
+The new engine starts from **Tequila-FPS** (GPL-3.0), with parts by Mandy (Leonida), PengVIn, Darner, VODKA, NEAT, Clancy, Hustler AMD, LarpCity, WingVIn and XTrainerVI, each with its licence and its name. Codex and Muse helped with the code and the measurements. Who brought what is in [CREDITOS.md](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md).
+
+**Install**
+
+Download `FAVELA-Setup-0.7.0.exe`. The installer is not digitally signed, so Windows may show a warning. Its SHA-256 is on this page, so you can check the file. You need your own copy of the game, obtained legally: there are no game files here or in the installer.
+
+Native engine, commit `2362a1c`. Reserve engine **FAVELA-50**, commit `2d17f32`.
+
+**☕ Support FAVELA**
+
+FAVELA is free and stays free. If it made your game run better and you want to help keep the work going, you can buy me a coffee: https://ko-fi.com/favelaa — thank you!
+
 ## 0.6.33
-Lançador 0.6.33 + motor <!--motor-0.6.33-->**FAVELA-49** (commit [`83f45e1`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.33/motor)).
+Lançador 0.6.33 + motor **FAVELA-49** (commit [`83f45e1`](https://github.com/lucasmulte/FAVELA/tree/v0.6.33/motor)), GPL-3.0 ([código-fonte](https://github.com/lucasmulte/FAVELA/tree/v0.6.33/motor)).
 
 Quem está na 0.6.32, na 0.6.31, na 0.6.30, na 0.6.29, na 0.6.28, na 0.6.26 ou na 0.6.25 atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 

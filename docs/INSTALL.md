@@ -6,11 +6,12 @@
 
 | | |
 |---|---|
-| **Windows** | Windows 11, 64-bit |
+| **Windows** | Windows 11, 64-bit, version 24H2 or newer |
 | **Graphics** | **NVIDIA RTX recommended** (DLSS, frame generation up to 6x on RTX 50, Reflex). **AMD Radeon:** included, but not tested by us (FSR 4 on RX 9000, FSR 3.1 on others, Anti-Lag 2) |
-| **CPU** | a recent, strong CPU (the game weighs more on the CPU than on the card) |
+| **Resizable BAR** | on, in the BIOS: *Above 4G Decoding* and *Re-Size BAR* on, *CSM* off. Without it, the game opens with the reserve engine |
+| **CPU** | a recent, strong CPU with AVX2 |
 | **Memory** | tested only with 64 GB of RAM; the minimum has not been measured yet |
-| **Disk** | about 10 GB for the prepared graphics data |
+| **Disk** | 11 GB free for the first preparation of the graphics data |
 | **.NET** | .NET 10 Desktop Runtime |
 | **The game** | **your own copy**, obtained legally |
 | **BCPack table** | it is **not in the installer**: since 0.6.18 the launcher downloads it from FAVELA's releases page (today, the v0.6.17 attachment) and installs it only if the size and SHA-256 match; you can also point to your own file. Without it some ground and map textures render black. See [BCPack table](#bcpack-table) |
@@ -42,12 +43,19 @@ To do it by hand instead: create the folder `%LOCALAPPDATA%\FAVELA\bcpack\` and 
 
 ## First start
 
-On first start a small screen **prepares the shaders** for a few minutes (about 10 on the project's reference PC the first time, covering both of the game's shader batches); later starts are much faster. **Updating from 0.6.21 or earlier repeats part of this preparation once.** To skip the wait, use **Prepare the game now** on the Play tab: the launcher prepares the shaders before the game opens. On the preparation screen, the **CPU use** button (50% to 100%) keeps the PC lighter while it works.
+Before the first session, the launcher **prepares the shaders** (the game's graphics programs) for your card. This takes **from half an hour to a few hours**, depending on the processor and the card, and needs about **11 GB free**. On our PC it took about 29 minutes. After that it is quick. **Updating from an earlier version also goes through this preparation, once.**
+
+- It starts from the **Prepare** button, on the **Play** tab, or when you press **PLAY**. A bar shows what is left.
+- You can **pause**, close the launcher and **go on** another day: what is ready is not lost.
+- Another card, driver or version of FAVELA may ask for a new preparation. The launcher says so.
+
+**If the native engine does not work on your PC**, the launcher says why and opens the game with the previous engine, which comes along in reserve. That one prepares its shaders apart, the old way.
 
 ## Common problems
 
 - **Some textures render black.** Your BCPack table is missing. See [BCPack table](#bcpack-table).
 - **PLAY refuses, or the engine closes right after opening.** The launcher checks first and explains; make sure Visual C++ 2015-2022 x64 is up to date and the card's driver is recent.
+- **The game opened with the reserve engine.** The launcher shows the reason. The most common are Resizable BAR turned off in the BIOS or an old driver. Once it is fixed, click **Check again**.
 - **"No DirectX 12".** The card or the driver does not offer what the engine needs: update the driver.
 - **"The engine does not recognise this game".** The executable is not version 1.0.2.1 of the game: choose the right folder.
 - **The saves "went missing".** Open the **Saves** tab, and always start FAVELA from the FAVELA shortcut.

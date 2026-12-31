@@ -2,7 +2,7 @@
 
 *[English version](FAQ.md)*
 
-Respostas curtas para o que mais aparece, conferidas para a versão 0.6.33. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
+Respostas curtas para o que mais aparece, conferidas para a versão 0.7.0. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
 
 - [O meu PC roda?](#o-meu-pc-roda)
 - [O jogo não abre](#o-jogo-não-abre)
@@ -33,8 +33,9 @@ Respostas curtas para o que mais aparece, conferidas para a versão 0.6.33. Se a
 
 Só medimos **um PC**, então não dá para prometer nada para os outros.
 
-- **O que medimos:** <!--fps-curta-->Cerca de 29 fps do jogo em 4K com ray tracing, DLSS Equilibrado, numa cena pesada, sem geração de quadros. Medido num notebook com RTX 5090, na versão 0.6.26.<!--/fps-curta--> Esse notebook tem a RTX 5090 Laptop de 24 GB, o Core Ultra 9 290HX Plus e 64 GB de RAM. A medida foi em 22/12, sem monitor nem som. Outros PCs não foram medidos.
+- **O que medimos:** <!--fps-curta-->Cerca de 35 fps do jogo em 4K com ray tracing, DLSS Equilibrado, numa cena pesada, sem geração de quadros. Medido em 30/12/2026 num notebook com RTX 5090, com uma montagem do motor nativo da 0.7.0.<!--/fps-curta--> Esse notebook tem a RTX 5090 Laptop de 24 GB, o Core Ultra 9 290HX Plus e 64 GB de RAM. Outros PCs não foram medidos.
 - **O que é obrigatório:** Windows 11 de 64 bits e uma placa de vídeo com DirectX 12 e "barreiras avançadas" (um recurso do driver). Sem isso, o jogo não abre.
+- **O que o motor nativo também usa:** Resizable BAR ligado na BIOS, mesh shaders, Windows 11 24H2 e processador com AVX2. Se faltar algo, o lançador diz o motivo e o jogo abre com o motor anterior, que vai junto como reserva.
 - **PCs mais fracos, placas AMD e Intel:** não testamos. O jogo pesa muito no processador.
 
 O botão **Requisitos** do lançador compara o seu PC com o nosso e com um mínimo que nós estimamos, ainda não medido. Para medir de verdade, use o **Benchmark**: ele roda no seu PC, com os seus ajustes.
@@ -48,6 +49,7 @@ O lançador diz o motivo quando sabe. Os mais comuns:
 - **"O motor não reconhece este jogo":** a sua cópia não é a versão **1.0.2.1**, ou a pasta escolhida é outra. Confira na aba **Jogar**.
 - **"Falta uma DLL":** instale o **Visual C++ 2015-2022 x64**, da página oficial da Microsoft.
 - **"A placa não oferece DirectX 12" ou "barreiras avançadas":** atualize o driver da placa de vídeo. Placas muito antigas não têm esse recurso.
+- **O jogo abriu com o motor de reserva:** o lançador mostra o motivo. O mais comum é o Resizable BAR desligado na BIOS ou o driver antigo. Depois de arrumar, clique em **Verificar de novo**.
 - **O lançador não abre:** ele precisa do **.NET 10 Desktop Runtime**; o instalador avisa quando falta.
 - **O Windows avisa que não conhece o programa:** o instalador não é assinado. Baixe só da [página de versões](https://github.com/lucasmulte/FAVELA/releases/latest), confira o SHA-256 e escolha *Mais informações → Executar assim mesmo*.
 
@@ -57,13 +59,13 @@ Se nada disso ajudar, use [Reportar problema](#como-reportar-um-problema).
 
 <!-- id: primeira-vez | busca: shader preparo demora carregando tela preta -->
 
-**É normal.** Na primeira vez, o FAVELA prepara os *shaders*: os programas que a placa de vídeo usa para desenhar o jogo. Uma telinha mostra esse preparo.
+**É normal.** Na primeira vez, o FAVELA prepara os *shaders*: os programas que a placa de vídeo usa para desenhar o jogo. A tela de preparo do lançador mostra em que ponto está.
 
-- No nosso PC de teste leva **cerca de 10 minutos**. Em processadores mais fracos pode levar mais.
+- Leva **de meia hora a algumas horas**, conforme o seu PC, e pede uns **11 GB** livres. Processadores mais fracos levam mais. No nosso PC levou cerca de 29 minutos.
 - Isso acontece **uma vez só**. Da segunda vez em diante, o jogo abre em **segundos**.
-- Se você trocar de placa de vídeo ou atualizar o driver, uma parte do preparo pode ser feita de novo.
-- Para não esperar na telinha, use **Preparar o jogo agora** na aba **Jogar**: o lançador prepara tudo antes, sem abrir o jogo.
-- **Não feche** o jogo nesse meio tempo, mesmo se a tela ficar preta por alguns instantes. Se passar de uma hora sem mudar nada, veja [Como reportar um problema](#como-reportar-um-problema).
+- Se você trocar de placa de vídeo ou atualizar o driver, o preparo pode ser feito de novo.
+- Você pode **pausar** e **continuar** quando quiser, até em outro dia: o que ficou pronto não se perde. O preparo começa pelo botão **Preparar**, na aba **Jogar**.
+- Se a contagem ficar parada por mais de uma hora, veja [Como reportar um problema](#como-reportar-um-problema).
 
 ## Aparece "Falta a sua tabela BCPack"
 
@@ -88,11 +90,11 @@ Se o arquivo não servir (vazio, tamanho errado ou conteúdo errado), o lançado
 
 1. Na aba **Jogar**, escolha uma **predefinição** mais leve, ou use **Configurar para o meu PC**.
 2. Ligue o **DLSS** (NVIDIA), o **FSR** (AMD) ou o **XeSS** (Intel) num modo como *Equilibrado* ou *Desempenho*.
-3. Deixe a **primeira preparação** terminar: enquanto os shaders são preparados, o jogo engasga mais.
+3. Veja no lançador se o jogo abriu com o **motor de reserva**. Se abriu, ele diz o que falta no seu PC para usar o nativo.
 4. Feche outros programas pesados. No notebook, jogue **na tomada**.
 5. A **geração de quadros** deixa a imagem mais fluida, mas não faz o jogo responder mais rápido.
 
-O que mais pesa é o processador; por isso baixar só a resolução pode mudar pouco. Desligar o ray tracing também pode não dar mais quadros nos perfis Series S e Xbox 360.
+O jogo pede muito do processador e da placa: mude uma coisa de cada vez e compare. Desligar o ray tracing também pode não dar mais quadros nos perfis Series S e Xbox 360.
 
 Aperte **F9** no jogo para ver os quadros por segundo, ou rode o **Benchmark** antes e depois de mudar algo.
 
@@ -216,7 +218,7 @@ O **RivaTuner Statistics Server (RTSS)**, o **MSI Afterburner** e programas pare
 <!-- id: nao-fecha | busca: travou congelou alt f4 gerenciador -->
 
 - Para fechar o jogo a qualquer hora, aperte **Alt+F4**.
-- Se o jogo não responder ao Alt+F4: aperte **Ctrl+Shift+Esc** para abrir o Gerenciador de Tarefas, procure **favela-motor** e clique em **Finalizar tarefa**.
+- Se o jogo não responder ao Alt+F4: aperte **Ctrl+Shift+Esc** para abrir o Gerenciador de Tarefas, procure **favela-jogo** (ou **favela-motor**, se o jogo abriu com o motor de reserva) e clique em **Finalizar tarefa**.
 - O que o jogo já tinha salvo continua guardado. O lançador também faz um backup dos saves quando o jogo fecha (aba **Saves**).
 - O jogo deixa um **registro** (um arquivo de texto com o que aconteceu). Depois de um travamento, use **Reportar problema** no lançador: ele junta esse registro para você. Veja [Como reportar um problema](#como-reportar-um-problema).
 
@@ -241,7 +243,7 @@ Quando sai uma versão nova, o lançador avisa. Clique em **Atualizar agora**: e
 
 Se piorar, use **Voltar à versão anterior** no lançador e [conte o que aconteceu](#como-reportar-um-problema).
 
-Depois de atualizar, a primeira abertura pode demorar mais: parte dos shaders pode ser preparada de novo.
+Depois de atualizar, o jogo pode precisar ser preparado de novo antes de abrir. O lançador avisa. Para a 0.7.0, esse preparo é o do motor novo e leva de meia hora a algumas horas.
 
 ## Tem voz em português?
 
@@ -272,7 +274,7 @@ Se o jogo caiu e você deixou **Enviar registros** ligado, o registro da partida
 
 1. No lançador, clique em **Reportar problema** (no alto da janela).
 2. Se for um erro que o FAVELA já conhece, a janela diz o que tentar primeiro.
-3. Escreva em *O que aconteceu?* o que você fez e o que viu. O resto da janela é tudo o que vai junto: você pode ler, mudar e apagar.
+3. Em *O que aconteceu?*, escolha o mais parecido (o jogo caiu, não abre, está lento…) e, se quiser, conte o que você fez e o que viu. O registro da partida **já vai junto**: abra *Ver tudo o que vai junto* para ler, mudar e apagar.
 4. Clique em **Enviar o relato**. Não precisa de conta no GitHub.
 
 **Como saber se chegou:** aparece **Chegou**, com um código (por exemplo, `K7QM-4TXD`). Guarde o código se estiver falando com alguém do projeto. Se aparecer **Ficou na fila**, não havia conexão ou o limite da hora foi atingido: o relato vai sozinho quando você abrir o lançador de novo. A janela mostra os últimos envios deste PC.

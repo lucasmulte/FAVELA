@@ -6,11 +6,12 @@
 
 | | |
 |---|---|
-| **Windows** | Windows 11, 64 bits |
+| **Windows** | Windows 11, 64 bits, versão 24H2 ou mais nova |
 | **Placa de vídeo** | **NVIDIA RTX recomendada** (DLSS, geração de quadros até 6x nas RTX 50, Reflex). **AMD Radeon:** incluída, mas não testada por nós (FSR 4 nas RX 9000, FSR 3.1 nas outras, Anti-Lag 2). O lançador tem uma tela de *Requisitos* que compara o seu PC |
-| **Processador** | um processador recente e forte (o jogo pesa mais no processador do que na placa) |
+| **Resizable BAR** | ligado na BIOS: *Above 4G Decoding* e *Re-Size BAR* ligados, *CSM* desligado. Sem ele, o jogo abre com o motor de reserva |
+| **Processador** | um processador recente e forte, com AVX2 |
 | **Memória** | testado só com 64 GB de RAM; o mínimo ainda não foi medido |
-| **Disco** | cerca de 10 GB para os dados gráficos preparados |
+| **Disco** | 11 GB livres para a primeira preparação dos dados gráficos |
 | **.NET** | .NET 10 Desktop Runtime (o instalador avisa e abre a página oficial da Microsoft se faltar) |
 | **O jogo** | **a sua própria cópia**, obtida legalmente. O FAVELA nunca copia nem altera o jogo |
 | **Tabela BCPack** | ela **não vem** no instalador: desde a 0.6.18 o lançador a baixa da página de releases do FAVELA (hoje, do anexo da v0.6.17) e só a instala se o tamanho e o SHA-256 conferirem; você também pode apontar o seu próprio arquivo. Sem ela algumas texturas do chão e dos mapas ficam pretas. Veja [Tabela BCPack](#tabela-bcpack) |
@@ -42,14 +43,19 @@ Se preferir fazer à mão: crie a pasta `%LOCALAPPDATA%\FAVELA\bcpack\` e copie 
 
 ## Primeira abertura
 
-Na primeira vez, uma telinha **prepara os shaders** (os programas gráficos do jogo). Isso leva **alguns minutos** (no PC de referência, cerca de 10 na primeira vez, nas duas levas de shaders do jogo, tudo na telinha); das outras vezes o jogo abre bem mais rápido. Se você trocar de placa ou de driver, uma parte pode ser refeita. **Quem atualiza da 0.6.21 ou de antes passa por parte dessa preparação mais uma vez.**
+Antes da primeira partida, o lançador **prepara os shaders** (os programas gráficos do jogo) para a sua placa. Isso leva **de meia hora a algumas horas**, conforme o processador e a placa, e pede uns **11 GB livres**. No nosso PC levou cerca de 29 minutos. Das outras vezes é rápido. **Quem atualiza de uma versão anterior também passa por essa preparação, uma vez.**
 
-Para não esperar na telinha, use **Preparar o jogo agora** na aba Jogar: o lançador prepara os shaders antes, sem abrir o jogo, e você entra pronto. Na telinha, o botão **Uso da CPU** (50% a 100%) deixa o PC mais leve enquanto ela trabalha.
+- Começa pelo botão **Preparar**, na aba **Jogar**, ou quando você clica em **JOGAR**. Uma barra mostra o que falta.
+- Você pode **pausar**, fechar o lançador e **continuar** outro dia: o que ficou pronto não se perde.
+- Trocar de placa, de driver ou de versão do FAVELA pode pedir uma preparação nova. O lançador avisa.
+
+**Se o motor nativo não servir no seu PC**, o lançador diz o motivo e abre o jogo com o motor anterior, que vai junto como reserva. Ele prepara os shaders à parte, do jeito antigo.
 
 ## Problemas comuns
 
 - **Algumas texturas ficam pretas.** Falta a sua tabela BCPack. Veja [Tabela BCPack](#tabela-bcpack).
 - **O JOGAR recusa ou o motor fecha logo ao abrir.** O lançador faz uma checagem antes e explica; confira se o Visual C++ 2015-2022 x64 está atualizado e se o driver da placa é recente.
+- **O jogo abriu com o motor de reserva.** O lançador mostra o motivo. O mais comum é o Resizable BAR desligado na BIOS ou o driver antigo. Depois de arrumar, clique em **Verificar de novo**.
 - **"Sem DirectX 12".** A placa ou o driver não oferece o que o motor exige: atualize o driver.
 - **"O motor não reconhece este jogo".** O executável não é a versão 1.0.2.1 do jogo: escolha a pasta certa.
 - **Os saves "sumiram".** Abra a aba **Saves** e abra sempre o FAVELA pelo atalho FAVELA.

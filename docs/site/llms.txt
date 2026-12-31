@@ -4,12 +4,14 @@
 
 Key facts:
 
-- Engine (`favela-motor.exe`): Rust, translates console graphics and system calls to Windows and DirectX 12 at run time (shader translation to DXIL, ray tracing through DXR on the GPU's RT hardware). Built from community free-software projects of the "larp" family; credits in CREDITOS.md.
+- Native PC engine (`favela-nativo.exe`), since 0.7.0: Rust; the game runs straight on DirectX 12, with the shaders prepared before you play (converted to DXIL ahead of time, ray tracing through DXR on the GPU's RT hardware). The first preparation takes from half an hour to a few hours, once; it can be paused.
+- Reserve engine (`favela-motor.exe`): the previous one, which translates console graphics and system calls while the game runs. The launcher uses it only when the native one cannot open on the PC. Both come from community free-software projects; credits in CREDITOS.md.
+- In the game: F10 menu with a search, comparison photos and fps at the top; "My controller" with a large drawing; a small window with 148 mods; online only in your own room or by invitation, not tested between two PCs.
 - Launcher (`FAVELA.exe`): C#/WPF; finds the game, checks the PC, prepares shaders, manages saves, photos, mods and achievements, one-click self-update.
 - Graphics: NVIDIA RTX recommended (DLSS, DLSS frame generation, Reflex); AMD Radeon (FSR 4 on RX 9000, FSR 3.1, Anti-Lag 2) and Intel XeSS are included but not tested by the project on real AMD or Intel cards.
-- Requirements: Windows 11 64-bit, DirectX 12 GPU, .NET 10 Desktop Runtime, tested only with 64 GB of RAM (minimum not measured), about 10 GB disk, the user's own game copy, and a BCPack table (not in the installer; the launcher downloads it from the project's releases page and checks it, or the user picks a file).
-- Current version: 0.6.33 (see the changelog for what was tested on which hardware).
-- Performance measured by the project on its own test PC: <!--fps-curta-->About 29 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on a laptop with an RTX 5090, in version 0.6.26.<!--/fps-curta--> Not a benchmark of other PCs.
+- Requirements: Windows 11 64-bit (24H2 or newer), DirectX 12 GPU with mesh shaders and Resizable BAR turned on, processor with AVX2, .NET 10 Desktop Runtime, tested only with 64 GB of RAM (minimum not measured), 11 GB of free disk for the first preparation, the user's own game copy, and a BCPack table (not in the installer; the launcher downloads it from the project's releases page and checks it, or the user picks a file).
+- Current version: 0.7.0 (see the changelog for what was tested on which hardware).
+- Performance measured by the project on its own test PC: <!--fps-curta-->About 35 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on 30 December 2026 on a laptop with an RTX 5090, with a build of the 0.7.0 native engine.<!--/fps-curta--> Not a benchmark of other PCs.
 
 ## Site
 
@@ -33,7 +35,7 @@ Key facts:
 ## Source
 
 - [Repository](https://github.com/lucasmulte/FAVELA): engine under GPL-3.0-or-later; the launcher ships as a binary
-- [Engine source](https://github.com/lucasmulte/FAVELA/tree/main/motor): Rust workspace matching the installer build
+- [Native engine source](https://github.com/lucasmulte/FAVELA/tree/main/motor-nativo) and [reserve engine source](https://github.com/lucasmulte/FAVELA/tree/main/motor): Rust workspaces matching the installer build
 
 ## Optional
 
