@@ -3,11 +3,11 @@
 *[Versão em português](PROBLEMAS-CONHECIDOS.md) · [Back to the start](../README.en.md)*
 
 <!--conhecidos-->
-List for version **0.7.1**. If you see another defect, use **Report a problem** in the launcher.
+List for version **0.7.2**. If you see another defect, use **Report a problem** in the launcher.
 
 The picture and sound defects below were seen with the previous engine. We have not checked them one by one in the native engine yet.
 
-- **We did not open 0.7.1 in the game before publishing.** We only ran the automated tests of the code, and part of the picture tests was left out. If something goes wrong, use **Go back to the previous version**, in Settings, or install [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) over it, and send us a report.
+- **We did not open 0.7.1 or 0.7.2 in the game before publishing.** We only ran the automated tests of the code, and part of the picture tests was left out. If something goes wrong, use **Go back to the previous version**, in Settings, or install [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) over it, and send us a report.
 - **A car that turns black for a moment:** in one of our tests on December 20, with an earlier version, two cars lost their texture, turned almost black and came back right away. It was seen once, we do not know the cause yet and there is no fix in this version. If you see it, tell us through **Report a problem**.
 - **Noisy reflections in the rain:** on wet ground, reflections can come out as broken patches and loose dots. Seen with Ray Reconstruction off.
 - **Dark face with some make-up:** in the salon, some make-up leaves the face and ears dark and shiny, and a character can show up like that.

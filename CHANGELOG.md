@@ -2,8 +2,173 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.7.2
+Lançador 0.7.2 + motor <!--motor-0.7.2-->**motor a definir**<!--/motor-->, GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.2/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.2/motor)).
+
+Quem está na 0.6.25 ou mais nova atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+**Motor nativo de PC: o jogo roda direto em DirectX 12, com os shaders preparados antes de jogar.** Esta versão traz para ele o Tequila 2.0.0 e seis consertos do Vodka Continued 1.1.6 Beta 2.
+
+### Leia antes de atualizar
+
+- **Esta versão não foi aberta por nós no jogo antes de publicar.** Só rodamos os testes automáticos do código, e parte dos testes de imagem ficou de fora porque precisa da placa de vídeo livre. Se algo der errado, volte para a versão anterior e mande um relato pelo **Reportar problema**.
+- **Ainda não medimos esta versão no jogo.** Não prometemos mais FPS.
+- **O jogo é preparado de novo, uma vez.** O lançador percebe o motor novo sozinho, e o botão JOGAR vira PREPARAR. Clique nele: o jogo é preparado e abre no fim. Leva de meia hora a algumas horas e pode pedir até 11 GB livres. Dá para pausar e continuar.
+- **O path tracing antigo saiu.** No lugar dele entrou o VIPT, que vem desligado. Quem usava o antigo precisa ligar o novo no F10.
+
+### Como voltar
+
+- No lançador, abra **Configurações** e clique em **Voltar à versão anterior**. O FAVELA guarda a versão que você tinha quando você atualiza pelo botão dele, e copia os seus saves antes de trocar.
+- Ou instale a [0.7.1](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.1) por cima. A última que nós abrimos no jogo antes de publicar é a [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0). Saves, ajustes e mods ficam.
+- Nos dois casos, o jogo é preparado mais uma vez.
+
+### Menos quedas e travadas
+
+- **Placa de vídeo presa em 100% na abertura**, com o jogo parado: corrigido.
+- **Ray tracing mais seguro:** o motor confere de quem é cada pedaço de memória antes de usar ou soltar.
+- **Quedas do próprio jogo:** entraram mais proteções, para objetos que somem no meio de um trabalho e para FPS alto.
+- **Com muitos mods:** o jogo abre mesmo quando eles ocupam a parte da memória de que ele precisa.
+- **Save cortado** quando o jogo saía da frente: corrigido.
+
+### Imagem
+
+- **O reflexo na água volta a aparecer** com a iluminação global no Ultra ou com o reflexo em detalhe total.
+- **Água, cordas e chuva na velocidade certa** com FPS alto.
+- **A sombra de portão aberto não pisca mais**, e as árvores não somem antes de a versão de longe aparecer.
+- **Cabos de energia** na espessura certa, **chuva** sem pontinhos quebrados e **vidro debaixo da água** mais limpo.
+- **Folhas finas e cordões de luz** mais nítidos com DLSS, e janelas de prédios distantes piscando menos.
+
+### Memória e processador
+
+- **Menos memória de vídeo:** um modo econômico liga sozinho em placas NVIDIA de até 12 GB, e o ray tracing e o cabelo ocupam menos.
+- **Liberar memória da placa agora:** opção nova no F10, sem carregar o save de novo.
+- **Menos trabalho para o processador** em animação, lâmpadas e ray tracing. Não medimos quanto isso rende.
+
+### Novidades no F10
+
+Quase tudo aqui vem desligado ou igual a antes. Você liga se quiser.
+
+- **Ajustar ao meu PC:** testa o jogo na sua máquina e procura os ajustes mais bonitos para os quadros por segundo que você escolher. Uma linha desfaz tudo.
+- **Câmera livre para fotos**, na tecla End: pare o mundo, voe, mude a hora e o clima.
+- **Path tracing VIPT**, com quatro níveis e comparação lado a lado. Pede muito da placa.
+- **DualSense:** sentir o asfalto, as pancadas e a porta do carro, e gatilho diferente para cada arma.
+- **Qualquer controle:** gatilho gasto pode contar como apertado até o fim, e a vibração vai até 200%.
+- **Lâmpadas calmas na água**, para quem usa o ray tracing máximo.
+- **Geração de quadros 5x e 6x** na RTX 50. Se falhar, o jogo volta para 4x.
+- **Posição do contador nos quatro cantos**, e escolha da tecla que abre o menu.
+
+### Mudou de jeito
+
+- As teclas a pé, ligadas no F5 dentro do carro, agora terminam quando você sai dele.
+
+### Ainda não foi provado
+
+- **Tudo desta lista, no jogo.** As melhorias vêm dos autores do Tequila e do Vodka Continued. Nós só rodamos os testes do código. O Vodka Continued 1.1.6 Beta 2 é versão de teste, e os autores avisam isso.
+- **O path tracing VIPT** não passou no nosso teste sem placa de vídeo: o tempo acabou antes do fim.
+- **Placas AMD e Intel, e processadores AMD:** sem teste nosso.
+- **Online e co-op:** jogue pela sua própria sala ou por convite. Nesta versão, nada disso foi testado.
+- O que já faltava provar na [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) e na 0.7.1 continua faltando.
+
+Se o motor novo não abrir no seu PC, o lançador diz o motivo e usa o motor de reserva, que é o mesmo da 0.7.0.
+
+### Obrigado a quem fez
+
+Esta versão existe por causa do **Tequila**, de recompdev, do **Vodka Continued**, de ClemEsBot1, do **VIPT**, de noasden, e do **Tequila-FPS**, de Skalle-Per (GPL-3.0), e de todos que mandaram consertos para eles. Quem trouxe o quê está em [CREDITOS.md](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md).
+
+### Instalar
+
+Baixe o `FAVELA-Setup-0.7.2.exe`. O instalador não tem assinatura digital, então o Windows pode mostrar um aviso. O SHA-256 está nesta página, para você conferir o arquivo. Você precisa da sua própria cópia do jogo, obtida legalmente: não há arquivo do jogo aqui nem no instalador.
+
+Motor nativo, commit `e7959c9`. Motor de reserva **FAVELA-50**, commit `2d17f32`, sem mudança.
+
+### ☕ Apoie o FAVELA
+
+O FAVELA é grátis e continua grátis. Se ele fez seu jogo rodar melhor e você quiser ajudar a manter o trabalho, pode me pagar um café: https://ko-fi.com/favelaa. Obrigado!
+
+### English
+
+From 0.6.25 or newer, update with one click in the launcher. Saves, settings and mods stay as they are.
+
+**A native PC engine: the game runs straight on DirectX 12, with the shaders prepared before you play.** This version brings it Tequila 2.0.0 and six fixes of Vodka Continued 1.1.6 Beta 2.
+
+**Read before you update**
+
+- **We did not open it in the game before publishing.** We only ran the automated tests of the code, and part of the picture tests was left out because they need a free graphics card. If something goes wrong, go back to the previous version and send us a report with **Report a problem**.
+- **We have not measured this version in the game yet.** We do not promise more FPS.
+- **The game is prepared again, once.** The launcher notices the new engine by itself, and the PLAY button becomes PREPARE. Click it: the game is prepared and opens when it is done. It takes from half an hour to a few hours and may need up to 11 GB free. You can pause and go on later.
+- **The old path tracing is gone.** VIPT takes its place, and it is off by default. If you used the old one, turn the new one on in F10.
+
+**How to go back**
+
+- In the launcher, open **Settings** and click **Go back to the previous version**. FAVELA keeps the version you had when you update with its button, and copies your saves before it changes anything.
+- Or install [0.7.1](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.1) over it. The last one we opened in the game before publishing is [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0). Saves, settings and mods stay.
+- Either way, the game is prepared once more.
+
+**Fewer crashes and hangs**
+
+- **Graphics card stuck at 100% at the start**, with the game standing still: fixed.
+- **Safer ray tracing:** the engine checks who owns each piece of memory before it uses it or lets it go.
+- **Crashes of the game itself:** more guards, for objects that vanish while work is waiting for them and for high frame rates.
+- **With many mods:** the game opens even when they take the part of memory it needs.
+- **A save cut off** when the game was put aside: fixed.
+
+**Picture**
+
+- **Reflections in water are back** with global illumination on Ultra or reflections in full detail.
+- **Water, ropes and rain at the right speed** at high frame rates.
+- **The shadow of an open gate no longer flickers**, and trees no longer vanish before their distant version appears.
+- **Power cables** have the right thickness, **rain** has no broken dots, and **glass under water** is clearer.
+- **Thin leaves and light ropes** are sharper with DLSS, and windows in far buildings flicker less.
+
+**Memory and processor**
+
+- **Less video memory:** a saving mode turns itself on with NVIDIA cards of up to 12 GB, and ray tracing and hair take less.
+- **Free the card's memory now:** a new choice in F10, without loading the save again.
+- **Less work for the processor** in animation, lamps and ray tracing. We have not measured what it gives.
+
+**New in F10**
+
+Almost everything here is off, or the same as before, until you change it.
+
+- **Fit to my PC:** tests the game on your machine and looks for the best-looking settings for the frame rate you choose. One row undoes it all.
+- **Free camera for photos**, on the End key: stop the world, fly, change the hour and the weather.
+- **VIPT path tracing**, with four levels and a side-by-side comparison. It asks a lot of the card.
+- **DualSense:** feel the road, the hits and the car's door, and a different trigger for each weapon.
+- **Any controller:** a worn trigger can count as fully pressed, and vibration goes up to 200%.
+- **Calmer lamps in water**, for those who use maximum ray tracing.
+- **Frame generation at 5x and 6x** on RTX 50. If it fails, the game goes back to 4x.
+- **The counter in any of the four corners**, and a choice of the key that opens the menu.
+
+**Works differently now**
+
+- The on-foot keys, turned on with F5 inside a car, now end when you leave it.
+
+**Not proven yet**
+
+- **Everything on this list, in the game.** The improvements come from the authors of Tequila and Vodka Continued. We only ran the tests of the code. Vodka Continued 1.1.6 Beta 2 is a test version, and its authors say so.
+- **VIPT path tracing** did not pass our test without a graphics card: time ran out before it ended.
+- **AMD and Intel graphics cards, and AMD processors:** not tested by us.
+- **Online and co-op:** play in your own room or by invitation. None of it was tested in this version.
+- What was still to be proven in [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) and in 0.7.1 still is.
+
+If the new engine does not open on your PC, the launcher says why and uses the reserve engine, which is the same as in 0.7.0.
+
+**Thanks to those who made it**
+
+This version exists because of **Tequila**, by recompdev, **Vodka Continued**, by ClemEsBot1, **VIPT**, by noasden, and **Tequila-FPS**, by Skalle-Per (GPL-3.0), and of everyone who sent them fixes. Who brought what is in [CREDITOS.md](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md).
+
+**Install**
+
+Download `FAVELA-Setup-0.7.2.exe`. The installer is not digitally signed, so Windows may show a warning. Its SHA-256 is on this page, so you can check the file. You need your own copy of the game, obtained legally: there are no game files here or in the installer.
+
+Native engine, commit `e7959c9`. Reserve engine **FAVELA-50**, commit `2d17f32`, unchanged.
+
+**☕ Support FAVELA**
+
+FAVELA is free and stays free. If it made your game run better and you want to help keep the work going, you can buy me a coffee: https://ko-fi.com/favelaa. Thank you!
+
 ## 0.7.1
-Lançador 0.7.1 + motor <!--motor-0.7.1-->FAVELA nativo (commit [`32e435d`](motor-nativo/LEIA-ME-FAVELA.md)) e, de reserva, o **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.1/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.1/motor)).
+Lançador 0.7.1 + motor FAVELA nativo (commit [`32e435d`](https://github.com/lucasmulte/FAVELA/tree/v0.7.1/motor-nativo)) e, de reserva, o **FAVELA-50** (commit [`2d17f32`](https://github.com/lucasmulte/FAVELA/tree/v0.7.1/motor)), GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.1/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.1/motor)).
 
 Quem está na 0.6.25 ou mais nova atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 

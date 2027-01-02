@@ -12,7 +12,7 @@ Todos os números abaixo são do nosso PC: notebook com **NVIDIA RTX 5090** e **
 | 0.7.0, motor nativo | pesada, sempre a mesma | 4K, ray tracing, DLSS Equilibrado | desligada | **28,7 ms por quadro, cerca de 35 fps** | 33,0 ms |
 | 0.6.33 | a mesma | a mesma | desligada | 39,4 ms por quadro, cerca de 25 fps | 65,2 ms |
 
-Medido em 30/12/2026, numa varanda com a rua cheia, de dia. É a média de 2 partidas de cada versão, com outros programas abertos no PC. O motor nativo era uma montagem anterior à publicada; em 31/12, outra mais nova fez 29,3 ms na mesma varanda. A final não foi comparada de novo com a 0.6.33. A 0.7.1 ainda não foi medida. **1% pior** quer dizer que um quadro em cada cem demorou mais que isso.
+Medido em 30/12/2026, numa varanda com a rua cheia, de dia. É a média de 2 partidas de cada versão, com outros programas abertos no PC. O motor nativo era uma montagem anterior à publicada; em 31/12, outra mais nova fez 29,3 ms na mesma varanda. A final não foi comparada de novo com a 0.6.33. A 0.7.1 e a 0.7.2 ainda não foram medidas. **1% pior** quer dizer que um quadro em cada cem demorou mais que isso.
 <!--/fps-detalhe-->
 
 - **Quadros do jogo** são os que o jogo desenha. São eles que contam aqui.

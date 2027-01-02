@@ -2,7 +2,7 @@
 
 *[Versão em português](PERGUNTAS-COMUNS.md)*
 
-Short answers to what comes up most, checked for version 0.7.0 (0.7.1 changed only the native engine). If your question is not here, see [How to report a problem](#how-to-report-a-problem).
+Short answers to what comes up most, checked for version 0.7.0 (0.7.1 and 0.7.2 changed only the native engine). If your question is not here, see [How to report a problem](#how-to-report-a-problem).
 
 - [Will it run on my PC?](#will-it-run-on-my-pc)
 - [The game does not open](#the-game-does-not-open)
@@ -33,7 +33,7 @@ Short answers to what comes up most, checked for version 0.7.0 (0.7.1 changed on
 
 We measured only **one PC**, so we cannot promise anything for the others.
 
-- **What we measured:** <!--fps-curta-->About 35 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on 30 December 2026 on a laptop with an RTX 5090, with a build of the 0.7.0 native engine. 0.7.1 has not been measured yet.<!--/fps-curta--> That laptop has the 24 GB RTX 5090 Laptop, the Core Ultra 9 290HX Plus and 64 GB of RAM. Other PCs were not measured.
+- **What we measured:** <!--fps-curta-->About 35 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on 30 December 2026 on a laptop with an RTX 5090, with a build of the 0.7.0 native engine. 0.7.1 and 0.7.2 have not been measured yet.<!--/fps-curta--> That laptop has the 24 GB RTX 5090 Laptop, the Core Ultra 9 290HX Plus and 64 GB of RAM. Other PCs were not measured.
 - **What is required:** 64-bit Windows 11 and a graphics card with DirectX 12 and "enhanced barriers" (a driver feature). Without them, the game does not open.
 - **What the native engine also uses:** Resizable BAR turned on in the BIOS, mesh shaders, Windows 11 24H2 and a processor with AVX2. If something is missing, the launcher says why and the game opens with the previous engine, which comes along in reserve.
 - **Weaker PCs, AMD and Intel cards:** not tested. The game is heavy on the processor.
@@ -243,7 +243,7 @@ When a new version comes out, the launcher tells you. Click **Update now**: it b
 
 If it gets worse, use **Go back to the previous version** in the launcher and [tell us what happened](#how-to-report-a-problem).
 
-After an update, the game may have to be prepared again before it opens. The launcher says so. It was so in 0.7.0, with the new engine, and it is so in 0.7.1: once, from half an hour to a few hours. Going back to the previous version also asks for another preparation.
+After an update, the game may have to be prepared again before it opens. The launcher says so. It was so in 0.7.0, with the new engine, and it is so again in 0.7.1 and in 0.7.2: once, from half an hour to a few hours. Going back to the previous version also asks for another preparation.
 
 ## Is there Portuguese voice?
 
