@@ -7,14 +7,16 @@
 //! A chunk of up to 61,441 bytes takes slots of 4 KiB in a page it shares with others of its kind. A larger one takes whole pages, from an address
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
 use std::collections::hash_map::Entry as HashEntry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::render::fast::Map as FastMap;
 use super::memory::{self, PAGE};
 
+const GIB: u64 = 1 << 30;
+const MIB: usize = 1 << 20;
 const SLOT: usize = 4 << 10;
 const SLOTS: u32 = (PAGE / SLOT) as u32;
 /// From this size on a chunk has pages of its own.
@@ -22,30 +24,82 @@ const LARGE: u64 = 61_442;
 /// The sizes of blocks: 1, 2, 4 … 2^20 pages.
 const ORDERS: usize = 21;
 /// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it.
-const KEPT: usize = 256 << 20;
+const KEPT: usize = 256 * MIB;
+const KEPT_MID: usize = 512 * MIB;
+const KEPT_HIGH_MID: usize = 1536 * MIB;
+const KEPT_HIGH: usize = 2048 * MIB;
+/// Available physical RAM threshold below which excess `Kept` pages are drained off-lock.
+const TRIM_AVAIL_THRESHOLD: u64 = 4 * GIB;
+/// Target cap for `Kept` pages when draining under physical RAM pressure.
+const TRIM_KEPT_CAP: usize = 512 * MIB;
+/// Minimum interval between low-RAM pressure checks in `frame()`.
+const TRIM_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How often in a row a list may be refused before the thread that asks waits for something to come back, and how long it does. (It asks again at
 /// once, and those who would give something back have to get their turn.)
 const PATIENCE: u32 = 16;
 const MOMENT: Duration = Duration::from_millis(1);
 
-fn physical_memory() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX};
-
-    // Windows can report slightly less than 24 GiB usable on a machine with 24 GiB installed.
-    let mut kib = 0;
-    // SAFETY: both queries write to local storage of the required size.
-    unsafe {
-        if GetPhysicallyInstalledSystemMemory(&mut kib) != 0 {
-            return kib.saturating_mul(1024);
-        }
-        let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        if GlobalMemoryStatusEx(&mut all) != 0 { all.ullTotalPhys } else { 0 }
-    }
+/// Whether adaptive RAM-tiered `Kept` sizing, low-RAM off-lock `Kept` draining, and
+/// waiter-guarded `CAME_BACK` notification are enabled (`TEQUILA_STREAMED_ADAPTIVE_KEPT`,
+/// Tier 1, default on; `0` or `TEQUILA_FPS_ALL=0` restores legacy behavior).
+pub(crate) fn streamed_adaptive_kept_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        larp_core::fps::enabled("TEQUILA_STREAMED_ADAPTIVE_KEPT", larp_core::fps::Tier::Tier1, true)
+    })
 }
 
+fn physical_memory_status() -> (u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: both queries write to local storage of the required size.
+    let (usable, avail) = unsafe {
+        if GlobalMemoryStatusEx(&mut all) != 0 { (all.ullTotalPhys, all.ullAvailPhys) } else { (0, 0) }
+    };
+    // Windows can report slightly less than 24 GiB usable on a machine with 24 GiB installed.
+    let mut kib = 0;
+    // SAFETY: writes to local storage.
+    let total = if unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0 {
+        kib.saturating_mul(1024).max(usable)
+    } else {
+        usable
+    };
+    (total, avail)
+}
+
+fn available_physical_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: writes to local storage of the required size.
+    (unsafe { GlobalMemoryStatusEx(&mut all) } != 0).then_some(all.ullAvailPhys)
+}
+
+fn kept_bytes_adaptive(ram: u64, avail: u64, asked: Option<&str>, adaptive: bool) -> usize {
+    let usual = if adaptive {
+        if ram <= 16 * GIB {
+            KEPT
+        } else if ram < 28 * GIB {
+            KEPT_MID
+        } else if avail >= 10 * GIB {
+            KEPT_HIGH
+        } else if avail >= 7 * GIB {
+            KEPT_HIGH_MID
+        } else {
+            KEPT_MID
+        }
+    } else if ram >= 24 * GIB {
+        2 * KEPT
+    } else {
+        KEPT
+    };
+    asked.and_then(|v| v.trim().parse::<usize>().ok()).and_then(|mb| mb.checked_mul(MIB)).unwrap_or(usual)
+}
+
+#[cfg(test)]
 fn kept_bytes(ram: u64, asked: Option<&str>) -> usize {
-    let usual = if ram >= 24 << 30 { 2 * KEPT } else { KEPT };
-    asked.and_then(|v| v.trim().parse::<usize>().ok()).and_then(|mb| mb.checked_mul(1 << 20)).unwrap_or(usual)
+    kept_bytes_adaptive(ram, 0, asked, false)
 }
 
 // ---- The engine's list ---------------------------------------------------------------------------------------------------------------------
@@ -296,7 +350,7 @@ impl Kept {
         }
     }
 
-    fn evict(&mut self, page: u32, pages: u32, mut gone: impl FnMut(u32, u32)) {
+    fn evict(&mut self, page: u32, pages: u32, gone: impl FnMut(u32, u32)) {
         for p in page..page + pages {
             self.is[(p / 64) as usize] |= 1 << (p % 64);
             if let Some(live) = &mut self.live {
@@ -304,8 +358,36 @@ impl Kept {
             }
         }
         self.pages += pages;
+        if self.live.is_none() {
+            self.order.push_back((page, pages));
+        }
+        self.evict_excess(self.most, gone);
+    }
+
+    fn drain_to(&mut self, limit: u32, mut gone: impl FnMut(u32, u32)) {
+        let mut pending: Option<(u32, u32)> = None;
+        let join = self.coalesce;
+        self.evict_excess(limit, |at, n| {
+            if !join {
+                return gone(at, n);
+            }
+            if let Some((start, len)) = pending {
+                if start + len == at || at + n == start {
+                    pending = Some((start.min(at), len + n));
+                    return;
+                }
+                gone(start, len);
+            }
+            pending = Some((at, n));
+        });
+        if let Some((at, n)) = pending {
+            gone(at, n);
+        }
+    }
+
+    fn evict_excess(&mut self, limit: u32, mut gone: impl FnMut(u32, u32)) {
         if let Some(live) = &mut self.live {
-            while self.pages > self.most {
+            while self.pages > limit {
                 let mut first = live.first;
                 loop {
                     let p = live.first;
@@ -323,8 +405,7 @@ impl Kept {
             }
             return;
         }
-        self.order.push_back((page, pages));
-        while self.pages > self.most {
+        while self.pages > limit {
             let Some((from, n)) = self.order.pop_front() else { return };
             let mut run = 0;
             for p in from..from + n {
@@ -407,68 +488,6 @@ fn fast_map_enabled() -> bool {
     *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_STREAMED_FAST_MAP", larp_core::fps::Tier::Tier0, true))
 }
 
-/// Multiplicative folding hasher matching `render::fast::Sum` for internal page indices
-/// (`render::fast` is module-private to `render`).
-#[derive(Clone, Copy)]
-struct FastSum(u64);
-
-impl Default for FastSum {
-    #[inline]
-    fn default() -> Self {
-        Self(0x243f_6a88_85a3_08d3)
-    }
-}
-
-impl FastSum {
-    #[inline]
-    fn add(&mut self, word: u64) {
-        let product = u128::from(self.0 ^ word) * 0x9e37_79b9_7f4a_7c15;
-        self.0 = product as u64 ^ (product >> 64) as u64;
-    }
-}
-
-impl Hasher for FastSum {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (words, rest) = bytes.as_chunks::<8>();
-        for w in words {
-            self.add(u64::from_le_bytes(*w));
-        }
-        if !rest.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(tail));
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, n: u8) {
-        self.add(u64::from(n));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, n: u32) {
-        self.add(u64::from(n));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, n: u64) {
-        self.add(n);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, n: usize) {
-        self.add(n as u64);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastSum>>;
-
 enum ReleaseResult {
     Missing,
     Updated,
@@ -477,12 +496,12 @@ enum ReleaseResult {
 
 enum SharedMap {
     Fast(FastMap<u32, Shared>),
-    Tree(BTreeMap<u32, Shared>),
+    Tree(Box<BTreeMap<u32, Shared>>),
 }
 
 impl SharedMap {
     fn new(fast: bool) -> Self {
-        if fast { Self::Fast(FastMap::default()) } else { Self::Tree(BTreeMap::new()) }
+        if fast { Self::Fast(FastMap::default()) } else { Self::Tree(Box::new(BTreeMap::new())) }
     }
 
     #[cfg(test)]
@@ -640,6 +659,8 @@ struct Pool {
     /// The lists build up work under the lock. Only the thread taking the batch runs it.
     off_lock: bool,
     smooth: bool,
+    adaptive_kept: bool,
+    last_trim_check: Option<Instant>,
     cold: Vec<(u32, u32)>,
     evicted: Vec<(u32, u32)>,
     /// All batches' outstanding decommits, by first page, with their exclusive ends.
@@ -665,6 +686,7 @@ struct Counts {
     over_budget: u64,
     no_room: u64,
     landed_late: u64,
+    impossible_repeats: u64,
     lock_us: u64,
     commits: u64,
     decommits: u64,
@@ -680,6 +702,8 @@ impl Pool {
             kept: Kept::new(pages, (KEPT / PAGE) as u32),
             off_lock: false,
             smooth: false,
+            adaptive_kept: false,
+            last_trim_check: None,
             cold: Vec::new(),
             evicted: Vec::new(),
             reserved: BTreeMap::new(),
@@ -695,10 +719,16 @@ impl Pool {
         }
     }
 
+    #[cfg(test)]
     fn optimize(&mut self, ram: u64, asked: Option<&str>) {
+        self.optimize_with(ram, 0, asked, false);
+    }
+
+    fn optimize_with(&mut self, ram: u64, avail: u64, asked: Option<&str>, adaptive: bool) {
         self.off_lock = true;
         self.smooth = super::reads::enabled("LARP_PC_STREAM_SMOOTH");
-        self.kept.most = (kept_bytes(ram, asked) / PAGE).min(self.pages as usize) as u32;
+        self.adaptive_kept = adaptive;
+        self.kept.most = (kept_bytes_adaptive(ram, avail, asked, adaptive) / PAGE).min(self.pages as usize) as u32;
     }
 
     fn address(&self, page: u32) -> usize {
@@ -720,6 +750,37 @@ impl Pool {
             TOTAL_OVER_BUDGET.fetch_add(1, Relaxed);
         }
         yes
+    }
+
+    /// Logs callers once per process when a refusal cannot fit even though at least a third of the pool is free.
+    fn note_impossible(&mut self, promised: u64, chunks: usize, largest: u64) {
+        let (used, budget) = (self.figures.used.load(Relaxed), self.figures.budget.load(Relaxed));
+        let free = budget.saturating_sub(used);
+        if promised > budget || (promised > free && free >= budget / 3) {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                let mut frames = [std::ptr::null_mut(); 8];
+                // SAFETY: local buffer of 8 pointers.
+                let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, 8, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+                let base = super::base();
+                let callers = frames[..n]
+                    .iter()
+                    .map(|&p| {
+                        let addr = p as usize;
+                        if base != 0 && addr >= base && addr - base < 0x1000_0000 { format!("+{:#x}", addr - base) } else { format!("{addr:#x}") }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                tracing::warn!(
+                    "streamed memory: refused request of {} MiB ({chunks} chunks, largest {} MiB) with {} of {} MiB free (further repeats counted); callers: {callers}",
+                    promised >> 20,
+                    largest >> 20,
+                    free >> 20,
+                    budget >> 20
+                );
+            }
+            self.counts.impossible_repeats += 1;
+        }
     }
 
     fn charge(&self, pages: u32) {
@@ -850,6 +911,8 @@ impl Pool {
         let large = chunks.clone().map(|i| list.bytes(i)).filter(|&bytes| bytes >= LARGE);
         let mut promised = large.fold(0u64, |sum, bytes| sum.saturating_add(u64::from(pages_of(bytes)) * PAGE as u64));
         if !self.allowed(promised) {
+            let largest = chunks.clone().map(|i| list.bytes(i)).max().unwrap_or(0);
+            self.note_impossible(promised, chunks.len(), largest);
             return false;
         }
         // Each pending range needs the readers' places lock. Scan once per list, not once
@@ -992,6 +1055,8 @@ mod place {
 
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
+/// Active waiters sleeping in `CAME_BACK.wait_timeout`, mutated while holding `POOL`.
+static WAITERS: AtomicU32 = AtomicU32::new(0);
 static ASKED: OnceLock<Asked> = OnceLock::new();
 static FIGURES_USED_PTR: AtomicUsize = AtomicUsize::new(0);
 static FIGURES_BUDGET_PTR: AtomicUsize = AtomicUsize::new(0);
@@ -1171,11 +1236,107 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         let mut pool = Pool::new(at, bytes, figures, awaited);
         if super::reads::pool_opt() {
-            pool.optimize(physical_memory(), std::env::var("LARP_PC_STREAM_KEPT_MB").ok().as_deref());
+            let (ram, avail) = physical_memory_status();
+            pool.optimize_with(
+                ram,
+                avail,
+                std::env::var("LARP_PC_STREAM_KEPT_MB").ok().as_deref(),
+                streamed_adaptive_kept_enabled(),
+            );
         }
-        tracing::info!(off_lock = pool.off_lock, kept_mib = pool.kept.most as usize * PAGE >> 20, smooth = pool.smooth, "streamed memory: pool configuration");
+        tracing::info!(
+            off_lock = pool.off_lock,
+            kept_mib = pool.kept.most as usize * PAGE >> 20,
+            smooth = pool.smooth,
+            adaptive_kept = pool.adaptive_kept,
+            "streamed memory: pool configuration"
+        );
         POOL.set(Mutex::new(pool)).is_ok()
     }
+}
+
+/// Panic-safe guard tracking active waiters inside `CAME_BACK.wait_timeout`.
+struct WaiterGuard<'a>(&'a AtomicU32);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(waiters: &'a AtomicU32) -> Self {
+        waiters.fetch_add(1, AcqRel);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Release);
+    }
+}
+
+/// Sleeps on `condvar` while keeping `waiters` incremented across the wait under `POOL` serialization.
+fn wait_for_return(pool: MutexGuard<'_, Pool>, condvar: &Condvar, waiters: &AtomicU32, timeout: Duration) {
+    let guard = WaiterGuard::enter(waiters);
+    let returned = condvar.wait_timeout(pool, timeout);
+    // Decrement while still holding the re-acquired mutex guard (if not poisoned) before releasing the lock.
+    drop(guard);
+    drop(returned);
+}
+
+/// Completes a return batch off-lock, sampling `waiters` while holding `POOL` so no waiter can miss a wake.
+fn finish_give_back(
+    mutex: &Mutex<Pool>,
+    pool: MutexGuard<'_, Pool>,
+    empty: impl FnMut(usize, usize),
+    condvar: &Condvar,
+    waiters: &AtomicU32,
+    guard_notify: bool,
+) -> bool {
+    let pool = decommit(mutex, pool, empty);
+    let notify = !guard_notify || waiters.load(Acquire) != 0;
+    drop(pool);
+    if notify {
+        condvar.notify_all();
+    }
+    notify
+}
+
+/// Under low physical memory (`avail_phys < 4 GiB`), lowers `kept.most` to `cap_pages`
+/// and drains excess `Kept` pages off-lock through `decommit`.
+fn trim_pool_kept(
+    mutex: &Mutex<Pool>,
+    avail_phys: u64,
+    cap_pages: u32,
+    mut empty: impl FnMut(usize, usize),
+) -> u32 {
+    if avail_phys >= TRIM_AVAIL_THRESHOLD {
+        return 0;
+    }
+    let mut pool = lock(mutex);
+    if !pool.adaptive_kept {
+        return 0;
+    }
+    pool.kept.most = pool.kept.most.min(cap_pages);
+    let before = pool.kept.pages;
+    if before <= cap_pages {
+        return 0;
+    }
+    let at = pool.at;
+    let off_lock = pool.off_lock;
+    let mut direct_decommits = 0u64;
+    let p = &mut *pool;
+    p.kept.drain_to(cap_pages, |page, pages| {
+        if off_lock {
+            p.reserved.insert(page, page + pages);
+            p.evicted.push((page, pages));
+        } else {
+            direct_decommits += 1;
+            empty(at + page as usize * PAGE, pages as usize * PAGE);
+        }
+    });
+    p.counts.decommits += direct_decommits;
+    let drained = before - p.kept.pages;
+    if off_lock {
+        drop(decommit(mutex, pool, empty));
+    }
+    drained
 }
 
 /// Whether the pool is larger than so many bytes now.
@@ -1186,11 +1347,27 @@ pub(super) fn larger_than(bytes: u64) -> bool {
 
 /// A frame is over. (If somebody is at the pool just now, the next one is early enough.)
 pub(super) fn frame() {
-    let Some(pool) = POOL.get().and_then(|pool| pool.try_lock().ok()) else { return };
+    let Some(mutex) = POOL.get() else { return };
+    let Ok(mut pool) = mutex.try_lock() else { return };
     let now = pool.figures.budget.load(Relaxed);
     let next = super::pool_size::frame(now, pool.figures.used.load(Relaxed));
     if next != now {
         pool.figures.budget.store(next, Relaxed);
+    }
+    let cap_pages = (TRIM_KEPT_CAP / PAGE) as u32;
+    if pool.adaptive_kept
+        && pool.last_trim_check.is_none_or(|t| t.elapsed() >= TRIM_CHECK_INTERVAL)
+    {
+        pool.last_trim_check = Some(Instant::now());
+        let check_pressure = pool.kept.pages > cap_pages || pool.kept.most > cap_pages;
+        drop(pool);
+        if check_pressure
+            && let Some(avail) = available_physical_memory()
+            && avail < TRIM_AVAIL_THRESHOLD
+            && trim_pool_kept(mutex, avail, cap_pages, memory::empty) > 0
+        {
+            super::trim::pressed();
+        }
     }
 }
 
@@ -1205,7 +1382,7 @@ extern "system" fn hand_out(_orders: usize, list: *mut u8) -> bool {
     }
     pool.refused_in_a_row += 1;
     if pool.refused_in_a_row > PATIENCE {
-        drop(CAME_BACK.wait_timeout(pool, MOMENT));
+        wait_for_return(pool, &CAME_BACK, &WAITERS, MOMENT);
     }
     false
 }
@@ -1221,12 +1398,14 @@ extern "system" fn give_back(_orders: usize, list: *mut u8) {
             crate::render::memory_goes(list.address(i) + stays, bytes - stays);
         }
     }
+    let guard_notify = streamed_adaptive_kept_enabled();
     if let Some(mutex) = POOL.get() {
         let mut pool = lock(mutex);
         pool.give_back(list);
-        drop(decommit(mutex, pool, memory::empty));
+        finish_give_back(mutex, pool, memory::empty, &CAME_BACK, &WAITERS, guard_notify);
+    } else if !guard_notify {
+        CAME_BACK.notify_all();
     }
-    CAME_BACK.notify_all();
 }
 
 /// Which of the console's pages lie behind an address: none do.
@@ -1255,7 +1434,7 @@ pub(super) fn line() -> String {
         counts.no_room,
         counts.landed_late,
         counts.lock_us, counts.commits, counts.decommits,
-    )
+    ) + &if counts.impossible_repeats > 0 { format!("; {} impossible requests", counts.impossible_repeats) } else { String::new() }
 }
 
 /// # Safety
@@ -1698,5 +1877,231 @@ mod return_tests {
         let tree_log = run(false);
         assert!(!fast_log.is_empty());
         assert_eq!(fast_log, tree_log, "TEQUILA_STREAMED_FAST_MAP must match BTreeMap page selection");
+    }
+
+    #[test]
+    fn shared_map_tree_legacy_variant_is_boxed_and_matches_fast() {
+        assert_eq!(
+            std::mem::size_of::<Box<BTreeMap<u32, Shared>>>(),
+            std::mem::size_of::<usize>(),
+        );
+        let mut fast = SharedMap::new(true);
+        let mut tree = SharedMap::new(false);
+        let mut fast_rooms: [[BTreeSet<u32>; SLOTS as usize + 1]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new()));
+        let mut tree_rooms: [[BTreeSet<u32>; SLOTS as usize + 1]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new()));
+
+        assert!(fast.is_empty() && tree.is_empty());
+        assert!(!fast.set(4, Side::Processor, mask(0, 3), &mut fast_rooms[Side::Processor as usize]));
+        assert!(!tree.set(4, Side::Processor, mask(0, 3), &mut tree_rooms[Side::Processor as usize]));
+        assert_eq!(fast.len(), tree.len());
+        assert_eq!(fast.get(&4).map(|s| (s.side, s.used)), tree.get(&4).map(|s| (s.side, s.used)));
+        assert_eq!(fast_rooms, tree_rooms);
+
+        let f_slot = fast.take_slots(4, 2, &mut fast_rooms[Side::Processor as usize]);
+        let t_slot = tree.take_slots(4, 2, &mut tree_rooms[Side::Processor as usize]);
+        assert_eq!(f_slot, t_slot);
+        assert_eq!(f_slot, Some(3));
+        assert_eq!(fast_rooms, tree_rooms);
+
+        let f_rel = fast.release_slots(4, mask(0, 3), &mut fast_rooms);
+        let t_rel = tree.release_slots(4, mask(0, 3), &mut tree_rooms);
+        assert!(matches!((f_rel, t_rel), (ReleaseResult::Updated, ReleaseResult::Updated)));
+        assert_eq!(fast_rooms, tree_rooms);
+
+        let f_end = fast.release_slots(4, mask(3, 2), &mut fast_rooms);
+        let t_end = tree.release_slots(4, mask(3, 2), &mut tree_rooms);
+        assert!(matches!((f_end, t_end), (ReleaseResult::Empty, ReleaseResult::Empty)));
+        assert!(fast.is_empty() && tree.is_empty());
+        assert_eq!(fast_rooms, tree_rooms);
+
+        let f_miss = fast.release_slots(4, mask(0, 1), &mut fast_rooms);
+        let t_miss = tree.release_slots(4, mask(0, 1), &mut tree_rooms);
+        assert!(matches!((f_miss, t_miss), (ReleaseResult::Missing, ReleaseResult::Missing)));
+    }
+
+    #[test]
+    fn adaptive_kept_ram_tiers_overrides_and_toggle_fallback() {
+        // <=16 GiB total RAM -> 256 MiB
+        for ram in [0, 8 * GIB, 16 * GIB] {
+            assert_eq!(kept_bytes_adaptive(ram, 12 * GIB, None, true), 256 * MIB);
+        }
+        // >16..24 GiB and 24..28 GiB -> 512 MiB
+        for ram in [16 * GIB + 1, 20 * GIB, 24 * GIB, 26 * GIB, 28 * GIB - 1] {
+            assert_eq!(kept_bytes_adaptive(ram, 16 * GIB, None, true), 512 * MIB);
+        }
+        // >=28 GiB scaled by available physical memory
+        for ram in [28 * GIB, 32 * GIB, 64 * GIB] {
+            assert_eq!(kept_bytes_adaptive(ram, 10 * GIB, None, true), 2048 * MIB);
+            assert_eq!(kept_bytes_adaptive(ram, 20 * GIB, None, true), 2048 * MIB);
+            assert_eq!(kept_bytes_adaptive(ram, 10 * GIB - 1, None, true), 1536 * MIB);
+            assert_eq!(kept_bytes_adaptive(ram, 7 * GIB, None, true), 1536 * MIB);
+            assert_eq!(kept_bytes_adaptive(ram, 7 * GIB - 1, None, true), 512 * MIB);
+            assert_eq!(kept_bytes_adaptive(ram, 0, None, true), 512 * MIB);
+        }
+        // Explicit LARP_PC_STREAM_KEPT_MB overrides adaptive tiers; invalid/overflow falls back.
+        assert_eq!(kept_bytes_adaptive(32 * GIB, 20 * GIB, Some(" 384 "), true), 384 * MIB);
+        assert_eq!(kept_bytes_adaptive(32 * GIB, 20 * GIB, Some("0"), true), 0);
+        assert_eq!(kept_bytes_adaptive(32 * GIB, 20 * GIB, Some("invalid"), true), 2048 * MIB);
+        assert_eq!(kept_bytes_adaptive(32 * GIB, 20 * GIB, Some(&usize::MAX.to_string()), true), 2048 * MIB);
+
+        // Toggle-off (`TEQUILA_STREAMED_ADAPTIVE_KEPT=0` / `TEQUILA_FPS_ALL=0`) restores legacy sizing.
+        assert_eq!(kept_bytes_adaptive(20 * GIB, 16 * GIB, None, false), 256 * MIB);
+        assert_eq!(kept_bytes_adaptive(24 * GIB, 16 * GIB, None, false), 512 * MIB);
+        assert_eq!(kept_bytes_adaptive(32 * GIB, 20 * GIB, None, false), 512 * MIB);
+    }
+
+    #[test]
+    fn pressure_trim_drains_excess_kept_off_lock_below_4gib() {
+        assert_eq!(TRIM_AVAIL_THRESHOLD, 4 * GIB);
+        assert_eq!(TRIM_KEPT_CAP, 512 * MIB);
+
+        let mutex = small_pool(32, 24);
+        {
+            let mut pool = lock(&mutex);
+            pool.adaptive_kept = true;
+            pool.kept.most = 24;
+        }
+        // Fill Kept with 16 pages via allocate + return.
+        let mut lists: Vec<Chunks> = (0..4).map(|_| Chunks::new(&[4 * PAGE])).collect();
+        for list in &mut lists {
+            assert!(list.take(&mutex));
+        }
+        for list in &mut lists {
+            list.give(&mutex, memory::empty);
+        }
+        assert_eq!(lock(&mutex).kept.pages, 16);
+
+        // Above 4 GiB available: no drain.
+        let mut off_lock_calls = 0usize;
+        assert_eq!(
+            trim_pool_kept(&mutex, 4 * GIB, 8, |_, _| {
+                off_lock_calls += 1;
+            }),
+            0
+        );
+        assert_eq!(off_lock_calls, 0);
+        assert_eq!(lock(&mutex).kept.pages, 16);
+
+        // Below 4 GiB available: drains excess Kept down to cap off-lock (mutex unlocked during empty).
+        let drained = trim_pool_kept(&mutex, 4 * GIB - 1, 8, |at, bytes| {
+            let guard = mutex.try_lock().expect("pressure trim decommit must run off-lock");
+            assert!(!guard.reserved.is_empty(), "drained runs must stay reserved during off-lock decommit");
+            drop(guard);
+            off_lock_calls += 1;
+            memory::empty(at, bytes);
+        });
+        assert_eq!(drained, 8);
+        assert!(off_lock_calls > 0);
+        {
+            let pool = lock(&mutex);
+            assert_eq!(pool.kept.pages, 8);
+            assert_eq!(pool.kept.most, 8);
+            assert!(pool.reserved.is_empty());
+        }
+
+        // Toggle-off (`adaptive_kept = false`): pressure trim does nothing even below 4 GiB.
+        lock(&mutex).adaptive_kept = false;
+        assert_eq!(trim_pool_kept(&mutex, 1 * GIB, 2, |_, _| panic!("must not drain when disabled")), 0);
+        assert_eq!(lock(&mutex).kept.pages, 8);
+        all_back(&mutex);
+    }
+
+    #[test]
+    fn waiters_guarded_notify_never_drops_wake_barrier_concurrency() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let mutex = Arc::new(small_pool(4, 0));
+        let condvar = Arc::new(Condvar::new());
+        let waiters = Arc::new(AtomicU32::new(0));
+
+        // When no waiter is sleeping, guarded notify_all is elided; unguarded always notifies.
+        let mut probe = Chunks::new(&[4 * PAGE]);
+        assert!(probe.take(&mutex));
+        {
+            let mut pool = lock(&mutex);
+            pool.give_back(probe.list());
+            assert!(!finish_give_back(&mutex, pool, memory::empty, &condvar, &waiters, true));
+        }
+        assert!(probe.take(&mutex));
+        {
+            let mut pool = lock(&mutex);
+            pool.give_back(probe.list());
+            assert!(finish_give_back(&mutex, pool, memory::empty, &condvar, &waiters, false));
+        }
+        assert_eq!(waiters.load(Acquire), 0);
+
+        // 2-thread Barrier test across 80 rounds exercising concurrent wait_for_return + finish_give_back.
+        const ROUNDS: usize = 80;
+        let barrier = Arc::new(Barrier::new(2));
+        let waiter_waiting = Arc::new(AtomicBool::new(false));
+        let waited_count = Arc::new(AtomicU32::new(0));
+        let notified_count = Arc::new(AtomicU32::new(0));
+
+        let (m_t, cv_t, w_t, b_t, ww_t, wc_t) = (
+            mutex.clone(),
+            condvar.clone(),
+            waiters.clone(),
+            barrier.clone(),
+            waiter_waiting.clone(),
+            waited_count.clone(),
+        );
+        let waiter = thread::spawn(move || {
+            for round in 0..ROUNDS {
+                let mut need = Chunks::new(&[4 * PAGE]);
+                b_t.wait();
+                let start = Instant::now();
+                loop {
+                    let (pool, ok) = allocate(&m_t, need.list(), memory::commit);
+                    if ok {
+                        drop(pool);
+                        break;
+                    }
+                    // On odd rounds signal before entering wait_timeout so the notifier is guaranteed
+                    // to race right against wait entry; on even rounds both threads race freely.
+                    if round % 2 == 1 {
+                        ww_t.store(true, Release);
+                    }
+                    wc_t.fetch_add(1, Relaxed);
+                    wait_for_return(pool, &cv_t, &w_t, Duration::from_secs(5));
+                    assert!(
+                        start.elapsed() < Duration::from_secs(2),
+                        "dropped wake on round {round} (waited {:?})",
+                        start.elapsed()
+                    );
+                }
+                let mut pool = lock(&m_t);
+                pool.give_back(need.list());
+                finish_give_back(&m_t, pool, memory::empty, &cv_t, &w_t, true);
+                b_t.wait();
+            }
+        });
+
+        for round in 0..ROUNDS {
+            let mut held = Chunks::new(&[4 * PAGE]);
+            assert!(held.take(&mutex));
+            waiter_waiting.store(false, Release);
+            barrier.wait();
+            if round % 2 == 1 {
+                let deadline = Instant::now();
+                while !waiter_waiting.load(Acquire) {
+                    assert!(deadline.elapsed() < Duration::from_secs(5));
+                    thread::yield_now();
+                }
+            }
+            let mut pool = lock(&mutex);
+            pool.give_back(held.list());
+            if finish_give_back(&mutex, pool, memory::empty, &condvar, &waiters, true) {
+                notified_count.fetch_add(1, Relaxed);
+            }
+            barrier.wait();
+        }
+
+        waiter.join().unwrap();
+        assert_eq!(waiters.load(Acquire), 0);
+        assert!(waited_count.load(Relaxed) >= (ROUNDS / 2) as u32);
+        assert!(notified_count.load(Relaxed) >= (ROUNDS / 2) as u32);
+        all_back(&mutex);
     }
 }

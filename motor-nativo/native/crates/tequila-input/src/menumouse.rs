@@ -124,6 +124,8 @@ pub(super) fn touch_map(pan: [f32; 2], zoom: i32) {
         return;
     }
     on_pad_activity();
+    // (The finger is no button and no stick: nothing else says that somebody is there.)
+    crate::frame::touched();
     static PULLS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("LARP_DS_TOUCH_INVERT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
     });

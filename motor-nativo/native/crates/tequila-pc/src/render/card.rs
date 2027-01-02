@@ -19,6 +19,8 @@ use crate::d3d::err;
 use cvv::probe::{cards, check, in_turn, listed, name_of, named};
 pub(super) use cvv::probe::{ADAPTER_LUID, luid};
 
+#[path = "astray.rs"]
+mod astray;
 #[path = "governor.rs"]
 pub(super) mod governor;
 #[path = "residency.rs"]
@@ -100,6 +102,24 @@ pub(super) struct Card {
 }
 
 static CARD: OnceLock<Card> = OnceLock::new();
+static BLACKWELL: OnceLock<bool> = OnceLock::new();
+
+pub(super) fn is_blackwell_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    words.clone().any(|word| word == "BLACKWELL")
+        || !words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
+            && words.any(|word| word == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
+                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
+            })
+}
+
+/// Whether the renderer's card is one of NVIDIA's RTX 50 / Blackwell series.
+pub(super) fn is_blackwell() -> bool {
+    BLACKWELL.get().copied().unwrap_or(false)
+}
 
 pub(super) fn get() -> Option<&'static Card> {
     CARD.get()
@@ -166,6 +186,13 @@ struct LookCache {
 }
 
 static LOOK_CACHE: LookCache = LookCache { sample: Mutex::new(None), invalid: AtomicBool::new(false) };
+static NONLOCAL_CACHE: LookCache = LookCache { sample: Mutex::new(None), invalid: AtomicBool::new(false) };
+/// Maximum of DXGI Local and NonLocal budget overages from the latest frame-end sample.
+static OVERAGE: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn memory_overage() -> u64 {
+    OVERAGE.load(Relaxed)
+}
 
 impl LookCache {
     fn poll(&self, now: Instant, enabled: bool, query: impl FnOnce() -> Option<[u64; 2]>) -> Option<[u64; 2]> {
@@ -193,15 +220,24 @@ impl LookCache {
 
 pub(super) fn invalidate_look_cache() {
     LOOK_CACHE.invalidate();
+    NONLOCAL_CACHE.invalidate();
 }
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     static CACHE: OnceLock<bool> = OnceLock::new();
     let cache = *CACHE.get_or_init(|| super::dlss_inputs::says("LARP_PC_CARD_POLL_CACHE"));
+    if cache && super::budget_news::came(adapter) {
+        invalidate_look_cache();
+    }
     // Apply changes to the player's limit and run the pressure and RR policies every frame, even on a cache hit.
     let now = Instant::now();
-    let memory = LOOK_CACHE.poll(now, cache, || memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)).map(limited);
+    let raw_local = LOOK_CACHE.poll(now, cache, || memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL));
+    let raw_nonlocal = NONLOCAL_CACHE.poll(now, true, || memory_of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL));
+    let local_over = raw_local.filter(|&[_, room]| room != 0).map_or(0, |[used, room]| used.saturating_sub(room));
+    let nonlocal_over = raw_nonlocal.filter(|&[_, room]| room != 0).map_or(0, |[used, room]| used.saturating_sub(room));
+    OVERAGE.store(local_over.max(nonlocal_over), Relaxed);
+    let memory = raw_local.map(limited);
     governor::frame(now, memory);
     let refused = {
         let until = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -223,6 +259,7 @@ pub(super) fn look() {
     let [used, room] = memory.filter(|_| !refused).unwrap_or_default();
     SEEN[0].store(used, Relaxed);
     SEEN[1].store(room, Relaxed);
+    super::vram_tune_eh::frame([used, room], fg, short || early);
     super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
 
@@ -276,7 +313,7 @@ pub(super) const KEPT: Duration = Duration::from_secs(5);
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)
 pub(super) fn is_done_with(since: Instant) -> bool {
-    short() || TRIM_EARLY.load(Relaxed) || governor::urgent() || since.elapsed() >= KEPT
+    short() || TRIM_EARLY.load(Relaxed) || governor::urgent() || since.elapsed() >= KEPT || super::vram_tune_eh::cold(since)
 }
 
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
@@ -291,15 +328,24 @@ pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
 /// DXGI local usage, the effective budget, and DXGI non-local usage. The last
 /// includes intentional allocations and is not a count of demoted local heaps.
 pub(super) fn memory() -> Option<[u64; 3]> {
-    let ([used, room], [beside, _]) = (memory_used()?, memory_of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?);
+    let ([used, room], [beside, _]) = (memory_used()?, shared_memory()?);
     Some([used, room, beside])
+}
+
+/// Reuse the existing panel, counter and log queries. Neither the frame nor an
+/// empty heap needs an extra call to the driver to check the shared budget.
+fn shared_memory() -> Option<[u64; 2]> {
+    let shared = memory_of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+    super::vram_tune_eh::shared(shared);
+    shared
 }
 
 /// What Windows gives this process and what it has, of the card's own memory and of the PC's beside it. (Its own word: what the player says of
 /// it, and what a card of 6 GB counts as, [`super::limit`], is a wish of ours, and no lack of memory.)
 pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
-    let of = |kind| memory_of(kind).map(|[used, room]| [room, used]);
-    Some([of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?])
+    let [used, room] = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+    let [beside, shared] = shared_memory()?;
+    Some([[room, used], [shared, beside]])
 }
 
 /// A fresh DXGI diagnostic sample: usage and raw budget for LOCAL and NON_LOCAL, independently.
@@ -318,21 +364,15 @@ pub(super) fn shares_memory(uma: bool, groups: Option<[[u64; 2]; 2]>) -> bool {
     uma || groups.is_some_and(|[_, [non_local_room, _]]| non_local_room == 0)
 }
 
+pub(super) fn device_uma(card: &Card) -> Option<bool> {
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: a plain query for node 0 into a structure of the size given.
+    unsafe { card.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), size_of_val(&arch) as u32) }.ok()?;
+    Some(arch.UMA.as_bool())
+}
+
 pub(super) fn is_uma() -> bool {
-    let uma = get().is_some_and(|card| {
-        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
-        // SAFETY: a plain query for node 0 into a structure of the size given.
-        unsafe {
-            card.device.CheckFeatureSupport(
-                D3D12_FEATURE_ARCHITECTURE1,
-                (&raw mut arch).cast(),
-                size_of_val(&arch) as u32,
-            )
-        }
-        .is_ok()
-            && arch.UMA.as_bool()
-    });
-    shares_memory(uma, groups())
+    shares_memory(get().and_then(device_uma).unwrap_or(false), groups())
 }
 
 /// The same in a few words, for the log.
@@ -361,8 +401,8 @@ fn state(gone: Option<windows::core::Error>, memory: impl FnOnce() -> Option<[u6
     memory().map_or("the card does not say what memory it has".into(), |[used, room]| format!("the card's device is there and has {} of {} MiB", used >> 20, room >> 20))
 }
 
-/// What this process has of one kind of memory, and what Windows gives it.
-fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
+/// The card as Windows knows it, once there is one.
+fn adapter() -> Option<&'static IDXGIAdapter3> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
     let device = &get()?.device;
     // SAFETY: plain creations and questions.
@@ -370,9 +410,14 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()
     });
+    adapter.as_ref()
+}
+
+/// What this process has of one kind of memory, and what Windows gives it.
+fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-    // SAFETY: as above.
-    unsafe { adapter.as_ref()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
+    // SAFETY: a plain question.
+    unsafe { adapter()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
     Some([said.CurrentUsage, said.Budget])
 }
 
@@ -522,6 +567,9 @@ pub(super) fn make() -> Result<(), String> {
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, LUID {id:016x}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
         let radeon = Radeon::of(said.VendorId, said.DeviceId);
+        if *BLACKWELL.get_or_init(|| said.VendorId == driver_profile::NVIDIA && is_blackwell_name(&name)) {
+            tracing::info!("PC renderer: RTX 50 detected; breaking-glass pass skipped: {} (LARP_BROKEN_GLASS)", super::guard::glass_stays_whole());
+        }
         if let Some(kind) = radeon {
             tracing::info!("PC renderer: AMD {kind:?} ({:#06x}), using safe ray structure builds", said.DeviceId);
         }
@@ -535,6 +583,16 @@ pub(super) fn make() -> Result<(), String> {
 mod tests {
     use super::*;
     use cvv::probe::{order, tests::adapter};
+
+    #[test]
+    fn blackwell_names_match_rtx_50_and_blackwell_only() {
+        for name in ["NVIDIA GeForce RTX 5090", "NVIDIA GeForce RTX 5070TI", "NVIDIA GeForce RTX 5060 Ti", "NVIDIA RTX PRO 6000 Blackwell"] {
+            assert!(is_blackwell_name(name), "{name}");
+        }
+        for name in ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 3080", "NVIDIA RTX 5000 Ada Generation", "Quadro RTX 5000", "AMD Radeon RX 9070 XT"] {
+            assert!(!is_blackwell_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn shadow_devices_are_explicit() {
@@ -581,7 +639,7 @@ mod tests {
             let igpu = adapter("Intel(R) Arc(TM) Graphics", 0x8086, gib * GIB, 8 * GIB, 5);
             assert_eq!(order(&[igpu, rtx], None, None).unwrap(), [1, 0]);
             assert_eq!(order(&[igpu, b580], None, None).unwrap(), [1, 0]);
-            assert_eq!(order(&[igpu, rx, rtx, b580, a380], None, None).unwrap(), [3, 2, 1, 4, 0]);
+            assert_eq!(order(&[igpu, rx, rtx, b580, a380], None, None).unwrap(), [1, 2, 3, 4, 0]);
         }
         // A large UMA reservation can exceed a discrete card's own memory.
         for (vendor, name) in [
@@ -605,7 +663,7 @@ mod tests {
             adapter("RTX 3080", 0x10de, 10 << 30, 0, 3),
         ];
         let which = cvv::probe::options("adapter = #1", None, Some("#2")).adapter;
-        assert_eq!(order(&cards, None, None).unwrap(), [2, 0, 1]);
+        assert_eq!(order(&cards, None, None).unwrap(), [0, 2, 1]);
         assert_eq!(order(&cards, which, None).unwrap(), [1, 0, 2]);
         assert_eq!(order(&cards, which, Some(1)).unwrap(), [0]);
         assert_eq!(order(&cards, None, Some(2)).unwrap(), [1]);
@@ -678,6 +736,28 @@ mod tests {
         assert_eq!(second, Some([2, 8]));
         assert_eq!(cache.poll(now, true, || Some([3, 8])), Some([3, 8]));
         assert_eq!(cache.poll(now, true, || panic!("already refreshed")), Some([3, 8]));
+    }
+
+    /// Another program takes 3 GiB a moment after a frame has asked. With the news the next frame knows; without, the one 50 ms later does.
+    #[test]
+    fn news_of_the_room_reaches_the_next_frame_and_costs_one_question() {
+        let start = Instant::now();
+        let run = |news: bool| {
+            let (cache, mut asked, mut knew) = (LookCache::default(), 0, None);
+            for ms in (0..100u64).step_by(10) {
+                if news && ms == 10 {
+                    cache.invalidate();
+                }
+                let room = if ms == 0 { 8 } else { 5 };
+                let said = cache.poll(start + Duration::from_millis(ms), true, || { asked += 1; Some([4, room]) });
+                if said == Some([4, 5]) {
+                    knew.get_or_insert(ms);
+                }
+            }
+            (knew, asked)
+        };
+        assert_eq!(run(true), (Some(10), 3)); // at 0, 10 and 60 ms
+        assert_eq!(run(false), (Some(50), 2)); // at 0 and 50 ms
     }
 
     #[test]

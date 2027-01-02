@@ -263,7 +263,7 @@ fn layer_words(active: bool, peak: f32, paper: f32, ui: f32) -> [u32; 36] {
 }
 
 pub(super) fn layer_constants() -> [u32; 36] {
-    layer_words(is_renodx() && on(), peak(), white_asked().unwrap_or(203.0), f32::from_bits(UI_NITS.load(Relaxed)))
+    layer_words(is_renodx() && on(), peak(), white(), f32::from_bits(UI_NITS.load(Relaxed)))
 }
 
 // The full pack owns the transform from frame one, including when the player
@@ -354,13 +354,13 @@ fn title_white() -> Option<f32> {
     (70..=1200).contains(&nits).then_some(nits as f32)
 }
 
-/// `LARP_HDR_UI_LIGHT` (by itself for a picture of 3840x2160; 1: for all; 0: for none): the interface is laid over the picture as light, which is how the
+/// `LARP_HDR_UI_LIGHT` (on by itself; 0: off): the interface is laid over the picture as light, which is how the
 /// engine does it where the interface has no picture of its own. How bright its white is then: as asked for, else as the engine has it, else 150 nits.
-/// None: its colours are mixed as the numbers the screen gets, as they are at the other sizes.
-pub(super) fn laid_as_light(shows: bool, size: [u32; 2]) -> Option<f32> {
+/// None: its colours are mixed as the numbers the screen gets.
+pub(super) fn laid_as_light(shows: bool) -> Option<f32> {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| yes_or_no(&std::env::var("LARP_HDR_UI_LIGHT").ok()?));
-    if !shows || !asked.unwrap_or(size == [3840, 2160]) {
+    if !shows || !asked.unwrap_or(true) {
         return None;
     }
     if let Some(ui) = renodx_ui() {
@@ -536,6 +536,13 @@ mod tests {
     fn a_number_of_nits_is_kept_in_its_range() {
         let of = |text| nits(text, 80.0, 500.0);
         assert_eq!([None, Some("x"), Some(" 250 "), Some("20"), Some("9000")].map(of), [None, None, Some(250.0), Some(80.0), Some(500.0)]);
+    }
+
+    /// (Nothing in the tests turns it off.)
+    #[test]
+    fn the_interface_is_laid_as_light_only_on_a_screen_in_hdr() {
+        assert!(laid_as_light(true).is_some_and(|white| white >= 48.0));
+        assert_eq!(laid_as_light(false), None);
     }
 
     /// (Nothing in the tests turns it on.)

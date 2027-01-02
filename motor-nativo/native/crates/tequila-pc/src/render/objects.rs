@@ -340,16 +340,12 @@ static QUEUE_TABLE: Table<40> = Table({
 });
 
 extern "system" fn runs(this: &Queue, count: u32, lists: *const usize) {
-    for i in 0..count as usize {
+    // Take every closed engine list under one `card.going` lock acquisition (`list.orders` is a leaf lock).
+    let batches = (0..count as usize).filter_map(|i| {
         // SAFETY: the engine's array of its lists, which are closed.
-        if let Some(list) = unsafe { List::at(lists.add(i).read()) } {
-            let orders = list.take();
-            if !orders.is_empty() {
-                this.submission.go(this.which, orders);
-            }
-        }
-    }
-    this.submission.sent(this.which);
+        unsafe { List::at(lists.add(i).read()) }.map(List::take).filter(|o| !o.is_empty())
+    });
+    this.submission.go_batch(this.which, batches);
 }
 
 extern "system" fn signals(this: &Queue, fence: &Fence, value: u64) -> i32 {
@@ -536,3 +532,69 @@ impl Objects {
 #[cfg(test)]
 #[path = "objects_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod batch_tests {
+    use super::super::mapper::Mapper;
+    use super::super::recorder::Lists;
+    use super::super::screen::{Asked, Screen};
+    use super::super::testgpu::Gpu;
+    use super::super::textures::Textures;
+    use super::tests::call;
+    use super::*;
+
+    /// Submitting several closed engine lists in one `runs()` call coalesces waits across list
+    /// boundaries, mirrors `Order::Write` via `Landing::writes`, and returns all pairs in batch.
+    #[test]
+    fn runs_batches_multiple_lists_with_wait_elision_and_deferred_writes() {
+        let Some(gpu) = Gpu::get() else { return };
+        let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let screen = Arc::new(Screen::new(&gpu.device, gpu.queue.clone(), textures, Box::new(Asked), |_| None, |_| Vec::new()).unwrap());
+        let all = Objects::new(s.clone(), screen, 0);
+        let graphics = all.queue(0).unwrap();
+        let make_list = || {
+            let l = all.list(0);
+            let o = s.open(false).unwrap();
+            // SAFETY: a fresh empty graphics list closed for submission.
+            unsafe { o.list.Close() }.unwrap();
+            s.send(o, l);
+            l
+        };
+        let word = AtomicU64::new(0);
+        let at = word.as_ptr() as u64;
+        // First list writes `at = 4`; second list waits for `at >= 4` (self-write elided) and runs;
+        // third list waits for `at >= 3` (duplicate/self-write elided) and runs in the same call.
+        let l1 = make_list();
+        call!(l1, 0x240, at => u64, 4 => u64, 0x800 => u32, 0 => u32);
+        let l2 = all.list(0);
+        call!(l2, 0x250, at => u64, 7 => u32, 4 => u64, 1 => u32);
+        let o2 = s.open(false).unwrap();
+        // SAFETY: fresh empty closed list.
+        unsafe { o2.list.Close() }.unwrap();
+        s.send(o2, l2);
+        let l3 = all.list(0);
+        call!(l3, 0x250, at => u64, 7 => u32, 3 => u64, 1 => u32);
+        let o3 = s.open(false).unwrap();
+        // SAFETY: fresh empty closed list.
+        unsafe { o3.list.Close() }.unwrap();
+        s.send(o3, l3);
+        let lists = [l1, l2, l3];
+        call!(graphics, 0x118, 3 => u32, lists.as_ptr() => *const usize, 0 => u64, 3 => u32);
+        let f = fence(0);
+        assert_eq!(call!(graphics, 0x80, f => usize, 1 => u64) as i32, 0);
+        let start = std::time::Instant::now();
+        while call!(f, 0x40) < 1 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            s.land();
+            std::thread::yield_now();
+        }
+        assert_eq!(word.load(Acquire), 4);
+        // Three lists ran: with wait elision ON, l2 and l3 coalesce into one post-write call (2 calls total);
+        // with wait elision OFF, l3's wait splits l2 and l3 into separate calls (3 calls total).
+        let line = s.line();
+        let expected_calls = if super::super::submit::submit_wait_elide() { 2 } else { 3 };
+        assert!(line.contains(&format!("3+0+0+0+0+0+0+0 run in {expected_calls}+0+0+0+0+0+0+0 calls")), "{line}");
+        assert!(gpu.complaints().is_empty());
+    }
+}

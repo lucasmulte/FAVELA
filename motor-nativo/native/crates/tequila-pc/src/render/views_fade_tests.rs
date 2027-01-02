@@ -186,6 +186,7 @@ impl Bench {
 
     #[track_caller]
     fn is_at(&self, slot: u32, level: f32) {
+        let level = fade::quantize_level(level);
         let (found, right) = (self.finds(slot), right(level));
         assert!(near(found, right), "level {level} expected {right:?}, read {found:?}");
     }

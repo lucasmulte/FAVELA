@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::BuildHasher;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
@@ -29,6 +29,7 @@ use larp_formats::bcpack;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use zlib_rs::crc32::crc32;
 
+use crate::render::fast::Map as FastMap;
 use super::files::File;
 use super::Patience;
 use super::saves::{has_room, stays};
@@ -55,68 +56,6 @@ fn direct_read_enabled() -> bool {
     *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_STORE_DIRECT_READ", larp_core::fps::Tier::Tier0, true))
 }
 
-/// Multiplicative folding hasher matching `render::fast::Sum` for internal non-adversarial store keys
-/// (`render::fast` is module-private to `render`).
-#[derive(Clone, Copy)]
-struct FastSum(u64);
-
-impl Default for FastSum {
-    #[inline]
-    fn default() -> Self {
-        Self(0x243f_6a88_85a3_08d3)
-    }
-}
-
-impl FastSum {
-    #[inline]
-    fn add(&mut self, word: u64) {
-        let product = u128::from(self.0 ^ word) * 0x9e37_79b9_7f4a_7c15;
-        self.0 = product as u64 ^ (product >> 64) as u64;
-    }
-}
-
-impl Hasher for FastSum {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (words, rest) = bytes.as_chunks::<8>();
-        for w in words {
-            self.add(u64::from_le_bytes(*w));
-        }
-        if !rest.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(tail));
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, n: u8) {
-        self.add(u64::from(n));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, n: u32) {
-        self.add(u64::from(n));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, n: u64) {
-        self.add(n);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, n: usize) {
-        self.add(n as u64);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastSum>>;
-
 /// With less than this it does not go on over what it has when the disk is full: it would be gone before it is of use.
 const WORTH: u64 = 1 << 30;
 /// So much of the disk stays free, if the player says nothing else (`LARP_KEEP_MIN_FREE_MB`). The classic version leaves 4 GiB, but the disk may be the one
@@ -132,6 +71,8 @@ pub(super) struct Key([u8; KEY]);
 impl Key {
     pub(super) fn new(file: &File, at: u64, stored: u32, bytes: u32, format: u8) -> Key {
         let name = file.name.bytes().fold(0xCBF2_9CE4_8422_2325, |sum: u64, byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3));
+        // (What a mod lays over the file is not what was unpacked without it, and the other way round.)
+        let name = name ^ file.overlay.as_ref().map_or(0, |ranges| crate::mods::overlays::mark(ranges, at, u64::from(stored)));
         let mut key = [0; KEY];
         for (place, word) in key[..32].chunks_exact_mut(8).zip([name, file.bytes, file.time, at]) {
             place.copy_from_slice(&word.to_le_bytes());
@@ -370,6 +311,12 @@ fn forget(known: &mut FastMap<Key, Place>, gone: Vec<(u64, Key)>) {
     }
 }
 
+/// Whoever found nothing good at `seen` takes only that away: in a full store the texture may have been written over there, and be somewhere else by
+/// now, where it is good. (From EngineHook's `Index::remove_if`, `crates/enginehook-cache/src/index.rs`, GPL-3.0-or-later.)
+fn remove_if<S: BuildHasher>(known: &mut HashMap<Key, Place, S>, key: &Key, seen: &Place) -> bool {
+    known.get(key) == Some(seen) && known.remove(key).is_some()
+}
+
 impl Store {
     /// The one in this folder, with at most so many bytes of data.
     pub(super) fn open(folder: &Path, most: u64) -> io::Result<Store> {
@@ -455,6 +402,18 @@ impl Store {
 
     fn get_with(&self, key: &Key, name: &str, out: &mut [u8], room: &mut Vec<u8>, no_zero: bool, direct_read: bool) -> Option<usize> {
         let place = *self.known.read().unwrap_or_else(|e| e.into_inner()).get(key)?;
+        self.at_with(place, key, name, out, room, no_zero, direct_read)
+    }
+
+    /// [`Store::at_with`] as [`Store::get`] calls it.
+    #[cfg(test)]
+    fn at(&self, place: Place, key: &Key, name: &str, out: &mut [u8], room: &mut Vec<u8>) -> Option<usize> {
+        self.at_with(place, key, name, out, room, super::reads::read_no_zero(), direct_read_enabled())
+    }
+
+    /// The same as [`Store::get_with`], of what lay at `place` when it was looked up. (It may have been written over since.)
+    #[allow(clippy::too_many_arguments)]
+    fn at_with(&self, place: Place, key: &Key, name: &str, out: &mut [u8], room: &mut Vec<u8>, no_zero: bool, direct_read: bool) -> Option<usize> {
         self.used.all_of(place);
         let (all, bytes) = (place.all(), place.bytes as usize);
         if direct_read {
@@ -487,7 +446,7 @@ impl Store {
             } else if bytes <= out.len() {
                 out[..bytes].fill(0);
             }
-            self.known.write().unwrap_or_else(|e| e.into_inner()).remove(key);
+            remove_if(&mut self.known.write().unwrap_or_else(|e| e.into_inner()), key, &place);
             return None;
         }
         let right = if bytes <= out.len() && place.name as usize == name.len() {
@@ -501,7 +460,7 @@ impl Store {
             false
         };
         if !right {
-            self.known.write().unwrap_or_else(|e| e.into_inner()).remove(key);
+            remove_if(&mut self.known.write().unwrap_or_else(|e| e.into_inner()), key, &place);
             return None;
         }
         out[..bytes].copy_from_slice(&room[all - bytes..all]);
@@ -855,5 +814,145 @@ mod no_zero_tests {
         assert!(out_trunc[..p_trunc.len()].iter().all(|&b| b == 0), "truncated payload must clear out[..bytes]");
         assert!(out_trunc[p_trunc.len()..].iter().all(|&b| b == 0xAA));
         assert!(!store.has(&test_key(18)));
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::super::files::tests::Folder;
+    use super::*;
+
+    const NAME: &str = "g:\\a.x";
+
+    fn key(i: u32) -> Key {
+        let mut key = [3; KEY];
+        key[..4].copy_from_slice(&i.to_le_bytes());
+        Key(key)
+    }
+
+    /// Others each time, so that no two that were ever written have the same [`Place`].
+    fn new(i: u32, n: usize) -> New {
+        static WRITTEN: AtomicU64 = AtomicU64::new(1);
+        let number = WRITTEN.fetch_add(1, Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        New { key: key(i), name: NAME.into(), bytes: number.to_le_bytes().repeat(n / 8) }
+    }
+
+    fn whole(bytes: &[u8]) -> bool {
+        bytes.chunks_exact(8).all(|word| word == &bytes[..8])
+    }
+
+    fn place(store: &Store, i: u32) -> Option<Place> {
+        store.known.read().unwrap().get(&key(i)).copied()
+    }
+
+    #[test]
+    fn only_what_was_seen_is_taken_away() {
+        let (old, good) = (Place { at: 48, name: 6, bytes: 100, sum: 1 }, Place { at: 4800, name: 6, bytes: 100, sum: 1 });
+        let mut known = HashMap::from([(key(1), good), (key(2), old)]);
+        // One that is elsewhere by now, and one of other bytes in the same place.
+        assert!(!remove_if(&mut known, &key(1), &old) && !remove_if(&mut known, &key(1), &Place { sum: 2, ..good }));
+        assert_eq!(known.get(&key(1)), Some(&good));
+        assert!(remove_if(&mut known, &key(2), &old));
+        assert!(!remove_if(&mut known, &key(2), &old), "it is gone already");
+        assert_eq!(known.len(), 1);
+    }
+
+    /// A reader looks a texture up; before it reads, a full store writes others over it, and the texture itself again somewhere else.
+    #[test]
+    fn a_late_reader_leaves_the_new_one_alone() {
+        let folder = Folder::new("late");
+        let (most, n) = (1 << 20, 100_000);
+        let store = Store::open(&folder.0, most).unwrap();
+        let (mut out, mut room) = (vec![0; n], Vec::new());
+        store.write(&[new(1, n)]).unwrap();
+        let seen = place(&store, 1).unwrap();
+        for i in 2.. {
+            assert!(i < 100, "it never came round");
+            store.write(&[new(i, n)]).unwrap();
+            if place(&store, 1).is_none() {
+                break;
+            }
+        }
+        store.write(&[new(1, n)]).unwrap();
+        let good = place(&store, 1).unwrap();
+        assert_ne!(good, seen);
+        assert_eq!(store.at(seen, &key(1), NAME, &mut out, &mut room), None, "those are another's bytes");
+        assert_eq!(place(&store, 1), Some(good));
+        assert_eq!(store.get(&key(1), NAME, &mut out, &mut room), Some(n));
+        // It is still there to be read the next time, and what is wrong where it lies does go.
+        write_at(&lock(&store.files).data, &[!out[500]], good.at + (good.all() - n + 500) as u64).unwrap();
+        assert_eq!(store.get(&key(1), NAME, &mut out, &mut room), None);
+        assert_eq!(place(&store, 1), None);
+    }
+
+    /// How many textures lie in the data whole, though nobody finds them any more.
+    fn lost(store: &Store) -> usize {
+        let files = lock(&store.files);
+        let known = store.known.read().unwrap();
+        files.laid.0.iter().filter(|&(at, (_, key))| known.get(key).is_none_or(|place| place.at != *at)).count()
+    }
+
+    /// Readers and writers at once, in a store that always writes over something: nobody gets bytes that are not a texture's, and what is good stays known.
+    #[test]
+    fn nothing_good_is_lost_while_it_goes_round() {
+        const KEYS: u32 = 64;
+        let folder = Folder::new("round");
+        let store = Store::open(&folder.0, 1 << 20).unwrap();
+        let hits = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for reader in 0..8u32 {
+                let (store, hits) = (&store, &hits);
+                scope.spawn(move || {
+                    let (mut out, mut room, mut x) = (vec![0; 80_000], Vec::new(), reader + 1);
+                    for turn in 0..1000 {
+                        x = x.wrapping_mul(0x9E37_79B1).rotate_left(13) ^ 0x5bd1_e995;
+                        let i = (x >> 8) % KEYS;
+                        let n = 8000 * (1 + i as usize % 10);
+                        let seen = place(store, i);
+                        // (For some the disk is slow: meanwhile the others write over what they have looked up.)
+                        if turn % 8 == 0 {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        match seen.and_then(|seen| store.at(seen, &key(i), NAME, &mut out, &mut room)) {
+                            Some(got) => {
+                                assert!(got == n && whole(&out[..n]));
+                                hits.fetch_add(1, Relaxed);
+                            }
+                            None => store.write(&[new(i, n)]).unwrap(),
+                        }
+                        assert_eq!(lost(store), 0);
+                    }
+                });
+            }
+        });
+        assert!(hits.load(Relaxed) > 0 && store.new.load(Relaxed) > u64::from(2 * KEYS), "it never went round");
+    }
+
+    /// What the store takes of a reader's time, and of the writer's: with `CARGO_PROFILE_TEST_OPT_LEVEL=3`.
+    #[test]
+    #[ignore = "store microbenchmark"]
+    fn what_it_costs() {
+        const N: u32 = 200;
+        let folder = Folder::new("costs");
+        let store = Store::open(&folder.0, 1 << 30).unwrap();
+        let (mut out, mut room) = (vec![0; 1 << 20], Vec::new());
+        let time = |what: &str, each: &mut dyn FnMut(u32)| {
+            let mut times: Vec<_> = (0..11).map(|round| {
+                let began = std::time::Instant::now();
+                (round * N..(round + 1) * N).for_each(&mut *each);
+                began.elapsed() / N
+            }).collect();
+            times.sort_unstable();
+            println!("{what}: {:?}, at least {:?}", times[5], times[0]);
+        };
+        // (As large as the game's are on average.)
+        let all: Vec<_> = (0..11 * N).map(|i| new(i, 120_000)).collect();
+        time("one written", &mut |i| store.write(std::slice::from_ref(&all[i as usize])).unwrap());
+        time("one that is there", &mut |i| assert!(store.get(&key(i), NAME, &mut out, &mut room).is_some()));
+        time("one that is not", &mut |i| assert!(store.get(&key(i + 11 * N), NAME, &mut out, &mut room).is_none()));
+        time("a late reader's", &mut |i| {
+            let seen = Place { sum: 0, ..place(&store, i).unwrap() };
+            assert!(store.at(seen, &key(i), NAME, &mut out, &mut room).is_none() && store.has(&key(i)));
+        });
     }
 }

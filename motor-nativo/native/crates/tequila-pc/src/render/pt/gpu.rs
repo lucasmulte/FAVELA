@@ -3,7 +3,7 @@
 use super::{
     Lane,
     camera::{self, Frame},
-    live_shaders, probe_timing, reservoir, reuse, scene,
+    live_shaders, probe_timing, reservoir, reuse, scene, slot_table,
 };
 use crate::render::{
     passes::{self, Is, Seen, turn, turn_batch},
@@ -225,7 +225,7 @@ pub(super) fn write_uav(
 }
 
 use super::{Refusal, SceneHandle, sun};
-use crate::render::{space::Space, views::PtSlots};
+use crate::render::{files::Shows, space::Space, views::PtSlotsView};
 type List = ID3D12GraphicsCommandList7;
 pub(super) fn fits(texture: &ID3D12Resource, size: [u32; 2]) -> bool {
     let desc = unsafe { texture.GetDesc() };
@@ -250,6 +250,107 @@ pub(super) fn uav(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, S
 const STATS_BYTES: u64 = 1024;
 const ZERO: u64 = 1024;
 const MAX_FLIGHTS: usize = 24;
+/// Per-flight page-generation shadow for `TEQUILA_PT_SLOTS_DIRTY`, allowing
+/// `Slot::upload_slots` to copy only changed 1024-slot pages into write-combined
+/// upload memory while remaining sound across flight reuse, buffer growth, and resets.
+#[derive(Default)]
+struct SlotUploadTracker {
+    epoch: u64,
+    len: usize,
+    page_gens: Vec<u64>,
+}
+
+impl SlotUploadTracker {
+    fn invalidate(&mut self) {
+        self.epoch = 0;
+        self.len = 0;
+        self.page_gens.clear();
+    }
+}
+
+/// Copies `meta` (and optional transient `extra` entry) into `dst`, skipping unchanged
+/// 1024-slot pages when `incremental` is `true` and `tracker` matches `(epoch, meta.len(), page_gens.len())`.
+/// Coalesces runs of consecutive dirty pages into a single `copy_nonoverlapping` call.
+///
+/// # Safety
+/// `dst` must be valid for writes of `count` contiguous `scene::PtSlotMeta` elements
+/// (where `count = extra.map_or(meta.len(), |(i, _)| i as usize + 1) >= meta.len()`)
+/// and must not overlap `meta`.
+unsafe fn write_slot_meta(
+    dst: *mut scene::PtSlotMeta,
+    meta: &[scene::PtSlotMeta],
+    extra: Option<(u32, scene::PtSlotMeta)>,
+    page_gens: &[u64],
+    epoch: u64,
+    tracker: &mut SlotUploadTracker,
+    incremental: bool,
+) -> usize {
+    let count = extra.map_or(meta.len(), |(i, _)| i as usize + 1);
+    let page_size = crate::render::views::PT_SLOT_PAGE;
+    let expected_pages = meta.len().div_ceil(page_size);
+    let can_incremental = incremental
+        && epoch != 0
+        && tracker.epoch == epoch
+        && tracker.len == meta.len()
+        && page_gens.len() == expected_pages
+        && tracker.page_gens.len() == expected_pages;
+
+    let mut copied_pages = 0usize;
+    if can_incremental {
+        let mut p = 0;
+        while p < expected_pages {
+            if tracker.page_gens[p] == page_gens[p] {
+                p += 1;
+                continue;
+            }
+            let run_start = p;
+            while p < expected_pages && tracker.page_gens[p] != page_gens[p] {
+                tracker.page_gens[p] = page_gens[p];
+                p += 1;
+            }
+            let first = run_start * page_size;
+            let end = (p * page_size).min(meta.len());
+            // SAFETY: caller guarantees `dst` has room for `count >= meta.len()` elements
+            // and does not overlap `meta`; `first <= end <= meta.len()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(meta.as_ptr().add(first), dst.add(first), end - first);
+            }
+            copied_pages += p - run_start;
+        }
+    } else {
+        // SAFETY: caller guarantees `dst` has room for `count >= meta.len()` elements
+        // and does not overlap `meta`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(meta.as_ptr(), dst, meta.len());
+        }
+        copied_pages = expected_pages;
+        if incremental && epoch != 0 && page_gens.len() == expected_pages {
+            tracker.epoch = epoch;
+            tracker.len = meta.len();
+            tracker.page_gens.clear();
+            tracker.page_gens.extend_from_slice(page_gens);
+        } else {
+            tracker.invalidate();
+        }
+    }
+    if let Some((index, entry)) = extra {
+        let idx = index as usize;
+        // SAFETY: caller guarantees `count == idx + 1 >= meta.len()` and `dst` has room for `count` elements.
+        unsafe {
+            std::ptr::write_bytes(dst.add(meta.len()), 0, count - meta.len());
+            dst.add(idx).write(entry);
+        }
+        // If `extra` overwrote a persistent slot (e.g. `idx == meta.len() - 1`), invalidate that
+        // tracked page so the next incremental upload restores the persistent `meta` entry.
+        if idx < meta.len()
+            && let Some(slot_gen) = tracker.page_gens.get_mut(idx / page_size)
+        {
+            *slot_gen = 0;
+        }
+    }
+    copied_pages
+}
+
 pub(super) struct Slot {
     lane: Lane,
     size: [u32; 2],
@@ -258,6 +359,10 @@ pub(super) struct Slot {
     stats: ID3D12Resource,
     pub upload: Mapped,
     slots: Option<Mapped>,
+    rest: slot_table::Rest,
+    /// `LARP_PC_PT_CPU_OPT` as it was when this flight was made.
+    cpu_opt: bool,
+    slots_tracker: SlotUploadTracker,
     lights: Option<Mapped>,
     pub keep: Vec<ID3D12Resource>,
     programs: Vec<Arc<Pass>>,
@@ -267,6 +372,8 @@ pub(super) struct Slot {
     epoch: u64,
     /// `LARP_PC_PT_GPU_OPT` as it was when this flight was made.
     opt: bool,
+    /// `TEQUILA_PT_SLOTS_DIRTY` as it was when this flight was made.
+    pt_slots_dirty: bool,
 }
 impl Slot {
     fn new(device: &ID3D12Device, lane: Lane, size: [u32; 2]) -> Result<Self, String> {
@@ -281,6 +388,9 @@ impl Slot {
             stats: uav(device, STATS_BYTES)?,
             upload,
             slots: None,
+            rest: Default::default(),
+            cpu_opt: super::cpu_opt_enabled(),
+            slots_tracker: SlotUploadTracker::default(),
             lights: None,
             keep: Vec::new(),
             programs: Vec::new(),
@@ -289,6 +399,7 @@ impl Slot {
             submitted: None,
             epoch: super::current_epoch(),
             opt: super::gpu_opt_enabled(),
+            pt_slots_dirty: crate::render::views::pt_slots_dirty_enabled(),
         })
     }
     fn scratch(&mut self, device: &ID3D12Device) -> Result<ID3D12Resource, String> {
@@ -320,12 +431,13 @@ impl Slot {
         }
         self.lights.as_ref().ok_or_else(|| "PT lights".into())
     }
-    fn upload_slots(
+    /// Memory of this flight's own with room for the table and the line behind it, and how many lines the program may read.
+    fn room_for_slots(
         &mut self,
         device: &ID3D12Device,
         meta: &[scene::PtSlotMeta],
         extra: Option<(u32, scene::PtSlotMeta)>,
-    ) -> Result<u64, String> {
+    ) -> Result<usize, String> {
         let count = extra.map_or(meta.len(), |(i, _)| i as usize + 1);
         if count < meta.len() || count > crate::render::views::SLOTS as usize {
             return Err("PT material slot outside heap".into());
@@ -341,17 +453,74 @@ impl Slot {
                 count
             };
             self.slots = Some(Mapped::new(device, (capacity * size_of::<scene::PtSlotMeta>()) as u64)?);
+            self.rest = Default::default();
+            // Newly allocated or grown upload buffer has no prior contents: force full copy.
+            self.slots_tracker.invalidate();
         }
+        Ok(count)
+    }
+    /// The table for the card. What a look found changed since this flight's last copy, where that is known (`TEQUILA_PT_SLOTS_DIRTY`): that is less
+    /// than all the title ever wrote, which [`Self::tell_slots`] writes each time.
+    fn tell(
+        &mut self,
+        device: &ID3D12Device,
+        reach: &mut slot_table::Reach,
+        table: &PtSlotsView<'_>,
+        written: impl Fn(usize) -> bool,
+        extra: Option<(u32, scene::PtSlotMeta)>,
+    ) -> Result<u64, String> {
+        if self.pt_slots_dirty && table.epoch != 0 {
+            return self.upload_slots(device, table.entries, table.page_gens, table.epoch, extra);
+        }
+        self.tell_slots(device, reach, table.entries, written, extra)
+    }
+    /// The table for the card, without what the title never wrote.
+    fn tell_slots(
+        &mut self,
+        device: &ID3D12Device,
+        reach: &mut slot_table::Reach,
+        meta: &[scene::PtSlotMeta],
+        written: impl Fn(usize) -> bool,
+        extra: Option<(u32, scene::PtSlotMeta)>,
+    ) -> Result<u64, String> {
+        if !self.cpu_opt {
+            return self.upload_slots(device, meta, &[], 0, extra);
+        }
+        self.room_for_slots(device, meta, extra)?;
+        self.slots_tracker.invalidate();
         let target = self.slots.as_ref().ok_or("PT slots")?;
-        // SAFETY: private to this flight until its last submission retires.
+        let room = target.bytes as usize / size_of::<scene::PtSlotMeta>();
+        let lines = &meta[..reach.of(meta.len(), written)];
+        // SAFETY: `room_for_slots` made room for both and has `rest` begin anew with new memory. It is private to this
+        // flight until its last submission retires, and `reach`, which belongs to the pool of all flights, only grows.
+        unsafe { self.rest.write(lines, target.cpu as *mut _, room, extra) };
+        Ok(target.va)
+    }
+    fn upload_slots(
+        &mut self,
+        device: &ID3D12Device,
+        meta: &[scene::PtSlotMeta],
+        page_gens: &[u64],
+        snap_epoch: u64,
+        extra: Option<(u32, scene::PtSlotMeta)>,
+    ) -> Result<u64, String> {
+        self.room_for_slots(device, meta, extra)?;
+        self.rest = Default::default();
+        let target = self.slots.as_ref().ok_or("PT slots")?;
+        // SAFETY: `target` is private to this flight until its last submission retires, has room for
+        // at least `count` contiguous `PtSlotMeta` entries, and does not overlap `meta`.
         // No other draw's transient descriptors may pass the shader's bounds check.
         unsafe {
             let dst = target.cpu as *mut scene::PtSlotMeta;
-            std::ptr::copy_nonoverlapping(meta.as_ptr(), dst, meta.len());
-            if let Some((index, entry)) = extra {
-                std::ptr::write_bytes(dst.add(meta.len()), 0, count - meta.len());
-                dst.add(index as usize).write(entry);
-            }
+            let _ = write_slot_meta(
+                dst,
+                meta,
+                extra,
+                page_gens,
+                snap_epoch,
+                &mut self.slots_tracker,
+                self.pt_slots_dirty,
+            );
         }
         Ok(target.va)
     }
@@ -435,7 +604,8 @@ struct Half {
 struct Pool {
     flights: Vec<Slot>,
     programs: std::collections::HashMap<&'static str, Arc<Pass>>,
-    slots: PtSlots,
+    slots: slot_table::Looks,
+    reach: slot_table::Reach,
     /// The slot that showed the material table last.
     material: u32,
     halves: [Option<Half>; 2],
@@ -477,6 +647,9 @@ pub(super) fn forget_history() {
         pool.history = Default::default();
         pool.halves = Default::default();
         pool.slots = Default::default();
+        for slot in &mut pool.flights {
+            slot.slots_tracker.invalidate();
+        }
     }
 }
 pub(super) fn retire(r: &Renderer) -> bool {
@@ -765,11 +938,12 @@ fn material_view(
     Some((spare, Some(scene::PtSlotMeta::new(RAW, true, 0, bias, len as u32))))
 }
 
+fn is(line: &scene::PtSlotMeta, kind: u8, len: u32) -> bool {
+    line.is_resident() && line.kind() == kind && line.byte_length >= len
+}
+
 fn valid(meta: &[scene::PtSlotMeta], slot: u32, kind: u8, len: u32) -> bool {
-    slot != 0
-        && meta
-            .get(slot as usize)
-            .is_some_and(|m| m.is_resident() && m.kind() == kind && m.byte_length >= len)
+    slot != 0 && meta.get(slot as usize).is_some_and(|m| is(m, kind, len))
 }
 
 struct Prepared {
@@ -817,10 +991,9 @@ fn prepare(
         Lane::Indirect => 1,
     };
     if matches!(shader, 0 | 3 | 7 | 8) {
-        let meta = pool.slots.snapshot(v).unwrap_or_default();
         let hit = scene::select_hit_scene(hit).filter(|h| h.tlas_roots == s.roots && h.is_valid_for_probe());
         let records = hit.and_then(|h| address(r, h.hit_records_title_va, h.hit_records_bytes));
-        let exp = exposure(r, exp).filter(|&(slot, _)| valid(meta, slot, RAW, 12));
+        let exp = exposure(r, exp);
         live.bounce[5] = exp.map_or(0, |e| e.0);
         let expected = [
             (RAW, 1844),
@@ -834,13 +1007,24 @@ fn prepare(
             (RAW, 4),
             (RAW, 584),
         ];
-        for (slot, (kind, min)) in live.bounce.iter_mut().zip(expected) {
-            if kind == 0 || !valid(meta, *slot, kind, min) {
-                *slot = 0;
+        // The diffuse bounce asks for these ten alone, the others for any slot a ray may meet.
+        let (table, mut known) = if shader == 3 && slot.cpu_opt {
+            let asked: slot_table::Asked = std::array::from_fn(|i| (live.bounce[i], expected[i].0));
+            (Default::default(), pool.slots.few(v, &asked))
+        } else {
+            let table = pool.slots.all(v, slot.cpu_opt);
+            let line = |slot: u32| table.entries.get(slot as usize).copied().unwrap_or_default();
+            (table, live.bounce.map(line))
+        };
+        let meta = table.entries;
+        for ((slot, known), (kind, min)) in live.bounce.iter_mut().zip(&mut known).zip(expected) {
+            if *slot == 0 || kind == 0 || !is(known, kind, min) {
+                (*slot, *known) = Default::default();
             }
         }
+        let exp = exp.filter(|_| live.bounce[5] != 0);
         if !frame.params.sun_clouds {
-            live.bounce[9] = 0;
+            (live.bounce[9], known[9]) = Default::default();
         }
         let ic = !live.bounce[..4].contains(&0);
         if split && !ic {
@@ -851,7 +1035,7 @@ fn prepare(
                 && !meta.is_empty()
             {
                 sun[0] = records;
-                sun[1] = slot.upload_slots(device, meta, None)?;
+                sun[1] = slot.tell(device, &mut pool.reach, &table, |n| !v.there(n as u32, 0), None)?;
                 words[43] = u32::from(hit.hit_record_count);
                 words[46] = meta.len() as u32;
             }
@@ -959,9 +1143,7 @@ fn prepare(
                     }
                 }
                 for (word, i) in [(32, 0), (33, 2), (34, 5), (40, 7), (41, 8), (42, 9)] {
-                    if let Some(m) = meta.get(live.bounce[i] as usize) {
-                        words[word] = m.raw_bias;
-                    }
+                    words[word] = known[i].raw_bias;
                 }
             } else {
                 let h = hit.ok_or("PT hit scene missing or stale")?;
@@ -1012,7 +1194,8 @@ fn prepare(
                 };
                 let mode = if probe { reuse::Mode::OFF } else { reuse::Mode::asked() };
                 bindless[0] = records.ok_or("PT hit records not resident")?;
-                bindless[1] = slot.upload_slots(device, meta, extra.map(|m| (material, m)))?;
+                let extra = extra.map(|m| (material, m));
+                bindless[1] = slot.tell(device, &mut pool.reach, &table, |n| !v.there(n as u32, 0), extra)?;
                 bindless[3] = exp.map_or(constants, |e| e.1);
                 work = pool.history[viewport].prepare(device, frame, cb, slot, mode, split)?;
                 bindless[2] = slot.lights.as_ref().map_or(constants, |m| m.va);
@@ -1335,6 +1518,8 @@ pub(super) fn probe(
     Ok(())
 }
 
+#[cfg(test)]
+mod slots_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1924,5 +2109,180 @@ mod tests {
             }
             assert_eq!(gpu.complaints(), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn upload_slots_incremental_matches_full_copy_byte_for_byte() {
+        use crate::render::views::{PT_SLOT_PAGE, PT_SLOT_PAGES, SLOTS, TITLE};
+
+        let title_len = TITLE as usize;
+        let slots_len = SLOTS as usize;
+        let poison = scene::PtSlotMeta {
+            word0: 0xDEAD_BEEF,
+            raw_bias: 0xCAFE_BABE,
+            byte_length: 0x1234_5678,
+        };
+        let mut meta = vec![scene::PtSlotMeta::default(); title_len];
+        let mut page_gens = vec![1u64; PT_SLOT_PAGES];
+        let mut epoch = 1u64;
+
+        let mutate_slot = |meta: &mut [scene::PtSlotMeta], gens: &mut [u64], slot: usize, val: scene::PtSlotMeta| {
+            meta[slot] = val;
+            let p = slot / PT_SLOT_PAGE;
+            gens[p] = gens[p].wrapping_add(1).max(1);
+        };
+
+        // Seed initial slots spanning first, middle, and final partial page (page 592 has 574 slots).
+        for (slot, kind, g, bias, len) in [
+            (1usize, scene::PT_SLOT_KIND_RAW_BUFFER, 1u16, 4u32, 128u32),
+            (1023, scene::PT_SLOT_KIND_TYPED_UINT, 2, 4, 256),
+            (1024, scene::PT_SLOT_KIND_TEX2D, 3, 0, 0),
+            (290 * PT_SLOT_PAGE + 7, scene::PT_SLOT_KIND_RAW_BUFFER, 4, 8, 512),
+            (title_len - 1, scene::PT_SLOT_KIND_RAW_BUFFER, 5, 0, 64),
+        ] {
+            mutate_slot(&mut meta, &mut page_gens, slot, scene::PtSlotMeta::new(kind, true, g, bias, len));
+        }
+
+        let mut dst_off = vec![poison; slots_len];
+        let mut dst_on_a = vec![poison; slots_len];
+        let mut dst_on_b = vec![poison; slots_len];
+        let mut tracker_off = SlotUploadTracker::default();
+        let mut tracker_a = SlotUploadTracker::default();
+        let mut tracker_b = SlotUploadTracker::default();
+
+        let upload = |dst: &mut [scene::PtSlotMeta],
+                      meta: &[scene::PtSlotMeta],
+                      gens: &[u64],
+                      epoch: u64,
+                      extra: Option<(u32, scene::PtSlotMeta)>,
+                      tracker: &mut SlotUploadTracker,
+                      inc: bool|
+         -> usize {
+            let count = extra.map_or(meta.len(), |(i, _)| i as usize + 1);
+            assert!(count <= dst.len());
+            // SAFETY: `dst` owns `slots_len >= count` elements and does not overlap `meta`.
+            unsafe { write_slot_meta(dst.as_mut_ptr(), meta, extra, gens, epoch, tracker, inc) }
+        };
+
+        // 1. Cold first upload: copies all 593 pages, byte-for-byte identical.
+        let c_off = upload(&mut dst_off, &meta, &page_gens, epoch, None, &mut tracker_off, false);
+        let c_a = upload(&mut dst_on_a, &meta, &page_gens, epoch, None, &mut tracker_a, true);
+        assert_eq!((c_off, c_a), (PT_SLOT_PAGES, PT_SLOT_PAGES));
+        assert_eq!(dst_on_a[..title_len], dst_off[..title_len]);
+
+        // 2. Unchanged frame: incremental copies 0 pages, still byte-for-byte identical.
+        let c_a = upload(&mut dst_on_a, &meta, &page_gens, epoch, None, &mut tracker_a, true);
+        assert_eq!(c_a, 0);
+        assert_eq!(dst_on_a[..title_len], dst_off[..title_len]);
+
+        // 3. Multi-flight round-robin: mutate page 0 + page 592 (partial last page) on flight B,
+        //    then adjacent pages 10, 11, 12 + non-adjacent page 400 on flight A.
+        mutate_slot(&mut meta, &mut page_gens, 5, scene::PtSlotMeta::new(scene::PT_SLOT_KIND_TEX2D, true, 9, 0, 0));
+        mutate_slot(
+            &mut meta,
+            &mut page_gens,
+            title_len - 1,
+            scene::PtSlotMeta::new(scene::PT_SLOT_KIND_TYPED_UINT, true, 10, 4, 1024),
+        );
+        // Flight B cold first upload sees full table.
+        let c_b = upload(&mut dst_on_b, &meta, &page_gens, epoch, None, &mut tracker_b, true);
+        assert_eq!(c_b, PT_SLOT_PAGES);
+        let _ = upload(&mut dst_off, &meta, &page_gens, epoch, None, &mut tracker_off, false);
+        assert_eq!(dst_on_b[..title_len], dst_off[..title_len]);
+
+        // Mutate adjacent pages 10, 11, 12 and isolated page 400, then upload into flight A
+        // (which missed page 0 + page 592 from flight B's frame -> must catch up all 6 pages!).
+        for p in [10usize, 11, 12, 400] {
+            mutate_slot(
+                &mut meta,
+                &mut page_gens,
+                p * PT_SLOT_PAGE + 3,
+                scene::PtSlotMeta::new(scene::PT_SLOT_KIND_RAW_BUFFER, true, p as u16, 12, 4096),
+            );
+        }
+        let c_a = upload(&mut dst_on_a, &meta, &page_gens, epoch, None, &mut tracker_a, true);
+        assert_eq!(c_a, 6, "flight A must catch up pages 0, 10, 11, 12, 400, 592");
+        let _ = upload(&mut dst_off, &meta, &page_gens, epoch, None, &mut tracker_off, false);
+        assert_eq!(dst_on_a[..title_len], dst_off[..title_len]);
+
+        // Flight B returns: must upload only the 4 pages mutated since its last upload.
+        let c_b = upload(&mut dst_on_b, &meta, &page_gens, epoch, None, &mut tracker_b, true);
+        assert_eq!(c_b, 4);
+        assert_eq!(dst_on_b[..title_len], dst_off[..title_len]);
+
+        // 4. `extra` transient material slot writes at various ring positions (plus boundary `TITLE - 1`)
+        //    and returns to `None`.
+        for (idx, gen_v) in [(TITLE - 1, 99u16), (TITLE, 1u16), (TITLE + 500, 2), (SLOTS - 1, 3)] {
+            let entry = scene::PtSlotMeta::new(scene::PT_SLOT_KIND_RAW_BUFFER, true, gen_v, 0, 2048);
+            let count = idx as usize + 1;
+            let _ = upload(&mut dst_off, &meta, &page_gens, epoch, Some((idx, entry)), &mut tracker_off, false);
+            let c_a = upload(&mut dst_on_a, &meta, &page_gens, epoch, Some((idx, entry)), &mut tracker_a, true);
+            assert_eq!(dst_on_a[..count], dst_off[..count]);
+            if idx == TITLE - 1 {
+                assert_eq!(c_a, 0, "persistent pages unchanged before boundary overwrite");
+                // Returning to `None` after overwriting `TITLE - 1` must restore the last persistent page.
+                let _ = upload(&mut dst_off, &meta, &page_gens, epoch, None, &mut tracker_off, false);
+                let c_restore = upload(&mut dst_on_a, &meta, &page_gens, epoch, None, &mut tracker_a, true);
+                assert_eq!(c_restore, 1, "must restore overwritten boundary persistent page");
+                assert_eq!(dst_on_a[..title_len], dst_off[..title_len]);
+            } else {
+                assert_eq!(c_a, 0, "persistent pages unchanged when only extra changes");
+            }
+        }
+
+        // 5. Reset / epoch change forces full copy on both flights.
+        epoch += 1;
+        meta[1] = scene::PtSlotMeta::default();
+        let c_a = upload(&mut dst_on_a, &meta, &page_gens, epoch, None, &mut tracker_a, true);
+        assert_eq!(c_a, PT_SLOT_PAGES);
+        let _ = upload(&mut dst_off, &meta, &page_gens, epoch, None, &mut tracker_off, false);
+        assert_eq!(dst_on_a[..title_len], dst_off[..title_len]);
+
+        // 6. Buffer reallocation / invalidate forces full copy.
+        dst_on_a.fill(poison);
+        tracker_a.invalidate();
+        let c_a = upload(&mut dst_on_a, &meta, &page_gens, epoch, None, &mut tracker_a, true);
+        assert_eq!(c_a, PT_SLOT_PAGES);
+        assert_eq!(dst_on_a[..title_len], dst_off[..title_len]);
+
+        // 7. End-to-end D3D12 `Slot::upload_slots` check (ON vs OFF) when GPU is available.
+        let Some(gpu) = Gpu::get() else { return };
+        let mut slot_off = Slot::new(&gpu.device, Lane::Indirect, [32, 32]).unwrap();
+        let mut slot_on = Slot::new(&gpu.device, Lane::Indirect, [32, 32]).unwrap();
+        slot_off.pt_slots_dirty = false;
+        slot_on.pt_slots_dirty = true;
+
+        let read_mapped = |slot: &Slot, count: usize| -> Vec<scene::PtSlotMeta> {
+            let mapped = slot.slots.as_ref().expect("mapped slots");
+            assert!(mapped.bytes >= (count * size_of::<scene::PtSlotMeta>()) as u64);
+            // SAFETY: `mapped.cpu` is valid for `mapped.bytes` bytes and private to this test.
+            unsafe { std::slice::from_raw_parts(mapped.cpu as *const scene::PtSlotMeta, count).to_vec() }
+        };
+
+        // Initial upload without `extra`.
+        slot_off.upload_slots(&gpu.device, &meta, &page_gens, epoch, None).unwrap();
+        slot_on.upload_slots(&gpu.device, &meta, &page_gens, epoch, None).unwrap();
+        assert_eq!(read_mapped(&slot_on, title_len), read_mapped(&slot_off, title_len));
+
+        // Single-page mutation + incremental upload.
+        mutate_slot(
+            &mut meta,
+            &mut page_gens,
+            300 * PT_SLOT_PAGE + 9,
+            scene::PtSlotMeta::new(scene::PT_SLOT_KIND_RAW_BUFFER, true, 42, 4, 8192),
+        );
+        slot_off.upload_slots(&gpu.device, &meta, &page_gens, epoch, None).unwrap();
+        slot_on.upload_slots(&gpu.device, &meta, &page_gens, epoch, None).unwrap();
+        assert_eq!(read_mapped(&slot_on, title_len), read_mapped(&slot_off, title_len));
+
+        // Growth with `extra` reallocates buffer from `TITLE` to `SLOTS` and must copy full table cleanly.
+        let extra = Some((TITLE + 64, scene::PtSlotMeta::new(scene::PT_SLOT_KIND_RAW_BUFFER, true, 7, 8, 512)));
+        slot_off.upload_slots(&gpu.device, &meta, &page_gens, epoch, extra).unwrap();
+        slot_on.upload_slots(&gpu.device, &meta, &page_gens, epoch, extra).unwrap();
+        assert_eq!(
+            read_mapped(&slot_on, TITLE as usize + 65),
+            read_mapped(&slot_off, TITLE as usize + 65)
+        );
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

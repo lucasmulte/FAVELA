@@ -874,7 +874,7 @@ impl State {
         // SAFETY: a plain query.
         let (buffer, view) = &chain.targets[unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize];
         let over = pictures.over.as_ref().zip(pictures.of.3).map(|(t, (_, format))| Part { texture: t, format, bright: frame.over_bright });
-        let laid = Laid { under: Part { texture, format: pictures.of.1, bright: frame.bright }, over, white: chain.white(), shines: hdr::laid_as_light(chain.bright, pictures.of.0) };
+        let laid = Laid { under: Part { texture, format: pictures.of.1, bright: frame.bright }, over, white: chain.white(), shines: hdr::laid_as_light(chain.bright) };
         // SAFETY: an open list of ours; the buffer, our pictures (kept with the list) and the panels' sheets live until it has run.
         unsafe {
             barrier(&list, buffer, Use::Shown, Use::Target);

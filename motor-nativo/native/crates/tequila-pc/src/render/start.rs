@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+
 use super::ahead::{Drawn, OFTEN, Wanted, often_split};
 use super::broken::Broken;
 use super::card;
@@ -139,7 +141,7 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
     let compiled = open().and_then(|(held, all)| {
         let Held::Rebuild(why) = held else { return Ok(all) };
         if !all.keeps() {
-            return Err(why);
+            return Err(format!("{why}; the compiled pipelines are read-only because another program holds them"));
         }
         tracing::warn!(why, "PC renderer: the kept pipelines are compiled anew");
         anew = true;
@@ -297,6 +299,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     tracing::info!(prepared, check_ms = ms(checked - began), cache_ms = ms(opened - checked), pack_ms = ms(mapped - opened),
         pipelines_ms = ms(workers - mapped), memory_views_ms = ms(viewed - workers), device_renderer_ms = ms(viewed.elapsed()),
         "loading: renderer setup on startup thread");
+    super::rays_warm::start(&device, &r.rays);
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
@@ -401,6 +404,22 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         };
         thread("pc-alive".into(), Box::new(turns))?;
     }
+    if super::kin::wanted() {
+        let (r, lists) = (r.clone(), descriptions.iter().map(|l| l.path.clone()).collect::<Vec<_>>());
+        let before = before.clone();
+        let follow = move || {
+            // SAFETY: a plain call on the thread itself.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            r.programs.follow(|| {
+                let began = Instant::now();
+                let kin = super::kin::Listed::of(lists.iter().map(|l| l.as_path()), &before);
+                drop((lists, before));
+                tracing::info!(ms = began.elapsed().as_millis() as u64, "pc-kin: what stands beside what is known (LARP_SHADER_KIN=0: no guesses in play)");
+                kin
+            });
+        };
+        thread("pc-kin".into(), Box::new(follow))?;
+    }
     // Nothing more is made ahead.
     let over = Arc::new(AtomicBool::new(false));
     {
@@ -459,6 +478,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
     super::busy::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
+    crate::system::ending::on_shutdown(super::journal::shutdown);
     super::journal::start();
     if prepared {
         preload.wait(&r.programs, &over);

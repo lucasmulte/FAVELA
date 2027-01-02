@@ -12,6 +12,7 @@
 //!   forgotten after a frame or two, and soft spots of shadow or light came and went there, most of all with DLSS and Ray Reconstruction. From Beer 0.15.6
 //!   (Beer-XOF, GPL-3.0-or-later), with rules against light that stays behind vehicles from Fidelity (808squigg, GPL-3.0-or-later) and of our own;
 //!   the source says what was changed. `steady_indirect_light` in F10 and the launcher, or `LARP_STEADY_INDIRECT_LIGHT=1` (off by default), enables it instead of the pack's own.
+//!   It keeps one round of the probes' rays (32 frames), and a thin edge keeps its light though the upscaler shifts the picture.
 //!   With Steady Indirect Light on, `LARP_STEADY_LEAVES=1` (off by default) runs the build in which leaves and whatever else sways keep a few frames too.
 //!
 //! Darner has seven more here: the five shadows of local lights (VODKA #2460) and their two filters (VODKA #4057). Tequila's packs have those
@@ -22,6 +23,8 @@
 use std::sync::OnceLock;
 
 use super::desc::Stage;
+
+pub(super) mod leaves;
 
 /// What the frames before leave of the light from other surfaces.
 const LIGHT: u64 = 0x34fb_51b8_a031_2e82;
@@ -110,7 +113,7 @@ pub(super) fn named() -> super::compiled::Name {
     let stays = light_stays();
     let choice = light_choice(stays, steady_leaves(), super::raw::wanted());
     let base = named_for(choice);
-    with_cones(base, use_signed_cones())
+    leaves::named(with_cones(base, use_signed_cones()))
 }
 
 fn named_for(light: Option<&'static [u8]>) -> super::compiled::Name {

@@ -40,6 +40,8 @@ const EASE_SECONDS: f32 = 0.15;
 
 /// The degrees from side to side of a 16:9 picture picked for each view, `f32` bits; 0 the title's.
 static CHOSEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// The same for both (`third_person_fov`, Tequila's row), where a view has none of its own.
+static BOTH: AtomicU32 = AtomicU32::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// A view of ours.
@@ -51,13 +53,23 @@ enum Vista {
     PelosOlhos = 2,
 }
 
-/// The option's value; none: the title's.
+/// The option's value; none: that of both views, or the title's.
 pub(crate) fn poe(no_veiculo: bool, degrees: Option<f32>) {
-    CHOSEN[usize::from(no_veiculo)].store(degrees.filter(|d| (60.0..=120.0).contains(d)).map_or(0, f32::to_bits), Ordering::Release);
+    CHOSEN[usize::from(no_veiculo)].store(bits(degrees), Ordering::Release);
+}
+
+/// The value of both views; none: the title's.
+pub(crate) fn poe_os_dois(degrees: Option<f32>) {
+    BOTH.store(bits(degrees), Ordering::Release);
+}
+
+fn bits(degrees: Option<f32>) -> u32 {
+    degrees.filter(|d| (60.0..=120.0).contains(d)).map_or(0, f32::to_bits)
 }
 
 fn chosen(view: Vista) -> f32 {
-    CHOSEN.get(view as usize).map_or(0.0, |c| f32::from_bits(c.load(Ordering::Acquire)))
+    let own = CHOSEN.get(view as usize).map(|c| c.load(Ordering::Acquire));
+    own.map_or(0.0, |own| f32::from_bits(if own == 0 { BOTH.load(Ordering::Acquire) } else { own }))
 }
 
 /// The factor on the tangent of the half angle that makes the `base` view `horizontal` degrees wide at 16:9; at least 1.
@@ -177,7 +189,7 @@ fn adjusted(angle: f32) -> f32 {
 
 /// Before the viewport is made: the camera frame's angle widened.
 unsafe extern "C" fn making_viewport(regs: *mut Regs) {
-    if CHOSEN.iter().all(|c| c.load(Ordering::Acquire) == 0) {
+    if CHOSEN.iter().chain([&BOTH]).all(|c| c.load(Ordering::Acquire) == 0) {
         return;
     }
     // SAFETY: `callhook`'s saved registers.
@@ -291,6 +303,10 @@ mod tests {
         assert_eq!(chosen(Vista::NoVeiculo), 0.0);
         poe(true, Some(100.0));
         assert_eq!((chosen(Vista::NoVeiculo), chosen(Vista::NoChao), chosen(Vista::PelosOlhos)), (100.0, 0.0, 0.0));
+        // The row of both counts where a view has none of its own.
+        poe_os_dois(Some(90.0));
+        assert_eq!((chosen(Vista::NoVeiculo), chosen(Vista::NoChao), chosen(Vista::PelosOlhos)), (100.0, 90.0, 0.0));
+        poe_os_dois(None);
         poe(true, None);
         assert_eq!(chosen(Vista::NoVeiculo), 0.0);
     }

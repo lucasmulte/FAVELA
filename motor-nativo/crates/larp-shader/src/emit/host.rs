@@ -12,33 +12,21 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
-/// Whether DXIL container `dxil` binds the layer constants CBV (`b13, space50`).
-pub fn declares_layer_constants(dxil: &[u8]) -> bool {
-    const CBV: u32 = 2;
-    const REGISTER: u32 = 13;
-    const SPACE: u32 = 50;
-    let Some(psv) = Container::parse(dxil)
-        .ok()
-        .and_then(|c| c.part(FourCC::PSV0).map(|p| p.data))
-    else {
-        return false;
-    };
-    let word = |at: usize| psv.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let Some(at) = word(0).map(|info| 4 + info as usize) else {
-        return false;
-    };
-    let (Some(count), Some(size)) = (word(at), word(at + 4)) else {
-        return false;
-    };
-    let size = size as usize;
-    size >= 16
-        && (0..count as usize).any(|i| {
-            let r = at + 8 + i * size;
-            word(r) == Some(CBV)
-                && word(r + 4) == Some(SPACE)
-                && word(r + 8).is_some_and(|lower| lower <= REGISTER)
-                && word(r + 12).is_some_and(|upper| upper >= REGISTER)
-        })
+pub use super::declares_layer_constants;
+
+fn layer_constants_visibility(
+    stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
+) -> Option<D3D12_SHADER_VISIBILITY> {
+    let mut layer_vis: Option<D3D12_SHADER_VISIBILITY> = None;
+    for &(s, vis) in stages {
+        if declares_layer_constants(&s.dxil) {
+            layer_vis = Some(match layer_vis {
+                None => vis,
+                Some(_) => D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+    }
+    layer_vis
 }
 
 /// Borrowed inputs to one D3D12 creation call. The GPU layer can protect
@@ -396,22 +384,13 @@ impl Host {
                 });
             }
         }
-        let mut layer_vis: Option<D3D12_SHADER_VISIBILITY> = None;
-        for &(s, vis) in stages {
-            if declares_layer_constants(&s.dxil) {
-                layer_vis = Some(match layer_vis {
-                    None => vis,
-                    Some(_) => D3D12_SHADER_VISIBILITY_ALL,
-                });
-            }
-        }
-        if let Some(vis) = layer_vis {
+        if let Some(vis) = layer_constants_visibility(stages) {
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
                     Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: 13,
-                        RegisterSpace: 50,
+                        ShaderRegister: super::shader::LAYER_CONSTANTS_REGISTER,
+                        RegisterSpace: super::shader::LAYER_CONSTANTS_SPACE,
                         Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
                     },
                 },
@@ -835,5 +814,65 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         promoted_table_uavs: Vec::new(),
         raw_uav_shift_base: 0,
         packed_shifts: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_with_layer_constants(pixel: bool) -> HostShader {
+        use super::super::bitcode::{Attr, Term};
+        let mut s = super::super::shader::Shader::new(pixel);
+        let b = s.entry;
+        let _ = s.layer_constants_handle();
+        let zero = s.m.f32(0);
+        for col in 0..4u8 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), zero];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.outputs = vec![SigElement {
+            name: if pixel { "SV_Target" } else { "SV_Position" }.into(),
+            index: 0,
+            kind: if pixel { 16 } else { 3 },
+            comp: 9,
+            interp: if pixel { 0 } else { 4 },
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }];
+        s.m.terminate(b, Term::Ret);
+        HostShader {
+            stage: if pixel {
+                crate::native::HwStage::Ps
+            } else {
+                crate::native::HwStage::Vs
+            },
+            dxil: s.finish(),
+            ..stub_ps()
+        }
+    }
+
+    #[test]
+    fn layer_constants_visibility_tracks_declaring_stages() {
+        let plain_ps = stub_ps();
+        let plain_vs = stub_vs(&plain_ps).unwrap();
+        let layer_ps = stub_with_layer_constants(true);
+        let layer_vs = stub_with_layer_constants(false);
+        assert!(!declares_layer_constants(&plain_ps.dxil));
+        assert!(!declares_layer_constants(&plain_vs.dxil));
+        assert!(declares_layer_constants(&layer_ps.dxil));
+        assert!(declares_layer_constants(&layer_vs.dxil));
+
+        let vs = D3D12_SHADER_VISIBILITY_VERTEX;
+        let ps = D3D12_SHADER_VISIBILITY_PIXEL;
+        let all = D3D12_SHADER_VISIBILITY_ALL;
+        assert_eq!(layer_constants_visibility(&[(&plain_vs, vs), (&plain_ps, ps)]), None);
+        assert_eq!(layer_constants_visibility(&[(&plain_vs, vs), (&layer_ps, ps)]), Some(ps));
+        assert_eq!(layer_constants_visibility(&[(&layer_vs, vs), (&plain_ps, ps)]), Some(vs));
+        assert_eq!(layer_constants_visibility(&[(&layer_vs, vs), (&layer_ps, ps)]), Some(all));
+        assert_eq!(layer_constants_visibility(&[(&layer_ps, all)]), Some(all));
     }
 }

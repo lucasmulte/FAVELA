@@ -185,6 +185,7 @@ impl Tequila {
             let mut stands = render::facts::now(self.size, dots());
             stands.starting = self.starts.look(stands.pipelines[0], stands.pipelines[2], world, super::building::at_start());
             advisor::note_frame_cap(render::frames::most());
+            advisor::note_idle_saver(render::idle::resting());
             tequila_overlay::tell(stands);
             for _ in 0..toggles {
                 perf::toggle();

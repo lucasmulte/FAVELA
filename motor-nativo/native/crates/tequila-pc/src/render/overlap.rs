@@ -142,6 +142,13 @@ fn optimize() -> bool {
     *ON.get_or_init(|| is_on("LARP_PC_OVERLAP_OPT", true))
 }
 
+/// `LARP_PC_BARRIER_CPU_OPT=0`: the tables a list has noted are all kept, in a set that grows ([`Stamps`]), and each stretch the end is at is spliced in,
+/// also where it is known already ([`Spans::add`]). Who waits for whom is the same either way.
+fn quick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| is_on("LARP_PC_BARRIER_CPU_OPT", true))
+}
+
 /// `LARP_PC_RENDER_OVERLAP_GENERATED=0`: not with generated pictures.
 fn with_generated() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -261,6 +268,52 @@ impl Instead {
 /// Bytes on the card, from and to, and the program that is at them.
 pub(super) type Bytes = [u64; 3];
 
+/// The tables whose views a list has noted, each with the plan of the program that asked. Nearly every draw brings new ones: a set of them all grows
+/// with the list and forgets nothing, though a table that is built anew has another number and the old one never comes back.
+#[derive(Default)]
+pub(super) struct Stamps {
+    /// The engine's own, which stay bound for long and may be large, and whatever else there may be. With `LARP_PC_BARRIER_CPU_OPT=0` all.
+    stay: Set<(u64, usize)>,
+    /// Those built for a draw: the last two at each place, the later one in front. One that was pushed out is noted again, which says the same twice.
+    /// None is ever taken for noted that is not.
+    built: Option<Box<[[(u64, usize); 2]; PLACES]>>,
+}
+
+const PLACES: usize = 64;
+/// How the numbers of built tables begin (`Table::stamp` in the recorder).
+const BUILT: u64 = 2;
+
+impl Stamps {
+    /// How many tables are held as noted.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.stay.len() + self.built.iter().flat_map(|b| b.iter().flatten()).filter(|t| t.0 != 0).count()
+    }
+
+    /// Whether the table is still to be noted. From now on it counts as noted.
+    #[inline]
+    pub(super) fn insert(&mut self, table: (u64, usize)) -> bool {
+        self.insert_by(table, quick())
+    }
+
+    #[inline]
+    fn insert_by(&mut self, table: (u64, usize), quick: bool) -> bool {
+        if !quick || table.0 >> 40 != BUILT {
+            return self.stay.insert(table);
+        }
+        // (An empty place has 0, which is no built table's number.)
+        let built = self.built.get_or_insert_with(|| Box::new([[(0, 0); 2]; PLACES]));
+        let sum = (table.0 ^ (table.1 as u64).rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let place = &mut built[(sum >> (64 - PLACES.trailing_zeros())) as usize];
+        let [last, other] = *place;
+        if last == table {
+            return false;
+        }
+        *place = [table, last];
+        other != table
+    }
+}
+
 /// What a list reads and writes, as far as another queue has to know. (Not the constants: each frame has its own. Nor textures of the files.)
 #[derive(Default)]
 pub(crate) struct Touch {
@@ -277,7 +330,7 @@ pub(crate) struct Touch {
     /// A program looks views up by numbers of its own.
     pub(super) looks_up: bool,
     /// Tables whose views are noted, each for the programs that asked.
-    pub(super) stamps: Set<(u64, usize)>,
+    pub(super) stamps: Stamps,
     /// The copies made just before it, if it is the one the end begins with.
     pub(super) copied: Vec<Arc<Twin>>,
     /// It writes the light's measure ([`Light`]).
@@ -452,9 +505,22 @@ fn meet(a: Bytes, b: Bytes) -> bool {
 struct Spans(Vec<[u64; 2]>);
 
 impl Spans {
-    fn add(&mut self, [from, to, _]: Bytes) {
+    fn add(&mut self, bytes: Bytes) {
+        self.add_by(bytes, quick());
+    }
+
+    #[inline]
+    fn add_by(&mut self, [from, to, _]: Bytes, quick: bool) {
         // (Those that it meets or touches become one with it.)
         let first = self.0.partition_point(|s| s[1] < from);
+        if quick {
+            match self.0.get(first) {
+                // Lists share their buffers: most of what they say is known already.
+                Some(s) if s[0] <= from && to <= s[1] => return,
+                Some(s) if s[0] <= to => {}
+                _ => return self.0.insert(first, [from, to]),
+            }
+        }
         let behind = first + self.0[first..].partition_point(|s| s[0] <= to);
         let one = self.0[first..behind].iter().fold([from, to], |one, s| [one[0].min(s[0]), one[1].max(s[1])]);
         self.0.splice(first..behind, [one]);
@@ -1721,5 +1787,161 @@ mod tests {
         assert!(!learn(&[Why::Unsaid]));
         assert!(!learn(&[Why::Writes { texture: 1, by: View(2) }, Why::Both { texture: 3 }]));
         assert!(!learn(&[Why::Writes { texture: 1, by: By::Test }]), "nobody has a view to change");
+    }
+
+    /// Numbers as good as thrown, the same in every run.
+    fn thrown(mut n: u64) -> impl FnMut(u64) -> u64 {
+        move |most| {
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (n >> 33) % most
+        }
+    }
+
+    #[test]
+    fn stretches_are_the_same_both_ways_after_each_one_added() {
+        let mut next = thrown(11);
+        for round in 0..400 {
+            let (room, longest) = ([60, 400, 5000][round % 3], [1, 8, 90][round / 3 % 3]);
+            let (mut before, mut now) = (Spans::default(), Spans::default());
+            for _ in 0..next(150) {
+                let from = next(room);
+                // (None is empty, but one that were would not differ either.)
+                let one = [from, from + next(longest + 1), next(3)];
+                before.add_by(one, false);
+                now.add_by(one, true);
+                assert_eq!(before.0, now.0, "{one:?}");
+            }
+        }
+    }
+
+    /// Saying something twice costs time and changes nothing. Not saying it would be wrong.
+    #[test]
+    fn no_table_counts_as_noted_that_is_not() {
+        let mut next = thrown(5);
+        let plans: Vec<usize> = (0..40).map(|i| 0x1f0_1234_5600 + i * 0x2a0).collect();
+        // Tables of the engine's by their slots, a step apart; those built for one draw after the other; and such that come back, which none does in play.
+        for step in [1, 16, 128, 4096] {
+            let (mut all, mut stamps) = (Stamps::default(), Stamps::default());
+            let (mut again, mut last) = (0, 0);
+            for n in 0..20_000u64 {
+                last += u64::from(n % 3 == 0);
+                let stamp = match next(4) {
+                    0 => 1 << 40 | next(300) * step,
+                    1 => BUILT << 40 | next(300) * step,
+                    2 => next(3) * (1 << 40),
+                    _ => BUILT << 40 | 1 << 30 | last,
+                };
+                let table = (stamp, if next(50) == 0 { 0 } else { plans[next(3) as usize] });
+                let (noted_before, notes) = (!all.insert_by(table, false), stamps.insert_by(table, true));
+                assert!(notes || noted_before, "{table:x?} was never noted");
+                assert!(noted_before != notes || stamp >> 40 == BUILT, "the engine's own are noted once: {table:x?}");
+                again += u32::from(notes && noted_before);
+                assert!(!stamps.insert_by(table, true), "it was just now");
+            }
+            assert!(again > 0, "of so many some are pushed out");
+            assert!(all.built.is_none() && stamps.stay.iter().all(|t| t.0 >> 40 != BUILT));
+        }
+    }
+
+    /// Two tables of the engine's and one built at the list's beginning stay bound, and two are built anew for each draw, for two programs in turn.
+    #[test]
+    fn tables_that_stay_bound_are_hardly_ever_noted_again() {
+        let (mut stamps, mut noted, mut tables) = (Stamps::default(), 0, HashSet::new());
+        for draw in 0..4000u64 {
+            for plan in [0x1f0_1234_5600, 0x1f0_1234_9a40] {
+                for stamp in [1 << 40 | 0x7f00, 1 << 40 | 0x7f40, BUILT << 40 | 1, BUILT << 40 | (2 * draw + 2), BUILT << 40 | (2 * draw + 3)] {
+                    tables.insert((stamp, plan));
+                    noted += usize::from(stamps.insert_by((stamp, plan), true));
+                }
+            }
+        }
+        assert!(noted <= tables.len() * 101 / 100, "{noted} times for {} tables", tables.len());
+    }
+
+    #[test]
+    fn what_is_said_twice_stands_in_the_way_once_as_before() {
+        let mut next = thrown(3);
+        for _ in 0..200 {
+            let mut some = |n: u64| -> Vec<Bytes> { (0..next(n)).map(|_| next(400)).map(|from| [from, from + 1 + from % 13, from % 3]).collect() };
+            let (read, written, behind) = (some(30), some(9), some(6));
+            let of_end = touch(&[(6, View(1)), (9, By::Copy)], &[14], &read, &written);
+            let twice = |v: &[Bytes]| [v, v].concat();
+            let said_twice = touch(&[(6, View(1)), (9, By::Copy), (6, View(1)), (9, By::Copy)], &[14, 14], &twice(&read), &twice(&written));
+            let (mut once, mut both) = (End::default(), End::default());
+            once.add(Some(&of_end));
+            both.add(Some(&said_twice));
+            let list = touch(&[(14, View(2))], &[6], &behind, &behind);
+            assert_eq!(once.meets(Some(&list)), both.meets(Some(&list)));
+            assert_eq!((once.is_apart(), once.leaves_alone(&list)), (both.is_apart(), both.leaves_alone(&list)));
+        }
+    }
+
+    /// The tables of a frame as the log counts them with an end beside each frame: 121 lists, a few of them long, and 8,700 tables. Each is looked at
+    /// for two stages, beside three that stay bound. How often buffers come back at the end is not in the log, so there are three guesses.
+    #[test]
+    #[ignore = "a measurement, for a build with opt-level 3"]
+    fn what_it_costs_to_say_what_lists_touch() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let both = |what: &str, n: usize, f: &mut dyn FnMut(bool) -> u64| {
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..200 {
+                for way in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    black_box(f(way == 1));
+                    times[way].push(start.elapsed().as_nanos() as f64);
+                }
+            }
+            let [before, now] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                [t[t.len() / 2], t[t.len() / 10]]
+            });
+            let each = |t: f64| t / n as f64;
+            println!(
+                "{what:36} {:6.2} -> {:6.2} ns each (the best tenth {:6.2} -> {:6.2}, {:+.0} %), {:6.1} -> {:6.1} us in all",
+                each(before[0]), each(now[0]), each(before[1]), each(now[1]), (now[1] / before[1] - 1.) * 100., before[0] / 1e3, now[0] / 1e3
+            );
+        };
+        let lists: Vec<usize> = [vec![1500], vec![400; 10], vec![85; 30], vec![8; 80]].concat();
+        let tables: Vec<Vec<(u64, usize)>> = {
+            let (mut next, mut stamp) = (thrown(7), BUILT << 40);
+            let mut of = |n: usize| {
+                stamp += 1;
+                let (mut plan, first) = (0, stamp);
+                let mut all = Vec::new();
+                for i in 0..n {
+                    if i == 0 || next(8) == 0 {
+                        plan = 0x1f0_0000_0000 + next(4000) as usize * 0x2a0;
+                    }
+                    stamp += 1;
+                    all.extend([1 << 40 | 0x7f00, 1 << 40 | 0x7f40, first, stamp, stamp].map(|stamp| (stamp, plan)));
+                }
+                all
+            };
+            lists.iter().map(|&n| of(n)).collect()
+        };
+        both("a table's stamp", tables.iter().map(Vec::len).sum(), &mut |quick| {
+            let mut noted = 0;
+            for list in &tables {
+                let mut stamps = Stamps::default();
+                noted += list.iter().filter(|t| stamps.insert_by(**t, quick)).count() as u64;
+            }
+            noted
+        });
+        for (what, buffers, own) in [("few buffers", 8, 0), ("some buffers", 12, 25), ("all others", 1, 100)] {
+            let mut next = thrown(7);
+            let bytes: Vec<Bytes> = (0..6)
+                .flat_map(|_| {
+                    let of: Vec<Bytes> = (0..buffers).map(|_| [0x19_0000_0000 + next(4000) * 0x1_0000, [0x180, 0x4000, 0x4f_9640][next(3) as usize], 5]).collect();
+                    (0..330).map(|_| if next(100) < own { [0x20_0000_0000 + next(1 << 24) * 0x100, 0x200, 5] } else { of[next(buffers) as usize] }).collect::<Vec<_>>()
+                })
+                .map(|[from, len, by]| [from, from + len, by])
+                .collect();
+            both(&format!("a stretch at the end, {what}"), bytes.len(), &mut |quick| {
+                let mut spans = Spans::default();
+                bytes.iter().for_each(|b| spans.add_by(*b, quick));
+                spans.0.len() as u64
+            });
+        }
     }
 }

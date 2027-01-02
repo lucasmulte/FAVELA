@@ -24,6 +24,7 @@
 //! * `LARP_PC_FG_SAFE_RESUME=0`: use the old delay after an interruption. Failed constants or tags always disable generation.
 //! * `LARP_PC_SL_PRESENT_OPT=0`: a single long frame turns DLSS's pictures off for three presents, as any other interruption does.
 //! * `LARP_PC_SL_KEEP_ON_CUT=0`: a camera cut restarts DLSS's warmup for three presents instead of keeping DLSS-G on with a history reset.
+//! * `LARP_PC_FG_FILL_GAPS=1`: a late frame leaves no gap on the screen, also at a camera cut ([`super::gaps`]).
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
 //! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
 use std::collections::VecDeque;
@@ -84,6 +85,16 @@ fn lifecycle() -> u32 {
     *LIFE.get_or_init(|| if says("LARP_SL_VALID_UNTIL_PRESENT") { VALID_UNTIL_PRESENT } else { ONLY_VALID_NOW })
 }
 
+/// Whether `slSetTagForFrame` passes a null command list when every non-null tag uses
+/// `VALID_UNTIL_PRESENT` (`eValidUntilPresent`), matching the NVIDIA Streamline contract so
+/// the runtime does not clone persistent-until-present resources on the caller's command list.
+/// Controlled by `TEQUILA_SL_TAG_NULL_CMD` (Tier 0, default on; `0` or `TEQUILA_FPS_ALL=0`
+/// always passes the open command list).
+fn tag_null_cmd_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_SL_TAG_NULL_CMD", larp_core::fps::Tier::Tier0, true))
+}
+
 /// `DLSSGFlags`.
 const SHOW_ONLY_GENERATED: u32 = 1 << 0;
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
@@ -98,6 +109,7 @@ struct Guid(u32, u16, u16, [u8; 8]);
 
 /// `sl::BaseStructure`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Base {
     next: *mut c_void,
     kind: Guid,
@@ -653,11 +665,15 @@ pub(super) fn buffers() -> u32 {
 /// them, the debug layer hears of it several times a second (`screen_menu_tests.rs`). What is drawn into a texture that is read, from a layout it does not
 /// have, is nobody's to foretell, up to a card that hangs.
 fn buffers_for(said: Option<&str>, card: Option<&str>) -> u32 {
-    let meters = card.is_some_and(|name| {
+    said.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(if meters(card) { 2 } else { 3 }).clamp(2, 8)
+}
+
+/// Whether the card spaces the pictures itself.
+fn meters(card: Option<&str>) -> bool {
+    card.is_some_and(|name| {
         let name = name.to_ascii_uppercase();
         name.contains("GEFORCE RTX 50") || name.contains("BLACKWELL")
-    });
-    said.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(if meters { 2 } else { 3 }).clamp(2, 8)
+    })
 }
 
 /// See [`SHOW_ONLY_GENERATED`].
@@ -770,7 +786,7 @@ pub(super) type GetProcAddressFn = unsafe extern "system" fn(windows_sys::Win32:
 // MFG Unlocker Dynamic hooks the main program's GetProcAddress, not the DLL's.
 // Use the existing reader of the original imports. The replacement import
 // directory in .pcdata can lie above a classic mod's reduced SizeOfImage.
-fn loader_slot(imports: &[larp_pe::ImportModule], size: u32) -> Option<u32> {
+pub(super) fn loader_slot(imports: &[larp_pe::ImportModule], size: u32) -> Option<u32> {
     imports.iter().filter(|module| {
         let dll = module.dll.to_ascii_lowercase();
         dll == "kernel32.dll" || dll.starts_with("api-ms-win-core-libraryloader-")
@@ -933,6 +949,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
         if result != RESULT_OK {
             return Err(support_error(result));
         }
+        super::gaps::before_the_device();
         // SAFETY: the renderer's device, which lives as long as the process.
         let result = unsafe { set_device(device.as_raw()) };
         if result != RESULT_OK {
@@ -964,6 +981,8 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     if api.is_err() {
         // SAFETY: it has begun, and nobody has anything of it.
         unsafe { shutdown() };
+    } else {
+        super::gaps::start(device);
     }
     api
 }
@@ -1053,6 +1072,7 @@ pub(super) fn reflex_sleep(frame: u64) -> bool {
 /// A marker of frame `frame` (`PCLMarker`: from 0, its simulation begins, to 5, its present is over).
 pub(super) fn marker(kind: u32, frame: u64) -> bool {
     let Some((api, token)) = api().and_then(|api| Some((api, token(api, frame)?))) else { return false };
+    super::gaps::marks(kind);
     // SAFETY: one of its markers, and a token of its own.
     let result = unsafe { (api.pcl_set_marker)(kind, token) };
     said("slPCLSetMarker", result);
@@ -1123,14 +1143,22 @@ impl Constants {
             ..Default::default()
         }
     }
+
+    /// The same, told as a frame that goes on from the one before, if it says it does not. The library looks for cuts by itself too, but not with axes
+    /// that are not of length 1 (DLSS-G's guide, 20).
+    pub(super) fn over_a_cut(&self) -> Option<Constants> {
+        let half = |axis: [f32; 3]| axis.map(|v| v * 0.5);
+        (self.reset == 1).then(|| Constants { reset: 0, up: half(self.up), right: half(self.right), forward: half(self.forward), ..*self })
+    }
 }
 
 /// The camera of frame `frame`, and how its depth and its movements are to be read. Once for each.
 pub(super) fn set_constants(frame: u64, constants: &Constants) -> bool {
     let Some((api, token)) = api().and_then(|api| Some((api, token(api, frame)?))) else { return false };
     let viewport = viewport();
+    let bridged = super::gaps::bridge(constants);
     // SAFETY: filled structures that live for the call, and a token of its own.
-    let result = unsafe { (api.set_constants)(constants, token, &viewport) };
+    let result = unsafe { (api.set_constants)(bridged.as_ref().unwrap_or(constants), token, &viewport) };
     said("slSetConstants", result);
     result == RESULT_OK
 }
@@ -1243,6 +1271,19 @@ impl Tagged {
     }
 }
 
+/// Returns `null_mut()` when `null_cmd_enabled` is true and every non-null tag uses
+/// `VALID_UNTIL_PRESENT` (`eValidUntilPresent`), per the NVIDIA Streamline contract that
+/// persistent-until-present tags do not require a command list for resource cloning.
+/// Preserves `list` if `null_cmd_enabled` is false or if any non-null tag uses `ONLY_VALID_NOW`
+/// or any other non-`VALID_UNTIL_PRESENT` lifecycle.
+fn tag_cmd_buffer(tags: &[ResourceTag], list: *mut c_void, null_cmd_enabled: bool) -> *mut c_void {
+    if null_cmd_enabled && tags.iter().all(|t| t.resource.is_null() || t.lifecycle == VALID_UNTIL_PRESENT) {
+        std::ptr::null_mut()
+    } else {
+        list
+    }
+}
+
 /// Tells it what frame `frame`'s pictures are made of. Never send a partial set of the requested tags.
 /// Returns None on failure, or whether UI coverage was included for this frame.
 ///
@@ -1280,8 +1321,10 @@ pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tag
     let window = of.window.map(|extent| one(std::ptr::null_mut(), BUFFER_BACKBUFFER, extent));
     let tags: Vec<ResourceTag> = resources.iter_mut().map(|(resource, kind, extent)| one(resource, *kind, *extent)).chain(window).collect();
     let viewport = viewport();
-    // SAFETY: filled structures that live for the call; the caller's list.
-    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
+    let cmd_buffer = tag_cmd_buffer(&tags, list.as_raw(), tag_null_cmd_enabled());
+    // SAFETY: filled structures that live for the call; `cmd_buffer` is either null (all non-null
+    // tags are `VALID_UNTIL_PRESENT`) or the caller's open list.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, cmd_buffer) };
     if result == RESULT_OK && lifecycle == VALID_UNTIL_PRESENT {
         let keep = [Some(of.depth), Some(of.vectors), of.hudless, of.ui_alpha, of.distortion].map(|tag| tag.map(|t| t.texture.clone()));
         INPUTS.lock().unwrap_or_else(PoisonError::into_inner).current = Some(keep);
@@ -2026,5 +2069,103 @@ mod tests {
         for slot in [0, 0xff9, u32::MAX] {
             assert_eq!(find("kernel32.dll", "GetProcAddress", slot), None);
         }
+    }
+
+    #[test]
+    fn tag_cmd_buffer_differential_on_vs_off() {
+        use larp_core::fps::{Tier, eval};
+
+        let mut res = Resource {
+            base: Base::new(Guid(0, 0, 0, [0; 8]), 1),
+            kind: 0,
+            native: std::ptr::null_mut(),
+            memory: std::ptr::null_mut(),
+            view: std::ptr::null_mut(),
+            state: 0,
+            width: 0,
+            height: 0,
+            native_format: 0,
+            mip_levels: 0,
+            array_layers: 0,
+            gpu_virtual_address: 0,
+            flags: 0,
+            usage: 0,
+            internal_flags: 0,
+            reserved: 0,
+        };
+        let res_ptr: *mut Resource = &raw mut res;
+        let mut list_sentinel: u8 = 0;
+        let list_ptr: *mut c_void = (&raw mut list_sentinel).cast();
+
+        let make_tag = |resource: *mut Resource, kind: u32, lifecycle: u32| ResourceTag {
+            base: Base::new(Guid(0, 0, 0, [0; 8]), 1),
+            resource,
+            kind,
+            lifecycle,
+            extent: Extent::default(),
+        };
+
+        // Empty tag slice: ON passes null_mut(), OFF preserves list_ptr.
+        assert!(tag_cmd_buffer(&[], list_ptr, true).is_null());
+        assert_eq!(tag_cmd_buffer(&[], list_ptr, false), list_ptr);
+
+        // All non-null tags VALID_UNTIL_PRESENT (without null resources): ON -> null, OFF -> list.
+        let all_valid = [
+            make_tag(res_ptr, BUFFER_DEPTH, VALID_UNTIL_PRESENT),
+            make_tag(res_ptr, BUFFER_MOTION_VECTORS, VALID_UNTIL_PRESENT),
+            make_tag(res_ptr, BUFFER_HUDLESS, VALID_UNTIL_PRESENT),
+        ];
+        assert!(tag_cmd_buffer(&all_valid, list_ptr, true).is_null());
+        assert_eq!(tag_cmd_buffer(&all_valid, list_ptr, false), list_ptr);
+
+        // All non-null tags VALID_UNTIL_PRESENT with a null-resource backbuffer tag: ON -> null, OFF -> list.
+        let with_null_valid = [
+            make_tag(res_ptr, BUFFER_DEPTH, VALID_UNTIL_PRESENT),
+            make_tag(std::ptr::null_mut(), BUFFER_BACKBUFFER, VALID_UNTIL_PRESENT),
+        ];
+        assert!(tag_cmd_buffer(&with_null_valid, list_ptr, true).is_null());
+        assert_eq!(tag_cmd_buffer(&with_null_valid, list_ptr, false), list_ptr);
+
+        let with_null_only_now = [
+            make_tag(res_ptr, BUFFER_DEPTH, VALID_UNTIL_PRESENT),
+            make_tag(std::ptr::null_mut(), BUFFER_BACKBUFFER, ONLY_VALID_NOW),
+        ];
+        assert!(tag_cmd_buffer(&with_null_only_now, list_ptr, true).is_null());
+        assert_eq!(tag_cmd_buffer(&with_null_only_now, list_ptr, false), list_ptr);
+
+        // Only null-resource tags: ON -> null, OFF -> list.
+        let only_null = [make_tag(std::ptr::null_mut(), BUFFER_BACKBUFFER, ONLY_VALID_NOW)];
+        assert!(tag_cmd_buffer(&only_null, list_ptr, true).is_null());
+        assert_eq!(tag_cmd_buffer(&only_null, list_ptr, false), list_ptr);
+
+        // Mixed VALID_UNTIL_PRESENT + ONLY_VALID_NOW non-null tags: preserves list_ptr in both ON and OFF.
+        let mixed = [
+            make_tag(res_ptr, BUFFER_DEPTH, VALID_UNTIL_PRESENT),
+            make_tag(res_ptr, BUFFER_HUDLESS, ONLY_VALID_NOW),
+            make_tag(std::ptr::null_mut(), BUFFER_BACKBUFFER, VALID_UNTIL_PRESENT),
+        ];
+        assert_eq!(tag_cmd_buffer(&mixed, list_ptr, true), list_ptr);
+        assert_eq!(tag_cmd_buffer(&mixed, list_ptr, false), list_ptr);
+
+        // Non-null tag with another non-VALID_UNTIL_PRESENT lifecycle (e.g. eValidUntilEvaluate = 2):
+        // preserves list_ptr in both ON and OFF.
+        let other_lifecycle = [
+            make_tag(res_ptr, BUFFER_DEPTH, VALID_UNTIL_PRESENT),
+            make_tag(res_ptr, BUFFER_MOTION_VECTORS, 2),
+        ];
+        assert_eq!(tag_cmd_buffer(&other_lifecycle, list_ptr, true), list_ptr);
+        assert_eq!(tag_cmd_buffer(&other_lifecycle, list_ptr, false), list_ptr);
+
+        // Toggle precedence: Tier 0 default ON, off-words disable, TEQUILA_FPS_ALL=0 overrides =1.
+        assert!(eval(None, None, None, Tier::Tier0, true));
+        assert!(eval(None, None, Some("1"), Tier::Tier0, true));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!eval(None, None, Some(off), Tier::Tier0, true), "{off}");
+        }
+        assert!(!eval(Some("0"), None, Some("1"), Tier::Tier0, true));
+        assert_eq!(
+            tag_null_cmd_enabled(),
+            larp_core::fps::enabled("TEQUILA_SL_TAG_NULL_CMD", Tier::Tier0, true)
+        );
     }
 }

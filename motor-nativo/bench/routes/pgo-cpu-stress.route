@@ -1,0 +1,63 @@
+# PGO-4 CPU stress training route (strict ASCII, 170 s, 0% overlap with holdout-gate).
+# Anchored strictly to verified Vice City / non-holdout street-level coordinates.
+# zone 1 city-crowd-day          : 14:00 sunny - Darner city-center promenade (max ped BLAS refits, AI, XMA2 crowd audio)
+# zone 2 city-strip-night-rain   : 22:00 rain  - Vice City neon/puddles strip (max local RT shadows, Targets/Layouts/Views, lighting)
+# zone 3 downtown-gridlock-snaps : 16:00 sunny - dense city traffic + 90-deg turns + 2x instant 180-deg look-back snaps
+# zone 4 city-trees-lod-fog      : 17:00 am_fog - non-holdout foliage/palm corridor (g-buffer batch lod, trees, tree_fade)
+# zone 5 interior-portal-swap    : 12:00->22:00 sunny - jason-house indoor <-> outdoor portal & reverb transitions
+# zones: 5; angles are radians; positions in metres; times in seconds
+route pgo-cpu-stress
+start 8
+settle 6
+fov 50
+zone city-crowd-day 35
+clock 0 14
+weather 0 1632247697
+p 0 -668.000 125.000 18.500 -0.052360 3.141593
+p 12 -666.000 -93.000 18.500 -0.052360 3.141593
+p 24 -553.150 -262.050 18.500 -0.052360 -2.550000
+p 35 -440.300 -431.100 18.500 -0.052360 0.000000
+zone city-strip-night-rain 35
+clock 0 22
+weather 0 1420204096
+p 0 -765.245 -810.482 15.820 0.000000 -0.185003
+p 18 -710.060 -515.601 15.820 0.000000 -0.185003
+p 27 -688.030 -304.300 17.500 -0.034907 -0.104720
+p 35 -666.000 -93.000 18.500 -0.052360 0.000000
+zone downtown-gridlock-snaps 35
+clock 0 16
+weather 0 1632247697
+p 0 -1231.045 -1073.194 21.034 -0.104720 -0.347163
+p 7 -1045.269 -611.115 41.806 -0.104720 -0.528730
+p 12.0 -950.019 -137.825 28.615 -0.104720 0.166312
+p 12.05 -950.019 -137.825 28.615 -0.104720 -2.975280
+p 16.0 -952.000 110.000 25.000 -0.104720 -2.975280
+p 16.05 -952.000 110.000 25.000 -0.104720 1.570796
+p 20.0 -953.947 360.634 22.195 -0.104720 -0.094230
+p 24.0 -932.739 609.496 16.500 -0.104720 -0.095068
+p 24.05 -932.739 609.496 16.500 -0.104720 3.046525
+p 28.0 -909.145 858.155 24.144 -0.104720 3.046525
+p 28.05 -909.145 858.155 24.144 -0.104720 -0.127985
+p 35.0 -753.028 1329.181 15.422 -0.104720 -0.475288
+zone city-trees-lod-fog 35
+clock 0 17
+weather 0 2419326855
+p 0 -2479.193 -4063.097 14.814 -0.104720 -0.062640
+p 8 -2433.542 -3566.104 23.539 -0.104720 -0.123220
+p 16 -2329.574 -3079.620 29.952 -0.104720 -0.344703
+p 22 -2047.091 -2696.846 29.308 -0.104720 -1.329522
+p 29 -1598.570 -2509.952 22.334 -0.104720 -0.458969
+p 35 -1479.178 -2030.728 21.817 -0.104720 -0.020577
+zone interior-portal-swap 30
+clock 0 12
+clock 15 22
+weather 0 1632247697
+p 0 -2351.807 -5524.023 7.664 -0.056985 -2.835584
+p 4 -2353.875 -5527.232 7.668 -0.062797 -2.707634
+p 8 -2351.154 -5528.581 8.490 -0.418006 -2.937791
+p 12 -2350.351 -5534.867 7.715 -0.080442 -3.019943
+p 16 -2352.662 -5538.074 7.755 -0.141145 1.336660
+p 20 -2354.998 -5532.147 7.747 -0.140447 0.610324
+p 24 -2354.796 -5523.560 7.720 -0.139155 1.875845
+p 27 -2355.074 -5520.928 6.597 -0.119520 -0.063530
+p 30 -2355.065 -5520.848 6.608 -0.087022 -0.065659

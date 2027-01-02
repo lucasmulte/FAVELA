@@ -66,14 +66,39 @@ impl Lower<'_> {
         let use_custom = self.hdr_custom_active(entry);
 
         let custom_block = self.s.m.new_block();
+        let join_block = self.s.m.new_block();
         let vanilla_entry = self.s.m.new_block();
 
-        // Emit custom_block before terminating `entry` so static view handles and user-data
-        // reads can still emit their declarations into `entry`. Resolve static `RootType::Table`
-        // entries directly instead of `self.handle`, because block 0 has not populated `self.vals` yet.
+        // Emit custom_block and join_block before terminating `entry` so static view handles
+        // and user-data reads can still emit their declarations into `entry`. Resolve static
+        // `RootType::Table` entries directly instead of `self.handle`, because block 0 has
+        // not populated `self.vals` yet.
         self.cur = custom_block;
-        let (params_h, params_base) = self.hdr_static_byte_buf(params_src)?;
         let (lut_h, lut_base) = self.hdr_static_byte_buf(lut_src)?;
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(15);
+        let align = self.s.m.i32(4);
+        let i32t = self.s.t.i32;
+        let res_ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let lut_raw = self.s.op(
+            custom_block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            res_ret,
+            139,
+            &[lut_h, lut_base, undef, mask, align],
+        );
+        let scale_i = self.s.m.extract(custom_block, lut_raw, 0);
+        let scale_f = self.s.m.cast(custom_block, Cast::Bitcast, scale_i, self.s.t.f32);
+        let zero_f = self.s.m.f32(0.0f32.to_bits());
+        let max_f = self.s.m.f32(1.0e9f32.to_bits());
+        let gt_zero = self.s.m.cmp(custom_block, pred::OGT, scale_f, zero_f);
+        let lt_max = self.s.m.cmp(custom_block, pred::OLT, scale_f, max_f);
+        let lut_valid = self.s.m.bin(custom_block, Bin::And, gt_zero, lt_max);
+        self.s.m.terminate(custom_block, Term::CondBr(lut_valid, join_block, vanilla_entry));
+
+        self.cur = join_block;
+        let (params_h, params_base) = self.hdr_static_byte_buf(params_src)?;
         let store_props = (4 | 0x1000, 0x409);
         let store_entry = self.hdr_static_table_entry(store_src)?;
         let slot = self.listed(store_src, store_entry, false, store_props);
@@ -91,7 +116,7 @@ impl Lower<'_> {
             lut_base: Some(lut_base),
             constants,
         };
-        let (exit, out) = crate::emit::join::emit(&mut self.s, custom_block, crate::emit::join::HDR_LUT, &args)
+        let (exit, out) = crate::emit::join::emit(&mut self.s, join_block, crate::emit::join::HDR_LUT, &args)
             .map_err(|why| {
                 eprintln!("HDR-JOIN {hash:016x}: LUT baker not joined: {why}");
                 "HDR LUT baker join failed"

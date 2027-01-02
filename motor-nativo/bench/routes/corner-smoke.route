@@ -1,0 +1,24 @@
+# 4-Corner Config Smoke route (strict ASCII, 45 s: moving traffic + 180-deg look-back + night road lamps).
+# Designed to exercise Tester Report 01 moving-vehicle shadows, 180-deg look-back snaps, and Streamline 2x FG pacing.
+# zones: 2; angles are radians; positions in metres; times in seconds
+route corner-smoke
+start 8
+settle 6
+fov 50
+zone traffic-lookback-smoke 25
+clock 0 14
+weather 0 1632247697
+p 0 -957.895 310.802 23.170 -0.104720 -0.080582
+p 5 -949.295 410.349 19.630 -0.104720 -0.098646
+p 10.0 -939.775 509.756 14.550 -0.104720 -0.073897
+p 10.05 -939.775 509.756 14.550 -0.104720 3.067696
+p 15.0 -932.739 609.496 14.716 -0.104720 3.046525
+p 15.05 -932.739 609.496 14.716 -0.104720 -0.095068
+p 20.0 -922.365 708.851 18.979 -0.104720 -0.102102
+p 25.0 -909.145 858.155 24.144 -0.104720 -0.127985
+zone night-lamps-rain-smoke 20
+clock 0 22
+weather 0 1420204096
+p 0 -765.245 -810.482 15.820 0.000000 -0.185003
+p 10 -737.652 -663.041 15.820 0.000000 -0.185003
+p 20 -710.060 -515.601 15.820 0.000000 -0.185003

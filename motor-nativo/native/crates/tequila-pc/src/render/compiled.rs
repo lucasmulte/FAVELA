@@ -297,6 +297,8 @@ impl Coming {
 #[derive(Default)]
 struct Counts {
     found: AtomicU64,
+    /// What the driver made anew, written by now or not.
+    new: AtomicU64,
     refused: AtomicU64,
     damaged: AtomicU64,
     written: AtomicU64,
@@ -402,9 +404,9 @@ fn listed(folder: &Path, code: &File, list: &File) -> std::io::Result<(Map<Name,
     let code_len = code.metadata()?.len();
     let list_len = list.metadata()?.len();
     let (mut list_end, mut end) = (HEAD as u64, HEAD as u64);
-    let count = (list_len - list_end) / ENTRY as u64;
+    let count = list_len.saturating_sub(list_end) / ENTRY as u64;
     // Pre-size for the whole index, but bound speculative allocation for a damaged or sparse list.
-    let capacity = count.min(code_len - end).min(1 << 20) as usize;
+    let capacity = count.min(code_len.saturating_sub(end)).min(1 << 20) as usize;
     let mut known = Map::with_capacity_and_hasher(capacity, Default::default());
     let mut entries = vec![0; count.min(READ_ENTRIES as u64) as usize * ENTRY];
     'scan: while list_len.saturating_sub(list_end) >= ENTRY as u64 {
@@ -753,6 +755,7 @@ impl Compiled {
 
     /// Keeps what was made. It is written soon.
     pub(super) fn put(&self, name: Name, blob: Vec<u8>) {
+        self.counts.new.fetch_add(1, Relaxed);
         if blob.is_empty() {
             self.counts.not_written.fetch_add(1, Relaxed);
             return;
@@ -775,6 +778,11 @@ impl Compiled {
 
     pub(crate) fn len(&self) -> usize {
         self.lookup(Map::len)
+    }
+
+    /// How many the driver made anew since this was opened.
+    pub(super) fn new_ones(&self) -> u64 {
+        self.counts.new.load(Relaxed)
     }
 
     pub(super) fn not_written(&self) -> u64 {
@@ -1103,6 +1111,21 @@ pub(super) mod tests {
         assert!(Compiled::open(&at, head(1)).is_err());
         println!("{}", kept.line());
         drop(kept);
+
+        // Another program holds the files read-only (e.g. a scanner or copy tool): read what is there without modifying them.
+        let theirs = [CODE, LIST].map(|name| OpenOptions::new().read(true).share_mode(SHARE_READ).open(at.join(name)).unwrap());
+        let sizes = || [CODE, LIST].map(|name| std::fs::metadata(at.join(name)).unwrap().len());
+        let before = sizes();
+        assert!(Compiled::open(&at, head(1)).is_err());
+        let read = Compiled::open_to_read(&at, head(1)).expect("the files, to read");
+        assert!(!read.keeps() && read.prefix.is_none() && read.len() == 20 && read.get(19).as_deref() == Some(blob(19, 19_000).as_slice()) && read.get(3).as_deref() == Some(blob(99, 77).as_slice()));
+        read.put(22, blob(22, 100));
+        assert!(!read.has(22) && read.not_written() == 1);
+        assert!(Compiled::open_to_read(&at, head(2)).is_err(), "another driver's");
+        drop((read, theirs));
+        assert_eq!(sizes(), before);
+        assert!(Compiled::open_to_read(&at.join("none"), head(1)).is_err());
+        assert!(open(1).keeps());
 
         let all = |kept: &Compiled, count: usize| {
             assert_eq!(kept.len(), count);

@@ -47,14 +47,42 @@ fn parse_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-fn exact_wake_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_EXACT_WAKE").ok().as_deref()))
+/// Cached runtime futex configuration packed into a single `OnceLock` so the
+/// `sysdep_wake_workers` (1.89B calls) and `sysdep_worker_wait` hot paths perform
+/// only one atomic `OnceLock` load.
+#[derive(Clone, Copy)]
+struct Config {
+    exact_wake: bool,
+    linked_recheck: bool,
+    opt: bool,
+    warm: bool,
+    glances: u32,
+    fast_wake: bool,
 }
 
-fn linked_recheck_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()))
+/// Whether the `O(1)` `need == 1` fast wake path in `wake_mask_warm` is enabled
+/// (`TEQUILA_FUTEX_FAST_WAKE`, Tier 0, default on; `0` or `TEQUILA_FPS_ALL=0` disables).
+pub(crate) fn futex_fast_wake_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        larp_core::fps::enabled("TEQUILA_FUTEX_FAST_WAKE", larp_core::fps::Tier::Tier0, true)
+    })
+}
+
+fn config() -> Config {
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+    *CONFIG.get_or_init(|| Config {
+        exact_wake: parse_default_on(std::env::var("LARP_SYSDEP_EXACT_WAKE").ok().as_deref()),
+        linked_recheck: parse_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()),
+        opt: parse_default_on(std::env::var("LARP_PC_FUTEX_OPT").ok().as_deref()),
+        warm: parse_default_on(std::env::var("LARP_PC_FUTEX_WARM").ok().as_deref()),
+        glances: std::env::var("LARP_JOB_FUTEX_GLANCES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v <= 4096)
+            .unwrap_or(GLANCES),
+        fast_wake: futex_fast_wake_enabled(),
+    })
 }
 
 /// The position a consumer can take, as distinct from a producer's reservation.
@@ -89,37 +117,12 @@ unsafe fn linked_job_waiting(slot: usize) -> bool {
     unsafe { pool_has_published_job(linked) }
 }
 
-/// `LARP_PC_FUTEX_OPT` (default on; `0`: always call the system to wake a claimed worker).
-fn futex_opt_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PC_FUTEX_OPT").ok().as_deref()))
-}
-
-/// `LARP_PC_FUTEX_WARM` (default on; `0`: lowest-slot-index wake order):
-/// wakes unparked user-space spinners (`parked == 0`) before kernel sleepers, and
-/// orders sleepers LIFO by timestamp so the warmest L2/L3 worker wakes first.
-fn futex_warm_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PC_FUTEX_WARM").ok().as_deref()))
-}
-
 /// On lines of its own (two: the processor fetches them in pairs).
 #[repr(align(128))]
 struct Alone<T>(T);
 
 /// How often a worker looks at its word again before it goes to the system: half a microsecond to one. (It has looked for work already, `jobs.rs`.)
 const GLANCES: u32 = 32;
-
-fn futex_glances() -> u32 {
-    static COUNT: OnceLock<u32> = OnceLock::new();
-    *COUNT.get_or_init(|| {
-        std::env::var("LARP_JOB_FUTEX_GLANCES")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|&v| v <= 4096)
-            .unwrap_or(GLANCES)
-    })
-}
 
 /// How many workers are at the system's, or about to be, by the address of their word. (Two at one place: a call too many, never one too few.)
 static PARKED: [Alone<AtomicU32>; 128] = [const { Alone(AtomicU32::new(0)) }; 128];
@@ -192,23 +195,65 @@ fn wake_mask<'a>(
     woken
 }
 
+#[inline(always)]
+fn warm_score(unparked: bool, seq: u64) -> u64 {
+    (u64::from(unparked) << 63) | (seq & ((1u64 << 63) - 1))
+}
+
 /// Two-tier warm wake: claims unparked user-space spinners (`parked == 0`, zero syscall,
 /// ~50 ns handoff) ahead of kernel-parked sleepers, and orders sleepers LIFO by `seq`
 /// so the most recently parked worker wakes first. Every successful claim still flows
 /// through `wake_one` to preserve the `SeqCst` Dekker guarantee if a spinner crosses
 /// into `parked` concurrently.
-fn wake_mask_warm<'a>(
+///
+/// With `fast_wake` enabled (`TEQUILA_FUTEX_FAST_WAKE`), `need == 1` takes an `O(1)`
+/// single-sleeper / direct single-target fast path that avoids sleeper bitmask construction
+/// and redundant selection-loop iterations while preserving exact `SeqCst` Dekker ordering
+/// and warm-wake LIFO tie-breaking.
+fn wake_mask_warm_with<'a>(
     n: usize,
     ask: i32,
     slot: impl Fn(usize) -> &'a AtomicU32,
     unparked: impl Fn(usize) -> bool,
     seq: impl Fn(usize) -> u64,
     mut wake: impl FnMut(usize),
+    fast_wake: bool,
 ) -> u32 {
     debug_assert!(n <= u64::BITS as usize);
     let mut need = ask.min(n as i32);
     if need <= 0 {
         return 0;
+    }
+    if fast_wake && need == 1 {
+        // Pair publication with the worker's last check after clearing awake.
+        fence(Ordering::SeqCst);
+        for i in 0..n {
+            if slot(i).load(Ordering::SeqCst) != 0 {
+                return 0;
+            }
+        }
+        // All `n` workers were observed asleep. Skip `unparked`/`seq` loads when `n == 1`;
+        // otherwise select the warmest sleeper in one flat pass (lowest index wins ties).
+        let best_i = if n == 1 {
+            0
+        } else {
+            let mut best_i = 0usize;
+            let mut best_score = warm_score(unparked(0), seq(0));
+            for i in 1..n {
+                let score = warm_score(unparked(i), seq(i));
+                if score > best_score {
+                    best_i = i;
+                    best_score = score;
+                }
+            }
+            best_i
+        };
+        return if slot(best_i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            wake(best_i);
+            1
+        } else {
+            0
+        };
     }
     fence(Ordering::SeqCst);
     let mut sleepers = 0u64;
@@ -222,6 +267,32 @@ fn wake_mask_warm<'a>(
             }
         }
     }
+    if fast_wake && need == 1 && sleepers != 0 {
+        // O(1) when a single sleeper remains: skip `PARKED`/`PARK_SEQ` loads completely.
+        let best_i = if sleepers & (sleepers - 1) == 0 {
+            sleepers.trailing_zeros() as usize
+        } else {
+            let mut best_i = sleepers.trailing_zeros() as usize;
+            let mut best_score = warm_score(unparked(best_i), seq(best_i));
+            let mut scan = sleepers & (sleepers - 1);
+            while scan != 0 {
+                let i = scan.trailing_zeros() as usize;
+                scan &= scan - 1;
+                let score = warm_score(unparked(i), seq(i));
+                if score > best_score {
+                    best_i = i;
+                    best_score = score;
+                }
+            }
+            best_i
+        };
+        return if slot(best_i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            wake(best_i);
+            1
+        } else {
+            0
+        };
+    }
     let mut woken = 0;
     while need > 0 && sleepers != 0 {
         let mut scan = sleepers;
@@ -231,7 +302,7 @@ fn wake_mask_warm<'a>(
         while scan != 0 {
             let i = scan.trailing_zeros() as usize;
             scan &= scan - 1;
-            let score = (u64::from(unparked(i)) << 63) | (seq(i) & ((1u64 << 63) - 1));
+            let score = warm_score(unparked(i), seq(i));
             if first || score > best_score {
                 best_i = i;
                 best_score = score;
@@ -246,6 +317,18 @@ fn wake_mask_warm<'a>(
         need -= 1;
     }
     woken
+}
+
+#[cfg(test)]
+fn wake_mask_warm<'a>(
+    n: usize,
+    ask: i32,
+    slot: impl Fn(usize) -> &'a AtomicU32,
+    unparked: impl Fn(usize) -> bool,
+    seq: impl Fn(usize) -> u64,
+    wake: impl FnMut(usize),
+) -> u32 {
+    wake_mask_warm_with(n, ask, slot, unparked, seq, wake, futex_fast_wake_enabled())
 }
 
 /// `opt`: stops looking once enough are awake.
@@ -402,14 +485,25 @@ extern "system" fn sysdep_wake_workers(pool: usize, count: i32) {
         original(pool, count);
         return;
     }
+    let cfg = config();
     // SAFETY: the title's own pool.
-    unsafe { wake_workers(pool, count, futex_opt_enabled()) }
+    unsafe { wake_workers_with(pool, count, cfg.opt, cfg) }
 }
 
 /// # Safety
 /// `pool` is a SysDependency pool: its worker array at +0, its worker count at
 /// +0x14 (what the original reads).
-unsafe fn wake_workers(pool: usize, mut count: i32, opt: bool) {
+#[cfg(test)]
+unsafe fn wake_workers(pool: usize, count: i32, opt: bool) {
+    let cfg = config();
+    // SAFETY: by contract.
+    unsafe { wake_workers_with(pool, count, opt, cfg) }
+}
+
+/// # Safety
+/// `pool` is a SysDependency pool: its worker array at +0, its worker count at
+/// +0x14 (what the original reads).
+unsafe fn wake_workers_with(pool: usize, mut count: i32, opt: bool, cfg: Config) {
     // SAFETY: by contract.
     unsafe {
         let n = ((pool + 0x14) as *const u32).read() as usize;
@@ -420,16 +514,17 @@ unsafe fn wake_workers(pool: usize, mut count: i32, opt: bool) {
         if slots == 0 {
             return;
         }
-        if exact_wake_enabled() {
+        if cfg.exact_wake {
             let optimized = opt && n <= MAX_EXACT_SLOTS && super::jobs::job_opt_enabled();
-            if optimized && futex_warm_enabled() {
-                wake_mask_warm(
+            if optimized && cfg.warm {
+                wake_mask_warm_with(
                     n,
                     count,
                     |i| sysdep_awake(slots, i),
                     |i| parked_at(sysdep_awake(slots, i)).load(Ordering::Acquire) == 0,
                     |i| park_seq_at(sysdep_awake(slots, i)).load(Ordering::Relaxed),
                     |i| wake_one(sysdep_awake(slots, i), opt),
+                    cfg.fast_wake,
                 );
                 return;
             }
@@ -495,9 +590,10 @@ unsafe fn wake_workers(pool: usize, mut count: i32, opt: bool) {
 /// a moment on that word first, for as long as the render phase says. Here
 /// the worker has looked on already, `jobs.rs`.)
 extern "system" fn sysdep_worker_wait(slot: usize) {
+    let cfg = config();
     // The wait stub is installed only when the immutable futex switch is on.
     // SAFETY: `slot` is the waiting worker's own slot.
-    unsafe { worker_wait(slot, futex_opt_enabled(), linked_recheck_enabled(), SYSDEP_WAIT_TIMEOUT_MS) };
+    unsafe { worker_wait(slot, cfg.opt, cfg.linked_recheck, SYSDEP_WAIT_TIMEOUT_MS) };
 }
 
 /// Why a worker goes on.
@@ -541,11 +637,12 @@ unsafe fn worker_wait(slot: usize, opt: bool, recheck: bool, timeout_ms: u32) ->
         }
     }
     if opt {
-        let warm = futex_warm_enabled();
+        let cfg = config();
+        let warm = cfg.warm;
         if warm {
             park_seq_at(awake).store(stamp_seq(), Ordering::Relaxed);
         }
-        for _ in 0..futex_glances() {
+        for _ in 0..cfg.glances {
             std::hint::spin_loop();
             if awake.load(Ordering::Acquire) != 0 {
                 return Up::Claimed;
@@ -617,12 +714,14 @@ pub(super) fn install(blake3_hex: &str, base: usize) -> bool {
         }
     }
     SYSDEP_FUTEX_READY.store(true, Ordering::Release);
+    let cfg = config();
     tracing::info!(
-        exact_wake = exact_wake_enabled(),
-        linked_recheck = linked_recheck_enabled(),
-        opt = futex_opt_enabled(),
-        warm = futex_warm_enabled(),
-        glances = futex_glances(),
+        exact_wake = cfg.exact_wake,
+        linked_recheck = cfg.linked_recheck,
+        opt = cfg.opt,
+        warm = cfg.warm,
+        glances = cfg.glances,
+        fast_wake = cfg.fast_wake,
         "SysDependency futex: installed (LARP_JOB_FUTEX=1)"
     );
     true
@@ -1482,5 +1581,156 @@ mod tests {
         let mut hit2 = Vec::new();
         assert_eq!(wake_mask_warm(s2.len(), 2, |i| &s2[i], |_| true, |_| 1, |i| hit2.push(i)), 0);
         assert!(hit2.is_empty());
+    }
+
+    #[test]
+    fn fast_wake_need_one_matches_legacy_lifo_and_ties() {
+        use larp_core::fps::{Tier, eval};
+        assert!(eval(None, None, None, Tier::Tier0, true));
+        assert!(!eval(Some("0"), None, Some("1"), Tier::Tier0, true));
+        assert!(!eval(None, None, Some("0"), Tier::Tier0, true));
+
+        let unparked_cases: &[&[bool]] = &[
+            &[false, false, false, false, false, false],
+            &[true, true, true, true, true, true],
+            &[false, true, false, true, false, true],
+            &[true, false, false, false, true, false],
+        ];
+        let seq_cases: &[&[u64]] = &[
+            &[10, 20, 30, 40, 50, 60],
+            &[60, 50, 40, 30, 20, 10],
+            &[50, 50, 50, 50, 50, 50],
+            &[100, u64::MAX, 400, 400, 0, (1u64 << 63) | 200],
+        ];
+        for n in 1..=6usize {
+            for mask in 0u32..(1u32 << n) {
+                let initial: Vec<u32> = (0..n).map(|i| (mask >> i) & 1).collect();
+                for &unparked in unparked_cases {
+                    for &seqs in seq_cases {
+                        for ask in -1..=(n as i32 + 1) {
+                            let run = |fast: bool| {
+                                let s = slots(&initial);
+                                let mut order = Vec::new();
+                                let count = wake_mask_warm_with(
+                                    n,
+                                    ask,
+                                    |i| &s[i],
+                                    |i| unparked[i],
+                                    |i| seqs[i],
+                                    |i| order.push(i),
+                                    fast,
+                                );
+                                let after: Vec<u32> = s.iter().map(|a| a.load(Ordering::SeqCst)).collect();
+                                (count, order, after)
+                            };
+                            assert_eq!(
+                                run(true),
+                                run(false),
+                                "mismatch for n={n} initial={initial:?} ask={ask}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // O(1) single-sleeper fast path skips `unparked` and `seq` reads completely.
+        let score_reads = std::cell::Cell::new(0u32);
+        let single = slots(&[0]);
+        let mut hit = Vec::new();
+        let woken = wake_mask_warm_with(
+            1,
+            1,
+            |i| &single[i],
+            |_| {
+                score_reads.set(score_reads.get() + 1);
+                false
+            },
+            |_| {
+                score_reads.set(score_reads.get() + 1);
+                0
+            },
+            |i| hit.push(i),
+            true,
+        );
+        assert_eq!((woken, hit, score_reads.get()), (1, vec![0], 0));
+
+        // When ask > 1 reduces to need == 1 with one remaining sleeper, also zero score reads.
+        let one_left = slots(&[1, 0, 1, 1]);
+        let mut hit2 = Vec::new();
+        let woken2 = wake_mask_warm_with(
+            4,
+            4,
+            |i| &one_left[i],
+            |_| {
+                score_reads.set(score_reads.get() + 1);
+                false
+            },
+            |_| {
+                score_reads.set(score_reads.get() + 1);
+                0
+            },
+            |i| hit2.push(i),
+            true,
+        );
+        assert_eq!((woken2, hit2, score_reads.get()), (1, vec![1], 0));
+    }
+
+    #[test]
+    fn two_thread_barrier_fast_wake_and_linked_recheck() {
+        const ROUNDS: usize = 200;
+        let fast_cfg = Config {
+            exact_wake: true,
+            linked_recheck: true,
+            opt: true,
+            warm: true,
+            glances: GLANCES,
+            fast_wake: true,
+        };
+        let crew = Crew::new(1);
+        let barrier = std::sync::Barrier::new(2);
+        let done_round = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let crew_w = &crew;
+            let b_start = &barrier;
+            let b_end = &done_round;
+            scope.spawn(move || {
+                for _ in 0..ROUNDS {
+                    crew_w.awake(0).swap(0, Ordering::SeqCst);
+                    b_start.wait();
+                    // SAFETY: slot 0 belongs exclusively to this worker thread for the scope.
+                    let up = unsafe {
+                        worker_wait(crew_w.slots[0].as_ptr() as usize, true, true, 5_000)
+                    };
+                    assert!(
+                        matches!(up, Up::Claimed | Up::Woken),
+                        "lost wake under Barrier race: {up:?}"
+                    );
+                    assert_eq!(crew_w.awake(0).load(Ordering::SeqCst), 1);
+                    b_end.wait();
+                }
+            });
+            for round in 0..ROUNDS {
+                barrier.wait();
+                if round % 3 == 0 {
+                    std::thread::yield_now();
+                }
+                // SAFETY: `crew.pool` is a valid synthetic pool with 1 slot.
+                unsafe { wake_workers_with(crew.pool.as_ptr() as usize, 1, true, fast_cfg) };
+                done_round.wait();
+            }
+        });
+
+        // Verify linked_recheck stays awake for a published linked-pool job and satisfies need == 1.
+        let linked = sysdep_fake::Pool::new(1);
+        let local = sysdep_fake::Pool::new(1);
+        local.link_to(Some(&linked));
+        let worker = sysdep_fake::Worker::of(Some(&local));
+        worker.set_awake(0);
+        linked.push(1, 0xBEEF);
+        // SAFETY: `worker` is a valid synthetic worker slot pointing at `local`.
+        assert_eq!(unsafe { worker_wait(worker.at(), true, true, 5_000) }, Up::Linked);
+        assert_eq!(worker.awake(), 1);
+        assert_eq!(linked.pop(1), Some(0xBEEF));
     }
 }

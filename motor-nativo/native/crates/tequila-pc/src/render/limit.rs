@@ -108,6 +108,11 @@ pub(super) fn tuned(room: u64) -> bool {
     (1..=(8 << 30)).contains(&room) && trims().tune_8gb
 }
 
+/// Cards of 4 GB by what they say they have (e.g. RTX 3050 4 GB, GTX 1650, RX 6500 XT).
+const FOUR_ROOM: u64 = 3584 << 20;
+const FOUR_CARDS: std::ops::RangeInclusive<u64> = 3584 << 20..=4608 << 20;
+const FOUR_LEAST: u64 = 3200 << 20;
+
 /// What Windows gives the game of a card of 6 GB is 768 MiB less than the card has: 5,152 of an RTX 4050's 5,920 MiB. The game needs 5.0 to 5.6 GiB
 /// there, so with the usual margins below that figure its memory was short all the time. v0.7.2 went on to 5.6 GiB by itself, and its long frames became
 /// many only from 5.75 GiB on. So such a card counts as one with 5.5 GiB, while Windows gives it what is usual and puts nothing of ours away.
@@ -120,6 +125,13 @@ const SIX_LEAST: u64 = 5 << 30;
 /// After Windows put some of ours away its own figure holds for so many milliseconds more.
 const SIX_AWAY_MS: u64 = 30_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier {
+    Other,
+    Six,
+    Four,
+}
+
 /// Whether nothing of ours lies outside the card (`outside` bytes do), nor did a while ago.
 fn calm(outside: u64, now: u64, until: &AtomicU64) -> bool {
     if outside >= super::strayed::WORTH_A_WORD {
@@ -129,40 +141,69 @@ fn calm(outside: u64, now: u64, until: &AtomicU64) -> bool {
     now >= until.load(Relaxed)
 }
 
-/// Whether the renderer's card is one of 6 GB that may go up to [`SIX_ROOM`] now. (Under Wine nobody says what was put away.)
-fn six() -> bool {
+/// Whether the renderer's card is a calm 4 GB or 6 GB card with its own budget tier. (Under Wine nobody says what was put away.)
+fn tier() -> Tier {
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     static WINE: OnceLock<bool> = OnceLock::new();
     static UNTIL: AtomicU64 = AtomicU64::new(0);
-    super::card::get().is_some_and(|card| SIX_CARDS.contains(&card.memory))
-        && trims().tune_6gb
-        && !*WINE.get_or_init(crate::panels::f1::base::rig::on_wine)
+    let Some(card) = super::card::get() else { return Tier::Other };
+    let candidate = if SIX_CARDS.contains(&card.memory) && trims().tune_6gb {
+        Tier::Six
+    } else if FOUR_CARDS.contains(&card.memory) && trims().tune_4gb {
+        Tier::Four
+    } else {
+        return Tier::Other;
+    };
+    if !*WINE.get_or_init(crate::panels::f1::base::rig::on_wine)
         && calm(super::strayed::known(), BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64, &UNTIL)
+    {
+        candidate
+    } else {
+        Tier::Other
+    }
 }
 
-/// Of `bytes` that Windows gives, what counts as the whole on such a card (`six`), and on any other.
-fn raised(bytes: u64, six: bool) -> u64 {
-    if six && bytes >= SIX_LEAST { bytes.max(SIX_ROOM) } else { bytes }
+/// Of `bytes` that Windows gives, what counts as the whole on a 4 GB or 6 GB card (`tier`), and on any other.
+fn raised(bytes: u64, tier: Tier) -> u64 {
+    match tier {
+        Tier::Six if bytes >= SIX_LEAST => bytes.max(SIX_ROOM),
+        Tier::Four if bytes >= FOUR_LEAST => bytes.max(FOUR_ROOM),
+        _ => bytes,
+    }
 }
 
 /// So much of `room` is left free, or memory is short; with generated pictures more, for caches only.
 pub(super) fn margin(room: u64, fg: bool) -> u64 {
-    margin_of(fg, (SIX_LEAST..=SIX_ROOM).contains(&room) && six())
+    let active = match tier() {
+        Tier::Six if (SIX_LEAST..=SIX_ROOM).contains(&room) => Tier::Six,
+        Tier::Four if (FOUR_LEAST..=FOUR_ROOM).contains(&room) => Tier::Four,
+        _ => Tier::Other,
+    };
+    margin_of(fg, active)
 }
 
-/// (On a card of 6 GB it is short from 5 GiB on, just below what Windows gives.)
-fn margin_of(fg: bool, six: bool) -> u64 {
-    match (six, fg) {
-        (true, false) => 512 << 20,
-        (true, true) | (false, false) => 768 << 20,
-        (false, true) => 1024 << 20,
+/// (On a card of 4 GB it is short from 3.125 GiB on; on 6 GB from 5 GiB on, just below what Windows gives.)
+fn margin_of(fg: bool, tier: Tier) -> u64 {
+    match (tier, fg) {
+        (Tier::Four, false) => 384 << 20,
+        (Tier::Four, true) | (Tier::Six, false) => 512 << 20,
+        (Tier::Six, true) | (Tier::Other, false) => 768 << 20,
+        (Tier::Other, true) => 1024 << 20,
     }
 }
 
-/// What a measured margin ([`Falls`]) never goes below for `room`. On a card of 6 GB it is what such a card keeps anyway: of the [`SIX_ROOM`] it counts
-/// as, Windows gives it 480 MiB less, and with less left than this the game would go over that.
+/// What a measured margin ([`Falls`]) never goes below for `room`. On a card of 4 GB or 6 GB it matches the tier's floor
+/// so the game stays below what Windows grants.
+fn least_left_for(room: u64, active: Tier) -> u64 {
+    match active {
+        Tier::Four if room <= FOUR_ROOM => margin_of(false, Tier::Four),
+        Tier::Six if room <= SIX_ROOM => margin_of(false, Tier::Six),
+        _ => Falls::LEAST,
+    }
+}
+
 pub(super) fn least_left(room: u64) -> u64 {
-    if room <= SIX_ROOM { margin_of(false, true) } else { Falls::LEAST }
+    least_left_for(room, tier())
 }
 
 /// `LARP_PC_SPACE_SPILL_UNDER_MB`: buffers go beside a small card with less than so many MiB left, whatever its memory does.
@@ -184,7 +225,7 @@ pub(super) fn copies_full() -> bool {
 /// Include physical headroom in burst checks and the tuned unused-mip reserve.
 /// Never cut the budget itself: LocalRoom and live effects also use it.
 pub(super) fn headroom(room: u64, fg: bool) -> u64 {
-    usual_headroom(room, fg).max(room.saturating_sub(governor::target()))
+    usual_headroom(room, fg).max(room.saturating_sub(governor::burst_target()))
 }
 
 fn usual_headroom(room: u64, fg: bool) -> u64 {
@@ -200,7 +241,7 @@ fn usual_headroom(room: u64, fg: bool) -> u64 {
 impl Pressure {
     /// Keep the worker's DXGI latch separate from the governor's hysteresis.
     pub(super) fn sample(room: u64, used: u64, was_short: bool, fg: bool) -> (Self, bool) {
-        Self::with_cache(room, used, was_short, fg, governor::target(), governor::tight())
+        Self::with_cache(room, used, was_short, fg, governor::cache_target(), governor::tight())
     }
 
     fn with_cache(room: u64, used: u64, was_short: bool, fg: bool, target: u64, tight: bool) -> (Self, bool) {
@@ -240,6 +281,7 @@ pub(super) fn pressure() -> Pressure {
 }
 
 pub(super) struct Trims {
+    pub tune_4gb: bool,
     pub tune_6gb: bool,
     pub tune_8gb: bool,
     pub cache: bool,
@@ -255,6 +297,7 @@ pub(super) fn trims() -> &'static Trims {
     TRIMS.get_or_init(|| {
         let on = |name| !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         Trims {
+            tune_4gb: on("LARP_PC_VRAM_4GB_OPT"),
             tune_6gb: on("LARP_PC_VRAM_6GB_OPT"),
             tune_8gb: on("LARP_PC_8GB_TUNE"),
             cache: on("LARP_PC_VRAM_CACHE"),
@@ -288,11 +331,16 @@ pub(crate) fn beside() -> bool {
 
 /// Of so many bytes that there are, those the game may have.
 pub(crate) fn of(bytes: u64) -> u64 {
-    let whole = raised(bytes, six());
+    let active = tier();
+    let whole = raised(bytes, active);
     if whole > bytes {
         static SAID: Once = Once::new();
         SAID.call_once(|| {
-            tracing::info!("PC renderer: a card of 6 GB: Windows gives {} MiB, the game goes by {} (LARP_PC_VRAM_6GB_OPT=0: by what Windows gives)", bytes >> 20, whole >> 20);
+            let (gb, opt) = match active {
+                Tier::Four => (4, "LARP_PC_VRAM_4GB_OPT"),
+                _ => (6, "LARP_PC_VRAM_6GB_OPT"),
+            };
+            tracing::info!("PC renderer: a card of {gb} GB: Windows gives {} MiB, the game goes by {} ({opt}=0: by what Windows gives)", bytes >> 20, whole >> 20);
         });
     }
     capped(whole)
@@ -410,15 +458,33 @@ mod tests {
     fn a_card_of_6_gb_stays_under_what_windows_gives_it() {
         const MIB: u64 = 1 << 20;
         for given in [5120, 5152, 5226] {
-            let room = raised(given * MIB, true);
-            assert!(room - least_left(room) <= given * MIB, "{given}");
-            // As Windows says it, too: the player's switch, or some of ours was put away.
-            assert_eq!(least_left(given * MIB), 512 * MIB);
+            let room = raised(given * MIB, Tier::Six);
+            assert!(room - least_left_for(room, Tier::Six) <= given * MIB, "{given}");
+            assert_eq!(least_left_for(given * MIB, Tier::Six), 512 * MIB);
+            assert_eq!(least_left_for(given * MIB, Tier::Other), Falls::LEAST);
         }
         // Its margin is not raised by this, nor that of any other card.
-        assert_eq!(least_left(SIX_ROOM), margin_of(false, true));
-        assert!([5700, 6771, 7400, 8192].iter().all(|mib| least_left(mib * MIB) == Falls::LEAST));
-        assert_eq!(Falls::MOST, margin_of(false, false));
+        assert_eq!(least_left_for(SIX_ROOM, Tier::Six), margin_of(false, Tier::Six));
+        assert!([5700, 6771, 7400, 8192].iter().all(|mib| least_left_for(mib * MIB, Tier::Six) == Falls::LEAST));
+        assert_eq!(Falls::MOST, margin_of(false, Tier::Other));
+    }
+
+    #[test]
+    fn a_card_of_4_gb_stays_under_what_windows_gives_it() {
+        const MIB: u64 = 1 << 20;
+        assert!([3960, 4096].iter().all(|mib| FOUR_CARDS.contains(&(mib * MIB))));
+        assert!([2048, 5120, 5920, 8188].iter().all(|mib| !FOUR_CARDS.contains(&(mib * MIB))));
+        for given in [3200, 3328, 3480] {
+            let room = raised(given * MIB, Tier::Four);
+            assert_eq!(room, FOUR_ROOM);
+            assert!(room - least_left_for(room, Tier::Four) <= given * MIB, "{given}");
+            assert_eq!(least_left_for(given * MIB, Tier::Four), 384 * MIB);
+            assert_eq!(least_left_for(given * MIB, Tier::Other), Falls::LEAST);
+        }
+        for mib in [3199, 2500, 0] {
+            assert_eq!(raised(mib * MIB, Tier::Four), mib * MIB);
+        }
+        assert_eq!([false, true].map(|fg| margin_of(fg, Tier::Four)), [384 * MIB, 512 * MIB]);
     }
 
     #[test]
@@ -477,6 +543,21 @@ mod tests {
     }
 
     #[test]
+    fn frame_generation_does_not_make_the_burst_check_a_cache_limit() {
+        use Pressure::*;
+        const MIB: u64 = 1 << 20;
+        let room = 10_800 * MIB;
+        let target = room - 1024 * MIB;
+        for fg in [false, true] {
+            let sample = |used, tight| Pressure::with_cache(room, used, false, fg, target, tight).0;
+            assert_eq!(sample(room - 1354 * MIB, false), Normal);
+            assert_eq!(sample(target, false), Normal);
+            assert_eq!(sample(target + 1, false), Tight);
+            assert_eq!(sample(room - 1200 * MIB, true), Tight);
+        }
+    }
+
+    #[test]
     fn capped_eight_gib_budgets_recover_only_after_the_exit_margin() {
         use Pressure::*;
         const MIB: u64 = 1 << 20;
@@ -512,22 +593,22 @@ mod tests {
         // RTX 4050, RTX 3050 6 GB, GTX 1060; and none of 4, 8 and more.
         assert!([5920, 5996, 6144].iter().all(|mib| SIX_CARDS.contains(&(mib * MIB))));
         assert!([4096, 5120, 7899, 8188, 12_282, 16_048].iter().all(|mib| !SIX_CARDS.contains(&(mib * MIB))));
-        assert_eq!(raised(5152 * MIB, true), 5632 * MIB);
+        assert_eq!(raised(5152 * MIB, Tier::Six), 5632 * MIB);
         // What the card has, more from Windows, less because others want it, and no answer: as they are.
         for mib in [5920, 5700, 5119, 3000, 0] {
-            assert_eq!(raised(mib * MIB, true), mib * MIB);
+            assert_eq!(raised(mib * MIB, Tier::Six), mib * MIB);
         }
         for mib in [5152, 7131, 7400, 11_147, 15_000] {
-            assert_eq!(raised(mib * MIB, false), mib * MIB);
+            assert_eq!(raised(mib * MIB, Tier::Other), mib * MIB);
         }
     }
 
     #[test]
     fn a_card_of_6_gb_is_short_from_5_gib_on_and_others_as_before() {
         const MIB: u64 = 1 << 20;
-        let line = |given: u64, six, fg| (raised(given * MIB, six) - margin_of(fg, six)) / MIB;
-        assert_eq!([line(5152, false, false), line(5152, false, true)], [4384, 4128], "before");
-        assert_eq!([line(5152, true, false), line(5152, true, true)], [5120, 4864]);
+        let line = |given: u64, tier, fg| (raised(given * MIB, tier) - margin_of(fg, tier)) / MIB;
+        assert_eq!([line(5152, Tier::Other, false), line(5152, Tier::Other, true)], [4384, 4128], "before");
+        assert_eq!([line(5152, Tier::Six, false), line(5152, Tier::Six, true)], [5120, 4864]);
         // (The tests' card may be one of 6 GB, but none of these is its room.)
         for room in [4096, 7131, 8192, 12_288, 24_576] {
             assert_eq!([false, true].map(|fg| margin(room * MIB, fg)), [768 * MIB, 1024 * MIB]);

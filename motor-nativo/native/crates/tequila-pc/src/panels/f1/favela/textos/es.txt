@@ -127,6 +127,7 @@ f9.shaders.left = faltan {0}
 f9.shaders.ready = listos
 f9.limit = Límite
 f9.limit.cap = límite de FPS
+f9.limit.idle = ahorro en pausa
 f9.limit.none = ninguno
 f9.shared = compartida
 f9.low_1 = 1% low

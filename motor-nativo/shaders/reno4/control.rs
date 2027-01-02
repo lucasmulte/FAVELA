@@ -59,6 +59,7 @@ fn read(field: usize, fallback: f32) -> f32 {
 }
 
 pub fn mapper() -> u32 {
+    // (FAVELA: PhotopicDRT, as in our 0.7.0. Tequila 1.1.0 has Vanilla.)
     read(0, 2.) as u32
 }
 pub fn gamut_target() -> u32 {

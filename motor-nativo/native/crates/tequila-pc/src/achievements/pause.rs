@@ -1,6 +1,6 @@
 //! Entries of ours in the game's pause menu. (Darner's `achievements/pause.rs`, GPL-3.0-or-later.)
 //!
-//! "Exit Game" is the last row of the sidebar and asks before it ends the game ([`crate::panels::leave`]); it is there unless `LARP_EXIT_GAME=0`.
+//! "Exit Game" is the last row of the sidebar and asks the game's own "QUIT GAME?" ([`native_exit`]); it is there unless `LARP_EXIT_GAME=0`.
 //! Before the Settings row, only with `LARP_PAUSE_ENTRIES=1`: "Achievements" opens their page ([`super::page`]), "Darner menu" the settings'.
 //! Without achievements only the second.
 //!
@@ -29,6 +29,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WritePro
 use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+mod native_exit;
+mod quit_text;
 mod trophy;
 
 const O: Ordering = Ordering::SeqCst;
@@ -164,6 +166,8 @@ struct Row {
     node: usize,
     text: usize,
     focus: Vec<FocusRef>,
+    /// All button-action behaviours belonging to the row.
+    actions: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -379,6 +383,10 @@ pub(crate) unsafe fn install(base: usize, size: usize) {
         }
     }
     ENABLED.store(true, O);
+    if EXIT_ROW.load(O) {
+        // SAFETY: by contract.
+        unsafe { native_exit::install(base) };
+    }
     let chained = (0..SLOTS.len()).filter(|&i| theirs[i] != base + TARGETS[i]).count();
     tracing::info!(chained, "pause menu entries: ready");
 }
@@ -423,6 +431,7 @@ unsafe extern "system" fn enter(p: *mut c_void, a: usize, b: usize, c: usize) ->
             if let Ok(mut s) = SCENE.try_lock() {
                 *s = None;
             }
+            native_exit::disarm();
         }
         if read::<1>(page + 0x181).is_some_and(|[ready]| ready != 0) && ENABLED.load(O) {
             // SAFETY: on the title's UI thread, in its page callback.
@@ -467,7 +476,9 @@ unsafe extern "system" fn text_lookup(ctx: *mut c_void, key: u32, flag: u32) -> 
     // SAFETY: the detour's copy of the title's function.
     let f: TextFn = unsafe { std::mem::transmute(ORIGINAL_TEXT.load(Ordering::Relaxed)) };
     // SAFETY: the title's arguments.
-    unsafe { f(ctx, key, flag) }
+    let original = unsafe { f(ctx, key, flag) };
+    // SAFETY: forwarded result of the title's text lookup.
+    unsafe { quit_text::append(original) }
 }
 
 /// A widget's children (through the title's container cast; UI thread only).
@@ -562,6 +573,19 @@ fn own_focus(base: usize, owner: usize, kind: usize) -> Vec<FocusRef> {
     out
 }
 
+/// All behaviours among `owners` that act when a button is confirmed.
+fn own_actions(base: usize, owners: &[(usize, usize)]) -> Vec<usize> {
+    owners
+        .iter()
+        .flat_map(|&(owner, _)| {
+            let set = ptr(owner, 0x78).filter(|&s| s != 0);
+            let array = set.and_then(|set| ptr(set, 0)).filter(|&a| a != 0);
+            let count = set.and_then(|set| half(set, 8)).filter(|&n| n <= 64).unwrap_or(0);
+            (0..usize::from(count)).filter_map(move |i| ptr(array?, 8 * i)).filter(|&b| b != 0 && ptr(b, 0) == Some(base + native_exit::BUTTON_ACTION))
+        })
+        .collect()
+}
+
 /// The game's own Settings row. A mod's copy of it may keep its text key; the row's id tells the game's apart.
 fn settings_row(rows: &[Row]) -> Option<&Row> {
     let labelled: Vec<&Row> = rows.iter().filter(|r| r.label == SETTINGS_LABEL).collect();
@@ -637,7 +661,8 @@ unsafe fn scan(base: usize, host: usize) -> Result<Scene, &'static str> {
             .unwrap_or_else(|| labels.first().copied().unwrap_or(0));
         let text = sub.iter().find(|&&(p, c)| c == TEXT_WIDGET && word(p, 0x198) == Some(label)).map_or(0, |&(p, _)| p);
         let focus = sub.iter().flat_map(|&(owner, kind)| own_focus(base, owner, kind)).collect();
-        rows.push(Row { index, label, node, text, focus });
+        let actions = own_actions(base, &sub);
+        rows.push(Row { index, label, node, text, focus, actions });
     }
     if settings_row(&rows).is_none() {
         return Err("Settings row missing or twice");
@@ -673,6 +698,7 @@ unsafe fn inspect_page(host: usize) {
         Err(why) => {
             if attempt + 1 == MAX_TRIES {
                 tracing::info!(why, "pause menu entries: page not readable");
+                native_exit::give_up();
             }
             return;
         }
@@ -695,6 +721,7 @@ unsafe fn inspect_page(host: usize) {
     if SAID.fetch_add(1, O) < 4 {
         tracing::info!(rows = scene.rows.len(), ms = began.elapsed().as_secs_f32() * 1000.0, "pause menu entries: page read");
     }
+    native_exit::arm(&scene);
     *current = Some(scene);
 }
 
@@ -1276,7 +1303,9 @@ pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
     {
         note_selection(BASE.load(O), scene);
     }
-    let (look, opens) = first.step(confirms, held, Instant::now(), || if ready { confirm() } else { None });
+    // (A press on Exit Game is the game's where its own button asks.)
+    let ours = || confirm().filter(|&entry| entry != Entry::ExitGame || !native_exit::takes_the_press());
+    let (look, opens) = first.step(confirms, held, Instant::now(), || if ready { ours() } else { None });
     match opens {
         Some(Entry::Achievements) => super::page::open(),
         Some(Entry::DarnerMenu) => crate::panels::open_menu(),
@@ -1287,14 +1316,9 @@ pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
     look
 }
 
-/// Whether "Exit Game" is wanted: unless `LARP_EXIT_GAME=0`.
+/// Whether "Exit Game" is wanted: unless `LARP_EXIT_GAME=0` or `NativeQuit.asi` is installed.
 pub(crate) fn exit_wanted() -> bool {
-    exit_on(std::env::var("LARP_EXIT_GAME").ok().as_deref())
-}
-
-/// (As the engine reads its switches, so that both Exit Game rows go together.)
-fn exit_on(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    crate::engine::exit_game::wanted()
 }
 
 /// Whether the entries before Settings were asked for with `LARP_PAUSE_ENTRIES`.
@@ -1456,7 +1480,7 @@ mod tests {
                 put(array, 0, behaviour);
                 put(behaviour, 0, base + FOCUSABLE);
                 flags.push(behaviour + 0x40);
-                rows.push(Row { index, label, node, text, focus: vec![FocusRef { owner: node, owner_kind: BUTTON, set, index: 0, behaviour }] });
+                rows.push(Row { index, label, node, text, focus: vec![FocusRef { owner: node, owner_kind: BUTTON, set, index: 0, behaviour }], actions: Vec::new() });
             }
             Self { base, scene: Scene { host, panel, count: 4, group, rows, agreed: None }, blocks, path, flags }
         }
@@ -1512,9 +1536,28 @@ mod tests {
     }
 
     #[test]
+    fn a_rows_actions_are_the_behaviours_that_do_something() {
+        let base = 0x10_0000;
+        let (acts, acts2, focus) = ([(base + native_exit::BUTTON_ACTION) as u64], [(base + native_exit::BUTTON_ACTION) as u64], [(base + FOCUSABLE) as u64]);
+        let (acts, acts2, focus) = (acts.as_ptr() as usize, acts2.as_ptr() as usize, focus.as_ptr() as usize);
+        let of = |behaviours: &[usize]| {
+            let set = [behaviours.as_ptr() as usize, behaviours.len()];
+            let mut node = [0usize; 16];
+            node[0x78 / 8] = set.as_ptr() as usize;
+            own_actions(base, &[(node.as_ptr() as usize, BUTTON)])
+        };
+        assert_eq!(of(&[focus, acts]), vec![acts]);
+        assert_eq!(of(&[focus]), Vec::<usize>::new());
+        assert_eq!(of(&[acts, acts2]), vec![acts, acts2]);
+    }
+
+    #[test]
     fn exit_game_is_there_unless_switched_off() {
+        let exit_on = |v| crate::engine::exit_game::exit_wanted_for(v, false);
         assert_eq!([Some("0"), Some("0 "), Some(" OFF"), Some("false")].map(exit_on), [false; 4]);
         assert_eq!([None, Some(""), Some("1"), Some("on")].map(exit_on), [true; 4]);
+        assert!(!crate::engine::exit_game::exit_wanted_for(None, true));
+        assert!(crate::engine::exit_game::exit_wanted_for(Some("1"), true));
         assert!(wanted_labels(false, true, false).is_empty());
     }
 

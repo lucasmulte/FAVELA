@@ -1742,6 +1742,7 @@ pub(crate) mod gfx_canon;
 pub(crate) mod host;
 mod meshtrim;
 pub(crate) mod samplers;
+mod kin;
 mod make;
 mod manifest;
 mod repeats;

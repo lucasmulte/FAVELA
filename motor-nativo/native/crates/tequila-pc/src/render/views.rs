@@ -439,16 +439,55 @@ struct Shown {
     turn: u32,
 }
 
+/// Beside a texture's address in [`Views::stands_in`] (an interface lies on 8 bytes at least): the slot was seen to keep that very texture. Whoever writes
+/// the slot's view writes the address without it, and whoever changes what the slot keeps takes it away under the same lock it is set under.
+const SEEN_KEPT: usize = 1;
+
+/// Whether a slot where this stands has to be looked at: it shows a texture, and its view or what it keeps has changed since it was found right.
+#[inline]
+fn unsure(stands: usize) -> bool {
+    // (Not two branches: slots with a texture and without lie side by side in no order.)
+    (stands != 0) & (stands & SEEN_KEPT == 0)
+}
+
 /// Table callbacks also arrive individually on the engine's recording threads.
 /// Count each outcome once and keep different writers off the same cache line.
+/// The kinds of persistent views are counted here too ([`Counts::one`]).
 #[repr(align(64))]
 #[derive(Default)]
 struct ReadyWrites {
     own: AtomicU64,
     borrowed: AtomicU64,
+    records: AtomicU64,
+    buffers: AtomicU64,
+    constants: AtomicU64,
 }
+const _: () = assert!(size_of::<ReadyWrites>() == 64);
 
 const WRITERS: usize = 32;
+
+/// The first [`WRITERS`] threads have one each, all others take turns at as many more. (While `LARP_PC_VIEWS_TEX_OPT=0` all take turns at the first.)
+struct Lines([ReadyWrites; 2 * WRITERS]);
+
+impl Default for Lines {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| ReadyWrites::default()))
+    }
+}
+
+/// The line of [`Counts::ready`] that this thread counts in: below [`WRITERS`] it is the only one.
+#[inline]
+fn own_line() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static LINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) });
+    LINE.with(|line| {
+        if line.get() == usize::MAX {
+            let n = NEXT.fetch_add(1, Relaxed);
+            line.set(if n < WRITERS { n } else { WRITERS + n % WRITERS });
+        }
+        line.get()
+    })
+}
 
 #[derive(Default)]
 pub(crate) struct Counts {
@@ -484,7 +523,7 @@ pub(crate) struct Counts {
     long: AtomicU64,
     /// Constants that begin between two multiples of 256 bytes.
     off: AtomicU64,
-    ready: [ReadyWrites; WRITERS],
+    ready: Lines,
     /// Places that borrowed a view and got their own because the other place was written anew.
     given: AtomicU64,
     /// Textures of ours nobody held any more but a place that was given back, and their bytes.
@@ -503,12 +542,30 @@ impl Counts {
     fn ready_writes(&self, optimize: bool) -> &ReadyWrites {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         thread_local!(static WRITER: usize = NEXT.fetch_add(1, Relaxed) % WRITERS);
-        &self.ready[if optimize { WRITER.with(|&i| i) } else { 0 }]
+        &self.ready.0[if optimize { WRITER.with(|&i| i) } else { 0 }]
+    }
+
+    /// Counts one more on this thread's own line. Where nobody else writes there, it takes no locked instruction: behind the writes to the heap the
+    /// programs see, such a one waits until they are out. (After EngineHook's counters, `enginehook-telemetry/src/counter.rs`, GPL-3.0-or-later.)
+    #[inline]
+    fn one(&self, each: impl FnOnce(&ReadyWrites) -> &AtomicU64) {
+        let line = own_line();
+        let count = each(&self.ready.0[line]);
+        if line < WRITERS {
+            count.store(count.load(Relaxed) + 1, Relaxed);
+        } else {
+            count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// What all writers counted of one kind, and what was counted for all of them at once.
+    fn all(&self, together: &AtomicU64, each: impl Fn(&ReadyWrites) -> &AtomicU64) -> u64 {
+        together.load(Relaxed) + self.ready.0.iter().map(|w| each(w).load(Relaxed)).sum::<u64>()
     }
 
     fn entries(&self) -> (u64, u64) {
-        let own: u64 = self.ready.iter().map(|w| w.own.load(Relaxed)).sum();
-        let borrowed: u64 = self.ready.iter().map(|w| w.borrowed.load(Relaxed)).sum();
+        let own: u64 = self.ready.0.iter().map(|w| w.own.load(Relaxed)).sum();
+        let borrowed: u64 = self.ready.0.iter().map(|w| w.borrowed.load(Relaxed)).sum();
         (own + borrowed, borrowed)
     }
 }
@@ -543,11 +600,53 @@ fn fast_vacant_enabled() -> bool {
 }
 
 /// `TEQUILA_VIEWS_WORTH_FAST=0`: disable the 128B-isolated `WorthComing` fast-skip in `is_coming()`
-/// and single-load `told_word()` fast path (adapted from `larp-nerr` commit `2e2e445`, GPL-3.0-or-later).
+/// (adapted from `larp-nerr` commit `2e2e445`, GPL-3.0-or-later).
 fn worth_fast_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_VIEWS_WORTH_FAST", larp_core::fps::Tier::Tier0, true))
 }
+
+/// `TEQUILA_VIEWS_WORTH_PAGES=0`: disable the 2.37 KiB L1-resident per-1024-slot-page
+/// `worth_pages` fast-skip in `is_coming()` and cached `scenes_on` flag on `Views`.
+fn worth_pages_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_VIEWS_WORTH_PAGES", larp_core::fps::Tier::Tier0, true))
+}
+
+/// `TEQUILA_VIEWS_COMING_EXACT=0`: disable the 2-bit-per-slot exact `coming_bits` fast-path
+/// (immediate `slot < TITLE` guard -> L1 `worth_pages` -> L2 `coming_bits` -> cold slow path).
+fn coming_exact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_VIEWS_COMING_EXACT", larp_core::fps::Tier::Tier0, true))
+}
+
+/// `TEQUILA_PT_SLOTS_DIRTY=0`: disable 80B `pt_dirty` page bitmap and per-page generation
+/// tracking in `PtSlots::snapshot_view` and `pt::gpu::Slot::upload_slots`.
+pub(super) fn pt_slots_dirty_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_PT_SLOTS_DIRTY", larp_core::fps::Tier::Tier0, true))
+}
+
+/// 1024-slot page geometry shared by [`Views::worth_pages`], [`Views::pt_dirty`], and [`PtSlots`].
+const SLOT_PAGE_SHIFT: u32 = 10;
+pub(super) const PT_SLOT_PAGE: usize = 1 << SLOT_PAGE_SHIFT;
+pub(super) const PT_SLOT_PAGES: usize = (TITLE as usize).div_ceil(PT_SLOT_PAGE);
+const WORTH_PAGE_WORTH_ONE: u32 = 1;
+const WORTH_PAGE_FADE_ONE: u32 = 1 << 16;
+const WORTH_PAGE_WORTH_MASK: u32 = 0xFFFF;
+const WORTH_PAGE_FADE_MASK: u32 = 0xFFFF_0000;
+const WORTH_COMING_WORTH_ONE: u64 = 1;
+const WORTH_COMING_FADE_ONE: u64 = 1u64 << 32;
+/// 32 persistent slots per `AtomicU64` (2 bits/slot: even = `WORTH`, odd = `FADE` `status != NONE`).
+const COMING_BITS_SHIFT: u32 = 5;
+const COMING_BITS_WORDS: usize = (TITLE as usize).div_ceil(1 << COMING_BITS_SHIFT);
+const PT_DIRTY_WORDS: usize = 10;
+const _: () = assert!(TITLE < 1_000_000);
+const _: () = assert!(PT_SLOT_PAGE == 1024 && PT_SLOT_PAGE <= u16::MAX as usize);
+const _: () = assert!(PT_SLOT_PAGES == 593 && PT_SLOT_PAGES <= PT_DIRTY_WORDS * 64);
+const _: () = assert!(COMING_BITS_WORDS == 18_962);
+const _: () = assert!(((TITLE as usize - 1) >> COMING_BITS_SHIFT) < COMING_BITS_WORDS);
+const _: () = assert!(size_of::<[AtomicU64; PT_DIRTY_WORDS]>() == 80);
 
 struct Visible {
     seen: Heap,
@@ -633,10 +732,14 @@ struct Options {
     ring: bool,
     retire: bool,
     metadata: bool,
+    tex: bool,
     /// See [`fallback_sampler`].
     clamp: bool,
     fast_vacant: bool,
     worth_fast: bool,
+    worth_pages: bool,
+    coming_exact: bool,
+    pt_slots_dirty: bool,
 }
 
 impl Options {
@@ -653,9 +756,13 @@ impl Options {
             ring: on("LARP_PC_VIEWS_RING"),
             retire: on("LARP_PC_VIEWS_RETIRE"),
             metadata: on("LARP_PC_VIEWS_METADATA"),
+            tex: on("LARP_PC_VIEWS_TEX_OPT"),
             clamp: on("LARP_PC_SAMPLER_CLAMP"),
             fast_vacant: fast_vacant_enabled(),
             worth_fast: worth_fast_enabled(),
+            worth_pages: worth_pages_enabled(),
+            coming_exact: coming_exact_enabled(),
+            pt_slots_dirty: pt_slots_dirty_enabled(),
         }
     }
 }
@@ -722,14 +829,30 @@ impl VacantQueue {
 #[repr(align(128))]
 #[derive(Default)]
 struct WorthComing {
-    worth: AtomicU32,
-    fades: AtomicU32,
+    /// Packed `(worth_count as u64) | ((fade_count as u64) << 32)`.
+    /// Maintained ONLY when `worth_fast` is the sole active mode (`!worth_pages && !coming_exact`)
+    /// so default `coming_exact` / `worth_pages` and `TEQUILA_FPS_ALL=0` pay zero global RMWs.
+    counts: AtomicU64,
 }
 const _: () = assert!(align_of::<WorthComing>() == 128 && size_of::<WorthComing>() == 128);
+
+impl WorthComing {
+    #[inline]
+    fn worth(&self) -> u32 {
+        self.counts.load(Acquire) as u32
+    }
+
+    #[inline]
+    fn fades(&self) -> u32 {
+        (self.counts.load(Acquire) >> 32) as u32
+    }
+}
 
 /// See the module.
 pub(crate) struct Views {
     options: Options,
+    /// Cached [`scenes::on()`] result (`TEQUILA_VIEWS_WORTH_PAGES`), avoiding per-entry `OnceLock` overhead.
+    scenes_on: bool,
     device: ID3D12Device,
     visible: Visible,
     deferred: Option<Box<Deferred>>,
@@ -754,7 +877,7 @@ pub(crate) struct Views {
     /// For [`super::overlap`].
     len_of: Box<[AtomicU32]>,
     texture_of: Box<[AtomicU32]>,
-    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not.
+    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not ([`SEEN_KEPT`]).
     stands_in: Box<[AtomicUsize]>,
     /// Places that borrow another's slot, whose own shows a texture yet, and since which frame.
     vacant: Mutex<VacantQueue>,
@@ -782,6 +905,10 @@ pub(crate) struct Views {
     waits: Box<[AtomicU8]>,
     /// Cache-line-isolated fast-skip counts for `is_coming()` (adapted from `larp-nerr` commit `2e2e445`, GPL-3.0-or-later).
     worth_coming: WorthComing,
+    /// 2.37 KiB L1-resident per-1024-slot-page `(worth_count | fade_count << 16)` table for `TEQUILA_VIEWS_WORTH_PAGES` / `TEQUILA_VIEWS_COMING_EXACT`.
+    worth_pages: Box<[AtomicU32; PT_SLOT_PAGES]>,
+    /// 148.1 KiB L2-resident exact 2-bit-per-slot mask (`even = WORTH`, `odd = FADE` `status != NONE`) for `TEQUILA_VIEWS_COMING_EXACT`.
+    coming_bits: Box<[AtomicU64; COMING_BITS_WORDS]>,
     /// Exact membership of the persistent slots in keeps. Writers hold making(slot)
     /// and publish changes under the shard lock. Buffer-to-buffer writes only read it.
     kept: Option<Box<[AtomicBool]>>,
@@ -808,6 +935,12 @@ pub(crate) struct Views {
     loose: Mutex<Vec<([u64; 2], u32, u32, Says)>>,
     pub(crate) counts: Counts,
     nulls: Mutex<HashMap<String, u64>>,
+    /// 80B dirty-page bitmap (640 bits, 1024 persistent slots/page) for `TEQUILA_PT_SLOTS_DIRTY`.
+    pt_dirty: [AtomicU64; PT_DIRTY_WORDS],
+    /// Test-only switch allowing `pt_dirty` unit tests to simulate active Path Tracing without
+    /// mutating global PT switches (zero bytes / zero branches in release builds).
+    #[cfg(test)]
+    pt_dirty_test_active: AtomicBool,
 }
 
 const SHARDS: usize = 64;
@@ -991,6 +1124,16 @@ impl Views {
         self.options.opt2
     }
 
+    /// Counts one more view of a kind: on this thread's own line, or (rollback) where all of them count.
+    #[inline]
+    fn one_more(&self, together: &AtomicU64, each: impl FnOnce(&ReadyWrites) -> &AtomicU64) {
+        if self.options.tex {
+            self.counts.one(each);
+        } else {
+            together.fetch_add(1, Relaxed);
+        }
+    }
+
     /// `tables`: the buffer the draws' tables are written to (t252), longer than [`WORDS`].
     pub(crate) fn new(
         device: &ID3D12Device,
@@ -1028,6 +1171,7 @@ impl Views {
             stride_of: options.metadata.then(|| (0..SLOTS).map(|_| AtomicU32::new(u32::MAX)).collect()),
             kept: options.opt3.then(|| (0..TITLE).map(|_| AtomicBool::new(false)).collect()),
             options,
+            scenes_on: scenes::on(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             len_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
@@ -1047,6 +1191,18 @@ impl Views {
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             worth_coming: WorthComing::default(),
+            worth_pages: (0..PT_SLOT_PAGES)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Box<[AtomicU32]>>()
+                .try_into()
+                .ok()
+                .expect("PT_SLOT_PAGES length"),
+            coming_bits: (0..COMING_BITS_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Box<[AtomicU64]>>()
+                .try_into()
+                .ok()
+                .expect("COMING_BITS_WORDS length"),
             keeps: (0..SHARDS).map(|_| Mutex::default()).collect(),
             fades: fade::Fades::new(),
             old: Mutex::new(VecDeque::new()),
@@ -1064,6 +1220,9 @@ impl Views {
             loose: Mutex::new(Vec::new()),
             counts: Counts::default(),
             nulls: Mutex::new(HashMap::new()),
+            pt_dirty: std::array::from_fn(|_| AtomicU64::new(0)),
+            #[cfg(test)]
+            pt_dirty_test_active: AtomicBool::new(false),
         };
         v.empty();
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
@@ -1285,6 +1444,124 @@ impl Views {
         self.shift_of[at].store((shift / 4) as u8, Release);
         if slot < TITLE {
             self.tell(slot);
+            self.mark_pt_dirty(slot);
+        }
+    }
+
+    #[inline(always)]
+    fn tracks_coming(&self) -> bool {
+        self.options.coming_exact || self.options.worth_pages || self.options.worth_fast
+    }
+
+    #[inline(always)]
+    fn tracks_worth_coming(&self) -> bool {
+        self.options.worth_fast && !self.options.worth_pages && !self.options.coming_exact
+    }
+
+    #[inline(always)]
+    fn tracks_worth_pages(&self) -> bool {
+        self.options.worth_pages || self.options.coming_exact
+    }
+
+    #[inline]
+    fn worth_bit(slot: u32) -> u64 {
+        1u64 << ((slot & 31) << 1)
+    }
+
+    #[inline]
+    fn fade_bit(slot: u32) -> u64 {
+        2u64 << ((slot & 31) << 1)
+    }
+
+    #[inline]
+    fn set_worth_meta(&self, slot: u32) {
+        debug_assert!(slot < TITLE);
+        if self.tracks_worth_coming() {
+            self.worth_coming.counts.fetch_add(WORTH_COMING_WORTH_ONE, Release);
+        }
+        if self.tracks_worth_pages() {
+            self.worth_pages[(slot as usize) >> SLOT_PAGE_SHIFT].fetch_add(WORTH_PAGE_WORTH_ONE, Release);
+        }
+        if self.options.coming_exact {
+            self.coming_bits[(slot as usize) >> COMING_BITS_SHIFT].fetch_or(Self::worth_bit(slot), Release);
+        }
+    }
+
+    #[inline]
+    fn undo_worth_counts(&self, slot: u32) {
+        debug_assert!(slot < TITLE);
+        if self.tracks_worth_pages() {
+            self.worth_pages[(slot as usize) >> SLOT_PAGE_SHIFT].fetch_sub(WORTH_PAGE_WORTH_ONE, Release);
+        }
+        if self.tracks_worth_coming() {
+            self.worth_coming.counts.fetch_sub(WORTH_COMING_WORTH_ONE, Release);
+        }
+    }
+
+    #[inline]
+    fn clear_worth_meta(&self, slot: u32) {
+        debug_assert!(slot < TITLE);
+        if self.options.coming_exact {
+            self.coming_bits[(slot as usize) >> COMING_BITS_SHIFT].fetch_and(!Self::worth_bit(slot), Release);
+        }
+        self.undo_worth_counts(slot);
+    }
+
+    #[inline]
+    fn set_fade_meta(&self, slot: u32) {
+        debug_assert!(slot < TITLE);
+        if self.tracks_worth_coming() {
+            self.worth_coming.counts.fetch_add(WORTH_COMING_FADE_ONE, Release);
+        }
+        if self.tracks_worth_pages() {
+            self.worth_pages[(slot as usize) >> SLOT_PAGE_SHIFT].fetch_add(WORTH_PAGE_FADE_ONE, Release);
+        }
+        if self.options.coming_exact {
+            self.coming_bits[(slot as usize) >> COMING_BITS_SHIFT].fetch_or(Self::fade_bit(slot), Release);
+        }
+    }
+
+    #[inline]
+    fn dec_fade_counts(&self, slot: u32, count: u32) {
+        debug_assert!(slot < TITLE && count <= 2);
+        if self.tracks_worth_pages() {
+            self.worth_pages[(slot as usize) >> SLOT_PAGE_SHIFT].fetch_sub(count << 16, Release);
+        }
+        if self.tracks_worth_coming() {
+            self.worth_coming.counts.fetch_sub(u64::from(count) << 32, Release);
+        }
+    }
+
+    #[inline]
+    fn clear_fade_meta(&self, slot: u32, count: u32) {
+        debug_assert!(slot < TITLE && (1..=2).contains(&count));
+        if self.options.coming_exact {
+            self.coming_bits[(slot as usize) >> COMING_BITS_SHIFT].fetch_and(!Self::fade_bit(slot), Release);
+        }
+        self.dec_fade_counts(slot, count);
+    }
+
+    #[inline]
+    fn pt_dirty_active(&self) -> bool {
+        #[cfg(test)]
+        if self.pt_dirty_test_active.load(Relaxed) {
+            return true;
+        }
+        super::pt::watching()
+    }
+
+    /// Marks persistent `slot`'s 1024-slot page dirty for [`PtSlots::snapshot_view`].
+    /// Gated on lock-free [`super::pt::watching()`] (re-exported `frontdoor::watching()`,
+    /// implied by [`PtSlots::needed()`]) so non-PT workloads pay zero `LOCK OR` overhead
+    /// and active-PT writes never take config locks under `keeps[shard]` / `making(slot)`;
+    /// [`PtSlots::snapshot_view`] forces a full rescan on PT OFF -> ON transitions.
+    /// Unconditional `Release` `fetch_or` (when PT is active) pairs with `AcqRel` `swap(0)`
+    /// in `PtSlots::snapshot_view` so concurrent descriptor mutations are never lost.
+    #[inline]
+    fn mark_pt_dirty(&self, slot: u32) {
+        if self.options.pt_slots_dirty && slot < TITLE && self.pt_dirty_active() {
+            let page = (slot as usize) >> SLOT_PAGE_SHIFT;
+            self.pt_dirty[page >> 6].fetch_or(1u64 << (page & 63), Release);
         }
     }
 
@@ -1301,41 +1578,45 @@ impl Views {
         let both = u64::from(plain) | u64::from(packed) << 32;
         let told = &self.told[place as usize];
         // Writers of this place are serialized by making, including notifications from its lender.
-        // Release pairs with Acquire in `told_word()` (adapted from `larp-nerr` commit `2e2e445`, GPL-3.0-or-later).
         if self.options.tables {
             if told.load(Relaxed) == both {
                 return;
             }
-            told.store(both, Release);
-        } else if told.swap(both, Release) == both {
+            told.store(both, Relaxed);
+        } else if told.swap(both, Relaxed) == both {
             return;
         }
         self.tables.put(place, plain);
         self.tables.put(place + TITLE, packed);
     }
 
-    /// Single-load table word for persistent `place` from `told[place]` (`plain | packed << 32`),
-    /// collapsing `places.of` + `short_of` + `shift_of` into one atomic `Acquire` load.
-    /// Returns `None` when `TEQUILA_VIEWS_WORTH_FAST` is disabled, `place >= TITLE`, or `place`
-    /// has not been told yet (`0`), falling back to `word(of(place), packed)`.
-    /// Adapted from `larp-nerr` commit `2e2e445` (GPL-3.0-or-later).
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn told_word(&self, place: u32, packed: bool) -> Option<u32> {
-        if !self.options.worth_fast {
-            return None;
-        }
-        let both = self.told.get(place as usize)?.load(Acquire);
-        if both == 0 {
-            return None;
-        }
-        Some(if packed { (both >> 32) as u32 } else { both as u32 })
-    }
-
     /// The slot with the view of persistent place `place`: its own, or that of the record it holds a copy of.
     #[inline]
     pub(crate) fn of(&self, place: u32) -> u32 {
         self.places.of(place)
+    }
+
+    /// The view of a persistent place is looked at soon ([`super::gbuffer_fast`]): has the processor fetch what [`Self::bytes`], [`Self::word`],
+    /// [`Self::shift`] and [`Self::is_coming`] read, and what a copy of it is made from (`shown`: it is no view of constants, which need neither).
+    #[inline]
+    pub(super) fn soon(&self, place: u32, shown: bool) {
+        use super::gbuffer_fast::soon;
+        let slot = self.of(place);
+        let at = slot as usize;
+        soon(self.va_of.as_ptr().wrapping_add(at));
+        soon(self.short_of.as_ptr().wrapping_add(at));
+        if shown {
+            soon(self.shift_of.as_ptr().wrapping_add(at));
+            if self.options.coming_exact {
+                // (FAVELA: `is_coming` asks these first then, and `waits` only for a slot that is coming.)
+                soon(self.worth_pages.as_ptr().wrapping_add(at >> SLOT_PAGE_SHIFT));
+                soon(self.coming_bits.as_ptr().wrapping_add(at >> COMING_BITS_SHIFT));
+            } else {
+                soon(self.waits.as_ptr().wrapping_add(at));
+            }
+            // (A handle is no more than a number to us. NVIDIA's is the descriptor's address; where a driver's is not, this asks in vain.)
+            soon(self.plain.at(slot).ptr as *const u64);
+        }
     }
 
     /// Nerr beef-71 19a856a (GPL-3.0-or-later). A ready table may borrow its
@@ -1556,8 +1837,21 @@ impl Views {
     fn constants(&self, slot: u32, address: u64, size: u32, says: &Says, last: bool) {
         let (mut va, mut short) = (0, 0);
         let mut desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        // One lookup for memory that is there and stays: [`Self::stands`] has nothing to see to, and there is nothing to copy.
+        let there = if self.options.tex && address % 16 == 0 && size != 0 && !self.space.may_go(address) {
+            self.space.backed_view(address, size.into())
+        } else {
+            None
+        };
         // (The engine empties records of its pools with constants of nothing.)
         if address == 0 || size == 0 {
+        } else if let Some((at, named)) = there {
+            (va, short) = (at, short_word(named));
+            if va % 256 == 0 {
+                desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
+            } else {
+                self.counts.off.fetch_add(1, Relaxed);
+            }
         } else if address % 16 == 0 && self.space.place_of_any(address).is_some() {
             self.stands(slot, address, u64::from(size), says, last);
             va = self.space.va(address);
@@ -1692,6 +1986,7 @@ impl Views {
         self.says(slot, 0, 0, 0, 0);
         if let Some(stands) = self.stands_in.get(slot as usize) {
             stands.store(resource.as_raw() as usize, Release);
+            self.mark_pt_dirty(slot);
         }
     }
 
@@ -1748,8 +2043,10 @@ impl Views {
         drop(shard);
         if matches!(before, Some(Keep::File(_, Some(_)))) {
             self.cancel_fade(slot);
-            // Decrement AFTER `cancel_fade` has cleared `fades.status[slot]` to `NONE`.
-            self.worth_coming.fades.fetch_sub(1, Release);
+            if self.tracks_coming() {
+                // Clear `coming_bits` + decrement counts AFTER `cancel_fade` has cleared `fades.status[slot]` to `NONE`.
+                self.clear_fade_meta(slot, 1);
+            }
         }
         if let Some(k) = before {
             self.past(k);
@@ -1768,6 +2065,12 @@ impl Views {
             Some(k) => shard.insert(slot, k),
             None => shard.remove(&slot),
         };
+        // (It is set under the shard's lock only, which the caller has.)
+        if let Some(stands) = self.stands_in.get(slot as usize)
+            && stands.load(Relaxed) & SEEN_KEPT != 0
+        {
+            stands.fetch_and(!SEEN_KEPT, Release);
+        }
         if present != before.is_some() && let Some(kept) = &self.kept {
             kept[slot as usize].store(present, Release);
         }
@@ -1777,10 +2080,15 @@ impl Views {
     fn advance_turn(&self, slot: u32) -> u32 {
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
         // Adapted from `larp-nerr` commit `2e2e445` (GPL-3.0-or-later):
-        // Decrement `worth_coming.worth` AFTER clearing `WORTH`.
-        if self.waits[slot as usize].swap(0, AcqRel) & WORTH != 0 {
-            self.worth_coming.worth.fetch_sub(1, Release);
+        // Clear `coming_bits` + decrement `worth` counts AFTER clearing `WORTH`.
+        if self.tracks_coming() {
+            if self.waits[slot as usize].swap(0, AcqRel) & WORTH != 0 {
+                self.clear_worth_meta(slot);
+            }
+        } else {
+            self.waits[slot as usize].store(0, Release);
         }
+        self.mark_pt_dirty(slot);
         turn
     }
 
@@ -1810,6 +2118,9 @@ impl Views {
     pub(crate) unsafe fn entry(&self, place: u32, record: u64) {
         // SAFETY: the caller's.
         let borrowed = unsafe { self.write_entry(place, record) };
+        if self.options.tex {
+            return self.counts.one(|counts| if borrowed { &counts.borrowed } else { &counts.own });
+        }
         let counts = self.counts.ready_writes(self.options.optimize);
         if borrowed { &counts.borrowed } else { &counts.own }.fetch_add(1, Relaxed);
     }
@@ -1820,7 +2131,8 @@ impl Views {
         let w = unsafe { get::<Words>(record as usize) };
         let sum = (place < TITLE && self.options.tables).then(|| records::sum(&w));
         // A structure's view is asked for by the place's own number, so it stands there and is never borrowed.
-        let structure = scenes::on() && records::structure_of(&w).is_some();
+        let scenes_on = if self.options.worth_pages { self.scenes_on } else { scenes::on() };
+        let structure = scenes_on && records::structure_of(&w).is_some();
         // A self-originating record cannot borrow. Go straight to the normal
         // record path, which takes making(place) when rebuilding its own view.
         if place < TITLE && !structure && let Some(lender) = records::origin(&w) {
@@ -1863,6 +2175,7 @@ impl Views {
                                 // (It may stand there from an earlier time it borrowed: lists have read it since.)
                                 let mut vacant = self.vacant.lock().unwrap_or_else(|e| e.into_inner());
                                 vacant.push(self.frame.load(Relaxed), place, self.options.fast_vacant);
+                                self.mark_pt_dirty(place);
                             } else if self.options.borrow {
                                 // No keep to remove, and making excludes a new one. Invalidate delayed arrivals as turn(None) does.
                                 self.texture_of[place as usize].store(0, Relaxed);
@@ -1916,13 +2229,36 @@ impl Views {
 
     /// Whether the slot shows a texture that it does not keep alive.
     fn is_stale(&self, slot: u32) -> bool {
-        let stands = || self.stands_in[slot as usize].load(Acquire);
-        if stands() == 0 {
+        let stands = &self.stands_in[slot as usize];
+        if !unsure(stands.load(Acquire)) {
             return false;
         }
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        let stood = stands();
-        stood != 0 && !Self::keep_matches(shard.get(&slot), stood)
+        !self.found_kept(shard.get(&slot), stands)
+    }
+
+    /// Whether what stands there is what the slot keeps, or nothing. If it is the texture itself, that is noted beside the address ([`SEEN_KEPT`]).
+    /// `keep`: the slot's, whose shard the caller has locked.
+    #[inline]
+    fn found_kept(&self, keep: Option<&Keep>, stands: &AtomicUsize) -> bool {
+        let stood = stands.load(Acquire) & !SEEN_KEPT;
+        if stood == 0 {
+            return true;
+        }
+        if !Self::keep_matches(keep, stood) {
+            return false;
+        }
+        // (What is beside a texture comes and goes while the slot keeps the texture: looked at every time.)
+        let itself = match keep {
+            Some(Keep::Ours(t)) => t.resource.as_raw() as usize == stood,
+            Some(Keep::File(..)) => true,
+            None => false,
+        };
+        if self.options.tex && itself {
+            // (Not if somebody has just written another view: that one is looked at next time.)
+            let _ = stands.compare_exchange(stood, stood | SEEN_KEPT, Release, Relaxed);
+        }
+        true
     }
 
     fn evict_if_stale(&self, slot: u32) {
@@ -1967,7 +2303,7 @@ impl Views {
             nonzero.clear();
             let mut counts = [0usize; SHARDS];
             for (i, atom) in self.stands_in[first as usize..end as usize].iter().enumerate() {
-                if atom.load(Acquire) != 0 {
+                if unsure(atom.load(Acquire)) {
                     let slot = first + i as u32;
                     nonzero.push(slot);
                     counts[slot as usize % SHARDS] += 1;
@@ -1995,8 +2331,7 @@ impl Views {
                 }
                 let shard = self.keeps[s].lock().unwrap_or_else(|e| e.into_inner());
                 for &slot in &grouped[from..to] {
-                    let stood = self.stands_in[slot as usize].load(Acquire);
-                    if stood != 0 && !Self::keep_matches(shard.get(&slot), stood) {
+                    if !self.found_kept(shard.get(&slot), &self.stands_in[slot as usize]) {
                         stale.push(slot);
                     }
                 }
@@ -2026,7 +2361,7 @@ impl Views {
 
     /// Only the caller's own record is stable across the call. A detached borrower's words are always read under its own lock.
     unsafe fn record_with(&self, place: u32, record: u64, cached: Option<(&Words, u64)>) {
-        self.counts.records.fetch_add(1, Relaxed);
+        self.one_more(&self.counts.records, |w| &w.records);
         if !self.options.tables || self.counts.highest.load(Relaxed) < u64::from(place) {
             self.counts.highest.fetch_max(u64::from(place), Relaxed);
         }
@@ -2153,21 +2488,42 @@ impl Views {
         {
             let _making = self.places.making(place);
             self.places.own(place);
-            // SAFETY: the caller's.
-            let says = match cached {
-                Some(words) => records::read(&self.shapes, words),
-                None => unsafe { self.read(record) },
-            };
-            match says {
-                Some(r) => self.describe(place, &r),
-                None => {
-                    self.scenes.forget(place);
-                    self.turn(place, None);
-                    self.null(place, 4);
+            if !(self.options.tex && cached.is_some_and(|words| self.own_read(place, words))) {
+                // SAFETY: the caller's.
+                let says = match cached {
+                    Some(words) => records::read(&self.shapes, words),
+                    None => unsafe { self.read(record) },
+                };
+                match says {
+                    Some(r) => self.describe(place, &r),
+                    None => {
+                        self.scenes.forget(place);
+                        self.turn(place, None);
+                        self.null(place, 4);
+                    }
                 }
             }
         }
         self.tell_borrowers(place);
+    }
+
+    /// The usual record of a ready table's own: bytes of memory that is there and stays, for shaders to read. The view is made from the words as they
+    /// are, and nothing of them has to be kept. `false`: it is another one, or [`Self::stands`] has to see to its memory. Nothing was written then.
+    #[inline]
+    fn own_read(&self, place: u32, w: &Words) -> bool {
+        if !placed_srv(w) {
+            return false;
+        }
+        let Some(v) = self.placed_buffer(w) else { return false };
+        let bytes = v.own_bytes();
+        if self.space.may_go(v.address) || !self.space.backed(v.address, bytes) {
+            return false;
+        }
+        self.scenes.forget(place);
+        self.turn(place, None);
+        self.one_more(&self.counts.buffers, |w| &w.buffers);
+        self.buffer_range(place, &v, bytes);
+        true
     }
 
     /// Writes what `r` describes into the slot (a file texture later).
@@ -2177,14 +2533,15 @@ impl Views {
 
     fn describe_with(&self, slot: u32, r: &Says, last: bool) {
         if slot < TITLE {
-            if scenes::on() && let Some(at) = structure_in(r) {
+            let scenes_on = if self.options.worth_pages { self.scenes_on } else { scenes::on() };
+            if scenes_on && let Some(at) = structure_in(r) {
                 return self.structure(slot, at);
             }
             self.scenes.forget(slot);
         }
         match r {
             Says::Constant { address, size } => {
-                self.counts.constants.fetch_add(1, Relaxed);
+                self.one_more(&self.counts.constants, |w| &w.constants);
                 self.turn(slot, None);
                 self.constants(slot, self.space.title_address(*address), *size, r, last);
             }
@@ -2582,7 +2939,7 @@ impl Views {
     /// As [`Self::record`].
     pub(crate) unsafe fn own_bytes_shown(&self, record: u64) -> Option<(u64, u64)> {
         // SAFETY: the caller's.
-        unsafe { self.bytes_and_shift(record) }.map(|(address, bytes, shift)| (address + shift, bytes - shift))
+        unsafe { self.bytes_and_shift(record) }.map(|(address, bytes, shift)| (address + shift, bytes.saturating_sub(shift)))
     }
 
     unsafe fn bytes_and_shift(&self, record: u64) -> Option<(u64, u64, u64)> {
@@ -2721,7 +3078,7 @@ impl Views {
     }
 
     fn described_buffer(&self, slot: u32, words: &[u32; 10], unordered: bool, memory: u64, says: &Says, last: bool) {
-        self.counts.buffers.fetch_add(1, Relaxed);
+        self.one_more(&self.counts.buffers, |w| &w.buffers);
         match decode::buffer(words, unordered, memory) {
             Ok(v) => {
                 let bytes = v.own_bytes();
@@ -2844,6 +3201,7 @@ impl Views {
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
         // (What came is counted anew: another texture, as a rule.)
         self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
+        self.mark_pt_dirty(slot);
         self.whose[slot as usize].store(handle, Release);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
@@ -2866,9 +3224,18 @@ impl Views {
     /// Adapted from `larp-nerr` commit `2e2e445` (GPL-3.0-or-later), preserving `OFTEN` bit semantics.
     fn waits_for(&self, slot: u32, coming: bool) {
         let waits = &self.waits[slot as usize];
+        if !self.tracks_coming() {
+            // Stock non-CAS path when all coming-tracking levers are OFF (`TEQUILA_FPS_ALL=0`).
+            let w = waits.load(Relaxed);
+            let came = (w / CAME + 1) % COUNTED * CAME;
+            let often = if came == 0 && w & WRITTEN != 0 { OFTEN } else { w & OFTEN };
+            waits.store(came | often | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
+            self.mark_pt_dirty(slot);
+            return;
+        }
         if coming {
-            // Increment BEFORE setting `WORTH` so `is_coming()` never observes a false zero.
-            self.worth_coming.worth.fetch_add(1, Release);
+            // Publish counts + `coming_bits` BEFORE setting `WORTH` so `is_coming()` never observes a false negative.
+            self.set_worth_meta(slot);
             let mut w = waits.load(Acquire);
             let prev = loop {
                 let came = (w / CAME + 1) % COUNTED * CAME;
@@ -2880,7 +3247,8 @@ impl Views {
                 }
             };
             if prev & WORTH != 0 {
-                self.worth_coming.worth.fetch_sub(1, Release);
+                // `WORTH` was already set: undo only the speculative count bump while keeping `coming_bits` set.
+                self.undo_worth_counts(slot);
             }
         } else {
             let mut w = waits.load(Acquire);
@@ -2894,9 +3262,10 @@ impl Views {
                 }
             };
             if prev & WORTH != 0 {
-                self.worth_coming.worth.fetch_sub(1, Release);
+                self.clear_worth_meta(slot);
             }
         }
+        self.mark_pt_dirty(slot);
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
@@ -2913,11 +3282,12 @@ impl Views {
 
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
     fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
-        // Increment `worth_coming.fades` BEFORE `f.show` can transition `status[slot]` away from `NONE`,
+        let tracks = self.tracks_coming();
+        // Publish fade counts + `coming_bits` BEFORE `f.show` can transition `status[slot]` away from `NONE`,
         // so `is_coming()` never skips `read_by_name(slot)` / `finish_fade(slot)`.
-        let bumped_fade = self.fades.is_some() && what.is_some();
+        let bumped_fade = tracks && self.fades.is_some() && what.is_some();
         if bumped_fade {
-            self.worth_coming.fades.fetch_add(1, Release);
+            self.set_fade_meta(slot);
         }
         let (levels, fading) = self.fades.as_ref().map_or((None, false), |f| f.show(self, slot, what.as_ref()));
         if !fading {
@@ -2933,12 +3303,18 @@ impl Views {
             let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
             self.replace_keep(&mut shard, slot, what.map(|t| Keep::File(t, levels)))
         };
-        let had_fade = matches!(before, Some(Keep::File(_, Some(_))));
-        // Reconcile AFTER `f.show` has already cleared `status[slot]` to `NONE` whenever `!has_fade`.
-        // `has_fade` implies `bumped_fade`, so `u32::from(bumped_fade) + u32::from(had_fade) >= u32::from(has_fade)`.
-        let sub = u32::from(bumped_fade) + u32::from(had_fade) - u32::from(has_fade);
-        if sub != 0 {
-            self.worth_coming.fades.fetch_sub(sub, Release);
+        if tracks {
+            let had_fade = matches!(before, Some(Keep::File(_, Some(_))));
+            // Reconcile AFTER `f.show` has already cleared `status[slot]` to `NONE` whenever `!has_fade`.
+            // `has_fade` implies `bumped_fade`, so `u32::from(bumped_fade) + u32::from(had_fade) >= u32::from(has_fade)`.
+            let sub = u32::from(bumped_fade) + u32::from(had_fade) - u32::from(has_fade);
+            if sub != 0 {
+                if !has_fade {
+                    self.clear_fade_meta(slot, sub);
+                } else {
+                    self.dec_fade_counts(slot, sub);
+                }
+            }
         }
         self.waits_for(slot, coming);
         if let Some(k) = before {
@@ -2947,26 +3323,67 @@ impl Views {
     }
 
     /// Named reads must also finish any fade before work that might run only once.
-    /// Adapted from `larp-nerr` commit `2e2e445` (GPL-3.0-or-later): when `TEQUILA_VIEWS_WORTH_FAST` is enabled,
-    /// fast-skip the 606 KiB `waits` array when `worth == 0`, and fast-skip `read_by_name(slot)` only when
-    /// `fades == 0`, ensuring `finish_fade(slot)` and named-read stamping are never skipped.
-    #[inline]
+    /// When `TEQUILA_VIEWS_COMING_EXACT` is enabled (default ON), guards `slot < TITLE` first,
+    /// checks the 2.37 KiB L1 per-1024-slot-page `worth_pages` entry, then the 148 KiB L2
+    /// 2-bit-per-slot `coming_bits` mask (`even = WORTH`, `odd = FADE`), calling the cold slow
+    /// path only when this exact slot is waiting or fade-tracked (zero global contended counters).
+    /// Falls back to `TEQUILA_VIEWS_WORTH_PAGES`, `TEQUILA_VIEWS_WORTH_FAST`, or stock when disabled.
+    #[inline(always)]
     pub(crate) fn is_coming(&self, slot: u32) -> bool {
-        if self.options.worth_fast {
-            if (slot as usize) >= self.waits.len() {
+        if slot >= TITLE {
+            return false;
+        }
+        if self.options.coming_exact {
+            let idx = slot as usize;
+            if self.worth_pages[idx >> SLOT_PAGE_SHIFT].load(Acquire) == 0 {
                 return false;
             }
-            if self.worth_coming.worth.load(Acquire) != 0
-                && self.waits[slot as usize].load(Acquire) & WORTH != 0
+            let shift = (slot & 31) << 1;
+            if (self.coming_bits[idx >> COMING_BITS_SHIFT].load(Acquire) >> shift) & 3 == 0 {
+                return false;
+            }
+            return self.is_coming_slow(slot);
+        }
+        self.is_coming_legacy(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_coming_slow(&self, slot: u32) -> bool {
+        self.waits[slot as usize].load(Acquire) & WORTH != 0 || self.read_by_name(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_coming_legacy(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        if self.options.worth_pages {
+            let page = self.worth_pages[idx >> SLOT_PAGE_SHIFT].load(Acquire);
+            if page == 0 {
+                return false;
+            }
+            if page & WORTH_PAGE_WORTH_MASK != 0
+                && self.waits[idx].load(Acquire) & WORTH != 0
             {
                 return true;
             }
-            if self.worth_coming.fades.load(Acquire) == 0 {
+            if page & WORTH_PAGE_FADE_MASK == 0 {
                 return false;
             }
             return self.read_by_name(slot);
         }
-        self.waits.get(slot as usize).is_some_and(|w| w.load(Acquire) & WORTH != 0 || self.read_by_name(slot))
+        if self.options.worth_fast {
+            if self.worth_coming.worth() != 0
+                && self.waits[idx].load(Acquire) & WORTH != 0
+            {
+                return true;
+            }
+            if self.worth_coming.fades() == 0 {
+                return false;
+            }
+            return self.read_by_name(slot);
+        }
+        self.waits[idx].load(Acquire) & WORTH != 0 || self.read_by_name(slot)
     }
 
     /// The view in `slot` is about to be read by work the engine may do only once: it copies a tile of a map out of a texture it has just loaded, and
@@ -2995,12 +3412,20 @@ impl Views {
         c.bringing_most.fetch_max(took, Relaxed);
         slow::spent(On::Textures, began.elapsed());
         if !came {
-            // Adapted from `larp-nerr` commit `2e2e445` (GPL-3.0-or-later):
-            // Decrement `worth_coming.worth` AFTER clearing `WORTH`.
-            let w = waits.fetch_and(!WORTH, AcqRel);
-            if w & WORTH != 0 {
-                self.worth_coming.worth.fetch_sub(1, Release);
-            }
+            let w = if self.tracks_coming() {
+                // Serialize `WORTH` retirement under `making(slot)` so a concurrent `waits_for`/`awaited`
+                // cannot install a fresh `WORTH` bit that this cold timeout path would otherwise clobber.
+                let _making = self.places.making(slot);
+                let w = waits.fetch_and(!WORTH, AcqRel);
+                if w & WORTH != 0 {
+                    self.clear_worth_meta(slot);
+                }
+                w
+            } else {
+                // Stock path when all coming-tracking levers are OFF (`TEQUILA_FPS_ALL=0`).
+                waits.fetch_and(!WORTH, Release)
+            };
+            self.mark_pt_dirty(slot);
             if n < 12 {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
             }
@@ -3171,7 +3596,7 @@ impl Views {
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
-            c.records.load(Relaxed),
+            c.all(&c.records, |w| &w.records),
             c.highest.load(Relaxed),
             c.beyond.load(Relaxed),
             c.no_room.load(Relaxed),
@@ -3179,8 +3604,8 @@ impl Views {
             entries,
             same,
             c.given.load(Relaxed),
-            c.buffers.load(Relaxed),
-            c.constants.load(Relaxed),
+            c.all(&c.buffers, |w| &w.buffers),
+            c.all(&c.constants, |w| &w.constants),
             c.off.load(Relaxed),
             c.copied.load(Relaxed),
             c.copied_bytes.load(Relaxed) >> 10,
@@ -3244,12 +3669,17 @@ impl Shows for Views {
     fn awaited(&self, slot: u32, turn: u32, now: &dyn Fn() -> bool) {
         let _making = self.places.making(slot);
         if self.there(slot, turn) && now() {
-            // Adapted from `larp-nerr` commit `2e2e445` (GPL-3.0-or-later):
-            // Increment BEFORE setting `WORTH`; undo if `WORTH` was already set.
-            self.worth_coming.worth.fetch_add(1, Release);
-            if self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, AcqRel) & WORTH != 0 {
-                self.worth_coming.worth.fetch_sub(1, Release);
+            if self.tracks_coming() {
+                // Adapted from `larp-nerr` commit `2e2e445` (GPL-3.0-or-later):
+                // Publish counts + `coming_bits` BEFORE setting `WORTH`; undo only counts if `WORTH` was already set.
+                self.set_worth_meta(slot);
+                if self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, AcqRel) & WORTH != 0 {
+                    self.undo_worth_counts(slot);
+                }
+            } else {
+                self.waits[slot as usize].fetch_or(COMING | WORTH | WRITTEN, Release);
             }
+            self.mark_pt_dirty(slot);
         }
     }
 }
@@ -3671,6 +4101,384 @@ mod tests {
                 eprintln!("{THREADS} threads, {label}, {option}={mode}: median {median:.2} ns/call, {} writes/{calls}", writes[mode]);
             }
         }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The views with `LARP_PC_VIEWS_TEX_OPT` off and on, over the same memory and textures.
+    fn both_ways(gpu: &Gpu, space: &Arc<Space>, textures: &Arc<Textures>) -> [Arc<Views>; 2] {
+        [false, true].map(|tex| {
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).unwrap());
+            Views::with(&gpu.device, space.clone(), textures.clone(), tables, Files::new(&gpu.device).unwrap(), Options { tex, ..Options::new() }).unwrap()
+        })
+    }
+
+    /// Runs both ways in turns and prints what a call costs: the median, and the tenth of the samples others on the processor disturbed least.
+    fn in_turns(label: &str, rounds: usize, mut run: impl FnMut(usize) -> f64) {
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..rounds + 2 {
+            for mode in [round % 2, 1 - round % 2] {
+                let ns = run(mode);
+                if round >= 2 {
+                    samples[mode].push(ns);
+                }
+            }
+        }
+        samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+        let [was, is] = [0, 1].map(|m| (samples[m][samples[m].len() / 2], samples[m][samples[m].len() / 10]));
+        eprintln!("{label}: median {:.1} -> {:.1} ns, best tenth {:.1} -> {:.1} ns ({:+.1} %)", was.0, is.0, was.1, is.1, (is.0 / was.0 - 1.0) * 100.0);
+    }
+
+    /// The same on some threads that stay, as the engine's do: what a call costs one of them until the last is done.
+    fn in_turns_on(label: &str, threads: u32, rounds: usize, calls: usize, run: impl Fn(usize, u32) + Sync) {
+        use std::sync::Barrier;
+        let (begins, ends) = (Barrier::new(threads as usize + 1), Barrier::new(threads as usize + 1));
+        let what = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let (begins, ends, what, run) = (&begins, &ends, &what, &run);
+                s.spawn(move || loop {
+                    begins.wait();
+                    let mode = what.load(Acquire);
+                    if mode > 1 {
+                        return;
+                    }
+                    run(mode, t);
+                    ends.wait();
+                });
+            }
+            in_turns(&format!("{label}, {threads} threads"), rounds, |mode| {
+                what.store(mode, Release);
+                begins.wait();
+                let start = Instant::now();
+                ends.wait();
+                start.elapsed().as_nanos() as f64 / calls as f64
+            });
+            what.store(2, Release);
+            begins.wait();
+        });
+    }
+
+    /// The end of a frame in the city: 48,681 slots show textures (the files' line of a VIrage run), some 130 of them are written anew in a frame.
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn look_through_cost() {
+        const SHOWN: u32 = 48_681;
+        const ANEW: u32 = 130;
+        let gpu = Gpu::get().expect("D3D12 device");
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let all: Vec<_> = (0..1024).map(|n| textures.of(0x10_0000 + n * 16, &SMALL).unwrap()).collect();
+        let show = |v: &Views, n: u32| {
+            let (slot, tex) = (1 + n * 7, &all[n as usize * 37 % all.len()]);
+            v.turn(slot, Some(Keep::Ours(tex.clone())));
+            v.texture(slot, &tex.resource, None, false);
+        };
+        ways.iter().for_each(|v| (0..SHOWN).for_each(|n| show(v, n)));
+        // What the other threads' work leaves in the caches of this one.
+        let mut other = vec![1u64; 6 << 20];
+        for cold in [false, true] {
+            let mut frame = [0u64; 2];
+            in_turns(&format!("look_through, a frame, {}", if cold { "after other work" } else { "one behind the other" }), 24, |mode| {
+                let v = &ways[mode];
+                let mut spent = Duration::ZERO;
+                for _ in 0..ROUND {
+                    frame[mode] += 1;
+                    let now = frame[mode];
+                    (0..ANEW).for_each(|n| show(v, (now as u32 * 7919 + n * 373) % SHOWN));
+                    if cold {
+                        other.iter_mut().for_each(|w| *w = w.wrapping_mul(5));
+                        std::hint::black_box(&other);
+                    }
+                    let start = Instant::now();
+                    v.look_through(now);
+                    spent += start.elapsed();
+                    v.old.lock().unwrap().clear();
+                }
+                spent.as_nanos() as f64 / f64::from(ROUND)
+            });
+        }
+        assert!(ways.iter().all(|v| v.counts.stale.load(Relaxed) == 0));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// What a ready table has of its own, written anew in each frame at other addresses: buffers as a rule, one of constants in fourteen.
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn own_entry_cost() {
+        // (Not in step with the 64 locks, so that the threads do not meet at each of them.)
+        const PLACES: u32 = 1000;
+        const FRAMES: usize = 48;
+        let gpu = Gpu::get().expect("D3D12 device");
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let address = 9u64 << 30;
+        space.hold(address, 16 << 20).unwrap();
+        for (label, constants) in [("buffers", 0), ("constants", 1), ("as in the city", 14)] {
+            // Three turns of the frames' heaps.
+            let turns: Vec<Vec<Words>> = (0..3).map(|turn| (0..PLACES * 4).map(|place| {
+                let at = address + turn * (5 << 20) + u64::from(place) * 256;
+                if constants != 0 && place % constants == 0 {
+                    return records::constants(at, 256, place);
+                }
+                let mut w = placed_read(&ways[0], at, u64::from(place % 4), 32, 39, 0);
+                w[1] = w[1] & 0xfff | place << 12;
+                w
+            }).collect()).collect();
+            for threads in [1, 4] {
+                in_turns_on(&format!("an entry of a table's own, {label}"), threads, 32, FRAMES * PLACES as usize, |mode, t| {
+                    for frame in 0..FRAMES {
+                        let heap = turns[frame % 3].as_ptr() as u64;
+                        // SAFETY: records that stay as they are; nobody borrows from them.
+                        (t * PLACES..(t + 1) * PLACES).for_each(|place| unsafe { ways[mode].entry(place, heap + 32 * u64::from(place)) });
+                    }
+                });
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Seven of eight entries of the ready tables hold a copy of a record they borrow the view of already.
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn borrowed_entry_cost() {
+        const PLACES: u32 = 1024;
+        let gpu = Gpu::get().expect("D3D12 device");
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let address = 9u64 << 30;
+        space.hold(address, 65536).unwrap();
+        // The lenders come first, four places have copies of each.
+        let mut memory: Vec<Words> = (0..PLACES).map(|place| records::constants(address + u64::from(place % 256) * 256, 256, place)).collect();
+        for n in 0..4 * PLACES {
+            memory.push(memory[(n * 7 % PLACES) as usize]);
+        }
+        let heap = memory.as_ptr() as u64;
+        // SAFETY: records that stay as they are, here and below.
+        ways.iter().for_each(|v| (0..5 * PLACES).for_each(|place| unsafe { v.entry(place, heap + 32 * u64::from(place)) }));
+        assert!(ways.iter().all(|v| (PLACES..5 * PLACES).all(|place| v.of(place) == (place - PLACES) * 7 % PLACES)));
+        for threads in [1, 4] {
+            in_turns_on("an entry that borrows", threads, 32, 64 * PLACES as usize, |mode, t| {
+                for _ in 0..64 {
+                    ((t + 1) * PLACES..(t + 2) * PLACES).for_each(|place| unsafe { ways[mode].entry(place, heap + 32 * u64::from(place)) });
+                }
+            });
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// More threads than there are lines: none of them loses a count.
+    #[test]
+    fn every_threads_views_are_counted_once() {
+        let counts = Counts::default();
+        std::thread::scope(|s| {
+            for t in 0..3 * WRITERS as u32 {
+                let counts = &counts;
+                s.spawn(move || (0..1000).for_each(|n| counts.one(|w| if (n + t) % 4 == 0 { &w.own } else { &w.borrowed })));
+            }
+        });
+        let all = 3000 * WRITERS as u64;
+        assert_eq!(counts.entries(), (all, all / 4 * 3));
+        counts.records.fetch_add(5, Relaxed);
+        counts.one(|w| &w.records);
+        assert_eq!(counts.all(&counts.records, |w| &w.records), 6);
+    }
+
+    const SMALL: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 28, 1, 0, 0, 0, 0];
+
+    /// Whether a slot shows a texture it does not keep has the same answer whether the slot was looked at before or not, whatever is written in between,
+    /// in the right order or not.
+    #[test]
+    fn a_slot_found_right_is_looked_at_again_after_every_change() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let all = [1, 2, 3].map(|n| textures.of(n << 16, &SMALL).unwrap());
+        let mut seed = 1u64;
+        let mut any = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut found = [0; 2];
+        for step in 0..4000 {
+            let (slot, tex, what) = (1 + any(4) as u32, &all[any(3) as usize], any(8));
+            let answers = ways.each_ref().map(|v| {
+                match what {
+                    0 => _ = v.turn(slot, Some(Keep::Ours(tex.clone()))),
+                    1 => v.texture(slot, &tex.resource, None, false),
+                    2 | 3 => {
+                        v.turn(slot, Some(Keep::Ours(tex.clone())));
+                        v.texture(slot, &tex.resource, None, false);
+                    }
+                    4 => _ = v.turn(slot, None),
+                    5 => v.null(slot, 4),
+                    _ => {}
+                }
+                [1, 2, 3, 4].map(|s| v.is_stale(s))
+            });
+            assert_eq!(answers[0], answers[1], "step {step}: {what} in slot {slot}");
+            answers[1].iter().for_each(|&stale| found[usize::from(stale)] += 1);
+        }
+        assert!(found.iter().all(|&n| n > 1000), "{found:?}");
+        // Only the one way remembers, and only until the next change.
+        for (v, marks) in ways.iter().zip([0, SEEN_KEPT]) {
+            v.turn(9, Some(Keep::Ours(all[0].clone())));
+            v.texture(9, &all[0].resource, None, false);
+            let mark = || v.stands_in[9].load(Relaxed) & SEEN_KEPT;
+            assert_eq!((mark(), v.is_stale(9), mark(), v.is_stale(9)), (0, false, marks, false));
+            v.turn(9, None);
+            assert_eq!((mark(), v.is_stale(9), mark()), (0, true, 0));
+            // The frames' own look finds it, and nothing else.
+            for slot in 1..=4 {
+                v.turn(slot, None);
+                v.null(slot, 4);
+            }
+            (0..ROUND).for_each(|_| v.frame());
+            assert_eq!((v.is_stale(9), v.counts.stale.load(Relaxed)), (false, 1));
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Views are written and emptied by some threads while another looks through the slots: it finds none wrong, and remembers none as right that is not.
+    #[test]
+    fn slots_written_while_they_are_looked_through_are_never_taken_for_others() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let [_, v] = both_ways(&gpu, &space, &textures);
+        let all = [1, 2, 3].map(|n| textures.of(n << 16, &SMALL).unwrap());
+        let writing = AtomicUsize::new(3);
+        std::thread::scope(|s| {
+            for t in 0..3u32 {
+                let (v, all, writing) = (&v, &all, &writing);
+                s.spawn(move || {
+                    for n in 0..20_000u32 {
+                        let (slot, tex) = (1 + (n * 7 + t) % 200, &all[(n / 3 + t) as usize % 3]);
+                        let _making = v.places.making(slot);
+                        if n % 5 == 0 {
+                            v.turn(slot, None);
+                            v.null(slot, 4);
+                        } else {
+                            v.turn(slot, Some(Keep::Ours(tex.clone())));
+                            v.texture(slot, &tex.resource, None, false);
+                        }
+                    }
+                    writing.fetch_sub(1, Release);
+                });
+            }
+            while writing.load(Acquire) != 0 {
+                // (All of them lie in the part of this frame.)
+                v.look_through(0);
+            }
+        });
+        v.look_through(0);
+        assert_eq!(v.counts.stale.load(Relaxed), 0);
+        let mut seen = 0;
+        for slot in 1..=200 {
+            let stands = v.stands_in[slot as usize].load(Relaxed);
+            let shard = v.keeps[slot as usize % SHARDS].lock().unwrap();
+            let keeps = shard.get(&slot).map_or(0, |k| if let Keep::Ours(t) = k { t.resource.as_raw() as usize } else { 0 });
+            assert_eq!(stands, if keeps == 0 { 0 } else { keeps | SEEN_KEPT }, "slot {slot}");
+            seen += usize::from(stands != 0);
+        }
+        assert!(seen > 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Records of every kind, one written over the other in the same places: what programs and the recorder are told of them, what is remembered to be
+    /// done later, and what is counted, is the same with the short ways and without.
+    #[test]
+    fn a_tables_own_entries_say_the_same_with_and_without_the_short_ways() {
+        let Some(gpu) = Gpu::get() else { return };
+        pieces::open_with(&gpu.device).expect("a device that opens memory");
+        let piece = pieces::new(16 << 20, 0).expect("a piece") as u64;
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let (held, low, arena) = (9u64 << 30, 0x2ff3_0000u64, 40u64 << 30);
+        space.hold(held, 4 * 65536).unwrap();
+        space.hold(low, 65536).unwrap();
+        let cpu = space.arena(arena, 65536, 65536, 65536).unwrap() as u64;
+        // The title's own memory, shown to somebody who had an address alone: a buffer may take its place.
+        assert_eq!(space.show(piece + 512, 8, Wants::Always("a test")), Ok(true));
+        let object = crate::render::resources::tests::buffer(held, 65536);
+        let gone = crate::render::resources::tests::buffer(held + 65536, 65536);
+        let (name, old) = (Name::of(object), Name::of(gone));
+        assert_eq!(crate::render::objects::tests::call!(gone, 0x10), 0);
+        const PLACE: u32 = 700;
+        // Buffers have no number among the shapes, so the records of the one way are the other's.
+        let shapes = &ways[0].shapes;
+        let mut all = Vec::new();
+        for at in [held, held + 4, held + 65536 - 16, low + 256, arena + 512, cpu + 1024, piece + 256, 30 << 30, 0] {
+            for (format, stride, raw) in [(39, 0, 1), (0, 16, 0), (0, 12, 0), (42, 0, 0), (28, 0, 0), (6, 0, 0), (255, 0, 0)] {
+                for (first, count) in [(0u32, 16u32), (3, 40_000), (1, 0)] {
+                    for unordered in [false, true] {
+                        let mut d = [0; 16];
+                        (d[0], d[1], d[8]) = (format, decode::BUFFER, raw);
+                        if unordered {
+                            (d[2], d[4], d[5]) = (first, count, stride);
+                        } else {
+                            (d[2], d[4], d[6], d[7]) = (0x1688, first, count, stride);
+                        }
+                        (d[10], d[11]) = (at as u32, (at >> 32) as u32);
+                        all.push(records::placed(shapes, unordered, &[1; 14], &d, PLACE).unwrap());
+                    }
+                }
+            }
+            for (by, size) in [(0, 256), (16, 48), (256, 65536), (4, 256), (0, 0)] {
+                all.push(records::constants(at + by, size, PLACE));
+            }
+        }
+        for name in [name, old] {
+            all.push(records::of_object(false, name, None, PLACE).unwrap());
+            all.push(records::of_object(false, name, Some(&whole_buffer(128, false)), PLACE).unwrap());
+            all.push(records::of_object(true, name, Some(&whole_buffer(128, true)), PLACE).unwrap());
+        }
+        all.push(records::of_object(false, Name { object: 0, turn: 0 }, Some(&[0, 11, 0x1688, 0, 0x1000, 0, 0, 0, 0, 0]), PLACE).unwrap());
+        all.push([0; 8]);
+        let state = |v: &Views| {
+            let (at, c) = (PLACE as usize, &v.counts);
+            // (What was copied lies in memory of the one's own: there, in the same place.)
+            let copies = v.copies.lock().unwrap().as_ref().map_or((0, 0), |c| (c.memory.va, c.memory.short));
+            let (va, size) = v.bytes(PLACE);
+            let own = copies.0 != 0 && va.wrapping_sub(copies.0) < COPIES;
+            let (from, word) = if own { (copies.0, (copies.1 / 16) as u32) } else { (0, 0) };
+            let told = v.told[at].load(Relaxed) - (u64::from(word) | u64::from(word) << 32);
+            let shown = v.bytes_in(PLACE);
+            let mut nulls: Vec<_> = v.nulls.lock().unwrap().iter().map(|(k, n)| (k.clone(), *n)).collect();
+            nulls.sort();
+            (
+                (v.of(PLACE), own, (va - from, size), (shown.0 - from, shown.1, shown.2), v.shift(PLACE), v.word(PLACE, true) - word, v.texture_in(PLACE), told),
+                (v.stride_of.as_ref().map(|s| s[at].load(Relaxed)), v.turns[at].load(Relaxed), v.waits[at].load(Relaxed), v.stands_in[at].load(Relaxed)),
+                (v.bare.lock().unwrap().len(), v.loose.lock().unwrap().len(), v.scenes.of(PLACE), v.guards.as_ref().map(|g| g.has(PLACE))),
+                [c.all(&c.records, |w| &w.records), c.all(&c.buffers, |w| &w.buffers), c.all(&c.constants, |w| &w.constants)],
+                [&c.off, &c.long, &c.copied, &c.between, &c.empty].map(|n| n.load(Relaxed)),
+                nulls,
+            )
+        };
+        let mut short = 0;
+        let count = all.len();
+        for (n, w) in (0..3).flat_map(|n| (0..count).map(move |i| i * (2 * n + 1) % count)).map(|i| &all[i]).enumerate() {
+            let mut turn = ways.each_ref();
+            if n % 2 == 1 {
+                turn.reverse();
+            }
+            // SAFETY: the record stays as it is.
+            turn.iter().for_each(|v| unsafe { v.entry(PLACE, w.as_ptr() as u64) });
+            assert_eq!(state(&ways[0]), state(&ways[1]), "{n}: {w:x?}");
+            short += usize::from(ways[1].va(PLACE) != 0);
+        }
+        assert!(short > 400, "{short} show something");
+        // And both do the same with what was left for later.
+        std::thread::sleep(2 * ANNOUNCED);
+        ways.iter().for_each(|v| v.settle());
+        assert_eq!(state(&ways[0]), state(&ways[1]));
+        ways.iter().for_each(|v| v.moved(piece, 4096));
+        assert_eq!(state(&ways[0]), state(&ways[1]));
+        assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
@@ -4540,7 +5348,7 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let (textures, v) = thrifty(&gpu);
         let object = 0x7000;
-        let shows = |slots: [u32; 4]| slots.map(|s| v.stands_in[s as usize].load(Acquire));
+        let shows = |slots: [u32; 4]| slots.map(|s| v.stands_in[s as usize].load(Acquire) & !SEEN_KEPT);
         let raw = |r: &ID3D12Resource| r.as_raw() as usize;
         let sound = || assert!((50..55).all(|s| !v.is_stale(s)));
         // Before the texture is there, and after.
@@ -5335,7 +6143,7 @@ mod tests {
                 assert_eq!(v.ready_view(5000, false), (v.card(100).ptr, 0));
                 assert_eq!((words(5000), words(100)), ([100, 100 | 1 << 28], [100, 100 | 1 << 28]));
             }
-            assert_eq!(v.counts.buffers.load(Relaxed), 1, "one view for all of them");
+            assert_eq!(v.counts.all(&v.counts.buffers, |w| &w.buffers), 1, "one view for all of them");
             // The original is another view now: the copy goes on showing what it showed, in its own slot, and nobody has to say so.
             buffer(100, 6);
             v.record(100, at(100));
@@ -5607,7 +6415,7 @@ mod tests {
             }
             for &slot in &stale_mismatch {
                 v.own(slot, 0x9101, &shape_color, None, false);
-                v.stands_in[slot as usize].store(0xdead_beef, Release);
+                v.stands_in[slot as usize].store(0xdead_bee0, Release);
                 assert!(v.is_stale(slot));
             }
 
@@ -5889,7 +6697,7 @@ mod tests {
     }
 
     #[test]
-    fn worth_coming_and_told_word_match_baseline_and_respect_toggles() {
+    fn worth_coming_matches_baseline_and_respects_toggles() {
         // Verify Tier 0 toggle semantics (default ON; TEQUILA_FPS_ALL=0 forces OFF).
         for var in ["TEQUILA_VIEWS_FAST_VACANT", "TEQUILA_VIEWS_WORTH_FAST"] {
             assert!(larp_core::fps::eval(None, None, None, larp_core::fps::Tier::Tier0, true), "{var} default ON");
@@ -5902,58 +6710,43 @@ mod tests {
             let space = Arc::new(Space::new(&gpu.device).expect("space"));
             let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
             let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
-            let options = Options { worth_fast, ..Options::new() };
+            let options = Options { worth_fast, worth_pages: false, coming_exact: false, ..Options::new() };
             let v = Views::with(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("books"), options).expect("views");
+            let expected = |active: bool| u32::from(worth_fast && active);
 
             // WorthComing tracking across waits_for, awaited, and turn transitions.
-            assert_eq!(v.worth_coming.worth.load(Acquire), 0);
-            assert_eq!(v.worth_coming.fades.load(Acquire), 0);
+            // When `worth_fast == false` (ALL=0), `worth_coming` stays 0 with zero atomic RMWs.
+            assert_eq!(v.worth_coming.worth(), 0);
+            assert_eq!(v.worth_coming.fades(), 0);
             assert!(!v.is_coming(12));
             assert!(!v.is_coming(TITLE));
             v.waits_for(12, true);
-            assert_eq!(v.worth_coming.worth.load(Acquire), 1);
+            assert_eq!(v.worth_coming.worth(), expected(true));
             assert!(v.is_coming(12));
             v.waits_for(12, true);
-            assert_eq!(v.worth_coming.worth.load(Acquire), 1);
+            assert_eq!(v.worth_coming.worth(), expected(true));
             assert!(v.is_coming(12));
             v.waits_for(12, false);
-            assert_eq!(v.worth_coming.worth.load(Acquire), 0);
+            assert_eq!(v.worth_coming.worth(), 0);
             assert!(!v.is_coming(12));
             let turn = v.turns[12].load(Relaxed);
             v.awaited(12, turn, &|| true);
-            assert_eq!(v.worth_coming.worth.load(Acquire), 1);
+            assert_eq!(v.worth_coming.worth(), expected(true));
             assert!(v.is_coming(12));
             // Repeated awaited on the same slot must not double-count.
             v.awaited(12, turn, &|| true);
-            assert_eq!(v.worth_coming.worth.load(Acquire), 1);
+            assert_eq!(v.worth_coming.worth(), expected(true));
             v.turn(12, None);
-            assert_eq!(v.worth_coming.worth.load(Acquire), 0);
+            assert_eq!(v.worth_coming.worth(), 0);
             assert!(!v.is_coming(12));
-
-            // told_word matches word(of(place), packed) when enabled, and returns None when disabled.
-            if worth_fast {
-                assert_eq!(v.told_word(42, false), Some(42));
-                assert_eq!(v.told_word(42, true), Some(42));
-                assert_eq!(v.told_word(TITLE, false), None);
-                v.says(42, 0x1000, 0, 8, 16);
-                assert_eq!(v.told_word(42, false), Some(v.word(v.of(42), false)));
-                assert_eq!(v.told_word(42, true), Some(v.word(v.of(42), true)));
-                v.says(42, 0x2000, short_word(0x1000), 0, 16);
-                assert_eq!(v.told_word(42, false), Some(v.word(v.of(42), false)));
-                assert_eq!(v.told_word(42, true), Some(v.word(v.of(42), true)));
-                v.null(42, decode::BUFFER);
-                assert_eq!(v.told_word(42, false), Some(v.word(v.of(42), false)));
-                assert_eq!(v.told_word(42, true), Some(v.word(v.of(42), true)));
-            } else {
-                assert_eq!(v.told_word(42, false), None);
-                assert_eq!(v.told_word(42, true), None);
-            }
+            assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
         }
         assert!(gpu.complaints().is_empty());
     }
 
     #[test]
-    fn worth_coming_told_word_and_vacant_two_thread_barrier_concurrency() {
+    fn worth_coming_and_vacant_two_thread_barrier_concurrency() {
         // Phase 0 (pure CPU): 2-thread Barrier concurrency test for Mutex<VacantQueue>.
         {
             let queue = Mutex::new(VacantQueue::default());
@@ -6005,7 +6798,7 @@ mod tests {
         let space = Arc::new(Space::new(&gpu.device).expect("space"));
         let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
         let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
-        let options = Options { fast_vacant: true, worth_fast: true, ..Options::new() };
+        let options = Options { fast_vacant: true, worth_fast: true, worth_pages: false, coming_exact: false, ..Options::new() };
         let v = Views::with(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("books"), options).expect("views");
 
         // Phase 1: 2-thread Barrier handshake + concurrent stress for WorthComing / is_coming.
@@ -6018,10 +6811,10 @@ mod tests {
                     // Deterministic happens-before: must never observe false negative when WORTH is set.
                     b_ref.wait();
                     assert!(v_ref.is_coming(77), "is_coming returned false while WORTH was set");
-                    assert!(v_ref.worth_coming.worth.load(Acquire) >= 1);
+                    assert!(v_ref.worth_coming.worth() >= 1);
                     b_ref.wait();
                     b_ref.wait();
-                    assert_eq!(v_ref.worth_coming.worth.load(Acquire), 0);
+                    assert_eq!(v_ref.worth_coming.worth(), 0);
                     assert!(!v_ref.is_coming(77));
 
                     // Concurrent stress on disjoint slot range [200..232) while probing [100..132).
@@ -6064,62 +6857,13 @@ mod tests {
                 }
                 reader.join().expect("reader/stress thread");
             });
-            assert_eq!(v.worth_coming.worth.load(Acquire), 0);
+            assert_eq!(v.worth_coming.worth(), 0);
             for s in (100..132).chain(200..232) {
                 assert!(!v.is_coming(s));
             }
         }
 
-        // Phase 2: 2-thread Barrier concurrency test for told_word Release/Acquire single-load.
-        {
-            let slot = 88u32;
-            let short_b = short_word(0x1000);
-            let (plain_a, packed_a) = (slot, slot | (1 << 28));
-            let (plain_b, packed_b) = (short_b, short_b);
-            v.says(slot, 0x1000, 0, 4, 16);
-            assert_eq!((v.told_word(slot, false), v.told_word(slot, true)), (Some(plain_a), Some(packed_a)));
-
-            let barrier = std::sync::Barrier::new(2);
-            let done = AtomicBool::new(false);
-            let reads = std::thread::scope(|scope| {
-                let v_ref = &v;
-                let b_ref = &barrier;
-                let d_ref = &done;
-                let reader = scope.spawn(move || {
-                    b_ref.wait();
-                    let mut count = 0u64;
-                    while !d_ref.load(Acquire) || count == 0 {
-                        let both = v_ref.told[slot as usize].load(Acquire);
-                        let (lo, hi) = (both as u32, (both >> 32) as u32);
-                        assert!(
-                            (lo == plain_a && hi == packed_a) || (lo == plain_b && hi == packed_b),
-                            "torn told pair ({lo:#x}, {hi:#x})"
-                        );
-                        let p = v_ref.told_word(slot, false).expect("told plain");
-                        let k = v_ref.told_word(slot, true).expect("told packed");
-                        assert!(p == plain_a || p == plain_b, "unexpected told plain {p:#x}");
-                        assert!(k == packed_a || k == packed_b, "unexpected told packed {k:#x}");
-                        count += 1;
-                    }
-                    count
-                });
-                barrier.wait();
-                for i in 0..1_000u32 {
-                    if i & 1 == 0 {
-                        v.says(slot, 0x2000, short_b, 0, 16);
-                    } else {
-                        v.says(slot, 0x1000, 0, 4, 16);
-                    }
-                }
-                done.store(true, Release);
-                reader.join().expect("told_word reader")
-            });
-            assert!(reads > 0, "reader should observe concurrent told_word updates");
-            assert_eq!(v.told_word(slot, false), Some(v.word(v.of(slot), false)));
-            assert_eq!(v.told_word(slot, true), Some(v.word(v.of(slot), true)));
-        }
-
-        // Phase 3: 2-thread Barrier concurrency test for `Views::vacant` generation check + `Views::frame`.
+        // Phase 2: 2-thread Barrier concurrency test for `Views::vacant` generation check + `Views::frame`.
         {
             let barrier = std::sync::Barrier::new(2);
             let done = AtomicBool::new(false);
@@ -6151,17 +6895,1112 @@ mod tests {
 
         assert!(gpu.complaints().is_empty());
     }
+
+    #[test]
+    fn worth_pages_is_coming_differential_all_transitions() {
+        // 1. Pure CPU checks: Tier 0 toggles (default ON, var=0 OFF, TEQUILA_FPS_ALL=0 overrides var=1)
+        //    and data structure sizes (2.37 KiB worth_pages + 80B pt_dirty).
+        for var in ["TEQUILA_VIEWS_WORTH_PAGES", "TEQUILA_PT_SLOTS_DIRTY"] {
+            assert!(larp_core::fps::eval(None, None, None, larp_core::fps::Tier::Tier0, true), "{var} default ON");
+            assert!(!larp_core::fps::eval(None, None, Some("0"), larp_core::fps::Tier::Tier0, true), "{var}=0");
+            assert!(
+                !larp_core::fps::eval(Some("0"), None, Some("1"), larp_core::fps::Tier::Tier0, true),
+                "TEQUILA_FPS_ALL=0 overrides {var}=1"
+            );
+        }
+        assert_eq!(PT_SLOT_PAGES * size_of::<AtomicU32>(), 2372);
+        assert_eq!(size_of::<[AtomicU64; PT_DIRTY_WORDS]>(), 80);
+
+        let Some(gpu) = Gpu::get() else { return };
+        use crate::render::files::Landing;
+        use crate::render::files_tiles::{self as tiles, tests::described};
+        use crate::render::handles::{self, Content, Kind, Range};
+
+        struct HereGuard(Vec<u64>);
+        impl Drop for HereGuard {
+            fn drop(&mut self) {
+                for h in self.0.drain(..) {
+                    handles::release(h);
+                }
+                handles::HERE.set(None);
+            }
+        }
+
+        let probe_slots = [0u32, 1, 50, 51, 1023, 1024, 1025, 2048, TITLE - 1, TITLE];
+        let run_trace = |worth_pages: bool, worth_fast: bool| -> Vec<(bool, [bool; 10])> {
+            let space = Arc::new(Space::new(&gpu.device).expect("space"));
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let files = Files::new(&gpu.device).expect("books");
+            let options = Options { worth_pages, worth_fast, coming_exact: false, ..Options::new() };
+            let v = Views::with(&gpu.device, space, textures, tables, files.clone(), options).expect("views");
+            assert_eq!(v.scenes_on, scenes::on());
+            assert_eq!(v.worth_pages.len(), PT_SLOT_PAGES);
+
+            let mut trace = Vec::new();
+            let mut snap = |v: &Views, label_bit: bool| {
+                let results = probe_slots.map(|s| v.is_coming(s));
+                trace.push((label_bit, results));
+            };
+            let page_counts = |v: &Views, slot: u32| -> (u16, u16) {
+                let w = v.worth_pages[(slot as usize) >> SLOT_PAGE_SHIFT].load(Acquire);
+                ((w & WORTH_PAGE_WORTH_MASK) as u16, (w >> 16) as u16)
+            };
+
+            // Initial state: all zeros.
+            snap(&v, false);
+            if worth_pages {
+                assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            }
+
+            // Wait transitions across page 0 (slots 50, 1023), page 1 (slot 1024), and last page (TITLE - 1).
+            v.waits_for(50, true);
+            snap(&v, true);
+            if worth_pages {
+                assert_eq!(page_counts(&v, 50), (1, 0));
+                assert_eq!(page_counts(&v, 1024), (0, 0));
+            }
+            // Idempotent re-set on same slot must not double-count.
+            v.waits_for(50, true);
+            snap(&v, true);
+            if worth_pages {
+                assert_eq!(page_counts(&v, 50), (1, 0));
+            }
+            // Second slot in same page + slot on next page + last slot.
+            v.waits_for(1023, true);
+            v.waits_for(1024, true);
+            v.waits_for(TITLE - 1, true);
+            snap(&v, true);
+            if worth_pages {
+                assert_eq!(page_counts(&v, 50), (2, 0));
+                assert_eq!(page_counts(&v, 1024), (1, 0));
+                assert_eq!(page_counts(&v, TITLE - 1), (1, 0));
+            }
+            // Clear one slot in page 0 -> other slot in page 0 remains coming.
+            v.waits_for(50, false);
+            snap(&v, true);
+            if worth_pages {
+                assert_eq!(page_counts(&v, 50), (1, 0));
+            }
+            // Clear remaining slots via turn() reset and waits_for(false).
+            v.turn(1023, None);
+            v.waits_for(1024, false);
+            v.turn(TITLE - 1, None);
+            snap(&v, false);
+            if worth_pages {
+                assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            }
+
+            // `awaited` transition (fresh, idempotent repeat, and `turn` reset).
+            let t51 = v.turns[51].load(Relaxed);
+            v.awaited(51, t51, &|| true);
+            v.awaited(51, t51, &|| true);
+            snap(&v, true);
+            if worth_pages {
+                assert_eq!(page_counts(&v, 51), (1, 0));
+            }
+            v.turn(51, None);
+            snap(&v, false);
+            if worth_pages {
+                assert_eq!(page_counts(&v, 51), (0, 0));
+            }
+
+            // Fade transitions (READY -> FADING -> finish_fade -> cancel_fade / show(None)).
+            let key = described(3, 256, 256, 1, 9, 80);
+            let layout = tiles::layout(&key).expect("layout");
+            let bytes = vec![0u8; layout.size as usize];
+            let start = Instant::now();
+            if let Some(f) = &v.fades {
+                *f.clock.lock().unwrap() = Some(start);
+            }
+            handles::HERE.set(Some(files.clone()));
+            let mut guard = HereGuard(Vec::new());
+            let mut issue = |index: u32, first: u32| -> u64 {
+                let of = Range {
+                    kind: Kind::Whole,
+                    desc: key,
+                    first,
+                    cpu_read: false,
+                    shifted: false,
+                    content: Some(Content { path: 77, index }),
+                };
+                let h = handles::hand_out(&of);
+                guard.0.push(h);
+                if files.wants_reads(h) {
+                    let size = layout.bytes_from(first) as usize;
+                    let at = files.read_into(h, 0, size as u64) as usize;
+                    // SAFETY: landing memory allocated by `files.read_into` for `size` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, size) };
+                    let Landing::Texture(memory, 0) = files.landing(at, size) else { panic!("no place") };
+                    files.bytes_landed(&memory, 0, size, true);
+                }
+                files.issued(h);
+                h
+            };
+            let show_file = |slot: u32, handle: u64, first: u32| {
+                let mut desc = [0u32; 16];
+                (desc[0], desc[1], desc[2], desc[4], desc[5]) = (80, 4, 0x1688, first, u32::MAX);
+                (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+                v.describe(slot, &Says::Placed { unordered: false, resource: key, desc });
+            };
+
+            // Slot 50 (page 0): coarse -> settle (READY, fade count = 1). Do NOT call `is_coming(50)`
+            // yet so the next mip upgrade enters `FADING` instead of switching immediately as named.
+            let coarse = issue(1, 3);
+            show_file(50, coarse, 3);
+            snap(&v, true);
+            files.settle();
+            if worth_pages && v.fades.is_some() {
+                assert_eq!(page_counts(&v, 50), (0, 1));
+                assert_eq!(page_counts(&v, 1024), (0, 0));
+            }
+            // Slot 50 (page 0): fine -> settle (FADING -> is_coming(50) must be true when fades enabled!).
+            // Probe slot 51 (same page) and 1024 (different page) remain false.
+            let fine = issue(1, 0);
+            show_file(50, fine, 0);
+            files.settle();
+            let was_fading = v.is_coming(50);
+            assert_eq!(was_fading, v.fades.is_some());
+            snap(&v, was_fading);
+            // Finish fade via `bring(50)` (named read): `is_coming(50)` becomes false while fade tracking stays 1.
+            v.bring(50);
+            snap(&v, false);
+            if worth_pages && v.fades.is_some() {
+                assert_eq!(page_counts(&v, 50), (0, 1));
+            }
+            // Reset slot 50 via `turn(50, None)` (calls `cancel_fade`): fade count returns to 0.
+            v.turn(50, None);
+            snap(&v, false);
+            if worth_pages {
+                assert_eq!(page_counts(&v, 50), (0, 0));
+            }
+            // Slot 51 (page 0): named-read stamping check — calling `is_coming(51)` on a READY
+            // fade-tracked slot MUST invoke `read_by_name(51)` and stamp it so the next mip change
+            // switches immediately without fading.
+            let named_coarse = issue(3, 3);
+            show_file(51, named_coarse, 3);
+            files.settle();
+            assert!(!v.is_coming(51));
+            let named_fine = issue(3, 0);
+            show_file(51, named_fine, 0);
+            files.settle();
+            assert!(!v.is_coming(51), "named-read stamping must prevent subsequent fade");
+            snap(&v, false);
+            v.turn(51, None);
+            if worth_pages {
+                assert_eq!(page_counts(&v, 51), (0, 0));
+            }
+            // Slot 1024 (page 1): coarse -> settle -> `show(1024, None, false)` reset: fade count returns to 0.
+            let coarse2 = issue(2, 3);
+            show_file(1024, coarse2, 3);
+            files.settle();
+            if worth_pages && v.fades.is_some() {
+                assert_eq!(page_counts(&v, 1024), (0, 1));
+            }
+            v.show(1024, None, false);
+            snap(&v, false);
+            if worth_pages {
+                assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            }
+            drop(guard);
+            trace
+        };
+
+        let stock_off = run_trace(false, false);
+        let fast_only = run_trace(false, true);
+        let pages_on = run_trace(true, true);
+        let pages_alone = run_trace(true, false);
+        assert_eq!(pages_on, stock_off, "TEQUILA_VIEWS_WORTH_PAGES=1 must match stock OFF");
+        assert_eq!(pages_alone, stock_off, "worth_pages alone must match stock OFF");
+        assert_eq!(fast_only, stock_off, "TEQUILA_VIEWS_WORTH_PAGES=0 must preserve worth_fast behavior");
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn pt_slots_dirty_snapshot_differential_byte_for_byte() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let make_views = |pt_slots_dirty: bool| {
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let options = Options { pt_slots_dirty, ..Options::new() };
+            let v = Views::with(&gpu.device, space.clone(), textures.clone(), tables, Files::new(&gpu.device).expect("books"), options).expect("views");
+            (textures, v)
+        };
+        let (tex_on, v_on) = make_views(true);
+        let (tex_off, v_off) = make_views(false);
+        v_on.pt_dirty_test_active.store(true, Relaxed);
+        v_off.pt_dirty_test_active.store(true, Relaxed);
+
+        let address = 9u64 << 30;
+        space.hold(address, 65536).expect("hold");
+
+        struct ResourceGuard {
+            obj: usize,
+            tex_on: Arc<Textures>,
+            tex_off: Arc<Textures>,
+        }
+        impl Drop for ResourceGuard {
+            fn drop(&mut self) {
+                self.tex_on.let_go(self.obj, 0x5000_0000);
+                self.tex_off.let_go(self.obj, 0x5000_0000);
+                let _ = crate::render::objects::tests::call!(self.obj, 0x10);
+            }
+        }
+
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        let tex_obj = crate::render::resources::tests::plain(shape, 0x5000_0000);
+        let _tex_guard = ResourceGuard { obj: tex_obj, tex_on: tex_on.clone(), tex_off: tex_off.clone() };
+        let _t_on = tex_on.of(tex_obj, &shape).expect("tex on");
+        let _t_off = tex_off.of(tex_obj, &shape).expect("tex off");
+
+        let mut heap_on = vec![[0u32; 8]; TITLE as usize];
+        let mut heap_off = vec![[0u32; 8]; TITLE as usize];
+        let base_on = heap_on.as_ptr() as usize;
+        let base_off = heap_off.as_ptr() as usize;
+
+        let mut pt_on = PtSlots::default();
+        let mut pt_off = PtSlots::default();
+
+        let write_raw = |v: &Views, heap: &mut [[u32; 8]], slot: u32, first: u32, count: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[2], d[4], d[6], d[8]) = (39, decode::BUFFER, 0x1688, first, count, 1);
+            (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+            heap[slot as usize] = records::placed(&v.shapes, false, &[1; 14], &d, slot).unwrap();
+            // SAFETY: `heap[slot]` is a valid 32-byte record owned by this test.
+            unsafe { v.record(slot, (&raw const heap[slot as usize]) as u64) };
+        };
+        let write_uint = |v: &Views, heap: &mut [[u32; 8]], slot: u32, count: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[2], d[4], d[6], d[8]) = (42, decode::BUFFER, 0x1688, 0, count, 0);
+            (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+            heap[slot as usize] = records::placed(&v.shapes, false, &[1; 14], &d, slot).unwrap();
+            // SAFETY: `heap[slot]` is a valid 32-byte record owned by this test.
+            unsafe { v.record(slot, (&raw const heap[slot as usize]) as u64) };
+        };
+        let write_uav = |v: &Views, heap: &mut [[u32; 8]], slot: u32| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&whole_buffer(64, true));
+            (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+            heap[slot as usize] = records::placed(&v.shapes, true, &[1; 14], &d, slot).unwrap();
+            // SAFETY: `heap[slot]` is a valid 32-byte record owned by this test.
+            unsafe { v.record(slot, (&raw const heap[slot as usize]) as u64) };
+        };
+        let write_const = |v: &Views, heap: &mut [[u32; 8]], slot: u32| {
+            heap[slot as usize] = records::constants(address, 256, slot);
+            // SAFETY: `heap[slot]` is a valid 32-byte record owned by this test.
+            unsafe { v.record(slot, (&raw const heap[slot as usize]) as u64) };
+        };
+        let write_tex = |v: &Views, heap: &mut [[u32; 8]], slot: u32| {
+            let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+            heap[slot as usize] = records::of_object(false, Name::of(tex_obj), Some(&desc), slot).unwrap();
+            v.own(slot, tex_obj, &shape, Some(&desc), false);
+        };
+        let assert_eq_snap = |pt_on: &mut PtSlots, pt_off: &mut PtSlots, b_on: usize, b_off: usize, step: &str| -> Vec<u64> {
+            let s_on = pt_on.snapshot_at(&v_on, b_on, true, false).expect("on snap");
+            let s_off = pt_off.snapshot_at(&v_off, b_off, false, false).expect("off snap");
+            assert_eq!(s_on.entries.len(), TITLE as usize);
+            assert_eq!(s_on.entries, s_off.entries, "PtSlots::snapshot mismatch at {step}");
+            // OFF path must never dirty `v_off.pt_dirty`.
+            assert!(v_off.pt_dirty.iter().all(|w| w.load(Acquire) == 0), "OFF mode wrote pt_dirty at {step}");
+            s_on.page_gens.to_vec()
+        };
+
+        // Step 0: first frame full snapshot.
+        write_raw(&v_on, &mut heap_on, 1, 0, 32);
+        write_raw(&v_off, &mut heap_off, 1, 0, 32);
+        write_raw(&v_on, &mut heap_on, 1023, 2, 16);
+        write_raw(&v_off, &mut heap_off, 1023, 2, 16);
+        write_uint(&v_on, &mut heap_on, 1024, 64);
+        write_uint(&v_off, &mut heap_off, 1024, 64);
+        write_raw(&v_on, &mut heap_on, 2048, 0, 32);
+        write_raw(&v_off, &mut heap_off, 2048, 0, 32);
+        write_tex(&v_on, &mut heap_on, 5 * 1024 + 7);
+        write_tex(&v_off, &mut heap_off, 5 * 1024 + 7);
+        write_raw(&v_on, &mut heap_on, TITLE - 1, 1, 20);
+        write_raw(&v_off, &mut heap_off, TITLE - 1, 1, 20);
+        let g0 = assert_eq_snap(&mut pt_on, &mut pt_off, base_on, base_off, "step0_initial");
+        let epoch0 = pt_on.epoch;
+        assert_ne!(epoch0, 0);
+        assert_eq!(pt_on.entries[1].kind(), crate::render::pt::scene::PT_SLOT_KIND_RAW_BUFFER);
+        assert_eq!(pt_on.entries[1024].kind(), crate::render::pt::scene::PT_SLOT_KIND_TYPED_UINT);
+        assert_eq!(pt_on.entries[2048].kind(), crate::render::pt::scene::PT_SLOT_KIND_RAW_BUFFER);
+        assert_eq!(pt_on.entries[5 * 1024 + 7].kind(), crate::render::pt::scene::PT_SLOT_KIND_TEX2D);
+        assert_eq!(pt_on.entries[TITLE as usize - 1].kind(), crate::render::pt::scene::PT_SLOT_KIND_RAW_BUFFER);
+
+        // Step 1: unchanged frame skips all 593 pages; page_gens unchanged.
+        let g1 = assert_eq_snap(&mut pt_on, &mut pt_off, base_on, base_off, "step1_unchanged");
+        assert_eq!(g1, g0);
+
+        // Step 2: mutate single page (page 290) -> ONLY page 290 generation bumps.
+        let mid = 290 * 1024 + 13;
+        write_raw(&v_on, &mut heap_on, mid, 3, 40);
+        write_raw(&v_off, &mut heap_off, mid, 3, 40);
+        let g2 = assert_eq_snap(&mut pt_on, &mut pt_off, base_on, base_off, "step2_single_page");
+        for p in 0..PT_SLOT_PAGES {
+            if p == 290 {
+                assert_ne!(g2[p], g1[p], "page 290 must bump generation");
+            } else {
+                assert_eq!(g2[p], g1[p], "unchanged page {p} must not bump");
+            }
+        }
+
+        // Step 3: UAV / constant / null / waits_for / borrow / eviction transitions across multiple pages.
+        write_uav(&v_on, &mut heap_on, 1);
+        write_uav(&v_off, &mut heap_off, 1);
+        write_const(&v_on, &mut heap_on, 1024);
+        write_const(&v_off, &mut heap_off, 1024);
+        v_on.turn(5 * 1024 + 7, None);
+        v_on.null(5 * 1024 + 7, 4);
+        v_off.turn(5 * 1024 + 7, None);
+        v_off.null(5 * 1024 + 7, 4);
+        v_on.waits_for(TITLE - 1, true);
+        v_off.waits_for(TITLE - 1, true);
+        // Borrow slot 2048 from slot `mid` (borrowed slots must become invalid in PtSlots).
+        heap_on[2048] = heap_on[mid as usize];
+        heap_off[2048] = heap_off[mid as usize];
+        // SAFETY: `heap[2048]` is a valid 32-byte record owned by this test.
+        unsafe {
+            v_on.entry(2048, (&raw const heap_on[2048]) as u64);
+            v_off.entry(2048, (&raw const heap_off[2048]) as u64);
+        }
+        assert_eq!(v_on.of(2048), mid);
+        assert_eq!(v_off.of(2048), mid);
+        let g3 = assert_eq_snap(&mut pt_on, &mut pt_off, base_on, base_off, "step3_mixed_mutations");
+        assert_eq!(pt_on.entries[2048], Default::default());
+        assert_ne!(g3[0], g2[0]);
+        assert_ne!(g3[1], g2[1]);
+        assert_ne!(g3[2], g2[2]);
+        assert_ne!(g3[5], g2[5]);
+        assert_eq!(g3[290], g2[290]);
+
+        // Step 4: simulate a raced slot via `retry_dirty` + `turns[mid] = u64::MAX` -> next snapshot recovers cleanly.
+        pt_on.turns[mid as usize] = u64::MAX;
+        pt_on.entries[mid as usize] = Default::default();
+        pt_on.retry_dirty[290 >> 6] |= 1u64 << (290 & 63);
+        let g4 = assert_eq_snap(&mut pt_on, &mut pt_off, base_on, base_off, "step4_race_retry");
+        assert_ne!(g4[290], g3[290]);
+
+        // Step 5: reset / heap change fallback triggers full rescan and advances epoch.
+        let heap_on_2 = heap_on.clone();
+        let heap_off_2 = heap_off.clone();
+        let _g5 = assert_eq_snap(&mut pt_on, &mut pt_off, heap_on_2.as_ptr() as usize, heap_off_2.as_ptr() as usize, "step5_heap_reset");
+        assert_ne!(pt_on.epoch, epoch0, "heap reset must allocate a fresh epoch");
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn worth_pages_and_pt_dirty_two_thread_barrier_concurrency() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let options = Options { worth_pages: true, worth_fast: true, pt_slots_dirty: true, ..Options::new() };
+        let v = Views::with(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("books"), options).expect("views");
+
+        // Phase 1: 2-thread Barrier handshake + concurrent stress for `worth_pages` & `is_coming`.
+        {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let v_ref = &v;
+                let b_ref = &barrier;
+                let reader = scope.spawn(move || {
+                    // Deterministic happens-before across page boundaries (page 0 and page 2).
+                    // Defer assertions until after the final barrier so a failure never deadlocks the peer.
+                    b_ref.wait();
+                    let active_p0 = v_ref.is_coming(1023);
+                    let active_p2 = v_ref.is_coming(2048);
+                    let clean_p1 = v_ref.is_coming(1024);
+                    b_ref.wait();
+                    b_ref.wait();
+                    let cleared_p0 = v_ref.is_coming(1023);
+                    let cleared_p2 = v_ref.is_coming(2048);
+                    let wp0 = v_ref.worth_pages[0].load(Acquire);
+                    let wp2 = v_ref.worth_pages[2].load(Acquire);
+
+                    // Concurrent multi-page stress on disjoint pages (pages 1 & 3 vs writer's pages 0 & 2).
+                    b_ref.wait();
+                    assert!(active_p0, "must not miss active WORTH on page 0");
+                    assert!(active_p2, "must not miss active WORTH on page 2");
+                    assert!(!clean_p1, "clean page 1 must fast-skip to false");
+                    assert!(!cleared_p0);
+                    assert!(!cleared_p2);
+                    assert_eq!(wp0, 0);
+                    assert_eq!(wp2, 0);
+                    for round in 0..300u32 {
+                        let s = if round & 1 == 0 { 1024 + (round % 32) } else { 3072 + (round % 32) };
+                        v_ref.waits_for(s, true);
+                        assert!(v_ref.is_coming(s), "writer-owned slot {s} must report coming");
+                        let _ = v_ref.is_coming(round % 32);
+                        let _ = v_ref.is_coming(2048 + (round % 32));
+                        if round % 2 == 0 {
+                            v_ref.waits_for(s, false);
+                        } else {
+                            v_ref.turn(s, None);
+                        }
+                    }
+                    for s in (1024..1056).chain(3072..3104) {
+                        v_ref.turn(s, None);
+                    }
+                });
+                v.waits_for(1023, true);
+                v.waits_for(2048, true);
+                barrier.wait();
+                barrier.wait();
+                v.turn(1023, None);
+                v.waits_for(2048, false);
+                barrier.wait();
+
+                barrier.wait();
+                for round in 0..300u32 {
+                    let s = if round & 1 == 0 { round % 32 } else { 2048 + (round % 32) };
+                    v.waits_for(s, true);
+                    assert!(v.is_coming(s), "writer-owned slot {s} must report coming");
+                    let _ = v.is_coming(1024 + (round % 32));
+                    let _ = v.is_coming(3072 + (round % 32));
+                    if round % 3 == 0 {
+                        v.waits_for(s, false);
+                    } else {
+                        v.turn(s, None);
+                    }
+                }
+                for s in (0..32).chain(2048..2080) {
+                    v.turn(s, None);
+                }
+                reader.join().expect("worth_pages reader");
+            });
+            assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            assert_eq!(v.worth_coming.worth(), 0);
+        }
+
+        // Phase 2: 2-thread Barrier concurrency test for `pt_dirty` + `PtSlots::snapshot_at`.
+        // Writer mutates persistent slots across 8 pages while Reader concurrently runs incremental
+        // `snapshot_at(..., true)`. After barrier sync, one final incremental snapshot MUST match
+        // a fresh full `snapshot_at(..., false)` byte-for-byte (proving zero lost dirty bits).
+        {
+            struct DoneOnDrop<'a>(&'a AtomicBool);
+            impl Drop for DoneOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Release);
+                }
+            }
+
+            let address = 9u64 << 30;
+            space.hold(address, 65536).expect("hold");
+            let heap: Vec<[AtomicU32; 8]> = (0..TITLE as usize).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect();
+            let base = heap.as_ptr() as usize;
+            v.pt_dirty_test_active.store(true, Relaxed);
+            let mut pt_inc = PtSlots::default();
+            // Prime first full snapshot before concurrent mutations start.
+            assert!(pt_inc.snapshot_at(&v, base, true, false).is_some());
+
+            let barrier = std::sync::Barrier::new(2);
+            let done = AtomicBool::new(false);
+            let mut snaps = 0u32;
+            std::thread::scope(|scope| {
+                let v_ref = &v;
+                let heap_ref = &heap;
+                let b_ref = &barrier;
+                let d_ref = &done;
+                let writer = scope.spawn(move || {
+                    b_ref.wait();
+                    let _done = DoneOnDrop(d_ref);
+                    for step in 0..256u32 {
+                        let page = (step % 8) * 64 + 1; // spans words 0..8 of `pt_dirty`
+                        let slot = page * 1024 + (step % 16) + 1;
+                        let mut d = [0u32; 16];
+                        if step % 3 == 0 {
+                            (d[0], d[1], d[2], d[4], d[6], d[8]) = (42, decode::BUFFER, 0x1688, 0, 16 + step, 0);
+                        } else {
+                            (d[0], d[1], d[2], d[4], d[6], d[8]) = (39, decode::BUFFER, 0x1688, step & 3, 24 + step, 1);
+                        }
+                        (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+                        let words = records::placed(&v_ref.shapes, false, &[1; 14], &d, records::NOWHERE).unwrap();
+                        for k in 0..8 {
+                            heap_ref[slot as usize][k].store(words[k], Release);
+                        }
+                        // SAFETY: stack-local `words` is a valid 32-byte record for the duration of `record`.
+                        unsafe { v_ref.record(slot, words.as_ptr() as u64) };
+                    }
+                });
+                barrier.wait();
+                loop {
+                    assert!(pt_inc.snapshot_at(&v, base, true, false).is_some());
+                    snaps += 1;
+                    if done.load(Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                writer.join().expect("pt_dirty writer");
+            });
+            assert!(snaps > 0, "reader should perform concurrent snapshots");
+            // Final incremental catch-up must match a fresh full snapshot byte-for-byte.
+            let final_inc = pt_inc.snapshot_at(&v, base, true, false).expect("final inc");
+            let mut pt_full = PtSlots::default();
+            let full = pt_full.snapshot_at(&v, base, false, false).expect("full");
+            assert_eq!(final_inc.entries, full.entries, "concurrent pt_dirty lost a slot update");
+        }
+
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn coming_exact_differential_and_no_page_poisoning() {
+        // 1. Pure CPU checks: Tier 0 toggle semantics (default ON, =0 OFF, TEQUILA_FPS_ALL=0 overrides =1)
+        //    and exact 2-bit-per-slot geometry.
+        assert!(larp_core::fps::eval(None, None, None, larp_core::fps::Tier::Tier0, true), "TEQUILA_VIEWS_COMING_EXACT default ON");
+        assert!(!larp_core::fps::eval(None, None, Some("0"), larp_core::fps::Tier::Tier0, true), "TEQUILA_VIEWS_COMING_EXACT=0");
+        assert!(
+            !larp_core::fps::eval(Some("0"), None, Some("1"), larp_core::fps::Tier::Tier0, true),
+            "TEQUILA_FPS_ALL=0 overrides TEQUILA_VIEWS_COMING_EXACT=1"
+        );
+        assert_eq!(align_of::<WorthComing>(), 128);
+        assert_eq!(size_of::<WorthComing>(), 128);
+        assert_eq!(COMING_BITS_WORDS, 18_962);
+        assert_eq!(size_of::<[AtomicU64; COMING_BITS_WORDS]>(), 151_696);
+        assert_eq!((Views::worth_bit(0), Views::fade_bit(0)), (1, 2));
+        assert_eq!((Views::worth_bit(31), Views::fade_bit(31)), (1u64 << 62, 2u64 << 62));
+        assert_eq!((Views::worth_bit(32), Views::fade_bit(32)), (1, 2));
+
+        let Some(gpu) = Gpu::get() else { return };
+        use crate::render::files::Landing;
+        use crate::render::files_tiles::{self as tiles, tests::described};
+        use crate::render::handles::{self, Content, Kind, Range};
+
+        struct HereGuard(Vec<u64>);
+        impl Drop for HereGuard {
+            fn drop(&mut self) {
+                for h in self.0.drain(..) {
+                    handles::release(h);
+                }
+                handles::HERE.set(None);
+            }
+        }
+
+        let probe_slots = [0u32, 30, 31, 32, 49, 50, 51, 52, 1023, 1024, 1025, 1055, TITLE - 1, TITLE, TITLE + 1, RING, u32::MAX];
+        let slot_bits = |v: &Views, slot: u32| -> u64 {
+            (v.coming_bits[(slot as usize) >> COMING_BITS_SHIFT].load(Acquire) >> ((slot & 31) << 1)) & 3
+        };
+
+        let run_trace = |coming_exact: bool, worth_pages: bool, worth_fast: bool| -> Vec<[bool; 17]> {
+            let space = Arc::new(Space::new(&gpu.device).expect("space"));
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let files = Files::new(&gpu.device).expect("books");
+            let options = Options { coming_exact, worth_pages, worth_fast, ..Options::new() };
+            let v = Views::with(&gpu.device, space, textures.clone(), tables, files.clone(), options).expect("views");
+
+            let mut trace = Vec::new();
+            let mut snap = |v: &Views| {
+                trace.push(probe_slots.map(|s| v.is_coming(s)));
+            };
+
+            // Step 0: Initial empty state + OOB slots.
+            snap(&v);
+            assert_eq!(v.worth_coming.counts.load(Acquire), 0);
+            assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+
+            // Step 1: Pending waits across 32-slot word boundaries (31/32), page boundaries (1023/1024), and TITLE - 1.
+            v.waits_for(31, true);
+            v.waits_for(31, true); // idempotent repeat must not double-count or clear bit
+            v.waits_for(32, true);
+            v.waits_for(1023, true);
+            v.waits_for(1024, true);
+            v.waits_for(TITLE - 1, true);
+            snap(&v);
+            if coming_exact || worth_pages {
+                // Shadowed `worth_coming` must pay ZERO global RMWs when `coming_exact` or `worth_pages` is active.
+                assert_eq!(v.worth_coming.counts.load(Acquire), 0, "shadowed worth_coming must remain untouched");
+            } else if worth_fast {
+                assert_eq!(v.worth_coming.worth(), 5);
+            } else {
+                // `TEQUILA_FPS_ALL=0` (all three OFF): zero tracking metadata touched.
+                assert_eq!(v.worth_coming.counts.load(Acquire), 0);
+                assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+                assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+            }
+            if coming_exact {
+                assert_eq!(slot_bits(&v, 31), 1);
+                assert_eq!(slot_bits(&v, 32), 1);
+                assert_eq!(slot_bits(&v, 1023), 1);
+                assert_eq!(slot_bits(&v, 1024), 1);
+                assert_eq!(slot_bits(&v, TITLE - 1), 1);
+                // Sibling slots sharing the same 64-bit word stay 0.
+                assert_eq!(slot_bits(&v, 30), 0);
+                assert_eq!(slot_bits(&v, 1025), 0);
+            }
+            v.waits_for(31, false);
+            v.turn(32, None);
+            v.waits_for(1023, false);
+            v.turn(1024, None);
+            v.turn(TITLE - 1, None);
+            snap(&v);
+            assert_eq!(v.worth_coming.worth(), 0);
+            assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+
+            // Step 2: `awaited` (fresh + duplicate) and `bring()` cold timeout (`!came`) path under `making(slot)`.
+            let t52 = v.turns[52].load(Acquire);
+            v.awaited(52, t52, &|| true);
+            v.awaited(52, t52, &|| true);
+            assert!(v.is_coming(52));
+            if coming_exact || worth_pages {
+                assert_eq!(v.worth_coming.counts.load(Acquire), 0);
+            } else if worth_fast {
+                assert_eq!(v.worth_coming.worth(), 1);
+            } else {
+                assert_eq!(v.worth_coming.counts.load(Acquire), 0);
+                assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+                assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+            }
+            if coming_exact {
+                assert_eq!(slot_bits(&v, 52), 1);
+            }
+            v.waits[52].fetch_or(OFTEN, AcqRel);
+            v.bring(52);
+            snap(&v);
+            assert!(!v.is_coming(52));
+            assert_eq!(v.worth_coming.worth(), 0);
+            assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+
+            // Step 3: Persistent READY `Keep::File(_, Some(_))` textures, active fades, named-read stamping,
+            // non-fade `None -> Some` / `Some -> None` resets, and slot replacement.
+            let key = described(3, 256, 256, 1, 9, 80);
+            let layout = tiles::layout(&key).expect("layout");
+            let bytes = vec![0u8; layout.size as usize];
+            let start = Instant::now();
+            if let Some(f) = &v.fades {
+                *f.clock.lock().unwrap() = Some(start);
+            }
+            handles::HERE.set(Some(files.clone()));
+            let mut guard = HereGuard(Vec::new());
+            let mut issue = |content: Option<Content>, first: u32| -> u64 {
+                let of = Range { kind: Kind::Whole, desc: key, first, cpu_read: false, shifted: false, content };
+                let h = handles::hand_out(&of);
+                guard.0.push(h);
+                if files.wants_reads(h) {
+                    let size = layout.bytes_from(first) as usize;
+                    let at = files.read_into(h, 0, size as u64) as usize;
+                    // SAFETY: landing memory allocated by `files.read_into` for `size` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, size) };
+                    let Landing::Texture(memory, 0) = files.landing(at, size) else { panic!("no place") };
+                    files.bytes_landed(&memory, 0, size, true);
+                }
+                files.issued(h);
+                h
+            };
+            let show_file = |slot: u32, handle: u64, first: u32| {
+                let mut desc = [0u32; 16];
+                (desc[0], desc[1], desc[2], desc[4], desc[5]) = (80, 4, 0x1688, first, u32::MAX);
+                (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+                v.describe(slot, &Says::Placed { unordered: false, resource: key, desc });
+            };
+
+            // Slot 50 (page 0): coarse -> settle (READY). Do NOT call `is_coming(50)` yet so the next
+            // upgrade enters `FADING`. Probe neighbors in the SAME 64-bit word (49, 51, 52) and SAME
+            // 1024-slot page (0, 31, 1023) to verify ZERO 1024-slot page poisoning.
+            let coarse50 = issue(Some(Content { path: 88, index: 1 }), 3);
+            show_file(50, coarse50, 3);
+            files.settle();
+            if coming_exact || worth_pages {
+                assert_eq!(v.worth_coming.counts.load(Acquire), 0, "shadowed worth_coming must stay 0 during fade transitions");
+            } else if worth_fast && v.fades.is_some() {
+                assert_eq!(v.worth_coming.fades(), 1);
+            } else {
+                assert_eq!(v.worth_coming.counts.load(Acquire), 0);
+                assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+                assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+            }
+            if coming_exact && v.fades.is_some() {
+                assert_ne!(v.worth_pages[0].load(Acquire) & WORTH_PAGE_FADE_MASK, 0, "page 0 has READY fade texture");
+                assert_eq!(slot_bits(&v, 50), 2, "READY fade slot keeps FADE bit (2), WORTH bit (1) cleared");
+                for neighbor in [0u32, 30, 31, 32, 49, 51, 52, 1023] {
+                    assert_eq!(slot_bits(&v, neighbor), 0, "non-fade neighbor {neighbor} in page 0 must NOT be poisoned");
+                    assert!(!v.is_coming(neighbor));
+                }
+            }
+            // Slot 50: fine -> settle (FADING -> `is_coming(50)` must be true when fades enabled).
+            let fine50 = issue(Some(Content { path: 88, index: 1 }), 0);
+            show_file(50, fine50, 0);
+            files.settle();
+            assert_eq!(v.is_coming(50), v.fades.is_some());
+            snap(&v);
+            // Finish fade via `bring(50)`: `is_coming(50)` becomes false while `Keep::File(_, Some(_))` stays tracked.
+            v.bring(50);
+            snap(&v);
+            if coming_exact && v.fades.is_some() {
+                assert_eq!(slot_bits(&v, 50), 2);
+                assert_eq!(slot_bits(&v, 49), 0);
+            }
+            // Replace slot 50 with a non-file `Keep::Ours` texture -> cancels fade and clears `FADE` bit.
+            let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+            let _ours = textures.of(0x7300, &shape).expect("ours");
+            v.own(50, 0x7300, &shape, None, false);
+            snap(&v);
+            if coming_exact {
+                assert_eq!(slot_bits(&v, 50), 0, "slot replacement by Keep::Ours must clear FADE bit");
+            }
+            v.turn(50, None);
+
+            // Slot 51 (page 0): named-read stamping on steady READY must prevent subsequent fade.
+            let coarse51 = issue(Some(Content { path: 88, index: 2 }), 3);
+            show_file(51, coarse51, 3);
+            files.settle();
+            assert!(!v.is_coming(51));
+            let fine51 = issue(Some(Content { path: 88, index: 2 }), 0);
+            show_file(51, fine51, 0);
+            files.settle();
+            assert!(!v.is_coming(51), "named-read stamping on READY must suppress subsequent fade");
+            if let Some(f) = &v.fades {
+                assert_eq!(f.totals(), (0, 0));
+            }
+            snap(&v);
+            v.turn(51, None);
+
+            // Slot 1024 (page 1): non-fade file (`content: None`), BC file, BC -> non-fade replacement,
+            // and `show(None)` reset (`None -> Some` and `Some -> None` paths).
+            let untracked = issue(None, 0);
+            show_file(1024, untracked, 0);
+            files.settle();
+            snap(&v);
+            assert_eq!(v.worth_coming.fades(), 0);
+            if coming_exact {
+                assert_eq!(slot_bits(&v, 1024), 0, "non-fade file (bumped=T, had=F, has=F) must clear FADE bit");
+            }
+            let coarse1024 = issue(Some(Content { path: 88, index: 3 }), 3);
+            show_file(1024, coarse1024, 3);
+            files.settle();
+            if coming_exact && v.fades.is_some() {
+                assert_eq!(slot_bits(&v, 1024), 2);
+                assert_eq!(slot_bits(&v, 1025), 0);
+                assert_eq!(slot_bits(&v, 1055), 0);
+            }
+            // BC -> non-fade replacement (`bumped=T, had=T, has=F`).
+            let untracked2 = issue(None, 0);
+            show_file(1024, untracked2, 0);
+            files.settle();
+            snap(&v);
+            assert_eq!(v.worth_coming.fades(), 0);
+            if coming_exact {
+                assert_eq!(slot_bits(&v, 1024), 0, "BC -> non-fade replacement must clear FADE bit");
+            }
+            // None -> Some(BC) -> show(None) reset (`bumped=F, had=T, has=F`).
+            v.show(1024, None, false);
+            let coarse1024b = issue(Some(Content { path: 88, index: 4 }), 3);
+            show_file(1024, coarse1024b, 3);
+            files.settle();
+            v.show(1024, None, false);
+            snap(&v);
+
+            // Final quiescence: zero active counts, zero page entries, zero coming_bits.
+            assert_eq!(v.worth_coming.counts.load(Acquire), 0);
+            assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+            drop(guard);
+            trace
+        };
+
+        let stock_off = run_trace(false, false, false);
+        let legacy_fast = run_trace(false, false, true);
+        let legacy_pages = run_trace(false, true, true);
+        let exact_on_pages_on = run_trace(true, true, true);
+        let exact_on_pages_off = run_trace(true, false, false);
+        assert_eq!(exact_on_pages_on, stock_off, "TEQUILA_VIEWS_COMING_EXACT=1 must match stock OFF");
+        assert_eq!(exact_on_pages_off, stock_off, "TEQUILA_VIEWS_COMING_EXACT=1 without worth_pages must match stock OFF");
+        assert_eq!(legacy_pages, stock_off, "TEQUILA_VIEWS_COMING_EXACT=0 must preserve worth_pages behavior");
+        assert_eq!(legacy_fast, stock_off, "TEQUILA_VIEWS_COMING_EXACT=0 must preserve worth_fast behavior");
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn pt_dirty_inactive_skips_rmw_and_mid_session_toggle_rescans() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let options = Options { pt_slots_dirty: true, ..Options::new() };
+        let v = Views::with(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("books"), options).expect("views");
+        assert!(!PtSlots::needed(), "PT must be inactive by default in unit tests");
+
+        let address = 9u64 << 30;
+        space.hold(address, 65536).expect("hold");
+        let mut heap = vec![[0u32; 8]; TITLE as usize];
+        let base = heap.as_ptr() as usize;
+        let write_raw = |slot: u32, heap: &mut [[u32; 8]], count: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[2], d[4], d[6], d[8]) = (39, decode::BUFFER, 0x1688, 0, count, 1);
+            (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+            heap[slot as usize] = records::placed(&v.shapes, false, &[1; 14], &d, slot).unwrap();
+            // SAFETY: `heap[slot]` is a valid 32-byte record owned by this test.
+            unsafe { v.record(slot, (&raw const heap[slot as usize]) as u64) };
+        };
+
+        // 1. Prime an initial snapshot, then drop PT to inactive (`pt_active = false`, `pt_dirty_test_active = false`).
+        let mut pt = PtSlots::default();
+        assert!(!pt.pt_active);
+        assert!(pt.snapshot_view(&v).is_none());
+        assert!(!pt.pt_active);
+        assert!(pt.snapshot_at(&v, base, true, true).is_some());
+        pt.pt_active = false;
+
+        // 2. While PT is inactive, persistent writes across multiple pages must NOT touch `v.pt_dirty`.
+        write_raw(1, &mut heap, 32);
+        write_raw(1024, &mut heap, 48);
+        write_raw(5 * 1024 + 9, &mut heap, 64);
+        v.waits_for(2048, true);
+        v.turn(2048, None);
+        assert!(
+            v.pt_dirty.iter().all(|w| w.load(Acquire) == 0),
+            "inactive PT must pay zero LOCK OR overhead on pt_dirty"
+        );
+
+        // 3. Mid-session PT OFF -> ON transition: `pt_active` flips false -> true and forces `full_scan = true`,
+        //    catching every descriptor write that occurred while PT was inactive.
+        v.pt_dirty_test_active.store(true, Relaxed);
+        let force_full = !pt.pt_active;
+        pt.pt_active = true;
+        assert!(force_full);
+        let caught = pt.snapshot_at(&v, base, true, force_full).expect("mid-session catch-up");
+        let mut pt_ref = PtSlots::default();
+        let expected = pt_ref.snapshot_at(&v, base, false, false).expect("reference full");
+        assert_eq!(caught.entries, expected.entries, "PT OFF -> ON full_scan must catch all prior writes");
+        assert_eq!(caught.entries[1].kind(), crate::render::pt::scene::PT_SLOT_KIND_RAW_BUFFER);
+        assert_eq!(caught.entries[1024].kind(), crate::render::pt::scene::PT_SLOT_KIND_RAW_BUFFER);
+        assert_eq!(caught.entries[5 * 1024 + 9].kind(), crate::render::pt::scene::PT_SLOT_KIND_RAW_BUFFER);
+
+        // 4. While PT is active, new descriptor writes mark `v.pt_dirty` and incremental scan picks them up.
+        let slot_active = 7 * 1024 + 3;
+        write_raw(slot_active, &mut heap, 96);
+        assert_ne!(v.pt_dirty[0].load(Acquire) & (1u64 << 7), 0, "active PT must set page 7 dirty bit");
+        let inc = pt.snapshot_at(&v, base, true, false).expect("incremental active scan");
+        let expected2 = pt_ref.snapshot_at(&v, base, false, false).expect("reference full 2");
+        assert_eq!(inc.entries, expected2.entries);
+        assert_eq!(inc.entries[slot_active as usize].kind(), crate::render::pt::scene::PT_SLOT_KIND_RAW_BUFFER);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn coming_exact_two_thread_barrier_concurrency() {
+        let Some(gpu) = Gpu::get() else { return };
+        use crate::render::files::Landing;
+        use crate::render::files_tiles::{self as tiles, tests::described};
+        use crate::render::handles::{self, Content, Kind, Range};
+
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let files = Files::new(&gpu.device).expect("books");
+        let options = Options { coming_exact: true, worth_pages: true, worth_fast: true, ..Options::new() };
+        let v = Views::with(&gpu.device, space, textures, tables, files.clone(), options).expect("views");
+
+        // Phase 1: 2-thread Barrier handshake + concurrent same-word sibling mutations.
+        // Thread A mutates even slots in words 0 and 32 while Thread B mutates odd slots in the
+        // EXACT SAME `AtomicU64` words, verifying atomic `fetch_or`/`fetch_and` never drops a bit.
+        {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let v_ref = &v;
+                let b_ref = &barrier;
+                let peer = scope.spawn(move || {
+                    b_ref.wait();
+                    let active_31 = v_ref.is_coming(31);
+                    let active_1024 = v_ref.is_coming(1024);
+                    let clean_30 = v_ref.is_coming(30);
+                    let clean_1025 = v_ref.is_coming(1025);
+                    let oob_title = v_ref.is_coming(TITLE);
+                    b_ref.wait();
+                    b_ref.wait();
+                    let cleared_31 = v_ref.is_coming(31);
+                    let cleared_1024 = v_ref.is_coming(1024);
+                    let counts_after = v_ref.worth_coming.counts.load(Acquire);
+                    b_ref.wait();
+
+                    assert!(active_31, "must not miss active WORTH on slot 31 (word 0 high bits)");
+                    assert!(active_1024, "must not miss active WORTH on slot 1024 (page 1)");
+                    assert!(!clean_30, "sibling slot 30 in same word must be false");
+                    assert!(!clean_1025, "sibling slot 1025 in same word must be false");
+                    assert!(!oob_title, "OOB slot TITLE must fast-skip to false");
+                    assert!(!cleared_31);
+                    assert!(!cleared_1024);
+                    assert_eq!(counts_after, 0);
+
+                    for round in 0..320u32 {
+                        let base = if round & 1 == 0 { 0 } else { 1024 };
+                        let s = base + ((round % 16) * 2 + 1); // odd slots: 1,3..31 and 1025,1027..1055
+                        v_ref.waits_for(s, true);
+                        assert!(v_ref.is_coming(s), "peer-owned odd slot {s} must report coming");
+                        let _ = v_ref.is_coming(s - 1);
+                        assert!(!v_ref.is_coming(TITLE + round));
+                        if round % 2 == 0 {
+                            v_ref.waits_for(s, false);
+                        } else {
+                            v_ref.turn(s, None);
+                        }
+                    }
+                    for s in (0..16).flat_map(|i| [i * 2 + 1, 1024 + i * 2 + 1]) {
+                        v_ref.turn(s, None);
+                    }
+                });
+
+                v.waits_for(31, true);
+                v.waits_for(1024, true);
+                barrier.wait();
+                barrier.wait();
+                v.turn(31, None);
+                v.waits_for(1024, false);
+                barrier.wait();
+                barrier.wait();
+
+                for round in 0..320u32 {
+                    let base = if round & 1 == 0 { 0 } else { 1024 };
+                    let s = base + (round % 16) * 2; // even slots: 0,2..30 and 1024,1026..1054
+                    v.waits_for(s, true);
+                    assert!(v.is_coming(s), "main-owned even slot {s} must report coming");
+                    let _ = v.is_coming(s + 1);
+                    assert!(!v.is_coming(TITLE + round));
+                    if round % 3 == 0 {
+                        v.waits_for(s, false);
+                    } else {
+                        v.turn(s, None);
+                    }
+                }
+                for s in (0..16).flat_map(|i| [i * 2, 1024 + i * 2]) {
+                    v.turn(s, None);
+                }
+                peer.join().expect("coming_exact phase 1 peer");
+            });
+            assert_eq!(v.worth_coming.counts.load(Acquire), 0);
+            assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+        }
+
+        // Phase 2: 2-thread Barrier concurrency test exercising live fade / READY transitions on slot 64
+        // while a concurrent reader continuously probes slot 64, same-word non-fade neighbor 65,
+        // same-page non-fade neighbor 96, and OOB slots.
+        {
+            struct HereGuard(Vec<u64>);
+            impl Drop for HereGuard {
+                fn drop(&mut self) {
+                    for h in self.0.drain(..) {
+                        handles::release(h);
+                    }
+                    handles::HERE.set(None);
+                }
+            }
+            struct DoneOnDrop<'a>(&'a AtomicBool);
+            impl Drop for DoneOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Release);
+                }
+            }
+
+            let key = described(3, 256, 256, 1, 9, 80);
+            let layout = tiles::layout(&key).expect("layout");
+            let bytes = vec![0u8; layout.size as usize];
+            handles::HERE.set(Some(files.clone()));
+            let mut guard = HereGuard(Vec::new());
+            let mut issue = |index: u32, first: u32| -> u64 {
+                let of = Range { kind: Kind::Whole, desc: key, first, cpu_read: false, shifted: false, content: Some(Content { path: 91, index }) };
+                let h = handles::hand_out(&of);
+                guard.0.push(h);
+                if files.wants_reads(h) {
+                    let size = layout.bytes_from(first) as usize;
+                    let at = files.read_into(h, 0, size as u64) as usize;
+                    // SAFETY: landing memory allocated by `files.read_into` for `size` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, size) };
+                    let Landing::Texture(memory, 0) = files.landing(at, size) else { panic!("no place") };
+                    files.bytes_landed(&memory, 0, size, true);
+                }
+                files.issued(h);
+                h
+            };
+            let coarse = issue(1, 3);
+            let fine = issue(1, 0);
+            let show_file = |slot: u32, handle: u64, first: u32| {
+                let mut desc = [0u32; 16];
+                (desc[0], desc[1], desc[2], desc[4], desc[5]) = (80, 4, 0x1688, first, u32::MAX);
+                (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+                v.describe(slot, &Says::Placed { unordered: false, resource: key, desc });
+            };
+
+            let barrier = std::sync::Barrier::new(2);
+            let done = AtomicBool::new(false);
+            let probes = std::thread::scope(|scope| {
+                let v_ref = &v;
+                let b_ref = &barrier;
+                let d_ref = &done;
+                let reader = scope.spawn(move || {
+                    b_ref.wait();
+                    let mut count = 0u64;
+                    loop {
+                        let _ = v_ref.is_coming(64);
+                        assert!(!v_ref.is_coming(65), "same-word non-fade neighbor 65 must never report coming");
+                        assert!(!v_ref.is_coming(96), "same-page non-fade neighbor 96 must never report coming");
+                        assert!(!v_ref.is_coming(TITLE), "OOB slot must never report coming");
+                        count += 1;
+                        if d_ref.load(Acquire) {
+                            break;
+                        }
+                    }
+                    count
+                });
+                barrier.wait();
+                {
+                    let _done = DoneOnDrop(&done);
+                    for _ in 0..8 {
+                        show_file(64, coarse, 3);
+                        files.settle();
+                        show_file(64, fine, 0);
+                        files.settle();
+                        v.bring(64);
+                        v.turn(64, None);
+                    }
+                }
+                reader.join().expect("coming_exact phase 2 reader")
+            });
+            assert!(probes > 0, "reader should execute concurrent probes");
+            drop(guard);
+            assert_eq!(v.worth_coming.counts.load(Acquire), 0);
+            assert!(v.worth_pages.iter().all(|p| p.load(Acquire) == 0));
+            assert!(v.coming_bits.iter().all(|w| w.load(Acquire) == 0));
+        }
+
+        assert!(gpu.complaints().is_empty());
+    }
 }
 
 // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
-// Owned by the opt-in PT pool. There is deliberately no field on Views and no
-// instrumentation of the title's hot descriptor writers. Turns already exist
-// for streamed views. A changed slot is decoded again from the title record.
+// Owned by the opt-in PT pool. Turns already exist for streamed views. A changed
+// slot is decoded again from the title record. When `TEQUILA_PT_SLOTS_DIRTY` is
+// enabled, `Views::pt_dirty` skips unchanged 1024-slot pages and `page_gens` lets
+// `pt::gpu::Slot::upload_slots` upload only modified pages per flight.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PtSlotsView<'a> {
+    pub(super) entries: &'a [super::pt::PtSlotMeta],
+    pub(super) page_gens: &'a [u64],
+    pub(super) epoch: u64,
+}
+
+/// Process-global monotonic epoch counter for [`PtSlots`] resets/reallocations so
+/// cached `Slot` upload trackers never collide across `forget_history()` or heap changes.
+static NEXT_PT_SLOTS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 pub(super) struct PtSlots {
     entries: Vec<super::pt::PtSlotMeta>,
     turns: Vec<u64>,
+    /// Per-1024-slot-page generation counter, bumped whenever any entry in that page changes.
+    /// Empty until the first snapshot so PT-off has zero side-table allocation.
+    page_gens: Vec<u64>,
+    /// Dirty page bits retained across `ReadProcessMemory` failures or concurrent writer races.
+    retry_dirty: [u64; PT_DIRTY_WORDS],
+    /// Unique non-zero epoch assigned on first init or heap reset.
+    epoch: u64,
     heap: usize,
+    /// Tracks whether PT was active on the previous snapshot so OFF -> ON mid-session toggles
+    /// force a full rescan to capture writes made while `mark_pt_dirty` was skipped.
+    pt_active: bool,
 }
 
 impl PtSlots {
@@ -6169,70 +8008,165 @@ impl PtSlots {
         super::pt::bindless_hit_scene_needed() || super::pt::sun::needed()
     }
 
-    pub(super) fn snapshot(&mut self, views: &Views) -> Option<&[super::pt::PtSlotMeta]> {
-        if !Self::needed() { return None }
+    /// What the last look found.
+    pub(super) fn seen(&self) -> PtSlotsView<'_> {
+        PtSlotsView { entries: &self.entries, page_gens: &self.page_gens, epoch: self.epoch }
+    }
+
+    pub(super) fn snapshot_view(&mut self, views: &Views) -> Option<PtSlotsView<'_>> {
+        if !Self::needed() {
+            self.pt_active = false;
+            return None;
+        }
         let base = super::hooks::pt_heap()?;
+        let force_full = !self.pt_active;
+        self.pt_active = true;
+        self.snapshot_at(views, base, views.options.pt_slots_dirty, force_full)
+    }
+
+    fn snapshot_at(&mut self, views: &Views, base: usize, use_dirty: bool, force_full: bool) -> Option<PtSlotsView<'_>> {
+        let mut full_scan = force_full;
         if self.heap != base {
             self.heap = base;
             self.entries = vec![Default::default(); TITLE as usize];
             self.turns = vec![0; TITLE as usize];
+            self.page_gens = vec![1; PT_SLOT_PAGES];
+            self.retry_dirty = [0; PT_DIRTY_WORDS];
+            self.epoch = NEXT_PT_SLOTS_EPOCH.fetch_add(1, Relaxed);
+            full_scan = true;
+        } else if self.page_gens.len() != PT_SLOT_PAGES {
+            self.page_gens = vec![1; PT_SLOT_PAGES];
+            self.epoch = NEXT_PT_SLOTS_EPOCH.fetch_add(1, Relaxed);
+            full_scan = true;
+        }
+        if use_dirty {
+            // Drain `views.pt_dirty` via `AcqRel` `swap(0)`, pairing with `Release` `fetch_or`
+            // in `Views::mark_pt_dirty` so every prior slot mutation happens-before our reads.
+            for w in 0..PT_DIRTY_WORDS {
+                self.retry_dirty[w] |= views.pt_dirty[w].swap(0, AcqRel);
+            }
+            if full_scan {
+                for p in 0..PT_SLOT_PAGES {
+                    self.retry_dirty[p >> 6] |= 1u64 << (p & 63);
+                }
+            }
         }
         // A different recording worker can be updating another record in the
         // same page. Copy through the OS, then recheck each generation under
         // the writer lock. Never form Rust references to the live heap.
         // Streamed textures can arrive or leave without changing the record.
         // The existing wait word changes on each arrival and on eviction.
+        let mut page = [[0u32; 8]; PT_SLOT_PAGE];
+        let mut generations = [0u64; PT_SLOT_PAGE];
+        if use_dirty {
+            for w in 0..PT_DIRTY_WORDS {
+                let mut pending = self.retry_dirty[w];
+                while pending != 0 {
+                    let bit = pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    let p = (w << 6) + bit;
+                    if p >= PT_SLOT_PAGES {
+                        self.retry_dirty[w] &= !(1u64 << bit);
+                        continue;
+                    }
+                    let Some(raced) = self.scan_page(views, base, p, &mut page, &mut generations) else {
+                        return None;
+                    };
+                    if !raced {
+                        self.retry_dirty[w] &= !(1u64 << bit);
+                    }
+                }
+            }
+        } else {
+            for p in 0..PT_SLOT_PAGES {
+                self.scan_page(views, base, p, &mut page, &mut generations)?;
+            }
+        }
+        Some(self.seen())
+    }
+
+    /// Scans one 1024-slot page `p`. Returns `Some(raced)` (`true` if any slot raced with a
+    /// concurrent writer and must be rescanned next call), or `None` if `ReadProcessMemory` failed.
+    fn scan_page(
+        &mut self,
+        views: &Views,
+        base: usize,
+        p: usize,
+        page: &mut [[u32; 8]; PT_SLOT_PAGE],
+        generations: &mut [u64; PT_SLOT_PAGE],
+    ) -> Option<bool> {
+        let start = p * PT_SLOT_PAGE;
+        let count = PT_SLOT_PAGE.min(TITLE as usize - start);
         let version = |i: usize| {
             u64::from(views.turns[i].load(Acquire)) | (u64::from(views.waits[i].load(Acquire)) << 32)
         };
-        const PAGE: usize = 1024;
-        let mut page = [[0u32; 8]; PAGE];
-        let mut generations = [0; PAGE];
-        for start in (0..TITLE as usize).step_by(PAGE) {
-            let count = PAGE.min(TITLE as usize - start);
-            let mut changed = false;
-            for (i, gen_now) in generations[..count].iter_mut().enumerate() {
-                *gen_now = version(start + i);
-                changed |= self.turns[start + i] != *gen_now;
+        let mut changed = false;
+        for (i, gen_now) in generations[..count].iter_mut().enumerate() {
+            *gen_now = version(start + i);
+            changed |= self.turns[start + i] != *gen_now;
+        }
+        if !changed {
+            return Some(false);
+        }
+        use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+        // SAFETY: the destination has room for count complete title records.
+        let copied = unsafe {
+            ReadProcessMemory(GetCurrentProcess(), (base + start * 32) as _, page.as_mut_ptr().cast(), count * 32, std::ptr::null_mut())
+        };
+        if copied == 0 {
+            return None;
+        }
+        let mut page_modified = false;
+        let mut page_raced = false;
+        for (i, words) in page[..count].iter().enumerate() {
+            let at = start + i;
+            if self.turns[at] == generations[i] {
+                continue;
             }
-            if !changed { continue }
-            use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
-            // SAFETY: the destination has room for count complete title records.
-            let copied = unsafe {
-                ReadProcessMemory(GetCurrentProcess(), (base + start * 32) as _, page.as_mut_ptr().cast(), count * 32, std::ptr::null_mut())
-            };
-            if copied == 0 { return None }
-            for (i, words) in page[..count].iter().enumerate() {
-                let at = start + i;
-                if self.turns[at] == generations[i] { continue }
-                let slot = at as u32;
-                let _making = views.places.making(slot);
-                self.entries[at] = Default::default();
-                if version(at) != generations[i] { self.turns[at] = u64::MAX; continue }
+            let slot = at as u32;
+            let _making = views.places.making(slot);
+            let mut new_entry = super::pt::PtSlotMeta::default();
+            if version(at) != generations[i] {
+                self.turns[at] = u64::MAX;
+                page_raced = true;
+            } else {
                 self.turns[at] = generations[i];
-                if slot == 0 || views.of(slot) != slot { continue }
-                let (va, len, unordered) = views.bytes_in(slot);
-                if unordered { continue }
-                let texture = views.stands_in[at].load(Acquire) != 0;
-                let desc = match records::read(&views.shapes, words) {
-                    Some(Says::Shader { desc, .. }) => desc,
-                    Some(Says::Placed { unordered: false, desc, .. }) => desc[..10].try_into().ok(),
-                    _ => continue,
-                };
-                use super::pt::scene::*;
-                let kind = match desc {
-                    Some(d) if texture && d[1] == 4 && !views.is_stale(slot) => PT_SLOT_KIND_TEX2D,
-                    None if texture && !views.is_stale(slot) && views.texture_shown(slot).is_some_and(|(_, d, _)| d[1] == 4) => PT_SLOT_KIND_TEX2D,
-                    Some(d) if va != 0 && len != 0 && d[1] == decode::BUFFER &&
-                        ((d[0] == 39 && d[8] & 1 != 0) || (d[0] == 0 && d[7] != 0)) => PT_SLOT_KIND_RAW_BUFFER,
-                    Some(d) if va != 0 && len != 0 && d[1] == decode::BUFFER && d[0] == 42 && d[7] == 0 => PT_SLOT_KIND_TYPED_UINT,
-                    None if va != 0 && len != 0 => PT_SLOT_KIND_RAW_BUFFER,
-                    _ => continue,
-                };
-                self.entries[at] = pt_slot_meta_for(kind, generations[i] as u16, views.shift(slot) * 4, len);
+                if slot != 0 && views.of(slot) == slot {
+                    let (va, len, unordered) = views.bytes_in(slot);
+                    if !unordered {
+                        let texture = views.stands_in[at].load(Acquire) != 0;
+                        let desc = match records::read(&views.shapes, words) {
+                            Some(Says::Shader { desc, .. }) => Some(desc),
+                            Some(Says::Placed { unordered: false, desc, .. }) => Some(desc[..10].try_into().ok()),
+                            _ => None,
+                        };
+                        if let Some(desc) = desc {
+                            use super::pt::scene::*;
+                            let kind = match desc {
+                                Some(d) if texture && d[1] == 4 && !views.is_stale(slot) => Some(PT_SLOT_KIND_TEX2D),
+                                None if texture && !views.is_stale(slot) && views.texture_shown(slot).is_some_and(|(_, d, _)| d[1] == 4) => Some(PT_SLOT_KIND_TEX2D),
+                                Some(d) if va != 0 && len != 0 && d[1] == decode::BUFFER &&
+                                    ((d[0] == 39 && d[8] & 1 != 0) || (d[0] == 0 && d[7] != 0)) => Some(PT_SLOT_KIND_RAW_BUFFER),
+                                Some(d) if va != 0 && len != 0 && d[1] == decode::BUFFER && d[0] == 42 && d[7] == 0 => Some(PT_SLOT_KIND_TYPED_UINT),
+                                None if va != 0 && len != 0 => Some(PT_SLOT_KIND_RAW_BUFFER),
+                                _ => None,
+                            };
+                            if let Some(kind) = kind {
+                                new_entry = pt_slot_meta_for(kind, generations[i] as u16, views.shift(slot) * 4, len);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.entries[at] != new_entry {
+                self.entries[at] = new_entry;
+                page_modified = true;
             }
         }
-        Some(&self.entries)
+        if page_modified {
+            self.page_gens[p] = self.page_gens[p].wrapping_add(1).max(1);
+        }
+        Some(page_raced)
     }
 }
 
@@ -6252,7 +8186,7 @@ fn pt_slot_meta_for(kind: u8, generation: u16, shift_bytes: u32, len: u64) -> su
 fn pt_off_has_no_side_table_or_descriptor_work() {
     let slots = PtSlots::default();
     assert!(!PtSlots::needed());
-    assert_eq!(slots.entries.capacity() + slots.turns.capacity(), 0);
+    assert_eq!(slots.entries.capacity() + slots.turns.capacity() + slots.page_gens.capacity(), 0);
     assert_eq!(std::mem::size_of::<super::pt::PtSlotMeta>(), 12);
 }
 

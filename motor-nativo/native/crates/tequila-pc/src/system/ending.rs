@@ -44,9 +44,10 @@ pub(super) fn imports() -> Vec<Ours> {
     ]
 }
 
-/// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The last is
-/// the write itself, in a function the first calls: that is where such a crash says it is.
-const STOOD_STILL: [usize; 3] = [0x221_5C35, 0x221_5DA9, 0x23C_F683];
+/// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The first
+/// is a routine that the thread with the clock calls before it would do so itself, at the next two. Parts of the engine that take long put routines of
+/// their own in its place: the last four.
+const STOOD_STILL: [usize; 7] = [0x23C_F683, 0x221_5C35, 0x221_5DA9, 0x258_B000, 0x29E_0880, 0x390_E0C0, 0x402_AC70];
 
 fn stood_still(rva: usize) -> bool {
     STOOD_STILL.contains(&rva)
@@ -87,6 +88,24 @@ fn within(time: Duration, f: impl FnOnce() + Send + 'static) -> bool {
 static STOPS: OnceLock<fn()> = OnceLock::new();
 pub(super) fn stops(stop: fn()) {
     let _ = STOPS.set(stop);
+}
+
+/// Additional bounded shutdown hooks run before process termination.
+static SHUTDOWN_HOOKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Registers a shutdown hook to run once during `last_things()`. Duplicate function pointers are ignored.
+pub(crate) fn on_shutdown(hook: fn()) {
+    let mut hooks = lock(&SHUTDOWN_HOOKS);
+    if !hooks.iter().any(|&existing| std::ptr::fn_addr_eq(existing, hook)) {
+        hooks.push(hook);
+    }
+}
+
+fn run_shutdown_hooks() {
+    let hooks = std::mem::take(&mut *lock(&SHUTDOWN_HOOKS));
+    for hook in hooks {
+        hook();
+    }
 }
 
 // ---- The engine's side -------------------------------------------------------------------------------------------------------------------
@@ -186,6 +205,8 @@ fn last_things() {
     if !within(REST, pontos::no_fim) {
         tracing::warn!("saves: o ponto de restauração do fim não ficou pronto a tempo");
     }
+    // (The player's saves come first.)
+    run_shutdown_hooks();
     if let Some(&stop) = STOPS.get()
         && !within(REST, stop)
     {
@@ -462,6 +483,21 @@ mod tests {
         assert!(!stood_still(0x23C_F68E) && !stood_still(0));
     }
 
+    /// In the program itself: each of them is such a write, and there is no other.
+    #[test]
+    #[ignore = "set TEQUILA_TEST_PROGRAM to the player's program"]
+    fn every_place_where_the_engine_ends_itself_is_known() {
+        const WRITES_TO_NOUGHT: [u8; 7] = [0xC7, 0x04, 0x25, 0, 0, 0, 0]; // mov dword ptr [0], ...
+        let file = std::fs::read(std::env::var_os("TEQUILA_TEST_PROGRAM").expect("TEQUILA_TEST_PROGRAM")).unwrap();
+        assert_eq!(blake3::hash(&file).to_hex().as_str(), crate::title::BUILD, "another build of the game");
+        let info = larp_pe::ImageInfo::parse(&file).unwrap();
+        for place in STOOD_STILL {
+            let at = info.rva_to_file_offset(place as u32).unwrap() as usize;
+            assert_eq!(file[at..at + 7], WRITES_TO_NOUGHT, "+{place:#x}");
+        }
+        assert_eq!(file.windows(7).filter(|w| *w == WRITES_TO_NOUGHT).count(), STOOD_STILL.len());
+    }
+
     /// What crashed may never let go of a lock.
     #[test]
     fn the_end_waits_for_a_while_only() {
@@ -552,5 +588,19 @@ mod tests {
     #[test]
     fn who_asked_can_be_said() {
         assert!(!from().is_empty());
+    }
+
+    #[test]
+    fn shutdown_hooks_deduplicate_and_run_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn bump() {
+            CALLS.fetch_add(1, Relaxed);
+        }
+        on_shutdown(bump);
+        on_shutdown(bump);
+        run_shutdown_hooks();
+        assert_eq!(CALLS.load(Relaxed), 1);
+        run_shutdown_hooks();
+        assert_eq!(CALLS.load(Relaxed), 1);
     }
 }

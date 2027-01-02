@@ -1,53 +1,56 @@
 # Credits & GPL-3.0-or-Later Attribution (`CREDITS.md`)
 
-**The native part of the FAVELA engine** is built on **Tequila-FPS 1.0** by Skalle-Per (commit `582d2f7`, GPL-3.0-or-later), which this document was written for. What the FAVELA took from others besides is said at the end.
+**The native part of the FAVELA engine** is built on **Tequila** 1.1.0 by **recompdev** and **Xmarc** and on **Tequila-FPS** Waves 1 to 6 by **Skalle-Per** (`git.gtahub.st/Skalle-Per/Tequila-FPS`, `94215122`, GPL-3.0-or-later), which this document was written for. What the FAVELA took from others besides is said at the end.
 
-**Tequila-FPS** (`custom/tequila-fps-v100`) is free and open-source software licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** ([LICENSE](LICENSE)). This document credits upstream Tequila and all open-source donor projects whose code, algorithms, or designs informed Wave 1 through Wave 4 (`9e63b205`). For upstream Tequila's own complete third-party and community attribution, see [ATTRIBUTION.md](ATTRIBUTION.md).
+**Tequila-FPS** is free and open-source software licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)** ([LICENSE](LICENSE)). This document credits upstream Tequila and all open-source donor projects whose code, algorithms, or designs informed Wave 1 through Wave 6 (`cc9fd6e9`). For upstream Tequila's own complete third-party and community attribution, see [ATTRIBUTION.md](ATTRIBUTION.md).
+
+Where Tequila 1.1.0 came to have the same fix by itself, the FAVELA has that one: the room for the engine's jobs (`LARP_JOB_ROOM` in place of `TEQUILA_JOB_ROOM_4X`) and the textures Ray Reconstruction remembers that the engine let go (`Tex::still` in `render/textures.rs`). `TEQUILA_TARGETS_LIST_CACHE`, `TEQUILA_PT_SLOTS_DIRTY` and `TEQUILA_MODS_SCOPED_JOB_HOOKS` were fitted to Tequila 1.1.0's texture shards, to its table for path tracing and to the FAVELA's own hooks.
+
+Wave 4 of this document also credited **Water** (`Champagne/Water`, `11b47cd`) for the fast render-target binding and the linear scan of small heap lists, and **Champagne** (`213b88f`, `531acde`) for the 20 FPS wait of `buffer_deadline` and the lighting split, GPL-3.0-or-later. Waves 5 and 6 no longer name them; the code is still here, so the FAVELA keeps their credit.
 
 ---
 
 ## Upstream Base
 
-- **`recompdev/tequila`** — Upstream **Tequila Native v1.0.0** ([`https://git.gtahub.st/recompdev/tequila`](https://git.gtahub.st/recompdev/tequila), tag `v1.0.0`, commit `e5ae11a5`, GPL-3.0-or-later). All changes in `custom/tequila-fps-v100` are host-only CPU, memory, I/O, and D3D12 optimizations built directly on top of upstream `v1.0.0` with zero shader, `.dxil`, or `render.pack` modifications.
+- **`recompdev/tequila`** — Upstream **Tequila Native v1.0.0** ([`https://git.gtahub.st/github/recompdev--tequila`](https://git.gtahub.st/github/recompdev--tequila), tag `v1.0.0`, commit `e5ae11a5`, GPL-3.0-or-later). All changes in Tequila-FPS are host-only CPU, memory, I/O, and D3D12 optimizations built directly on top of upstream `v1.0.0` with zero shader, `.dxil`, or `render.pack` modifications.
 
 ---
 
 ## Open-Source Donor Projects
 
-| Donor Project | Repository / Reference | Audited Commits / Tags | Contributions Referenced in Tequila-FPS (Waves 1–4) |
+| Donor Project | Repository / Reference | Audited Commits / Tags | Contributions Referenced in Tequila-FPS (Waves 1–6) |
 |---|---|---|---|
-| **Nerr / `larp-nerr`** | `https://git.gtahub.st/Nerr/larp-nerr` | `153911b`, `2ae5a4b`, `53e5a53`, `2e2e445`, `33d931a`, `larp-nerr-7.2` (`4738045d`) | Barrier texture layout cache (`tex_cache` / `TEQUILA_BARRIER_TEX_CACHE`), recorder `RunCache` (`TEQUILA_RUN_CACHE`), descriptor `WorthComing`/`told_word` fast reuse check (`TEQUILA_VIEWS_WORTH_FAST`), and earlier Wave 1–3 research. |
+| **Nerr / `larp-nerr`** | `https://git.gtahub.st/Nerr/larp-nerr` | `153911b`, `2ae5a4b`, `53e5a53`, `2e2e445`, `33d931a`, `larp-nerr-7.2` (`4738045d`), Pass 34A, Pass 38A, `857296de` | Barrier texture layout cache (`TEQUILA_BARRIER_TEX_CACHE`), recorder `RunCache` (`TEQUILA_RUN_CACHE`), descriptor `WorthComing` fast reuse check (`TEQUILA_VIEWS_WORTH_FAST`), Wave 6 Pass 34A 5-queue pre-flush wait elision (`TEQUILA_SUBMIT_WAIT_ELIDE`), Wave 6 Pass 38A `order.rs` `ready_at` cap & `Took::taken` (`TEQUILA_ORDER_READY_FIX`), and Wave 6 `857296de` dual-CCD Ryzen X3D soft CPU-set placement (`LARP_X3D_CCD`). |
+| **Darner (`TrustNo1/Darner`)** | `https://git.gtahub.st/TrustNo1/Darner` | `v2026.12.28.01` (`738fa445`), `ef80b712`, `e2862ff6`, `284e2daf` | Upstream-aligned Native build/packaging architecture (`apps/larp/build.rs`), Wave 6 `284e2daf` 4x `job_room.rs` pools (`TEQUILA_JOB_ROOM_4X`), and `rr.rs`/RT shared scratch buffer patterns (`TEQUILA_RT_SHARED_SCRATCH`). |
 | **polka (`polka-port/polka`)** | `https://git.gtahub.st/polka-port/polka` | `f4d6258c` (`f4d6258`), `18f2cd5` (`v1.2.0-native`), `2731d32b`, `d4371812` | Contiguous VA / row-stride fast path (`Taken::around` / `TEQUILA_SURE_ROW`, adapted with Wine guard and RAII `VirtualFree`), and opt-in Tier 2 4K borderless `Canvas::for_window` downscale + `pace::gameplay_length` cap rounding fix (`TEQUILA_POLKA_PRESENT_FIX`). |
-| **Water (`Champagne/Water`, `water-baseline`)** | `https://git.gtahub.st/Champagne/Water` | `11b47cd` | Fast render-target binding (`TargetBounds` / `TEQUILA_FAST_TARGET_BIND`) and linear scan on small file-texture heap lists (`Heap::places` / `TEQUILA_HEAP_LINEAR_SCAN`). |
-| **LarpSandwich Native FPS (`LarpSandwich_Native-FPS`, `native-baseline`)** | `LarpSandwich_Native-FPS` (`native-baseline/repo`) | `1384bf0`, `44d06ce`, `c2079cc`, `df0d0da`, `1aaf7a9`, `c494090`, `4291a93`, `5fac9b1`, `8f51de5`, `4902d03`, `8adb642` | Lock-free `Acquire` hot-hit pipeline `Made` cache (`LARP_PIPELINES_FAST_MADE`), AVX2+FMA SoA `Convolver` audio reverb (`LARP_REVERB_SIMD`), passive per-game `D3DSCache` SQLite WAL checkpointer (`1384bf0` / `LARP_JOURNAL_WAL`), and Wave 1–4 CPU/memory engineering patterns. |
-| **Beer-FPS-Fixes** | `https://git.gtahub.st/Skalle-Per/Beer-FPS-Fixes` | `31e0c61`, `0661e81`, `1c886a7`, `c476ca0`, `63dad9a` | Soundness gate methodology, sound `MaybeUninit` read-buffer pattern (`TEQUILA_READ_NO_ZERO`), and `0661e81` `DXCache` safety hardening (`BELOW_NORMAL` priority, exact mapped DB path, paired `.bin`/`.toc` pruning; `LARP_DXCACHE_GUARD` kept strictly opt-in `=1`). |
-| **Champagne / PinaColada** | `https://git.gtahub.st/Champagne/Champagne`, `https://git.gtahub.st/Champagne/PinaColada` | `213b88f` (`v2.CHAMPAGNE.35`), `531acde` (`v2.CHAMPAGNE.34`), `b447a27`, `a63b545` | 20 FPS `buffer_deadline`, opt-in Tier 2 4-way sync-pool lighting split (`213b88f` CN-3 / `TEQUILA_SYNC_LIGHTING_SPLIT`), and opt-in 4 GiB NVIDIA `DXCache` overflow guard design (`b447a27`). |
-| **Darner (`TrustNo1/Darner`)** | `https://git.gtahub.st/TrustNo1/Darner` | `v2026.12.28.01` (`738fa445`), `ef80b712`, `e2862ff6` | Upstream-aligned Native build/packaging architecture (`apps/larp/build.rs`), cache/residency research, and Wave 1–3 compatibility reference. |
-| **`fast-bcpack` (`0.2.1`)** | Vendored crate (`native/third-party/fast-bcpack-0.2.1`, **MIT OR Apache-2.0**) | `0.2.1` | Vendored BC7 texture transcoder patched in Wave 4 with safe high-water thread-local scratch reuse (`TEQUILA_BCPACK_FAST_SCRATCH`) without uninitialized `Vec::set_len`. |
-| **Golden Hour / `larp-frontier`** | CuddlyBlanket and contributors (GPL-3.0-or-later) | — | Opt-in deterministic flight benchmark route runner (`native/crates/tequila-pc/src/scene/route/bench.rs`), extended with `LARP_BENCH_END`, `LARP_BENCH_SHOTS`, `LARP_BENCH_BURST`, and `LARP_FRAME_TIMES_CSV`. |
+| **LarpSandwich Native FPS (`LarpSandwich_Native-FPS`)** | `LarpSandwich_Native-FPS` | `1384bf0`, `44d06ce`, `c2079cc`, `df0d0da`, `1aaf7a9`, `c494090`, `4291a93`, `5fac9b1`, `8f51de5`, `4902d03`, `8adb642` | AVX2+FMA SoA `Convolver` audio reverb (`LARP_REVERB_SIMD`), passive per-game `D3DSCache` SQLite WAL checkpointer (`1384bf0` / `LARP_JOURNAL_WAL`, hardened with clean shutdown in Wave 5), and Wave 1–5 CPU/memory engineering patterns. |
+| **Beer-FPS-Fixes** | `https://git.gtahub.st/Skalle-Per/Beer-FPS-Fixes` | `31e0c61`, `0661e81`, `c476ca0`, `63dad9a` | Soundness gate methodology, sound `MaybeUninit` read-buffer pattern (`TEQUILA_READ_NO_ZERO`), and `0661e81` `D3DSCache` WAL hardening (`BELOW_NORMAL` thread priority and exact mapped DB path resolution). |
+| **`fast-bcpack` (`0.2.1`)** | Vendored crate (`native/third-party/fast-bcpack-0.2.1`, **MIT OR Apache-2.0**) | `0.2.1` | Vendored BC7 texture transcoder (stripped of non-crate bloat in Wave 5) patched with safe reusable thread-local scratch buffer (`TEQUILA_BCPACK_FAST_SCRATCH`) without uninitialized `Vec::set_len`. |
+| **Golden Hour / `larp-frontier`** | CuddlyBlanket and contributors (GPL-3.0-or-later) | — | Opt-in deterministic flight benchmark route runner (`native/crates/tequila-pc/src/scene/route/bench.rs`), extended with `LARP_BENCH_END`, `LARP_BENCH_SHOTS`, `LARP_BENCH_BURST`, `LARP_BENCH_HDR_BEND`, and `LARP_FRAME_TIMES_CSV`. |
 
 ---
 
-## Wave 4 Active Lever Attribution Summary (`9e63b205`)
+## Wave 6 Active Lever Attribution Summary (`cc9fd6e9`)
 
 | Lever / Feature | Tier & Default | Donor / Origin | License |
 |---|---|---|---|
 | `TEQUILA_READ_NO_ZERO` (`system/reads.rs`) | Tier 0, ON | `Beer-FPS-Fixes` pattern + Tequila-FPS | GPL-3.0-or-later |
 | `TEQUILA_STORE_DIRECT_READ`, `TEQUILA_STREAMED_FAST_MAP` (`system/store.rs`, `streamed.rs`) | Tier 0, ON | Tequila-FPS (Wave 4A) | GPL-3.0-or-later |
-| `LARP_PIPELINES_FAST_MADE` (`render/pipelines.rs`) | Tier 0, ON | `LarpSandwich_Native-FPS` | GPL-3.0-or-later |
 | `TEQUILA_COMPILED_ZERO_COPY` (`render/compiled.rs`) | Tier 0, ON | Tequila-FPS (Wave 4A) | GPL-3.0-or-later |
-| `TEQUILA_FAST_TARGET_BIND` (`render/targets.rs`), `TEQUILA_HEAP_LINEAR_SCAN` (`render/files_card.rs`) | Tier 0, ON | `Champagne/Water` (`11b47cd`) | GPL-3.0-or-later |
+| `TEQUILA_FAST_TARGET_BIND` (`render/targets.rs`), `TEQUILA_HEAP_LINEAR_SCAN` (`render/files_card.rs`) | Tier 0, ON | Tequila-FPS (fast render-target bounds tracking and small-list linear heap scan) | GPL-3.0-or-later |
 | `TEQUILA_BARRIER_TEX_CACHE` (`render/layouts.rs`), `TEQUILA_RUN_CACHE` (`render/recorder.rs`), `TEQUILA_VIEWS_WORTH_FAST` (`render/views.rs`) | Tier 0, ON | `Nerr/larp-nerr` (`153911b`, `2ae5a4b`, `53e5a53`, `2e2e445`) | GPL-3.0-or-later |
-| `TEQUILA_VIEWS_FAST_VACANT` (`render/views.rs`) | Tier 0, ON | Tequila-FPS (Wave 4A) | GPL-3.0-or-later |
+| `TEQUILA_SUBMIT_WAIT_ELIDE` (`render/submit.rs`, `render/objects.rs`), `TEQUILA_ORDER_READY_FIX` (`engine/order.rs`), `LARP_X3D_CCD` (`system/threads.rs`) | Tier 0, ON (`auto`) | `Nerr/larp-nerr` (Pass 34A, Pass 38A, `857296de`) + Tequila-FPS Wave 6 | GPL-3.0-or-later |
+| `TEQUILA_JOB_ROOM_4X` (`engine/job_room.rs`), `TEQUILA_RT_SHARED_SCRATCH` (`render/rays.rs`, `structures.rs`, `rr.rs`, `estimate.rs`) | Tier 0, ON | `Darner` (`284e2daf`, `rr.rs`/RT scratch patterns) + Tequila-FPS Wave 6 | GPL-3.0-or-later |
+| `TEQUILA_VIEWS_COMING_EXACT` (`render/views.rs`), `TEQUILA_SL_TAG_NULL_CMD` (`render/streamline.rs`), `TEQUILA_PLACES_OWN_GUARD` (`render/places.rs`), `TEQUILA_RECORDER_FAST_CELL` (`render/recorder.rs`), `TEQUILA_FUTEX_FAST_WAKE` (`engine/futex.rs`), `TEQUILA_UPLOAD_CHUNKS_SCALE` (`render/files_card.rs`) | Tier 0, ON | Tequila-FPS (Wave 6) | GPL-3.0-or-later |
+| `TEQUILA_VIEWS_FAST_VACANT` (`render/views.rs`), `TEQUILA_PRESSURE_LOCKFREE_STATS` (`render/pressure.rs`), `TEQUILA_VIEWS_WORTH_PAGES` (`render/views.rs`), `TEQUILA_PT_SLOTS_DIRTY` (`render/views.rs`, `render/pt/gpu.rs`), `TEQUILA_TARGETS_LIST_CACHE` (`render/targets.rs`) | Tier 0, ON | Tequila-FPS (Waves 4A–5) | GPL-3.0-or-later |
 | `TEQUILA_SURE_ROW` (`render/space.rs`) | Tier 0, ON | `polka-port/polka` (`f4d6258`) + Tequila-FPS Wine/RAII safety | GPL-3.0-or-later |
-| `LARP_JOURNAL_WAL` (`render/journal.rs`) | Tier 0, ON | `LarpSandwich_Native-FPS` (`1384bf0`) + `Beer-FPS-Fixes` (`0661e81`) | GPL-3.0-or-later |
-| `LARP_DXCACHE_GUARD` (`render/journal.rs`) | Tier 0, **OFF** (opt-in) | `Champagne/PinaColada` (`b447a27`) + `Beer-FPS-Fixes` (`0661e81`) | GPL-3.0-or-later |
+| `LARP_JOURNAL_WAL` (`render/journal.rs`, `ending.rs`) | Tier 0, ON | `LarpSandwich_Native-FPS` (`1384bf0`) + `Beer-FPS-Fixes` (`0661e81`) + Tequila-FPS Wave 5 clean shutdown | GPL-3.0-or-later |
 | `TEQUILA_BCPACK_FAST_SCRATCH` (`third-party/fast-bcpack-0.2.1/src/rans.rs`) | Tier 0, ON | `fast-bcpack 0.2.1` + Tequila-FPS | MIT OR Apache-2.0 |
-| `TEQUILA_XMA_FAST_LOOP`, `TEQUILA_XMA_POOL` (`larp-formats/src/xma.rs`) | Tier 0, ON | Tequila-FPS | GPL-3.0-or-later |
+| `TEQUILA_XMA_FAST_LOOP`, `TEQUILA_XMA_POOL` (`larp-formats/src/xma.rs`) | Tier 0, ON | Tequila-FPS (Waves 4–6) | GPL-3.0-or-later |
 | `LARP_REVERB_SIMD` (`tequila-sound/src/reverb/convolver.rs`) | Tier 0, ON | `LarpSandwich_Native-FPS` | GPL-3.0-or-later |
-| 20 FPS `buffer_deadline` (`engine/buffer_deadline.rs`) | Tier 0, ON | `Champagne/Champagne` | GPL-3.0-or-later |
-| `TEQUILA_FILES_LOOK_OVER_BACKOFF` (`render/files.rs`) | Tier 1, ON | Tequila-FPS | GPL-3.0-or-later |
-| `TEQUILA_SYNC_LIGHTING_SPLIT` (`engine/split.rs`) | Tier 2, **OFF** (opt-in) | `Champagne/Champagne` (`213b88f` CN-3) | GPL-3.0-or-later |
+| `TEQUILA_BUFFER_DEADLINE_20FPS` (`engine/buffer_deadline.rs`) | Tier 0, ON | Upstream Tequila `buffer_deadline.rs` + Tequila-FPS (20 FPS timeout floor) | GPL-3.0-or-later |
+| `TEQUILA_FILES_LOOK_OVER_BACKOFF` (`render/files.rs`), `TEQUILA_MODS_SCOPED_JOB_HOOKS` (`mods.rs`, `mods/job_code.rs`), `TEQUILA_STREAMED_ADAPTIVE_KEPT` (`system/streamed.rs`) | Tier 1, ON | Tequila-FPS (Waves 4–6) | GPL-3.0-or-later |
+| `TEQUILA_SYNC_LIGHTING_SPLIT` (`engine/split.rs`) | Tier 2, **OFF** (opt-in) | Tequila-FPS (opt-in 4-way sync-pool lighting split) | GPL-3.0-or-later |
 | `TEQUILA_POLKA_PRESENT_FIX` (`render/canvas.rs`, `render/pace.rs`) | Tier 2, **OFF** (opt-in) | `polka-port/polka` (`18f2cd5`) | GPL-3.0-or-later |
 
 ---

@@ -142,7 +142,7 @@ impl Wanted {
 }
 
 /// Ours, in the order of [`CODE`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
     Keep,
     Mean,
@@ -184,7 +184,15 @@ type Groups = (Part, [u32; 2], u32);
 const PLACE: Groups = (Part::Place, [8, 9], 1);
 const GATHER: Groups = (Part::Gather, [5, 90], 1);
 
-/// What follows where reflections find nothing. (They read a point's own surface, and none of those beside it.)
+/// What follows where the engine resolves its light, over a picture of `groups` thread groups.
+/// Stack-allocated to avoid per-dispatch heap allocation: `Part::GatherMore` (`[450, 1]`) is
+/// required only ahead of `Part::Raise` (Darner `ee044498`, `W6-D11c`).
+fn behind_the_light(groups: [u32; 2]) -> [Groups; 4] {
+    [PLACE, GATHER, (Part::GatherMore, [450, 1], 1), (Part::Raise, groups, 1)]
+}
+
+/// What follows where reflections find nothing. (They read a point's own surface, and none of those
+/// beside it, so `Part::GatherMore` `[450, 1]` is skipped with bit-exact output; Darner `ee044498`.)
 fn behind_reflections(groups: [u32; 2]) -> [Groups; 3] {
     [PLACE, GATHER, (Part::Reflect, groups, 1)]
 }
@@ -220,7 +228,12 @@ pub(super) struct Estimate {
 
 impl Default for Estimate {
     fn default() -> Estimate {
-        Estimate { without_rays: AtomicBool::new(!crate::render::light::rays()), passes: OnceLock::new(), colours: Mutex::default(), said: AtomicU32::new(0) }
+        Estimate {
+            without_rays: AtomicBool::new(!crate::render::light::rays()),
+            passes: OnceLock::new(),
+            colours: Mutex::default(),
+            said: AtomicU32::new(0),
+        }
     }
 }
 
@@ -523,7 +536,6 @@ impl Recorder {
     /// # Safety
     /// The dispatch was recorded just now, with [`Recorder::arguments`]; the context's thread.
     pub(super) unsafe fn follow(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, plan: &Plan, role: Role) {
-        const GATHERED: [(Part, [u32; 2], u32); 3] = [PLACE, GATHER, (Part::GatherMore, [450, 1], 1)];
         let wanted = Wanted::now();
         if !wanted.follows(role) || role == Role::Misses && ctx!(self, pipe.values().1, u32) > SEEN_THROUGH {
             return;
@@ -550,7 +562,7 @@ impl Recorder {
                     let Some(depth) = self.depth_read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
                         return self.r.why("light estimate: no depth of the picture's size where the engine resolves its light");
                     };
-                    let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Raise, groups, 1)];
+                    let parts = behind_the_light(groups);
                     self.run_passes(list, &image, depth.slot, [wanted.share, 0.0], size, &parts);
                 }
                 Role::Keeps => self.run_passes(list, &image, image.slot, [wanted.share, 0.0], size, &[(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1)]),
@@ -586,7 +598,7 @@ impl Recorder {
             let (param, entry) = written(Role::Measures);
             let Some(i) = roots.table_at(param) else { return };
             let record = self.cell(1, i, entry).record;
-            let Some((address, bytes)) = (record != 0).then(|| self.r.views.bytes_shown(record)).flatten() else {
+            let Some((address, bytes)) = (record != 0).then(|| self.r.views.own_bytes_shown(record)).flatten() else {
                 return self.r.why("light estimate: no bytes where the engine measures light");
             };
             let count = ctx!(self, pipe.values().1, u32).min(u32::try_from(bytes / MEASURED).unwrap_or(u32::MAX));
@@ -684,5 +696,24 @@ impl Recorder {
         self.forget_state(0);
         self.say_once(Role::MirrorSky, [to.title.width as u32, to.title.height], wanted.share * wanted.mirror);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_rt_reflections_skip_unused_gather_more_pass() {
+        let has = |parts: &[Groups], part: Part| parts.iter().any(|&(p, ..)| p == part);
+        let light = behind_the_light([160, 90]);
+        let reflections = behind_reflections([80, 45]);
+
+        assert_eq!(light, [PLACE, GATHER, (Part::GatherMore, [450, 1], 1), (Part::Raise, [160, 90], 1)]);
+        assert_eq!(reflections, [PLACE, GATHER, (Part::Reflect, [80, 45], 1)]);
+
+        assert!(has(&light, Part::GatherMore) && has(&light, Part::Raise));
+        assert!(has(&reflections, Part::Place) && has(&reflections, Part::Gather) && has(&reflections, Part::Reflect));
+        assert!(!has(&reflections, Part::GatherMore) && !has(&reflections, Part::Raise));
     }
 }

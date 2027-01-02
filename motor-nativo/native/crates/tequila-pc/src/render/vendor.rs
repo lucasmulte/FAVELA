@@ -10,7 +10,8 @@
 //!   the sums themselves every card waits ([`super::recorder`], `sums_exposure`).
 //! * `LARP_RT_EMPTY_TRIANGLE` (AMD): the structure without instances holds one tiny triangle far outside the world. One of no instances is address zero to
 //!   AMD's driver, and a program that reads its data lost the card there (skuza-oss/vodka #3699, 585c9b7c, GPL-3.0-or-later).
-//! * `LARP_COPY_QUEUE_BARRIER` (`0`: AMD): no global barrier in the lists that copy the files' textures, on a queue that only copies. One there hung the
+//! * `LARP_COPY_QUEUE_BARRIER` (`0`: AMD; counts only with `LARP_PC_EH_REPAIRS=0`, for [`super::eh_repairs`] leaves them out on every maker's cards):
+//!   no global barrier in the lists that copy the files' textures, on a queue that only copies. One there hung the
 //!   copy engine of AMD's cards and removed the device in the classic renderers (Mandy 00899e89, underlight3d, GPL-3.0-or-later). What builds on another
 //!   texture is in a list handed in after that one's then.
 use std::sync::OnceLock;

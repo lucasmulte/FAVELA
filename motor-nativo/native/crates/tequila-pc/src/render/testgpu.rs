@@ -4,6 +4,7 @@ use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
@@ -53,7 +54,13 @@ impl Gpu {
                 }
             }
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+            // (`TEQUILA_TEST_WARP=1`: Windows' software device, for when the card is somebody else's.)
+            if std::env::var("TEQUILA_TEST_WARP").is_ok_and(|v| v == "1") {
+                let software: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter().ok()?;
+                D3D12CreateDevice(&software, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+            } else {
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+            }
             let device = device?;
             super::cvv::tried(&device);
             // (So that all that the tests record has it: `TEQUILA_TRAIL=1`.)

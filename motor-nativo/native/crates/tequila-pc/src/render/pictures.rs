@@ -31,7 +31,12 @@ fn wishes() -> MutexGuard<'static, Vec<Wish>> {
 /// Wants the window's picture as it will be a few frames from now, as the file `path`. Which frame that is. (Asked for the same file again, the wish
 /// before is forgotten.)
 pub fn want(path: &Path) -> u64 {
-    want_from(path, frames::so_far() + LATER, false)
+    want_with_photo(path, false)
+}
+
+/// Same as [`want`], with explicit `photo` (`bend`) flag for HDR highlight compression (`KNEE = 0.5`).
+pub(crate) fn want_with_photo(path: &Path, photo: bool) -> u64 {
+    want_from(path, frames::so_far() + LATER, photo)
 }
 
 /// Wants the next picture the window shows, for the game's Photo Mode: a few frames later the game tells of it.
@@ -51,7 +56,12 @@ pub(crate) fn next_frame() -> u64 {
 
 /// Wants frame `n` as the file `path`, of `half` the size or whole, and does not wait for it.
 pub(crate) fn keep(path: &Path, n: u64, half: bool) {
-    wish(Wish { path: path.to_owned(), from: n, photo: false, kept: true, half, taken: false, done: None });
+    keep_with_photo(path, n, half, false);
+}
+
+/// Same as [`keep`], with explicit `photo` (`bend`) flag for HDR highlight compression (`KNEE = 0.5`).
+pub(crate) fn keep_with_photo(path: &Path, n: u64, half: bool, photo: bool) {
+    wish(Wish { path: path.to_owned(), from: n, photo, kept: true, half, taken: false, done: None });
 }
 
 fn wish(wish: Wish) {

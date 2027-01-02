@@ -61,7 +61,7 @@ fn report_start() {
     }
 }
 
-/// Emit one concise startup summary of the Tequila-FPS master bisect switches and key toggle states.
+/// Emit one concise startup summary of the Tequila-FPS master bisect switches and all active toggle states.
 fn log_fps_switches() {
     use larp_core::fps::{self, Tier};
     let fmt_opt = |opt: Option<bool>| match opt {
@@ -71,27 +71,86 @@ fn log_fps_switches() {
     };
     let all = fmt_opt(fps::all_env());
     let tier2 = fmt_opt(fps::tier2_env());
+    // Evaluate all toggle states up front so no helper executes inside `tracing::info!`.
+    let read_no_zero = fps::enabled("TEQUILA_READ_NO_ZERO", Tier::Tier0, true);
+    let store_direct_read = fps::enabled("TEQUILA_STORE_DIRECT_READ", Tier::Tier0, true);
+    let streamed_fast_map = fps::enabled("TEQUILA_STREAMED_FAST_MAP", Tier::Tier0, true);
+    let compiled_zero_copy = fps::enabled("TEQUILA_COMPILED_ZERO_COPY", Tier::Tier0, true);
+    let fast_target_bind = fps::enabled("TEQUILA_FAST_TARGET_BIND", Tier::Tier0, true);
+    let barrier_tex_cache = fps::enabled("TEQUILA_BARRIER_TEX_CACHE", Tier::Tier0, true);
+    let run_cache = fps::enabled("TEQUILA_RUN_CACHE", Tier::Tier0, true);
+    let views_fast_vacant = fps::enabled("TEQUILA_VIEWS_FAST_VACANT", Tier::Tier0, true);
+    let views_worth_fast = fps::enabled("TEQUILA_VIEWS_WORTH_FAST", Tier::Tier0, true);
+    let heap_linear_scan = fps::enabled("TEQUILA_HEAP_LINEAR_SCAN", Tier::Tier0, true);
+    let sure_row = fps::enabled("TEQUILA_SURE_ROW", Tier::Tier0, true);
+    let journal_wal = fps::enabled("LARP_JOURNAL_WAL", Tier::Tier0, true);
+    let look_over_backoff = fps::enabled("TEQUILA_FILES_LOOK_OVER_BACKOFF", Tier::Tier1, true);
+    let sync_lighting_split = fps::enabled("TEQUILA_SYNC_LIGHTING_SPLIT", Tier::Tier2, false);
+    let polka_present_fix = fps::enabled("TEQUILA_POLKA_PRESENT_FIX", Tier::Tier2, false);
+    let buffer_deadline_20fps = fps::enabled("TEQUILA_BUFFER_DEADLINE_20FPS", Tier::Tier0, true);
+    let pressure_lockfree_stats = fps::enabled("TEQUILA_PRESSURE_LOCKFREE_STATS", Tier::Tier0, true);
+    let views_worth_pages = fps::enabled("TEQUILA_VIEWS_WORTH_PAGES", Tier::Tier0, true);
+    let views_coming_exact = fps::enabled("TEQUILA_VIEWS_COMING_EXACT", Tier::Tier0, true);
+    let pt_slots_dirty = fps::enabled("TEQUILA_PT_SLOTS_DIRTY", Tier::Tier0, true);
+    let targets_list_cache = fps::enabled("TEQUILA_TARGETS_LIST_CACHE", Tier::Tier0, true);
+    let submit_wait_elide = fps::enabled("TEQUILA_SUBMIT_WAIT_ELIDE", Tier::Tier0, true);
+    let sl_tag_null_cmd = fps::enabled("TEQUILA_SL_TAG_NULL_CMD", Tier::Tier0, true);
+    let xma_fast_loop = fps::enabled("TEQUILA_XMA_FAST_LOOP", Tier::Tier0, true);
+    let xma_pool = fps::enabled("TEQUILA_XMA_POOL", Tier::Tier0, true);
+    let reverb_simd = fps::enabled("LARP_REVERB_SIMD", Tier::Tier0, true)
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma");
+    let bcpack_fast_scratch = fps::enabled("TEQUILA_BCPACK_FAST_SCRATCH", Tier::Tier0, true);
+    let mods_scoped_job_hooks = fps::enabled("TEQUILA_MODS_SCOPED_JOB_HOOKS", Tier::Tier1, true);
+    let places_own_guard = fps::enabled("TEQUILA_PLACES_OWN_GUARD", Tier::Tier0, true);
+    let recorder_fast_cell = render::recorder::recorder_fast_cell_enabled();
+    let order_ready_fix = engine::order::order_ready_fix_enabled();
+    let futex_fast_wake = engine::futex::futex_fast_wake_enabled();
+    let streamed_adaptive_kept = system::streamed_adaptive_kept_enabled();
+    let rt_shared_scratch = render::rays::rt_shared_scratch_enabled();
+    let upload_chunks_scale = render::files_card::upload_chunks_scale_enabled();
+    let larp_x3d_ccd = system::x3d_ccd_state();
+    let larp_x3d_ccd_enabled = system::x3d_ccd_enabled();
     tracing::info!(
         all,
         tier2,
-        read_no_zero = fps::enabled("TEQUILA_READ_NO_ZERO", Tier::Tier0, true),
-        store_direct_read = fps::enabled("TEQUILA_STORE_DIRECT_READ", Tier::Tier0, true),
-        streamed_fast_map = fps::enabled("TEQUILA_STREAMED_FAST_MAP", Tier::Tier0, true),
-        fast_made = fps::enabled("LARP_PIPELINES_FAST_MADE", Tier::Tier0, true),
-        compiled_zero_copy = fps::enabled("TEQUILA_COMPILED_ZERO_COPY", Tier::Tier0, true),
-        fast_target_bind = fps::enabled("TEQUILA_FAST_TARGET_BIND", Tier::Tier0, true),
-        barrier_tex_cache = fps::enabled("TEQUILA_BARRIER_TEX_CACHE", Tier::Tier0, true),
-        run_cache = fps::enabled("TEQUILA_RUN_CACHE", Tier::Tier0, true),
-        views_fast_vacant = fps::enabled("TEQUILA_VIEWS_FAST_VACANT", Tier::Tier0, true),
-        views_worth_fast = fps::enabled("TEQUILA_VIEWS_WORTH_FAST", Tier::Tier0, true),
-        heap_linear_scan = fps::enabled("TEQUILA_HEAP_LINEAR_SCAN", Tier::Tier0, true),
-        sure_row = fps::enabled("TEQUILA_SURE_ROW", Tier::Tier0, true),
-        journal_wal = fps::enabled("LARP_JOURNAL_WAL", Tier::Tier0, true),
-        dxcache_guard = fps::enabled("LARP_DXCACHE_GUARD", Tier::Tier0, false),
-        look_over_backoff = fps::enabled("TEQUILA_FILES_LOOK_OVER_BACKOFF", Tier::Tier1, true),
-        sync_lighting_split = fps::enabled("TEQUILA_SYNC_LIGHTING_SPLIT", Tier::Tier2, false),
-        polka_present_fix = fps::enabled("TEQUILA_POLKA_PRESENT_FIX", Tier::Tier2, false),
-        buffer_deadline_20fps = !fps::all_disabled(),
+        read_no_zero,
+        store_direct_read,
+        streamed_fast_map,
+        compiled_zero_copy,
+        fast_target_bind,
+        barrier_tex_cache,
+        run_cache,
+        views_fast_vacant,
+        views_worth_fast,
+        heap_linear_scan,
+        sure_row,
+        journal_wal,
+        look_over_backoff,
+        sync_lighting_split,
+        polka_present_fix,
+        buffer_deadline_20fps,
+        pressure_lockfree_stats,
+        views_worth_pages,
+        views_coming_exact,
+        pt_slots_dirty,
+        targets_list_cache,
+        submit_wait_elide,
+        sl_tag_null_cmd,
+        xma_fast_loop,
+        xma_pool,
+        reverb_simd,
+        bcpack_fast_scratch,
+        mods_scoped_job_hooks,
+        places_own_guard,
+        recorder_fast_cell,
+        order_ready_fix,
+        futex_fast_wake,
+        streamed_adaptive_kept,
+        rt_shared_scratch,
+        upload_chunks_scale,
+        larp_x3d_ccd,
+        larp_x3d_ccd_enabled,
         "favela-fps: master TEQUILA_FPS_ALL={all} TEQUILA_FPS_TIER2={tier2}"
     );
 }
@@ -339,6 +398,8 @@ fn set_up() -> Result<Option<usize>, String> {
         crate::funcoes::previas::start();
         player::photos::install(base);
         let watch_storage = mods::title_watch::active() || mods::generic_data_rpf_watch();
+        // (Before the engine opens its files.)
+        mods::overlays::start(&at.game);
         system::install(title::BUILD, base, game, bbc_clients.active() || watch_storage)?;
         mods::truekeys_mod::start(&image, &at.game, &at.program);
         tequila_input::install(base, host)?;
@@ -376,6 +437,9 @@ fn set_up() -> Result<Option<usize>, String> {
     }
     // The title imports are complete now, including Native sound and video.
     mods::late_plugins::start(&image);
+    // Load NativeQuit after every plugin so exit_game sees it only when active.
+    // SAFETY: the title image is mapped and nothing of it has run yet.
+    unsafe { engine::install_exit_game(base) };
     // (After every mod that starts before the game: ours go in front of theirs, and the last row is then ours.)
     if achievements::pause::asked() || achievements::pause::exit_wanted() {
         let size = image.info().size_of_image as usize;
@@ -485,5 +549,18 @@ mod tests {
         }
         assert_eq!(said(Outer(inner)), "making the folder: the disk is full");
         assert_eq!(said("plain"), "plain");
+    }
+
+    #[test]
+    fn batch_6d_toggles_are_logged_at_startup() {
+        let source = include_str!("start.rs");
+        for needle in [
+            "streamed_adaptive_kept",
+            "rt_shared_scratch",
+            "upload_chunks_scale",
+            "larp_x3d_ccd",
+        ] {
+            assert!(source.contains(needle), "missing {needle} in start.rs::log_fps_switches");
+        }
     }
 }

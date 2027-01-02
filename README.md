@@ -120,7 +120,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.7.1**, com o motor <!--motor-0.7.1-->**motor a definir**<!--/motor-->:
+**Versão 0.7.1**, com o motor <!--motor-0.7.1-->FAVELA nativo (commit [`32e435d`](motor-nativo/LEIA-ME-FAVELA.md)) e, de reserva, o **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Consertos do Tequila 1.0.1 e 1.1.0 e melhorias do Tequila-FPS** no motor nativo: imagem, memória de vídeo, quedas e trabalho do processador.
 - **Não foi aberta por nós no jogo antes de publicar**, e ainda não medimos esta versão. Não prometemos mais FPS.

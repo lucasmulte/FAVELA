@@ -132,6 +132,7 @@ f9.shaders.left = 剩余 {0}
 f9.shaders.ready = 就绪
 f9.limit = 瓶颈
 f9.limit.cap = 帧率上限
+f9.limit.idle = 闲置省电
 f9.limit.none = 无
 f9.shared = 共享显存
 f9.low_1 = 1% 低帧

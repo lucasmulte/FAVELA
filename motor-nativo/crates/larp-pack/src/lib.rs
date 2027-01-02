@@ -472,10 +472,30 @@ impl Tight {
     }
 }
 
-/// The packed forms ([`PACKED`]) are disabled while `larp-shader` stays byte-for-byte
-/// identical to Classic 0.6.0 (so unchecked Native never invalidates Classic's shader cache).
-fn packed(_hash: u64, _stage: Stage, _container: &[u8], _native: &NativeProgram, _usual: &[Result<Made, Missing>]) -> Vec<Result<Made, Missing>> {
-    Vec::new()
+/// The packed forms ([`PACKED`]) of the program whose usual ones are in `usual`. One that cannot be made is none: the pair does without.
+fn packed(hash: u64, stage: Stage, container: &[u8], native: &NativeProgram, usual: &[Result<Made, Missing>]) -> Vec<Result<Made, Missing>> {
+    let stages: &[Stage] = match stage {
+        Stage::Mesh => &[Stage::Mesh],
+        Stage::Pixel => &[Stage::Pixel, Stage::Quad],
+        _ => &[],
+    };
+    let of = |stage: Stage| -> Option<Made> {
+        let usual = usual.iter().flatten().find(|m| m.stage == stage && m.form == USUAL)?;
+        let made = |code: Vec<u8>| Made { hash, stage, bindings: Vec::new(), code, ours: usual.ours, form: PACKED, note: None };
+        if usual.ours {
+            let host = replaced(&ours::packed(hash)?, container, native).ok()?;
+            return bindings::written(&host, native).is_ok_and(|b| b == usual.bindings).then(|| made(host.dxil));
+        }
+        // (Bound as the usual form is, whichever way that was: see `chosen`.)
+        [false, true].into_iter().find_map(|heap| {
+            let host = guarded(|| emit::translate_packed(container, stage == Stage::Quad, heap).map_err(|e| e.to_string())).ok()??;
+            bindings::written(&host, native).is_ok_and(|b| b == usual.bindings).then_some(host)
+        })
+        .map(|host| made(host.dxil))
+    };
+    // (A pixel program needs both of its forms so, or a pair would change with the mask.)
+    let made: Vec<Made> = stages.iter().filter_map(|&stage| of(stage)).collect();
+    if made.len() == stages.len() { made.into_iter().map(Ok).collect() } else { Vec::new() }
 }
 
 /// Program `hash` as Max Ray Tracing wants it, if it is one of the five that differ, looking its views up as the usual translation does. An error
@@ -937,6 +957,8 @@ pub fn make<C: AsRef<[u8]> + Sync>(
 }
 
 #[cfg(test)]
+mod packed_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -967,7 +989,7 @@ mod tests {
             files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
             all.finalize().to_hex()[..16].to_owned()
         };
-        const LOOKED_AT: &str = "2228e9dc5fd77221";
+        const LOOKED_AT: &str = "1652c645d0c1b416";
         assert_eq!(word(&MAKER), LOOKED_AT);
         // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));
@@ -998,7 +1020,10 @@ mod tests {
             }
             let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
             let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
-            *blake3::hash(format!("all {}{ours}{}", all.finalize().to_hex(), stretches()).as_bytes()).as_bytes()
+            // (The finer hair's two programs came later as well, on lines of their own.)
+            let version = of(blake3::hash(include_bytes!("strands.rs")).as_bytes());
+            let hair = strands::HASHES.iter().filter(|_| strands::enabled()).map(|hash| format!("\n{hash:016x} {version:016x}")).collect::<String>();
+            *blake3::hash(format!("all {}{ours}{hair}{}", all.finalize().to_hex(), stretches()).as_bytes()).as_bytes()
         };
         for (word, same) in [
             ("nvidia-32+half", true),

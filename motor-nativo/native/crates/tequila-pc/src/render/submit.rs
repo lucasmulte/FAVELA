@@ -47,6 +47,8 @@ use crate::d3d::err;
 #[path = "commands.rs"]
 mod commands;
 use commands::{Batch, Landings, Options};
+#[path = "submit_warm_eh.rs"]
+mod warm;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
 pub(crate) const QUEUES: usize = 5;
@@ -58,6 +60,275 @@ const ALONE: usize = QUEUES + 1;
 const LAST: usize = QUEUES + 2;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
+
+/// Opt-out toggle (`TEQUILA_SUBMIT_WAIT_ELIDE=0` or `TEQUILA_FPS_ALL=0`) for pre-flush
+/// 5-queue vector-clock wait elision.
+pub(super) fn submit_wait_elide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        larp_core::fps::enabled(
+            "TEQUILA_SUBMIT_WAIT_ELIDE",
+            larp_core::fps::Tier::Tier0,
+            true,
+        )
+    })
+}
+
+/// Recent strictly monotonic, causally ordered GPU writes retained per word so transitive
+/// wait elision still succeeds even after a newer write advances `last`.
+const RECENT_WRITES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum ElideReason {
+    Duplicate = 0,
+    Completed = 1,
+    SelfWrite = 2,
+    Transitive = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordWaitDecision {
+    Elided {
+        reason: ElideReason,
+        known: u64,
+        merge_vc: Option<[u64; QUEUES]>,
+        gpu_written: bool,
+    },
+    Wait {
+        stable: bool,
+        merge_vc: Option<[u64; QUEUES]>,
+    },
+}
+
+/// Per-queue 5-queue causal vector clock and monotonic fence lower bounds.
+///
+/// Soundness invariants:
+/// - `synced[which]` increments strictly on every causally tracked `Order::Write` executed
+///   directly on physical queue `which < QUEUES` (never on redirected `LAST` writes).
+/// - `synced[p]` (`p != which`) is a lower bound on the causal sequence of physical queue `p`
+///   guaranteed to have happened-before queue `which`'s current position via an unbroken chain
+///   of D3D12 `queue.Signal -> queue.Wait` or GPU-completed monotonic fences.
+/// - `known_words[addr] = (val, self_written)` holds only for stable (followed, monotonic,
+///   causally safe) fences within `word_epoch`.
+/// - Advancing `word_epoch` (any word rewind or unordered multi-writer) clears `known_words`.
+/// - Advancing `reset_epoch` (device reset / full epoch invalidation) clears both `synced`
+///   and `known_words`.
+#[derive(Default)]
+struct QueueClock {
+    synced: [u64; QUEUES],
+    known_words: HashMap<u64, (u64, bool)>,
+    word_epoch: u64,
+    reset_epoch: u64,
+}
+
+impl QueueClock {
+    #[inline]
+    fn sync_epochs(&mut self, word_epoch: u64, reset_epoch: u64) {
+        if self.reset_epoch != reset_epoch {
+            self.synced = [0; QUEUES];
+            self.known_words.clear();
+            self.reset_epoch = reset_epoch;
+            self.word_epoch = word_epoch;
+        } else if self.word_epoch != word_epoch {
+            self.known_words.clear();
+            self.word_epoch = word_epoch;
+        }
+    }
+
+    #[inline]
+    fn check_known(&mut self, address: u64, value: u64, word_epoch: u64, reset_epoch: u64) -> Option<ElideReason> {
+        self.sync_epochs(word_epoch, reset_epoch);
+        let &(known, self_written) = self.known_words.get(&address)?;
+        (known >= value).then_some(if self_written { ElideReason::SelfWrite } else { ElideReason::Duplicate })
+    }
+
+    #[inline]
+    fn record_write(&mut self, which: usize, word_epoch: u64, reset_epoch: u64) -> Option<[u64; QUEUES]> {
+        self.sync_epochs(word_epoch, reset_epoch);
+        let next = self.synced[which].checked_add(1)?;
+        self.synced[which] = next;
+        Some(self.synced)
+    }
+
+    #[inline]
+    fn merge_synced(&mut self, vc: [u64; QUEUES]) {
+        for (dst, src) in self.synced.iter_mut().zip(vc) {
+            if src > *dst {
+                *dst = src;
+            }
+        }
+    }
+
+    #[inline]
+    fn note_known(&mut self, address: u64, value: u64, self_written: bool) {
+        self.known_words
+            .entry(address)
+            .and_modify(|(v, sw)| {
+                if value > *v {
+                    *v = value;
+                    *sw = self_written;
+                }
+            })
+            .or_insert((value, self_written));
+    }
+}
+
+/// Per-word causal write history for 5-queue vector-clock wait elision.
+#[derive(Default)]
+struct WordClock {
+    last: u64,
+    /// True once a rewind, unordered concurrent writer, or non-5-queue (`LAST`) write occurs.
+    /// Permanently disables transitive and completed-fence elision on this word.
+    unstable: bool,
+    /// True once a strictly smaller value was ever written to this word.
+    ever_fell: bool,
+    /// Previous 5-queue GPU write `(producer_queue, producer_seq)`.
+    last_producer: Option<(u8, u64)>,
+    /// Ring of `(value, producer_queue, producer_seq, vc)` from strictly monotonic,
+    /// causally ordered 5-queue GPU writes.
+    recent_writes: [(u64, u8, u64, [u64; QUEUES]); RECENT_WRITES],
+    recent_next: u8,
+    /// True once any GPU `Order::Write` has targeted this word (used to preserve `idle_since`
+    /// semantics for completed GPU vs CPU waits).
+    gpu_written: bool,
+    /// True once any CPU `told()` has targeted this word (detects mixed CPU -> GPU writers).
+    cpu_written: bool,
+}
+
+impl WordClock {
+    fn clear_causal(&mut self) {
+        self.last_producer = None;
+        self.recent_writes = [(0, 0, 0, [0; QUEUES]); RECENT_WRITES];
+    }
+
+    /// Invalidates all causal history across a device reset / epoch boundary.
+    /// Sticky flags (`unstable`, `ever_fell`, `gpu_written`, `cpu_written`) remain set
+    /// because the underlying `Timeline` is retained in `Signals::all`.
+    fn reset(&mut self) {
+        self.clear_causal();
+        self.last = 0;
+    }
+
+    /// Records a 5-queue GPU `Order::Write`. Returns `true` if `word_epoch` must bump
+    /// to invalidate cached per-queue `known_words`.
+    fn on_gpu_write(&mut self, value: u64, producer: usize, vc: [u64; QUEUES]) -> bool {
+        self.gpu_written = true;
+        if value < self.last {
+            self.ever_fell = true;
+            self.unstable = true;
+            self.clear_causal();
+            self.last = value;
+            return true;
+        }
+        if self.cpu_written {
+            let was_stable = !self.unstable && !self.ever_fell;
+            self.unstable = true;
+            self.clear_causal();
+            self.last = value;
+            return was_stable;
+        }
+        if self.unstable {
+            self.last = value;
+            return false;
+        }
+        // Verify causal ordering against the previous GPU producer of this word.
+        // Same-queue writes satisfy `vc[producer] > prev_seq`; cross-queue ping-pong writes
+        // satisfy `vc[prev_p] >= prev_seq` iff this queue waited on the previous write first.
+        let ordered = self.last_producer.is_none_or(|(prev_p, prev_seq)| vc[usize::from(prev_p)] >= prev_seq);
+        if !ordered {
+            self.unstable = true;
+            self.clear_causal();
+            self.last = value;
+            return true;
+        }
+        if value > self.last {
+            let slot = usize::from(self.recent_next) % RECENT_WRITES;
+            self.recent_writes[slot] = (value, producer as u8, vc[producer], vc);
+            self.recent_next = ((slot + 1) % RECENT_WRITES) as u8;
+        }
+        self.last_producer = Some((producer as u8, vc[producer]));
+        self.last = value;
+        false
+    }
+
+    /// Records a GPU write executed outside the 5-queue clock (e.g., redirected to `LAST`).
+    /// Returns `true` if `word_epoch` must bump.
+    fn on_external_gpu_write(&mut self, value: u64) -> bool {
+        self.gpu_written = true;
+        let was_stable = !self.unstable && !self.ever_fell;
+        let fell = value < self.last;
+        if fell {
+            self.ever_fell = true;
+        }
+        self.unstable = true;
+        self.clear_causal();
+        self.last = value;
+        fell || was_stable
+    }
+
+    /// Records a CPU `told()` write. Pure single-thread monotonic CPU writes remain eligible
+    /// for completed-fence elision; rewinds or mixed CPU/GPU writers mark the word unstable.
+    fn on_cpu_told(&mut self, value: u64, same_writer_stable: bool) -> bool {
+        self.cpu_written = true;
+        if value < self.last {
+            self.ever_fell = true;
+            self.unstable = true;
+            self.clear_causal();
+            self.last = value;
+            return true;
+        }
+        if self.gpu_written || !same_writer_stable {
+            let was_stable = !self.unstable && !self.ever_fell;
+            self.unstable = true;
+            self.clear_causal();
+            self.last = value;
+            return was_stable;
+        }
+        self.last = value;
+        false
+    }
+
+    fn plan_wait(
+        &self,
+        followed: bool,
+        value: u64,
+        synced: &[u64; QUEUES],
+        completed: Option<u64>,
+        elide: bool,
+    ) -> WordWaitDecision {
+        let stable = followed && !self.unstable && !self.ever_fell;
+        let merge_vc = if stable {
+            self.recent_writes
+                .iter()
+                .find(|&&(w_val, _, seq, _)| w_val == value && seq != 0)
+                .map(|&(_, _, _, vc)| vc)
+        } else {
+            None
+        };
+        if elide && stable {
+            for &(w_val, producer, seq, vc) in &self.recent_writes {
+                if w_val >= value && seq != 0 && synced[usize::from(producer)] >= seq {
+                    return WordWaitDecision::Elided {
+                        reason: ElideReason::Transitive,
+                        known: w_val,
+                        merge_vc: merge_vc.or(Some(vc)),
+                        gpu_written: self.gpu_written,
+                    };
+                }
+            }
+            if let Some(done) = completed && done != u64::MAX && done >= value {
+                return WordWaitDecision::Elided {
+                    reason: ElideReason::Completed,
+                    known: done,
+                    merge_vc,
+                    gpu_written: self.gpu_written,
+                };
+            }
+        }
+        WordWaitDecision::Wait { stable, merge_vc }
+    }
+}
 
 /// The event is also woken by CPU writes. Neither that wake nor a polling timeout cancels a
 /// successful D3D12 registration. Each target is the sampled value + 1 on a queue-owned
@@ -255,6 +526,8 @@ struct Pair {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
     kind: usize,
+    /// How often its memory was begun anew ([`uses`]).
+    used: u32,
     /// It is begun, and the card is not through with it; and whether it was sent to a queue.
     begun: bool,
     sent: bool,
@@ -266,6 +539,22 @@ struct Pair {
     /// Overlap copies and views are borrowed by D3D12 until this list's landing.
     twins: Vec<Arc<overlap::Twin>>,
     textures: Vec<Arc<super::textures::Tex>>,
+}
+
+/// How often a list's memory is begun anew before new memory takes its place, 0: it is kept for good. vkd3d-proton gives none of it back when it
+/// is begun anew, so each stays as large as the longest list it ever held, and every one of them holds a long list some day: in an hour-long
+/// test drive that took 249 MiB of an RTX 3070's room, 22 with this. Not measured on Windows, so only under Wine by itself. `LARP_PC_LIST_USES=0`: never.
+fn uses() -> u32 {
+    static USES: OnceLock<u32> = OnceLock::new();
+    *USES.get_or_init(|| uses_of(std::env::var("LARP_PC_LIST_USES").ok().as_deref(), crate::panels::f1::base::rig::on_wine()))
+}
+
+fn uses_of(asked: Option<&str>, wine: bool) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(if wine { 100 } else { 0 })
+}
+
+fn is_old(used: u32, limit: u32) -> bool {
+    limit != 0 && used >= limit
 }
 
 /// What pairs kept for the card, on its way out. To drop the last of a texture or a room calls the driver or takes another lock: none of that
@@ -357,6 +646,8 @@ struct Going {
     signalled: u64,
     /// Last successful GPU wait or word signal on this physical queue. Never a CPU completion.
     ordered: Option<(u64, u64)>,
+    /// 5-queue causal vector clock and monotonic known-word bounds for pre-flush wait elision.
+    clock: QueueClock,
     /// No GPU work since the previous compute batch. Also check for a wait
     /// inserted by alone(), which holds end instead of this queue's going.
     idle_since: Option<u64>,
@@ -451,6 +742,8 @@ pub(crate) struct Counts {
     soon: AtomicU64,
     /// Lists that were begun anew when somebody wanted one, not ahead of that, and the microseconds that took.
     unready: AtomicU64,
+    /// Those that got new memory ([`uses`]).
+    renewed: AtomicU64,
     waited: AtomicU64,
 }
 
@@ -475,8 +768,11 @@ pub(crate) struct Submission {
     signals: Signals,
     coalesce: bool,
     across_lists: bool,
+    elide: bool,
     options: Options,
     defer_fences: bool,
+    /// Every call that hands lists over goes through this.
+    watch: warm::Watch,
     pub(crate) counts: Counts,
 }
 
@@ -500,7 +796,15 @@ impl Submission {
         let card = |queue: ID3D12CommandQueue, kind| -> Result<Card, String> {
             // SAFETY: a plain creation.
             let done = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for our lists"))?;
-            Ok(Card { queue, kind, done, issued: AtomicU64::new(0), completed: AtomicU64::new(0), going: Mutex::default(), landing: Mutex::default() })
+            Ok(Card {
+                queue,
+                kind,
+                done,
+                issued: AtomicU64::new(0),
+                completed: AtomicU64::new(0),
+                going: Mutex::default(),
+                landing: Mutex::default(),
+            })
         };
         let dispatch_type = dispatch_type(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
         tracing::info!("dispatch queues: async compute {}", if dispatch_type == D3D12_COMMAND_LIST_TYPE_COMPUTE { "on" } else { "off" });
@@ -534,8 +838,10 @@ impl Submission {
             signals,
             coalesce,
             across_lists: coalesce && super::dlss_inputs::says("LARP_PC_SUBMIT_COALESCE"),
+            elide: submit_wait_elide(),
             options: Options::new(),
             defer_fences: super::dlss_inputs::says("LARP_PC_SUBMIT_DEFER_FENCES"),
+            watch: warm::Watch::new(),
             counts: Counts::default(),
         })
     }
@@ -546,12 +852,39 @@ impl Submission {
     }
 
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
+    #[cfg(test)]
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
         let card = &self.cards[which];
         // (In front of the lock: these go when that is free again. What the queue is given stays under it, for the lock's order is the queue's.)
         let mut touched = TOUCHED.take();
-        let mut orders = orders.into_iter();
         let mut g = lock(&card.going);
+        self.go_locked(which, &mut g, orders, &mut touched, self.elide);
+        drop(g);
+        touched.clear();
+        TOUCHED.set(touched);
+    }
+
+    /// Runs every closed engine list from a single `ExecuteCommandLists` call under one `card.going`
+    /// lock acquisition and flushes once at the end.
+    pub(crate) fn go_batch(&self, which: usize, batches: impl IntoIterator<Item = Vec<Order>>) {
+        let card = &self.cards[which];
+        let mut touched = TOUCHED.take();
+        let mut g = lock(&card.going);
+        let elide = self.elide;
+        for orders in batches {
+            if !orders.is_empty() {
+                self.go_locked(which, &mut g, orders, &mut touched, elide);
+            }
+        }
+        self.flush_engine(which, &mut g, 2);
+        drop(g);
+        touched.clear();
+        TOUCHED.set(touched);
+    }
+
+    fn go_locked(&self, which: usize, g: &mut Going, orders: Vec<Order>, touched: &mut Touched, elide: bool) {
+        let card = &self.cards[which];
+        let mut orders = orders.into_iter();
         // Only examine an idle compute queue. Notes land on the CPU and a wait
         // decides below whether it needs a new completion point.
         if g.idle_since.is_some() && orders.as_slice().iter().any(|o| !self.coalesce || !matches!(o, Order::Wait { .. } | Order::Note { .. })) {
@@ -562,15 +895,15 @@ impl Submission {
         let mut prepared = 0;
         let count = orders.len();
         if !g.copies.is_empty() {
-            self.extend_copies(&mut g, &mut orders, &mut prepared, &mut touched, true);
+            self.extend_copies(g, &mut orders, &mut prepared, touched, true);
         }
         while let Some(order) = orders.next() {
             match order {
                 Order::Run(mut open) => {
                     if which == 0 && open.traces {
-                        self.join(&mut g);
+                        self.join(g);
                     }
-                    self.late(which, &mut g);
+                    self.late(which, g);
                     if prepared == 0 {
                         prepared = self.prepare_runs(card.kind, &mut open, orders.as_mut_slice());
                     }
@@ -594,21 +927,21 @@ impl Submission {
                                     continue;
                                 }
                                 // The predecessor ran but its end was discarded. End it before an independent list.
-                                if let Err(why) = self.end_split(&mut g) {
+                                if let Err(why) = self.end_split(g) {
                                     tracing::error!("PC renderer: could not end a split: {why}");
                                     without = open.name;
                                     self.give_back(open.number);
                                     continue;
                                 }
                             }
-                            if which == 0 && g.end && self.goes_ahead(&mut g, &open) {
-                                self.flush(0, &mut g);
+                            if which == 0 && g.end && self.goes_ahead(g, &open) {
+                                self.flush(0, g);
                                 g.copies.push((open, list));
                                 let first = orders.len() + 1 == count;
-                                self.extend_copies(&mut g, &mut orders, &mut prepared, &mut touched, first);
+                                self.extend_copies(g, &mut orders, &mut prepared, touched, first);
                                 continue;
                             }
-                            self.keeps_apart(which, &mut g, &mut open);
+                            self.keeps_apart(which, g, &mut open);
                             if self.signals.optimize {
                                 touched.extend(open.touch.take());
                             }
@@ -630,18 +963,62 @@ impl Submission {
                 }
                 Order::Beside(open) | Order::Late(open) if open.behind != 0 && open.behind == without => self.lost(open, &self.counts.torn),
                 Order::Late(open) => g.late.push(open),
-                Order::Beside(open) => self.beside(which, &mut g, open),
+                Order::Beside(open) => self.beside(which, g, open),
                 Order::Alone(open) if which != 0 => self.lost(open, &self.counts.wrong),
-                Order::Alone(open) => self.alone(&mut g, open),
+                Order::Alone(open) => self.alone(g, open),
                 Order::Wait { address, value } => {
-                    // Flush even a satisfied wait. The next graphics list must still
-                    // match g.led, and no command may move ahead of the queue wait.
-                    self.flush_engine(which, &mut g, 0);
-                    labels::went("waits", which, address, value);
                     let also = (which == 0 && g.end).then_some(&self.cards[LAST].queue);
-                    let one = (self.coalesce && also.is_none()).then_some(&mut *g);
-                    if self.signals.wait(&card.queue, also, address, value, one) {
-                        g.idle_since = None;
+                    if elide && also.is_none() && which < QUEUES {
+                        // Pre-flush wait elision: check whether this wait is already satisfied
+                        // before flushing `g.group` so redundant waits do not split ExecuteCommandLists.
+                        let (word_epoch, reset_epoch) = self.signals.epochs();
+                        if let Some(reason) = g.clock.check_known(address, value, word_epoch, reset_epoch) {
+                            self.signals.record_elided(reason, !g.group.is_empty(), self.coalesce);
+                            labels::went("waits-elided", which, address, value);
+                            continue;
+                        }
+                        match self.signals.plan_wait(address, value, &g.clock.synced, true) {
+                            WaitPlan::Elided { reason, known, merge_vc, gpu_written } => {
+                                g.clock.note_known(address, known, false);
+                                if let Some(vc) = merge_vc {
+                                    g.clock.merge_synced(vc);
+                                }
+                                if reason == ElideReason::Completed && gpu_written {
+                                    g.idle_since = None;
+                                }
+                                self.signals.record_elided(reason, !g.group.is_empty(), self.coalesce);
+                                labels::went("waits-elided", which, address, value);
+                            }
+                            WaitPlan::Wait { timeline, followed, stable, merge_vc } => {
+                                self.flush_engine(which, g, 0);
+                                labels::went("waits", which, address, value);
+                                let sent = self.signals.execute_wait(&card.queue, address, value, timeline, followed);
+                                g.idle_since = None;
+                                if sent {
+                                    if stable {
+                                        g.clock.note_known(address, value, false);
+                                        if self.coalesce {
+                                            g.ordered = Some((address, value));
+                                        }
+                                    }
+                                    if let Some(vc) = merge_vc {
+                                        g.clock.merge_synced(vc);
+                                    }
+                                }
+                            }
+                            WaitPlan::Unavailable => {
+                                self.flush_engine(which, g, 0);
+                                g.idle_since = None;
+                            }
+                        }
+                    } else {
+                        // OFF mode (or dual-queue overlap end wait): flush before `queue.Wait`.
+                        self.flush_engine(which, g, 0);
+                        labels::went("waits", which, address, value);
+                        let one = (self.coalesce && also.is_none()).then_some(&mut *g);
+                        if self.signals.wait(&card.queue, also, address, value, one) {
+                            g.idle_since = None;
+                        }
                     }
                 }
                 Order::Write { address, value } => {
@@ -649,43 +1026,59 @@ impl Submission {
                         // A signal releases work to other queues. Even if the
                         // recorder's normal tail was discarded, publish only after
                         // the returning barriers and any outstanding BLAS builds.
-                        if g.led.is_some() && let Err(why) = self.end_split(&mut g) {
+                        if g.led.is_some() && let Err(why) = self.end_split(g) {
                             tracing::error!("PC renderer: could not end a split before a word write: {why}");
                             return;
                         }
-                        self.join(&mut g);
+                        self.join(g);
                     }
-                    self.flush_engine(which, &mut g, 1);
+                    self.flush_engine(which, g, 1);
                     labels::went("writes", which, address, value);
                     let mut end = lock(&self.end);
                     if which == 0 && g.end {
                         end.words.insert(address);
-                        self.signals.write(&self.cards[LAST].queue, address, value, 0);
-                    } else {
-                        if end.words.contains(&address) && self.is_ahead(&mut end, which) {
-                            // (The card's fence for the word must not fall: the end's queue says this too, behind both.)
-                            g.signalled += 1;
-                            let last = &self.cards[LAST].queue;
-                            card.signal(g.signalled, self.options.idle_fences);
-                            // SAFETY: a fence that lives as long as `self`.
-                            let _ = unsafe { last.Wait(&card.done, g.signalled) };
-                            self.signals.write(last, address, value, 0);
+                        if elide {
+                            self.signals.write_external(&self.cards[LAST].queue, address, value, 0);
                         } else {
-                            let sent = self.signals.write(&card.queue, address, value, self.dependency(&end));
-                            if self.coalesce {
-                                g.ordered = sent.then_some((address, value));
+                            self.signals.write(&self.cards[LAST].queue, address, value, 0);
+                        }
+                    } else if end.words.contains(&address) && self.is_ahead(&mut end, which) {
+                        // (The card's fence for the word must not fall: the end's queue says this too, behind both.)
+                        g.signalled += 1;
+                        let last_queue = &self.cards[LAST].queue;
+                        card.signal(g.signalled, self.options.idle_fences);
+                        // SAFETY: a fence that lives as long as `self`.
+                        let _ = unsafe { last_queue.Wait(&card.done, g.signalled) };
+                        if elide {
+                            self.signals.write_external(last_queue, address, value, 0);
+                        } else {
+                            self.signals.write(last_queue, address, value, 0);
+                        }
+                    } else if elide && which < QUEUES {
+                        let (word_epoch, reset_epoch) = self.signals.epochs();
+                        let dep = self.dependency(&end);
+                        if let Some(vc) = g.clock.record_write(which, word_epoch, reset_epoch) {
+                            if self.signals.write_causal(&card.queue, address, value, dep, which, vc) {
+                                g.clock.note_known(address, value, true);
+                                if self.coalesce {
+                                    g.ordered = Some((address, value));
+                                }
                             }
+                        } else {
+                            self.signals.write_external(&card.queue, address, value, dep);
+                        }
+                    } else {
+                        let sent = self.signals.write(&card.queue, address, value, self.dependency(&end));
+                        if self.coalesce {
+                            g.ordered = sent.then_some((address, value));
                         }
                     }
                     drop(end);
-                    self.late(which, &mut g);
+                    self.late(which, g);
                 }
                 Order::Note { address, value } => g.batch.notes.push((address, value)),
             }
         }
-        drop(g);
-        touched.clear();
-        TOUCHED.set(touched);
     }
 
     /// Lists that waited for a word to go in front of them go out with the next call.
@@ -875,9 +1268,14 @@ impl Submission {
             g.group.push(Some(list.take(open.list)));
             g.ahead.ran.push((open.number, open.marks));
         }
-        let _ = self.mapper.before(&card.queue);
+        let held = self.watch.on().then(slow::Held::now);
         // SAFETY: closed graphics lists kept until this signal lands.
-        unsafe { card.queue.ExecuteCommandLists(&g.group) };
+        let took = self.watch.call(0, g.group.len(), || drop(self.mapper.before(&card.queue)), || unsafe { card.queue.ExecuteCommandLists(&g.group) });
+        if held.is_some() {
+            // (Else they are in no sum, as before there was a watch.)
+            self.took(took);
+        }
+        drop(held);
         card.enqueue(&mut g.ahead, Landing { n, ..Default::default() }, self.options.reuse);
         card.signal(n, self.options.idle_fences);
         // SAFETY: a fence that lives as long as `self`.
@@ -1118,6 +1516,7 @@ impl Submission {
     }
 
     /// That was all of a call of the engine's: it goes out.
+    #[cfg(test)]
     pub(crate) fn sent(&self, which: usize) {
         self.flush_engine(which, &mut lock(&self.cards[which].going), 2);
     }
@@ -1138,20 +1537,22 @@ impl Submission {
             return;
         }
         let queue = &self.cards[if which == 0 && g.end { LAST } else { which }].queue;
-        let began = Instant::now();
         let _held = slow::Held::now();
-        // (If that fails the device is gone, and the next call says it.)
-        let _ = self.mapper.before(queue);
+        // (If the wait for the mapper fails the device is gone, and the next call says it.)
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
-        unsafe { queue.ExecuteCommandLists(&g.group) };
+        let took = self.watch.call(which, g.group.len(), || drop(self.mapper.before(queue)), || unsafe { queue.ExecuteCommandLists(&g.group) });
         if labels::on() {
-            labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
+            labels::went("called", which, took.as_micros() as u64, g.group.len() as u64);
         }
         g.group.clear();
-        let elapsed = began.elapsed();
         self.counts.calls[which].fetch_add(1, Relaxed);
-        self.counts.microseconds.fetch_add(elapsed.as_micros() as u64, Relaxed);
-        slow::spent(On::Lists, elapsed);
+        self.took(took);
+    }
+
+    /// Lists were handed over, and that took so long.
+    fn took(&self, time: Duration) {
+        self.counts.microseconds.fetch_add(time.as_micros() as u64, Relaxed);
+        slow::spent(On::Lists, time);
     }
 
     /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
@@ -1223,6 +1624,7 @@ impl Submission {
         // Device removal is not completion. Leave the pairs intact for work()'s
         // device-loss path instead of recycling lists and their resources.
         if done.contains(&u64::MAX) {
+            self.signals.reset_clocks();
             // (Before the lists are anybody's again.)
             super::trail::stopped();
             return done;
@@ -1427,10 +1829,29 @@ impl Submission {
 
     /// Begins a pair anew that nobody uses.
     fn anew(&self, number: usize) -> Result<(), String> {
-        let (allocator, list) = {
-            let p = &lock(&self.pairs)[number];
-            (p.allocator.clone(), p.list.clone())
+        let (allocator, list, kind, old) = {
+            let p = &mut lock(&self.pairs)[number];
+            p.used = p.used.saturating_add(1);
+            (p.allocator.clone(), p.list.clone(), p.kind, is_old(p.used, uses()))
         };
+        if old {
+            let of = [D3D12_COMMAND_LIST_TYPE_DIRECT, self.dispatch_type][kind];
+            // SAFETY: a plain creation; the list is closed, the card is through with it, and nobody else has it.
+            let new: ID3D12CommandAllocator = unsafe {
+                let new = self.device.CreateCommandAllocator(of).map_err(err("new memory for a list"))?;
+                list.Reset(&new, None).map_err(err("a list again, with new memory"))?;
+                new
+            };
+            let before = {
+                let p = &mut lock(&self.pairs)[number];
+                p.used = 0;
+                std::mem::replace(&mut p.allocator, new)
+            };
+            // (The driver frees it here, not under the lock.)
+            drop((before, allocator));
+            self.counts.renewed.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         // SAFETY: the card is through with them, and nobody else has them.
         unsafe {
             allocator.Reset().map_err(err("a list's memory again"))?;
@@ -1496,12 +1917,12 @@ impl Submission {
         self.overlaps.all().iter().for_each(|l| tracing::info!("PC renderer: beside the end of a frame: {l}"));
         format!(
             "lists: {} run in {} calls, on the graphics queue, the four compute queues, the one for builds beside them ({} times a list waited for \
-             those, {} times they were through by then) and the two for the end of a frame{}, {} of them behind a word that others wait for; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
+             those, {} times they were through by then) and the two for the end of a frame{}, {} of them behind a word that others wait for; {:.1} ms in those calls; {} signals; {} lists made, {} given new memory, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} torn from the one they go on from; {}; the engine's threads waited for a queue {} times \
              (over at once + soon + woken + not woken), {:.0} ms asleep in all; {} times all but the end of a frame was through first; {} adjacent copies combined; \
-             {} empty compute batches shared a signal; compute calls at wait+write+send+signal: {}",
+             {} empty compute batches shared a signal; compute calls at wait+write+send+signal: {}{}",
             all(&c.ran),
             all(&c.calls),
             n(&c.joined),
@@ -1511,6 +1932,7 @@ impl Submission {
             n(&c.microseconds) as f64 / 1000.0,
             n(&c.signals),
             made,
+            n(&c.renewed),
             n(&c.unready),
             n(&c.waited) as f64 / 1000.0,
             c.longest.swap(0, Relaxed) / 1000,
@@ -1526,6 +1948,7 @@ impl Submission {
             n(&c.coalesced),
             n(&c.shared_signals),
             all(&c.compute_flushes),
+            self.watch.line(),
         )
     }
 }
@@ -1569,7 +1992,7 @@ impl Lists for Submission {
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
         let pair = Pair {
-            allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None,
+            allocator, list: list.clone(), kind, used: 0, begun: true, sent: false, since: Instant::now(), ending: None,
             holds: Vec::new(), twins: Vec::new(), textures: Vec::new(),
         };
         let number = {
@@ -1665,6 +2088,25 @@ struct Signal {
     timeline: Arc<Timeline>,
     /// Whether somebody signals the fence as the word is written: a queue, or [`Signals::told`].
     followed: bool,
+    /// Per-word 5-queue causal history for pre-flush wait elision.
+    clock: WordClock,
+}
+
+/// Decision made before flushing `Going::group` for an `Order::Wait`.
+enum WaitPlan {
+    Elided {
+        reason: ElideReason,
+        known: u64,
+        merge_vc: Option<[u64; QUEUES]>,
+        gpu_written: bool,
+    },
+    Wait {
+        timeline: Arc<Timeline>,
+        followed: bool,
+        stable: bool,
+        merge_vc: Option<[u64; QUEUES]>,
+    },
+    Unavailable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1736,6 +2178,13 @@ struct Signals {
     strange: AtomicU64,
     fell: AtomicU64,
     gone: AtomicU64,
+    /// Monotonically incremented whenever any word rewinds or becomes causally unsafe.
+    word_epoch: AtomicU64,
+    /// Monotonically incremented on device reset / full clock invalidation.
+    reset_epoch: AtomicU64,
+    /// Pre-flush wait elision breakdown: `[duplicate, completed, self_write, transitive]`.
+    elided: [AtomicU64; 4],
+    coalesced_flushes: AtomicU64,
 }
 
 impl Signals {
@@ -1761,7 +2210,161 @@ impl Signals {
             strange: AtomicU64::new(0),
             fell: AtomicU64::new(0),
             gone: AtomicU64::new(0),
+            word_epoch: AtomicU64::new(0),
+            reset_epoch: AtomicU64::new(0),
+            elided: [const { AtomicU64::new(0) }; 4],
+            coalesced_flushes: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    fn epochs(&self) -> (u64, u64) {
+        (self.word_epoch.load(Acquire), self.reset_epoch.load(Acquire))
+    }
+
+    /// Invalidates all per-word and per-queue causal clocks across a device reset / epoch boundary.
+    fn reset_clocks(&self) {
+        for s in lock(&self.all).values_mut() {
+            s.clock.reset();
+        }
+        self.reset_epoch.fetch_add(1, Release);
+    }
+
+    fn record_elided(&self, reason: ElideReason, saved_flush: bool, coalesce: bool) {
+        self.elided[reason as usize].fetch_add(1, Relaxed);
+        match reason {
+            ElideReason::Completed => {
+                self.completed_waits.fetch_add(1, Relaxed);
+            }
+            ElideReason::Duplicate | ElideReason::SelfWrite | ElideReason::Transitive => {
+                if coalesce {
+                    self.ordered_waits.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        if saved_flush {
+            self.coalesced_flushes.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn get_or_create<'a>(&self, all: &'a mut HashMap<u64, Signal>, address: u64, write: Option<Writer>) -> Option<&'a mut Signal> {
+        match all.entry(address) {
+            std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
+                let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+                let timeline = Arc::new(Timeline {
+                    fence,
+                    first: write,
+                    last: AtomicU64::new(0),
+                    may_rewind: AtomicBool::new(write.is_none()),
+                });
+                Some(e.insert(Signal { timeline, followed: false, clock: WordClock::default() }))
+            }
+        }
+    }
+
+    fn mark_followed(&self, s: &mut Signal, address: u64) {
+        if !std::mem::replace(&mut s.followed, true) {
+            // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
+            lock(&self.late).retain(|l| l.by_card || l.address != address);
+            if self.opt2 && let Some(place) = self.places(address).find(|p| p.get().is_none()) {
+                // (`all` is locked: nobody else takes the place, and no word comes here twice.)
+                let _ = place.set((address, s.timeline.clone()));
+            }
+        }
+    }
+
+    /// Inspects `address` before flushing `Going::group` for an `Order::Wait`.
+    fn plan_wait(&self, address: u64, value: u64, synced: &[u64; QUEUES], elide: bool) -> WaitPlan {
+        let mut all = lock(&self.all);
+        let Some(s) = self.get_or_create(&mut all, address, None) else {
+            return WaitPlan::Unavailable;
+        };
+        let completed = if elide && s.followed && !s.clock.unstable && !s.clock.ever_fell {
+            // SAFETY: a plain user-mode query of the D3D12 fence completed value.
+            Some(unsafe { s.timeline.fence.GetCompletedValue() })
+        } else {
+            None
+        };
+        match s.clock.plan_wait(s.followed, value, synced, completed, elide) {
+            WordWaitDecision::Elided { reason, known, merge_vc, gpu_written } => {
+                WaitPlan::Elided { reason, known, merge_vc, gpu_written }
+            }
+            WordWaitDecision::Wait { stable, merge_vc } => {
+                WaitPlan::Wait { timeline: s.timeline.clone(), followed: s.followed, stable, merge_vc }
+            }
+        }
+    }
+
+    fn execute_wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64, timeline: Arc<Timeline>, followed: bool) -> bool {
+        self.waits.fetch_add(1, Relaxed);
+        // SAFETY: a fence that lives as long as `self`, on the queues' device.
+        let sent = unsafe { queue.Wait(&timeline.fence, value) }.is_ok();
+        if (self.optimize || self.opt2) && followed {
+            return sent;
+        }
+        // SAFETY: a plain query.
+        let there = unsafe { timeline.fence.GetCompletedValue() >= value };
+        // (One that was set once and for all is waited for again and again.)
+        if !followed && !there {
+            // A writer could have appeared between plan_wait() and Wait(). Keep the same all -> late order
+            // so an old memory value can never be registered to signal a fence that now has a writer.
+            let all = lock(&self.all);
+            if !all.get(&address).is_some_and(|s| s.followed) {
+                self.strange.fetch_add(1, Relaxed);
+                self.is_late(Late { address, value, timeline, by_card: false, last: 0 });
+            }
+        }
+        sent
+    }
+
+    /// Shared helper for elision-tracked GPU `Order::Write`s: updates `WordClock`, signals the
+    /// D3D12 fence, and registers the memory mirror in global FIFO `Signals::late` (waking `work()`).
+    fn write_with(
+        &self,
+        queue: &ID3D12CommandQueue,
+        address: u64,
+        value: u64,
+        last: u64,
+        update_clock: impl FnOnce(&mut WordClock) -> bool,
+    ) -> Option<bool> {
+        self.writes.fetch_add(1, Relaxed);
+        let writer = Writer::Queue(queue.as_raw() as usize);
+        let (timeline, stable) = {
+            let mut all = lock(&self.all);
+            let s = self.get_or_create(&mut all, address, Some(writer))?;
+            s.timeline.writing(writer, value, &self.fell);
+            if update_clock(&mut s.clock) {
+                self.word_epoch.fetch_add(1, Release);
+            }
+            self.mark_followed(s, address);
+            (s.timeline.clone(), !s.clock.unstable && !s.clock.ever_fell)
+        };
+        // SAFETY: a fence that lives as long as `self`.
+        let sent = unsafe { queue.Signal(&timeline.fence, value) }.is_ok();
+        self.is_late(Late { address, value, timeline, by_card: true, last });
+        Some(stable && sent)
+    }
+
+    /// Signals a GPU `Order::Write` directly on one of the 5 engine queues and routes its
+    /// title-memory mirror through global `Signals::late`.
+    fn write_causal(
+        &self,
+        queue: &ID3D12CommandQueue,
+        address: u64,
+        value: u64,
+        last: u64,
+        producer: usize,
+        vc: [u64; QUEUES],
+    ) -> bool {
+        self.write_with(queue, address, value, last, |c| c.on_gpu_write(value, producer, vc)).unwrap_or(false)
+    }
+
+    /// Signals a GPU `Order::Write` executed outside the 5-queue vector clock (e.g., on `cards[LAST]`)
+    /// and routes its title-memory mirror through global `Signals::late`.
+    fn write_external(&self, queue: &ID3D12CommandQueue, address: u64, value: u64, last: u64) {
+        self.write_with(queue, address, value, last, |c| c.on_external_gpu_write(value));
     }
 
     /// Where the word may be among the known ones, in the order to look.
@@ -1786,27 +2389,10 @@ impl Signals {
             return Some((timeline.clone(), true));
         }
         let mut all = lock(&self.all);
-        let s = match all.entry(address) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
-                let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-                let timeline = Arc::new(Timeline {
-                    fence, first: write.map(|(writer, _)| writer), last: AtomicU64::new(0), may_rewind: AtomicBool::new(write.is_none()),
-                });
-                e.insert(Signal { timeline, followed: false })
-            }
-        };
+        let s = self.get_or_create(&mut all, address, write.map(|(writer, _)| writer))?;
         if let Some((writer, value)) = write {
             s.timeline.writing(writer, value, &self.fell);
-            if !std::mem::replace(&mut s.followed, true) {
-                // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
-                lock(&self.late).retain(|l| l.by_card || l.address != address);
-                if self.opt2 && let Some(place) = self.places(address).find(|p| p.get().is_none()) {
-                    // (`all` is locked: nobody else takes the place, and no word comes here twice.)
-                    let _ = place.set((address, s.timeline.clone()));
-                }
-            }
+            self.mark_followed(s, address);
         }
         Some((s.timeline.clone(), s.followed))
     }
@@ -1885,7 +2471,17 @@ impl Signals {
         self.told.fetch_add(1, Relaxed);
         // SAFETY: the calling thread's own ID.
         let writer = Writer::Cpu(unsafe { GetCurrentThreadId() });
-        let Some((timeline, _)) = self.fence(address, Some((writer, value))) else { return };
+        let timeline = {
+            let mut all = lock(&self.all);
+            let Some(s) = self.get_or_create(&mut all, address, Some(writer)) else { return };
+            s.timeline.writing(writer, value, &self.fell);
+            let same_writer_stable = !s.timeline.may_rewind.load(Acquire);
+            if s.clock.on_cpu_told(value, same_writer_stable) {
+                self.word_epoch.fetch_add(1, Release);
+            }
+            self.mark_followed(s, address);
+            s.timeline.clone()
+        };
         // SAFETY: as above.
         let _ = unsafe { timeline.fence.Signal(value) };
     }
@@ -1968,7 +2564,8 @@ impl Signals {
         let known = lock(&self.all).len();
         format!(
             "{known} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
-             writes of less than was there, {} words whose memory was gone; {} waits already complete; {} waits already ordered",
+             writes of less than was there, {} words whose memory was gone; {} waits already complete; {} waits already ordered; \
+             wait elision: dup={}, done={}, self={}, trans={}, coalesced_flushes={}",
             n(&self.waits),
             n(&self.writes),
             n(&self.told),
@@ -1977,6 +2574,11 @@ impl Signals {
             n(&self.gone),
             n(&self.completed_waits),
             n(&self.ordered_waits),
+            n(&self.elided[ElideReason::Duplicate as usize]),
+            n(&self.elided[ElideReason::Completed as usize]),
+            n(&self.elided[ElideReason::SelfWrite as usize]),
+            n(&self.elided[ElideReason::Transitive as usize]),
+            n(&self.coalesced_flushes),
         )
     }
 }
@@ -2601,6 +3203,7 @@ fn completed_waits_keep_list_boundaries_and_a_rewound_fence_blocks_again() {
     let Some(gpu) = testgpu::Gpu::get() else { return };
     for opt2 in [false, true] {
         let mut s = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        s.elide = false;
         s.signals.opt2 = opt2;
         let gate = AtomicU64::new(0);
         let address = gate.as_ptr() as u64;
@@ -2831,4 +3434,908 @@ fn a_batch_is_never_told_of_before_its_words() {
         assert_ne!(s.counts.longest.load(Relaxed), 0);
     }
     assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn a_lists_memory_is_kept_or_goes_after_so_many_uses() {
+    assert!([1, 1000, u32::MAX].iter().all(|&used| !is_old(used, 0)), "0 keeps it");
+    assert_eq!((1..=5).map(|used| is_old(used, 4)).collect::<Vec<_>>(), [false, false, false, true, true]);
+    assert_eq!([(None, true), (None, false), (Some("0"), true), (Some(" 1000 "), false), (Some("x"), true)].map(|(asked, wine)| uses_of(asked, wine)), [100, 0, 0, 1000, 100]);
+}
+
+#[cfg(test)]
+mod wait_elision_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Pure deterministic harness exercising the exact production `QueueClock` and `WordClock`
+    /// state machines in either ON (`elide = true`) or OFF (`elide = false`) mode without fighting `OnceLock`.
+    struct ClockHarness {
+        elide: bool,
+        queues: [QueueClock; QUEUES],
+        words: HashMap<u64, (bool, WordClock)>,
+        word_epoch: u64,
+        reset_epoch: u64,
+        elided_counts: [u64; 4],
+        waits_issued: u64,
+    }
+
+    impl ClockHarness {
+        fn new(elide: bool) -> Self {
+            Self {
+                elide,
+                queues: std::array::from_fn(|_| QueueClock::default()),
+                words: HashMap::new(),
+                word_epoch: 0,
+                reset_epoch: 0,
+                elided_counts: [0; 4],
+                waits_issued: 0,
+            }
+        }
+
+        fn write(&mut self, q: usize, addr: u64, val: u64) {
+            let vc = self.queues[q].record_write(q, self.word_epoch, self.reset_epoch).unwrap();
+            let (followed, wc) = self.words.entry(addr).or_default();
+            *followed = true;
+            if wc.on_gpu_write(val, q, vc) {
+                self.word_epoch += 1;
+            }
+            if !wc.unstable && !wc.ever_fell {
+                self.queues[q].note_known(addr, val, true);
+            }
+        }
+
+        fn write_external_gpu(&mut self, addr: u64, val: u64) {
+            let (followed, wc) = self.words.entry(addr).or_default();
+            *followed = true;
+            if wc.on_external_gpu_write(val) {
+                self.word_epoch += 1;
+            }
+        }
+
+        fn told(&mut self, addr: u64, val: u64, same_writer_stable: bool) {
+            let (followed, wc) = self.words.entry(addr).or_default();
+            *followed = true;
+            if wc.on_cpu_told(val, same_writer_stable) {
+                self.word_epoch += 1;
+            }
+        }
+
+        fn wait(&mut self, q: usize, addr: u64, val: u64, completed: Option<u64>) -> Option<ElideReason> {
+            if self.elide
+                && let Some(reason) = self.queues[q].check_known(addr, val, self.word_epoch, self.reset_epoch)
+            {
+                self.elided_counts[reason as usize] += 1;
+                return Some(reason);
+            }
+            let (followed, wc) = self.words.entry(addr).or_default();
+            match wc.plan_wait(*followed, val, &self.queues[q].synced, completed, self.elide) {
+                WordWaitDecision::Elided { reason, known, merge_vc, .. } => {
+                    self.queues[q].note_known(addr, known, false);
+                    if let Some(vc) = merge_vc {
+                        self.queues[q].merge_synced(vc);
+                    }
+                    self.elided_counts[reason as usize] += 1;
+                    Some(reason)
+                }
+                WordWaitDecision::Wait { stable, merge_vc } => {
+                    self.waits_issued += 1;
+                    if self.elide {
+                        self.queues[q].sync_epochs(self.word_epoch, self.reset_epoch);
+                        if stable {
+                            self.queues[q].note_known(addr, val, false);
+                        }
+                        if let Some(vc) = merge_vc {
+                            self.queues[q].merge_synced(vc);
+                        }
+                    }
+                    None
+                }
+            }
+        }
+
+        fn is_unstable(&self, addr: u64) -> bool {
+            self.words.get(&addr).is_some_and(|(followed, wc)| !followed || wc.unstable || wc.ever_fell)
+        }
+
+        fn reset(&mut self) {
+            for (_, wc) in self.words.values_mut() {
+                wc.reset();
+            }
+            self.reset_epoch += 1;
+        }
+    }
+
+    #[test]
+    fn wait_elision_all_five_queues_reasons_and_negative_cases() {
+        let mut on = ClockHarness::new(true);
+        let mut off = ClockHarness::new(false);
+
+        let check = |on: &mut ClockHarness, off: &mut ClockHarness, q: usize, addr: u64, val: u64, done: Option<u64>, expected: Option<ElideReason>| {
+            assert_eq!(on.wait(q, addr, val, done), expected, "ON mismatch q={q} addr={addr} val={val} done={done:?}");
+            assert_eq!(off.wait(q, addr, val, done), None, "OFF must never elide q={q} addr={addr} val={val}");
+        };
+
+        // 1. Self-write elision on Q0; value above self-write must NOT elide.
+        on.write(0, 0x100, 10);
+        off.write(0, 0x100, 10);
+        check(&mut on, &mut off, 0, 0x100, 10, None, Some(ElideReason::SelfWrite));
+        check(&mut on, &mut off, 0, 0x100, 7, None, Some(ElideReason::SelfWrite));
+        check(&mut on, &mut off, 0, 0x100, 11, None, None);
+
+        // 2. Duplicate wait elision on Q1; exceeding value must NOT elide.
+        check(&mut on, &mut off, 1, 0x100, 10, None, None);
+        check(&mut on, &mut off, 1, 0x100, 10, None, Some(ElideReason::Duplicate));
+        check(&mut on, &mut off, 1, 0x100, 8, None, Some(ElideReason::Duplicate));
+        check(&mut on, &mut off, 1, 0x100, 11, None, None);
+
+        // 3. Full 5-queue transitive chain: Q4 -> Q3 -> Q2 -> Q1 -> Q0.
+        for h in [&mut on, &mut off] {
+            h.write(4, 0x400, 1);
+            h.write(4, 0x401, 2);
+        }
+        check(&mut on, &mut off, 3, 0x401, 2, None, None);
+        for h in [&mut on, &mut off] {
+            h.write(3, 0x300, 1);
+        }
+        check(&mut on, &mut off, 2, 0x300, 1, None, None);
+        for h in [&mut on, &mut off] {
+            h.write(2, 0x200, 1);
+        }
+        check(&mut on, &mut off, 1, 0x200, 1, None, None);
+        for h in [&mut on, &mut off] {
+            h.write(1, 0x101, 1);
+        }
+        check(&mut on, &mut off, 0, 0x101, 1, None, None);
+        // Q0 transitively ordered after Q4's 0x400=1 and 0x401=2, Q3's 0x300=1, and Q2's 0x200=1.
+        check(&mut on, &mut off, 0, 0x400, 1, None, Some(ElideReason::Transitive));
+        check(&mut on, &mut off, 0, 0x401, 2, None, Some(ElideReason::Transitive));
+        check(&mut on, &mut off, 0, 0x300, 1, None, Some(ElideReason::Transitive));
+        check(&mut on, &mut off, 0, 0x200, 1, None, Some(ElideReason::Transitive));
+
+        // 4. Non-transitive negative cases: value exceeds transitive clock, missing chain, unfollowed word.
+        for h in [&mut on, &mut off] {
+            h.write(4, 0x401, 3);
+            h.write(2, 0x201, 1);
+        }
+        check(&mut on, &mut off, 0, 0x401, 3, None, None);
+        check(&mut on, &mut off, 0, 0x201, 1, None, None);
+        check(&mut on, &mut off, 3, 0x999, 1, Some(10), None); // Unfollowed word must NOT elide.
+
+        // 5. Already GPU-completed wait vs device-removed u64::MAX sentinel.
+        for h in [&mut on, &mut off] {
+            h.write(2, 0x500, 5);
+        }
+        check(&mut on, &mut off, 3, 0x500, 5, Some(u64::MAX), None); // Device removed must NOT elide!
+        check(&mut on, &mut off, 4, 0x500, 5, Some(5), Some(ElideReason::Completed));
+
+        // 6. Rewind invalidates known_words and blocks completed/duplicate elision.
+        for h in [&mut on, &mut off] {
+            h.write(0, 0x600, 5);
+        }
+        check(&mut on, &mut off, 1, 0x600, 5, None, None);
+        for h in [&mut on, &mut off] {
+            h.write(0, 0x600, 2); // Rewind!
+        }
+        check(&mut on, &mut off, 1, 0x600, 3, Some(5), None);
+        check(&mut on, &mut off, 0, 0x600, 2, Some(5), None);
+
+        // 7. Unordered concurrent multi-writer disables elision; causally-ordered ping-pong stays valid.
+        for h in [&mut on, &mut off] {
+            h.write(0, 0x700, 1);
+            h.write(1, 0x700, 2); // Q1 did NOT wait on Q0's 0x700=1 -> unordered!
+        }
+        check(&mut on, &mut off, 2, 0x700, 2, Some(2), None);
+
+        for h in [&mut on, &mut off] {
+            h.write(0, 0x710, 1);
+            h.write(0, 0x711, 1);
+        }
+        check(&mut on, &mut off, 1, 0x711, 1, None, None);
+        for h in [&mut on, &mut off] {
+            h.write(1, 0x711, 2); // Q1 waited on Q0's 0x711=1 -> causally ordered ping-pong!
+        }
+        check(&mut on, &mut off, 2, 0x711, 2, None, None);
+        check(&mut on, &mut off, 2, 0x710, 1, None, Some(ElideReason::Transitive));
+
+        // 8. External non-5-queue (LAST) write disables elision on that word.
+        for h in [&mut on, &mut off] {
+            h.write(0, 0x720, 1);
+            h.write_external_gpu(0x720, 2);
+        }
+        check(&mut on, &mut off, 0, 0x720, 2, Some(2), None);
+
+        // 9. Device reset / epoch invalidation: nothing may elide across reset!
+        on.reset();
+        off.reset();
+        check(&mut on, &mut off, 0, 0x100, 1, None, None);
+        check(&mut on, &mut off, 1, 0x100, 1, None, None);
+        check(&mut on, &mut off, 0, 0x400, 1, None, None);
+        check(&mut on, &mut off, 2, 0x710, 1, None, None);
+        assert!(on.elided_counts.iter().all(|&c| c > 0), "all 4 reasons exercised: {:?}", on.elided_counts);
+        assert_eq!(off.elided_counts, [0; 4]);
+    }
+
+    #[test]
+    fn differential_on_vs_off_happens_before_equivalence_across_five_queue_dags() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn range(&mut self, n: usize) -> usize {
+                (self.next() as usize) % n
+            }
+        }
+
+        // Reachability check: returns true iff `target` happens-before `from` via ON's DAG edges.
+        fn reaches(parents: &[Vec<usize>], from: usize, target: usize) -> bool {
+            let mut seen = vec![false; parents.len()];
+            let mut stack = vec![from];
+            seen[from] = true;
+            while let Some(u) = stack.pop() {
+                if u == target {
+                    return true;
+                }
+                for &p in &parents[u] {
+                    if !seen[p] {
+                        seen[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            false
+        }
+
+        let mut total_on_elided = [0u64; 4];
+        let mut total_off_waits = 0u64;
+        let mut total_on_waits = 0u64;
+
+        for seed in 1..=120u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut on = ClockHarness::new(true);
+            let mut off = ClockHarness::new(false);
+
+            const WORDS: usize = 8;
+            let addrs: [u64; WORDS] = std::array::from_fn(|i| 0x1000 + (i as u64) * 8);
+            let mut next_val = [0u64; WORDS];
+            // Simulated GPU DAG for ON mode (only FIFO + non-elided Wait edges) and completion state.
+            let mut on_parents: Vec<Vec<usize>> = Vec::new();
+            let mut queue_nodes: [Vec<usize>; QUEUES] = Default::default();
+            let mut queue_completed: [usize; QUEUES] = [0; QUEUES];
+            let mut node_completed: Vec<bool> = Vec::new();
+            // Per-node metadata: if Write -> Some((word_idx, val)).
+            let mut node_write: Vec<Option<(usize, u64)>> = Vec::new();
+            // All writes in current epoch: word_idx -> Vec<(val, node_id)>.
+            let mut word_writes: [Vec<(u64, usize)>; WORDS] = Default::default();
+            let mut completed_fence = [0u64; WORDS];
+
+            for step in 0..55 {
+                let kind = rng.range(100);
+                if kind < 3 {
+                    // Device reset / epoch invalidation.
+                    on.reset();
+                    off.reset();
+                    on_parents.clear();
+                    queue_nodes = Default::default();
+                    queue_completed = [0; QUEUES];
+                    node_completed.clear();
+                    node_write.clear();
+                    word_writes = Default::default();
+                    completed_fence = [0; WORDS];
+                    next_val = [0; WORDS];
+                    continue;
+                }
+                if kind < 15 {
+                    // Advance simulated GPU completion on a random queue when all its DAG parents are complete.
+                    let q = rng.range(QUEUES);
+                    while queue_completed[q] < queue_nodes[q].len() {
+                        let id = queue_nodes[q][queue_completed[q]];
+                        if on_parents[id].iter().all(|&p| node_completed[p]) {
+                            node_completed[id] = true;
+                            if let Some((w, val)) = node_write[id] {
+                                completed_fence[w] = val;
+                            }
+                            queue_completed[q] += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if kind < 55 {
+                    // Emit a GPU Write on one of the 5 queues (occasionally a rewind).
+                    let q = rng.range(QUEUES);
+                    let w = rng.range(WORDS);
+                    let rewind = rng.range(25) == 0 && next_val[w] > 1;
+                    let val = if rewind {
+                        next_val[w] - 1
+                    } else {
+                        next_val[w] += 1;
+                        next_val[w]
+                    };
+                    let id = on_parents.len();
+                    let mut parents = Vec::new();
+                    if let Some(&prev) = queue_nodes[q].last() {
+                        parents.push(prev);
+                    }
+                    on_parents.push(parents);
+                    node_completed.push(false);
+                    node_write.push(Some((w, val)));
+                    queue_nodes[q].push(id);
+                    word_writes[w].push((val, id));
+                    on.write(q, addrs[w], val);
+                    off.write(q, addrs[w], val);
+                } else {
+                    // Emit a Wait on one of the 5 queues targeting a word/value from recent writes.
+                    let q = rng.range(QUEUES);
+                    let w = rng.range(WORDS);
+                    if word_writes[w].is_empty() {
+                        continue;
+                    }
+                    let pick = rng.range(word_writes[w].len());
+                    let (target_val, _) = word_writes[w][pick];
+                    let completed = Some(completed_fence[w]);
+                    let was_unstable = on.is_unstable(addrs[w]);
+
+                    let id = on_parents.len();
+                    let mut parents = Vec::new();
+                    if let Some(&prev) = queue_nodes[q].last() {
+                        parents.push(prev);
+                    }
+                    let elided_on = on.wait(q, addrs[w], target_val, completed);
+                    let elided_off = off.wait(q, addrs[w], target_val, completed);
+                    assert_eq!(elided_off, None, "OFF mode must never elide");
+
+                    if was_unstable {
+                        assert_eq!(elided_on, None, "seed={seed} step={step}: unstable word {w} must never elide");
+                    }
+
+                    // Earliest write with `w_val >= target_val` is the causal prerequisite enforced by OFF mode.
+                    let req = word_writes[w].iter().find(|&&(v, _)| v >= target_val).map(|&(_, nid)| nid);
+                    if elided_on.is_none()
+                        && let Some(req_id) = req
+                    {
+                        parents.push(req_id);
+                    }
+                    on_parents.push(parents);
+                    node_completed.push(false);
+                    node_write.push(None);
+                    queue_nodes[q].push(id);
+
+                    // Soundness invariant: every dependency OFF mode enforced MUST hold in ON mode,
+                    // either because `req_id` already completed on the GPU before submission OR via
+                    // a strict happens-before path in ON's DAG!
+                    if let Some(req_id) = req {
+                        let satisfied = node_completed[req_id] || reaches(&on_parents, id, req_id);
+                        assert!(
+                            satisfied,
+                            "seed={seed} step={step} q={q} word={w} val={target_val} elided={elided_on:?}: \
+                             ON mode dropped a required happens-before edge to write node {req_id}!"
+                        );
+                    }
+                }
+            }
+
+            for i in 0..4 {
+                total_on_elided[i] += on.elided_counts[i];
+            }
+            total_off_waits += off.waits_issued;
+            total_on_waits += on.waits_issued;
+        }
+
+        assert!(total_on_waits < total_off_waits, "ON should issue fewer waits ({total_on_waits} vs {total_off_waits})");
+        assert!(
+            total_on_elided.iter().all(|&c| c > 0),
+            "every elision reason (dup, done, self, trans) should fire across DAG suite: {total_on_elided:?}"
+        );
+    }
+
+    /// Headless 2-thread `Barrier` concurrency test on `Word::reached`, `Landings`,
+    /// and batched free-pool return (verifying zero lost/duplicated list indices and
+    /// zero deadlock even without a D3D12 device).
+    #[test]
+    fn concurrent_landings_and_free_pool_barrier() {
+        const ROUNDS: u64 = 128;
+        const PER_BATCH: usize = 4;
+        const POOL_SIZE: usize = 16;
+
+        let landings = Mutex::new(Landings::default());
+        let free = Mutex::new((0..POOL_SIZE).collect::<Vec<_>>());
+        let more = (Mutex::new(false), Condvar::new());
+        let notes: [AtomicU32; PER_BATCH] = Default::default();
+        let done = Arc::<Word>::default();
+        let barrier = Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            // Consumer / follower thread mimicking `Submission::land()`.
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    barrier.wait();
+                    loop {
+                        let maybe = lock(&landings).pending.pop_front();
+                        if let Some(l) = maybe {
+                            for &(address, value) in &l.batch.notes {
+                                // SAFETY: points to `notes` on the stack, alive across `scope`.
+                                unsafe { AtomicU32::from_ptr(address as *mut u32) }.store(value, Release);
+                            }
+                            lock(&free).extend(l.batch.ran.iter().map(|r| r.0));
+                            if !std::mem::replace(&mut *lock(&more.0), true) {
+                                more.1.notify_one();
+                            }
+                            if let Some((word, value)) = l.word {
+                                word.reached(value);
+                            }
+                            lock(&landings).recycle(l.batch.empty());
+                            if l.n == round {
+                                break;
+                            }
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            });
+
+            // Producer thread mimicking `Submission::signal()` + list open/recycle.
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    let mut taken = Vec::with_capacity(PER_BATCH);
+                    while taken.len() < PER_BATCH {
+                        if let Some(id) = lock(&free).pop() {
+                            taken.push(id);
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    let mut batch = Batch::default();
+                    batch.ran.extend(taken.into_iter().map(|id| (id, Vec::new())));
+                    batch.notes.extend(notes.iter().map(|w| (w.as_ptr() as u64, round as u32)));
+                    lock(&landings).pending.push_back(Landing {
+                        n: round,
+                        batch,
+                        word: Some((done.clone(), round)),
+                        ..Default::default()
+                    });
+                    barrier.wait();
+                    done.wait(round);
+                    for (i, w) in notes.iter().enumerate() {
+                        assert_eq!(w.load(Acquire), round as u32, "lost/late note {i} at round {round}");
+                    }
+                }
+            });
+        });
+
+        let mut returned = lock(&free).clone();
+        returned.sort_unstable();
+        let expected: Vec<usize> = (0..POOL_SIZE).collect();
+        assert_eq!(returned, expected, "command list indices lost or duplicated under concurrent batched return");
+        assert!(lock(&landings).pending.is_empty());
+        assert_eq!(done.now(), ROUNDS);
+    }
+
+    /// 2-thread `Barrier` concurrency test against real `Submission` exercising `go_batch()`,
+    /// global `Signals::late` mirroring, `land()`, and `all_ready()` concurrently.
+    #[test]
+    fn concurrent_submission_go_batch_and_signals_late_barrier() {
+        const WAVES: u64 = 64;
+        const LISTS_PER_WAVE: usize = 4;
+
+        let Some(gpu) = testgpu::Gpu::get() else { return };
+        let mut s = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        s.elide = true;
+        let words: [AtomicU64; LISTS_PER_WAVE] = Default::default();
+        let done = Arc::<Word>::default();
+        let barrier = Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            let s_ref = &s;
+            let words_ref = &words;
+            let done_ref = &done;
+            let barrier_ref = &barrier;
+
+            // Follower + resetter thread.
+            scope.spawn(move || {
+                for wave in 1..=WAVES {
+                    barrier_ref.wait();
+                    let start = Instant::now();
+                    while done_ref.now() < wave {
+                        assert!(start.elapsed() < Duration::from_secs(10), "deadlock/stall at wave {wave}");
+                        s_ref.land();
+                        assert!(s_ref.all_ready());
+                        std::thread::yield_now();
+                    }
+                }
+                assert!(s_ref.all_ready());
+            });
+
+            // Producer thread submitting batched engine lists + `Order::Write`s.
+            scope.spawn(move || {
+                for wave in 1..=WAVES {
+                    let batches = (0..LISTS_PER_WAVE).map(|i| {
+                        let open = s_ref.open(false).unwrap();
+                        // SAFETY: fresh empty closed graphics list.
+                        unsafe { open.list.Close() }.unwrap();
+                        vec![
+                            Order::Run(open),
+                            Order::Write { address: words_ref[i].as_ptr() as u64, value: wave },
+                        ]
+                    });
+                    s_ref.go_batch(0, batches);
+                    s_ref.signal(0, done_ref, wave);
+                    barrier_ref.wait();
+                    done_ref.wait(wave);
+                    for (i, w) in words_ref.iter().enumerate() {
+                        assert_eq!(w.load(Acquire), wave, "lost write {i} at wave {wave}");
+                    }
+                }
+            });
+        });
+
+        assert!(!s.signals.any_late(), "all late writes should be mirrored once waves land");
+        let total_pairs = lock(&s.pairs).len();
+        assert!(total_pairs > 0 && lock(&s.pairs).iter().all(|p| !p.begun && !p.sent));
+        let mut pooled: Vec<usize> = lock(&s.free[0]).iter().chain(lock(&s.ready[0]).iter()).copied().collect();
+        pooled.sort_unstable();
+        let expected: Vec<usize> = (0..total_pairs).collect();
+        assert_eq!(pooled, expected, "command lists lost or duplicated during batched retirement");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// GPU differential ON-vs-OFF test across all 5 queues verifying identical buffer copy outputs,
+    /// identical title-memory writes, pre-flush wait/call reduction in ON mode, and rewind safety.
+    #[test]
+    fn differential_submission_wait_elision_on_vs_off_gpu() {
+        let Some(gpu) = testgpu::Gpu::get() else { return };
+        let run_case = |elide: bool| -> (Vec<u32>, [u64; 5], u64, u64, [u64; 4], u64, bool) {
+            let mut s = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+            s.elide = elide;
+            let places: [ID3D12Resource; 8] = std::array::from_fn(|_| rays::own_buffer(&gpu.device, 256).unwrap());
+            gpu.write_buffer(&places[0], 0, &42u32.to_le_bytes());
+            for p in &places[1..] {
+                gpu.write_buffer(p, 0, &0u32.to_le_bytes());
+            }
+            let copy = |s: &Submission, compute: bool, from: usize, to: usize| -> Order {
+                let o = s.open(compute).unwrap();
+                let all = [D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                }];
+                let group = [D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+                }];
+                // SAFETY: distinct live buffers kept through landing.
+                unsafe {
+                    o.list.Barrier(&group);
+                    o.list.CopyBufferRegion(&places[to], 0, &places[from], 0, 4);
+                    o.list.Barrier(&group);
+                    o.list.Close().unwrap();
+                }
+                Order::Run(o)
+            };
+
+            let words: [AtomicU64; 5] = Default::default();
+            let at = words.each_ref().map(|w| w.as_ptr() as u64);
+            let done: [Arc<Word>; QUEUES] = Default::default();
+
+            // 5-queue chain: Q0(0->1, W0=1) -> Q1(1->2, W1=1) -> Q2(2->3, W2=1) -> Q3(3->4, W3=1) -> Q4(4->5, W4=1)
+            // followed by Q0 waiting on W4=1, then copying 5->6 and 6->7 separated by redundant transitive/self waits
+            // so ON mode coalesces both copies into one ExecuteCommandLists call.
+            s.go_batch(0, [vec![copy(&s, false, 0, 1), Order::Write { address: at[0], value: 1 }, Order::Wait { address: at[0], value: 1 }]]);
+            s.go_batch(1, [vec![Order::Wait { address: at[0], value: 1 }, Order::Wait { address: at[0], value: 1 }, copy(&s, true, 1, 2), Order::Write { address: at[1], value: 1 }]]);
+            s.go_batch(2, [vec![Order::Wait { address: at[1], value: 1 }, copy(&s, true, 2, 3), Order::Write { address: at[2], value: 1 }]]);
+            s.go_batch(3, [vec![Order::Wait { address: at[2], value: 1 }, copy(&s, true, 3, 4), Order::Write { address: at[3], value: 1 }]]);
+            s.go_batch(4, [vec![Order::Wait { address: at[3], value: 1 }, copy(&s, true, 4, 5), Order::Write { address: at[4], value: 1 }]]);
+            s.go_batch(
+                0,
+                [vec![
+                    Order::Wait { address: at[4], value: 1 },
+                    copy(&s, false, 5, 6),
+                    Order::Wait { address: at[3], value: 1 },
+                    Order::Wait { address: at[2], value: 1 },
+                    Order::Wait { address: at[1], value: 1 },
+                    Order::Wait { address: at[0], value: 1 },
+                    copy(&s, false, 6, 7),
+                ]],
+            );
+            for q in 0..QUEUES {
+                s.signal(q, &done[q], 1);
+            }
+            let start = Instant::now();
+            while done.iter().any(|d| d.now() < 1) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                s.land();
+                std::thread::yield_now();
+            }
+
+            // Rewind check in both modes: rewinding a word must still block until re-signaled.
+            let rew = AtomicU64::new(0);
+            let rew_addr = rew.as_ptr() as u64;
+            s.told(rew_addr, 5);
+            s.go_batch(0, [vec![Order::Wait { address: rew_addr, value: 5 }]]);
+            s.signal(0, &done[0], 2);
+            let start = Instant::now();
+            while done[0].now() < 2 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                s.land();
+                std::thread::yield_now();
+            }
+            s.told(rew_addr, 1);
+            s.go_batch(0, [vec![Order::Wait { address: rew_addr, value: 3 }]]);
+            s.signal(0, &done[0], 3);
+            std::thread::sleep(Duration::from_millis(10));
+            s.land();
+            assert_eq!(done[0].now(), 2, "rewound fence must block again (elide={elide})");
+            s.told(rew_addr, 3);
+            let start = Instant::now();
+            while done[0].now() < 3 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                s.land();
+                std::thread::yield_now();
+            }
+
+            let out: Vec<u32> = places.iter().map(|p| u32::from_le_bytes(gpu.read_buffer(p, 0, 4).try_into().unwrap())).collect();
+            let mem = words.each_ref().map(|w| w.load(Acquire));
+            let elided = s.signals.elided.each_ref().map(|c| c.load(Relaxed));
+            let coalesced = s.signals.coalesced_flushes.load(Relaxed);
+            (out, mem, s.signals.waits.load(Relaxed), s.counts.calls[0].load(Relaxed), elided, coalesced, s.signals.any_late())
+        };
+
+        let (off_out, off_mem, off_waits, off_calls, off_elided, off_coalesced, off_late) = run_case(false);
+        let (on_out, on_mem, on_waits, on_calls, on_elided, on_coalesced, on_late) = run_case(true);
+        assert_eq!(on_out, vec![42; 8]);
+        assert_eq!(on_out, off_out);
+        assert_eq!(on_mem, [1; 5]);
+        assert_eq!(on_mem, off_mem);
+        assert_eq!(off_elided, [0; 4]);
+        assert_eq!(off_coalesced, 0);
+        assert!(on_waits < off_waits, "ON should issue fewer waits ({on_waits} vs {off_waits})");
+        assert!(on_calls < off_calls, "ON should coalesce Q0 ExecuteCommandLists ({on_calls} vs {off_calls})");
+        assert!(on_coalesced > 0, "expected at least one pre-flush coalesced ExecuteCommandLists");
+        assert!(on_elided[ElideReason::SelfWrite as usize] > 0, "expected self-write elision: {on_elided:?}");
+        assert!(on_elided[ElideReason::Duplicate as usize] > 0, "expected duplicate elision: {on_elided:?}");
+        assert!(on_elided[ElideReason::Transitive as usize] > 0, "expected transitive elision: {on_elided:?}");
+        assert!(on_elided[ElideReason::Completed as usize] > 0, "expected completed elision: {on_elided:?}");
+        assert!(!on_late && !off_late, "all late writes should drain before returning to INFINITE waits");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Regression test for `[BLOCKER-01]`: an un-signaled `Order::Write` in ON mode must set
+    /// `signals.any_late() == true` and signal `signals.wake.0` so a follower sleeping in
+    /// `WaitForSingleObject(..., INFINITE)` wakes up and mirrors the word to title memory.
+    #[test]
+    fn regression_blocker01_unsignaled_write_wakes_sleeping_follower() {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+        let Some(gpu) = testgpu::Gpu::get() else { return };
+        let mut s = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        s.elide = true;
+
+        // Ensure wake event starts clear and no late writes are pending.
+        // SAFETY: non-blocking query on `s.signals.wake.0`, owned by `s`.
+        let _ = unsafe { WaitForSingleObject(s.signals.wake.0, 0) };
+        assert!(!s.signals.any_late());
+        assert_eq!(unsafe { WaitForSingleObject(s.signals.wake.0, 0) }, WAIT_TIMEOUT);
+
+        // 1. Direct check: un-signaled `Order::Write` sets `any_late()` and signals `wake.0`.
+        let w1 = AtomicU64::new(0);
+        s.go_batch(0, [vec![Order::Write { address: w1.as_ptr() as u64, value: 42 }]]);
+        assert!(s.signals.any_late(), "un-signaled Order::Write must set signals.any_late()");
+        assert_eq!(
+            unsafe { WaitForSingleObject(s.signals.wake.0, 0) },
+            WAIT_OBJECT_0,
+            "un-signaled Order::Write must signal signals.wake.0 for sleeping work() follower"
+        );
+        let start = Instant::now();
+        while w1.load(Acquire) != 42 {
+            assert!(start.elapsed() < Duration::from_secs(5), "un-signaled write never mirrored");
+            s.land();
+            std::thread::yield_now();
+        }
+        assert!(!s.signals.any_late());
+
+        // 2. End-to-end sleeping follower wake test: follower blocks on `wake.0` (mimicking `work()`
+        //    in `INFINITE` wait) while producer submits an un-signaled `Order::Write` with no `signal()`.
+        assert_eq!(unsafe { WaitForSingleObject(s.signals.wake.0, 0) }, WAIT_TIMEOUT);
+        let w2 = AtomicU64::new(0);
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let s_ref = &s;
+            let w2_ref = &w2;
+            let barrier_ref = &barrier;
+            scope.spawn(move || {
+                barrier_ref.wait();
+                // Bounded timeout prevents CI hangs if a regression reintroduces lost wakeup.
+                // SAFETY: `s_ref.signals.wake.0` stays alive for the entire scope.
+                let woke = unsafe { WaitForSingleObject(s_ref.signals.wake.0, 5_000) };
+                assert_eq!(woke, WAIT_OBJECT_0, "sleeping follower lost wakeup on un-signaled Order::Write");
+                let start = Instant::now();
+                while w2_ref.load(Acquire) != 99 {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    s_ref.land();
+                    std::thread::yield_now();
+                }
+            });
+            barrier.wait();
+            // Let follower enter `WaitForSingleObject`, then submit un-signaled write.
+            std::thread::sleep(Duration::from_millis(5));
+            s.go_batch(1, [vec![Order::Write { address: w2.as_ptr() as u64, value: 99 }]]);
+        });
+        assert_eq!(w2.load(Acquire), 99);
+        assert!(!s.signals.any_late());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Regression test for `[BLOCKER-02]`:
+    /// 1. Intra-queue: Batch 1 writes `X = 1` + `signal`, followed by un-signaled `X = 2`.
+    ///    Even if Batch 1's `Landing` is delayed behind `BESIDE` while the GPU finishes both writes,
+    ///    `*X` must NEVER be overwritten backwards from `2` to `1` when Batch 1 lands.
+    /// 2. Cross-queue: Queue 2 writes `W = 1` (and `X = 1`) before a slow post-write wait, while
+    ///    Queue 0 waits on `W = 1` (`X = 1`), writes `X = 2`, and signals `done0`. When `land()`
+    ///    delivers `done0 == 1`, `*W` MUST already be `1` and `*X` MUST be `2` (never overwritten
+    ///    backwards to `1` when Queue 2's batch later lands).
+    #[test]
+    fn regression_blocker02_no_backward_overwrite_and_cross_queue_memory_visibility() {
+        let Some(gpu) = testgpu::Gpu::get() else { return };
+        let mut s = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        s.elide = true;
+
+        // Part 1: Intra-queue backward overwrite regression.
+        let x = AtomicU64::new(0);
+        let done1 = Arc::<Word>::default();
+        s.go_batch(1, [vec![Order::Write { address: x.as_ptr() as u64, value: 1 }]]);
+        s.signal(1, &done1, 1);
+        // Simulate `BESIDE` still in flight (or `done[1]` snapshot lag) holding Landing #1 un-popped
+        // while the GPU executes both Batch 1 (`X = 1`) and the following un-signaled write (`X = 2`).
+        lock(&s.cards[1].landing).pending[0].beside = 1;
+        s.go_batch(1, [vec![Order::Write { address: x.as_ptr() as u64, value: 2 }]]);
+
+        let start = Instant::now();
+        while x.load(Acquire) != 2 {
+            assert!(start.elapsed() < Duration::from_secs(5), "GPU did not finish X=1 and X=2");
+            s.land();
+            std::thread::yield_now();
+        }
+        assert_eq!(done1.now(), 0, "Landing #1 must still be held back while beside=1");
+
+        // Now release Landing #1 and land it: `*X` must stay `2` (never regress to stale `1`).
+        lock(&s.cards[1].landing).pending[0].beside = 0;
+        let start = Instant::now();
+        while done1.now() < 1 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            s.land();
+            std::thread::yield_now();
+        }
+        assert_eq!(x.load(Acquire), 2, "Landing #1 overwrote *X backwards from 2 to stale 1");
+
+        // Part 2: Cross-queue premature `word.reached()` & cross-queue backward overwrite regression.
+        let w = AtomicU64::new(0);
+        let x2 = AtomicU64::new(0);
+        let done0 = Arc::<Word>::default();
+        let done2 = Arc::<Word>::default();
+        // SAFETY: plain fence on the test device, signaled before drop.
+        let gate_q2: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+
+        // Queue 2 writes `W = 1` and `X2 = 1`, then blocks on post-write work before `done2`.
+        s.go_batch(
+            2,
+            [vec![
+                Order::Write { address: w.as_ptr() as u64, value: 1 },
+                Order::Write { address: x2.as_ptr() as u64, value: 1 },
+            ]],
+        );
+        // SAFETY: `gate_q2` stays alive until signaled and Q2 drains below.
+        unsafe { s.cards[2].queue.Wait(&gate_q2, 1) }.unwrap();
+        s.signal(2, &done2, 1);
+
+        // Queue 0 (`which = 0 < 2`) waits on `W = 1` & `X2 = 1`, writes `X2 = 2`, and signals `done0`.
+        s.go_batch(
+            0,
+            [vec![
+                Order::Wait { address: w.as_ptr() as u64, value: 1 },
+                Order::Wait { address: x2.as_ptr() as u64, value: 1 },
+                Order::Write { address: x2.as_ptr() as u64, value: 2 },
+            ]],
+        );
+        s.signal(0, &done0, 1);
+
+        let start = Instant::now();
+        while done0.now() < 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "Q0 did not complete behind Q2 writes");
+            s.land();
+            std::thread::yield_now();
+        }
+        assert_eq!(done2.now(), 0, "Q2 batch must still be held by gate_q2");
+        assert_eq!(w.load(Acquire), 1, "*W must already be 1 in title memory when done0 reaches 1");
+        assert_eq!(x2.load(Acquire), 2, "*X2 must already be 2 when done0 reaches 1");
+
+        // Now release Q2's post-write gate and let `done2` land: `*W` stays `1` and `*X2` stays `2`.
+        // SAFETY: test owns `gate_q2`.
+        unsafe { gate_q2.Signal(1) }.unwrap();
+        let start = Instant::now();
+        while done2.now() < 1 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            s.land();
+            std::thread::yield_now();
+        }
+        assert_eq!(w.load(Acquire), 1);
+        assert_eq!(x2.load(Acquire), 2, "Q2 landing overwrote *X2 backwards from 2 to stale 1");
+        assert!(!s.signals.any_late());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Regression test for `[HIGH-02]`:
+    /// 1. Equal-value cross-queue write (`Q0` writes `W=5`, `Q1` waits `W=5` & writes `W=5`,
+    ///    `Q0` writes `W=6` without waiting on `Q1`) must mark `WordClock` unstable and prevent
+    ///    eliding `Wait(W, 6)`.
+    /// 2. Mixed `CPU -> GPU` (`told(W, 5)` followed by GPU `Write(W, 5)`) must mark `WordClock`
+    ///    unstable, bump `word_epoch`, and prevent eliding subsequent waits.
+    #[test]
+    fn regression_high02_equal_value_cross_queue_and_mixed_cpu_gpu_disable_elision() {
+        // Part 1: Equal-value cross-queue write fence-rewind hazard.
+        let mut on = ClockHarness::new(true);
+        let w = 0x800;
+        on.write(0, w, 5);
+        assert_eq!(on.wait(1, w, 5, None), None);
+        // Q1 writes equal value `5` after waiting on Q0's `5`: must update `last_producer` to Q1
+        // without clobbering `recent_writes` (earliest causal vc for `5` stays Q0's).
+        on.write(1, w, 5);
+        assert!(!on.is_unstable(w), "causally ordered equal-value write itself is ordered");
+
+        // Q0 now writes `W = 6` without waiting on Q1: unordered against Q1's in-flight `W = 5`!
+        let epoch_before = on.word_epoch;
+        on.write(0, w, 6);
+        assert!(on.is_unstable(w), "unordered write after equal-value cross-queue write must mark unstable");
+        assert!(on.word_epoch > epoch_before, "word_epoch must bump to invalidate cached known_words");
+        assert_eq!(on.wait(0, w, 6, Some(6)), None, "Wait(W, 6) on Q0 must NOT elide");
+        assert_eq!(on.wait(2, w, 6, Some(6)), None, "Wait(W, 6) on Q2 must NOT elide");
+
+        // Part 2: Mixed `CPU -> GPU` writer (`told(W2, 5)` followed by GPU `Write(W2, 5)`).
+        let w2 = 0x808;
+        on.told(w2, 5, true);
+        assert!(!on.is_unstable(w2), "pure single-thread CPU told stays stable for completed elision");
+        // Q0 elides `Wait(W2, 5)` via Completed, populating `Q0.known_words[w2] = 5`.
+        assert_eq!(on.wait(0, w2, 5, Some(5)), Some(ElideReason::Completed));
+        let epoch_before = on.word_epoch;
+        on.write(1, w2, 5);
+        assert!(on.is_unstable(w2), "mixed CPU -> GPU write must mark WordClock unstable");
+        assert!(on.word_epoch > epoch_before, "mixed CPU -> GPU must bump word_epoch");
+        assert_eq!(on.wait(0, w2, 5, Some(5)), None, "Q0 cached known_words must be invalidated");
+        assert_eq!(on.wait(1, w2, 5, Some(5)), None, "Q1 self-write must NOT elide on mixed CPU/GPU word");
+        assert_eq!(on.wait(2, w2, 5, Some(5)), None, "Q2 completed wait must NOT elide on mixed CPU/GPU word");
+
+        // Part 3: Live `Submission` verification for mixed `CPU -> GPU` (`told` -> `Order::Write`).
+        let Some(gpu) = testgpu::Gpu::get() else { return };
+        let mut s = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        s.elide = true;
+        let mixed = AtomicU64::new(0);
+        let addr = mixed.as_ptr() as u64;
+        s.told(addr, 5);
+        let epoch_before = s.signals.word_epoch.load(Acquire);
+        s.go_batch(0, [vec![Order::Write { address: addr, value: 5 }]]);
+        assert!(s.signals.word_epoch.load(Acquire) > epoch_before, "live Submission must bump word_epoch on CPU -> GPU write");
+        assert!(lock(&s.signals.all)[&addr].clock.unstable, "live WordClock must be marked unstable");
+        s.go_batch(1, [vec![Order::Wait { address: addr, value: 5 }]]);
+        assert_eq!(
+            s.signals.elided.each_ref().map(|c| c.load(Relaxed)),
+            [0; 4],
+            "subsequent wait on mixed CPU -> GPU word must NOT be elided"
+        );
+        let done = Arc::<Word>::default();
+        s.signal(1, &done, 1);
+        let start = Instant::now();
+        while done.now() < 1 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            s.land();
+            std::thread::yield_now();
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
 }

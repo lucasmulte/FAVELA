@@ -285,6 +285,21 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_for_async_compute_is_written_as_off() {
+        let s = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender).expect("the table");
+        let site = &s.async_compute;
+        let mut piece = site.old.to_vec();
+        let base = (piece.as_mut_ptr() as usize).wrapping_sub(site.rva);
+        // SAFETY: this test's own buffer.
+        unsafe { async_compute_off(s, base) }.unwrap();
+        let (last, rest) = piece.split_last().unwrap();
+        assert_eq!((*last, rest), (0, &site.old[..site.old.len() - 1]));
+        // SAFETY: as above; already patched bytes must fail verification.
+        assert!(unsafe { async_compute_off(s, base) }.is_err());
+        assert_eq!(piece[0], site.old[0]);
+    }
+
+    #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
         let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
@@ -1165,10 +1180,32 @@ fn move_with(
 pub(super) unsafe fn activate(base: usize) -> Result<(), String> {
     // SAFETY: the same verified, idle image. Resolve lending before deciding which pool will split.
     unsafe { activate_prepared(base)? };
+    if active_pool().is_none() && crate::settings::value_of("async_compute_enabled") == Some(0.0)
+        && let Some(s) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender)
+    {
+        // Keep FORCES_SYNC false so the five-worker path does not misreport as expanded.
+        // SAFETY: verified idle image; original bytes are checked before writing.
+        match unsafe { async_compute_off(s, base) } {
+            Ok(()) => tracing::info!("recording threads: keeping the title's {BUILT}; async compute switch forced off"),
+            Err(why) => tracing::warn!("recording threads: {why}; async compute stays on"),
+        }
+    }
     if active_pool().is_none() && super::split::wanted() {
         install_split_on_built(base);
     }
     Ok(())
+}
+
+/// Forces the title's async-compute enable switch to zero at its verified write site.
+///
+/// # Safety
+/// `s` describes the verified idle image mapped at `base`.
+unsafe fn async_compute_off(s: &Subrender, base: usize) -> Result<(), String> {
+    let site = &s.async_compute;
+    let mut new = site.old.to_vec();
+    *new.last_mut().ok_or("async compute's switch: no bytes")? = 0;
+    // SAFETY: by contract; original bytes verified before patching.
+    unsafe { super::change(base, site.rva, site.old, &new, "async compute's switch") }
 }
 
 /// # Safety

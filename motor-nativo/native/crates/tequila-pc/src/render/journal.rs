@@ -1,38 +1,25 @@
-//! Background shader cache hygiene for Windows `D3DSCache` and NVIDIA `DXCache`.
+//! Background shader cache hygiene for Windows `D3DSCache`.
 //!
-//! 1. **Passive `D3DSCache` SQLite WAL checkpointer** (ported from `native-baseline 1384bf0` with
-//!    `beer 0661e81` fixes, GPL-3.0-or-later):
-//!    Windows' Direct3D shader cache (`D3DSCache\<hash>\*.dxcache`) is a WAL-mode SQLite database
-//!    whose lookups also update timestamps. When the WAL reaches 1,000 pages, `D3DSCache.dll` runs
-//!    a synchronous auto-checkpoint under its cache lock, stalling pipeline lookups for 80-105 ms.
-//!    This module spawns a `THREAD_PRIORITY_BELOW_NORMAL` background thread that locates the exact
-//!    mapped `.dxcache` database, opens it read-write without creating new files
-//!    (`SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX`), polls the read-only `-shm` WAL index, and
-//!    runs `SQLITE_CHECKPOINT_PASSIVE` once pending pages reach 100. If `winsqlite3.dll` is absent
-//!    or lacks expected exports, it logs and exits cleanly as a no-op.
-//!    Opt out with `LARP_JOURNAL_WAL=0` (default ON).
-//!
-//! 2. **4 GiB NVIDIA `DXCache` overflow guard** (ported from `PinaColada b447a27` / `beer 1c886a7`
-//!    with `beer 0661e81` fixes, GPL-3.0-or-later):
-//!    NVIDIA's driver shader cache under `%LOCALAPPDATA%\NVIDIA\DXCache` can thrash or drop entries
-//!    near 4 GiB on systems using the default 4 GiB driver cap. Because `%LOCALAPPDATA%\NVIDIA\DXCache`
-//!    is shared across all games and launchers (and users may configure 10–100 GB or Unlimited cache
-//!    sizes), this guard is **default OFF** and only runs on explicit opt-in via
-//!    `LARP_DXCACHE_GUARD=1` (`1`, `on`, `true`, or `yes`). When enabled on non-Wine NVIDIA systems, a
-//!    `THREAD_PRIORITY_BELOW_NORMAL` one-shot thread scans `DXCache`; if total size exceeds 3,900 MiB,
-//!    it prunes the oldest unlocked entries older than 1 hour down to 3 GiB. Paired `.bin`/`.toc` files
-//!    sharing a stem are aged by their newest member and pruned together (deleting `.bin` first and
-//!    aborting `.toc` deletion if `.bin` is locked); standalone `.nvph` files are pruned individually.
+//! **Passive `D3DSCache` SQLite WAL checkpointer** (GPL-3.0-or-later):
+//! Windows' Direct3D shader cache (`D3DSCache\<hash>\*.dxcache`) is a WAL-mode SQLite database
+//! whose lookups also update timestamps. When the WAL reaches 1,000 pages, `D3DSCache.dll` runs
+//! a synchronous auto-checkpoint under its cache lock, stalling pipeline lookups for 80-105 ms.
+//! This module spawns a `THREAD_PRIORITY_BELOW_NORMAL` background thread that locates the exact
+//! mapped `.dxcache` database, opens it read-write without creating new files
+//! (`SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX`), polls the read-only `-shm` WAL index, and
+//! runs `SQLITE_CHECKPOINT_PASSIVE` once pending pages reach 100. If `winsqlite3.dll` is absent
+//! or lacks expected exports, it logs and exits cleanly as a no-op.
+//! Opt out with `LARP_JOURNAL_WAL=0` (default ON).
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Once, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
@@ -52,6 +39,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum discovery attempts (~2 minutes) before giving up cleanly.
 const DISCOVERY_TRIES: usize = 240;
+/// Maximum time engine shutdown waits for the WAL checkpointer thread to close its handles and exit.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_NOMUTEX: c_int = 0x0000_8000;
@@ -61,33 +50,14 @@ const SQLITE_CHECKPOINT_PASSIVE: c_int = 0;
 
 const D3DS_CACHE_PREFIX: &str = r"D3DSCache\";
 
-/// Threshold above which NVIDIA's ~4 GiB `DXCache` begins thrashing or dropping entries (~3.81 GiB).
-const DXCACHE_OVERFLOW_BYTES: u64 = 3900 << 20;
-/// Target cache size after pruning stale unlocked `DXCache` entries (3 GiB).
-const DXCACHE_RECOVERY_TARGET_BYTES: u64 = 3 << 30;
-/// Never delete `DXCache` entries modified within the last hour so active sessions remain untouched.
-const DXCACHE_MIN_RECOVERY_AGE: Duration = Duration::from_secs(60 * 60);
-/// Hard cap on directory entries visited during a single scan.
-const DXCACHE_MAX_SCAN_ENTRIES: usize = 65_536;
-
 #[cfg(test)]
 fn parse_opt_out(raw: Option<&str>) -> bool {
     larp_core::fps::eval(None, None, raw, larp_core::fps::Tier::Tier0, true)
 }
 
-#[cfg(test)]
-fn parse_opt_in(raw: Option<&str>) -> bool {
-    larp_core::fps::eval(None, None, raw, larp_core::fps::Tier::Tier0, false)
-}
-
 fn wal_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| larp_core::fps::enabled("LARP_JOURNAL_WAL", larp_core::fps::Tier::Tier0, true))
-}
-
-fn dxcache_guard_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| larp_core::fps::enabled("LARP_DXCACHE_GUARD", larp_core::fps::Tier::Tier0, false))
 }
 
 fn set_below_normal_priority() {
@@ -244,8 +214,10 @@ static WAL_STATS: WalStats = WalStats {
 };
 
 struct Keeper {
-    db: Database,
+    // Drop `WalIndex` (`UnmapViewOfFile`) before `Database` (`sqlite3_close_v2`) so our `-shm`
+    // mapping is released before SQLite closes the connection.
     index: WalIndex,
+    db: Database,
 }
 
 fn shm_path(db_path: &Path) -> PathBuf {
@@ -260,7 +232,7 @@ impl Keeper {
         // A freshly opened SQLite connection must read schema metadata before observing the WAL.
         db.exec(c"PRAGMA busy_timeout=2000; PRAGMA wal_autocheckpoint=0; SELECT count(*) FROM sqlite_master;")?;
         let index = WalIndex::open(&shm_path(db_path))?;
-        Ok(Self { db, index })
+        Ok(Self { index, db })
     }
 
     fn poll(&self) {
@@ -348,8 +320,21 @@ fn find_open_d3dscache_db() -> Option<PathBuf> {
     })
 }
 
+const fn wal_disabled_message(all_disabled: bool) -> &'static str {
+    if all_disabled {
+        "PC renderer: D3DSCache passive WAL checkpointer disabled (TEQUILA_FPS_ALL=0)"
+    } else {
+        "PC renderer: D3DSCache passive WAL checkpointer disabled (LARP_JOURNAL_WAL=0)"
+    }
+}
+
+fn log_wal_disabled_for(all_disabled: bool) {
+    let msg = wal_disabled_message(all_disabled);
+    tracing::info!("{msg}");
+}
+
 fn log_wal_disabled() {
-    tracing::info!("PC renderer: D3DSCache passive WAL checkpointer disabled (LARP_JOURNAL_WAL=0)");
+    log_wal_disabled_for(larp_core::fps::all_disabled());
 }
 
 fn log_wal_no_open_db() {
@@ -383,18 +368,140 @@ fn open_keeper_logged(lib: SqliteLib, db_path: &Path) -> Option<Keeper> {
     }
 }
 
-fn run_wal() {
-    if crate::panels::f1::base::rig::on_wine() {
+struct WalSignalState {
+    stop: bool,
+    exited: bool,
+}
+
+/// Coordinates clean shutdown and bounded exit completion for the background WAL thread.
+struct WalSignal {
+    stop: AtomicBool,
+    state: Mutex<WalSignalState>,
+    wake: Condvar,
+}
+
+impl WalSignal {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            state: Mutex::new(WalSignalState { stop: false, exited: false }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Acquire)
+    }
+
+    /// Sleeps up to `duration`, returning `true` immediately when shutdown is requested.
+    fn sleep_until_stop(&self, duration: Duration) -> bool {
+        if self.stop.load(Acquire) {
+            return true;
+        }
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, duration, |s| !s.stop)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.stop || self.stop.load(Acquire)
+    }
+
+    fn mark_exited(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.exited = true;
+        self.wake.notify_all();
+    }
+
+    /// Signals stop and waits up to `timeout` for the worker to drop its resources and exit.
+    fn stop_and_wait(&self, timeout: Duration) -> bool {
+        self.stop.store(true, Release);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.stop = true;
+        self.wake.notify_all();
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, timeout, |s| !s.exited)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.exited
+    }
+}
+
+/// Marks the worker exited only after all local handles (`Keeper`, `WalIndex`, `Database`) drop.
+struct ExitGuard {
+    signal: Arc<WalSignal>,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        self.signal.mark_exited();
+    }
+}
+
+struct WalWorker {
+    signal: Arc<WalSignal>,
+    handle: JoinHandle<()>,
+}
+
+impl WalWorker {
+    fn spawn<F>(name: &str, f: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(&WalSignal) + Send + 'static,
+    {
+        let signal = Arc::new(WalSignal::new());
+        let worker_signal = Arc::clone(&signal);
+        let handle = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let _exit_guard = ExitGuard { signal: Arc::clone(&worker_signal) };
+            f(&worker_signal);
+        })?;
+        Ok(Self { signal, handle })
+    }
+
+    fn stop_and_join(self, timeout: Duration) -> bool {
+        if self.signal.stop_and_wait(timeout) {
+            let _ = self.handle.join();
+            true
+        } else {
+            // Detach rather than block past the shutdown timeout so process exit cannot hang.
+            false
+        }
+    }
+}
+
+struct WalSlot {
+    stopped: bool,
+    worker: Option<WalWorker>,
+}
+
+static WAL_SLOT: Mutex<WalSlot> = Mutex::new(WalSlot { stopped: false, worker: None });
+
+fn run_poll_loop<T>(signal: &WalSignal, resource: T, interval: Duration, mut step: impl FnMut(&T)) {
+    while !signal.sleep_until_stop(interval) {
+        step(&resource);
+    }
+    // `resource` drops here before `ExitGuard` marks the worker exited.
+}
+
+fn run_wal(signal: &WalSignal) {
+    if crate::panels::f1::base::rig::on_wine() || signal.is_stopped() {
         return;
     }
     set_below_normal_priority();
     let Some(lib) = load_sqlite_logged(SqliteLib::load()) else {
         return;
     };
-    let found = (0..DISCOVERY_TRIES).find_map(|_| {
-        std::thread::sleep(DISCOVERY_INTERVAL);
-        find_open_d3dscache_db()
-    });
+    let mut found = None;
+    for _ in 0..DISCOVERY_TRIES {
+        if signal.sleep_until_stop(DISCOVERY_INTERVAL) {
+            return;
+        }
+        if let Some(db_path) = find_open_d3dscache_db() {
+            found = Some(db_path);
+            break;
+        }
+    }
+    if signal.is_stopped() {
+        return;
+    }
     let Some(db_path) = found else {
         log_wal_no_open_db();
         return;
@@ -402,181 +509,37 @@ fn run_wal() {
     let Some(keeper) = open_keeper_logged(lib, &db_path) else {
         return;
     };
-    loop {
-        std::thread::sleep(POLL_INTERVAL);
-        keeper.poll();
-    }
+    run_poll_loop(signal, keeper, POLL_INTERVAL, Keeper::poll);
 }
 
-enum NvidiaCacheKind {
-    Standalone,
-    PairedStem(String),
-}
-
-fn classify_nvidia_dxcache_file(name: &str) -> Option<NvidiaCacheKind> {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".nvph") {
-        Some(NvidiaCacheKind::Standalone)
-    } else if let Some(stem) = lower.strip_suffix(".bin").or_else(|| lower.strip_suffix(".toc"))
-        && !stem.is_empty()
-    {
-        Some(NvidiaCacheKind::PairedStem(stem.to_owned()))
-    } else {
-        None
-    }
-}
-
-fn is_toc_path(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("toc"))
-}
-
-/// Checks `dir` for NVIDIA's 4 GiB `DXCache` overflow (`> threshold_bytes`) and, when exceeded,
-/// deletes the oldest unlocked entries older than `min_age` until total size is at or below
-/// `target_bytes`. Paired `.bin`/`.toc` files sharing a stem are aged by their newest member and
-/// deleted together (`.bin` first; if `.bin` is locked, `.toc` deletion is aborted).
-/// Standalone `.nvph` files are pruned individually.
-fn recover_dxcache_overflow_in(
-    dir: &Path,
-    threshold_bytes: u64,
-    target_bytes: u64,
-    min_age: Duration,
-    now: SystemTime,
-) -> (u64, u64, u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (0, 0, 0);
-    };
-    let mut total = 0u64;
-    let mut candidates: Vec<(SystemTime, Vec<(u64, PathBuf)>)> = Vec::new();
-    let mut paired: HashMap<String, Vec<(SystemTime, u64, PathBuf)>> = HashMap::new();
-    for (i, entry) in entries.enumerate() {
-        if i >= DXCACHE_MAX_SCAN_ENTRIES {
-            return (total, 0, 0);
-        }
-        let Ok(entry) = entry else { continue };
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let len = meta.len();
-        total = total.saturating_add(len);
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue };
-        let Some(kind) = classify_nvidia_dxcache_file(name_str) else { continue };
-        let mtime = meta.modified().unwrap_or(now);
-        match kind {
-            NvidiaCacheKind::Standalone => {
-                if now.duration_since(mtime).is_ok_and(|age| age >= min_age) {
-                    candidates.push((mtime, vec![(len, entry.path())]));
-                }
-            }
-            NvidiaCacheKind::PairedStem(stem) => {
-                paired.entry(stem).or_default().push((mtime, len, entry.path()));
-            }
-        }
-    }
-    if total <= threshold_bytes {
-        return (total, 0, 0);
-    }
-    for mut files in paired.into_values() {
-        let Some(newest) = files.iter().map(|(mtime, _, _)| *mtime).max() else {
-            continue;
-        };
-        if !now.duration_since(newest).is_ok_and(|age| age >= min_age) {
-            continue;
-        }
-        // Always order `.bin` before `.toc` regardless of filename case so a locked `.bin` aborts before unlinking `.toc`.
-        files.sort_by(|a, b| is_toc_path(&a.2).cmp(&is_toc_path(&b.2)).then_with(|| a.2.cmp(&b.2)));
-        let group = files.into_iter().map(|(_, len, path)| (len, path)).collect();
-        candidates.push((newest, group));
-    }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.first().map(|f| &f.1).cmp(&b.1.first().map(|f| &f.1))));
-    let mut removed_files = 0u64;
-    let mut freed_bytes = 0u64;
-    for (_, group) in candidates {
-        if total <= target_bytes {
-            break;
-        }
-        let mut removed_any = false;
-        for (len, path) in group {
-            if std::fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(len);
-                freed_bytes = freed_bytes.saturating_add(len);
-                removed_files += 1;
-                removed_any = true;
-            } else if !removed_any {
-                break;
-            }
-        }
-    }
-    (total, removed_files, freed_bytes)
-}
-
-fn dxcache_dir() -> Option<PathBuf> {
-    Some(driver::local()?.join("NVIDIA").join("DXCache"))
-}
-
-fn log_dxcache_guard_disabled() {
-    tracing::info!("PC renderer: NVIDIA DXCache 4 GiB overflow guard inactive (default off; LARP_DXCACHE_GUARD=1 enables)");
-}
-
-fn check_and_recover_dxcache_overflow_in(
-    dir: &Path,
-    threshold_bytes: u64,
-    target_bytes: u64,
-    min_age: Duration,
-    now: SystemTime,
-) -> (u64, u64, u64) {
-    let (after, removed, freed) = recover_dxcache_overflow_in(dir, threshold_bytes, target_bytes, min_age, now);
-    if removed > 0 {
-        tracing::warn!(
-            removed_files = removed,
-            freed_mb = freed >> 20,
-            remaining_mb = after >> 20,
-            target_mb = target_bytes >> 20,
-            "PC renderer: pruned stale NVIDIA DXCache files to avoid 4 GiB overflow (enabled via LARP_DXCACHE_GUARD=1)"
-        );
-    } else if after > threshold_bytes {
-        tracing::warn!(
-            size_mb = after >> 20,
-            threshold_mb = threshold_bytes >> 20,
-            "PC renderer: NVIDIA DXCache exceeds overflow threshold (all files recent or locked; enabled via LARP_DXCACHE_GUARD=1)"
-        );
-    }
-    (after, removed, freed)
-}
-
-fn run_dxcache_guard() {
-    set_below_normal_priority();
-    let Some(dir) = dxcache_dir() else {
-        return;
-    };
-    let _ = check_and_recover_dxcache_overflow_in(
-        &dir,
-        DXCACHE_OVERFLOW_BYTES,
-        DXCACHE_RECOVERY_TARGET_BYTES,
-        DXCACHE_MIN_RECOVERY_AGE,
-        SystemTime::now(),
-    );
-}
-
-/// Starts the NVIDIA `DXCache` 4 GiB overflow guard and the passive `D3DSCache` WAL checkpointer once per process.
+/// Starts the passive `D3DSCache` WAL checkpointer once per process.
 pub(super) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let on_wine = crate::panels::f1::base::rig::on_wine();
-        if super::is_nvidia() && !on_wine {
-            if dxcache_guard_enabled() {
-                if let Err(e) = std::thread::Builder::new().name("pc-dxcache-guard".into()).spawn(run_dxcache_guard) {
-                    tracing::warn!("PC renderer: could not start NVIDIA DXCache guard thread: {e}");
-                }
-            } else {
-                log_dxcache_guard_disabled();
-            }
-        }
         if !on_wine {
             if wal_enabled() {
-                if let Err(e) = std::thread::Builder::new().name("pc-journal".into()).spawn(run_wal) {
-                    tracing::warn!("PC renderer: could not start D3DSCache WAL checkpointer thread: {e}");
+                let already_stopped = WAL_SLOT.lock().unwrap_or_else(PoisonError::into_inner).stopped;
+                if !already_stopped {
+                    match WalWorker::spawn("pc-journal", run_wal) {
+                        Ok(worker) => {
+                            let raced_with_shutdown = {
+                                let mut slot = WAL_SLOT.lock().unwrap_or_else(PoisonError::into_inner);
+                                if slot.stopped {
+                                    Some(worker)
+                                } else {
+                                    slot.worker = Some(worker);
+                                    None
+                                }
+                            };
+                            if let Some(worker) = raced_with_shutdown {
+                                let _ = worker.stop_and_join(SHUTDOWN_TIMEOUT);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("PC renderer: could not start D3DSCache WAL checkpointer thread: {e}");
+                        }
+                    }
                 }
             } else {
                 log_wal_disabled();
@@ -585,8 +548,32 @@ pub(super) fn start() {
     });
 }
 
+fn log_wal_summary() {
+    if let Some(line) = summary_line() {
+        tracing::info!("PC renderer: {line}");
+    }
+}
+
+/// Signals the passive `D3DSCache` WAL checkpointer thread to exit cleanly and waits up to
+/// [`SHUTDOWN_TIMEOUT`] for `WalIndex::drop` and `Database::drop` to complete. Idempotent.
+pub(super) fn shutdown() {
+    let worker = {
+        let mut slot = WAL_SLOT.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.stopped = true;
+        slot.worker.take()
+    };
+    if let Some(worker) = worker {
+        if !worker.stop_and_join(SHUTDOWN_TIMEOUT) {
+            tracing::warn!(
+                timeout_ms = SHUTDOWN_TIMEOUT.as_millis() as u64,
+                "PC renderer: D3DSCache WAL checkpointer did not stop within shutdown timeout"
+            );
+        }
+        log_wal_summary();
+    }
+}
+
 /// Summary of passive WAL checkpoint activity so far, for diagnostics.
-#[allow(dead_code)]
 pub(super) fn summary_line() -> Option<String> {
     let [checkpoints, pages, micros, longest] =
         [&WAL_STATS.checkpoints, &WAL_STATS.pages, &WAL_STATS.micros, &WAL_STATS.longest_micros].map(|n| n.load(Relaxed));
@@ -603,9 +590,8 @@ pub(super) fn summary_line() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::sync::{Arc, Mutex};
-    use std::time::UNIX_EPOCH;
+    use std::sync::Barrier;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
@@ -648,20 +634,6 @@ mod tests {
         }
         if std::env::var_os("LARP_JOURNAL_WAL").is_none() {
             assert!(wal_enabled());
-        }
-    }
-
-    #[test]
-    fn dxcache_guard_toggle_defaults_off_and_requires_explicit_opt_in() {
-        assert!(!parse_opt_in(None));
-        for off in ["", " ", "0", " 0 ", "off", "OFF", "false", "False", "no", "NO", "2", "auto"] {
-            assert!(!parse_opt_in(Some(off)), "{off:?}");
-        }
-        for on in ["1", " 1 ", "on", "ON", "On", "true", "True", " TRUE ", "yes", "YES"] {
-            assert!(parse_opt_in(Some(on)), "{on:?}");
-        }
-        if std::env::var_os("LARP_DXCACHE_GUARD").is_none() {
-            assert!(!dxcache_guard_enabled());
         }
     }
 
@@ -809,58 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn dxcache_overflow_prunes_paired_bin_toc_and_aborts_when_bin_is_locked() {
-        let dir = unique_temp_dir("dxcache-pairs");
-        let now = SystemTime::now();
-        let put = |name: &str, len: usize, age_s: u64| {
-            let path = dir.join(name);
-            std::fs::write(&path, vec![0xA5u8; len]).unwrap();
-            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.set_modified(now - Duration::from_secs(age_s)).unwrap();
-            path
-        };
-
-        // Oldest standalone `.nvph`: pruned first.
-        put("other.nvph", 400, 7200);
-        // Locked pair (with uppercase `.TOC` to verify `.bin` is still attempted first):
-        // `.bin` is locked without FILE_SHARE_DELETE, so deletion must abort before unlinking `.TOC`.
-        let locked_bin_path = put("locked.bin", 500, 6800);
-        put("locked.TOC", 100, 6500);
-        // Unlocked pair with staggered mtimes: aged by newest (5000s), both deleted together.
-        put("pair1.bin", 500, 6000);
-        put("pair1.toc", 100, 5000);
-        // Active pair: `.bin` is old, `.toc` is fresh -> neither may be pruned.
-        put("active.bin", 500, 7200);
-        put("active.toc", 100, 60);
-        // Non-cache file: never pruned.
-        put("keep.txt", 400, 9999);
-
-        // Hold an exclusive handle (no FILE_SHARE_DELETE) on `locked.bin`.
-        let locked_handle = std::fs::OpenOptions::new().read(true).share_mode(0).open(&locked_bin_path).unwrap();
-
-        // Total = 2600 bytes. Under threshold (3000): nothing removed.
-        assert_eq!(recover_dxcache_overflow_in(&dir, 3000, 1700, DXCACHE_MIN_RECOVERY_AGE, now), (2600, 0, 0));
-
-        // Over threshold (2600 > 2000), target = 1700:
-        // 1. Deletes `other.nvph` (400) -> 2200.
-        // 2. Attempts `locked.bin` first -> locked -> aborts `locked.TOC`.
-        // 3. Deletes `pair1.bin` (500) + `pair1.toc` (100) together -> 1600 <= 1700.
-        let (after, removed, freed) = recover_dxcache_overflow_in(&dir, 2000, 1700, DXCACHE_MIN_RECOVERY_AGE, now);
-        assert_eq!((after, removed, freed), (1600, 3, 1000));
-        assert!(!dir.join("other.nvph").exists());
-        assert!(dir.join("locked.bin").exists());
-        assert!(dir.join("locked.TOC").exists());
-        assert!(!dir.join("pair1.bin").exists());
-        assert!(!dir.join("pair1.toc").exists());
-        assert!(dir.join("active.bin").exists());
-        assert!(dir.join("active.toc").exists());
-        assert!(dir.join("keep.txt").exists());
-
-        drop(locked_handle);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn logging_paths_emit_events_under_active_tracing_subscriber() {
         use tracing::{Event, Level, Metadata, Subscriber, span};
 
@@ -893,23 +813,9 @@ mod tests {
         let _guard = tracing::subscriber::set_default(Capture(captured.clone()));
 
         let dir = unique_temp_dir("logging");
-        let now = SystemTime::now();
-        let old_file = dir.join("stale.nvph");
-        std::fs::write(&old_file, vec![1u8; 4096]).unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&old_file)
-            .unwrap()
-            .set_modified(now - Duration::from_secs(7200))
-            .unwrap();
-        let _ = check_and_recover_dxcache_overflow_in(&dir, 1024, 512, DXCACHE_MIN_RECOVERY_AGE, now);
 
-        let fresh_file = dir.join("fresh.nvph");
-        std::fs::write(&fresh_file, vec![2u8; 4096]).unwrap();
-        let _ = check_and_recover_dxcache_overflow_in(&dir, 1024, 512, DXCACHE_MIN_RECOVERY_AGE, now);
-
-        log_dxcache_guard_disabled();
-        log_wal_disabled();
+        log_wal_disabled_for(false);
+        log_wal_disabled_for(true);
         log_wal_no_open_db();
         assert!(load_sqlite_logged(SqliteLib::load_named(w!("no_such_winsqlite3_9999.dll"))).is_none());
 
@@ -928,10 +834,14 @@ mod tests {
         };
 
         let events = captured.lock().unwrap();
-        assert!(events.iter().any(|(lvl, msg)| *lvl == Level::WARN && msg.contains("pruned stale NVIDIA DXCache files")), "{events:?}");
-        assert!(events.iter().any(|(lvl, msg)| *lvl == Level::WARN && msg.contains("NVIDIA DXCache exceeds overflow threshold")), "{events:?}");
-        assert!(events.iter().any(|(lvl, msg)| *lvl == Level::INFO && msg.contains("LARP_DXCACHE_GUARD=1")), "{events:?}");
-        assert!(events.iter().any(|(lvl, msg)| *lvl == Level::INFO && msg.contains("LARP_JOURNAL_WAL=0")), "{events:?}");
+        assert!(
+            events.iter().any(|(lvl, msg)| *lvl == Level::INFO && msg.contains("LARP_JOURNAL_WAL=0") && !msg.contains("TEQUILA_FPS_ALL=0")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|(lvl, msg)| *lvl == Level::INFO && msg.contains("TEQUILA_FPS_ALL=0") && !msg.contains("LARP_JOURNAL_WAL=0")),
+            "{events:?}"
+        );
         assert!(events.iter().any(|(lvl, msg)| *lvl == Level::INFO && msg.contains("no open cache database found")), "{events:?}");
         assert!(events.iter().any(|(lvl, msg)| *lvl == Level::INFO && msg.contains("WAL checkpointer inactive; OS default remains")), "{events:?}");
         if has_sqlite {
@@ -939,5 +849,123 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_shutdown_wakes_and_drops_resource_cleanly_before_join() {
+        struct DropTracker {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.dropped.store(true, Release);
+            }
+        }
+
+        let ready = Arc::new(Barrier::new(2));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ready_worker = Arc::clone(&ready);
+        let dropped_worker = Arc::clone(&dropped);
+
+        let worker = WalWorker::spawn("test-wal-clean", move |signal| {
+            let resource = DropTracker { dropped: dropped_worker };
+            ready_worker.wait();
+            // Use a 30-second interval so shutdown must actively wake the worker rather than wait out the sleep.
+            run_poll_loop(signal, resource, Duration::from_secs(30), |_| {});
+        })
+        .unwrap();
+
+        ready.wait();
+        assert!(!dropped.load(Acquire));
+
+        let started = Instant::now();
+        let stopped = worker.stop_and_join(SHUTDOWN_TIMEOUT);
+        let elapsed = started.elapsed();
+
+        assert!(stopped, "worker should shut down cleanly within budget");
+        assert!(dropped.load(Acquire), "resource Drop must complete before stop_and_join returns");
+        assert!(elapsed < SHUTDOWN_TIMEOUT, "clean shutdown took too long: {elapsed:?}");
+    }
+
+    #[test]
+    fn wal_shutdown_bounds_slow_worker_without_hanging() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Release);
+            }
+        }
+
+        let in_step = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let in_step_worker = Arc::clone(&in_step);
+        let release_worker = Arc::clone(&release);
+        let dropped_worker = Arc::clone(&dropped);
+
+        let worker = WalWorker::spawn("test-wal-slow", move |signal| {
+            let resource = DropFlag(dropped_worker);
+            run_poll_loop(signal, resource, Duration::from_millis(1), |_| {
+                in_step_worker.wait();
+                release_worker.wait();
+            });
+        })
+        .unwrap();
+
+        in_step.wait();
+
+        let started = Instant::now();
+        let stopped = worker.stop_and_join(Duration::from_millis(60));
+        let elapsed = started.elapsed();
+
+        assert!(!stopped, "wedged worker must time out rather than hang");
+        assert!(elapsed < SHUTDOWN_TIMEOUT, "bounded shutdown exceeded 500ms: {elapsed:?}");
+        assert!(!dropped.load(Acquire), "resource is still held while worker is blocked in step");
+
+        // Unblock the worker so it exits cleanly after observing the stop signal.
+        release.wait();
+    }
+
+    #[test]
+    fn wal_shutdown_drops_real_keeper_handles_before_join() {
+        let Ok(lib) = SqliteLib::load() else {
+            return;
+        };
+        let dir = unique_temp_dir("wal-shutdown-keeper");
+        let db_path = dir.join("active_VEN_10DE.dxcache");
+        let writer = Database::open(lib, &db_path, SQLITE_OPEN_READWRITE_NOMUTEX | SQLITE_OPEN_CREATE).unwrap();
+        writer.exec(c"PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);").unwrap();
+
+        let opened = Arc::new(Barrier::new(2));
+        let opened_worker = Arc::clone(&opened);
+        let worker_path = db_path.clone();
+
+        let worker = WalWorker::spawn("test-wal-keeper", move |signal| {
+            let keeper = Keeper::open(lib, &worker_path).unwrap();
+            opened_worker.wait();
+            run_poll_loop(signal, keeper, Duration::from_secs(30), Keeper::poll);
+        })
+        .unwrap();
+
+        opened.wait();
+        // Drop the test writer so the worker's `Keeper` is the sole holder of the SQLite connection and `-shm` mapping.
+        drop(writer);
+
+        let started = Instant::now();
+        let stopped = worker.stop_and_join(SHUTDOWN_TIMEOUT);
+        let elapsed = started.elapsed();
+
+        assert!(stopped, "keeper worker should shut down cleanly within budget");
+        assert!(elapsed < SHUTDOWN_TIMEOUT, "keeper shutdown took too long: {elapsed:?}");
+        // Removing the directory on Windows succeeds only if both `WalIndex` (`UnmapViewOfFile`)
+        // and `Database` (`sqlite3_close_v2`) have already been dropped.
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wal_shutdown_is_idempotent_when_unstarted_or_repeated() {
+        shutdown();
+        shutdown();
     }
 }

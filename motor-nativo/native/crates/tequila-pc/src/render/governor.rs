@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::astray::Astray;
 use super::residency::{self, Local};
 
 const MIB: u64 = 1 << 20;
@@ -16,6 +17,7 @@ const EVERY: Duration = Duration::from_millis(50);
 const RETRY: Duration = Duration::from_secs(30);
 const CALM: Duration = Duration::from_millis(750);
 const FRESH: Duration = Duration::from_millis(500);
+const RELEASE_MARGIN: u64 = 256 * MIB;
 
 /// Space for bursts of new pictures, while unused textures can pay for it.
 /// On 12 GB cards a scene change can consume over 500 MiB in a few seconds.
@@ -55,8 +57,19 @@ impl Look {
         })
     }
 
-    fn target(self) -> u64 {
+    fn burst_target(self) -> u64 {
         self.ceiling.saturating_sub(self.reserve)
+    }
+
+    /// Keep the early upload check on 12 GB cards. Trimming the cache there
+    /// would also apply the 1536 MiB FG reserve in files::under_pressure,
+    /// leaving nothing for reuse. Match the 1 GiB DXGI cache threshold instead.
+    fn cache_reserve(self, legacy: bool) -> u64 {
+        if legacy { self.reserve } else { self.reserve.min(1024 * MIB) }
+    }
+
+    fn cache_target(self, legacy: bool) -> u64 {
+        self.ceiling.saturating_sub(self.cache_reserve(legacy))
     }
 }
 
@@ -68,11 +81,15 @@ struct Rule {
 }
 
 impl Rule {
-    fn step(&mut self, now: Instant, look: Look) {
-        if look.free < look.reserve || look.local.demoted >= 8 * MIB {
+    fn step(&mut self, now: Instant, look: Look, legacy: bool) {
+        let reserve = look.cache_reserve(legacy);
+        let near = look.free < reserve + RELEASE_MARGIN;
+        // Free already accounts for every demoted heap returning. Windows
+        // can keep some demoted even with gigabytes to spare.
+        if look.free < reserve || (near || legacy) && look.local.demoted >= 8 * MIB {
             self.tight = true;
             self.calm = None;
-        } else if look.free < look.reserve + 256 * MIB {
+        } else if near {
             self.calm = None;
         } else if self.tight && now.saturating_duration_since(*self.calm.get_or_insert(now)) >= CALM
         {
@@ -87,15 +104,25 @@ impl Rule {
 
 #[derive(Default)]
 struct Watch {
+    legacy: bool,
+    /// `LARP_MEMORY_GOVERNOR=watch`: the counters are read, for [`Astray`] and the log, and nothing is trimmed for them.
+    only_watch: bool,
     next: Option<Instant>,
     last: Option<(Instant, Local)>,
     rule: Rule,
     look: Option<Look>,
+    astray: Astray,
 }
 
 impl Watch {
     fn start(setting: Option<&str>, supported: impl FnOnce() -> bool) -> Option<Mutex<Self>> {
-        (crate::render::dlss_inputs::unless_off(setting) && supported()).then(Mutex::default)
+        (crate::render::dlss_inputs::unless_off(setting) && supported()).then(|| {
+            Mutex::new(Self {
+                legacy: !crate::render::dlss_inputs::says("LARP_MEMORY_GOVERNOR_FIX"),
+                only_watch: setting.is_some_and(|v| v.trim().eq_ignore_ascii_case("watch")),
+                ..Self::default()
+            })
+        })
     }
 
     fn update(
@@ -128,19 +155,26 @@ impl Watch {
         self.look = memory
             .zip(self.last)
             .and_then(|(m, (_, local))| Look::of(dedicated, m, local));
-        if let Some(look) = self.look {
-            self.rule.step(now, look);
+        if let Some(look) = self.look && !self.only_watch {
+            self.rule.step(now, look, self.legacy);
         } else {
             self.rule = Rule::default();
         }
+    }
+
+    /// What the bursts and the cache may take. (All there is: the DXGI limits are left.)
+    fn targets(&self) -> [u64; 2] {
+        self.look.filter(|_| !self.only_watch).map_or([u64::MAX; 2], |look| [look.burst_target(), look.cache_target(self.legacy)])
     }
 }
 
 static WATCH: OnceLock<Option<Mutex<Watch>>> = OnceLock::new();
 // Worker and allocation paths never wait on a kernel query or take the frame lock.
-static TARGET: AtomicU64 = AtomicU64::new(u64::MAX);
+static BURST_TARGET: AtomicU64 = AtomicU64::new(u64::MAX);
+static CACHE_TARGET: AtomicU64 = AtomicU64::new(u64::MAX);
 static TIGHT: AtomicBool = AtomicBool::new(false);
 static URGENT: AtomicBool = AtomicBool::new(false);
+static DEMOTED: AtomicU64 = AtomicU64::new(0);
 
 /// Called at frame end, never from the file worker.
 pub(super) fn frame(now: Instant, memory: Option<[u64; 2]>) {
@@ -163,14 +197,37 @@ pub(super) fn frame(now: Instant, memory: Option<[u64; 2]>) {
         return;
     };
     watch.update(now, card.memory, memory, || residency::read(&card.device));
-    TARGET.store(watch.look.map_or(u64::MAX, Look::target), Relaxed);
+    let outside = watch.look.map(|look| (look.local.demoted, look.free));
+    if watch.astray.step(now, outside) && super::cvv::by_windows(&card.device) && super::cvv::probe::may_give_up() {
+        gives_up_upload_heaps(card, outside.unwrap_or_default());
+    }
+    let [burst, cache] = watch.targets();
+    BURST_TARGET.store(burst, Relaxed);
+    CACHE_TARGET.store(cache, Relaxed);
     TIGHT.store(watch.rule.tight, Relaxed);
     URGENT.store(watch.rule.urgent, Relaxed);
+    DEMOTED.store(watch.look.map_or(0, |look| look.local.demoted), Relaxed);
+}
+
+/// The next start does without the heaps that Windows does not leave on the card. (Those of this one are in use.)
+fn gives_up_upload_heaps(card: &super::Card, (away, free): (u64, u64)) {
+    let (away, free) = (away >> 20, free >> 20);
+    match super::cvv::probe::remember(&card.device) {
+        Ok(()) => {
+            tracing::warn!("PC renderer: Windows keeps {away} MiB of the card's memory outside it with {free} MiB free, and the game crawls. The next start copies buffers to the card instead of using GPU upload heaps (LARP_PC_RENDER_GPU_UPLOAD=1 keeps them)");
+            crate::panels::notice("Graphics memory", "Windows moved the game's memory off the graphics card. Restart the game: it then works around this.");
+        }
+        Err(why) => tracing::warn!("PC renderer: Windows keeps {away} MiB of the card's memory outside it with {free} MiB free, and that could not be written down ({why}). LARP_PC_RENDER_GPU_UPLOAD=0 with LARP_PC_RENDER_SHARED=1 works around it"),
+    }
+}
+
+pub(in crate::render) fn burst_target() -> u64 {
+    BURST_TARGET.load(Relaxed)
 }
 
 /// The worker can see local growth between two frame samples.
-pub(in crate::render) fn target() -> u64 {
-    TARGET.load(Relaxed)
+pub(in crate::render) fn cache_target() -> u64 {
+    CACHE_TARGET.load(Relaxed)
 }
 
 pub(in crate::render) fn tight() -> bool {
@@ -179,6 +236,10 @@ pub(in crate::render) fn tight() -> bool {
 
 pub(super) fn urgent() -> bool {
     URGENT.load(Relaxed)
+}
+
+pub(in crate::render) fn demoted() -> u64 {
+    DEMOTED.load(Relaxed)
 }
 
 /// Append to the existing frame report without another driver call. Ignore old
@@ -225,6 +286,19 @@ mod tests {
     }
 
     #[test]
+    fn watching_only_reads_the_counters_and_trims_nothing() {
+        let start = |setting| Watch::start(Some(setting), || true).unwrap().into_inner().unwrap();
+        for (setting, trims) in [("1", true), (" Watch ", false)] {
+            let mut watch = start(setting);
+            // An 8 GB card that is full, with 311 MiB moved out.
+            watch.update(Instant::now(), 8018 * MIB, Some([7000 * MIB, 7200 * MIB]), || Ok(Some(local(7300, 311, 7400))));
+            assert_eq!(watch.look.unwrap().local.demoted, 311 * MIB, "{setting}: what Windows moved out is known");
+            assert_eq!((watch.rule.tight, watch.rule.urgent), (trims, trims), "{setting}");
+            assert_eq!(watch.targets() != [u64::MAX; 2], trims, "{setting}");
+        }
+    }
+
+    #[test]
     fn competing_processes_and_demotions_count_once() {
         // LarpSandwich's 16 GB example. DXGI still shows 73 MiB available,
         // but the demoted 311 MiB have nowhere to come back to.
@@ -235,7 +309,7 @@ mod tests {
         assert_eq!((full.ceiling / MIB, full.free), (14_278, 0));
         let good = look(local(13_700, 0, 14_600));
         assert_eq!(good.free / MIB, 578);
-        assert_eq!(good.target() / MIB, 13_318);
+        assert_eq!(good.cache_target(false) / MIB, 13_318);
     }
 
     #[test]
@@ -244,8 +318,8 @@ mod tests {
         let look = |used, room| Look::of(8018 * MIB, [used * MIB, room * MIB], s).unwrap();
         assert_eq!(look(5900u64, 6800u64).free, 800 * MIB);
         assert_eq!(look(6200, 6800).free, 600 * MIB);
-        assert_eq!(look(6200, 6800).target(), 5840 * MIB);
-        assert_eq!(look(6200, 512).target(), 0);
+        assert_eq!(look(6200, 6800).cache_target(false), 5840 * MIB);
+        assert_eq!(look(6200, 512).cache_target(false), 0);
         assert!(Look::of(8018 * MIB, [0, 0], s).is_none());
         assert!(Look::of(512 * MIB, [s.requested, 9000 * MIB], s).is_none());
         assert_eq!(
@@ -255,13 +329,80 @@ mod tests {
     }
 
     #[test]
+    fn a_12_gb_card_checks_upload_bursts_before_trimming_the_cache() {
+        let s = local(9_000, 0, 9_300);
+        let look = |card| Look::of(card, [s.requested, 10_400 * MIB], s).unwrap();
+        let sample = look(11_997 * MIB);
+        assert_eq!(sample.free, 1400 * MIB);
+        assert_eq!(sample.burst_target(), (10_400 - 1536) * MIB);
+        assert_eq!(sample.cache_target(true), sample.burst_target());
+        assert_eq!(sample.cache_target(false), (10_400 - 1024) * MIB);
+        let mut rule = Rule::default();
+        rule.step(Instant::now(), sample, false);
+        assert!(!rule.tight);
+        rule.step(Instant::now(), sample, true);
+        assert!(rule.tight);
+
+        for card in [10 << 30, (14 << 30) - 1] {
+            assert_eq!(look(card).cache_reserve(false), 1024 * MIB);
+        }
+        for card in [(10 << 30) - 1, 14 << 30] {
+            assert_eq!(look(card).cache_reserve(false), 960 * MIB);
+        }
+        // A scene change taking another 560 MiB still trips physical pressure.
+        let burst = Look::of(11_997 * MIB, [s.requested + 560 * MIB, 10_400 * MIB], s).unwrap();
+        let mut rule = Rule::default();
+        rule.step(Instant::now(), burst, false);
+        assert!(rule.tight);
+    }
+
+    #[test]
+    fn demotions_count_only_below_the_release_margin() {
+        let now = Instant::now();
+        let mut rule = Rule::default();
+        let mut step = |ms, free, demoted| {
+            let s = local(9000, demoted, 9300 - demoted);
+            let look = Look::of(11_997 * MIB, [s.requested, s.requested + free], s).unwrap();
+            rule.step(now + Duration::from_millis(ms), look, false);
+            rule.tight
+        };
+        let enter = 1024 * MIB;
+        let exit = 1280 * MIB;
+        assert!(!step(0, enter, 0));
+        assert!(step(50, enter - 1, 0));
+        assert!(step(100, exit, 8));
+        assert!(step(849, exit, 8));
+        assert!(!step(850, exit, 8));
+        assert!(!step(900, exit - 1, 7));
+        assert!(step(950, exit - 1, 8));
+        assert!(step(1000, exit, 8));
+        assert!(step(1700, exit - 1, 0));
+        assert!(step(1750, exit, 8));
+        assert!(step(2499, exit, 8));
+        assert!(!step(2500, exit, 8));
+    }
+
+    #[test]
+    fn a_large_demotion_with_room_to_return_only_latches_the_legacy_cache_rule() {
+        let s = local(8000, 2370, 6200);
+        let look = Look::of(24_137 * MIB, [s.requested, 23_369 * MIB], s).unwrap();
+        assert!(look.free > 13_700 * MIB);
+        for legacy in [false, true] {
+            let mut rule = Rule::default();
+            rule.step(Instant::now(), look, legacy);
+            assert_eq!(rule.tight, legacy);
+            assert!(rule.urgent);
+        }
+    }
+
+    #[test]
     fn pressure_precedes_demotion_and_recovery_requires_sustained_room() {
         let now = Instant::now();
         let mut rule = Rule::default();
         let mut step = |ms, free, demoted| {
             let s = local(12_000, demoted, 12_900 - demoted);
             let look = Look::of(16_045 * MIB, [s.requested, (12_000 + free) * MIB], s).unwrap();
-            rule.step(now + Duration::from_millis(ms), look);
+            rule.step(now + Duration::from_millis(ms), look, false);
             (rule.tight, rule.urgent)
         };
         assert_eq!(step(0, 1500u64, 0), (false, false));
@@ -274,9 +415,9 @@ mod tests {
         assert_eq!(step(1000, 1216, 0), (true, false));
         assert_eq!(step(1749, 1216, 0), (true, false));
         assert_eq!(step(1750, 1216, 0), (false, false));
-        // Even after DXGI recovers, heaps left in system RAM still matter.
-        assert_eq!(step(1800, 2000, 8), (true, false));
-        assert_eq!(step(1850, 2000, 353), (true, true));
+        // The independent 32 MiB safeguard still releases idle heaps early.
+        assert_eq!(step(1800, 2000, 8), (false, false));
+        assert_eq!(step(1850, 2000, 353), (false, true));
     }
 
     #[test]

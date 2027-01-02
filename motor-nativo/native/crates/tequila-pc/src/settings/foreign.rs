@@ -8,6 +8,8 @@ const SAME: &[(&str, &str, [&str; 2])] = &[
     ("no_vignette", "vignette", ["off", "on"]),
     // (FAVELA's name for NVIDIA's neural rendering.)
     ("dlss5", "neural_rendering", ["on", "off"]),
+    // (Tequila's name for AMD's Anti-Lag 2, which FAVELA had already.)
+    ("amd_anti_lag2", "anti_lag", ["on", "off"]),
 ];
 
 /// Keys that nothing here answers to.
@@ -84,6 +86,7 @@ mod tests {
             ("no_vignette = 0", ("vignette", "on")),
             ("dlss5 = on", ("neural_rendering", "on")),
             ("dlss5 = off", ("neural_rendering", "off")),
+            ("amd_anti_lag2 = on", ("anti_lag", "on")),
         ] {
             assert_eq!(picks(text, true), [ours], "{text}");
             assert_eq!(picks(text, false), [], "{text}: LARP_LEGACY_SETTINGS=0");

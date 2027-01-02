@@ -1716,6 +1716,7 @@ mod sampler {
                 },
                 Diagnosis::LowMemory { left: 1 << 30, shared: true },
                 Diagnosis::CompilingShaders { left: u64::MAX },
+                Diagnosis::IdleSaver { cap: 5 },
                 Diagnosis::FrameCap { cap: 240 },
                 Diagnosis::GpuBound { busy: 100.0, fix: GpuFix::NeuralRendering },
                 Diagnosis::CpuBound { busy: 54.0, frame_generation: false },

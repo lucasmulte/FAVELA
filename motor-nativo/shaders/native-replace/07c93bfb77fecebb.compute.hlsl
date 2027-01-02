@@ -1,3 +1,4 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D LARP_SUN_BLOCK=1 -I shaders/native-replace -I shaders/replace -Fo 07c93bfb77fecebb.compute.dxil shaders/native-replace/07c93bfb77fecebb.compute.hlsl
 // 07c93bfb77fecebb (CS_TraceShadowRays_Full): the program with its two walks of the light's structure replaced by
 // host ray queries.
 //
@@ -68,9 +69,8 @@ struct SPIRV_Cross_Input
 // Full tile reductions after sov87 and mr-zetra/hyperport 57ca6e5.
 // Each 8x8 tile has two Wave32 halves. Reserve sixteen dwords per tile for
 // their votes, sums, minima and leader values, plus one for the atlas entry.
-// At most four tiles per group (68 dwords). No wave assumes a thread order.
+// At most four tiles per group (68 dwords).
 groupshared uint _79[68];
-groupshared uint lampWaveCounter;
 
 #include "trace_shadow_rays.hlsli"
 
@@ -124,13 +124,10 @@ void comp_main(uint groupIndex)
 #if LAMP_TILES == 1
     uint _108 = WaveActiveAnyTrue(groupIndex == 0u) ? 0u : 32u;
 #else
-    if (groupIndex == 0u)
-        lampWaveCounter = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _107 = 0u;
-    if (WaveIsFirstLane())
-        InterlockedAdd(lampWaveCounter, 32u, _107);
-    uint _108 = WaveReadLaneFirst(_107);
+    // Which 32 of the group's threads these are. No shared counter hands them
+    // out: on Radeon it counted some waves twice (up to 448 in a group of 256),
+    // and rays of tiles that do not exist hung the card.
+    uint _108 = WaveReadLaneFirst(groupIndex) & ~31u;
 #endif
     uint lampTile = _108 >> 6u;
     uint tileBase = 17u * lampTile;
@@ -144,6 +141,7 @@ void comp_main(uint groupIndex)
     uint _141 = _140.z;
     uint _142 = 1u & _141;
     uint _150 = _113 & 63u;
+    // The pass constant at row 8 is the same for the entire dispatch.
     if (!(_142 == 1u))
     {
         uint _162 = min(asuint(asfloat(_54.Load<uint>((min((((_116 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -173,9 +171,6 @@ void comp_main(uint groupIndex)
         uint _315 = WaveReadLaneFirst(asuint(_276.x));
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
-        // Read the moving-caster flag before the tile leader publishes its
-        // replacement. Never clear it while another wave is still reading.
-        DeviceMemoryBarrierWithGroupSync();
         bool lampMoving = (_315 & 2u) != 0u;
         bool lampSample = lampRaw || lampMoving;
         uint _338 = (_217 << 3u) + _200;
@@ -1769,7 +1764,6 @@ void comp_main(uint groupIndex)
         uint _1872 = _1871 ? _1819 : _1862;
         uint _1873 = _1871 ? _1818 : _1865;
         uint _1874 = _1871 ? _1820 : _1863;
-        GroupMemoryBarrierWithGroupSync();
         uint _13533;
         uint _13534;
         uint _13535;
@@ -1785,8 +1779,13 @@ void comp_main(uint groupIndex)
         uint lampFirst[5];
         float lampLit = 0.0f;
         uint lampRays = 1u;
-        [loop] for (uint lampRay = 0u; lampRay < lampRays; ++lampRay)
+        // Pass 0 always runs ray 0. All waves meet for the vote outside
+        // the per-tile loop. Pass 1 runs either no rays or rays 1..3.
+        // Keep one copy of the translated ray query in both passes.
+        [loop] for (uint passIndex = 0u; passIndex < 2u; ++passIndex)
         {
+            [loop] for (uint lampRay = passIndex; lampRay < lampRays; ++lampRay)
+            {
         if (lampOutside)
         {
             _13533 = asuint(_343);
@@ -3442,6 +3441,8 @@ void comp_main(uint groupIndex)
                     uint _13524;
                     uint _13525;
                     bool _15953;
+                    // Both ray queries produce only the normal exit (-1)
+                    // or the distance calculation (0). Neither ends a lane.
                     switch (_15958)
                     {
                         case 0:
@@ -3471,10 +3472,6 @@ void comp_main(uint groupIndex)
                             _13525 = asuint(clamp(sqrt(_13520), 0.0f, 1.0f));
                             _15953 = true;
                             break;
-                        }
-                        case 1:
-                        {
-                            return;
                         }
                         default:
                         {
@@ -3530,29 +3527,36 @@ void comp_main(uint groupIndex)
             _13537 = _16012;
             _13538 = _16020;
         }
-            lampLit += asfloat(_13538);
-            if (lampRay == 0u)
+                lampLit += asfloat(_13538);
+            }
+            if (passIndex == 0u)
             {
                 lampFirst[0] = _13533;
                 lampFirst[1] = _13534;
                 lampFirst[2] = _13535;
                 lampFirst[3] = _13536;
                 lampFirst[4] = _13537;
-                // Visibilities are 0 to 1, so their bits sort like the values.
-                uint _lampLeast_wave = WaveActiveMin(lampOutside ? 1065353216u : _13538);
-                uint _lampMost_wave = WaveActiveMax(lampOutside ? 0u : _13538);
-                if (WaveIsFirstLane())
+                [branch] if (lampSample)
                 {
-                    uint _half = (_150 >= 32u) ? 1u : 0u;
-                    _79[tileBase + 0u + _half] = _lampLeast_wave;
-                    _79[tileBase + 2u + _half] = _lampMost_wave;
+                    // Visibilities are 0 to 1, so their bits sort like the values.
+                    uint _lampLeast_wave = WaveActiveMin(lampOutside ? 1065353216u : _13538);
+                    uint _lampMost_wave = WaveActiveMax(lampOutside ? 0u : _13538);
+                    if (WaveIsFirstLane())
+                    {
+                        uint _half = (_150 >= 32u) ? 1u : 0u;
+                        _79[tileBase + 4u + _half] = _lampLeast_wave;
+                        _79[tileBase + 6u + _half] = _lampMost_wave;
+                    }
                 }
-                // Every thread of the group reaches this barrier: it is only
-                // in the first round. The dwords are used anew after the loop.
+                // Words 4..7 stay intact through the motion ballot's barrier.
+                // A tile that finishes early can write words 0..1 immediately.
                 GroupMemoryBarrierWithGroupSync();
-                uint _lampLeast = min(_79[tileBase + 0u], _79[tileBase + 1u]);
-                uint _lampMost = max(_79[tileBase + 2u], _79[tileBase + 3u]);
-                lampRays = lampSample && _lampLeast < _lampMost ? 4u : 1u;
+                [branch] if (lampSample)
+                {
+                    uint _lampLeast = min(_79[tileBase + 4u], _79[tileBase + 5u]);
+                    uint _lampMost = max(_79[tileBase + 6u], _79[tileBase + 7u]);
+                    lampRays = _lampLeast < _lampMost ? 4u : 1u;
+                }
             }
         }
         _13533 = lampFirst[0];
@@ -3561,7 +3565,6 @@ void comp_main(uint groupIndex)
         _13536 = lampFirst[3];
         _13537 = lampFirst[4];
         _13538 = asuint(lampLit / float(lampRays));
-        GroupMemoryBarrierWithGroupSync();
         uint _13544 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
         precise float _13545 = _308 - _983;
         precise float _13546 = _302 - _970;
@@ -3609,7 +3612,9 @@ void comp_main(uint groupIndex)
         {
             _79[tileBase + (_13676 ? 1u : 0u)] = _13675;
         }
-        GroupMemoryBarrierWithGroupSync();
+        // Also finish reading the moving-caster flags (_315) in every wave
+        // before a tile leader can overwrite its flag in the UAV below.
+        AllMemoryBarrierWithGroupSync();
         bool _13684 = (_79[tileBase + 0u] | _79[tileBase + 1u]) != 0u;
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
@@ -4064,26 +4069,27 @@ void comp_main(uint groupIndex)
             _79[tileBase + 14u + _half] = asuint(_14836_wave);
         }
         GroupMemoryBarrierWithGroupSync();
-        uint _14803 = ((_79[tileBase + 4u] | _79[tileBase + 5u]) != 0u) ? 0u : 1u;
-        bool _14804 = _14803 != 0u;
-        bool _14818 = ((_79[tileBase + 6u] | _79[tileBase + 7u]) != 0u) ? false : true;
-        uint _14819 = min(_79[tileBase + 8u], _79[tileBase + 9u]);
-        float _14820 = asfloat(_79[tileBase + 10u]) + asfloat(_79[tileBase + 11u]);
-        float _14821 = asfloat(_79[tileBase + 12u]) + asfloat(_79[tileBase + 13u]);
-        float _14836 = min(asfloat(_79[tileBase + 14u]), asfloat(_79[tileBase + 15u]));
-        uint _14842 = ((10000.0f < _14836) || (10000.0f > _14836)) ? asuint(_14836) : 0u;
-        float _14843 = asfloat(_14842);
-        // Both inputs have already been reduced over the entire tile.
-        bool _14858 = !lampRaw && !_14804 && (4.0f < float(uint(_14843)));
-        precise float _14873 = 1.0f / float((_14819 > 1u) ? _14819 : 1u);
-        float _14874 = asfloat(_13684 ? asuint((((1069547520u | _14842) & 2147483647u) == 0u) ? asfloat(1069547520u & _14842) : max(1.5f, _14843)) : _14842);
-        precise float _14875 = _14873 * _14874;
-        uint _14881 = _14804 ? 0u : asuint(((_14873 == 0.0f) || (_14874 == 0.0f)) ? 0.0f : _14875);
-        float _14882 = asfloat(_14881);
-        float _14883 = min(_14882, 0.0f);
-        uint _14893 = WaveReadLaneFirst(uint(((_14881 & 2147483647u) > 2139095040u) ? min(_14883, 64.0f) : max(_14883, min(max(_14882, 0.0f), 64.0f))));
+        // Only the tile leader needs the combined results from both waves.
         if (_150 == 0u)
         {
+            uint _14803 = ((_79[tileBase + 4u] | _79[tileBase + 5u]) != 0u) ? 0u : 1u;
+            bool _14804 = _14803 != 0u;
+            bool _14818 = ((_79[tileBase + 6u] | _79[tileBase + 7u]) != 0u) ? false : true;
+            uint _14819 = min(_79[tileBase + 8u], _79[tileBase + 9u]);
+            float _14820 = asfloat(_79[tileBase + 10u]) + asfloat(_79[tileBase + 11u]);
+            float _14821 = asfloat(_79[tileBase + 12u]) + asfloat(_79[tileBase + 13u]);
+            float _14836 = min(asfloat(_79[tileBase + 14u]), asfloat(_79[tileBase + 15u]));
+            uint _14842 = ((10000.0f < _14836) || (10000.0f > _14836)) ? asuint(_14836) : 0u;
+            float _14843 = asfloat(_14842);
+            // Both inputs have already been reduced over the entire tile.
+            bool _14858 = !lampRaw && !_14804 && (4.0f < float(uint(_14843)));
+            precise float _14873 = 1.0f / float((_14819 > 1u) ? _14819 : 1u);
+            float _14874 = asfloat(_13684 ? asuint((((1069547520u | _14842) & 2147483647u) == 0u) ? asfloat(1069547520u & _14842) : max(1.5f, _14843)) : _14842);
+            precise float _14875 = _14873 * _14874;
+            uint _14881 = _14804 ? 0u : asuint(((_14873 == 0.0f) || (_14874 == 0.0f)) ? 0.0f : _14875);
+            float _14882 = asfloat(_14881);
+            float _14883 = min(_14882, 0.0f);
+            uint _14893 = uint(((_14881 & 2147483647u) > 2139095040u) ? min(_14883, 64.0f) : max(_14883, min(max(_14882, 0.0f), 64.0f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_14893).xxxx;
             uint tileFlags = (_315 & 16u) | (_13684 ? 2u : 0u);
             uint _14910 = min((((_116 + 384u) >> 5u) << 2u), 2147483584u);

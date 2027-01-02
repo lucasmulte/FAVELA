@@ -78,6 +78,8 @@ impl Opt {
         let with = |word: &str, value: String| format!("{} ({value})", i18n::text(word));
         match (pick, self.def.target.layer_default(), self.title) {
             (Some(i), ..) => display_choice(self.def.target, self.def.choices[i].text),
+            // A render scale between the steps, from the launcher's slider.
+            (None, _, Some(v)) if self.def.target == Target::UpscalerScale && self.def.choices.iter().all(|c| (c.value - v).abs() >= 1e-4) => format!("{:.0}%", v * 100.0),
             (None, Some(_), _) if matches!(self.def.target, Target::Upscaler | Target::FrameGenerator) => with("menu.value.default", i18n::text("menu.default.dlss_or_fsr").to_owned()),
             (None, Some(usual), _) => with("menu.value.default", display_choice(self.def.target, usual)),
             (None, None, Some(v)) => with("menu.value.title", self.number(v)),

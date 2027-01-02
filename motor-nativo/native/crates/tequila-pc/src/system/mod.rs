@@ -25,6 +25,7 @@ pub mod program;
 mod quiet;
 mod reads;
 mod saves;
+pub(crate) use saves::last_autosave;
 pub mod story_events;
 pub(crate) mod pool_size;
 mod services;
@@ -60,7 +61,8 @@ pub use movies::libraries;
 pub(crate) use larp_core::patience::Patience;
 pub(crate) use saves::{idle as saves_idle, in_turn as saves_in_turn, listed as saves_listed, roomy, settle as saves_settle};
 pub(crate) use skip::skip_films;
-pub(crate) use threads::hold_render_threads;
+pub(crate) use streamed::streamed_adaptive_kept_enabled;
+pub(crate) use threads::{hold_render_threads, x3d_ccd_enabled, x3d_ccd_state};
 pub use window::Messages;
 
 /// In [`Game::owned`]: whatever the game asks about.

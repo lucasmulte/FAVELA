@@ -372,8 +372,8 @@ const MAPA: &[(&str, &[(&str, &[&str])])] = &[
 const DO_INICIO: &[&str] = &["resolution", "frame_rate", "upscaler", "upscaler_mode", "frame_generation", "+ray_tracing", "reflex", "language"];
 
 /// Rows this menu does not have: its box has one layout and no graphs, and nothing here unlocks what a card's maker keeps for another. `f10_style` is
-/// how the other menu looks. The light bar has rows of its own (`entradas`).
-pub(super) const FORA: &[&str] = &["menu_layout", "menu_graphs", "mfg_unlocker", "force_mfg_rtx40", "f10_style", "ds_lightbar"];
+/// how the other menu looks. The light bar has rows of its own (`entradas`), and the view from behind has one on foot and one in a vehicle.
+pub(super) const FORA: &[&str] = &["menu_layout", "menu_graphs", "mfg_unlocker", "force_mfg_rtx40", "f10_style", "ds_lightbar", "third_person_fov"];
 
 /// The rows of the other panel of figures, which is only there with the other menu: the panel of F9 has its own ([`Nosso::Ajuste`]).
 fn do_outro_painel(chave: &str) -> bool {

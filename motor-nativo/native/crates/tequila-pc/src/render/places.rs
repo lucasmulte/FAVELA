@@ -9,7 +9,7 @@
 //! anything is written there ([`Places::written`]). Nobody borrows from a place that has just changed: it may do so in every frame.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::fast::Map;
 
@@ -58,6 +58,13 @@ pub(crate) struct Places {
     /// Whoever writes a view of its own for a place that may borrow, or its words, holds its lock. (Taken before the one above.)
     making: Shards<()>,
     frame: AtomicU32,
+    own_guard: bool,
+}
+
+/// Whether `Places::own` skips `swap(0, Release)` and `give_back` when `of[place]` is already 0.
+fn own_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_PLACES_OWN_GUARD", larp_core::fps::Tier::Tier0, true))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -66,7 +73,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Places {
     pub(crate) fn new(count: u32) -> Places {
-        let padded = super::dlss_inputs::says("LARP_PC_PLACES_OPT");
+        Self::new_with(count, super::dlss_inputs::says("LARP_PC_PLACES_OPT"), own_guard())
+    }
+
+    fn new_with(count: u32, padded: bool, own_guard: bool) -> Places {
         Places {
             from: (0..count).map(|_| AtomicU64::new(0)).collect(),
             of: (0..count).map(|_| AtomicU32::new(0)).collect(),
@@ -74,6 +84,7 @@ impl Places {
             lent: Shards::new(padded),
             making: Shards::new(padded),
             frame: AtomicU32::new(1),
+            own_guard,
         }
     }
 
@@ -150,7 +161,11 @@ impl Places {
 
     /// `place` names its own slot from now on.
     pub(crate) fn own(&self, place: u32) {
-        let before = self.of[place as usize].swap(0, Release);
+        let Some(of) = self.of.get(place as usize) else { return };
+        if self.own_guard && of.load(Relaxed) == 0 {
+            return;
+        }
+        let before = of.swap(0, Release);
         self.give_back(place, before);
     }
 
@@ -274,5 +289,160 @@ mod tests {
         }
         let lent: usize = (0..SHARDS as u32).map(|i| p.lent(i).values().map(Vec::len).sum::<usize>()).sum();
         assert_eq!(lent, (0..4096).filter(|&place| p.of(place) != place).count());
+    }
+
+    #[test]
+    fn own_guard_differential_on_vs_off() {
+        assert!(larp_core::fps::eval(None, None, None, larp_core::fps::Tier::Tier0, true));
+        assert!(!larp_core::fps::eval(Some("0"), None, Some("1"), larp_core::fps::Tier::Tier0, true));
+        assert!(!larp_core::fps::eval(None, None, Some("0"), larp_core::fps::Tier::Tier0, true));
+
+        const COUNT: u32 = 64;
+        let p_on = Places::new_with(COUNT, true, true);
+        let p_off = Places::new_with(COUNT, true, false);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for step in 0..2_500u32 {
+            let op = (next() % 10) as u32;
+            let place = (next() % u64::from(COUNT)) as u32;
+            let lender = (next() % u64::from(COUNT)) as u32;
+            let sum = next() % 6;
+            match op {
+                0..=2 => {
+                    let mut w_on = p_on.written(place, sum);
+                    let mut w_off = p_off.written(place, sum);
+                    w_on.sort_unstable();
+                    w_off.sort_unstable();
+                    assert_eq!(w_on, w_off, "step={step} written({place}, {sum})");
+                    for b in w_on {
+                        let _m_on = p_on.making(b);
+                        p_on.own(b);
+                        let _m_off = p_off.making(b);
+                        p_off.own(b);
+                    }
+                }
+                3..=5 => {
+                    let _m_on = p_on.making(place);
+                    let _m_off = p_off.making(place);
+                    assert_eq!(
+                        p_on.borrow(place, lender, sum),
+                        p_off.borrow(place, lender, sum),
+                        "step={step} borrow({place}, {lender}, {sum})"
+                    );
+                }
+                6..=7 => {
+                    let _m_on = p_on.making(place);
+                    let _m_off = p_off.making(place);
+                    p_on.own(place);
+                    p_off.own(place);
+                    // Repeat immediately to exercise the `of[place] == 0` fast path.
+                    p_on.own(place);
+                    p_off.own(place);
+                }
+                8 => {
+                    assert_eq!(
+                        p_on.still_borrows(place, lender, sum),
+                        p_off.still_borrows(place, lender, sum),
+                        "step={step} still_borrows({place}, {lender}, {sum})"
+                    );
+                }
+                _ => {
+                    for _ in 0..RESTLESS {
+                        p_on.frame();
+                        p_off.frame();
+                    }
+                }
+            }
+            if step % 64 == 63 {
+                for i in 0..COUNT {
+                    assert_eq!(p_on.of(i), p_off.of(i), "step={step} of({i})");
+                    let mut b_on = p_on.borrowers(i);
+                    let mut b_off = p_off.borrowers(i);
+                    b_on.sort_unstable();
+                    b_off.sort_unstable();
+                    assert_eq!(b_on, b_off, "step={step} borrowers({i})");
+                    assert_eq!(p_on.from[i as usize].load(Relaxed), p_off.from[i as usize].load(Relaxed));
+                    assert_eq!(p_on.changed[i as usize].load(Relaxed), p_off.changed[i as usize].load(Relaxed));
+                }
+            }
+        }
+        for i in 0..COUNT {
+            assert_eq!(p_on.of(i), p_off.of(i));
+            let mut b_on = p_on.borrowers(i);
+            let mut b_off = p_off.borrowers(i);
+            b_on.sort_unstable();
+            b_off.sort_unstable();
+            assert_eq!(b_on, b_off);
+        }
+    }
+
+    #[test]
+    fn own_guard_two_thread_barrier_concurrency() {
+        use std::sync::Barrier;
+
+        const ROUNDS: u64 = 2_000;
+        for guard in [false, true] {
+            let p = Places::new_with(16, true, guard);
+            let ready = Barrier::new(2);
+            let done = Barrier::new(2);
+            std::thread::scope(|s| {
+                let (p, ready, done) = (&p, &ready, &done);
+                s.spawn(move || {
+                    for round in 1..=ROUNDS {
+                        let sum = round * 2;
+                        let _ = p.written(0, sum);
+                        for _ in 0..RESTLESS {
+                            p.frame();
+                        }
+                        {
+                            let _m = p.making(1);
+                            assert_eq!(p.borrow(1, 0, sum), Some(true), "guard={guard} round={round}");
+                        }
+                        ready.wait();
+                        {
+                            let _m = p.making(1);
+                            p.own(1);
+                            // Second call hits the `of[1] == 0` guard path.
+                            p.own(1);
+                        }
+                        {
+                            let _m = p.making(3);
+                            p.own(3);
+                        }
+                        done.wait();
+                        assert_eq!((p.of(1), p.of(3)), (1, 3), "guard={guard} round={round}");
+                        assert!(p.borrowers(0).is_empty(), "guard={guard} round={round}");
+                        done.wait();
+                    }
+                });
+                s.spawn(move || {
+                    for round in 1..=ROUNDS {
+                        let next_sum = round * 2 + 1;
+                        ready.wait();
+                        for b in p.written(0, next_sum) {
+                            let _m = p.making(b);
+                            p.own(b);
+                        }
+                        let _seen = (p.of(1), p.of(3));
+                        {
+                            let _m = p.making(1);
+                            let _ = p.borrow(1, 0, next_sum);
+                            p.own(1);
+                        }
+                        done.wait();
+                        done.wait();
+                    }
+                });
+            });
+            let lent: usize = (0..SHARDS as u32).map(|i| p.lent(i).values().map(Vec::len).sum::<usize>()).sum();
+            assert_eq!(lent, 0, "guard={guard}");
+            assert_eq!((p.of(1), p.of(3)), (1, 3), "guard={guard}");
+        }
     }
 }

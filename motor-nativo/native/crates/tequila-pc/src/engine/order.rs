@@ -63,20 +63,31 @@ fn usual(five: bool, tune: Option<&str>, long: Option<&str>) -> (bool, u32) {
     (tune, long_us(long, if five && !tune { LONG_BEFORE } else { LONG }))
 }
 
+/// Whether Pass 38A `ready_at` hitch clamping, faster downward decay, and per-invocation `taken`
+/// tracking are enabled (`TEQUILA_ORDER_READY_FIX`, Tier 0, default on; `0` or `TEQUILA_FPS_ALL=0`
+/// restores legacy `ready_at` and shared `Kind::taken` behavior).
+pub(crate) fn order_ready_fix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        larp_core::fps::enabled("TEQUILA_ORDER_READY_FIX", larp_core::fps::Tier::Tier0, true)
+    })
+}
+
 /// What is known of a kind of job, in microseconds; moments are counted from when the frame's first job was queued.
 #[derive(Default)]
 struct Kind {
     /// How long it takes to record, on average (nought: none was recorded yet).
     takes: AtomicU32,
-    /// When a thread took it last, and from when on it can begin.
+    /// Legacy shared take timestamp (used only when `TEQUILA_ORDER_READY_FIX=0`).
     taken: AtomicU32,
+    /// From when on it can begin.
     ready: AtomicU32,
     /// When it begins, on average: for the log.
     begins: AtomicU32,
 }
 
 /// A job a thread took out of the ring.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Took {
     kind: usize,
     /// Others were before it.
@@ -87,6 +98,15 @@ struct Took {
     speaks_for: Option<u32>,
     /// Where the job is, if it went ahead with pages it was lent ([`Pages::lend`]).
     lent: Option<usize>,
+    /// Moment this invocation was taken from the ring (microseconds since frame start).
+    taken: u32,
+}
+
+impl PartialEq for Took {
+    fn eq(&self, other: &Self) -> bool {
+        (self.kind, self.ahead, self.passed, self.speaks_for, self.lent)
+            == (other.kind, other.ahead, other.passed, other.speaks_for, other.lent)
+    }
 }
 
 enum Comes {
@@ -108,6 +128,9 @@ struct Tally {
     done: [u32; 600],
     /// Until the next frame's first job was queued, all together (microseconds).
     rest: u64,
+    /// Time between the last two finishes, in microseconds, and frames with both.
+    gap: u64,
+    pairs: u32,
     /// How often each kind was the last one done.
     last: [u32; KINDS],
 }
@@ -144,6 +167,8 @@ struct Side {
     jobs: AtomicU64,
     done: [AtomicU32; 600],
     rest: AtomicU64,
+    gap: AtomicU64,
+    pairs: AtomicU32,
     last: [AtomicU32; KINDS],
 }
 
@@ -155,6 +180,8 @@ impl Default for Side {
             jobs: AtomicU64::new(0),
             done: [const { AtomicU32::new(0) }; 600],
             rest: AtomicU64::new(0),
+            gap: AtomicU64::new(0),
+            pairs: AtomicU32::new(0),
             last: [const { AtomicU32::new(0) }; KINDS],
         }
     }
@@ -165,13 +192,17 @@ impl Tallies {
     const SIDE: u32 = 63;
 
     /// A frame of so many jobs was done after `done` microseconds, `rest` before the next one began, and a job of the kind `last` ended it.
-    fn count(&self, jobs: u32, done: u32, rest: u64, last: usize) {
+    fn count(&self, jobs: u32, done: u32, rest: u64, last: usize, gap: Option<u32>) {
         // (Acquire: what a line took from this side before is nought here.)
         let side = &self.sides[(self.began.fetch_add(1, Acquire) >> Self::SIDE) as usize];
         side.frames.fetch_add(1, Relaxed);
         side.jobs.fetch_add(u64::from(jobs), Relaxed);
         side.done[(done as usize / 100).min(side.done.len() - 1)].fetch_add(1, Relaxed);
         side.rest.fetch_add(rest, Relaxed);
+        if let Some(us) = gap {
+            side.gap.fetch_add(u64::from(us), Relaxed);
+            side.pairs.fetch_add(1, Relaxed);
+        }
         side.last[last % KINDS].fetch_add(1, Relaxed);
         side.over.fetch_add(1, Release);
     }
@@ -199,6 +230,8 @@ impl Tallies {
             jobs: side.jobs.swap(0, Relaxed),
             done: std::array::from_fn(|i| side.done[i].swap(0, Relaxed)),
             rest: side.rest.swap(0, Relaxed),
+            gap: side.gap.swap(0, Relaxed),
+            pairs: side.pairs.swap(0, Relaxed),
             last: std::array::from_fn(|i| side.last[i].swap(0, Relaxed)),
         }
     }
@@ -222,14 +255,15 @@ struct State {
     on: bool,
     tune: bool,
     order_v2: bool,
+    ready_fix: bool,
     long: u32,
     kinds: [Kind; KINDS],
     since: Instant,
-    /// The frame under way: when its first job was queued (microseconds after `since`), how many there are, and which was done last, and when: that times
-    /// 256, and its kind.
+    /// The frame under way: when its first job was queued (microseconds after `since`), how many there are and the last two finishes.
     began: AtomicU64,
     jobs: AtomicU32,
-    last: AtomicU32,
+    last: AtomicU64,
+    measure_gap: bool,
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
     tally: Tallies,
@@ -369,13 +403,27 @@ fn lent_choice(waits: &[Waits], threads: u32, contexts: u32, free: bool, passes:
 
 /// From when on a job can begin, after one that was thought to at `before` was taken at `taken` and began at `began`. If its thread stood in between it could
 /// not sooner. One that began at once may have been ready for longer: a little earlier is tried the next time.
-fn ready_at(before: u32, taken: u32, began: u32) -> u32 {
+///
+/// With `ready_fix` enabled (Pass 38A, adapted from larp-nerr `b9e2262e`), upward steps are capped at
+/// `before + 2_000` us (preventing single-hitch poisoning) and downward decay accelerates to `div_ceil(24)`.
+fn ready_at(before: u32, taken: u32, began: u32, ready_fix: bool) -> u32 {
     const STOOD: u32 = 300;
     if began > taken.saturating_add(STOOD) {
-        if before == 0 { began } else { before - before / 4 + began / 4 }
+        if ready_fix {
+            let capped = began.min(before.saturating_add(2_000));
+            before - before / 4 + capped / 4
+        } else if before == 0 {
+            began
+        } else {
+            before - before / 4 + began / 4
+        }
     } else {
         let at = before.min(began);
-        at - at.div_ceil(64)
+        if ready_fix {
+            at - at.div_ceil(24)
+        } else {
+            at - at.div_ceil(64)
+        }
     }
 }
 
@@ -445,12 +493,14 @@ impl State {
             on,
             tune: on && tune,
             order_v2: true,
+            ready_fix: order_ready_fix_enabled(),
             long,
             kinds: [const { Kind { takes: AtomicU32::new(0), taken: AtomicU32::new(0), ready: AtomicU32::new(0), begins: AtomicU32::new(0) } }; KINDS],
             since: Instant::now(),
             began: AtomicU64::new(0),
             jobs: AtomicU32::new(0),
-            last: AtomicU32::new(0),
+            last: AtomicU64::new(0),
+            measure_gap: crate::render::programs::state_scan(),
             ahead: AtomicU32::new(0),
             tally: Tallies::default(),
         }
@@ -465,16 +515,33 @@ impl State {
         u32::try_from(self.clock().saturating_sub(self.began.load(Relaxed))).unwrap_or(u32::MAX)
     }
 
+    /// One relaxed update as before. A worker can be delayed after reading the clock, so keep
+    /// the two greatest stamps together, latest in the high word. A tie counts twice, even for
+    /// the same kind. Start at one so a finish in the first microsecond is distinct from none.
+    fn finished(&self, ended: u32, kind: usize) {
+        let stamp = (ended.min(u32::MAX / 256 - 1) + 1) * 256 + kind as u32;
+        if !self.measure_gap {
+            self.last.fetch_max(u64::from(stamp) << 32, Relaxed);
+            return;
+        }
+        let _ = self.last.try_update(Relaxed, Relaxed, |both| {
+            let last = (both >> 32) as u32;
+            (stamp > both as u32).then(|| (u64::from(last.max(stamp)) << 32) | u64::from(last.min(stamp)))
+        });
+    }
+
     /// The first job of another frame is queued: all of the one before are done.
     fn begins(&self) {
         let now = self.clock();
-        let (before, last, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
-        let done = last / 256;
+        let (before, both, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
+        let (last, second) = ((both >> 32) as u32, both as u32);
+        let done = (last / 256).saturating_sub(1);
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
             return;
         }
-        self.tally.count(jobs, done, (now - before).saturating_sub(u64::from(done)), last as usize % 256);
+        let gap = (second != 0).then(|| last / 256 - second / 256);
+        self.tally.count(jobs, done, (now - before).saturating_sub(u64::from(done)), last as usize % 256, gap);
     }
 
     /// Whether the job at `task` may go ahead of its turn, for which it is lent its pages.
@@ -684,7 +751,11 @@ impl State {
                 self.passed.fetch_add(1, Relaxed);
             }
             if !self.tune {
-                self.kinds[took.kind].taken.store(now, Relaxed);
+                if self.ready_fix {
+                    took.taken = now;
+                } else {
+                    self.kinds[took.kind].taken.store(now, Relaxed);
+                }
             }
             Comes::Job(took)
         }
@@ -695,7 +766,8 @@ impl State {
         let kind = &self.kinds[took.kind];
         let began = self.now();
         if !self.tune {
-            kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
+            let taken = if self.ready_fix { took.taken } else { kind.taken.load(Relaxed) };
+            kind.ready.store(ready_at(kind.ready.load(Relaxed), taken, began, self.ready_fix), Relaxed);
         }
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
         let own = if self.on && kind.takes.load(Relaxed) >= self.long { raise(self.tune) } else { None };
@@ -717,7 +789,7 @@ impl State {
         let ended = self.now();
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
         kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
-        self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
+        self.finished(ended, took.kind);
         if took.passed {
             self.passed.fetch_sub(1, Relaxed);
         }
@@ -742,15 +814,31 @@ impl State {
         let ms = |us: &AtomicU32| f64::from(us.load(Relaxed)) / 1000.0;
         let mut long: Vec<_> = self.kinds.iter().enumerate().collect();
         long.sort_by_key(|(_, k)| std::cmp::Reverse(k.takes.load(Relaxed)));
-        let long: Vec<_> = long.iter().take(6).map(|(n, k)| format!("{} {:.1} ms from {:.1}", self.name(*n), ms(&k.takes), ms(&k.begins))).collect();
+        let long: Vec<_> = long
+            .iter()
+            .take(6)
+            .map(|(n, k)| {
+                let rdy = if self.ready_fix { k.ready.load(Relaxed) } else { 0 };
+                if rdy >= 100 {
+                    format!("{} {:.1} ms from {:.1} (rdy {:.1})", self.name(*n), ms(&k.takes), ms(&k.begins), f64::from(rdy) / 1000.0)
+                } else {
+                    format!("{} {:.1} ms from {:.1}", self.name(*n), ms(&k.takes), ms(&k.begins))
+                }
+            })
+            .collect();
         let loans = self.beside.map_or_else(String::new, |b| {
             let line = format!(", {} async contexts, kinds {:#x}, {} dispatches kept on graphics", b.contexts(), b.may(), b.stayed());
             b.stretch_ends();
             line
         });
+        let gap = if t.pairs == 0 {
+            String::new()
+        } else {
+            format!(", mean gap between the last two {:.3} ms", t.gap as f64 / f64::from(t.pairs) / 1000.0)
+        };
         Some(format!(
             "recording{}: {} frames of {:.0} jobs; all done {:.1} ms after the first was queued (half of the frames; 9 of 10 {:.1}, 99 of 100 {:.1}), and {:.1} ms until the \
-             next frame's; last done: {}; the longest: {}{loans}",
+             next frame's{gap}; last done: {}; the longest: {}{loans}",
             if self.on { "" } else { " in the engine's order" },
             t.frames,
             t.jobs as f64 / f64::from(t.frames),
@@ -776,6 +864,7 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     if let Some(s) = STATE.get() {
         if index == 0 {
             super::object_room::look();
+            super::job_room::look();
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);
@@ -962,19 +1051,132 @@ mod tests {
 
     #[test]
     fn when_a_job_can_begin_is_learnt() {
-        assert_eq!(ready_at(0, 100, 150), 0, "it began when it was taken: no reason to think it has to wait");
-        assert_eq!(ready_at(0, 100, 4_100), 4_100, "its thread stood for 4 ms");
-        assert_eq!(ready_at(4_000, 100, 4_400), 4_100);
-        let at = ready_at(4_000, 4_050, 4_100);
-        assert!((3_900..4_000).contains(&at), "{at}: taken when it could begin: a little earlier next time");
-        assert_eq!(ready_at(4_000, 9_000, 9_010), at);
-        for start in [0, 9_000] {
-            let mut ready = start;
-            for _ in 0..200 {
-                ready = ready_at(ready, ready, ready.max(4_000));
+        // Legacy behavior (TEQUILA_ORDER_READY_FIX=0)
+        assert_eq!(ready_at(0, 100, 150, false), 0, "it began when it was taken: no reason to think it has to wait");
+        assert_eq!(ready_at(0, 100, 4_100, false), 4_100, "its thread stood for 4 ms");
+        assert_eq!(ready_at(4_000, 100, 4_400, false), 4_100);
+        let at_legacy = ready_at(4_000, 4_050, 4_100, false);
+        assert!((3_900..4_000).contains(&at_legacy), "{at_legacy}: taken when it could begin: a little earlier next time");
+        assert_eq!(ready_at(4_000, 9_000, 9_010, false), at_legacy);
+
+        // Pass 38A behavior (TEQUILA_ORDER_READY_FIX=1)
+        assert_eq!(ready_at(0, 100, 150, true), 0);
+        assert_eq!(ready_at(0, 100, 15_000, true), 500, "a single 15 ms hitch from 0 is smoothed and clamped");
+        assert_eq!(ready_at(4_000, 100, 4_400, true), 4_100);
+        assert_eq!(ready_at(4_000, 100, 20_000, true), 4_500, "upward step capped at +500 us per observation");
+        let at_fix = ready_at(4_000, 4_050, 4_100, true);
+        assert_eq!(at_fix, 4_000 - 4_000u32.div_ceil(24));
+        assert!((3_800..4_000).contains(&at_fix), "{at_fix}: accelerated downward decay");
+        assert_eq!(ready_at(4_000, 9_000, 9_010, true), at_fix);
+
+        for ready_fix in [false, true] {
+            for start in [0, 9_000] {
+                let mut ready = start;
+                for _ in 0..200 {
+                    ready = ready_at(ready, ready, ready.max(4_000), ready_fix);
+                }
+                assert!((3_500..=4_000).contains(&ready), "{ready} from {start} (ready_fix={ready_fix}): it settles near the moment it can");
             }
-            assert!((3_500..=4_000).contains(&ready), "{ready} from {start}: it settles near the moment it can");
         }
+    }
+
+    #[test]
+    fn ready_fix_clamps_spikes_and_recovers_faster_than_legacy() {
+        use larp_core::fps::{Tier, eval};
+        assert!(eval(None, None, None, Tier::Tier0, true));
+        assert!(!eval(Some("0"), None, Some("1"), Tier::Tier0, true));
+        assert!(!eval(None, None, Some("0"), Tier::Tier0, true));
+
+        // Simulate a 15 ms single-frame hitch followed by immediate starts at each predicted time.
+        let mut on = ready_at(0, 0, 15_000, true);
+        let mut off = ready_at(0, 0, 15_000, false);
+        assert_eq!(on, 500);
+        assert_eq!(off, 15_000);
+        // After 24 clean frames: Pass 38A has decayed well below 200 us, while legacy remains > 10 ms.
+        for _ in 0..24 {
+            on = ready_at(on, on, on, true);
+            off = ready_at(off, off, off, false);
+        }
+        assert!(on < 200, "ON mode should recover rapidly: {on}");
+        assert!(off > 10_000, "OFF mode stays poisoned much longer: {off}");
+        // Pure decay comparison starting from the same 15 ms ceiling.
+        let (mut decay_on, mut decay_off) = (15_000u32, 15_000u32);
+        for _ in 0..24 {
+            decay_on = ready_at(decay_on, decay_on, decay_on, true);
+            decay_off = ready_at(decay_off, decay_off, decay_off, false);
+        }
+        assert!(decay_on < 6_000, "div_ceil(24) decays below 6 ms in 24 frames: {decay_on}");
+        assert!(decay_off > 10_000, "div_ceil(64) stays above 10 ms in 24 frames: {decay_off}");
+        // Boundary: u32::MAX must never overflow.
+        assert_eq!(ready_at(u32::MAX, 0, u32::MAX, true), u32::MAX);
+    }
+
+    #[test]
+    fn concurrent_same_kind_jobs_keep_own_taken_time_on_vs_off() {
+        // ON: two threads taking the same job kind keep independent `Took::taken` timestamps
+        // without touching shared `Kind::taken`.
+        let mut ring_on = Ring::with_workers(0, true, false, 8);
+        ring_on.state.ready_fix = true;
+        ring_on.state.begins();
+        ring_on.queue(&[Some(7), Some(7)]);
+        let lock = Mutex::new(());
+        let after_a_took = std::sync::Barrier::new(2);
+        let after_b_recorded = std::sync::Barrier::new(2);
+        let (a_taken, b_taken, b_ready) = std::thread::scope(|scope| {
+            let ring = &ring_on;
+            let lock = &lock;
+            let b1 = &after_a_took;
+            let b2 = &after_b_recorded;
+            let tb = scope.spawn(move || {
+                b1.wait();
+                let took_b = {
+                    let _g = lock.lock().unwrap();
+                    ring.take().1.unwrap()
+                };
+                assert_eq!(took_b.kind, 7);
+                // Thread B begins immediately after its own take: must not be poisoned by A.
+                ring.state.record(took_b, || ());
+                let ready_after_b = ring.state.kinds[7].ready.load(Relaxed);
+                b2.wait();
+                (took_b.taken, ready_after_b)
+            });
+            let took_a = {
+                let _g = lock.lock().unwrap();
+                ring.take().1.unwrap()
+            };
+            assert_eq!(took_a.kind, 7);
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            b1.wait();
+            b2.wait();
+            // Thread A waited >= 6 ms since its own take: clamped & smoothed to 500 us.
+            ring.state.record(took_a, || ());
+            let (bt, br) = tb.join().unwrap();
+            (took_a.taken, bt, br)
+        });
+        assert!(b_taken > a_taken.saturating_add(300), "second take must carry its own later timestamp");
+        assert_eq!(b_ready, 0, "second job began right after its own take");
+        assert_eq!(ring_on.state.kinds[7].ready.load(Relaxed), 500);
+        assert_eq!(ring_on.state.kinds[7].taken.load(Relaxed), 0, "shared Kind::taken is untouched when ready_fix=true");
+
+        // OFF (legacy): shared `Kind::taken` is written on take and overwritten by concurrent same-kind takes,
+        // and a single 6 ms hitch from 0 poisons `ready` directly without clamping.
+        let mut ring_off = Ring::with_workers(0, true, false, 8);
+        ring_off.state.ready_fix = false;
+        ring_off.state.begins();
+        ring_off.queue(&[Some(7), Some(7), Some(8)]);
+        let took_a = ring_off.take().1.unwrap();
+        let shared_after_a = ring_off.state.kinds[7].taken.load(Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(6));
+        let took_b = ring_off.take().1.unwrap();
+        let shared_after_b = ring_off.state.kinds[7].taken.load(Relaxed);
+        assert!(shared_after_b > shared_after_a.saturating_add(300), "legacy mode overwrites shared Kind::taken");
+        assert_eq!(took_a.taken, 0);
+        assert_eq!(took_b.taken, 0);
+        // Single-job hitch in legacy mode poisons `ready` directly to the full wait duration (>= 5 ms).
+        let took_c = ring_off.take().1.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(6));
+        ring_off.state.record(took_c, || ());
+        assert!(ring_off.state.kinds[8].ready.load(Relaxed) >= 5_000, "legacy mode does not clamp initial hitch");
     }
 
     #[test]
@@ -1187,7 +1389,7 @@ mod tests {
                         (true, true) => (14, 1),
                         (true, false) => (25, 2),
                     };
-                    let took = Took { kind, ahead: promote, passed: false, speaks_for: Some(number), lent: None };
+                    let took = Took { kind, ahead: promote, passed: false, speaks_for: Some(number), lent: None, taken: 0 };
                     assert_eq!(ring.take(), (Some(kind as u32), Some(took)));
                 }
             }
@@ -1692,6 +1894,39 @@ mod tests {
     }
 
     #[test]
+    fn the_gap_uses_the_two_latest_finishes_even_out_of_order() {
+        let mut ring = Ring::new(0, true);
+        let s = &mut ring.state;
+        s.measure_gap = true;
+        for finishes in [&[(2_313, 1), (20, 2), (1_111, 1)][..], &[(80, 1), (80, 1)], &[(700, 2)]] {
+            for &(us, kind) in finishes {
+                s.finished(us, kind);
+            }
+            s.begins();
+        }
+        // The tie contributes zero, the single job contributes no sample.
+        let line = s.line().unwrap();
+        assert!(line.contains("mean gap between the last two 0.601 ms"), "{line}");
+        s.finished(0, 0);
+        s.finished(1_234, 1);
+        s.begins();
+        assert!(s.line().unwrap().contains("1.234 ms"));
+        for enabled in [true, false] {
+            s.measure_gap = enabled;
+            std::thread::scope(|scope| {
+                for (us, kind) in [(5_000, 1), (5_000, 9), (4_999, 4), (5_002, 3)] {
+                    let state = &*s;
+                    scope.spawn(move || state.finished(us, kind));
+                }
+            });
+            s.begins();
+            let t = s.tally.take();
+            assert_eq!((t.last[3], t.done[50]), (1, 1));
+            assert_eq!((t.pairs, t.gap), if enabled { (1, 2) } else { (0, 0) });
+        }
+    }
+
+    #[test]
     fn the_log_says_what_ended_the_frames() {
         let ring = Ring::new(0, true);
         let s = &ring.state;
@@ -1719,6 +1954,7 @@ mod tests {
         let (tallies, over) = (Tallies::default(), AtomicUsize::new(0));
         let whole = |t: Tally| {
             assert_eq!((t.jobs, t.rest), (u64::from(t.frames) * 50, u64::from(t.frames) * 7));
+            assert_eq!((t.pairs, t.gap), (t.frames, u64::from(t.frames) * 123));
             assert_eq!([t.done.iter().sum::<u32>(), t.last.iter().sum()], [t.frames; 2]);
             for (kind, (_, slot)) in DONE.into_iter().enumerate() {
                 assert_eq!(t.done[slot], t.last[kind]);
@@ -1738,7 +1974,7 @@ mod tests {
             for (kind, (done, _)) in DONE.into_iter().enumerate() {
                 let (tallies, over) = (&tallies, &over);
                 scope.spawn(move || {
-                    (0..FRAMES).for_each(|_| tallies.count(50, done, 7, kind));
+                    (0..FRAMES).for_each(|_| tallies.count(50, done, 7, kind, Some(123)));
                     over.fetch_add(1, Release);
                 });
             }
@@ -1756,7 +1992,7 @@ mod tests {
         for _ in 0..3 {
             s.begins();
             s.jobs.store(5, Relaxed);
-            s.last.store(1_000 * 256 + 1, Relaxed);
+            s.finished(1_000, 1);
         }
         drop(line);
         let t = s.tally.take();

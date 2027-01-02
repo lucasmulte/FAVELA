@@ -18,6 +18,8 @@
 //! - When VISE is NOT present and non-VISE classic mods are about to load, `LARP_MOD_PE_COMPAT` (default `auto`) restores the
 //!   original title `OptionalHeader.SizeOfImage` and `AddressOfEntryPoint` in memory so classic 1.0.2.1 scanners match the native process.
 //!   (`LARP_MOD_PE_COMPAT=1` forces; `LARP_MOD_PE_COMPAT=0` disables.)
+//! - `OptionalHeader.SizeOfImage` stays the original title's from the program's load on, VISE or not, for plugins and mods that check it
+//!   ([`title_size`]; `LARP_MOD_TITLE_SIZE=0` keeps the mapped size).
 //! - Before the first library is loaded, the headers' import directory is the original's again, so mods find `GameInputCreate` there
 //!   (`LARP_MOD_PE_COMPAT=0` disables).
 //!
@@ -58,10 +60,13 @@ pub(crate) mod installed;
 pub(crate) mod profiles;
 pub(crate) mod vicehook;
 pub(crate) mod late_plugins;
+pub(crate) mod overlays;
 mod job_code;
 pub(crate) mod truekeys;
 pub(crate) mod truekeys_mod;
 pub(crate) mod title_watch;
+mod title_size;
+pub use title_size::at_load as title_size_at_load;
 
 /// What was loaded, by the files' names.
 #[derive(Default)]
@@ -263,6 +268,15 @@ fn expose_import_directory(base: usize, rva: u32, size: u32) -> Result<(), Strin
     }
 }
 
+#[cfg(windows)]
+fn prepare_gameinput_once() {
+    static GAMEINPUT: std::sync::Once = std::sync::Once::new();
+    GAMEINPUT.call_once(prepare_gameinput);
+}
+
+#[cfg(not(windows))]
+fn prepare_gameinput_once() {}
+
 /// A mod can chain GameInputCreate in its DLL initializer, before system::install.
 /// Resolve and bind it once, without touching the IAT when no library is loaded.
 #[cfg(windows)]
@@ -311,8 +325,7 @@ fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
 #[cfg(windows)]
 fn load_library_handle(path: &Path, compat: bool) -> Result<*mut std::ffi::c_void, u32> {
     use std::os::windows::ffi::OsStrExt;
-    static GAMEINPUT: std::sync::Once = std::sync::Once::new();
-    GAMEINPUT.call_once(prepare_gameinput);
+    prepare_gameinput_once();
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
     const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400;
@@ -517,6 +530,9 @@ struct PeSizeRestore {
 
 impl Drop for PeSizeRestore {
     fn drop(&mut self) {
+        if title_size::holds(self.base) {
+            return;
+        }
         match patch_pe_size_of_image(self.base, self.mapped_size) {
             Ok(()) => tracing::info!(
                 size_of_image = format_args!("{:#x}", self.mapped_size),
@@ -1178,6 +1194,8 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     }
     if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
         report(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
+        // (VISE and its own plugins are there all the same.)
+        title_size::hold(process_base(), original_size_of_image, title_size::wanted());
         return Default::default();
     }
     mods_codigo::comeca();
@@ -1193,14 +1211,19 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     }
     let base = process_base();
     let job_code = job_code::Before::read(base);
-    // Windows' own size of the image, before the compatibility header changes it for a while.
-    let title_size = (base != 0).then(|| mapped_image_size(base)).flatten().map_or(0, |size| size as u32);
     let title_watch = compat && title_watch::enabled();
     // (Before `LARP_HOST_NAME`: the host is told the game's path in `LARP_GAME_EXE`.)
     let initial = pair_dir.as_deref().map_or_else(Vec::new, |dir| {
         start_fmp(dir, compat, base, original_size_of_image, original_entry_rva)
     });
     let early_pair = pair_dir.as_ref().map(|_| initial.len());
+    // After the pair: a Native-aware host checks the mapped size first.
+    if title_size::hold(base, original_size_of_image, title_size::wanted()) {
+        // The mapped import directory lies above the title's size. Mods find the original's inside it.
+        prepare_gameinput_once();
+    }
+    // The size the header says now, before the compatibility header changes it for a while.
+    let mapped_size = (base != 0).then(|| mapped_image_size(base)).flatten().map_or(0, |size| size as u32);
     let _name = host_name::apply();
     let mut homestead = homestead::layout(program.as_deref(), &dirs).filter(|_| compat);
     if homestead.is_some() && std::env::var("TEQUILA_HOMESTEAD_START").is_ok_and(|v| asks_off(&v)) {
@@ -1261,7 +1284,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         });
         if let Some(watch) = watch {
             // SAFETY: the title's mapping, and a mod that stays loaded until the process ends.
-            unsafe { watch.after(path, result.is_ok(), base, title_size) };
+            unsafe { watch.after(path, result.is_ok(), base, mapped_size) };
         }
         if homestead::is(path)
             && let Some(start) = start.take()
@@ -1332,9 +1355,13 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         }
         let vise = (vise_present || module_loaded("vise_core.dll")).then_some(&vise_dirs[..]);
         let clashes = job_clashes(&may_load_others, vise, job_code.as_ref(), &paths, &later);
-        let off = job_hooks_off(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref(), !clashes.is_empty());
+        let scoped = scoped_job_hooks_enabled();
+        let affected = clash_hook_mask(&clashes, scoped);
+        let off = job_hooks_off(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref(), affected);
+        let reasons: Vec<&str> = clashes.iter().map(|clash| clash.why.as_str()).collect();
         if !off.is_empty() {
-            tracing::info!(mods = ?all, disabled = ?off, why = ?clashes,
+            let kept: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(|name| !off.contains(name)).collect();
+            tracing::info!(mods = ?all, scoped, disabled = ?off, kept = ?kept, why = ?reasons,
                 "mods: CPU job hooks disabled for compatibility. Set LARP_MODS_KEEP_JOB_HOOKS=1 to keep them");
         } else if clashes.is_empty() {
             tracing::info!(mods = ?all, "mods: CPU job hooks kept, no mod has to do with that code. Set LARP_MODS_KEEP_JOB_HOOKS=0 to turn them off");
@@ -1429,38 +1456,66 @@ fn asks_on(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
+/// Whether RVA-specific mod clashes disable only the hooks owning the matched/changed RVAs
+/// (`TEQUILA_MODS_SCOPED_JOB_HOOKS`, default on; `0` or `TEQUILA_FPS_ALL=0` restores blanket disabling).
+fn scoped_job_hooks_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_MODS_SCOPED_JOB_HOOKS", larp_core::fps::Tier::Tier1, true))
+}
+
+/// Which [`JOB_HOOKS`] are affected by `clashes`. When `scoped` is false (or any clash is opaque),
+/// any non-empty clash list disables all hooks.
+fn clash_hook_mask(clashes: &[job_code::Clash], scoped: bool) -> job_code::HookMask {
+    if clashes.is_empty() {
+        return job_code::HookMask::NONE;
+    }
+    if !scoped {
+        return job_code::HookMask::ALL;
+    }
+    let mask = clashes.iter().fold(job_code::HookMask::NONE, |acc, clash| acc.union(clash.hooks));
+    if mask.is_empty() { job_code::HookMask::ALL } else { mask }
+}
+
 /// Why [`JOB_HOOKS`] cannot stay with what was loaded; empty: they can. `paths`: the mods' files. `code`: the program as it was before them. `later`:
 /// what waits for ViceHook and loads once ours are in. `vise`: the folders of VISE, if it is there.
-fn job_clashes(proxies: &[String], vise: Option<&[PathBuf]>, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<String> {
+fn job_clashes(proxies: &[String], vise: Option<&[PathBuf]>, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<job_code::Clash> {
     // (What these load in their turn is not known here.)
     let vises = |name: &str| name.eq_ignore_ascii_case(job_code::VISE_PROXY) && vise.is_some_and(job_code::vise_starts_from);
-    let mut why: Vec<String> = proxies.iter().filter(|name| !vises(name)).map(|name| format!("{name} in FAVELA's folder may load others")).collect();
-    why.extend(later.iter().map(|path| format!("{} loads after them, with ViceHook", file_name(path))));
+    let mut why: Vec<job_code::Clash> = proxies
+        .iter()
+        .filter(|name| !vises(name))
+        .map(|name| job_code::Clash::blanket(format!("{name} in FAVELA's folder may load others")))
+        .collect();
+    why.extend(later.iter().map(|path| job_code::Clash::blanket(format!("{} loads after them, with ViceHook", file_name(path)))));
     let Some(code) = code else {
-        why.extend(vise.map(|_| "VISE loads plugins of its own".to_owned()));
-        why.push("the game's program could not be compared".into());
+        why.extend(vise.map(|_| job_code::Clash::blanket("VISE loads plugins of its own")));
+        why.push(job_code::Clash::blanket("the game's program could not be compared"));
         return why;
     };
     why.extend(vise.into_iter().flat_map(|dirs| code.vise(dirs)));
-    why.extend(code.changed().map(|rva| format!("the engine's code for its jobs was changed (+{rva:#x})")));
+    why.extend(code.changed());
     why.extend(paths.iter().filter_map(|path| code.clash(path)));
     why
 }
 
-/// Which of [`JOB_HOOKS`] are left out with the mods there are: none if nothing `clashes`, unless the player asks for it (`keep` 0, or a list in `only`).
-fn job_hooks_off(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>, clashes: bool) -> Vec<&'static str> {
+/// Which of [`JOB_HOOKS`] are left out with the mods there are: none if `affected` is empty,
+/// unless the player asks for it (`keep` 0, or a list in `only`).
+fn job_hooks_off(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>, affected: job_code::HookMask) -> Vec<&'static str> {
     if keep.is_some_and(asks_off) {
-        return quiet_job_hooks(value, None, None);
+        return quiet_job_hooks(value, None, None, job_code::HookMask::ALL);
     }
-    if !clashes && only.is_none_or(|list| list.trim().is_empty()) {
+    let has_only = only.is_some_and(|list| !list.trim().is_empty());
+    if affected.is_empty() && !has_only {
         return Vec::new();
     }
-    quiet_job_hooks(value, keep, only)
+    // An explicit `LARP_MODS_DISABLE_JOB_HOOKS` list overrides the detected clash scope.
+    let mask = if has_only { job_code::HookMask::ALL } else { affected };
+    quiet_job_hooks(value, keep, only, mask)
 }
 
-/// Which of [`JOB_HOOKS`] are left out because of a mod: those the player did not set, unless all are kept (`keep`) or only some are to go
-/// (`only`). `value` reads a switch.
-fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>) -> Vec<&'static str> {
+/// Which of [`JOB_HOOKS`] are left out because of a mod: those in `affected` that the player did not set,
+/// unless all are kept (`keep`) or only some are to go (`only`). `value` reads a switch.
+fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>, affected: job_code::HookMask) -> Vec<&'static str> {
     if keep.is_some_and(asks_on) {
         return Vec::new();
     }
@@ -1477,7 +1532,7 @@ fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, o
         }
     }
     let named = named_job_hooks(only);
-    let goes = |key: &&'static str| given(key).is_none() && !needed.contains(key) && named.as_ref().is_none_or(|n| n.contains(key));
+    let goes = |key: &&'static str| affected.contains_name(key) && given(key).is_none() && !needed.contains(key) && named.as_ref().is_none_or(|n| n.contains(key));
     JOB_HOOKS.iter().copied().filter(goes).collect()
 }
 
@@ -1512,7 +1567,7 @@ fn report(event: ModEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOB_HOOKS, Loaded, ModEvent, dirs_of, error_meaning, job_clashes, job_hooks_off, load_folders, load_from, quiet_job_hooks, with_mods};
+    use super::{JOB_HOOKS, Loaded, ModEvent, clash_hook_mask, dirs_of, error_meaning, job_clashes, job_code, job_hooks_off, load_folders, load_from, quiet_job_hooks, with_mods};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1538,48 +1593,66 @@ mod tests {
     }
 
     #[test]
-    fn a_mod_leaves_out_what_clashes_with_mods_and_no_more() {
-        let env = |set: &'static [(&str, &str)]| move |name: &str| set.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
-        assert_eq!(quiet_job_hooks(env(&[]), None, None), JOB_HOOKS);
-        for on in [" 1 ", "on", "True", "YES"] {
-            assert!(quiet_job_hooks(env(&[]), Some(on), None).is_empty(), "{on}");
+    fn hook_mask_matches_job_hooks_table() {
+        use job_code::HookMask;
+        assert_eq!(JOB_HOOKS.len(), 10);
+        assert_eq!(HookMask::ALL.bits(), (1u16 << JOB_HOOKS.len()) - 1);
+        for (idx, &name) in JOB_HOOKS.iter().enumerate() {
+            let bit = HookMask::from_bit(idx);
+            assert!(bit.contains_name(name), "bit {idx} should match {name}");
+            for &other in JOB_HOOKS {
+                assert_eq!(bit.contains_name(other), other == name, "bit {idx} vs {other}");
+            }
         }
-        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("all")).is_empty());
-        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("TTAS_SPINFIX")).is_empty());
+        assert!(!HookMask::ALL.contains_name("LARP_UNKNOWN_HOOK"));
+    }
+
+    #[test]
+    fn a_mod_leaves_out_what_clashes_with_mods_and_no_more() {
+        use job_code::HookMask;
+        let env = |set: &'static [(&str, &str)]| move |name: &str| set.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
+        assert_eq!(quiet_job_hooks(env(&[]), None, None, HookMask::ALL), JOB_HOOKS);
+        for on in [" 1 ", "on", "True", "YES"] {
+            assert!(quiet_job_hooks(env(&[]), Some(on), None, HookMask::ALL).is_empty(), "{on}");
+        }
+        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("all"), HookMask::ALL).is_empty());
+        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("TTAS_SPINFIX"), HookMask::ALL).is_empty());
         // One that the player set stays as it is set, and empty is not set.
-        let off = quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "1"), ("LARP_TTAS_SPINFIX", " ")]), None, None);
+        let off = quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "1"), ("LARP_TTAS_SPINFIX", " ")]), None, None, HookMask::ALL);
         assert!(!off.contains(&"LARP_JOB_FUTEX") && off.contains(&"LARP_TTAS_SPINFIX"));
-        assert!(!quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "0")]), None, None).contains(&"LARP_JOB_FUTEX"));
+        assert!(!quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "0")]), None, None, HookMask::ALL).contains(&"LARP_JOB_FUTEX"));
         // One that needs another keeps that too, unless the player says no.
-        let off = quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "on")]), None, None);
+        let off = quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "on")]), None, None, HookMask::ALL);
         assert!(!off.contains(&"LARP_JOIN_WAKE") && !off.contains(&"LARP_JOINWAKE_5DF640") && off.len() == JOB_HOOKS.len() - 2);
-        assert!(!quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "1"), ("LARP_JOIN_WAKE", "0")]), None, None).contains(&"LARP_JOIN_WAKE"));
-        assert!(quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "off")]), None, None).contains(&"LARP_JOIN_WAKE"));
+        assert!(!quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "1"), ("LARP_JOIN_WAKE", "0")]), None, None, HookMask::ALL).contains(&"LARP_JOIN_WAKE"));
+        assert!(quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "off")]), None, None, HookMask::ALL).contains(&"LARP_JOIN_WAKE"));
         // Only some.
-        assert_eq!(quiet_job_hooks(env(&[]), None, Some(" ttas_spinfix , LARP_JOB_FUTEX,bogus,TTAS_SPINFIX ")), ["LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX"]);
-        assert_eq!(quiet_job_hooks(env(&[]), None, Some(" ALL ")), JOB_HOOKS);
-        assert!(quiet_job_hooks(env(&[]), None, Some("bogus")).is_empty());
+        assert_eq!(quiet_job_hooks(env(&[]), None, Some(" ttas_spinfix , LARP_JOB_FUTEX,bogus,TTAS_SPINFIX "), HookMask::ALL), ["LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX"]);
+        assert_eq!(quiet_job_hooks(env(&[]), None, Some(" ALL "), HookMask::ALL), JOB_HOOKS);
+        assert!(quiet_job_hooks(env(&[]), None, Some("bogus"), HookMask::ALL).is_empty());
     }
 
     #[test]
     fn only_a_clash_or_the_player_turns_the_job_hooks_off() {
+        use job_code::HookMask;
         let none = |_: &str| None;
         // A harmless mod.
-        assert!(job_hooks_off(none, None, None, false).is_empty());
-        assert!(job_hooks_off(none, Some("1"), None, false).is_empty());
-        assert!(job_hooks_off(none, Some(" "), Some(" "), false).is_empty());
+        assert!(job_hooks_off(none, None, None, HookMask::NONE).is_empty());
+        assert!(job_hooks_off(none, Some("1"), None, HookMask::NONE).is_empty());
+        assert!(job_hooks_off(none, Some(" "), Some(" "), HookMask::NONE).is_empty());
         // One that clashes.
-        assert_eq!(job_hooks_off(none, None, None, true), JOB_HOOKS);
-        assert!(job_hooks_off(none, Some("1"), None, true).is_empty());
-        assert!(job_hooks_off(none, Some("on"), None, true).is_empty());
-        // The player's word, whatever the mod.
-        for clashes in [false, true] {
-            assert_eq!(job_hooks_off(none, Some("0"), None, clashes), JOB_HOOKS);
-            assert_eq!(job_hooks_off(none, Some(" off "), Some("TTAS_SPINFIX"), clashes), JOB_HOOKS);
-            assert_eq!(job_hooks_off(none, None, Some("TTAS_SPINFIX"), clashes), ["LARP_TTAS_SPINFIX"]);
-            assert_eq!(job_hooks_off(none, None, Some("all"), clashes), JOB_HOOKS);
+        assert_eq!(job_hooks_off(none, None, None, HookMask::ALL), JOB_HOOKS);
+        assert!(job_hooks_off(none, Some("1"), None, HookMask::ALL).is_empty());
+        assert!(job_hooks_off(none, Some("on"), None, HookMask::ALL).is_empty());
+        // The player's word, whatever the mod (none, scoped, or blanket).
+        let scoped_join = HookMask::JOIN_WAKE.union(HookMask::JOINWAKE_5DF640);
+        for affected in [HookMask::NONE, scoped_join, HookMask::ALL] {
+            assert_eq!(job_hooks_off(none, Some("0"), None, affected), JOB_HOOKS);
+            assert_eq!(job_hooks_off(none, Some(" off "), Some("TTAS_SPINFIX"), affected), JOB_HOOKS);
+            assert_eq!(job_hooks_off(none, None, Some("TTAS_SPINFIX"), affected), ["LARP_TTAS_SPINFIX"]);
+            assert_eq!(job_hooks_off(none, None, Some("all"), affected), JOB_HOOKS);
             let futex = |name: &str| (name == "LARP_JOB_FUTEX").then(|| "1".to_owned());
-            assert!(!job_hooks_off(futex, Some("0"), None, clashes).contains(&"LARP_JOB_FUTEX"));
+            assert!(!job_hooks_off(futex, Some("0"), None, affected).contains(&"LARP_JOB_FUTEX"));
         }
     }
 
@@ -1587,8 +1660,9 @@ mod tests {
     fn what_loads_others_or_cannot_be_compared_is_a_clash() {
         let why = job_clashes(&["winmm.dll".into()], Some(&[]), None, &[], &["mods/Map.asi".into(), "mods/xinput1_4.dll".into()]);
         assert_eq!(why.len(), 5, "{why:?}");
-        assert!(why[0].contains("winmm.dll") && why[3].contains("VISE"));
-        assert!(why[1].starts_with("Map.asi loads after") && why[2].starts_with("xinput1_4.dll loads after"));
+        assert!(why[0].why.contains("winmm.dll") && why[3].why.contains("VISE"));
+        assert!(why[1].why.starts_with("Map.asi loads after") && why[2].why.starts_with("xinput1_4.dll loads after"));
+        assert!(why.iter().all(|clash| clash.hooks == job_code::HookMask::ALL));
     }
 
     /// The DLL that starts VISE loads nothing but VISE; another of that name may load anything.
@@ -1600,11 +1674,189 @@ mod tests {
             std::fs::write(folder.join("xinput1_4.dll"), proxy).unwrap();
             let dirs = [folder.clone()];
             let why = job_clashes(&["XInput1_4.dll".into()], vise.then_some(&dirs[..]), None, &[], &[]);
-            why.iter().any(|why| why.starts_with("XInput1_4.dll"))
+            why.iter().any(|clash| clash.why.starts_with("XInput1_4.dll"))
         };
         let found = [blames_proxy(b"MZ vise_core_bootstrap\0", true), blames_proxy(b"MZ LoadLibraryW\0", true), blames_proxy(b"MZ vise_core_bootstrap\0", false)];
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(found, [false, true, true]);
+    }
+
+    /// Differential ON-vs-OFF property tests for `TEQUILA_MODS_SCOPED_JOB_HOOKS`:
+    /// compares `scoped = true` vs `scoped = false` across harmless mods, single-site matches
+    /// (including ViceHook under VISE hitting `+0x4da4200`), multi-site matches, all-site matches,
+    /// opaque/blanket clashes, and user env-var override interactions.
+    #[test]
+    fn scoped_job_hooks_differential_on_vs_off() {
+        use job_code::{Before, HookMask, changed_clashes, tests::{CODE, TEST_IMAGE_BASE, code as synth_code, dll, place_rvas}};
+
+        let temp = Temp::new("scoped-job-hooks");
+        let before = Before::for_test();
+        let write_bytes = |rel: &str, bytes: &[u8]| -> PathBuf {
+            let path = temp.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let none = |_: &str| None;
+        let eval_off = |clashes: &[job_code::Clash], scoped: bool| {
+            job_hooks_off(none, None, None, clash_hook_mask(clashes, scoped))
+        };
+
+        // (a) 0 mods and harmless mod -> 0 hooks disabled in BOTH ON and OFF.
+        let harmless = write_bytes("mods/harmless.dll", &dll(CODE, 0x200, b"camera and menu"));
+        for paths in [&[][..], std::slice::from_ref(&harmless)] {
+            let clashes = job_clashes(&[], None, Some(&before), paths, &[]);
+            assert!(clashes.is_empty(), "{clashes:?}");
+            assert!(eval_off(&clashes, true).is_empty());
+            assert!(eval_off(&clashes, false).is_empty());
+        }
+
+        // (b) Single-site match: ViceHook.dll under VISE referencing +0x4da4200 (Job_PoolSignalPending).
+        let vise_dir = temp.0.join("vise_ok");
+        write_bytes("vise_ok/vise_core.dll", &dll(CODE, 0x200, b"core"));
+        write_bytes("vise_ok/xinput1_4.dll", &dll(CODE, 0x200, b"vise_core_bootstrap\0"));
+        write_bytes("vise_ok/ViceHook.dll", &dll(CODE, 0x200, &0x4DA_4200u32.to_le_bytes()));
+        let clashes = job_clashes(&["xinput1_4.dll".into()], Some(std::slice::from_ref(&vise_dir)), Some(&before), &[], &[]);
+        assert_eq!(clashes.len(), 1, "{clashes:?}");
+        assert!(clashes[0].why.contains("ViceHook.dll") && clashes[0].why.contains("+0x4da4200"));
+        assert_eq!(eval_off(&clashes, true), ["LARP_JOIN_WAKE", "LARP_JOINWAKE_5DF640"]);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        // Single-site match: lock (+0x4b40), job-look (+0x221c25c), descriptor wait (+0x5df600), worker wait (+0x221c3b9).
+        let lock_mod = write_bytes("mods/lock.dll", &dll(CODE, 0x200, &(TEST_IMAGE_BASE + 0x4B40).to_le_bytes()));
+        let clashes = job_clashes(&[], None, Some(&before), std::slice::from_ref(&lock_mod), &[]);
+        assert_eq!(eval_off(&clashes, true), ["LARP_TTAS_SPINFIX"]);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        let look_mod = write_bytes("mods/look.dll", &dll(CODE, 0x200, &0x221_C25Cu32.to_le_bytes()));
+        let clashes = job_clashes(&[], None, Some(&before), std::slice::from_ref(&look_mod), &[]);
+        assert_eq!(eval_off(&clashes, true), ["LARP_PC_JOB_LOOK"]);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        let desc_mod = write_bytes("mods/desc.dll", &dll(CODE, 0x200, &(TEST_IMAGE_BASE + 0x5D_F600).to_le_bytes()));
+        let clashes = job_clashes(&[], None, Some(&before), std::slice::from_ref(&desc_mod), &[]);
+        assert_eq!(eval_off(&clashes, true), ["LARP_JOINWAKE_5DF640"]);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        let wait_mod = write_bytes("mods/wait.dll", &dll(CODE, 0x200, &0x221_C3B9u32.to_le_bytes()));
+        let clashes = job_clashes(&[], None, Some(&before), std::slice::from_ref(&wait_mod), &[]);
+        assert_eq!(eval_off(&clashes, true), ["LARP_JOB_FUTEX", "LARP_PC_JOB_LOOK", "LARP_SYSDEP_LINKED_RECHECK"]);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        // (c) Single mod matching 2 distinct sites: proves scanner does not stop at first match!
+        let mut two_join = Vec::new();
+        two_join.extend_from_slice(&0x4DA_4200u32.to_le_bytes());
+        two_join.extend_from_slice(b"pad");
+        two_join.extend_from_slice(&0x509_8940u32.to_le_bytes());
+        let two_join_mod = write_bytes("mods/two_join.dll", &dll(CODE, 0x200, &two_join));
+        let clashes = job_clashes(&[], None, Some(&before), std::slice::from_ref(&two_join_mod), &[]);
+        assert_eq!(clashes.len(), 1);
+        assert!(clashes[0].why.contains("+0x4da4200") && clashes[0].why.contains("+0x5098940"), "{clashes:?}");
+        assert_eq!(eval_off(&clashes, true), ["LARP_JOIN_WAKE", "LARP_JOINWAKE_5DF640"]);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        let mut two_disjoint = Vec::new();
+        two_disjoint.extend_from_slice(&(TEST_IMAGE_BASE + 0x4B40).to_le_bytes());
+        two_disjoint.extend_from_slice(b"pad");
+        two_disjoint.extend_from_slice(&0x4DA_4200u32.to_le_bytes());
+        let two_disjoint_mod = write_bytes("mods/two_disjoint.dll", &dll(CODE, 0x200, &two_disjoint));
+        let clashes = job_clashes(&[], None, Some(&before), std::slice::from_ref(&two_disjoint_mod), &[]);
+        assert_eq!(eval_off(&clashes, true), ["LARP_TTAS_SPINFIX", "LARP_JOIN_WAKE", "LARP_JOINWAKE_5DF640"]);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        // Two separate mods hitting disjoint sites union their masks.
+        let clashes = job_clashes(&[], None, Some(&before), &[lock_mod.clone(), look_mod.clone()], &[]);
+        assert_eq!(eval_off(&clashes, true), ["LARP_PC_JOB_LOOK", "LARP_TTAS_SPINFIX"]);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        // In-memory changed sites (two distinct sites) union their masks.
+        let rvas = place_rvas();
+        let (orig_code, mut mod_code) = (synth_code(), synth_code());
+        let idx_lock = rvas.iter().position(|&r| r == 0x4B40).unwrap();
+        let idx_asks = rvas.iter().position(|&r| r == 0x221_C25C).unwrap();
+        mod_code[idx_lock][0] ^= 1;
+        mod_code[idx_asks][0] ^= 1;
+        let mem_clashes = changed_clashes(&orig_code, &mod_code);
+        assert_eq!(mem_clashes.len(), 2);
+        assert_eq!(eval_off(&mem_clashes, true), ["LARP_PC_JOB_LOOK", "LARP_TTAS_SPINFIX"]);
+        assert_eq!(eval_off(&mem_clashes, false), JOB_HOOKS);
+
+        // (d) Mod matching all 16 sites -> ALL 6 disabled in BOTH ON and OFF.
+        let mut all_sites = Vec::new();
+        for rva in &rvas {
+            all_sites.extend_from_slice(&(TEST_IMAGE_BASE + *rva as u64).to_le_bytes());
+        }
+        let all_mod = write_bytes("mods/all_sites.dll", &dll(CODE, 0x200, &all_sites));
+        let clashes = job_clashes(&[], None, Some(&before), std::slice::from_ref(&all_mod), &[]);
+        assert_eq!(eval_off(&clashes, true), JOB_HOOKS);
+        assert_eq!(eval_off(&clashes, false), JOB_HOOKS);
+
+        // (e) Opaque/unknown clashes -> ALL 6 disabled in BOTH ON and OFF (even when paired with a scoped RVA hit!).
+        let packed = write_bytes("mods/packed.dll", &dll(CODE, 0, b""));
+        let non_pe = write_bytes("mods/corrupt.dll", b"not a PE");
+        let missing = temp.0.join("mods/missing.dll");
+        let standalone_vicehook = write_bytes("mods/ViceHook.dll", &dll(CODE, 0x200, &0x4DA_4200u32.to_le_bytes()));
+        let vise_bad_ini = temp.0.join("vise_bad");
+        write_bytes("vise_bad/vise_core.dll", &dll(CODE, 0x200, b"core"));
+        write_bytes("vise_bad/vise.ini", b"[vise]\nplugins_dir = D:/custom\n");
+        let opaque_cases: Vec<Vec<job_code::Clash>> = vec![
+            job_clashes(&[], None, Some(&before), &[lock_mod.clone(), packed], &[]),
+            job_clashes(&[], None, Some(&before), &[lock_mod.clone(), non_pe], &[]),
+            job_clashes(&[], None, Some(&before), &[lock_mod.clone(), missing], &[]),
+            job_clashes(&[], None, Some(&before), &[standalone_vicehook], &[]),
+            job_clashes(&[], None, Some(&before), &[lock_mod.clone()], &[temp.0.join("mods/deferred.asi")]),
+            job_clashes(&["winmm.dll".into()], None, Some(&before), &[lock_mod.clone()], &[]),
+            job_clashes(&[], None, None, &[harmless], &[]),
+            job_clashes(&[], Some(&[]), Some(&before), &[], &[]),
+            job_clashes(&[], Some(std::slice::from_ref(&vise_bad_ini)), Some(&before), &[], &[]),
+        ];
+        for clashes in opaque_cases {
+            assert!(!clashes.is_empty());
+            assert_eq!(eval_off(&clashes, true), JOB_HOOKS, "opaque clash must blanket-disable when scoped=true: {clashes:?}");
+            assert_eq!(eval_off(&clashes, false), JOB_HOOKS, "opaque clash must blanket-disable when scoped=false: {clashes:?}");
+        }
+
+        // (f) LARP_MODS_KEEP_JOB_HOOKS, LARP_MODS_DISABLE_JOB_HOOKS, per-hook overrides, and JOB_HOOK_PARENTS.
+        let join_clashes = job_clashes(&["xinput1_4.dll".into()], Some(std::slice::from_ref(&vise_dir)), Some(&before), &[], &[]);
+        for scoped in [true, false] {
+            let mask = clash_hook_mask(&join_clashes, scoped);
+            assert!(job_hooks_off(none, Some("1"), None, mask).is_empty());
+            assert_eq!(job_hooks_off(none, Some("0"), None, mask), JOB_HOOKS);
+            assert_eq!(job_hooks_off(none, None, Some("TTAS_SPINFIX"), mask), ["LARP_TTAS_SPINFIX"]);
+            assert_eq!(job_hooks_off(none, None, Some("all"), mask), JOB_HOOKS);
+            // JOB_HOOK_PARENTS: explicitly enabling LARP_JOINWAKE_5DF640 keeps LARP_JOIN_WAKE too.
+            let keep_child = |name: &str| (name == "LARP_JOINWAKE_5DF640").then(|| "1".to_owned());
+            let off = job_hooks_off(keep_child, None, None, mask);
+            assert!(!off.contains(&"LARP_JOINWAKE_5DF640") && !off.contains(&"LARP_JOIN_WAKE"), "scoped={scoped}: {off:?}");
+            if scoped {
+                assert!(off.is_empty(), "scoped + child explicit on should leave nothing disabled: {off:?}");
+            } else {
+                assert_eq!(off.len(), JOB_HOOKS.len() - 2);
+            }
+            // Explicit per-hook override for LARP_JOIN_WAKE leaves only its child disabled when scoped.
+            let keep_parent = |name: &str| (name == "LARP_JOIN_WAKE").then(|| "1".to_owned());
+            let off = job_hooks_off(keep_parent, None, None, mask);
+            assert!(!off.contains(&"LARP_JOIN_WAKE") && off.contains(&"LARP_JOINWAKE_5DF640"));
+            if scoped {
+                assert_eq!(off, ["LARP_JOINWAKE_5DF640"]);
+            } else {
+                assert_eq!(off.len(), JOB_HOOKS.len() - 1);
+            }
+        }
+        // Defensive: non-empty clashes with empty HookMask falls back to HookMask::ALL.
+        let empty_mask_clash = [job_code::Clash::scoped("defensive", HookMask::NONE)];
+        assert_eq!(clash_hook_mask(&empty_mask_clash, true), HookMask::ALL);
+
+        // Toggle precedence and OnceLock-cached accessor stability.
+        assert!(larp_core::fps::eval(None, None, None, larp_core::fps::Tier::Tier1, true));
+        assert!(!larp_core::fps::eval(None, None, Some("0"), larp_core::fps::Tier::Tier1, true));
+        assert!(!larp_core::fps::eval(Some("0"), None, Some("1"), larp_core::fps::Tier::Tier1, true));
+        let cached = super::scoped_job_hooks_enabled();
+        assert_eq!(cached, super::scoped_job_hooks_enabled());
+        assert_eq!(
+            cached,
+            larp_core::fps::enabled("TEQUILA_MODS_SCOPED_JOB_HOOKS", larp_core::fps::Tier::Tier1, true)
+        );
     }
 
     /// Every name in the list is one that something here reads.

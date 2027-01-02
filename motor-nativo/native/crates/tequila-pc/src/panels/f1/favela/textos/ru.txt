@@ -127,6 +127,7 @@ f9.shaders.left = осталось {0}
 f9.shaders.ready = готовы
 f9.limit = Предел
 f9.limit.cap = лимит FPS
+f9.limit.idle = экономия в простое
 f9.limit.none = нет
 f9.shared = общая
 f9.low_1 = 1% low

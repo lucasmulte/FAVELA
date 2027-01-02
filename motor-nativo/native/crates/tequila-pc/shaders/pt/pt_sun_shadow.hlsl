@@ -1,4 +1,8 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I . -Fo pt_sun_shadow.dxil pt_sun_shadow.hlsl
 #define PT_SUN_ALPHA
+#ifndef PT_LEAN
+#define PT_LEAN 1
+#endif
 #include "pt_scene.hlsli"
 
 Texture2D<float>          in_stock : register(t2);
@@ -59,6 +63,92 @@ float CutoutMip(Texture2D<float4> image, float t) {
     return min(max(log2(t * CUTOUT_FOOTPRINT) + 7.0, 0.0), coarsest);
 }
 
+// What a pixel counts stays in registers through all of its rays.
+#if PT_LEAN
+struct SunTally {
+    uint rays;   // blocked, candidate << 8, receiver skipped << 16, unknown record << 24
+    uint alpha;  // committed, skipped << 16
+    uint unsure; // unknown, limit << 16
+};
+
+// There are at most 16 samples of 192 candidates. The clear and all samples and the
+// tested candidates follow from the others.
+void Count(inout SunTally tally, uint stat) {
+    if (stat == STAT_BLOCKED) tally.rays += 1u;
+    else if (stat == STAT_CANDIDATE) tally.rays += 1u << 8u;
+    else if (stat == STAT_RECEIVER_SKIPPED) tally.rays += 1u << 16u;
+    else if (stat == STAT_UNKNOWN_RECORD) tally.rays += 1u << 24u;
+    else if (stat == STAT_ALPHA_COMMITTED) tally.alpha += 1u;
+    else if (stat == STAT_ALPHA_SKIP) tally.alpha += 1u << 16u;
+    else if (stat == STAT_ALPHA_UNKNOWN) tally.unsure += 1u;
+    else if (stat == STAT_ALPHA_LIMIT) tally.unsure += 1u << 16u;
+}
+
+void Unpack(SunTally tally, uint samples, inout uint counts[STAT_WORDS]) {
+    counts[STAT_BLOCKED] = tally.rays & 0xFFu;
+    counts[STAT_CANDIDATE] = (tally.rays >> 8u) & 0xFFu;
+    counts[STAT_CLEAR] = samples - counts[STAT_BLOCKED] - counts[STAT_CANDIDATE];
+    counts[STAT_TOTAL] = samples;
+    counts[STAT_RECEIVER_SKIPPED] = (tally.rays >> 16u) & 0xFFu;
+    counts[STAT_UNKNOWN_RECORD] = tally.rays >> 24u;
+    counts[STAT_ALPHA_COMMITTED] = tally.alpha & 0xFFFFu;
+    counts[STAT_ALPHA_SKIP] = tally.alpha >> 16u;
+    counts[STAT_ALPHA_UNKNOWN] = tally.unsure & 0xFFFFu;
+    counts[STAT_ALPHA_LIMIT] = tally.unsure >> 16u;
+    counts[STAT_ALPHA_TESTED] = counts[STAT_ALPHA_COMMITTED] + counts[STAT_ALPHA_SKIP] + counts[STAT_ALPHA_UNKNOWN];
+}
+
+// The record, then the slots, then the corners: each round reads all it can at once.
+// The caller does not ask why a candidate is unknown.
+uint SunCandidate(HitKey key, float3 hit_pos, float2 bary, float t, bool front_face) {
+    uint index = (key.contribution & PT_HIT_CONTRIBUTION_MASK) + (key.geometry & 0x00FFFFFFu);
+    if (((key.contribution | key.geometry) >> 24u) != 0u || index >= sun_hit_record_count) return PT_STATUS_UNKNOWN;
+    uint at = PT_HIT_RECORD_BYTES * index;
+    uint4 r0 = pt_hit_records.Load4(at);       // dw0..dw3
+    uint3 r1 = pt_hit_records.Load3(at + 16u); // dw4..dw6
+    uint image_slot = pt_hit_records.Load(at + 52u) & PT_HIT_SLOT_MASK;
+    float4 placement = asfloat(pt_hit_records.Load4(at + 68u));
+    float threshold = asfloat(pt_hit_records.Load(at + 84u));
+
+    if ((r0.y & 32u) != 0u) {
+        uint instance = (key.instanceID >> 10u) & 8191u;
+        if (sun_projection_bytes < 32u || instance >= sun_instance_bytes / 68u) return PT_STATUS_UNKNOWN;
+        uint4 words = sun_instances.Load4(instance * 68u + 48u);
+        uint slot = words.x & PT_HIT_SLOT_MASK;
+        uint projection = (words.w >> 16u) + (key.instanceID & 1023u);
+        if (projection >= sun_projection_bytes / 32u || slot == 0u || slot >= sun_slot_meta_count) return PT_STATUS_UNKNOWN;
+        uint head = pt_slot_meta.Load(12u * slot);
+        float4 row0 = asfloat(sun_projections.Load4(projection * 32u));
+        float4 row1 = asfloat(sun_projections.Load4(projection * 32u + 16u));
+        float4 position = float4(hit_pos, 1.0);
+        float2 uv = float2(dot(row0, position), dot(row1, position));
+        if ((head >> 24u) != PT_SLOT_KIND_TEX2D || ((head >> 16u) & PT_SLOT_FLAG_RESIDENT) == 0u
+            || !all(isfinite(uv)) || !isfinite(threshold)) return PT_STATUS_UNKNOWN;
+        Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+        float coverage = image.SampleLevel(pt_linear_clamp, uv, 0.0).g;
+        return f16tof32(f32tof16(coverage)) >= threshold ? PT_STATUS_HIT : PT_STATUS_MISS;
+    }
+
+    uint surface = r0.x;
+    bool masked = (surface & 7u) == SURFACE_MASKED;
+    if ((surface & SURFACE_LAYERED) != 0u || !(threshold > 0.0)) return masked ? PT_STATUS_HIT : PT_STATUS_MISS;
+    bool culled = (surface & SURFACE_NO_SHADOW) != 0u || (!front_face && (surface & SURFACE_TWO_SIDED) == 0u);
+    if (!masked && culled) return PT_STATUS_MISS;
+
+    float2 uv0, uv1, uv2;
+    if (!PtReadCornersUV0(r1.x & PT_HIT_SLOT_MASK, r0.w & PT_HIT_SLOT_MASK, image_slot, r0.y, r1.z, key.primitive,
+                          uv0, uv1, uv2)) return PT_STATUS_UNKNOWN;
+    float2 uv = (uv0 * (1.0 - bary.x - bary.y) + uv1 * bary.x + uv2 * bary.y) * placement.xy + placement.zw;
+    if (!all(isfinite(uv))) return PT_STATUS_UNKNOWN;
+    Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(image_slot)];
+    float coverage = image.SampleLevel(pt_linear_wrap, frac(uv), CutoutMip(image, t)).a;
+    return coverage >= threshold ? PT_STATUS_HIT : PT_STATUS_MISS;
+}
+#else
+typedef uint SunTally[STAT_WORDS];
+
+void Count(inout SunTally tally, uint stat) { tally[stat] += 1u; }
+
 uint MeshCandidate(HitKey key, uint at, uint bin, float2 bary, float t, bool front_face) {
     uint surface = pt_hit_records.Load(at);
     bool masked = (surface & 7u) == SURFACE_MASKED;
@@ -112,14 +202,17 @@ uint SunCandidate(HitKey key, float3 hit_pos, float2 bary, float t, bool front_f
     float coverage = image.SampleLevel(pt_linear_clamp, uv, 0.0).g;
     return f16tof32(f32tof16(coverage)) >= threshold ? PT_STATUS_HIT : PT_STATUS_MISS;
 }
+#endif
 
 float CutoutHits(inout RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query, uint partition, RayDesc ray,
-                 inout bool unknown, inout uint counts[STAT_WORDS]) {
+                 inout bool unknown, inout SunTally tally) {
     float last_commit = -1.0;
     for (uint candidate = 0u; candidate < MAX_CANDIDATES; ++candidate) {
         if (!query.Proceed()) return last_commit;
+#if !PT_LEAN // The query skips procedural primitives, so there is no other candidate.
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        counts[STAT_ALPHA_TESTED] += 1u;
+        Count(tally, STAT_ALPHA_TESTED);
+#endif
         HitKey key;
         key.partition = partition;
         key.instanceIndex = query.CandidateInstanceIndex();
@@ -133,27 +226,27 @@ float CutoutHits(inout RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query, uint
         if (result == PT_STATUS_HIT) {
             query.CommitNonOpaqueTriangleHit();
             last_commit = query.CommittedRayT();
-            counts[STAT_ALPHA_COMMITTED] += 1u;
+            Count(tally, STAT_ALPHA_COMMITTED);
         } else if (result == PT_STATUS_MISS) {
-            counts[STAT_ALPHA_SKIP] += 1u;
+            Count(tally, STAT_ALPHA_SKIP);
         } else {
             unknown = true;
-            counts[STAT_ALPHA_UNKNOWN] += 1u;
+            Count(tally, STAT_ALPHA_UNKNOWN);
         }
     }
     query.Abort();
     unknown = true;
-    counts[STAT_ALPHA_LIMIT] += 1u;
+    Count(tally, STAT_ALPHA_LIMIT);
     return last_commit;
 }
 
 uint NearBlocker(float3 origin, float3 dir, float least, inout bool unknown,
-                 inout uint counts[STAT_WORDS]) {
+                 inout SunTally tally) {
     for (uint walk = 0u; walk < 2u; ++walk) {
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         RayDesc ray = MakeRay(origin, dir, least, FAR_RAY);
         query.TraceRayInline(near_scene, RAY_FLAG_NONE, NEAR_MASK, ray);
-        float cutout = CutoutHits(query, 0u, ray, unknown, counts);
+        float cutout = CutoutHits(query, 0u, ray, unknown, tally);
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return HIT_CLEAR;
 
         float t = query.CommittedRayT();
@@ -161,20 +254,20 @@ uint NearBlocker(float3 origin, float3 dir, float least, inout bool unknown,
         uint record = (query.CommittedInstanceContributionToHitGroupIndex() & 0x3FFFu)
                     + query.CommittedGeometryIndex();
         if (record >= sun_hit_record_count) {
-            counts[STAT_UNKNOWN_RECORD] += 1u;
+            Count(tally, STAT_UNKNOWN_RECORD);
             return HIT_UNKNOWN;
         }
         if (walk == 1u || (pt_hit_records.Load(PT_HIT_RECORD_BYTES * record) & (1u << 13u)) == 0u) return HIT_BLOCKED;
-        counts[STAT_RECEIVER_SKIPPED] += 1u;
+        Count(tally, STAT_RECEIVER_SKIPPED);
         least = t + 0.001;
     }
     return HIT_UNKNOWN;
 }
 
-bool FarBlocker(RayDesc ray, inout bool unknown, inout uint counts[STAT_WORDS]) {
+bool FarBlocker(RayDesc ray, inout bool unknown, inout SunTally tally) {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(far_scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | FAR_FACES, FAR_MASK, ray);
-    CutoutHits(query, 1u, ray, unknown, counts);
+    CutoutHits(query, 1u, ray, unknown, tally);
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
@@ -185,18 +278,20 @@ float3 SampleCone(float2 u, float3 axis, float3 t, float3 bt) {
     return normalize(t * (sin_t * cos(phi)) + bt * (sin_t * sin(phi)) + axis * (1.0 - drop));
 }
 
-float SampleVisibility(float3 origin, float3 dir, float least, float stock, float cover, inout uint counts[STAT_WORDS]) {
+float SampleVisibility(float3 origin, float3 dir, float least, float stock, float cover, inout SunTally tally) {
     bool unknown = false;
-    uint near_hit = NearBlocker(origin, dir, least, unknown, counts);
+    uint near_hit = NearBlocker(origin, dir, least, unknown, tally);
     bool blocked = near_hit == HIT_BLOCKED;
     unknown = unknown || near_hit == HIT_UNKNOWN;
     if (near_hit == HIT_CLEAR && Has(FAR_BOUND)) {
         RayDesc ray = MakeRay(origin, dir, SphereExit(origin, dir), FAR_RAY);
-        blocked = FarBlocker(ray, unknown, counts);
+        blocked = FarBlocker(ray, unknown, tally);
     }
     uint outcome = blocked ? STAT_BLOCKED : unknown ? STAT_CANDIDATE : STAT_CLEAR;
-    counts[outcome] += 1u;
-    counts[STAT_TOTAL] += 1u;
+    Count(tally, outcome);
+#if !PT_LEAN
+    Count(tally, STAT_TOTAL);
+#endif
     return blocked ? 0.0 : unknown ? stock * stock : cover;
 }
 
@@ -285,12 +380,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     counts[STAT_LIVE_PARALLAX] = parallax > 0.0 ? 1u : 0u;
     counts[STAT_LIVE_CLOUDS] = live_clouds ? 1u : 0u;
     float visible = 0.0;
+#if PT_LEAN
+    SunTally tally = (SunTally)0;
+#else
+#define tally counts
+#endif
     for (uint i = 0u; i < samples; ++i) {
-        visible += SampleVisibility(origin, SampleCone(BlockSample(sequence, i), to_sun, t, bt), least, stock, cover, counts);
+        visible += SampleVisibility(origin, SampleCone(BlockSample(sequence, i), to_sun, t, bt), least, stock, cover, tally);
     }
     visible = lerp(stock * stock, visible / float(samples), weight);
     mask_out[px] = sqrt(saturate(visible));
     if ((sun_bias_bound & SUN_STATS_BOUND) == 0u) return;
+#if PT_LEAN
+    Unpack(tally, samples, counts);
+#endif
 
     [unroll]
     for (uint i = STAT_RECEIVER_SKIPPED; i <= STAT_LIVE_CLOUDS; ++i) {

@@ -2450,6 +2450,18 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
         unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
     // SAFETY: the lock the title passed, alive for this call.
     let l = unsafe { lock_at(lock) };
+    if l.mode != 1
+        && let Some(r) = &l.resource
+        && r.mem_flags & 0x1F80 != 0x980
+    {
+        // The object and the bytes written, as the lock has them. A lock of a part of a buffer is no block of the frame's.
+        // SAFETY: the lock's 64 bytes; it is open still, and to write.
+        unsafe {
+            let (object, range) = (lock.add(0x30).cast::<usize>().read_unaligned(), lock.add(0x20).cast::<[u64; 2]>().read_unaligned());
+            let len = if l.size >= r.len { r.len as u64 } else { 0 };
+            crate::long_noise::hand_over(l.ptr, object, len, range);
+        }
+    }
     larp_hle::wcheap::unlocking(l);
     larp_hle::texevents::unlocking(Some(l.mode));
     let result = original(lock);

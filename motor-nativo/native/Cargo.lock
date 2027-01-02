@@ -133,6 +133,7 @@ name = "larp-formats"
 version = "0.1.0"
 dependencies = [
  "fast-bcpack",
+ "larp-core",
 ]
 
 [[package]]
@@ -166,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "larp-modman"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "larp-opus"
@@ -194,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "larp-wide"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "windows-sys",
 ]
@@ -451,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-overlay"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "smallvec",
  "tracing",

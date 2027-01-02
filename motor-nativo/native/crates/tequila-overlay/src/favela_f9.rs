@@ -298,6 +298,7 @@ fn limit(of: Option<&Diagnosis>) -> (String, Rgb) {
         Some(Diagnosis::LowMemory { .. }) => ("RAM".into(), ALERT),
         Some(Diagnosis::CompilingShaders { .. }) => (tr("f9.shaders", "shaders").into(), LONG),
         Some(Diagnosis::FrameCap { .. }) => (tr("f9.limit.cap", "FPS cap").into(), VALUE),
+        Some(Diagnosis::IdleSaver { .. }) => (tr("f9.limit.idle", "idle saver").into(), VALUE),
         Some(Diagnosis::Fine { .. }) => (tr("f9.limit.none", "none").into(), VALUE),
         Some(Diagnosis::Measuring) | None => ("-".into(), DIM),
     }

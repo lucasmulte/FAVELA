@@ -39,10 +39,15 @@
 //! 3 kHz samples in HID report 0x32. Both links are low-passed below the
 //! pad's fold-back (`crate::band`) with the PS5 feel on.
 //!
+//! With the pad's speaker taking more than the radio, the voices of phone
+//! calls play on it too: the line start marks a call's line, the voice slot it
+//! takes is remembered, and the mixer reads that slot's route as the pad
+//! speaker's (6).
+//!
 //! `dualsense-ps5.dll` in a mods folder does all of this itself: with it,
 //! nothing here is placed.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -124,6 +129,46 @@ const SOUND_STOP_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 const SOUND_STOP_HASH: u32 = 0x7585_d45d;
 const RADIO_SEEN_MAX: usize = 64;
 
+/// The title's speech line start, `(line, params) -> byte`, and its first 12
+/// bytes (eight register pushes, position independent).
+const LINE_PLAY: usize = 0x1aa_9bb0;
+const LINE_PLAY_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+static LINE_PLAY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// `params+0x60` of a phone call's line (ambient and world dialogue carry `0xffffffff`).
+const PHONE_ROUTE_HASH: u32 = 0x0008_77b9;
+
+/// `movsx edi, byte ptr [rsi+0x52e]`: where the mixer reads each voice's output route.
+const ROUTE_READ: usize = 0x4de_6766;
+const ROUTE_READ_BYTES: [u8; 7] = [0x0f, 0xbe, 0xbe, 0x2e, 0x05, 0x00, 0x00];
+const ROUTE_READ_NEXT: usize = ROUTE_READ + ROUTE_READ_BYTES.len();
+
+/// Pool of 8 `SpchDsp` submix groups (routes 107..=114), its acquire function
+/// and the two calls to it.
+const SPCHDSP_POOL: usize = 0xaa3_68e8;
+const SPCHDSP_ACQUIRE: usize = 0x84_0aa0;
+const SPCHDSP_CALL_A: usize = 0x195_b7dd;
+const SPCHDSP_CALL_A_BYTES: [u8; 5] = [0xe8, 0xbe, 0x52, 0xee, 0xfe];
+const SPCHDSP_CALL_B: usize = 0x2a9_c37e;
+const SPCHDSP_CALL_B_BYTES: [u8; 5] = [0xe8, 0x1d, 0x47, 0xda, 0xfd];
+static SPCHDSP_BASE: AtomicUsize = AtomicUsize::new(0);
+type SpchDspAcquire = unsafe extern "system" fn(usize, u32, u32) -> usize;
+
+/// The pool's slots that hold a phone call's voice, one bit each.
+static PHONE_SLOTS: AtomicU8 = AtomicU8::new(0);
+/// `PHONE_SLOTS` while they are to play on the pad speaker, else zero (zero unless `LARP_DS_PHONE_CALLS=1` and `speaker && !only_radio`); the mixer reads it.
+static PHONE_ROUTING: AtomicU8 = AtomicU8::new(0);
+static PHONE_ROUTE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_PHONE_LINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Voices of phone calls leave the main output only where the player asks for it (`LARP_DS_PHONE_CALLS=1`),
+/// and only with all of the controller's sounds on its speaker.
+fn routes_phone_voices(asked: Option<&str>, speaker: bool, only_radio: bool) -> bool {
+    parse_haptics_setting(asked) == HapticsSetting::ForceOn && speaker && !only_radio
+}
+
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
 /// The mixer's and the controller's rate.
@@ -156,6 +201,8 @@ static SPEAKER: AtomicBool = AtomicBool::new(false);
 static BT_SPEAKER: AtomicBool = AtomicBool::new(true);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static BT_SPEAKER_LIVE: AtomicBool = AtomicBool::new(false);
+/// The pad speaker's sounds go to a DualShock 4 ([`crate::ds4_audio`]).
+static DS4_LIVE: AtomicBool = AtomicBool::new(false);
 static PAD_GROUP: AtomicUsize = AtomicUsize::new(0);
 static PAD_ROUTE: AtomicU32 = AtomicU32::new(NO_GROUP);
 static PAD_MANAGER: AtomicUsize = AtomicUsize::new(0);
@@ -403,7 +450,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
                 }
             } else if crate::favela_som::takes() {
                 voices(base, group);
-            } else if SPEAKER.load(Ordering::Relaxed)
+            } else if (SPEAKER.load(Ordering::Relaxed) || DS4_LIVE.load(Ordering::Relaxed))
                 && group != 0
                 && PAD_GROUP.load(Ordering::Acquire) == group
             {
@@ -614,8 +661,8 @@ fn only_police_radio(text: Option<&str>) -> bool {
     text.is_some_and(|text| text.trim().eq_ignore_ascii_case("police"))
 }
 
-fn should_hook_pad_speaker(speaker_enabled: bool) -> bool {
-    speaker_enabled
+fn should_hook_pad_speaker(speaker_enabled: bool, ds4_audio: bool) -> bool {
+    speaker_enabled || ds4_audio
 }
 
 pub(super) fn speaker_live_for(bluetooth: bool) -> bool {
@@ -638,8 +685,9 @@ pub(super) fn speaker_live_for(bluetooth: bool) -> bool {
 pub(super) fn speaker_live() -> bool {
     ACTIVE.load(Ordering::Relaxed)
         && !crate::favela_som::takes()
-        && (PLAYING.load(Ordering::Relaxed) || BT_SPEAKER_LIVE.load(Ordering::Relaxed))
-        && SPEAKER.load(Ordering::Relaxed)
+        && ((PLAYING.load(Ordering::Relaxed) || BT_SPEAKER_LIVE.load(Ordering::Relaxed))
+            && SPEAKER.load(Ordering::Relaxed)
+            || DS4_LIVE.load(Ordering::Relaxed))
         && PAD_GROUP.load(Ordering::Acquire) != 0
         && PAD_ROUTE.load(Ordering::Acquire) != NO_GROUP
 }
@@ -665,6 +713,7 @@ fn refresh_route_six() {
     if RADIO_WAS_ON.swap(on, Ordering::Relaxed) != on {
         RADIO_GEN.fetch_add(1, Ordering::Relaxed);
     }
+    sync_phone_routing();
 }
 
 fn set_playing(playing: bool) {
@@ -674,6 +723,12 @@ fn set_playing(playing: bool) {
 
 fn set_bt_speaker_live(live: bool) {
     if BT_SPEAKER_LIVE.swap(live, Ordering::AcqRel) != live {
+        refresh_route_six();
+    }
+}
+
+fn set_ds4_live(live: bool) {
+    if DS4_LIVE.swap(live, Ordering::AcqRel) != live {
         refresh_route_six();
     }
 }
@@ -1095,6 +1150,7 @@ pub(super) fn stop() {
     BLUETOOTH_STREAMING.store(false, Ordering::Release);
     set_playing(false);
     set_bt_speaker_live(false);
+    set_ds4_live(false);
     clear_rings();
     wake_player();
 }
@@ -1110,6 +1166,7 @@ pub(super) fn reset_for_test() {
     ACTIVE.store(false, Ordering::Release);
     BLUETOOTH_STREAMING.store(false, Ordering::Release);
     set_bt_speaker_live(false);
+    set_ds4_live(false);
 }
 
 fn ps5_feel_enabled(
@@ -1137,6 +1194,208 @@ fn start_trigger_rumble() {
     // Input installation has already loaded controls.ini.
     let gain = trigger_gain(std::env::var("LARP_TRIGGER_RUMBLE_GAIN").ok().as_deref());
     set_strength(TRIGGER_KEY, trigger_strength() * gain);
+}
+
+fn phone_voices_allowed() -> bool {
+    PHONE_ROUTE_ENABLED.load(Ordering::Relaxed)
+        && SPEAKER.load(Ordering::Relaxed)
+        && !ONLY_RADIO.load(Ordering::Relaxed)
+        && speaker_live()
+}
+
+fn sync_phone_routing() {
+    let mask = if phone_voices_allowed() {
+        PHONE_SLOTS.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    PHONE_ROUTING.store(mask, Ordering::Release);
+}
+
+fn set_phone_slot(route: i32, is_phone: bool) {
+    if !(107..=114).contains(&route) {
+        return;
+    }
+    let bit = 1u8 << (route - 107) as u32;
+    if is_phone {
+        PHONE_SLOTS.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        PHONE_SLOTS.fetch_and(!bit, Ordering::AcqRel);
+    }
+    sync_phone_routing();
+}
+
+/// `N` bytes of our own process; none for an address that is not readable.
+fn peek<const N: usize>(at: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    if at == 0 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let mut got = 0;
+    // SAFETY: reads into `out`; a bad address only fails.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), N, &mut got) };
+    (ok != 0 && got == N).then_some(out)
+}
+
+fn peek_u32(base: usize, offset: usize) -> Option<u32> {
+    (base != 0).then(|| peek(base.wrapping_add(offset)))?.map(u32::from_le_bytes)
+}
+
+/// Remembers whether the slot `item`, just taken from the pool, holds a phone call.
+fn note_phone_slot(pool: usize, item: usize, is_phone: bool) {
+    let base = SPCHDSP_BASE.load(Ordering::Relaxed);
+    if base == 0 || pool != base.wrapping_add(SPCHDSP_POOL) || item == 0 {
+        return;
+    }
+    if let Some(route) = peek_u32(item, 0x10) {
+        set_phone_slot(route as i32, is_phone);
+    }
+}
+
+/// # Safety
+/// Called only in place of the title's own calls, with their arguments.
+unsafe fn spchdsp_acquire(pool: usize, owner_key: u32, speaker_hash: u32, is_phone: bool) -> usize {
+    let target = SPCHDSP_BASE.load(Ordering::Acquire).wrapping_add(SPCHDSP_ACQUIRE);
+    // SAFETY: the function the replaced call went to.
+    let item = unsafe { std::mem::transmute::<usize, SpchDspAcquire>(target)(pool, owner_key, speaker_hash) };
+    note_phone_slot(pool, item, is_phone);
+    item
+}
+
+/// The call outside a line's start: the slot it takes holds no phone call.
+unsafe extern "system" fn spchdsp_acquire_a(pool: usize, owner_key: u32, speaker_hash: u32) -> usize {
+    // SAFETY: as the title called it.
+    unsafe { spchdsp_acquire(pool, owner_key, speaker_hash, false) }
+}
+
+/// The call inside a line's start.
+unsafe extern "system" fn spchdsp_acquire_b(pool: usize, owner_key: u32, speaker_hash: u32) -> usize {
+    let is_phone = IN_PHONE_LINE.with(std::cell::Cell::get);
+    // SAFETY: as the title called it.
+    unsafe { spchdsp_acquire(pool, owner_key, speaker_hash, is_phone) }
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook_phone_slots(base: usize, size: usize) {
+    SPCHDSP_BASE.store(base, Ordering::Release);
+    for (rva, bytes, ours) in [
+        (SPCHDSP_CALL_A, &SPCHDSP_CALL_A_BYTES, spchdsp_acquire_a as SpchDspAcquire as usize),
+        (SPCHDSP_CALL_B, &SPCHDSP_CALL_B_BYTES, spchdsp_acquire_b as SpchDspAcquire as usize),
+    ] {
+        if rva + bytes.len() > size {
+            tracing::warn!("haptics: phone voices stay off the pad speaker, the title differs");
+            continue;
+        }
+        // SAFETY: a call in mapped code, checked against its bytes; the hook has its signature.
+        if let Err(error) = unsafe { larp_loader::call_site(base + rva, bytes, ours) } {
+            tracing::warn!(%error, "haptics: phone voices stay off the pad speaker, the slot call differs");
+        }
+    }
+}
+
+type LinePlay = unsafe extern "system" fn(usize, usize) -> u8;
+
+/// The title's line start: marks a phone call's line on this thread, for the
+/// slot it takes inside (when `LARP_DS_PHONE_CALLS=1` and `dsSpeaker = "all"`).
+unsafe extern "system" fn line_play(line: usize, params: usize) -> u8 {
+    let is_phone = peek_u32(params, 0x60) == Some(PHONE_ROUTE_HASH);
+    let prev = IN_PHONE_LINE.with(|flag| flag.replace(is_phone));
+    let original = LINE_PLAY_ORIGINAL.load(Ordering::Acquire);
+    // SAFETY: the trampoline, or the hook that was there before, with the same signature.
+    let result = unsafe { std::mem::transmute::<usize, LinePlay>(original)(line, params) };
+    IN_PHONE_LINE.with(|flag| flag.set(prev));
+    result
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook_line_play(base: usize, size: usize) {
+    let ours: LinePlay = line_play;
+    if LINE_PLAY + LINE_PLAY_PROLOGUE.len() > size {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, the title differs");
+        return;
+    }
+    let site = base + LINE_PLAY;
+    // SAFETY: eight whole pushes of a function in mapped code; the hook has its signature.
+    let res = unsafe {
+        larp_loader::detour(site, &LINE_PLAY_PROLOGUE, &[], ours as usize, &LINE_PLAY_ORIGINAL)
+    };
+    let Err(error) = res else { return };
+    // Another hook's jump may be there already: go in front of it.
+    if let Some(existing) = peek::<12>(site)
+        && existing[0] == 0xE9
+        && existing[6..12] == LINE_PLAY_PROLOGUE[6..12]
+    {
+        let rel = i32::from_le_bytes([existing[1], existing[2], existing[3], existing[4]]);
+        let target = (site + 5).wrapping_add(rel as isize as usize);
+        LINE_PLAY_ORIGINAL.store(target, Ordering::Release);
+        // SAFETY: a jump in mapped code, its target saved above.
+        if let Err(error) = unsafe { larp_loader::callhook::redirect_jmp_chain(site, ours as usize) } {
+            tracing::warn!(?error, "haptics: phone voices stay off the pad speaker, the line start could not be chained");
+        }
+        return;
+    }
+    tracing::warn!(?error, "haptics: phone voices stay off the pad speaker, the line start differs");
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook_phone_route(base: usize, size: usize) {
+    if ROUTE_READ + ROUTE_READ_BYTES.len() > size {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, the title differs");
+        return;
+    }
+    let site = base + ROUTE_READ;
+    if peek::<7>(site) != Some(ROUTE_READ_BYTES) {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, the route read differs");
+        return;
+    }
+    // SAFETY: `base` is the mapped title.
+    let page = unsafe { alloc_near(base) };
+    let rel = i32::try_from(page as i64 - (site + 5) as i64);
+    let (false, Ok(rel)) = (page.is_null(), rel) else {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, no memory near the title");
+        return;
+    };
+    let code = phone_route_stub(PHONE_ROUTING.as_ptr() as usize, base + ROUTE_READ_NEXT);
+    // SAFETY: a fresh executable page.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
+    let mut jump = [0xe9, 0, 0, 0, 0, 0x90, 0x90];
+    jump[1..5].copy_from_slice(&rel.to_le_bytes());
+    // SAFETY: the verified 7-byte instruction at `site`.
+    if !unsafe { write_image(site, &jump) } {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, the route read could not be written");
+    }
+}
+
+/// Runs `movsx edi, byte ptr [rsi+0x52e]`, sets `edi` to 6 when the route is in
+/// `107..=114` and its bit is set in `*mask`, keeps `rax` and `rcx` and jumps to
+/// `back`. The flags are overwritten by `test rdx, rdx` at [`ROUTE_READ_NEXT`].
+fn phone_route_stub(mask: usize, back: usize) -> [u8; 64] {
+    let mut c = [0u8; 64];
+    let mut i = 0;
+    let mut push = |bytes: &[u8]| {
+        c[i..i + bytes.len()].copy_from_slice(bytes);
+        i += bytes.len();
+    };
+    push(&ROUTE_READ_BYTES);
+    push(&[0x50, 0x51]); // push rax; push rcx
+    push(&[0x40, 0x0f, 0xb6, 0xcf]); // movzx ecx, dil
+    push(&[0x83, 0xe9, 107]); // sub ecx, 107
+    push(&[0x83, 0xf9, 7]); // cmp ecx, 7
+    push(&[0x77, 0x17]); // ja +23 (to pop)
+    push(&[0x48, 0xb8]); // mov rax, mask
+    push(&(mask as u64).to_le_bytes());
+    push(&[0x0f, 0xb6, 0x00]); // movzx eax, byte ptr [rax]
+    push(&[0x0f, 0xa3, 0xc8]); // bt eax, ecx
+    push(&[0x73, 0x05]); // jnc +5 (to pop)
+    push(&[0xbf, 0x06, 0x00, 0x00, 0x00]); // mov edi, 6
+    push(&[0x59, 0x58]); // pop rcx; pop rax
+    push(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp [rip+0]
+    push(&(back as u64).to_le_bytes());
+    c
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -1186,6 +1445,16 @@ pub(super) unsafe fn install(base: usize, size: usize) {
     let speaker = only_radio || speaker_enabled(asked.as_deref());
     SPEAKER.store(speaker, Ordering::Relaxed);
     ONLY_RADIO.store(only_radio, Ordering::Relaxed);
+    let route_phone_voices = routes_phone_voices(std::env::var("LARP_DS_PHONE_CALLS").ok().as_deref(), speaker, only_radio);
+    PHONE_ROUTE_ENABLED.store(route_phone_voices, Ordering::Relaxed);
+    if route_phone_voices {
+        // SAFETY: the caller's promise.
+        unsafe {
+            hook_line_play(base, size);
+            hook_phone_route(base, size);
+            hook_phone_slots(base, size);
+        }
+    }
     let bt_speaker = parse_haptics_setting(std::env::var("LARP_DS_BT_SPEAKER").ok().as_deref());
     BT_SPEAKER.store(bt_speaker != HapticsSetting::Off, Ordering::Relaxed);
     SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
@@ -1199,7 +1468,7 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         tracing::warn!(%error, "haptics: none, the mixer's output step is not as expected");
         return;
     }
-    if should_hook_pad_speaker(speaker) {
+    if should_hook_pad_speaker(speaker, crate::ds4_audio::route().is_some()) {
         if !unsafe { hook_pad_speaker(base, size) } {
             tracing::warn!(
                 "haptics: the pad speaker is not hooked (another build?); its sounds stay on the TV"
@@ -1439,10 +1708,11 @@ mod player {
         BACKLOG, BAND, BLUETOOTH_STREAMING, BT_BLOCK, BT_SPEAKER, BT_SPEAKER_BITRATE,
         BT_SPEAKER_FRAME_MAX, BT_SPEAKER_FRAMES, BT_SPEAKER_TAIL, BT_STEP, GAIN, Hum, LOG, RATE,
         ROUTED, STOPPING, WIRELESS_MOTORS, SpeakerResampler, at_strength, bluetooth_samples,
-        clear_rings, interleave, lock, lock_speaker, motors, set_bt_speaker_live, set_playing,
+        clear_rings, interleave, lock, lock_speaker, motors, set_bt_speaker_live, set_ds4_live, set_playing,
+        soft_limit,
     };
     use crate::band::Band;
-    use crate::playstation::{BluetoothHaptics, bluetooth_audio_report, haptics_report};
+    use crate::playstation::{BluetoothHaptics, Ds4Stream, bluetooth_audio_report, haptics_report};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -1503,6 +1773,7 @@ mod player {
             return;
         }
         let mut announced = false;
+        let mut ds4 = Ds4Tries::default();
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
             let hid_bt = crate::playstation::dualsense_transport();
@@ -1537,6 +1808,7 @@ mod player {
                                 play_bluetooth(&link);
                             }
                         }
+                        AudioTransport::None if hid_bt.is_none() && ds4.play() => announced = false,
                         AudioTransport::None if !announced => {
                             if hid_bt == Some(true) {
                                 tracing::warn!(
@@ -1867,6 +2139,133 @@ mod player {
         }
     }
 
+    /// The DualShock 4's audio, tried a few times on each connection: on a pad that will not take it the sounds stay
+    /// on the main output.
+    #[derive(Default)]
+    pub(super) struct Ds4Tries {
+        pad: Option<u64>,
+        failed: u32,
+    }
+
+    impl Ds4Tries {
+        const MAX: u32 = 3;
+
+        pub(super) fn given_up(&self) -> Option<u64> {
+            self.pad.filter(|_| self.failed >= Self::MAX)
+        }
+
+        /// Whether this was the last try on `pad`.
+        pub(super) fn count(&mut self, pad: u64, worked: bool) -> bool {
+            if self.pad != Some(pad) {
+                *self = Self { pad: Some(pad), failed: 0 };
+            }
+            self.failed = if worked { 0 } else { self.failed + 1 };
+            self.failed == Self::MAX
+        }
+
+        /// Plays while there is a pad to play on; `false` when there is none, or nobody asked.
+        fn play(&mut self) -> bool {
+            let Some(route) = crate::ds4_audio::route() else {
+                return false;
+            };
+            let Some(link) = Ds4Stream::open(self.given_up()) else {
+                return false;
+            };
+            let worked = play_ds4(&link, route.output);
+            set_ds4_live(false);
+            if self.count(link.id(), worked) {
+                tracing::warn!("haptics: this DualShock 4 does not take Bluetooth audio; its sounds stay on the main output until it is connected again");
+            }
+            true
+        }
+    }
+
+    /// The game's controller sounds on a DualShock 4 over Bluetooth, until it goes away, a DualSense comes or the
+    /// game ends. `false` when the pad did not take them.
+    fn play_ds4(link: &Ds4Stream, output: crate::ds4_audio::Output) -> bool {
+        use crate::ds4_audio::{BLOCK, Stream};
+        use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+
+        struct TimerPeriod;
+        impl Drop for TimerPeriod {
+            fn drop(&mut self) {
+                // SAFETY: balances `timeBeginPeriod` below.
+                unsafe { timeEndPeriod(1) };
+            }
+        }
+
+        const PERIOD: Duration = Duration::from_millis(16);
+        const FAILED_MAX: u32 = 5;
+        let here = || {
+            !STOPPING.load(Ordering::Acquire)
+                && link.connected()
+                && crate::playstation::dualsense_transport().is_none()
+        };
+
+        // The pad's reader switches the audio on, with its next report.
+        let asked = Instant::now();
+        while !link.armed() {
+            if !here() {
+                return true;
+            }
+            if asked.elapsed() > Duration::from_secs(2) {
+                tracing::warn!("haptics: the DualShock 4's audio could not be switched on");
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // SAFETY: balanced by the guard's drop.
+        unsafe { timeBeginPeriod(1) };
+        let _timer = TimerPeriod;
+        let mut stream = Stream::new();
+        let mut frames = [[0f32; 2]; BLOCK];
+        let (mut flowing, mut failed, mut sent) = (false, 0u32, 0u64);
+        clear_rings();
+        tracing::info!(?output, "haptics: playing the controller's sounds on the Bluetooth DualShock 4 (experimental, LARP_DS4_BT_AUDIO)");
+        let mut next = Instant::now();
+        while here() {
+            let now = Instant::now();
+            if next > now {
+                super::rest_until(next, super::bluetooth_awake(true, true));
+            } else if now - next > PERIOD * 4 {
+                next = now;
+            }
+            next += PERIOD;
+            let got = {
+                let mut guard = lock_speaker();
+                let Some(ring) = guard.as_mut() else {
+                    return true;
+                };
+                ring.trim(BACKLOG);
+                // Two reports' worth before it starts, whole ones while it goes on.
+                flowing = ring.len >= if flowing { BLOCK } else { BLOCK * 2 };
+                if flowing { ring.pop_into(&mut frames) } else { 0 }
+            };
+            frames[got..].fill([0.0; 2]);
+            let gain = super::speaker_gain();
+            let sound = std::array::from_fn(|i| soft_limit(frames[i][0] * gain));
+            if link.send(&stream.next(&sound, output, link.length())) {
+                failed = 0;
+                sent += 1;
+                // Only a pad that takes the stream gets the game's sounds.
+                set_ds4_live(sent >= 3);
+                // FAVELA: nor is a voice left to the pad alone before that.
+                if sent >= 3 && crate::favela_som::takes() {
+                    crate::favela_som::sounded();
+                }
+            } else {
+                failed += 1;
+                if failed >= FAILED_MAX && here() {
+                    tracing::warn!(sent, "haptics: the DualShock 4 stopped taking audio reports");
+                    // One that played for half a minute lost its link; it is tried again.
+                    return sent > 2000;
+                }
+            }
+        }
+        true
+    }
+
     fn play_bluetooth(link: &BluetoothHaptics) {
         use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
@@ -2076,7 +2475,7 @@ mod player {
                         .iter_mut()
                         .zip(&speaker_frames[..got_speaker])
                     {
-                        *dst = (src[0] * spk_gain).clamp(-1.0, 1.0);
+                        *dst = soft_limit(src[0] * spk_gain);
                     }
                     speaker_mono[got_speaker..].fill(0.0);
                     speaker_tail = BT_SPEAKER_TAIL;
@@ -2189,6 +2588,40 @@ mod player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phone_route_stub_moves_only_marked_slots_to_the_pad_speaker() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        let mut voice = [0u8; 0x530];
+        // SAFETY: a fresh executable page of our own.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let stub = page as usize;
+            let mask = AtomicU8::new((1 << 0) | (1 << 1) | (1 << 7)); // routes 107, 108, 114
+            let code = phone_route_stub(mask.as_ptr() as usize, stub + 128);
+            page.copy_from_nonoverlapping(code.as_ptr(), code.len());
+            // back: mov eax, edi; ret
+            page.add(128).copy_from_nonoverlapping([0x89, 0xf8, 0xc3].as_ptr(), 3);
+            // push rsi; push rdi; mov rsi, rcx; mov rax, stub; call rax; pop rdi; pop rsi; ret
+            let mut wrap = vec![0x56, 0x57, 0x48, 0x89, 0xce, 0x48, 0xb8];
+            wrap.extend_from_slice(&(stub as u64).to_le_bytes());
+            wrap.extend_from_slice(&[0xff, 0xd0, 0x5f, 0x5e, 0xc3]);
+            page.add(192).copy_from_nonoverlapping(wrap.as_ptr(), wrap.len());
+            let call: unsafe extern "system" fn(*const u8) -> i32 = std::mem::transmute(stub + 192);
+            for (route, expect) in [(106u8, 106i32), (107, 6), (108, 6), (109, 109), (113, 113), (114, 6), (115, 115), (2, 2), (0xfe, -2)] {
+                voice[0x52e] = route;
+                assert_eq!(call(voice.as_ptr()), expect, "route={route}");
+            }
+            mask.store(0, Ordering::Relaxed);
+            for route in [107u8, 108, 114] {
+                voice[0x52e] = route;
+                assert_eq!(call(voice.as_ptr()), i32::from(route));
+            }
+            let _ = VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn the_bluetooth_stream_sleeps_for_most_of_a_wait() {
@@ -2860,6 +3293,18 @@ mod tests {
         assert_eq!(route_slot.load(Ordering::SeqCst), 2);
         assert_eq!(radio_slot.load(Ordering::SeqCst), 0);
 
+        // A DualShock 4 takes the sounds with the DualSense's speaker off, and only while it plays them.
+        SPEAKER.store(false, Ordering::SeqCst);
+        assert_eq!(route_slot.load(Ordering::SeqCst), 2);
+        set_ds4_live(true);
+        assert_eq!((route_six(), route_slot.load(Ordering::SeqCst), radio_slot.load(Ordering::SeqCst)), (6, 6, 1));
+        assert_eq!(speaker_route(0, 6, 0), FAKE_PAD_ID as i32);
+        assert!(!speaker_live_for(true) && !speaker_live_for(false), "a DualSense's speaker stays off");
+        set_ds4_live(false);
+        assert_eq!((route_six(), route_slot.load(Ordering::SeqCst), radio_slot.load(Ordering::SeqCst)), (2, 2, 0));
+        assert_eq!(speaker_route(0, 6, 0), 0);
+        SPEAKER.store(true, Ordering::SeqCst);
+
         set_playing(true);
         SPEAKER.store(false, Ordering::SeqCst);
         assert_eq!(speaker_route(0, 6, 0), 0);
@@ -3126,9 +3571,21 @@ mod tests {
     }
 
     #[test]
+    fn phone_voices_stay_on_the_main_output_unless_asked_for() {
+        for not_asked in [None, Some(""), Some("0"), Some("off"), Some("auto")] {
+            assert!(!routes_phone_voices(not_asked, true, false), "{not_asked:?}");
+        }
+        assert!(routes_phone_voices(Some("1"), true, false));
+        // Neither with the speaker off nor with the police radio alone on it.
+        assert!(!routes_phone_voices(Some("1"), false, false));
+        assert!(!routes_phone_voices(Some("1"), true, true));
+    }
+
+    #[test]
     fn speaker_off_skips_pad_speaker_hook_and_mutes_radio_and_supports_plus_12db() {
-        assert!(!should_hook_pad_speaker(false));
-        assert!(should_hook_pad_speaker(true));
+        assert!(!should_hook_pad_speaker(false, false));
+        assert!(should_hook_pad_speaker(true, false));
+        assert!(should_hook_pad_speaker(false, true));
         // +12 dB speaker gain (#141): 10^(12/20) ~= 3.98107
         let gain_12 = speaker_gain_from_text(Some("12"));
         assert!((gain_12 - 10f32.powf(12.0 / 20.0)).abs() < 1e-4, "got {gain_12}");
@@ -3169,6 +3626,19 @@ mod tests {
             max_err = max_err.max((got - expected).abs());
         }
         assert!(max_err < 0.002, "max_err={max_err}");
+    }
+
+    #[test]
+    fn a_dualshock_4_that_takes_no_audio_is_left_alone_until_it_comes_back() {
+        let mut tries = super::player::Ds4Tries::default();
+        assert!(!tries.count(7, false) && !tries.count(7, false));
+        assert_eq!(tries.given_up(), None);
+        assert!(!tries.count(7, true), "one that played starts over");
+        assert!(!tries.count(7, false) && !tries.count(7, false) && tries.count(7, false));
+        assert_eq!(tries.given_up(), Some(7));
+        // The same pad connected again has another number.
+        assert!(!tries.count(8, false));
+        assert_eq!(tries.given_up(), None);
     }
 
     #[test]

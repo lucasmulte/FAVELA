@@ -166,6 +166,27 @@ fn next_burst_frame_from(last: &AtomicU64, base: u64) -> u64 {
         .unwrap_or(base)
 }
 
+/// Parses `LARP_BENCH_HDR_BEND`: `"1"`, `"true"`, `"on"`, `"yes"` (trimmed, ASCII case-insensitive)
+/// enable HDR >203 nits highlight shoulder compression (`photo = true` / `bend = true`);
+/// unset/empty/`"0"`/`"false"`/other default to `false` (preserving stock single-shot encoding).
+fn parse_hdr_bend(raw: Option<&str>) -> bool {
+    let Some(v) = raw.map(str::trim) else {
+        return false;
+    };
+    v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("yes")
+}
+
+/// `LARP_BENCH_HDR_BEND=1`: enables HDR >203 nits highlight shoulder compression (`KNEE = 0.5`)
+/// on benchmark screenshots instead of hard-clipping to white. Parsed once on first shot
+/// (zero per-frame env lookup; zero overhead when `LARP_BENCH_SHOTS` is unset).
+fn hdr_bend() -> bool {
+    static BEND: OnceLock<bool> = OnceLock::new();
+    *BEND.get_or_init(|| parse_hdr_bend(std::env::var("LARP_BENCH_HDR_BEND").ok().as_deref()))
+}
+
 /// `LARP_BENCH_SHOTS=1`: the picture of each zone goes to `LARP_SCREENSHOTS`, as Golden Hour's do, by the zones' order.
 /// When `LARP_BENCH_BURST=<N>` is active (`burst = Some(...)`), saves `N` consecutive native swapchain PNGs per zone
 /// as `<zoneNN>_<zone>_f<frameNN>.png` without overwriting earlier frames.
@@ -175,12 +196,13 @@ fn shot(burst: Option<(usize, &str, usize)>) {
     let Some(folder) = std::env::var_os("LARP_SCREENSHOTS").filter(|v| !v.is_empty()).map(PathBuf::from) else {
         return;
     };
+    let bend = hdr_bend();
     match burst {
         None => {
             let index = TAKEN.fetch_add(1, Relaxed) + 1;
             match prepare_shot_path(&folder, index) {
                 Ok(path) => {
-                    crate::render::pictures::want(&path);
+                    crate::render::pictures::want_with_photo(&path, bend);
                 }
                 Err(why) => {
                     tracing::warn!("bench route: could not create screenshot folder {}: {why}", folder.display());
@@ -192,7 +214,7 @@ fn shot(burst: Option<(usize, &str, usize)>) {
                 Ok(path) => {
                     let base = crate::render::pictures::next_frame();
                     let target = next_burst_frame_from(&LAST_BURST_FRAME, base);
-                    crate::render::pictures::keep(&path, target, false);
+                    crate::render::pictures::keep_with_photo(&path, target, false, bend);
                 }
                 Err(why) => {
                     tracing::warn!("bench route: could not create screenshot folder {}: {why}", folder.display());

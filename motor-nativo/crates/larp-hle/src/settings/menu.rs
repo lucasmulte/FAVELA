@@ -33,10 +33,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// F7 switches the `first_person` option even when the menu is closed.
+/// Its key (F7) switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
-/// F3 switches the `neural_rendering` option while the menu is closed.
-const NEURAL_VK: u8 = 0x72;
 /// Keep each host slot and the selected HID input distinct from Escape
 /// until we compute navigation edges. Only the closing sources get a hold.
 pub(crate) const PAD_BACK: u32 = 0x400;
@@ -252,7 +250,7 @@ pub(super) struct Menu {
     limiter_seen: u64,
     /// Left and right mouse buttons at the last poll (clicks on rows and tabs).
     mouse_held: [bool; 2],
-    /// F3 was down at the last poll.
+    /// The key for neural rendering (F3) was down at the last poll.
     neural_held: bool,
 }
 
@@ -310,7 +308,7 @@ fn category_of_key(key: &str) -> Option<usize> {
         | "yellow_filter" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "taa"
         | "rain_fix" => HDR_FX_PAGE,
         // Camera & World
-        "first_person" | "first_person_fov" | "draw_scale" | "crowd_density" | "traffic_density"
+        "first_person" | "first_person_fov" | "third_person_fov" | "draw_scale" | "crowd_density" | "traffic_density"
         | "texture_detail" => CAMERA_WORLD_PAGE,
         // Quality
         "desired_fps" | "graphics_quality_preset" | "directional_shadow_quality"
@@ -863,28 +861,26 @@ fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], i
     }
     s.menu.back_ids = ids;
     // A press the menu had (a rebind takes any key) must not count once it closes.
-    let neural = raw_vks.contains(&NEURAL_VK);
+    let neural = mnk::own_key_held(mnk::Own::NeuralRendering, raw_vks);
     let neural_pressed = !std::mem::replace(&mut s.menu.neural_held, neural) && neural;
     let taken = poll(s, held, anything, raw_vks);
-    if neural_pressed && !taken && !s.menu.open && neural_key_free(raw_vks, &mnk::bound_keys()) {
+    // Alt combinations are Windows' own.
+    let alt = raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5));
+    if neural_pressed && !taken && !s.menu.open && !alt {
         toggle_neural_rendering(s);
     }
     taken
 }
 
-/// Alt combinations are Windows' own, and a control the player put on F3 keeps it.
-fn neural_key_free(raw_vks: &[u8], bound: &[(larp_core::pad::PadControl, Vec<u8>)]) -> bool {
-    !raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5)) && !bound.iter().any(|(_, keys)| keys.contains(&NEURAL_VK))
-}
-
-/// F3: neural rendering on or off at once, saved like the menu's row.
+/// Its key: neural rendering on or off at once, saved like the menu's row.
 fn toggle_neural_rendering(s: &mut State) {
     let Some(o) = s.opts.iter().position(|o| o.def.target == Target::NeuralRendering) else { return };
     let on = s.opts[o].written().is_none_or(|v| v == 0.0);
     change(s, o, Some(usize::from(on)));
     if (s.opts[o].written().is_some_and(|v| v != 0.0)) == on {
-        tracing::info!(on, "settings: neural rendering toggled (F3)");
-        let body = if on { dlss::nr::status() } else { "Press F3 to turn it on again.".to_owned() };
+        tracing::info!(on, "settings: neural rendering toggled");
+        let key = || mnk::own_keys(mnk::Own::NeuralRendering).first().map_or_else(|| "the key".to_owned(), |&vk| mnk::vk_name(vk));
+        let body = if on { dlss::nr::status() } else { format!("Press {} to turn it on again.", key()) };
         neural_toast(if on { "ON" } else { "OFF" }, body);
     } else {
         // The menu is closed: its note would come up at a later, unrelated opening.
@@ -914,7 +910,7 @@ fn neural_toast(badge: &'static str, body: String) {
         std::thread::Builder::new()
             .name("neural-toast".to_owned())
             .spawn(shows)
-            .map_err(|error| tracing::warn!(%error, "settings: no notice for F3"))
+            .map_err(|error| tracing::warn!(%error, "settings: no notice for neural rendering"))
             .ok()
             .map(|_| say)
     });
@@ -1366,7 +1362,7 @@ fn act_on(s: &mut State, act: u32) {
             Entry::Saved(o) => o,
         };
         let def = s.opts[o].def;
-        if def.target == Target::FirstPersonFov {
+        if fov::is(def.target) {
             fov::adjust(s, o, e, act);
             return;
         }
@@ -1554,7 +1550,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
     if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
         // Restore live previews on a failed save so retry stays possible.
         s.menu.vignette.cancel();
-        if matches!(def.target, Target::FirstPersonFov | Target::HdrUiNits | Target::Reno4(_)) {
+        if matches!(def.target, Target::FirstPersonFov | Target::ThirdPersonFov | Target::HdrUiNits | Target::Reno4(_)) {
             super::ours(def.target, opt.written());
         }
         s.menu.note = Some("Could not save settings.ini. Check file access and try again.".into());
@@ -1826,7 +1822,7 @@ fn show_controls(s: &State) {
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
     } else {
-        "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
+        "Applies immediately and saves to bindings.ini. Hotkeys: [/] sens., and those at the end of this list.".to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
@@ -1965,7 +1961,7 @@ fn show(s: &mut State) {
         UPSCALING_PAGE => "Upscalers, frame generation, latency, and neural rendering.",
         RAY_TRACING_PAGE => "Ray reconstruction, full reflections, and ray-traced shadows.",
         HDR_FX_PAGE => "HDR tone mapping, gamma, and screen effects.",
-        CAMERA_WORLD_PAGE => "First-person camera, draw distance, and world density.",
+        CAMERA_WORLD_PAGE => "Camera views, draw distance, and world density.",
         QUALITY_PAGE => "Engine lighting, shadows, reflections, water, and volumetrics.",
         TEXTURES_LOD_PAGE => "Texture streaming, LOD scales, and per-asset limits.",
         INTERFACE_PAGE => "F10 menu style, panel scale, opacity, and perf alerts.",
@@ -1979,6 +1975,9 @@ fn show(s: &mut State) {
         ],
     ));
     rows.push(rule());
+    // One of the angles is a slider at a time, for there is one mouse: the selected one, or the first that is seen. The other is a row like any.
+    let is_angle = |row: usize| matches!(list.get(row), Some(Entry::Saved(o)) if fov::is(s.opts[*o].def.target));
+    let slider = Some(at).filter(|&row| is_angle(row)).or_else(|| (top..top + VISIBLE).find(|&row| is_angle(row)));
     for slot in 0..VISIBLE {
         let selected = top + slot == at;
         let o = match list.get(top + slot) {
@@ -2003,11 +2002,11 @@ fn show(s: &mut State) {
             }
         };
         let opt = &s.opts[o];
-        if opt.def.target == Target::FirstPersonFov {
+        if slider == Some(top + slot) {
             let edit = s.menu.edit.filter(|_| selected);
             rows.push(fov::row(opt, selected, edit));
             if selected || s.menu.edit.is_none() {
-                s.menu.slider = Some(previous.take().unwrap_or_else(|| fov::Slider::new(top + slot, o)));
+                s.menu.slider = Some(previous.take().filter(|slider| slider.is_of(o)).unwrap_or_else(|| fov::Slider::new(top + slot, o)));
             }
             continue;
         }
@@ -2168,7 +2167,7 @@ fn show(s: &mut State) {
     } else if s.menu.edit.is_some() && live_preview {
         "Left/Right preview   A/Enter keep   B/Esc cancel"
     } else if s.menu.edit.is_some()
-        && selected.is_some_and(|o| matches!(o.def.target, Target::FirstPersonFov | Target::HdrUiNits | Target::Reno4(_)))
+        && selected.is_some_and(|o| matches!(o.def.target, Target::FirstPersonFov | Target::ThirdPersonFov | Target::HdrUiNits | Target::Reno4(_)))
     {
         "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel"
     } else if s.menu.edit.is_some() {
@@ -2264,7 +2263,7 @@ mod tests {
         ]));
         let reno4 = larp_game::settings::SETTINGS.iter().filter(|def| matches!(def.target, Target::Reno4(_)));
         assert!(reno4.clone().count() == 20 && reno4.clone().all(|def| category_page(def.key) == HDR_FX_PAGE));
-        assert!(keys(CAMERA_WORLD_PAGE).contains(&"first_person_fov"));
+        assert!(keys(CAMERA_WORLD_PAGE).contains(&"first_person_fov") && keys(CAMERA_WORLD_PAGE).contains(&"third_person_fov"));
         assert!(keys(QUALITY_PAGE).contains(&"lighting_quality"));
         assert!(keys(TEXTURES_LOD_PAGE).contains(&"texture_streaming_quality"));
         assert!(keys(INTERFACE_PAGE).contains(&"f10_style"));
@@ -2557,6 +2556,35 @@ mod tests {
                 assert_eq!((s.menu.cursor, s.menu.top), positions);
             }
         }
+    }
+
+    #[test]
+    fn the_selected_angle_is_the_slider_and_the_other_a_row() {
+        let mut s = menu_with_options();
+        s.menu.page = CAMERA_WORLD_PAGE;
+        let list = on_page(&s, CAMERA_WORLD_PAGE);
+        let row = |target| list.iter().position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.target == target)).unwrap();
+        let (first, third, other) = (row(Target::FirstPersonFov), row(Target::ThirdPersonFov), row(Target::DrawScale));
+        let option = |row: usize| match list[row] {
+            Entry::Saved(o) => o,
+            _ => unreachable!(),
+        };
+        for (cursor, slider) in [(other, first), (first, first), (third, third), (other, first)] {
+            s.menu.cursor[CAMERA_WORLD_PAGE] = cursor;
+            show(&mut s);
+            let shown = s.menu.slider.as_ref().unwrap();
+            assert!(shown.row == slider && shown.is_of(option(slider)), "at {cursor}");
+        }
+        // What is tried out on one leaves the other alone, and goes again.
+        s.menu.cursor[CAMERA_WORLD_PAGE] = third;
+        show(&mut s);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        assert!(crate::settings::third_person_fov().is_some());
+        act_on(&mut s, BACK);
+        assert_eq!(crate::settings::third_person_fov(), None);
+        overlay::hide();
     }
 
     #[test]
@@ -3319,30 +3347,38 @@ mod tests {
         toggle_neural_rendering(&mut s);
         assert!(!nr::asked() && !nr::force_asked());
         assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = off"));
+        // The key itself, while the menu is closed and without Alt.
+        let press = |s: &mut State, keys: &[u8]| {
+            for held in [keys, &[]] {
+                poll_with_pad_ids(s, 0, !held.is_empty(), held, [0; BACK_PADS]);
+            }
+        };
+        press(&mut s, &[0x72]);
+        assert!(!nr::asked());
+        close(&mut s);
+        s.menu.swallow = None;
+        press(&mut s, &[0x72, 0xA4]);
+        assert!(!nr::asked());
+        press(&mut s, &[b'W', 0x72]);
+        assert!(nr::asked());
+        press(&mut s, &[0x72]);
+        assert!(!nr::asked());
         change(&mut s, on, None);
         change(&mut s, scale, None);
         assert!(!nr::asked());
-        assert_eq!(nr::scale(), 0.7);
+        // (FAVELA: the whole picture by itself.)
+        assert_eq!(nr::scale(), 1.0);
         std::fs::remove_file(s.path).unwrap();
-    }
-
-    #[test]
-    fn f3_is_left_to_alt_and_to_a_control_bound_to_it() {
-        use larp_core::pad::PadControl;
-        assert!(neural_key_free(&[NEURAL_VK], &[]));
-        assert!(neural_key_free(&[NEURAL_VK, 0x57], &[(PadControl::LeftTrigger, vec![0x57])]));
-        assert!(!neural_key_free(&[NEURAL_VK, 0x12], &[]));
-        assert!(!neural_key_free(&[NEURAL_VK], &[(PadControl::LeftTrigger, vec![NEURAL_VK])]));
     }
 
     /// Without the option in the state nothing switches: only who sees the press is looked at.
     #[test]
     fn a_press_of_f3_in_the_menu_does_not_count_after_it_closes() {
         let mut s = open_menu();
-        assert!(poll_with_pad_ids(&mut s, 0, true, &[NEURAL_VK], [0; BACK_PADS]));
+        assert!(poll_with_pad_ids(&mut s, 0, true, &[0x72], [0; BACK_PADS]));
         assert!(s.menu.neural_held);
         close(&mut s);
-        poll_with_pad_ids(&mut s, 0, true, &[NEURAL_VK], [0; BACK_PADS]);
+        poll_with_pad_ids(&mut s, 0, true, &[0x72], [0; BACK_PADS]);
         assert!(s.menu.neural_held);
         poll_with_pad_ids(&mut s, 0, false, &[], [0; BACK_PADS]);
         assert!(!s.menu.neural_held);

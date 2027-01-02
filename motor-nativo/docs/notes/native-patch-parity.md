@@ -117,6 +117,7 @@ holds them by the same rules (`settings/held.rs`, `RULES`), with the same switch
 | --- | --- | --- | --- |
 | `alpha_transmission` | not above the engine's own | coloured noise on faces | `LARP_THIN_LIGHT_ABOVE_RETAIL=1` |
 | `tree_quality`, `imposter_quality` | not above the engine's own, unless `tree_quality.rs` is in | trees vanish | `LARP_TREES_ABOVE_RETAIL=1` |
+| `rt_local_shadows` | not above the engine's own on a Radeon, Native only (`held::LAMPS_ON_RADEON`) | the card stops answering | `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` |
 | `global_illumination_quality` | Ultra by the rule in `clamp_gi_ultra` | white fog, mirrors blown out | `LARP_RT_GI_ULTRA` |
 | `directional_screen_space_shadow_quality` | off | shadows cut off on cars, people and edges | `LARP_SSS_ABOVE_OFF=1` |
 | `vrs_enabled` | off | 2x2 blocks at shadow edges and in reflections | `LARP_VRS_ALLOW=1` |

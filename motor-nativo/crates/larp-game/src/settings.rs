@@ -80,6 +80,8 @@ pub enum Target {
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
     FirstPersonFov,
+    /// The same for the camera behind the player, on foot and in vehicles.
+    ThirdPersonFov,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -151,7 +153,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FullReflections => Some("off"),
             Target::FirstPerson => Some("off"),
-            Target::FirstPersonFov => Some("game"),
+            Target::FirstPersonFov | Target::ThirdPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -192,6 +194,7 @@ impl Target {
             | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -460,6 +463,19 @@ pub struct Setting<T: SettingTarget = Target> {
     pub env: Option<&'static str>,
 }
 
+/// The names of DLSS 5's model presets, by their numbers (`nr_preset`, `DLSSNR.Hint.Render.Preset`): 0 leaves the
+/// choice to the DLL, 1 and 2 are NVIDIA's presets A and B, 3 has no name.
+pub const NR_PRESET_NAMES: [&str; 4] = ["Auto", "A", "B", "3"];
+
+/// The number of the preset `value` names (any case); any other value as it is.
+pub fn nr_preset_number(value: &str) -> &str {
+    let v = value.trim();
+    match NR_PRESET_NAMES.iter().position(|name| name.eq_ignore_ascii_case(v)) {
+        Some(i) => ["0", "1", "2", "3"][i],
+        None => v,
+    }
+}
+
 impl Setting {
     /// The choice another word for it means: `hdr` takes `hdr10` for `on`,
     /// and the usual words of a switch. Any other value as it is.
@@ -467,6 +483,10 @@ impl Setting {
         if self.target == Target::NrStyle {
             let v = value.trim();
             return if v.eq_ignore_ascii_case("style 3") { "3" } else { v };
+        }
+        // The file keeps the numbers of `DLSSNR.Hint.Render.Preset`; the names the menus show are taken too.
+        if self.target == Target::NrPreset {
+            return nr_preset_number(value);
         }
         if self.target != Target::Hdr {
             return value;
@@ -580,7 +600,7 @@ pub const PRESENTATION_SETTINGS: &[Setting<PresentationTarget>] = &[
         key: "rr_preset",
         page: Page::Picture,
         label: "Ray Reconstruction preset",
-        about: "Choose D, E or F. Auto uses F, and E with an NVIDIA driver older than 580.",
+        about: "Choose D, E or F. Auto uses D to avoid road and tail-light ghosting.",
         target: PresentationTarget::RrPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
@@ -1134,7 +1154,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "nr_preset",
         page: Page::Picture,
         label: "NR Preset",
-        about: "DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default. Reloads the model.",
+        about: "DLSS 5 model: Auto (the DLL's choice), A (first model), B (newer, faster) or 3. A missing preset falls back to the DLL default. Reloads the model.",
         target: Target::NrPreset,
         choices: TitleChoices::Fixed(&[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)]),
         when: When::Now,
@@ -1196,6 +1216,21 @@ pub const SETTINGS: &[Setting] = &[
         label: "First-person FOV",
         about: "Base horizontal field of view at 16:9. Zoom still works.",
         target: Target::FirstPersonFov,
+        choices: TitleChoices::Fixed(numbers![
+            70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+            110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+        ]),
+        when: When::Now,
+        env: None,
+    },    Setting {
+        key: "third_person_fov",
+        page: Page::Picture,
+        label: "Third-person FOV",
+        about: "Horizontal view at 16:9, on foot and in vehicles. 84 is about the game's own. Zoom still works.",
+        target: Target::ThirdPersonFov,
         choices: TitleChoices::Fixed(numbers![
             70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
@@ -1732,6 +1767,8 @@ mod tests {
         assert_eq!((style.target, style.target.layer_default(), style.when), (Target::NrStyle, Some("standard"), When::Now));
         assert_eq!(style.choices.all(), &[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0), c("3", 3.0)]);
         assert_eq!(style.choice_word("style 3"), "3");
+        assert_eq!(["auto", " A ", "b", "3", "2", "c"].map(|word| preset.choice_word(word)), ["0", "1", "2", "3", "2", "c"]);
+        assert_eq!(style.choice_word("a"), "a");
         assert!(lines(style.about, 74) <= 2, "{}", style.about);
     }
 

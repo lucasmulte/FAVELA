@@ -120,7 +120,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.7.1**, with the engine <!--motor-0.7.1-->**motor a definir**<!--/motor-->:
+**Version 0.7.1**, with the engine <!--motor-0.7.1-->FAVELA native (commit [`32e435d`](motor-nativo/LEIA-ME-FAVELA.md)) and, in reserve, **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **The fixes of Tequila 1.0.1 and 1.1.0 and the improvements of Tequila-FPS** in the native engine: picture, video memory, crashes and processor work.
 - **We did not open it in the game before publishing**, and we have not measured this version yet. We do not promise more FPS.

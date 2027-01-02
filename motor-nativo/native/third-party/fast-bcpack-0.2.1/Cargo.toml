@@ -18,9 +18,6 @@ authors = ["Sergey Aksenov <sergeax@gmail.com>"]
 build = false
 include = [
     "src/**",
-    "examples/**",
-    "tests/**",
-    "tools/gen_tables.py",
     "README.md",
     "THIRD_PARTY_NOTICES.md",
     "LICENSE-*",
@@ -53,53 +50,6 @@ force-scalar = []
 [lib]
 name = "fast_bcpack"
 path = "src/lib.rs"
-
-[[example]]
-name = "synth_bench"
-path = "examples/synth_bench.rs"
-
-[[test]]
-name = "allocations"
-path = "tests/allocations.rs"
-
-[[test]]
-name = "audit"
-path = "tests/audit.rs"
-
-[[test]]
-name = "bc1_complete"
-path = "tests/bc1_complete.rs"
-
-[[test]]
-name = "bc2"
-path = "tests/bc2.rs"
-
-[[test]]
-name = "bc6h"
-path = "tests/bc6h.rs"
-
-[[test]]
-name = "decode"
-path = "tests/decode.rs"
-
-[[test]]
-name = "holyroses"
-path = "tests/holyroses.rs"
-
-[[test]]
-name = "modes"
-path = "tests/modes.rs"
-
-[[test]]
-name = "roundtrip"
-path = "tests/roundtrip.rs"
-
-[[test]]
-name = "table_file"
-path = "tests/table_file.rs"
-
-[dev-dependencies.sha2]
-version = "0.10"
 
 [profile.release]
 opt-level = 3

@@ -531,11 +531,20 @@ pub fn run(
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
+    // The streets' globe lamps light the road from afar as well (`LARP_STREET_LAMPS`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::street_lamps::install(&hash, image.base()) };
     // The ripples and foam of small waters against their turn of every frame
     // (`LARP_WATER_DISTURBER_ORDER`): before the lock it compares is replaced.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The waves of shallow water at one speed at any frame rate (`LARP_WATER_STEP`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::water_step::install(&hash, image.base()) };
     crate::hooks::mip_counts(&hash, image.base());
+    // Saves wait as long for memory at 240 fps as at 30 (`LARP_BUFFER_DEADLINE`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::buffer_deadline::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
@@ -562,6 +571,9 @@ pub fn run(
     // are complete while no title thread runs yet. Load deferred native mods
     // and plugin hosts now so they see the final image without racing hooks.
     deferred_mods.load(&image_file, image.base(), image.info().size_of_image);
+    // After the mods: one may have the title's script update already.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::modules::gameinput::install_impulse_triggers(&hash, image.base()) };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main

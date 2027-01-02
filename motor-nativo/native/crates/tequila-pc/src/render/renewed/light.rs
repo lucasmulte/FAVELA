@@ -241,6 +241,8 @@ impl<'a> Wall<'a> {
         for i in [4, 14, 16] {
             fill(self.gpu, self.size, &self.read[i], false, light);
         }
+        // (The engine counts its frames to 32.)
+        self.gpu.write_buffer(&self.buffers[0], 0x28, &(self.frame % 32).to_le_bytes());
         self.frame += 1;
         self.again(1);
         LIGHTS.map(|i| self.seen(i))
@@ -334,7 +336,7 @@ fn grain_does_not_come_through_at_rest_or_while_the_view_moves() {
 }
 
 #[test]
-fn light_that_goes_on_or_off_is_followed_within_a_few_frames() {
+fn light_that_goes_on_or_off_is_followed_within_a_second() {
     let Some(gpu) = card() else { return };
     // (Large enough to have like pixels further off, as a wall in a room has.)
     let mut wall = Wall::seen_from(&gpu, ours(), 4, CEILING, REACH, [0.0; 2], 0.0);
@@ -348,8 +350,9 @@ fn light_that_goes_on_or_off_is_followed_within_a_few_frames() {
         last
     };
     let calm = run(1.0, 40);
-    let on = run(8.0, 12);
-    let off = run(0.2, 16);
+    // (Eight brighter frames one after the other, and longer dark than the 32 frames after which the rays come round: a small lamp is hit in few of them.)
+    let on = run(8.0, 20);
+    let off = run(0.2, 60);
     println!("{calm:?} {on:?} {off:?}");
     assert!(on.iter().all(|v| (5.6..9.6).contains(v)), "{on:?}");
     assert!(off.iter().all(|v| (0.1..0.4).contains(v)), "{off:?}");
@@ -398,16 +401,48 @@ fn of_cover(gpu: &Gpu, code: &[u8], material: u32) -> (f32, f32, Vec<Vec<f32>>) 
 
 /// (A solid surface whose like pixels share their grain gains next to nothing: there the floor's own guard takes it for a change of light.)
 #[test]
-fn steadier_leaves_calm_what_sways_without_holding_it_and_nothing_else() {
+fn what_sways_is_calm_and_steadier_leaves_change_nothing_else() {
     let Some(gpu) = card() else { return };
-    let (held, ..) = of_cover(&gpu, ours(), 0);
     for material in [SWAYS, LEAF, LEAF | SWAYS] {
-        let (title, ..) = of_cover(&gpu, ours(), material);
         let (steadier, level, _) = of_cover(&gpu, super::LIGHT_LEAVES, material);
-        println!("material {material}: as the title has it {title:.4}, steadier {steadier:.4}, held {held:.4}");
-        assert!(steadier < title * 0.4 && steadier > held * 2.0 && (0.9..1.1).contains(&level), "material {material}: {title} {steadier} {held} {level}");
+        assert!(steadier < 0.04 && (0.9..1.1).contains(&level), "material {material}: {steadier} {level}");
+        // (Without LEAF_FRAMES 0.106.)
+        for code in [ours(), super::LIGHT_SHORT] {
+            let (calm, level, _) = of_cover(&gpu, code, material);
+            println!("material {material}: {calm:.4}, with steadier leaves {steadier:.4}");
+            assert!(calm < 0.012 && (0.9..1.1).contains(&level), "material {material}: {calm} {level}");
+        }
     }
     assert!(of_cover(&gpu, super::LIGHT_LEAVES, 0).2 == of_cover(&gpu, ours(), 0).2, "what does not sway is as before");
+}
+
+#[test]
+fn light_that_goes_on_or_off_is_followed_by_what_sways() {
+    let Some(gpu) = card() else { return };
+    for code in [ours(), super::LIGHT_SHORT] {
+        let mut wall = Wall::new(&gpu, code, 4, 0.0);
+        fill(&gpu, SIZE, &wall.read[5], true, &vec![[0, LEAF | SWAYS, 0, 0]; (SIZE[0] * SIZE[1]) as usize]);
+        let mut n = 0;
+        let mut run = |level: f32, frames: u32| {
+            let mut last = 0.0;
+            for _ in 0..frames {
+                n += 1;
+                last = mean(&wall.draw(&grain(SIZE, n, level))[0]);
+            }
+            last
+        };
+        // (Six tenths of the way in a third of a second, near nine in one and a half; a single frame of other light is a lamp that few rays meet.)
+        let mut last = run(1.0, 90);
+        assert!((0.9..1.1).contains(&last), "{last}");
+        for level in [4.0, 0.25] {
+            let way = [12, 36].map(|frames| (run(level, frames) - last) / (level - last));
+            println!("to {level}: {way:.2?}");
+            assert!(way[0] > 0.6 && way[1] > 0.85, "to {level}: {way:?}");
+            last = run(level, 60);
+        }
+        let hit = run(last * 4.0, 1);
+        assert!(hit < last * 1.4, "one frame of light: {last} {hit}");
+    }
 }
 
 /// The same with the program the pack has.
@@ -769,5 +804,77 @@ fn what_a_vehicle_leaves_beside_the_packs_own() {
         for step in [0.0, 3.0] {
             println!("flash, view {step}, {name}: {:.4?}", unrest(&gpu, code, *group, step));
         }
+    }
+}
+
+/// A small lamp that a patch of the wall sees in one of sixteen frames, the same ones in every round of 32, and a hundred times as bright as the rest. It must
+/// neither come and go nor leave dots, and be as bright as with a memory that nothing cuts.
+#[test]
+fn a_lamp_that_few_rays_hit_neither_flickers_nor_leaves_dots() {
+    let Some(gpu) = card() else { return };
+    let mut wall = Wall::seen_from(&gpu, ours(), 4, CEILING, REACH, [0.0; 2], 0.0);
+    let light = |n: u32, x: u32, y: u32| if grain_at(n % 32, x, y) < 0.65 { 10.0 } else { 0.1 };
+    let all: Vec<_> = (0..256).map(|n| wall.draw(&lit(CEILING, |x, y| light(n, x, y)))[0].clone()).collect();
+    let (mut mean, mut unrest) = (0.0, 0.0);
+    for at in (32..96).flat_map(|y| (32..128).map(move |x| y * CEILING[0] as usize + x)) {
+        let round = all[224..].iter().map(|m| m[at]);
+        let middle = round.clone().sum::<f32>() / 32.0;
+        mean += middle / 6144.0;
+        unrest += (round.map(|v| (v - middle).powi(2)).sum::<f32>() / 32.0).sqrt() / 6144.0;
+    }
+    let dots = spotted(&all[255])[0];
+    println!("unrest {:.3}, dots {dots:.3}, mean {mean:.3}", unrest / mean);
+    assert!(unrest < 0.12 * mean && dots < 0.6 && (0.2..0.45).contains(&mean), "{unrest} {dots} {mean}");
+}
+
+/// Thin bars before a wall, seen as the upscaler wants it: shifted within a pixel in every frame, so a pixel shows now a bar and now the wall. `flags`: the
+/// bars' kind; `step`: how many pixels the view moves on in a frame, `sways`: how many the bars swing to a side. `light` by frame, whether it is a bar, and place. What the last 32 frames show of the wall and of the bars.
+fn bars(gpu: &Gpu, code: &[u8], flags: u32, [step, sways]: [f32; 2], frames: u32, light: impl Fn(u32, bool, u32, u32) -> f32) -> [[f32; 2]; 2] {
+    let mut wall = Wall::seen_from(gpu, code, 4, CEILING, REACH, [2.0 * step / CEILING[0] as f32, 0.0], step);
+    let swung = |n: u32| sways * (n as f32 * 0.13).sin();
+    let halton = |mut i: u32| { let (mut f, mut r) = (1.0f32, 0.0f32); while i > 0 { f /= 2.0; r += f * (i % 2) as f32; i /= 2; } r };
+    let size = (CEILING[0] * CEILING[1]) as usize;
+    let mut sums = vec![[[0.0f64; 3]; 2]; size];
+    for n in 0..frames {
+        let shift = halton(n % 72 + 1);
+        // (A bar of 1.4 pixels in every 9.3, slanted.)
+        let bar = |x: u32, y: u32| (x as f32 + shift + step * n as f32 - swung(n) + 0.23 * y as f32).rem_euclid(9.3) < 1.4;
+        let texels = |at: &dyn Fn(bool) -> Texel| -> Vec<Texel> { (0..CEILING[1]).flat_map(|y| (0..CEILING[0]).map(move |x| (x, y))).map(|(x, y)| at(bar(x, y))).collect() };
+        fill(gpu, CEILING, &wall.read[0], false, &texels(&|b| f([1.0 - FAR / 2.0 / if b { 6.0 } else { FAR }; 4])));
+        fill(gpu, CEILING, &wall.read[3], true, &texels(&|b| [if b { flags } else { 0x0c }, if b { flags } else { 0 }, 0x0c, 0x0c].map(|v| v)));
+        let swing = swung(n.max(1) - 1) - swung(n);
+        fill(gpu, CEILING, &wall.read[6], false, &texels(&|b| f([(step + if b { swing } else { 0.0 }) / CEILING[0] as f32, 0.0, 0.0, 0.0])));
+        let seen = wall.draw(&lit(CEILING, |x, y| light(n % 32, bar(x, y), x, y)))[0].clone();
+        if n + 64 >= frames {
+            for (i, v) in seen.iter().enumerate() {
+                let (x, y) = (i as u32 % CEILING[0], i as u32 / CEILING[0]);
+                if (32..224).contains(&x) && (32..96).contains(&y) {
+                    let s = &mut sums[i][usize::from(bar(x, y))];
+                    s[0] += 1.0; s[1] += f64::from(*v); s[2] += f64::from(*v).powi(2);
+                }
+            }
+        }
+    }
+    [0, 1].map(|kind| {
+        let (mut mean, mut unrest, mut count) = (0.0, 0.0, 0.0);
+        // (Only pixels that show both, for the wall too: the edges.)
+        for s in sums.iter().filter(|s| s[0][0] > 4.0 && s[1][0] > 4.0) {
+            let [n, a, b] = s[kind];
+            mean += a / n; unrest += (b / n - (a / n).powi(2)).max(0.0).sqrt(); count += 1.0;
+        }
+        [(unrest / mean) as f32, (mean / count) as f32]
+    })
+}
+
+/// The upscaler's shift alone must not make an edge forget its light, at rest or while the view moves, and what the bar has must not come onto the wall.
+#[test]
+fn thin_edges_keep_their_light_while_the_picture_shifts() {
+    let Some(gpu) = card() else { return };
+    for moves in [[0.0, 0.0], [0.37, 0.0]] {
+        let same = bars(&gpu, ours(), 0, moves, 130, |n, _, x, y| if grain_at(n, x, y) < 1.0 { 1.0 } else { 0.1 });
+        let apart = bars(&gpu, ours(), 0, moves, 70, |_, bar, _, _| if bar { 4.0 } else { 0.5 });
+        println!("{moves:?}: {same:.3?}, {apart:.3?}");
+        assert!(same.iter().all(|v| v[0] < 0.05), "{moves:?}: {same:?}");
+        assert!((apart[0][1] - 0.5).abs() < 0.03 && (apart[1][1] - 4.0).abs() < 0.2, "{moves:?}: {apart:?}");
     }
 }

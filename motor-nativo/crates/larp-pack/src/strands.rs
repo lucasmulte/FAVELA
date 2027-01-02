@@ -222,7 +222,19 @@ pub(super) const HASHES: [u64; 2] = [STRANDS, BLUR];
 
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_HAIR").as_deref() == Ok("1"))
+    *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_HAIR").is_ok_and(|v| says_off(&v)))
+}
+
+/// On unless it is said to be off, in the words the renderer takes (`dlss_inputs::unless_off`): both have to agree.
+fn says_off(value: &str) -> bool {
+    ["0", "off", "false", "no"].iter().any(|off| value.trim().eq_ignore_ascii_case(off))
+}
+
+#[cfg(test)]
+#[test]
+fn fine_hair_is_on_unless_it_is_said_to_be_off() {
+    assert!(["0", " OFF ", "false", "No"].iter().all(|v| says_off(v)));
+    assert!(!["", "1", "on"].iter().any(|v| says_off(v)));
 }
 
 pub(super) fn variant(

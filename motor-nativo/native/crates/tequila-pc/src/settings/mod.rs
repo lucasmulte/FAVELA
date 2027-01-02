@@ -45,19 +45,19 @@ struct Opt {
     running: Option<usize>,
     /// What an environment variable says.
     env: Option<f64>,
-    /// A texture distance between the menu's steps, until the player picks a step or resets it.
-    texture_scale: Option<f64>,
+    /// A texture distance or an upscaler's render scale between the menu's steps, until the player picks a step or resets it.
+    between: Option<f64>,
     /// The engine's own value, as its first settings have it.
     own: Option<f64>,
 }
 
 impl Opt {
     fn value(&self) -> Option<f64> {
-        self.env.or(self.texture_scale).or_else(|| self.running.map(|i| self.def.choices[i].value))
+        self.env.or(self.between).or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
     fn select(&mut self, pick: Option<usize>) -> bool {
-        self.texture_scale = None;
+        self.between = None;
         self.pick = pick;
         if matches!(when_of(self.def), When::Start(_)) {
             return false;
@@ -153,6 +153,7 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
         return of.choices.iter().enumerate().min_by(|(_, a), (_, b)| (a.value - n).abs().total_cmp(&(b.value - n).abs())).map(|(i, _)| Some(i));
     }
     let text = if of.target == Target::NrStyle && text.trim().eq_ignore_ascii_case("style 3") { "3" } else { text };
+    let text = if of.target == Target::NrPreset { larp_game::settings::nr_preset_number(text) } else { text };
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || {
         let n = match of.target {
@@ -354,7 +355,7 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
 /// `legacy`: other programs' keys may count as ours ([`foreign`]).
 fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
     let mut brought = Vec::new();
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), texture_scale: None, own: None }).collect();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), between: None, own: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
@@ -391,21 +392,21 @@ fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
             continue;
         }
         let pick = choice(o.def, e.value);
-        if pick.is_none() && let Some((min, max)) = texture_distance(e.key)
+        if pick.is_none() && let Some((min, max)) = texture_distance(e.key).or_else(|| render_scale(o.def))
             && let Ok(n) = e.value.parse::<f64>() && (min..=max).contains(&n)
         {
             o.pick = None;
-            o.texture_scale = Some(n);
+            o.between = Some(n);
             continue;
         }
         match pick {
             // An edit in [picture] may precede the generated 'default' in [untested].
-            Some(None) if (o.pick.is_some() || o.texture_scale.is_some()) && texture_distance(e.key).is_some() => {
+            Some(None) if (o.pick.is_some() || o.between.is_some()) && texture_distance(e.key).is_some() => {
                 tracing::info!("settings: {at}: keeping the explicit {} above this duplicate default", e.key);
             }
             Some(pick) => {
                 o.pick = pick;
-                o.texture_scale = None;
+                o.between = None;
             }
             // (`#` begins a comment here, so `adapter = #2` reads as nothing, too: the start reads that key by itself, `start::card_options`.)
             None if e.key == "adapter" && e.value.trim().is_empty() => o.pick = None,
@@ -725,7 +726,9 @@ fn tell(o: &Opt) {
         Target::FirstPersonPrompt => engine::first_person::offer(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::FirstPersonFovOf { vehicle } => engine::view_angle::set_own(vehicle, value.map(|v| v as f32).filter(|&v| v > 0.0)),
-        Target::ThirdPersonFov { vehicle } => crate::funcoes::campo_visao::poe(vehicle, value.map(|v| v as f32)),
+        // (FAVELA's way for the camera behind the player has both rows: `engine::view_angle` is never asked for it, or the view would be widened twice.)
+        Target::ThirdPersonFov => crate::funcoes::campo_visao::poe_os_dois(value.map(|v| v as f32)),
+        Target::ThirdPersonFovOf { vehicle } => crate::funcoes::campo_visao::poe(vehicle, value.map(|v| v as f32)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ColorFilter => engine::color_filter::set(value.map(|v| v as f32)),
@@ -743,6 +746,9 @@ fn tell(o: &Opt) {
                 crate::reno4::master_vignette(value != Some(0.0));
             }
             engine::effects::keep(effect, value != Some(0.0));
+            if effect == ScreenEffect::DepthOfField {
+                engine::effects::focus_in_cutscenes_only(value == Some(2.0));
+            }
         }
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
@@ -851,7 +857,7 @@ pub fn screenshot_folder() -> &'static str {
 }
 
 /// What the player chose for an option, if he did.
-fn value_of(key: &str) -> Option<f64> {
+pub(crate) fn value_of(key: &str) -> Option<f64> {
     state().as_ref()?.opts.iter().find(|o| o.def.key == key)?.value()
 }
 
@@ -954,7 +960,11 @@ pub(crate) fn shown() -> Vec<Shown> {
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: if sound::is(o.def) { sound::shown(o.def) } else { o.def },
-        usual: layer_default(o.def.target).map(str::to_owned).or_else(|| o.texture_scale.or(o.own).map(|v| o.text(v))).unwrap_or_default(),
+        // A render scale between the steps is no choice of the menu's: it stands here as a number, in the place of what is usual.
+        usual: o.between.filter(|_| o.def.target == Target::UpscalerScale).map(|v| o.text(v))
+            .or_else(|| layer_default(o.def.target).map(str::to_owned))
+            .or_else(|| o.between.or(o.own).map(|v| o.text(v)))
+            .unwrap_or_default(),
         // The camera can change just for this session while an F7 save is pending.
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
@@ -1226,7 +1236,7 @@ fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -
         .ok()
 }
 
-/// F3: neural rendering on or off, at once; the file keeps it, as the menu's row does.
+/// Its key: neural rendering on or off, at once; the file keeps it, as the menu's row does.
 fn change_neural_rendering() {
     const KEY: &str = "neural_rendering";
     let on = wanted(Target::NeuralRendering).is_none_or(|v| v == 0.0);
@@ -1256,25 +1266,22 @@ impl Hotkey {
     }
 }
 
-/// Looks at F3, once a frame. The imported menu has that key for its figures; an open menu, Alt and a control the player put on the key have it first.
+/// Looks at the key for neural rendering, once a frame: F3, or what the player made it. The imported menu has F3 for its figures; an open menu, the
+/// overlay, Alt and a control the player put on the key have it first.
 fn look_at_keys() {
+    use tequila_input::mnk::{self, Own};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_MENU};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    static F3: Hotkey = Hotkey::new();
+    static NEURAL: Hotkey = Hotkey::new();
     // SAFETY: plain questions.
     let down = |vk: u16| unsafe { GetAsyncKeyState(vk.into()) } < 0;
     let ours = || {
         // SAFETY: a plain question.
         let front = unsafe { GetForegroundWindow() } as usize;
-        crate::system::window::handle() == Some(front)
-            && !crate::panels::f1::has_f3()
-            && !crate::panels::is_overlay_key(VK_F3.into())
-            && !crate::panels::open()
-            && !tequila_input::mnk::capturing_rebind()
-            && !down(VK_MENU)
-            && !tequila_input::mnk::bound_keys().iter().any(|(_, keys)| keys.contains(&(VK_F3 as u8)))
+        crate::system::window::handle() == Some(front) && !crate::panels::open() && !mnk::capturing_rebind() && !down(VK_MENU)
     };
-    if F3.pressed(down(VK_F3), ours) {
+    let theirs = |vk: u8| crate::panels::is_overlay_key(vk.into()) || (u16::from(vk) == VK_F3 && crate::panels::f1::has_f3());
+    if NEURAL.pressed(mnk::own_key(Own::NeuralRendering, |vk| down(vk.into()) && !theirs(vk)), ours) {
         change_neural_rendering();
     }
 }
@@ -1367,6 +1374,11 @@ fn texture_distance(key: &str) -> Option<(f64, f64)> {
     };
     static ON: OnceLock<bool> = OnceLock::new();
     ON.get_or_init(|| std::env::var_os("LARP_DRAW_TEXTURE_DISTANCE").is_none() || larp_core::switch::on("LARP_DRAW_TEXTURE_DISTANCE")).then_some(bounds)
+}
+
+/// The parts of the output's width that the upscaler's mode takes beside its named steps (as its environment variable does).
+fn render_scale(of: &Setting) -> Option<(f64, f64)> {
+    (of.target == Target::UpscalerScale).then_some((0.33, 1.0))
 }
 
 /// What the option for how far things are drawn makes of the engine's own value of a field; none: it does not concern this one.
@@ -1812,6 +1824,41 @@ mod tests {
     }
 
     #[test]
+    fn depth_of_field_reads_its_three_values() {
+        let read = |text: &str| opt(&mut opts(&format!("[picture]\ndepth_of_field = {text}\n")), "depth_of_field").value();
+        for (text, want) in [("off", Some(0.0)), ("on", Some(1.0)), ("cutscenes", Some(2.0)), ("Cutscenes", Some(2.0)), ("default", None), ("sometimes", None)] {
+            assert_eq!(read(text), want, "{text}");
+        }
+        let def = setting("depth_of_field");
+        assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "cutscenes", "on"]);
+        for (text, want) in [("0", 0.0), ("1", 1.0), ("off", 0.0), ("on", 1.0), ("cutscenes", 2.0)] {
+            assert_eq!(meant(def, text), Some(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_render_scale_between_the_steps_counts_from_the_file() {
+        let read = |text: &str| {
+            let mut all = opts(&format!("[picture]\nupscaler_mode = {text}\n"));
+            let o = opt(&mut all, "upscaler_mode");
+            (o.pick.map(|i| o.def.choices[i].text), o.value())
+        };
+        assert_eq!(read("0.75"), (None, Some(0.75)));
+        assert_eq!(read("0.33"), (None, Some(0.33)));
+        assert_eq!(read("0.99"), (None, Some(0.99)));
+        assert_eq!(read("0.5"), (Some("performance"), Some(0.5)));
+        assert_eq!(read("1.0"), (Some("native"), Some(1.0)));
+        for bad in ["0.32", "1.01", "75", "75%", "NaN"] {
+            assert_eq!(read(bad), (None, None), "{bad}");
+        }
+        // A step picked in the menu takes its place.
+        let mut all = opts("[picture]\nupscaler_mode = 0.75\n");
+        let o = opt(&mut all, "upscaler_mode");
+        assert!(o.select(choice(o.def, "balanced").unwrap()));
+        assert_eq!(o.value(), Some(0.58));
+    }
+
+    #[test]
     fn every_upscaler_mode_is_kept_for_the_next_start() {
         let _alone = alone();
         let folder = std::env::temp_dir().join(format!("tequila-modes-{}", std::process::id()));
@@ -2064,7 +2111,17 @@ mod tests {
         let def = setting("pad_first_person");
         assert_eq!(def.env, Some("LARP_PAD_FIRST_PERSON"));
         assert_eq!(when_of(def), When::Now);
-        for (text, index) in [("off", 0), ("x_dpad_down", 1), ("3", 1), ("1", 2), ("2", 3), ("steam_grip", 3)] {
+        for (text, index) in [
+            ("off", 0),
+            ("x_dpad_down", 1),
+            ("3", 1),
+            ("1", 2),
+            ("2", 3),
+            ("steam_grip", 3),
+            ("triangle_dpad_down", 4),
+            ("y_dpad_down", 4),
+            ("4", 4),
+        ] {
             assert_eq!(choice(def, text), Some(Some(index)));
             assert_eq!(meant(def, text), Some(index as f64));
         }
@@ -2716,6 +2773,10 @@ mod tests {
         let mut nr = opts("nr_style = Style 3\nnr_preset = 3");
         assert_eq!(opt(&mut nr, "nr_style").value(), Some(3.0));
         assert_eq!(opt(&mut nr, "nr_preset").value(), Some(3.0));
+        // (The presets by the names the menus show.)
+        for (word, number) in [("auto", 0.0), ("A", 1.0), ("b", 2.0)] {
+            assert_eq!(opt(&mut opts(&format!("nr_preset = {word}")), "nr_preset").value(), Some(number), "{word}");
+        }
     }
 
     #[test]

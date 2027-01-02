@@ -1,0 +1,28 @@
+# Holdout gate route (3 held-out VIrage zones, 0% PGO train overlap: dusk/water, rain/foliage, night storm)
+# zones: 3; angles are radians; positions in metres; times in seconds
+route holdout-gate
+start 8
+settle 8
+fov 50
+zone atlantic-coast 40
+clock 0 12
+clock 20 18
+clock 30 22
+weather 0 1632247697
+weather 20 1420204096
+p 0 2183.743 1087.094 14.360 0.000000 2.888520
+p 40 2108.629 796.650 14.360 0.000000 2.888520
+zone emerald-spring 40
+clock 0 14
+clock 20 22
+weather 0 2419326855
+weather 20 3061285535
+p 0 -3886.399 2448.029 31.180 -0.029625 2.553417
+p 40 -4052.852 2198.443 22.290 -0.029625 2.553417
+zone port-gellhorn-road 40
+clock 0 10
+clock 20 22
+weather 0 1420204096
+weather 20 1632247697
+p 0 -6638.154 4243.032 35.350 -0.051175 -2.858850
+p 40 -6567.779 4000.799 22.430 -0.051175 -2.858850

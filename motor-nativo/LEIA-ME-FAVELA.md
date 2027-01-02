@@ -1,8 +1,8 @@
 # Código-fonte do motor nativo do FAVELA / FAVELA native engine source
 
-Código-fonte correspondente ao `emulador/nativo/favela-nativo.exe` do instalador **0.7.0**, commit `2362a1ccb91b620d3ef3e4fdfe11af7488f1a614`, como exige a GPL-3.0. Feito a partir do Tequila-FPS (GPL-3.0-or-later); autores e licenças em `CREDITS.md`, `ATTRIBUTION.md` e `LICENSE`. O que mudou está em `FAVELA-LEIA.md`.
+Código-fonte correspondente ao `emulador/nativo/favela-nativo.exe` do instalador **0.7.1**, commit `32e435d10f6be47ec1f1a27c0becda6fa9567fbf`, como exige a GPL-3.0. Feito a partir do Tequila e do Tequila-FPS (GPL-3.0-or-later); autores e licenças em `CREDITS.md`, `ATTRIBUTION.md` e `LICENSE`. O que mudou está em `FAVELA-LEIA.md`.
 
-Corresponding source of `emulador/nativo/favela-nativo.exe` in the **0.7.0** installer, commit `2362a1ccb91b620d3ef3e4fdfe11af7488f1a614`, as the GPL-3.0 requires. Based on Tequila-FPS (GPL-3.0-or-later); authors and licences in `CREDITS.md`, `ATTRIBUTION.md` and `LICENSE`.
+Corresponding source of `emulador/nativo/favela-nativo.exe` in the **0.7.1** installer, commit `32e435d10f6be47ec1f1a27c0becda6fa9567fbf`, as the GPL-3.0 requires. Based on Tequila and Tequila-FPS (GPL-3.0-or-later); authors and licences in `CREDITS.md`, `ATTRIBUTION.md` and `LICENSE`.
 
 ## Compilar / Build
 

@@ -191,6 +191,12 @@ pub(super) fn gpu_opt_enabled() -> bool {
     *ON.get_or_init(|| gpu_opt_asked(std::env::var("LARP_PC_PT_GPU_OPT").ok().as_deref()))
 }
 
+/// Goes through the title's slots once a frame instead of for each pass, and leaves out those it never wrote when it tells the card of them. The picture is the same. `LARP_PC_PT_CPU_OPT=0`: as before.
+pub(crate) fn cpu_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gpu_opt_asked(std::env::var("LARP_PC_PT_CPU_OPT").ok().as_deref()))
+}
+
 pub(super) fn gpu_opt_asked(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
 }

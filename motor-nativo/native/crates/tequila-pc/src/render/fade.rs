@@ -17,6 +17,17 @@ const HOLDS: [u64; 2] = [256 << 20, 32 << 20];
 const NAMED: u32 = 120;
 
 static ENABLED: LazyLock<bool> = LazyLock::new(|| dlss_inputs::says("LARP_PC_TEXTURE_FADE"));
+static ON_WINE: LazyLock<bool> = LazyLock::new(crate::panels::f1::base::rig::on_wine);
+
+fn quantize(level: f32, wine: bool) -> f32 {
+    let steps = if wine { 4.0 } else { 8.0 };
+    (level * steps).floor() / steps
+}
+
+#[cfg(test)]
+pub(super) fn quantize_level(level: f32) -> f32 {
+    quantize(level, *ON_WINE)
+}
 
 // Whole ranges change handles, in-place ranges keep theirs. Remember the same
 // file identity the texture cache uses, including the generation in the handle.
@@ -145,6 +156,17 @@ impl Way {
         (elapsed < TIME).then(|| self.from + (self.to as f32 - self.from) * (elapsed.as_secs_f32() / TIME.as_secs_f32()))
     }
 
+    /// Returns `None` once the fade finishes, `Some(None)` if the quantized mip level
+    /// has not changed since `last_level`, or `Some(Some(level))` after updating `last_level`.
+    fn next_level(self, last_level: &mut f32, now: Instant, wine: bool) -> Option<Option<f32>> {
+        let level = quantize(self.at(now)?, wine);
+        if level == *last_level {
+            return Some(None);
+        }
+        *last_level = level;
+        Some(Some(level))
+    }
+
     fn begin(first: u32, previous: Option<Self>, to: u32, now: Instant) -> Option<Self> {
         let from = previous.map_or(first as f32, |w| w.at(now).unwrap_or(w.to as f32));
         // A relocation with the same destination must not restart the timer.
@@ -158,13 +180,10 @@ struct Fade {
     levels: Levels,
     // Zero for an upgrade. The slot already owns the new, finer allocation.
     held: u64,
+    last_level: f32,
 }
 
 impl Fade {
-    fn words(&self, now: Instant) -> Option<[u32; 10]> {
-        self.way.at(now).map(|at| self.levels.words(self.shows.words, at))
-    }
-
     fn retire(self, v: &Views) {
         if self.held != 0 {
             v.past(Keep::File(self.shows, None));
@@ -255,17 +274,18 @@ impl Fades {
         }
         let way = Way::begin(of.first, was.map(|f| f.way), levels.first, now)?;
         if (way.to as f32) < way.from {
-            return Some(Fade { way, shows: new.clone(), levels, held: 0 });
+            return Some(Fade { way, shows: new.clone(), levels, held: 0, last_level: f32::NAN });
         }
         let held = was.map(|f| f.held).filter(|&n| n != 0).unwrap_or_else(|| {
             // SAFETY: query the actual placed texture, including its alignment.
             unsafe { v.device.GetResourceAllocationInfo(0, &[old.resource().GetDesc()]).SizeInBytes }
         });
-        (held != 0).then_some(Fade { way, shows: old, levels: of, held })
+        (held != 0).then_some(Fade { way, shows: old, levels: of, held, last_level: f32::NAN })
     }
 
-    fn install(&self, v: &Views, slot: u32, last: u32, t: &FileTexture, fade: Fade, now: Instant) -> bool {
-        let Some(words) = fade.words(now) else { return false };
+    fn install(&self, v: &Views, slot: u32, last: u32, t: &FileTexture, mut fade: Fade, now: Instant) -> bool {
+        let Some(level) = fade.way.at(now).map(|at| quantize(at, *ON_WINE)) else { return false };
+        let words = fade.levels.words(fade.shows.words, level);
         let mut active = self.active();
         if !active.admits(fade.held, card::short()) {
             return false;
@@ -276,6 +296,7 @@ impl Fades {
             return false;
         }
         let shows = fade.shows.clone();
+        fade.last_level = level;
         active.bytes += fade.held;
         active.slots.insert(slot, fade);
         self.any.store(true, Release);
@@ -332,11 +353,13 @@ impl Fades {
         let now = self.now();
         for &slot in &slots[..n] {
             let _making = v.places.making(slot);
-            let active = self.active();
-            let Some(fade) = active.slots.get(&slot) else { continue };
-            if let Some(words) = fade.words(now)
-                && (fade.held == 0 || !card::short() || active.bytes <= HOLDS[1])
-            {
+            let mut active = self.active();
+            let under_limit = active.bytes <= HOLDS[1];
+            let Some(fade) = active.slots.get_mut(&slot) else { continue };
+            let can_hold = fade.held == 0 || !card::short() || under_limit;
+            if can_hold && let Some(step) = fade.way.next_level(&mut fade.last_level, now, *ON_WINE) {
+                let Some(level) = step else { continue };
+                let words = fade.levels.words(fade.shows.words, level);
                 let shows = fade.shows.clone();
                 drop(active);
                 v.write_pair(slot, |seen| v.read_in(seen, slot, &shows, &words));
@@ -428,6 +451,38 @@ mod tests {
         assert_eq!(reverse.at(at(250)), Some(1.75));
         assert_eq!(reverse.at(at(375)), None);
         assert_eq!(Way::begin(0, up, 0, at(250)), None);
+    }
+
+    #[test]
+    fn quantized_fade_levels_skip_unchanged_descriptor_writes() {
+        assert_eq!(quantize(2.99, false), 2.875);
+        assert_eq!(quantize(2.99, true), 2.75);
+        assert_eq!(quantize(1.25, false), 1.25);
+        assert_eq!(quantize(1.25, true), 1.25);
+
+        let start = Instant::now();
+        let way = Way::begin(2, None, 0, start).unwrap();
+        let mut last = quantize(2.0, false);
+        // 2 -> 0 over 250 ms = 0.008 mip/ms. Stepping by 5 ms crosses a 1/8 mip boundary roughly every 16 ms.
+        let mut writes = 0;
+        for ms in (5..250).step_by(5) {
+            if let Some(Some(level)) = way.next_level(&mut last, start + Duration::from_millis(ms), false) {
+                assert_eq!(level, last);
+                writes += 1;
+            }
+        }
+        assert!(writes <= 16 && writes >= 14, "native 1/8 mip writes={writes}");
+        assert_eq!(way.next_level(&mut last, start + Duration::from_millis(250), false), None);
+
+        // Under Wine (1/4 mip), writes drop by half again.
+        let mut last_wine = quantize(2.0, true);
+        let mut wine_writes = 0;
+        for ms in (5..250).step_by(5) {
+            if matches!(way.next_level(&mut last_wine, start + Duration::from_millis(ms), true), Some(Some(_))) {
+                wine_writes += 1;
+            }
+        }
+        assert!(wine_writes <= 8 && wine_writes >= 7, "wine 1/4 mip writes={wine_writes}");
     }
 
     #[test]

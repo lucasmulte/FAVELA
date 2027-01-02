@@ -240,26 +240,14 @@ static TURNS: LazyLock<Turns> = LazyLock::new(|| {
     Turns { cos, sin }
 });
 
-fn is_fps_off(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-fn fps_all_disabled() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| is_fps_off(std::env::var("TEQUILA_FPS_ALL").ok().as_deref()))
-}
-
-fn simd_env_enabled(value: Option<&str>) -> bool {
-    !is_fps_off(value)
-}
-
 /// Whether the AVX2+FMA reverb path is active: enabled by default when the CPU supports AVX2 and
 /// FMA, and disabled when `LARP_REVERB_SIMD=0` or `TEQUILA_FPS_ALL=0`.
 fn reverb_simd_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let env_on = !fps_all_disabled() && simd_env_enabled(std::env::var("LARP_REVERB_SIMD").ok().as_deref());
-        env_on && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+        larp_formats::fps_toggle_enabled("LARP_REVERB_SIMD")
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
     })
 }
 
@@ -703,16 +691,13 @@ mod tests {
 
     #[test]
     fn simd_env_opt_out_flag() {
-        assert!(simd_env_enabled(None));
-        assert!(simd_env_enabled(Some("")));
-        assert!(simd_env_enabled(Some("1")));
-        assert!(simd_env_enabled(Some("true")));
+        assert!(!larp_formats::is_fps_off(None));
+        assert!(!larp_formats::is_fps_off(Some("")));
+        assert!(!larp_formats::is_fps_off(Some("1")));
+        assert!(!larp_formats::is_fps_off(Some("true")));
         for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
-            assert!(!simd_env_enabled(Some(off)), "{off:?}");
-            assert!(is_fps_off(Some(off)), "{off:?}");
+            assert!(larp_formats::is_fps_off(Some(off)), "{off:?}");
         }
-        assert!(!is_fps_off(None));
-        assert!(!is_fps_off(Some("1")));
     }
 
     #[test]

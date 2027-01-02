@@ -455,9 +455,18 @@ impl Recorder {
                 }
             }
             if pipe == Pipe::Graphics {
-                for (i, b) in self.bound.iter().enumerate() {
-                    let t = textures.entry(b.tex.id).or_insert_with(|| (String::new(), b.tex.clone(), b.tex.format, false));
-                    (t.0, t.3) = (format!("{}{}o{i}", t.0, if t.0.is_empty() { "" } else { "+" }), true);
+                if self.target_cache.enabled && !self.target_cache.bound_populated {
+                    for (i, k) in self.target_cache.bound_keys.iter().enumerate() {
+                        let Some(tex) = self.tracker.state_tex(k.id) else { continue };
+                        let format = tex.format;
+                        let t = textures.entry(k.id).or_insert_with(|| (String::new(), tex, format, false));
+                        (t.0, t.3) = (format!("{}{}o{i}", t.0, if t.0.is_empty() { "" } else { "+" }), true);
+                    }
+                } else {
+                    for (i, b) in self.bound.iter().enumerate() {
+                        let t = textures.entry(b.tex.id).or_insert_with(|| (String::new(), b.tex.clone(), b.tex.format, false));
+                        (t.0, t.3) = (format!("{}{}o{i}", t.0, if t.0.is_empty() { "" } else { "+" }), true);
+                    }
                 }
             }
             if let Some((.., t, _, _)) = textures.values().find(|(_, t, _, written)| *written && t.title.samples > 1) {
@@ -494,6 +503,13 @@ impl Recorder {
             }
             Ok(items)
         }
+    }
+
+    /// Test helper returning `(Item::says(), written)` for every item discovered by [`Self::written_and_read`].
+    #[cfg(test)]
+    pub(super) unsafe fn written_and_read_says(&mut self, pipe: Pipe, plans: [&Plan; 2], whole: bool) -> Result<Vec<(String, bool)>, String> {
+        // SAFETY: forwarded to `written_and_read`.
+        Ok(unsafe { self.written_and_read(pipe, plans, whole) }?.into_iter().map(|i| (i.says(), i.written)).collect())
     }
 
     /// Everything at home, and all that was written there to be seen.

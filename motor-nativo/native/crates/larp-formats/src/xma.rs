@@ -22,31 +22,11 @@ use std::sync::OnceLock;
 use kernels::Kernels;
 use tables::*;
 
-fn is_fps_off(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-fn fps_all_disabled() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| is_fps_off(std::env::var("TEQUILA_FPS_ALL").ok().as_deref()))
-}
-
-fn fast_loop_env_enabled(value: Option<&str>) -> bool {
-    !is_fps_off(value)
-}
-
 /// Whether the pointer-loop `imdct_avx2` and spare-capacity PCM append fast paths are active
 /// (`TEQUILA_XMA_FAST_LOOP=0` or `TEQUILA_FPS_ALL=0` disables both; default ON).
 fn xma_fast_loop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !fps_all_disabled()
-            && fast_loop_env_enabled(std::env::var("TEQUILA_XMA_FAST_LOOP").ok().as_deref())
-    })
-}
-
-fn pool_env_enabled(value: Option<&str>) -> bool {
-    !is_fps_off(value)
+    *ENABLED.get_or_init(|| crate::fps_toggle_enabled("TEQUILA_XMA_FAST_LOOP"))
 }
 
 /// Whether static `BandLayout` sharing and thread-local pooled `ImdctScratch`
@@ -54,9 +34,7 @@ fn pool_env_enabled(value: Option<&str>) -> bool {
 /// layout computation and scratch storage; default ON).
 fn xma_pool_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !fps_all_disabled() && pool_env_enabled(std::env::var("TEQUILA_XMA_POOL").ok().as_deref())
-    })
+    *ENABLED.get_or_init(|| crate::fps_toggle_enabled("TEQUILA_XMA_POOL"))
 }
 
 pub const PACKET_BYTES: usize = 2048;
@@ -475,10 +453,12 @@ impl<'a> Bits<'a> {
         v
     }
 
+    #[inline(always)]
     fn bit(&mut self) -> bool {
         self.read(1) != 0
     }
 
+    #[inline(always)]
     fn signed(&mut self, n: u32) -> i32 {
         ((self.read(n) << (32 - n)) as i32) >> (32 - n)
     }
@@ -3347,16 +3327,13 @@ mod tests {
 
     #[test]
     fn fast_loop_env_opt_out_flag() {
-        assert!(fast_loop_env_enabled(None));
-        assert!(fast_loop_env_enabled(Some("")));
-        assert!(fast_loop_env_enabled(Some("1")));
-        assert!(fast_loop_env_enabled(Some("true")));
+        assert!(!crate::is_fps_off(None));
+        assert!(!crate::is_fps_off(Some("")));
+        assert!(!crate::is_fps_off(Some("1")));
+        assert!(!crate::is_fps_off(Some("true")));
         for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
-            assert!(!fast_loop_env_enabled(Some(off)), "{off:?}");
-            assert!(is_fps_off(Some(off)), "{off:?}");
+            assert!(crate::is_fps_off(Some(off)), "{off:?}");
         }
-        assert!(!is_fps_off(None));
-        assert!(!is_fps_off(Some("1")));
     }
 
     #[test]
@@ -3534,12 +3511,12 @@ mod tests {
 
     #[test]
     fn xma_pool_env_opt_out_flag() {
-        assert!(pool_env_enabled(None));
-        assert!(pool_env_enabled(Some("")));
-        assert!(pool_env_enabled(Some("1")));
-        assert!(pool_env_enabled(Some("true")));
+        assert!(!crate::is_fps_off(None));
+        assert!(!crate::is_fps_off(Some("")));
+        assert!(!crate::is_fps_off(Some("1")));
+        assert!(!crate::is_fps_off(Some("true")));
         for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
-            assert!(!pool_env_enabled(Some(off)), "{off:?}");
+            assert!(crate::is_fps_off(Some(off)), "{off:?}");
         }
     }
 
@@ -3728,5 +3705,88 @@ mod tests {
 
         let addrs: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_ne!(addrs[0], addrs[1], "two threads must own distinct TLS scratch buffers");
+    }
+
+    #[test]
+    fn xma_bits_inline_and_decode_regression() {
+        // Verify `Bits::bit` and `Bits::signed` across widths 1..=31 and multiple 32-bit
+        // refill boundaries against a simple MSB-first reference bit reader.
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let bytes: Vec<u8> = (0..256).map(|_| (rng.next() >> 24) as u8).collect();
+        let total_bits = bytes.len() * 8;
+        let mut bits = Bits::new(&bytes, total_bits);
+        let mut ref_pos = 0usize;
+        let read_ref = |pos: &mut usize, width: u32| -> u32 {
+            let mut v = 0u32;
+            for _ in 0..width {
+                let b = if *pos < total_bits {
+                    u32::from((bytes[*pos / 8] >> (7 - (*pos % 8))) & 1)
+                } else {
+                    0
+                };
+                v = (v << 1) | b;
+                *pos += 1;
+            }
+            v
+        };
+
+        for width in 1..=31u32 {
+            let expected_bit = read_ref(&mut ref_pos, 1) != 0;
+            assert_eq!(bits.bit(), expected_bit, "bit mismatch before width={width}");
+            let raw = read_ref(&mut ref_pos, width);
+            let expected_signed = ((raw << (32 - width)) as i32) >> (32 - width);
+            assert_eq!(
+                bits.signed(width),
+                expected_signed,
+                "signed mismatch at width={width}"
+            );
+            assert_eq!(bits.consumed(), ref_pos);
+        }
+        assert!(!bits.overread());
+
+        // Regression check: mono & stereo decode + flush + reset + re-decode match golden digests.
+        let mono: &[u8] = &[
+            0x10, 0x00, 0x01, 0x00, 0x00, 0xad, 0x00, 0x0c, 0x00, 0x03, 0xff, 0xff, 0xf8, 0x62,
+            0xb4, 0x03, 0xa6, 0x80, 0x06, 0x00, 0x03, 0xff, 0xff, 0x0c, 0x56, 0x60, 0x02, 0x0e,
+            0x2b, 0x40, 0x58, 0x7f, 0x00, 0x18, 0x00, 0x1f, 0xff, 0x86, 0x2b, 0x30, 0x02, 0x0e,
+            0x2b, 0x30, 0x04, 0x06, 0x2b, 0x30, 0x06, 0x0e, 0x2b, 0x40, 0x2b, 0x40, 0x03, 0x00,
+            0x00, 0xff, 0xff, 0xfe, 0x18, 0xac,
+        ];
+        let stereo: &[u8] = &[
+            0x10, 0x00, 0x01, 0x00, 0x01, 0x23, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x00, 0xff, 0xff,
+            0xfe, 0x7f, 0xff, 0xff, 0x0c, 0x56, 0x7d, 0x56, 0x80, 0xca, 0xd0, 0x00, 0x1e, 0x00,
+            0x00, 0x00, 0x3f, 0xff, 0xf3, 0xff, 0xff, 0x0c, 0x56, 0x7d, 0x56, 0x1e, 0x00, 0x00,
+            0x40, 0x07, 0x15, 0x9b, 0x55, 0xa0, 0x50, 0x3f, 0x80, 0x01, 0xe0, 0x00, 0x00, 0x0f,
+            0xff, 0xcf, 0xff, 0xc3, 0x15, 0x9f, 0x55, 0x87, 0x80, 0x00, 0x40, 0x07, 0x15, 0x9b,
+            0x55, 0x87, 0x80, 0x00, 0x80, 0x03, 0x15, 0x9f, 0x55, 0x87, 0x80, 0x00, 0xc0, 0x07,
+            0x15, 0x9b, 0x55, 0xa0, 0x24, 0x60, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x1f, 0xff, 0xff,
+            0xcf, 0xff, 0xff, 0xe1, 0x8a, 0xcf, 0xaa, 0xc0,
+        ];
+        for (channels, payload, expected_digest) in [
+            (1, mono, 0x5ce8a6a69eb88af7u64),
+            (2, stereo, 0x1ecd511abd2ac042u64),
+        ] {
+            let mut packet = [0u8; PACKET_BYTES];
+            packet[..payload.len()].copy_from_slice(payload);
+            let mut dec = Decoder::new(channels, 48_000);
+            for _ in 0..2 {
+                let mut pcm = Vec::new();
+                let mut next = Some(HEADER_BITS);
+                while let Some(pos) = next {
+                    let frame = read_frame(&packet, pos).unwrap();
+                    dec.decode(&frame.data, frame.bits, &mut pcm).unwrap();
+                    next = frame.next;
+                }
+                dec.flush(&mut pcm);
+                let digest = pcm
+                    .iter()
+                    .flat_map(|s| s.to_le_bytes())
+                    .fold(0xcbf29ce484222325u64, |h, b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                    });
+                assert_eq!(digest, expected_digest, "channels={channels}");
+                dec.reset();
+            }
+        }
     }
 }

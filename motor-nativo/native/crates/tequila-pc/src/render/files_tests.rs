@@ -422,6 +422,229 @@ fn reads_that_fail_leave_what_was_there() {
     b.quiet();
 }
 
+/// Slices of the textures below: so many reads each, of so many pieces.
+const SLICES: u32 = 6;
+const PIECES: usize = 3;
+
+/// The title's ring of batches, as its program has it: a read there is no room for ends the open batch and lies in the next one (`+0x19_41B0`,
+/// `+0x19_4110`), whatever else belongs to it, and batches count as over in their order (`+0x65C0`). Where a piece lands is asked when it is queued.
+struct Ring<'a> {
+    taken: usize,
+    batches: Vec<(Vec<(Arc<Buffer>, usize, &'a [u8])>, bool)>,
+}
+
+impl<'a> Ring<'a> {
+    const ROOM: usize = SLICES as usize * PIECES + 1;
+
+    /// With an open batch that has room for so many reads more.
+    fn for_reads(n: u32) -> Ring<'a> {
+        Ring { taken: (SLICES - n) as usize * PIECES, batches: vec![Default::default()] }
+    }
+
+    /// The levels from `first` up to `end` of these slices.
+    fn read(&mut self, b: &Bench, handle: u64, file: &'a File, (first, end): (u32, u32), slices: std::ops::Range<u32>) {
+        for slice in slices {
+            let (from, to) = file.levels(first, end, slice);
+            let bytes = &file.tiled[from as usize..to as usize];
+            let at = b.port.read_into(handle, from, to - from) as usize;
+            if self.taken + PIECES >= Self::ROOM {
+                self.taken = 0;
+                self.batches.push(Default::default());
+            }
+            self.taken += PIECES;
+            let step = bytes.len().div_ceil(PIECES);
+            for (n, part) in bytes.chunks(step).enumerate() {
+                let Landing::Texture(memory, begins) = b.port.landing(at + n * step, part.len()) else { panic!("piece {n} of slice {slice} has no place") };
+                assert_eq!(begins, n * step);
+                self.batches.last_mut().expect("the open one").0.push((memory, begins, part));
+            }
+        }
+    }
+
+    /// The storage threads are through with a batch. `ok`: with every piece of it, else with the first ones.
+    fn land(&mut self, b: &Bench, batch: usize, ok: bool) {
+        let (pieces, over) = &mut self.batches[batch];
+        for (n, (memory, begins, bytes)) in std::mem::take(pieces).into_iter().enumerate() {
+            Self::one(b, &memory, begins, bytes, ok || n == 0);
+        }
+        *over = true;
+    }
+
+    /// Two batches, each by a thread of its own.
+    fn land_both(&mut self, b: &Bench) {
+        std::thread::scope(|s| {
+            for (pieces, over) in &mut self.batches {
+                *over = true;
+                let pieces = std::mem::take(pieces);
+                s.spawn(move || pieces.iter().for_each(|&(ref memory, begins, bytes)| Self::one(b, memory, begins, bytes, true)));
+            }
+        });
+    }
+
+    fn one(b: &Bench, memory: &Arc<Buffer>, begins: usize, bytes: &[u8], ok: bool) {
+        if ok {
+            // SAFETY: memory of the read, whose piece this is.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (memory.block.at + begins) as *mut u8, bytes.len()) };
+        }
+        b.port.bytes_landed(memory, begins, bytes.len(), ok);
+    }
+
+    /// The title goes on with what was stamped with the last batch.
+    fn is_through(&self) -> bool {
+        self.batches.iter().all(|(_, over)| *over)
+    }
+}
+
+impl Bench {
+    /// No read is left on its way.
+    fn nothing_underway(&self) {
+        assert!(self.port.buffers.read().unwrap().is_empty());
+        assert_eq!(self.port.reading.load(Relaxed), 0);
+    }
+}
+
+/// The reads for one texture lie in two of the title's batches if the open one has no room for all of them. EngineHook, which waits for a texture by its
+/// batch, had to learn that (`dfd0ad8`, `dstorage/textures/capture.rs`). Here each read counts for its texture, wherever it lies: nothing is shown before
+/// both batches are over, in whichever order and from whichever thread, and once they are the title waits for nothing.
+#[test]
+fn a_texture_whose_reads_lie_in_two_batches_is_shown_when_both_are_over() {
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let file = File::new(described(3, 512, 512, SLICES, 10, 98), 70);
+    let mut slot = 50;
+    for cut in 1..SLICES {
+        // The first batch is over before the rest is even asked for, before the second, after it, and at the same time.
+        for order in 0..4 {
+            let mut ring = Ring::for_reads(cut);
+            let handle = p.hand_out(&file.range(Kind::InPlace, 3, None));
+            slot += 1;
+            assert!(matches!(p.view(handle, slot, 1, Some(&view_from(3))), Seen::Nothing));
+            let nothing_yet = || {
+                p.settle();
+                assert!(b.texture(handle).is_none() && b.said().is_empty(), "shown after one batch of two ({cut}, {order})");
+            };
+            ring.read(&b, handle, &file, (3, 10), 0..cut);
+            if order == 0 {
+                ring.land(&b, 0, true);
+                nothing_yet();
+                assert!(p.wants_reads(handle));
+            }
+            ring.read(&b, handle, &file, (3, 10), cut..SLICES);
+            assert_eq!(ring.batches.len(), 2);
+            p.issued(handle);
+            match order {
+                0 => {}
+                1 => ring.land(&b, 0, true),
+                2 => ring.land(&b, 1, true),
+                _ => ring.land_both(&b),
+            }
+            if order < 3 {
+                assert!(p.reads_pending(handle) && !ring.is_through());
+                nothing_yet();
+                ring.land(&b, if order == 2 { 0 } else { 1 }, true);
+            }
+            assert!(ring.is_through() && !p.reads_pending(handle), "the title goes on, and its old memory is still waited for ({cut}, {order})");
+            p.settle();
+            assert_eq!(b.said(), [(slot, 1, Some((0, u32::MAX)), false)]);
+            b.holds(handle, &file, 3);
+            p.release(handle);
+            b.nothing_underway();
+        }
+    }
+    assert_eq!([&p.counts.refused, &p.counts.patched, &p.counts.failed, &p.counts.stale].map(|n| n.load(Relaxed)), [0; 4]);
+    b.quiet();
+}
+
+/// And whatever becomes of the second batch, nobody stands still for it for good: it fails, it is late, or its texture is given up before it comes.
+#[test]
+fn a_second_batch_that_fails_is_late_or_comes_for_nobody_stops_nothing() {
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let (file, other) = (File::new(described(3, 512, 512, SLICES, 10, 98), 71), File::new(described(3, 512, 512, SLICES, 10, 98), 72));
+    let whole = |handle, file, levels| {
+        let mut ring = Ring::for_reads(3);
+        ring.read(&b, handle, file, levels, 0..SLICES);
+        p.issued(handle);
+        ring.land_both(&b);
+        p.settle();
+        b.holds(handle, file, levels.0);
+    };
+
+    // It fails: what was shown stays, the title waits for nothing, and the levels are there the next time they are asked for.
+    let handle = p.hand_out(&file.range(Kind::InPlace, 3, Some(1)));
+    whole(handle, &file, (3, 10));
+    for broken in [1, 0] {
+        p.set_levels(handle, 1);
+        let mut ring = Ring::for_reads(3);
+        ring.read(&b, handle, &file, (1, 3), 0..SLICES);
+        p.issued(handle);
+        ring.land(&b, 0, broken != 0);
+        assert!(p.reads_pending(handle));
+        ring.land(&b, 1, broken != 1);
+        assert!(ring.is_through() && !p.reads_pending(handle));
+        p.settle();
+        b.holds(handle, &file, 3);
+        p.set_levels(handle, 3);
+        p.issued(handle);
+    }
+    p.set_levels(handle, 1);
+    assert!(p.wants_reads(handle), "half a texture is kept as if it were whole");
+    whole(handle, &file, (1, 3));
+    b.holds(handle, &file, 1);
+    assert_eq!(p.counts.refused.load(Relaxed), 2);
+
+    // It is late: other textures come all the same, whoever needs this one waits no longer than he would, and finer levels that overtake it wait their turn.
+    let late = p.hand_out(&other.range(Kind::InPlace, 3, Some(2)));
+    let mut ring = Ring::for_reads(4);
+    ring.read(&b, late, &other, (3, 10), 0..SLICES);
+    p.issued(late);
+    ring.land(&b, 0, true);
+    let next = p.hand_out(&file.range(Kind::Whole, 3, None));
+    whole(next, &file, (3, 10));
+    let began = Instant::now();
+    assert!(p.now(late, None, Duration::from_millis(20)).is_none());
+    assert!(began.elapsed() < Duration::from_secs(2));
+    p.set_levels(late, 1);
+    let mut finer = Ring::for_reads(2);
+    finer.read(&b, late, &other, (1, 3), 0..SLICES);
+    p.issued(late);
+    finer.land_both(&b);
+    p.settle();
+    assert!(p.reads_pending(late) && b.texture(late).is_none());
+    ring.land(&b, 1, true);
+    assert!(!p.reads_pending(late));
+    p.settle();
+    b.holds(late, &other, 1);
+
+    // It comes for nobody: another texture has the handle's place by then, and gets none of it; and the name is not taken for one that is there.
+    let gone = p.hand_out(&other.range(Kind::InPlace, 4, Some(3)));
+    let mut ring = Ring::for_reads(2);
+    ring.read(&b, gone, &other, (4, 10), 0..SLICES);
+    p.issued(gone);
+    ring.land(&b, 0, true);
+    p.release(gone);
+    let heir = p.hand_out(&file.range(Kind::InPlace, 4, Some(4)));
+    assert_eq!(handles::parts(heir).map(|h| h.0), handles::parts(gone).map(|h| h.0));
+    assert_ne!(heir, gone);
+    let mut theirs = Ring::for_reads(5);
+    theirs.read(&b, heir, &file, (4, 10), 0..SLICES);
+    p.issued(heir);
+    theirs.land(&b, 0, true);
+    ring.land(&b, 1, true);
+    assert!(p.reads_pending(heir));
+    theirs.land(&b, 1, true);
+    p.settle();
+    b.holds(heir, &file, 4);
+    let again = p.hand_out(&other.range(Kind::InPlace, 4, Some(3)));
+    assert!(p.wants_reads(again));
+    whole(again, &other, (4, 10));
+
+    b.nothing_underway();
+    assert_eq!(p.counts.stale.load(Relaxed), 0);
+    println!("{}", p.line());
+    b.quiet();
+}
+
 /// Slices are read one by one; some cubes are described as smaller ones when they have fewer levels; a volume's slices share their tiles.
 #[test]
 fn arrays_cubes_and_volumes_come_as_the_engine_reads_them() {

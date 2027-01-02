@@ -303,6 +303,45 @@ fn a_window_with_its_own_queue_shows_the_same() {
     shown_by(|| true);
 }
 
+/// Every second frame is for a photo: that one is shown and kept without the panels, and the others have them.
+#[test]
+fn a_photo_is_without_the_panels_and_the_next_frame_has_them_again() {
+    #[derive(Clone, Default)]
+    struct Photos(Arc<Mutex<Vec<(u64, Shot)>>>);
+    impl Shots for Photos {
+        fn wants(&self, _: u64) -> bool {
+            true
+        }
+        fn take(&self, frame: u64, shot: Shot) {
+            lock(&self.0).push((frame, shot));
+        }
+        fn bare(&self, frame: u64) -> bool {
+            frame.is_multiple_of(2)
+        }
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let photos = Photos::default();
+    let panel = |_| vec![Arc::new(Pane { at: [36, 16], size: [8, 8], texels: vec![0xff00_ff00; 64] })];
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(photos.clone()), hidden, panel).unwrap();
+    let scene = 0x100usize;
+    let _held = texture(&gpu, &textures, scene, [64, 32], 28, |x, y| 0xff00_0000 | x << 8 | y);
+    for _ in 0..8 {
+        // SAFETY: a picture of the test's, there for the call.
+        unsafe { screen.show(1, &plane(&scene, 0)) };
+    }
+    drop(screen);
+    let photos = lock(&photos.0);
+    let (bare, with): (Vec<_>, Vec<_>) = photos.iter().partition(|(frame, _)| frame.is_multiple_of(2));
+    assert!(!bare.is_empty() && !with.is_empty(), "{} and {}", bare.len(), with.len());
+    assert!(bare.iter().all(|(_, shot)| at(shot, 40, 20) == 0xff00_2814), "a panel is in the photo");
+    assert!(with.iter().all(|(_, shot)| at(shot, 40, 20) == 0xff00_ff00), "the panel is gone from other frames");
+    // Beside the panel both are the picture.
+    assert!(photos.iter().all(|(_, shot)| at(shot, 10, 5) == 0xff00_0a05));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// The window changes over from one queue to the other and back, and nothing is lost.
 #[test]
 fn a_window_gets_its_own_queue_and_loses_it() {
@@ -1603,6 +1642,47 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     assert!(!streamline::has_window());
     complaints.extend(gpu.complaints());
     assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
+
+#[test]
+fn a_photo_capture_excludes_overlay_panes() {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    #[derive(Clone, Default)]
+    struct PhotoShots(Arc<Mutex<Vec<Shot>>>);
+    impl Shots for PhotoShots {
+        fn wants(&self, _: u64) -> bool {
+            true
+        }
+        fn photo(&self, _: u64) -> bool {
+            true
+        }
+        fn take(&self, _: u64, shot: Shot) {
+            lock(&self.0).push(shot);
+        }
+    }
+
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let photos = PhotoShots::default();
+    let green_pane = |_| vec![Arc::new(Pane { at: [0, 0], size: [4, 4], texels: vec![0xff00_ff00; 16] })];
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(photos.clone()), hidden, green_pane).unwrap();
+    let mut s = lock(&screen.0);
+    s.apart = || false;
+    let object = 0x555usize;
+    let _held = texture(&gpu, &textures, object, [16, 8], 28, |_, _| 0xff00_0000);
+    let planes = [plane(&object, 0)];
+    assert!(s.show(&planes, None).unwrap());
+    let shots = lock(&photos.0);
+    assert_eq!(shots.len(), 1);
+    assert_eq!(at(&shots[0], 0, 0), 0xff00_0000, "overlay pane must not be baked into Photo Mode PNG");
+    assert_eq!(at(&shots[0], 3, 3), 0xff00_0000);
+    let window = s.chain.as_ref().unwrap().window;
+    drop(s);
+    drop(screen);
+    // SAFETY: this thread created the window and the chain has retired.
+    unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
 }
 
 #[test]

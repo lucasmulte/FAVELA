@@ -35,7 +35,9 @@ use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentThread, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
 
-use super::ahead::{OFTEN, Wanted, in_order, often};
+use super::ahead::{OFTEN, Wanted, often};
+#[cfg(test)]
+use super::ahead::in_order;
 use super::broken::{self, InHand};
 use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
@@ -130,6 +132,12 @@ const STOOD_STILL: u32 = 0xc000_00b5;
 const CARD_LOST: u32 = 0x887a_0005;
 /// How long the driver has to come back before another process goes on ([`rests`]).
 const COMES_BACK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// When the driver has refused so many for want of memory, and made none, it makes none of the others either. (Where all is well it refuses ten at the
+/// most, for whatever reason.)
+const REFUSED: u32 = 128;
+/// With this the process that compiles ends itself then: the driver's own answer (`E_OUTOFMEMORY`). It is not taken for a crash, for the next process
+/// would hear the same.
+const REFUSES: u32 = 0x8007_000e;
 /// How long the driver's own threads are waited for at the end.
 const BETTERED: Duration = Duration::from_secs(30);
 /// The same behind a pipeline that is made alone because it may be the one the driver crashes on.
@@ -513,7 +521,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let seconds = seconds();
     // (Before what it goes by is put together: programs that crashed in an earlier run have others in their place, which may not be compiled yet.)
     theirs::crashed_on(&broken::Broken::open(&folder, &head));
-    let mut ready = Ready::new(&folder, &program, &goes_by(&head, &seconds), &depends(places));
+    let mut ready = Ready::new(&folder, &program, &goes_by(&head, &seconds, super::list_bias::on(device)), &depends(places));
     if super::dlss_inputs::says(WARM) {
         ready = ready.choices(&seconds, head);
     }
@@ -672,7 +680,7 @@ pub(super) fn has_rest(came: Came) -> bool {
 }
 
 /// Goes on with what the step before play left, until nothing is missing or the game ends: behind the game's own threads, and only while nobody wants a
-/// pipeline of the renderer's. `drawn`: what goes first ([`in_order`]). Nothing of it stays in memory: a draw has it from disk in no time.
+/// pipeline of the renderer's. `drawn`: what goes first ([`super::ahead::in_order`]). Nothing of it stays in memory: a draw has it from disk in no time.
 pub(super) fn beside_play(device: &ID3D12Device, places: &Places, pack: &Pack, pipelines: &Pipelines, mut drawn: Vec<Wanted>) {
     let (Some(threads), Some(folder)) = (rest_threads(), folder(places)) else { return };
     // (What this start still compiles is what it needs first.)
@@ -752,11 +760,13 @@ fn named_in(seconds: &str) -> impl Iterator<Item = Wanted> {
 
 /// What of this program and the player's choices a preparation goes by, besides the files ([`depends`]). A new version of Tequila has other programs of
 /// its own and other lists: without those here it would take the last one's preparation for whole, and compile them in the middle of play.
-fn goes_by(head: &[u8], seconds: &str) -> Vec<u8> {
+/// `list_bias`: shadows are kept without their depth bias, under other names ([`super::list_bias`]).
+fn goes_by(head: &[u8], seconds: &str, list_bias: bool) -> Vec<u8> {
     let (ours, renewed) = (super::pack::ours().to_le_bytes(), super::renewed::named().to_le_bytes());
     // (Pipelines with other samplers have other names. Without the choice nothing is added: that preparation is whole already.)
     let aniso: &[u8] = if super::samplers::programs_finer() { b"static aniso 16" } else { b"" };
-    [head, OFTEN, created::MET, &ours, &renewed, seconds.as_bytes(), theirs::named().as_bytes(), aniso].concat()
+    let bias: &[u8] = if list_bias { b"list bias 1" } else { b"" };
+    [head, OFTEN, created::MET, &ours, &renewed, seconds.as_bytes(), theirs::named().as_bytes(), aniso, bias].concat()
 }
 
 /// What was met on other drives ([`created::met`]) and this pack has the programs of.
@@ -973,6 +983,9 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         (true, _) => Ok((true, place)),
         (false, _) if stopped.is_some() => Ok((false, place)),
         (false, Some(ended)) if ended.success() => Ok((false, place)),
+        (false, Some(ended)) if ended.code() == Some(REFUSES as i32) => {
+            Err("the driver refuses every new pipeline for want of memory, and Windows has enough of it: a clean installation of the driver and an empty shader cache have helped".into())
+        }
         (false, Some(ended)) => Err(format!("the process that compiles ended with {ended}")),
         (false, None) => Err("the process that compiles hangs in the driver".into()),
     }
@@ -1159,6 +1172,18 @@ fn gives_up() -> Option<Duration> {
     stands().map(|most| most + 2 * PATIENCE)
 }
 
+/// Whether the driver found no memory for this one.
+fn for_memory(why: &str) -> bool {
+    why.contains("(0x8007000E)")
+}
+
+/// Whether the driver refuses whatever it is given: `refused` for want of memory, not one made anew (`new`), and `there` is memory. Seen with NVIDIA's
+/// 621.47 on two PCs; on one a clean installation of the driver and an empty shader cache ended it. Each that is refused leaves some 10 MiB behind for
+/// good, so the process would fill the PC and end for that ([`filling`]), and one more after it, thirty times.
+fn refuses(refused: u32, new: bool, there: impl FnOnce() -> bool) -> bool {
+    refused >= REFUSED && !new && there()
+}
+
 /// Windows accounts driver allocations to the process. Shared driver workers
 /// make a per-thread peak unreliable, so log the process high-water marks.
 fn report_peak() {
@@ -1229,18 +1254,20 @@ fn all(
     // (Behind this PC's own. What fades elsewhere has its form for that compiled here, too.)
     let others = often(OFTEN, &listed, &drawn);
     let fast = when == When::Before && fast();
+    let scan = super::ahead::StateScan::for_device(pipelines);
     let wanted = if fast {
         let mut drawn = drawn;
         drawn.extend(others);
-        super::ahead::in_order_fast(listed, drawn)
+        super::ahead::in_order_fast(listed, drawn, scan)
     } else {
-        in_order(listed, [drawn, others].concat())
+        super::ahead::in_order_for(listed, [drawn, others].concat(), scan)
     };
     let many = wanted.len();
     let failed = Mutex::new(Vec::<String>::new());
     let (suspected, never) = (Mutex::new(HashMap::<usize, usize>::new()), AtomicUsize::new(0));
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
     let mut checked = Vec::new();
+    let alike = AtomicUsize::new(0);
     let (looked, missing) = if fast && pack.stable() {
         // One slot per description. No global push lock or sort, and no second
         // lookup of the name, driver cache, bindings or selected shader pair.
@@ -1252,18 +1279,20 @@ fn all(
         })?;
         drop(scan);
         let mut missing = Vec::new();
-        let mut drawn_names = HashSet::new();
+        let (mut drawn_names, mut listed_names) = (HashSet::new(), HashSet::new());
         for (i, slot) in slots.into_iter().enumerate() {
             match slot.into_inner() {
                 Some(Ok(Some(job))) if job.missing == Missing::Never => {
                     never.fetch_add(1, Relaxed);
                 }
+                // (Of those that differ in their depth bias alone one is enough.)
+                Some(Ok(Some(job))) if pipelines.listed(&wanted[i].1.0) && !listed_names.insert(job.name) => drop(alike.fetch_add(1, Relaxed)),
                 Some(Ok(Some(job))) => {
                     missing.push((i, job.missing));
                     if let Some(&at) = suspects.get(&job.name) {
                         lock(&suspected).insert(i, at);
                     }
-                    // in_order deduplicates all but the explicit drawn list.
+                    // The description scan keeps duplicates in the explicit drawn list.
                     // If an extra compute form was already drawn, retain the
                     // ordinary late check for that second request only.
                     let unique = wanted[i].0 != 0 || drawn_names.insert(job.name);
@@ -1278,11 +1307,13 @@ fn all(
         (looked, missing)
     } else {
         let missing = Mutex::new(Vec::<(usize, Missing)>::new());
+        let listed = Mutex::new(HashSet::<Name>::new());
         let looked = batch(many, threads, when, None, &mut looks, &|i| {
             when.begins(pipelines);
             match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
                 Ok((Missing::Nothing, _)) => {}
                 Ok((Missing::Never, _)) => drop(never.fetch_add(1, Relaxed)),
+                Ok((_, name)) if pipelines.listed(&wanted[i].1.0) && !lock(&listed).insert(name) => drop(alike.fetch_add(1, Relaxed)),
                 Ok((what, name)) => {
                     lock(&missing).push((i, what));
                     if let Some(&at) = suspects.get(&name) {
@@ -1298,7 +1329,7 @@ fn all(
     };
     // (Without the card no root signature is made either: what was looked at since would count as what cannot be made, and nothing would be missing.)
     ends_without_a_card(pipelines, when, None);
-    let never = never.into_inner();
+    let (never, many) = (never.into_inner(), many - alike.into_inner());
     let there = many - missing.len() - lock(&failed).len() - never;
     let suspected = suspected.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some(hand) = hand.filter(|_| looked) {
@@ -1360,9 +1391,20 @@ fn all(
         tracing::info!("PC renderer: {} pipelines are left, {:.0} s of a thread: they are compiled beside the game on {threads} threads, behind all else", turn.len(), f64::from(work) / 1000.0);
     }
     let (mut last, mut at) = (Instant::now(), 0);
-    let (mut still, gives_up) = (Still::new(last), gives_up().filter(|_| when == When::Before && only_compiles().is_some()));
+    let own = when == When::Before && only_compiles().is_some();
+    let (mut still, gives_up) = (Still::new(last), gives_up().filter(|_| own));
+    let refused = AtomicU32::new(0);
     let mut looks = |made: usize| {
         at = made;
+        if own && refuses(refused.load(Relaxed), pipelines.has_new(), || Memory::now().is_some_and(|now| now.is_there())) {
+            tracing::warn!(
+                "PC renderer: {called}: the driver has refused {} pipelines for want of memory and made none, and Windows has enough of it: this process ends. \
+                 A clean installation of the driver and an empty shader cache have helped: {}",
+                refused.load(Relaxed),
+                said(made)
+            );
+            gone(REFUSES);
+        }
         let stood = still.look(made, Instant::now());
         if made < turn.len() && gives_up.is_some_and(|most| stood > most) {
             tracing::warn!("PC renderer: {called}: the driver has not finished a pipeline for {} s, and this process ends: {}", stood.as_secs(), said(made));
@@ -1408,6 +1450,7 @@ fn all(
         };
         any.fetch_or(result.is_ok(), Relaxed);
         if let Err(why) = result {
+            refused.fetch_add(for_memory(&why).into(), Relaxed);
             ends_without_a_card(pipelines, when, innocent());
             lock(&failed).push(why);
         }
@@ -1467,7 +1510,7 @@ pub(super) fn alone(pack: &Pack) -> Vec<Pipeline> {
     pack.programs().filter(|(_, stage)| *stage == Stage::Compute).map(|(hash, _)| Pipeline::compute(hash, 0)).collect()
 }
 
-/// The order to compile `missing` in (places in `wanted`: [`in_order`]), each with what it costs.
+/// The order to compile `missing` in (places in `wanted`: [`super::ahead::in_order`]), each with what it costs.
 ///
 /// When the driver has just had the programs of a pipeline it is through with it in no time; but two threads with the same programs at the same time do
 /// all of it twice. So of what is wanted alike, one with each pair of programs goes first, and of these the largest: the game would stand still for

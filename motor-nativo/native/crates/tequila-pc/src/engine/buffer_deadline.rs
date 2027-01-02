@@ -2,7 +2,9 @@
 //! allowance in unpaused title milliseconds using a 20 FPS floor (5.0 s for 100 frames)
 //! so both high-FPS rigs and systems dipping below 30 FPS avoid false save timeouts.
 //! No changes to disk I/O or save data.
-//! Ported from LMB v0.9.0 buffer_deadline.rs and Beer v0.15.4 / Champagne `e0c7e40` (GPL-3.0-or-later).
+//! Ported from LMB v0.9.0 buffer_deadline.rs and larp-game/hooks.rs (GPL-3.0-or-later),
+//! extended with a configurable 20 FPS minimum floor (`TEQUILA_BUFFER_DEADLINE_20FPS`).
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 use super::{image, patch_pair};
@@ -13,18 +15,29 @@ const EXPIRED: (usize, &[u8]) = (0x259_67D0, &[0x56, 0x48, 0x83, 0xEC, 0x20]);
 const UNPAUSED_CLOCK_MS: u32 = 0xA94_3768;
 const BUFFER_MODULE: u32 = 0x764_A92C;
 const DEADLINE: usize = 4;
-/// Stock console timeout rate (restored when `TEQUILA_FPS_ALL=0`).
+/// Stock console timeout rate (restored when `TEQUILA_BUFFER_DEADLINE_20FPS=0` or `TEQUILA_FPS_ALL=0`).
 const CONSOLE_FRAMES_PER_SECOND: u32 = 30;
-/// A wait of so many frames lasts as long as it would at this rate. Below the console's 30, so that
-/// a PC that does not reach 30 gets no less time than the title gave it (Beer v0.15.4 / Champagne `e0c7e40`).
+/// Minimum frame-rate floor used when converting frame timeouts to milliseconds. Below the
+/// console's 30 Hz rate so a PC dipping below 30 FPS gets at least the full wait window.
 const SLOWEST_FRAMES_PER_SECOND: u32 = 20;
 
-fn floor_frames_per_second() -> u32 {
-    if larp_core::fps::all_disabled() {
-        CONSOLE_FRAMES_PER_SECOND
-    } else {
+/// Whether save-buffer deadlines use the 20 FPS floor instead of the 30 FPS console rate
+/// (`TEQUILA_BUFFER_DEADLINE_20FPS`, Tier 0, default on; `0` or `TEQUILA_FPS_ALL=0` restores 30 FPS).
+fn floor_20fps_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_BUFFER_DEADLINE_20FPS", larp_core::fps::Tier::Tier0, true))
+}
+
+const fn floor_frames_per_second_for(use_20fps: bool) -> u32 {
+    if use_20fps {
         SLOWEST_FRAMES_PER_SECOND
+    } else {
+        CONSOLE_FRAMES_PER_SECOND
     }
+}
+
+fn floor_frames_per_second() -> u32 {
+    floor_frames_per_second_for(floor_20fps_enabled())
 }
 
 static TITLE: AtomicUsize = AtomicUsize::new(0);
@@ -355,5 +368,39 @@ mod tests {
             assert_eq!(handle, held);
         }
         RESIDENT.store(0, Relaxed);
+    }
+
+    #[test]
+    fn buffer_deadline_20fps_toggle_differential_on_vs_off() {
+        use larp_core::fps::{Tier, eval};
+
+        // Toggle precedence: Tier 0 default ON, off-words disable, TEQUILA_FPS_ALL=0 overrides =1.
+        assert!(eval(None, None, None, Tier::Tier0, true));
+        assert!(eval(None, None, Some("1"), Tier::Tier0, true));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!eval(None, None, Some(off), Tier::Tier0, true), "{off}");
+        }
+        assert!(!eval(Some("0"), None, Some("1"), Tier::Tier0, true));
+        assert_eq!(
+            floor_20fps_enabled(),
+            larp_core::fps::enabled("TEQUILA_BUFFER_DEADLINE_20FPS", Tier::Tier0, true)
+        );
+
+        let on_fps = floor_frames_per_second_for(true);
+        let off_fps = floor_frames_per_second_for(false);
+        assert_eq!(on_fps, SLOWEST_FRAMES_PER_SECOND);
+        assert_eq!(off_fps, CONSOLE_FRAMES_PER_SECOND);
+
+        // Differential deadline calculation across zero frames, standard waits, wraparound, and saturation.
+        assert_eq!(deadline_after_with_floor(1000, 0, on_fps), 0);
+        assert_eq!(deadline_after_with_floor(1000, 0, off_fps), 0);
+        assert_eq!(deadline_after_with_floor(0, SAVE_BUFFER_FRAMES, on_fps), SLOWEST_WAIT_MS);
+        assert_eq!(deadline_after_with_floor(0, SAVE_BUFFER_FRAMES, off_fps), 3333);
+        assert_eq!(deadline_after_with_floor(1000, 30, on_fps), 2500);
+        assert_eq!(deadline_after_with_floor(1000, 30, off_fps), 2000);
+        assert_eq!(deadline_after_with_floor(0u32.wrapping_sub(SLOWEST_WAIT_MS), SAVE_BUFFER_FRAMES, on_fps), 1);
+        assert_eq!(deadline_after_with_floor(0u32.wrapping_sub(3333), SAVE_BUFFER_FRAMES, off_fps), 1);
+        assert_eq!(deadline_after_with_floor(0, u32::MAX, on_fps), 0x7FFF_FFFF);
+        assert_eq!(deadline_after_with_floor(0, u32::MAX, off_fps), 0x7FFF_FFFF);
     }
 }

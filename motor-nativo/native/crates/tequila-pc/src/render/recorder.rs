@@ -4,6 +4,7 @@
 //! context ([`super::engine`]), compares it with what its list has, and sets what differs. The engine's bits say only which of its tables
 //! changed; everything else is read again each time, so nothing can be forgotten because a bit was missed.
 //! `LARP_PC_RECORDER_STATE_DEDUP=0` replays the list's setters for every draw and dispatch, including root arguments.
+//! `LARP_PC_GBUFFER_FAST=0` puts a draw's own table together without asking memory for what it names first ([`super::gbuffer_fast`]).
 //! `LARP_PC_RECORD_OPT=0` uses the general descriptor walk for transient tables and searches each entry's overlap copies separately.
 //! `LARP_PC_RECORDER_OPT=0` restores the general transient word walk, indirect address queries and locked padding diagnostics.
 //! `LARP_PC_RECORDER_V2=0` restores the original flag, target, table and root argument walks.
@@ -39,7 +40,8 @@ use super::fast::Map;
 use super::kept::Kept;
 use super::clock;
 use super::crash;
-use super::layouts::{self, Bound, Range, Tracker, Writes};
+use super::layouts::{self, Bound, BoundKey, Range, Tracker, Writes};
+use super::list_bias;
 use super::listing;
 use super::overlap::{self, By, Touch};
 use super::pipelines::{Made, Rectangles};
@@ -75,6 +77,24 @@ const EXAMPLES: u64 = 6;
 const WRITTEN: u32 = 3;
 /// The pixel program of the distant windows' lights (`PS_DistantWindowEmissivesDeferred`), whose draws the card counts.
 const WINDOWS: u64 = 0xa09d_cf11_2c93_45a7;
+
+/// Programs that paint ground tiles / composite skins and pack them into block-compressed textures, plus the two cloth-on-skin passes.
+const PAINTS_A_TILE: u64 = 0x7684_dd77_8f02_c82f;
+const MAKES_BLOCKS: [u64; 8] = [
+    0x829c_b781_768e_05c0,
+    0x542c_f11d_9113_c8ad,
+    0x4e29_6b18_85c3_7b29,
+    0x9598_8cc1_e16f_1d89,
+    0xa2fb_d6dd_5d79_1513,
+    0xba2e_a928_faff_d2b0,
+    0x6c41_60ea_b4a5_73bb,
+    0xdc33_a831_d92a_ddd1,
+];
+
+/// Tile/skin creation steps reuse the same scratch textures without explicit engine barriers between paint, pack, and copy.
+fn waits_for_blocks([compute, _, pixel]: [Option<u64>; 3], dispatch: bool) -> bool {
+    if dispatch { compute.is_some_and(|hash| MAKES_BLOCKS.contains(&hash)) } else { pixel == Some(PAINTS_A_TILE) }
+}
 
 // VK #4360. Only the indirect window mask reads both the culler's arguments and its visible windows.
 fn window_fence(pixel: Option<u64>, enabled: impl FnOnce() -> bool) -> bool {
@@ -173,6 +193,13 @@ pub(super) fn opt2() -> bool {
 fn run_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_RUN_CACHE", larp_core::fps::Tier::Tier0, true))
+}
+
+/// `TEQUILA_RECORDER_FAST_CELL=0`: restore legacy `bind_targets` drop array, full `t.cells` clear,
+/// and unconditional `halves.binary_search` in `Recorder::stage`.
+pub(crate) fn recorder_fast_cell_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_RECORDER_FAST_CELL", larp_core::fps::Tier::Tier0, true))
 }
 
 #[inline]
@@ -783,11 +810,112 @@ struct Cell {
     size: u32,
     /// How many there are, if they are no constants and there is no slot.
     len: u32,
+    /// Generation tag matching `Table::table_gen` (`0`: empty/sentinel; fits in existing tail padding).
+    cell_gen: u32,
     /// Whether `slot`, `short`, `va` and `size` are found out.
     known: bool,
 }
 
-const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, cbv_va: 0, size: 0, len: 0, known: true };
+const _: () = assert!(std::mem::size_of::<Cell>() == 48);
+
+const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, cbv_va: 0, size: 0, len: 0, cell_gen: 0, known: true };
+
+impl Cell {
+    /// The cell stands for this record now, which is looked at when somebody asks for it. `cell_gen`: the table's generation, where it has them
+    /// (`TEQUILA_RECORDER_FAST_CELL`): a cell of another one is empty, whatever is in it.
+    #[inline(always)]
+    fn names(&mut self, record: u64, cell_gen: Option<u32>) {
+        if cell_gen.is_some() && record == 0 {
+            self.cell_gen = 0;
+            return;
+        }
+        self.record = record;
+        self.known = false;
+        if let Some(cell_gen) = cell_gen {
+            self.cell_gen = cell_gen;
+        }
+    }
+}
+
+/// Fixed-capacity uninitialized stack buffer that drops only the `0..len` initialized slots.
+/// Avoids zero-initializing and running `drop_glue` over empty slots in `Recorder::bind_targets`.
+struct ResolvedSlots<T, const N: usize> {
+    slots: [std::mem::MaybeUninit<T>; N],
+    len: usize,
+}
+
+impl<T, const N: usize> ResolvedSlots<T, N> {
+    #[inline]
+    fn new() -> Self {
+        Self { slots: [const { std::mem::MaybeUninit::uninit() }; N], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        debug_assert!(self.len < N);
+        if self.len < N {
+            self.slots[self.len].write(value);
+            self.len += 1;
+        }
+    }
+
+    /// Moves initialized slots out in FIFO order and leaves `len == 0`.
+    /// Panic-safe: if `f` panics mid-drain, remaining unconsumed slots are still dropped.
+    #[inline]
+    fn drain_into(&mut self, mut f: impl FnMut(T)) {
+        struct DrainGuard<'a, T, const N: usize> {
+            buf: &'a mut ResolvedSlots<T, N>,
+            next: usize,
+            end: usize,
+        }
+        impl<T, const N: usize> Drop for DrainGuard<'_, T, N> {
+            fn drop(&mut self) {
+                for i in self.next..self.end {
+                    // SAFETY: indices in `next..end` were initialized by `push` and have not been moved out.
+                    unsafe { self.buf.slots[i].assume_init_drop() };
+                }
+            }
+        }
+        let end = self.len;
+        if end == 0 {
+            return;
+        }
+        // Clear `self.len` before reading so `ResolvedSlots::drop` cannot double-drop elements owned by `DrainGuard`.
+        self.len = 0;
+        let mut guard = DrainGuard { buf: self, next: 0, end };
+        while guard.next < guard.end {
+            let idx = guard.next;
+            guard.next += 1;
+            // SAFETY: `idx < end` was initialized by `push` and is read exactly once after advancing `guard.next`.
+            let val = unsafe { guard.buf.slots[idx].assume_init_read() };
+            f(val);
+        }
+    }
+
+    #[cold]
+    fn drop_cold(&mut self) {
+        for i in 0..self.len {
+            // SAFETY: indices `0..self.len` were initialized by `push` and have not been moved out.
+            unsafe { self.slots[i].assume_init_drop() };
+        }
+    }
+}
+
+impl<T, const N: usize> Drop for ResolvedSlots<T, N> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.len != 0 {
+            self.drop_cold();
+        }
+    }
+}
+
+/// Checks whether `(slot, entry)` requires a half-format twin view, skipping `binary_search`
+/// when `skip_empty` is set for an empty `halves` slice.
+#[inline(always)]
+fn is_half_entry(halves: &[(u8, u32)], key: (u8, u32), skip_empty: bool) -> bool {
+    !skip_empty && halves.binary_search(&key).is_ok()
+}
 
 /// The longest view of bytes that a dispatch reads through a view of its own: one row of what the engine keeps for its instances.
 const ONE_ROW: u32 = 64;
@@ -820,6 +948,8 @@ struct Table {
     dirty: bool,
     /// The slot of the first record of a ready table; [`NONE`]: the cells say what is in it.
     run: u32,
+    /// Active generation for `cells` when `TEQUILA_RECORDER_FAST_CELL` is enabled (`0` = sentinel/empty).
+    table_gen: u32,
     cells: Vec<Cell>,
     /// A number no other content has (0: there is no table).
     stamp: u64,
@@ -876,6 +1006,27 @@ impl Table {
     #[inline]
     fn place(&self, entry: u32) -> Option<u32> {
         self.run.checked_add(entry).filter(|&place| place < TITLE)
+    }
+
+    /// Advances `table_gen`, wrapping past sentinel `0` after clearing all `cell_gen` tags.
+    #[inline]
+    fn next_gen(&mut self) -> u32 {
+        let next = self.table_gen.wrapping_add(1);
+        if next == 0 {
+            self.reset_cell_gens();
+            self.table_gen = 1;
+            1
+        } else {
+            self.table_gen = next;
+            next
+        }
+    }
+
+    #[cold]
+    fn reset_cell_gens(&mut self) {
+        for c in &mut self.cells {
+            c.cell_gen = 0;
+        }
     }
 }
 
@@ -1031,15 +1182,15 @@ impl RunCache {
     }
 }
 
-/// Per-list descriptor run cache backed by either [`RunCache`] (`TEQUILA_RUN_CACHE=1`) or `Map` (`=0`).
+/// Per-list descriptor run cache backed by either [`RunCache`] (`TEQUILA_RUN_CACHE=1`) or `Box<Map>` (`=0`).
 enum Runs {
     Cache(RunCache),
-    Map(Map<RunKey, (u32, u32)>),
+    Map(Box<Map<RunKey, (u32, u32)>>),
 }
 
 impl Runs {
     fn new(use_cache: bool) -> Self {
-        if use_cache { Self::Cache(RunCache::default()) } else { Self::Map(Map::default()) }
+        if use_cache { Self::Cache(RunCache::default()) } else { Self::Map(Box::default()) }
     }
 
     #[inline]
@@ -1268,6 +1419,38 @@ struct Fixed {
     index: Option<(u64, u32, bool)>,
 }
 
+/// Minimal cold-placed per-list target resolution cache (`TEQUILA_TARGETS_LIST_CACHE`).
+/// Invalidated on `Textures::released_gen()` mismatch or list/segment reset.
+struct TargetListCache {
+    released_gen: u64,
+    epoch: u64,
+    bound_keys: Vec<BoundKey>,
+    enabled: bool,
+    bound_populated: bool,
+}
+
+impl TargetListCache {
+    fn new(enabled: bool) -> Self {
+        Self { released_gen: 0, epoch: 1, bound_keys: Vec::new(), enabled, bound_populated: false }
+    }
+
+    #[inline]
+    fn invalidate(&mut self, targets: &mut Targets) {
+        self.released_gen = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            targets.clear_list_epochs();
+        }
+    }
+
+    fn reset(&mut self, targets: &mut Targets) {
+        self.invalidate(targets);
+        self.bound_keys.clear();
+        self.bound_populated = false;
+    }
+}
+
 /// The first cache line holds the context, current list and pipeline keys and
 /// the options checked on both draw and dispatch. See the module.
 #[repr(C, align(64))]
@@ -1301,6 +1484,7 @@ pub(crate) struct Recorder {
     /// Something was recorded that is worth running.
     worked: bool,
     fast_target_bind: bool,
+    fast_cell: bool,
     pub(crate) tracker: Tracker,
     tally: Tally,
     /// Graphics, compute.
@@ -1313,9 +1497,14 @@ pub(crate) struct Recorder {
     word_copies: Vec<(u32, u32)>,
     run_copies: Vec<(u32, overlap::Instead)>,
     stamps: u64,
+    /// What a table names is asked of memory ahead ([`super::gbuffer_fast`]).
+    gbuffer_fast: bool,
     fixed: Fixed,
     vertices: [D3D12_VERTEX_BUFFER_VIEW; 16],
     vertex_count: usize,
+    /// The depth bias of the next draw, where its pipeline leaves that to the list, and what the list was told.
+    bias: Option<list_bias::Bias>,
+    told: list_bias::Told,
     targets: Targets,
     /// The targets bound in the list are the context's (views and depth's sampled byte).
     targets_of: Option<([usize; 9], u32)>,
@@ -1365,6 +1554,8 @@ pub(crate) struct Recorder {
     apart: Vec<Vec<structures::Build>>,
     /// The copies programs read in place of textures, and which state of them this is ([`overlap::known_since`]).
     known: (u64, Arc<overlap::Known>),
+    /// Per-list target resolution cache (`TEQUILA_TARGETS_LIST_CACHE`), cold-placed at the end of `Recorder`.
+    target_cache: TargetListCache,
 }
 
 /// Reads a `T` of the context.
@@ -1508,6 +1699,7 @@ impl Recorder {
             replay: (std::env::var("LARP_PC_TABLE_REPLAY").as_deref() == Ok("1")).then(Box::default),
             recorder_opt: super::dlss_inputs::says("LARP_PC_RECORDER_OPT"),
             v2: super::dlss_inputs::says("LARP_PC_RECORDER_V2"),
+            fast_cell: recorder_fast_cell_enabled(),
             fast_target_bind: super::targets::fast_target_bind(),
             open: None,
             token: 0,
@@ -1525,12 +1717,15 @@ impl Recorder {
             word_copies: Vec::new(),
             run_copies: Vec::new(),
             stamps: 0,
+            gbuffer_fast: super::gbuffer_fast::on(),
             fixed: Fixed::default(),
             transfers: 0,
             vertices: Default::default(),
             vertex_count: 0,
             active: None,
             state: 0,
+            bias: None,
+            told: Default::default(),
             targets_of: None,
             bound: Vec::new(),
             object: 0,
@@ -1560,6 +1755,7 @@ impl Recorder {
             spare: Default::default(),
             apart: Vec::new(),
             known: Default::default(),
+            target_cache: TargetListCache::new(super::targets::targets_list_cache()),
         })
     }
 
@@ -1697,6 +1893,7 @@ impl Recorder {
         self.checked = None;
         self.reset_list_state();
         self.runs.clear();
+        self.target_cache.invalidate(&mut self.targets);
         self.beside.clear();
         self.longer.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -1729,6 +1926,7 @@ impl Recorder {
         self.went = self.r.views.went();
         self.forget_copies();
         self.runs.clear();
+        self.target_cache.invalidate(&mut self.targets);
         self.checked = None;
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         // Forgetting an address does not end a static CBV's execution interval.
@@ -2076,6 +2274,7 @@ impl Recorder {
         self.runs.clear();
         // (Between two segments a recorder keeps no texture alive.)
         self.bound.clear();
+        self.target_cache.reset(&mut self.targets);
         self.program = None;
         self.object = 0;
         self.shadows.anew();
@@ -2345,6 +2544,9 @@ impl Recorder {
             if matches!(work, Work::Indirect { .. }) && window_fence(self.hashes()[2], window_fence_enabled) {
                 self.wait(Wait::WINDOWS);
             }
+            if waits_for_blocks(self.hashes(), false) {
+                self.tracker.memory();
+            }
             let Some(cmd) = commands(&self.open, list) else { return };
             self.tracker.emit_said(cmd);
             let counted = if listing::on() {
@@ -2460,6 +2662,9 @@ impl Recorder {
 
     /// The depth texture that is bound.
     pub(super) fn bound_depth(&self) -> Option<Arc<Tex>> {
+        if self.target_cache.enabled && !self.target_cache.bound_populated {
+            return self.tracker.bound_depth();
+        }
         self.bound.iter().map(|b| &b.tex).find(|t| t.depth()).cloned()
     }
 
@@ -2597,7 +2802,7 @@ impl Recorder {
                 self.wait(Wait::SUMS);
             }
             let [before, behind] = super::vendor::waits(self.hashes()[0]);
-            if before {
+            if before || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
             let Some(cmd) = commands(&self.open, list) else { return };
@@ -2681,7 +2886,7 @@ impl Recorder {
                 // It can decode a buffer record even without creating a UAV view.
                 if role == Role::Measures
                     && let Some(record) = self.record_at(pipe, 1, 3)
-                    && let Some((address, bytes)) = r.views.bytes_shown(record)
+                    && let Some((address, bytes)) = r.views.own_bytes_shown(record)
                 {
                     r.buffers.invalidate(address, bytes);
                 }
@@ -2736,9 +2941,18 @@ impl Recorder {
             let mut kind = DefaultHasher::new();
             let by_program = clock::wanted() > 1;
             (self.targets_of, by_program.then_some(self.object)).hash(&mut kind);
-            let (bound, program) = (&self.bound, &self.program);
+            let (bound, bound_keys, use_keys, program) = (
+                &self.bound,
+                &self.target_cache.bound_keys,
+                self.target_cache.enabled && !self.target_cache.bound_populated,
+                &self.program,
+            );
             clock.mark(open, kind.finish() | 1 << 63, || {
-                let to: Vec<String> = bound.iter().map(|b| b.says()).collect();
+                let to: Vec<String> = if use_keys {
+                    bound_keys.iter().map(BoundKey::says).collect()
+                } else {
+                    bound.iter().map(Bound::says).collect()
+                };
                 let names = program.as_ref().filter(|_| by_program).map(|(_, p)| p.names()).unwrap_or_default();
                 format!("draws {names} to [{}]", to.join(" "))
             });
@@ -2914,7 +3128,11 @@ impl Recorder {
             self.program.as_ref().map_or_else(|| "?".to_owned(), |(_, p)| p.names()),
         );
         if pipe == Pipe::Graphics {
-            let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
+            let to: Vec<String> = if self.target_cache.enabled && !self.target_cache.bound_populated {
+                self.target_cache.bound_keys.iter().map(BoundKey::says).collect()
+            } else {
+                self.bound.iter().map(|b| b.says()).collect()
+            };
             what.push_str(&format!(" TO [{}]", to.join(" ")));
         }
         // SAFETY: the caller's.
@@ -3031,7 +3249,11 @@ impl Recorder {
     unsafe fn tell_of_writes(&mut self, pipe: Pipe, made: &Made, call: &str) {
         let mut all: Vec<(u32, String)> = Vec::new();
         if pipe == Pipe::Graphics {
-            all.extend(self.bound.iter().map(|b| (b.tex.id, "drawn into".to_owned())));
+            if self.target_cache.enabled && !self.target_cache.bound_populated {
+                all.extend(self.target_cache.bound_keys.iter().map(|b| (b.id, "drawn into".to_owned())));
+            } else {
+                all.extend(self.bound.iter().map(|b| (b.tex.id, "drawn into".to_owned())));
+            }
         }
         // SAFETY: the caller's.
         unsafe {
@@ -3135,6 +3357,7 @@ impl Recorder {
                 return None;
             }
             let p = r.programs.for_targets(p, ctx!(self, at::DEPTH, usize) != 0);
+            self.bias = p.bias;
             let made = self.ready_on_list(p, quad.is_some())?;
             Some((made, quad.unwrap_or(0xf)))
         }
@@ -3172,48 +3395,207 @@ impl Recorder {
         } else {
             self.targets_of = None;
             self.targets.room();
-            self.bound.clear();
-            let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
-            let mut formats = [0; 8];
-            for (i, h) in handles.iter_mut().enumerate().take(colours as usize) {
-                // SAFETY: a target view the engine has bound.
-                let (tex, t) = unsafe { self.targets.get(&r.textures, views[i], false) }?;
-                *h = t.at;
-                formats[i] = t.format();
-                if colours == 1 {
-                    super::laid::drawn_into(&tex.title);
+            if self.target_cache.enabled {
+                // Sample `released_gen` (Acquire) BEFORE resolving any target so any concurrent
+                // publish/replace/release forces invalidation on the next bind.
+                let live_gen = r.textures.released_gen();
+                if self.target_cache.released_gen != live_gen {
+                    self.target_cache.invalidate(&mut self.targets);
+                    self.target_cache.released_gen = live_gen;
                 }
-                if self.fast_target_bind {
-                    t.push_bounds(tex, &mut self.bound);
+                let list_epoch = self.target_cache.epoch;
+                self.target_cache.bound_keys.clear();
+                if self.target_cache.bound_populated {
+                    self.bound.clear();
+                    self.target_cache.bound_populated = false;
+                }
+                if self.fast_cell {
+                    let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+                    let mut formats = [0; 8];
+                    let mut resolved = ResolvedSlots::<Arc<Tex>, 9>::new();
+                    for (i, h) in handles.iter_mut().enumerate().take(colours as usize) {
+                        // SAFETY: a target view the engine has bound.
+                        let (tex, t) = match unsafe { self.targets.get_key(&r.textures, views[i], false, list_epoch) } {
+                            Ok(ok) => ok,
+                            Err(why) => {
+                                self.target_cache.invalidate(&mut self.targets);
+                                return Err(why);
+                            }
+                        };
+                        *h = t.at;
+                        formats[i] = t.format();
+                        if colours == 1 {
+                            super::laid::drawn_into(&t.title);
+                        }
+                        t.push_bound_keys(&mut self.target_cache.bound_keys);
+                        if let Some(tex) = tex {
+                            resolved.push(tex);
+                        }
+                    }
+                    let depth = match views[8] {
+                        0 => None,
+                        v => {
+                            // SAFETY: as above.
+                            let (tex, t) = match unsafe { self.targets.get_key(&r.textures, v, true, list_epoch) } {
+                                Ok(ok) => ok,
+                                Err(why) => {
+                                    self.target_cache.invalidate(&mut self.targets);
+                                    return Err(why);
+                                }
+                            };
+                            let at = t.at;
+                            t.push_bound_keys(&mut self.target_cache.bound_keys);
+                            if let Some(tex) = tex {
+                                resolved.push(tex);
+                            }
+                            Some(at)
+                        }
+                    };
+                    let Some(cmd) = commands(&self.open, list) else {
+                        self.target_cache.invalidate(&mut self.targets);
+                        return Err("no list for render targets".to_owned());
+                    };
+                    // SAFETY: descriptors of our own heaps, read during the call.
+                    unsafe {
+                        state_call!(cmd, OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref)));
+                    }
+                    self.targets_of = Some((views, colours));
+                    resolved.drain_into(|tex| self.tracker.ensure_state(tex));
+                    if rr::on() {
+                        for k in &self.target_cache.bound_keys {
+                            if let Some(tex) = self.tracker.state_tex(k.id) {
+                                self.bound.push(Bound { tex, range: k.range, layout: k.layout });
+                            }
+                        }
+                        self.target_cache.bound_populated = true;
+                        rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+                    }
                 } else {
-                    self.bound.extend(t.with(&tex));
+                    // SAFETY: target views the engine has bound; legacy `[Option<Arc<Tex>>; 9]` fallback.
+                    unsafe { self.bind_targets_cached_legacy(list, views, colours, list_epoch)? };
                 }
-            }
-            let depth = match views[8] {
-                0 => None,
-                v => {
-                    // SAFETY: as above.
-                    let (tex, t) = unsafe { self.targets.get(&r.textures, v, true) }?;
-                    let at = t.at;
+            } else {
+                self.bound.clear();
+                let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+                let mut formats = [0; 8];
+                for (i, h) in handles.iter_mut().enumerate().take(colours as usize) {
+                    // SAFETY: a target view the engine has bound.
+                    let (tex, t) = unsafe { self.targets.get(&r.textures, views[i], false) }?;
+                    *h = t.at;
+                    formats[i] = t.format();
+                    if colours == 1 {
+                        super::laid::drawn_into(&tex.title);
+                    }
                     if self.fast_target_bind {
                         t.push_bounds(tex, &mut self.bound);
                     } else {
                         self.bound.extend(t.with(&tex));
                     }
-                    Some(at)
                 }
-            };
-            let cmd = commands(&self.open, list).ok_or("no list for render targets")?;
-            // SAFETY: descriptors of our own heaps, read during the call.
-            unsafe {
-                state_call!(cmd, OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref)));
-            }
-            self.targets_of = Some((views, colours));
-            if rr::on() {
-                rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+                let depth = match views[8] {
+                    0 => None,
+                    v => {
+                        // SAFETY: as above.
+                        let (tex, t) = unsafe { self.targets.get(&r.textures, v, true) }?;
+                        let at = t.at;
+                        if self.fast_target_bind {
+                            t.push_bounds(tex, &mut self.bound);
+                        } else {
+                            self.bound.extend(t.with(&tex));
+                        }
+                        Some(at)
+                    }
+                };
+                let cmd = commands(&self.open, list).ok_or("no list for render targets")?;
+                // SAFETY: descriptors of our own heaps, read during the call.
+                unsafe {
+                    state_call!(cmd, OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref)));
+                }
+                self.targets_of = Some((views, colours));
+                if rr::on() {
+                    rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+                }
             }
         }
-        self.tracker.bind(&self.bound);
+        if self.target_cache.enabled {
+            self.tracker.bind_keys(&self.target_cache.bound_keys);
+        } else {
+            self.tracker.bind(&self.bound);
+        }
+        Ok(())
+    }
+
+    /// Outlined legacy `[Option<Arc<Tex>>; 9]` path for `TEQUILA_RECORDER_FAST_CELL=0` so the
+    /// hot `bind_targets` frame does not reserve or drop-elaborate `[Option<Arc<Tex>>; 9]`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn bind_targets_cached_legacy(&mut self, list: Commands<'_>, views: [usize; 9], colours: u32, list_epoch: u64) -> Result<(), String> {
+        let r = self.shared();
+        let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+        let mut formats = [0; 8];
+        let mut resolved: [Option<Arc<Tex>>; 9] = [const { None }; 9];
+        let mut resolved_len = 0usize;
+        for (i, h) in handles.iter_mut().enumerate().take(colours as usize) {
+            // SAFETY: a target view the engine has bound.
+            let (tex, t) = match unsafe { self.targets.get_key(&r.textures, views[i], false, list_epoch) } {
+                Ok(ok) => ok,
+                Err(why) => {
+                    self.target_cache.invalidate(&mut self.targets);
+                    return Err(why);
+                }
+            };
+            *h = t.at;
+            formats[i] = t.format();
+            if colours == 1 {
+                super::laid::drawn_into(&t.title);
+            }
+            t.push_bound_keys(&mut self.target_cache.bound_keys);
+            if let Some(tex) = tex {
+                resolved[resolved_len] = Some(tex);
+                resolved_len += 1;
+            }
+        }
+        let depth = match views[8] {
+            0 => None,
+            v => {
+                // SAFETY: as above.
+                let (tex, t) = match unsafe { self.targets.get_key(&r.textures, v, true, list_epoch) } {
+                    Ok(ok) => ok,
+                    Err(why) => {
+                        self.target_cache.invalidate(&mut self.targets);
+                        return Err(why);
+                    }
+                };
+                let at = t.at;
+                t.push_bound_keys(&mut self.target_cache.bound_keys);
+                if let Some(tex) = tex {
+                    resolved[resolved_len] = Some(tex);
+                    resolved_len += 1;
+                }
+                Some(at)
+            }
+        };
+        let Some(cmd) = commands(&self.open, list) else {
+            self.target_cache.invalidate(&mut self.targets);
+            return Err("no list for render targets".to_owned());
+        };
+        // SAFETY: descriptors of our own heaps, read during the call.
+        unsafe {
+            state_call!(cmd, OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref)));
+        }
+        self.targets_of = Some((views, colours));
+        for tex in resolved[..resolved_len].iter_mut().filter_map(Option::take) {
+            self.tracker.ensure_state(tex);
+        }
+        if rr::on() {
+            for k in &self.target_cache.bound_keys {
+                if let Some(tex) = self.tracker.state_tex(k.id) {
+                    self.bound.push(Bound { tex, range: k.range, layout: k.layout });
+                }
+            }
+            self.target_cache.bound_populated = true;
+            rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+        }
         Ok(())
     }
 
@@ -3225,17 +3607,15 @@ impl Recorder {
             let cmd = commands(&self.open, list)?;
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
             let viewport_dirty = self.fixed.viewport != Some(viewport);
-            let mut vp_xywh = None;
             if viewport_dirty {
                 self.fixed.viewport = Some(viewport);
-                let [x, y, w, h, from, to] = viewport_f32(viewport);
-                vp_xywh = Some([x, y, w, h]);
+                let [x, y, w, h, from, to] = viewport.map(f32::from_bits);
                 state_call!(cmd, RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]));
             }
             let pass = ctx!(self, at::SCISSOR);
             if !self.opt2 || viewport_dirty || self.fixed.pass_scissor != Some(pass) {
                 self.fixed.pass_scissor = Some(pass);
-                let [x, y, w, h] = vp_xywh.unwrap_or_else(|| quad_f32([viewport[0], viewport[1], viewport[2], viewport[3]]));
+                let [x, y, w, h, ..] = viewport.map(f32::from_bits);
                 let scissor = engine::scissor(pass, [x, y, w, h]);
                 if self.fixed.scissor != Some(scissor) {
                     self.fixed.scissor = Some(scissor);
@@ -3246,8 +3626,7 @@ impl Recorder {
             let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
             if self.fixed.blend != Some(blend) {
                 self.fixed.blend = Some(blend);
-                let factor = quad_f32(blend);
-                state_call!(cmd, OMSetBlendFactor(Some(&factor)));
+                state_call!(cmd, OMSetBlendFactor(Some(&blend.map(f32::from_bits))));
             }
             let stencil = ctx!(self, at::STENCIL, u32) & 0xff;
             if self.fixed.stencil != Some(stencil) {
@@ -3419,6 +3798,11 @@ impl Recorder {
             #[cfg(test)]
             tests::emitted("SetPipelineState");
             self.state = state;
+            self.told.forget();
+        }
+        // (Before anything goes by whether the arguments are the same: two that share a pipeline differ in this alone.)
+        if made.listed && !self.tell_bias(list) {
+            return false;
         }
         if clean {
             return true;
@@ -3492,6 +3876,24 @@ impl Recorder {
         true
     }
 
+    /// Sets the depth bias of the engine's pipeline behind one of ours that has none of its own ([`list_bias`]). `false`: that cannot be, and a shadow
+    /// without it would lie on what casts it.
+    #[inline]
+    fn tell_bias(&mut self, list: Commands<'_>) -> bool {
+        let Some(bias) = self.bias else { return false };
+        if self.told.has(bias) {
+            return true;
+        }
+        let Some(cmd) = commands(&self.open, list) else { return false };
+        if !self.told.tell(cmd, bias) {
+            self.r.why("a list without a call for the depth bias");
+            return false;
+        }
+        #[cfg(test)]
+        tests::emitted("RSSetDepthBias");
+        true
+    }
+
     #[inline]
     fn release_cbvs(&mut self, list: Commands<'_>, n: usize) {
         if self.static_cbv && self.sets[n].cbv_mask != 0 && let Some(cmd) = commands(&self.open, list) {
@@ -3557,16 +3959,27 @@ impl Recorder {
         unsafe {
             let size = layout.size();
             t.cells.resize(size as usize, EMPTY);
+            let fast_cell = self.fast_cell;
+            let cell_gen = if fast_cell { t.next_gen() } else { 0 };
             if ready != 0 {
                 return;
             }
-            if reuse {
+            if reuse && !fast_cell {
                 // Only record is live until transient_cell replaces the entire
                 // cell. A hole must resolve to EMPTY even after a layout change.
                 for c in &mut t.cells {
                     c.record = 0;
                     c.known = false;
                 }
+            }
+            if self.gbuffer_fast {
+                super::gbuffer_fast::gather(&r.engine, &r.views, self.ctx, pipe, layout, |entry, record| {
+                    if let Some(c) = t.cells.get_mut(entry as usize) {
+                        c.names(record, fast_cell.then_some(cell_gen));
+                    }
+                });
+                self.tally.tables += 1;
+                return;
             }
             let (counts, mut lines) = layout.lines();
             let persistent = if r.prefetch_views { self.views_base.unwrap_or_else(|| get(r.engine.views)) } else { 0 };
@@ -3579,8 +3992,7 @@ impl Recorder {
                         std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(record as *const i8);
                     }
                     if let Some(c) = t.cells.get_mut(line.entry as usize) {
-                        c.record = record;
-                        c.known = false;
+                        c.names(record, fast_cell.then_some(cell_gen));
                     }
                 }
             }
@@ -3611,19 +4023,29 @@ impl Recorder {
             return Cell { record, slot, va, size, ..EMPTY };
         }
         // SAFETY: the caller's transient table.
-        unsafe { self.transient_cell(n, i, entry) }
+        *unsafe { self.transient_cell(n, i, entry) }
     }
 
     #[inline]
-    unsafe fn transient_cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
-        let Some(&c) = self.tables[n][i].cells.get(entry as usize) else { return EMPTY };
-        if c.known {
-            return c;
+    unsafe fn transient_cell(&mut self, n: usize, i: usize, entry: u32) -> &Cell {
+        let idx = entry as usize;
+        let fast = self.fast_cell;
+        let t = &self.tables[n][i];
+        let Some(c) = t.cells.get(idx) else { return &EMPTY };
+        if fast && c.cell_gen != t.table_gen {
+            return &EMPTY;
         }
-        // SAFETY: the caller's: a record the engine wrote.
-        let c = unsafe { self.look_up(c.record) };
-        self.tables[n][i].cells[entry as usize] = c;
-        c
+        if !c.known {
+            let record = c.record;
+            let cell_gen = t.table_gen;
+            // SAFETY: the caller's: a record the engine wrote.
+            let mut resolved = unsafe { self.look_up(record) };
+            if fast {
+                resolved.cell_gen = cell_gen;
+            }
+            self.tables[n][i].cells[idx] = resolved;
+        }
+        &self.tables[n][i].cells[idx]
     }
 
     #[inline]
@@ -3694,31 +4116,39 @@ impl Recorder {
         if self.r.views.optimize() && t.run != NONE {
             return t.place(entry).map_or(NULL, |place| self.r.views.of(place));
         }
-        // SAFETY: the caller's. Inline the transient lookup after testing run.
-        let c = unsafe {
-            if self.recorder_opt && t.run == NONE { self.transient_cell(n, i, entry) } else { self.cell(n, i, entry) }
-        };
+        if self.recorder_opt && t.run == NONE {
+            // SAFETY: the caller's transient table (`t.run == NONE`).
+            let c = unsafe { self.transient_cell(n, i, entry) };
+            if c.slot != NONE {
+                return c.slot;
+            }
+            let (record, va) = (c.record, c.va);
+            // SAFETY: the caller's resolved cell has no slot yet.
+            return unsafe { self.make_slot(n, i, entry, record, va) };
+        }
+        // SAFETY: the caller's table entry.
+        let c = unsafe { self.cell(n, i, entry) };
         if c.slot != NONE {
             return c.slot;
         }
         // SAFETY: the caller's resolved cell has no slot yet.
-        unsafe { self.make_slot(n, i, entry, c) }
+        unsafe { self.make_slot(n, i, entry, c.record, c.va) }
     }
 
-    unsafe fn make_slot(&mut self, n: usize, i: usize, entry: u32, c: Cell) -> u32 {
+    unsafe fn make_slot(&mut self, n: usize, i: usize, entry: u32, record: u64, va: u64) -> u32 {
         // SAFETY: the engine's record of this draw.
         let slot = unsafe {
-            match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
+            match if record != 0 && va != 0 { Views::constants_at(record) } else { None } {
                 Some((_, size)) => {
                     let slot = self.ring_slots(1);
-                    let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
+                    let va = if va % 256 == 0 { va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
                     self.r.views.copied(slot, va, size);
                     slot
                 }
-                None if self.r.views.optimize() => self.r.views.draw_slot(&mut self.ring, c.record),
+                None if self.r.views.optimize() => self.r.views.draw_slot(&mut self.ring, record),
                 None => {
                     let slot = self.ring_slots(1);
-                    self.r.views.transient(slot, c.record);
+                    self.r.views.transient(slot, record);
                     slot
                 }
             }
@@ -3738,7 +4168,10 @@ impl Recorder {
     fn slot_record(&self, n: usize, i: usize, entry: u32) -> u64 {
         let t = &self.tables[n][i];
         if t.run == NONE {
-            t.cells.get(entry as usize).map_or(0, |c| c.record)
+            t.cells
+                .get(entry as usize)
+                .filter(|c| !self.fast_cell || c.cell_gen == t.table_gen)
+                .map_or(0, |c| c.record)
         } else {
             t.place(entry).map_or(0, |place| self.first_view() + 32 * u64::from(place))
         }
@@ -3765,7 +4198,7 @@ impl Recorder {
     unsafe fn constants_of(&mut self, n: usize, i: usize, entry: u32) -> (u64, u32) {
         // SAFETY: the caller's.
         unsafe {
-            let c = if self.v2 {
+            let (va, size, slot) = if self.v2 {
                 let t = &self.tables[n][i];
                 // Read a ready table's live descriptor without constructing
                 // a Cell or computing a record address just for its VA.
@@ -3773,15 +4206,17 @@ impl Recorder {
                     let views = &self.r.views;
                     return t.place(entry).map_or((0, 0), |place| views.bytes(views.of(place)));
                 }
-                self.transient_cell(n, i, entry)
+                let c = self.transient_cell(n, i, entry);
+                (c.va, c.size, c.slot)
             } else {
-                self.cell(n, i, entry)
+                let c = self.cell(n, i, entry);
+                (c.va, c.size, c.slot)
             };
-            if c.va == 0 && c.slot == NONE {
+            if va == 0 && slot == NONE {
                 let slot = self.slot_of(n, i, entry);
                 return self.r.views.bytes(slot);
             }
-            (c.va, c.size)
+            (va, size)
         }
     }
 
@@ -3790,8 +4225,10 @@ impl Recorder {
     /// The second result permits reuse. Retry any failed padding on the next draw.
     #[inline]
     unsafe fn cbv_va(&mut self, n: usize, i: usize, entry: u32, end: u32) -> (u64, bool) {
-        let cache = self.r.source_cache && self.tables[n][i].run == NONE;
-        if cache && let Some(c) = self.tables[n][i].cells.get(entry as usize)
+        let t = &self.tables[n][i];
+        let cache = self.r.source_cache && t.run == NONE;
+        if cache && let Some(c) = t.cells.get(entry as usize)
+            && (!self.fast_cell || c.cell_gen == t.table_gen)
             && c.known && c.cbv_va != 0 && (c.size == 0 || end <= c.size)
         {
             return (c.cbv_va, true);
@@ -3805,8 +4242,12 @@ impl Recorder {
             }
             let aligned = if va % 256 == 0 { va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
             let reusable = aligned != 0 && !needs_padding;
-            if cache && reusable && let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
-                cell.cbv_va = aligned;
+            if cache && reusable {
+                let t = &mut self.tables[n][i];
+                let table_gen = t.table_gen;
+                if let Some(cell) = t.cells.get_mut(entry as usize) && (!self.fast_cell || cell.cell_gen == table_gen) {
+                    cell.cbv_va = aligned;
+                }
             }
             (aligned, reusable)
         }
@@ -3823,7 +4264,10 @@ impl Recorder {
             } else if t.run != NONE {
                 self.first_view() + 32 * u64::from(t.place(entry)?)
             } else {
-                t.cells.get(entry as usize)?.record
+                t.cells
+                    .get(entry as usize)
+                    .filter(|c| !self.fast_cell || c.cell_gen == t.table_gen)?
+                    .record
             };
             if record == 0 {
                 return None;
@@ -3971,11 +4415,19 @@ impl Recorder {
         }
         for e in 0..count {
             // SAFETY: run == NONE above, so this is a transient table.
-            let c = unsafe { if self.v2 { self.transient_cell(n, i, e) } else { self.cell(n, i, e) } };
-            let slot = if c.slot != NONE || c.record == 0 || c.len != 0 || c.va != 0 { c.slot } else { unsafe { self.slot_of(n, i, e) } };
+            let (slot, record, len, va) = unsafe {
+                if self.v2 {
+                    let c = self.transient_cell(n, i, e);
+                    (c.slot, c.record, c.len, c.va)
+                } else {
+                    let c = self.cell(n, i, e);
+                    (c.slot, c.record, c.len, c.va)
+                }
+            };
+            let slot = if slot != NONE || record == 0 || len != 0 || va != 0 { slot } else { unsafe { self.slot_of(n, i, e) } };
             let Some(touch) = self.argument_touch() else { return };
             if slot == NONE {
-                touch.bytes(c.va, c.len.into(), false);
+                touch.bytes(va, len.into(), false);
                 continue;
             }
             notes(touch, e, slot);
@@ -4000,19 +4452,15 @@ impl Recorder {
     ///
     /// Most programs take a word with a short address as well as a slot's number. `plan` names the entries it takes as a number only, and
     /// `halves` those it wants shown another way: a table with such an entry gets words of its own.
-    unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, halves: &[(u8, u32)]) -> u64 {
+    unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, stage: &StagePlan) -> u64 {
         let run = self.tables[n][i].run;
         // Watched lists still need looks_up to account for byte reads, even with no named views.
-        if self.r.fast_lookup && run != NONE && plan.slot_entries.is_empty() && halves.is_empty() && !self.has_touch() {
+        if self.r.fast_lookup && run != NONE && plan.slot_entries.is_empty() && stage.halves.is_empty() && !self.has_touch() {
             return Views::table(run, packed);
         }
         let r = self.shared();
-        let of_table = |all: &[(u8, u32)]| -> (usize, usize) {
-            let from = all.partition_point(|&(s, _)| s < title_slot);
-            (from, all[from..].partition_point(|&(s, _)| s == title_slot) + from)
-        };
-        let ((s0, s1), (h0, h1)) = (of_table(&plan.slot_entries), of_table(halves));
-        let (numbers, halves) = (&plan.slot_entries[s0..s1], &halves[h0..h1]);
+        let numbers = plan.slot_entries_of(title_slot);
+        let halves = stage.halves_of(title_slot);
         if n == 1 {
             for &(_, e) in numbers {
                 // SAFETY: the caller's.
@@ -4070,7 +4518,12 @@ impl Recorder {
                     let c = self.transient_cell(n, i, e as u32);
                     *word = match c.short_for(n == 1) {
                         0 => {
-                            let slot = if c.slot != NONE { c.slot } else { self.make_slot(n, i, e as u32, c) };
+                            let slot = if c.slot != NONE {
+                                c.slot
+                            } else {
+                                let (record, va) = (c.record, c.va);
+                                self.make_slot(n, i, e as u32, record, va)
+                            };
                             r.views.word(slot, packed)
                         }
                         short => short,
@@ -4124,21 +4577,29 @@ impl Recorder {
             let transient = self.record_opt && run == NONE;
             let mut next = 0;
             for e in 0..count {
-                let cell = if transient { Some(self.transient_cell(n, i, e)) } else if direct { None } else { Some(self.cell(n, i, e)) };
-                let slot = |rec: &mut Self| match cell {
-                    Some(c) if transient && c.slot != NONE => c.slot,
-                    Some(c) if transient => rec.make_slot(n, i, e, c),
+                let info = if transient {
+                    let c = self.transient_cell(n, i, e);
+                    Some((c.slot, c.record, c.va, c.short_for(n == 1)))
+                } else if direct {
+                    None
+                } else {
+                    let c = self.cell(n, i, e);
+                    Some((c.slot, c.record, c.va, c.short_for(n == 1)))
+                };
+                let slot = |rec: &mut Self| match info {
+                    Some((slot, _, _, _)) if transient && slot != NONE => slot,
+                    Some((_, record, va, _)) if transient => rec.make_slot(n, i, e, record, va),
                     _ => rec.slot_of(n, i, e),
                 };
                 let word = if let Some(to) = copy_at(&self.word_copies, &mut next, e, self.record_opt) {
                     r.views.slot_word(to, packed)
                 } else if names_entry(&mut halves, (title_slot, e), r.word_scan) {
-                    let record = cell.map_or_else(|| self.slot_record(n, i, e), |c| c.record);
+                    let record = info.map_or_else(|| self.slot_record(n, i, e), |(_, record, _, _)| record);
                     let twin = self.ring_slots(1);
                     if record != 0 && r.views.twin(twin, record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(slot(self), packed) }
                 } else if names_entry(&mut numbers, (title_slot, e), r.word_scan) {
-                    let c = cell.unwrap_or_else(|| self.cell(n, i, e));
-                    let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
+                    let va = info.map_or_else(|| self.cell(n, i, e).va, |(_, _, va, _)| va);
+                    let copy = if va % 256 != 0 { self.beside(n, i, e) } else { None };
                     if let Some((va, size)) = copy {
                         let slot = self.ring_slots(1);
                         r.views.copied(slot, va, size);
@@ -4146,7 +4607,7 @@ impl Recorder {
                     } else {
                         r.views.slot_word(slot(self), packed)
                     }
-                } else if let Some(short @ 1..) = cell.map(|c| c.short_for(n == 1)) {
+                } else if let Some(short @ 1..) = info.map(|(_, _, _, short)| short) {
                     short
                 } else {
                     r.views.word(slot(self), packed)
@@ -4250,10 +4711,11 @@ impl Recorder {
                 r.why("a root constant view of the title's");
                 stage.root_cbvs.iter().for_each(|v| self.set(list, n, v.param, Kind::Constants, nothing));
             }
+            let skip_halves = self.fast_cell && stage.halves.is_empty();
             for (run, unordered) in stage.srvs.iter().map(|r| (r, false)).chain(stage.uavs.iter().map(|r| (r, true))) {
                 // Watched lists, half-format views and missing entries retain the full path.
                 if r.fast_lookup && !has_touch && let (1, [(0, v)]) = (run.count, &run.views[..])
-                    && stage.halves.binary_search(&(v.slot, v.entry)).is_err()
+                    && !is_half_entry(&stage.halves, (v.slot, v.entry), skip_halves)
                     && let Some(i) = slots.table_at(v.slot)
                     && let Some((handle, shift)) = self.single_view(n, i, v.entry, v.shift_index < 16)
                 {
@@ -4290,7 +4752,7 @@ impl Recorder {
                     Source::Constant { dword: 0, .. } if let Some(word) = self.first_word.filter(|_| pipe != Pipe::Graphics) => word,
                     Source::Constant { dword, .. } => ctx!(self, constants + 4 * dword as usize),
                     Source::Table { slot, packed } => match slots.table_at(slot) {
-                        Some(i) => (self.words(n, i, slot, packed, plan, &stage.halves) * 8) as u32,
+                        Some(i) => (self.words(n, i, slot, packed, plan, stage) * 8) as u32,
                         None => {
                             r.why("a program wants a table the engine's layout does not have");
                             0
@@ -4362,7 +4824,12 @@ impl Recorder {
         // descriptor if lookup did not already find one.
         let slot = unsafe {
             let c = self.transient_cell(n, i, entry);
-            if c.slot == NONE { self.make_slot(n, i, entry, c) } else { c.slot }
+            if c.slot == NONE {
+                let (record, va) = (c.record, c.va);
+                self.make_slot(n, i, entry, record, va)
+            } else {
+                c.slot
+            }
         };
         self.bring(slot);
         let views = &self.r.views;
@@ -4404,10 +4871,11 @@ impl Recorder {
         let r = self.shared();
         let program = self.argument_touch().map(|t| t.program);
         let shift = |v: &super::plan::TableView, slot: u32| if v.shift_index < 16 { r.views.shift(slot) << (2 * v.shift_index) } else { 0 };
+        let skip_halves = self.fast_cell && halves.is_empty();
         // SAFETY: the caller's.
         unsafe {
             if let (1, [(0, v)]) = (run.count, &run.views[..])
-                && halves.binary_search(&(v.slot, v.entry)).is_err()
+                && !is_half_entry(halves, (v.slot, v.entry), skip_halves)
             {
                 return match slots.table_at(v.slot) {
                     Some(i) => {
@@ -4450,7 +4918,7 @@ impl Recorder {
                 let Some(i) = slots.table_at(v.slot) else { continue };
                 let mut slot = self.slot_of(n, i, v.entry);
                 self.bring(slot);
-                if halves.binary_search(&(v.slot, v.entry)).is_ok() {
+                if is_half_entry(halves, (v.slot, v.entry), skip_halves) {
                     let (twin, record) = (self.ring_slots(1), self.slot_record(n, i, v.entry));
                     if record != 0 && r.views.twin(twin, record) {
                         slot = twin;
@@ -4556,7 +5024,7 @@ pub(super) use tests::assert_warns;
 fn clean_graphics_arguments_require_the_same_live_inputs() {
     let (ready, constants, ..) = Pipe::Graphics.values();
     let mut memory = vec![0u64; (constants.max(ready) + 64) / 8];
-    let plan = Plan { system: None, reno4: None, stages: vec![], slot_entries: vec![], dwords: 0 };
+    let plan = Plan { system: None, reno4: None, stages: vec![], slot_entries: vec![], slot_index: Default::default(), dwords: 0 };
     let mut roots = Roots::default();
     roots.tables[1] = (1, 3);
     let mut tables: [Table; 4] = Default::default();
@@ -4851,37 +5319,6 @@ fn prefetch_views_identifies_only_non_null_transient_records_and_honors_switch()
     assert!(is_non_persistent_view_record(base.wrapping_sub(32), base));
 }
 
-/// Direct `[u32; 6]` -> `[f32; 6]` bit conversion without `core::array::map` overhead.
-/// Bit-exact with `v.map(f32::from_bits)` for every bit pattern including `NaN` payloads and `-0.0`.
-#[inline(always)]
-fn viewport_f32(v: [u32; 6]) -> [f32; 6] {
-    [
-        f32::from_bits(v[0]),
-        f32::from_bits(v[1]),
-        f32::from_bits(v[2]),
-        f32::from_bits(v[3]),
-        f32::from_bits(v[4]),
-        f32::from_bits(v[5]),
-    ]
-}
-
-/// Direct `[u32; 4]` -> `[f32; 4]` bit conversion without `core::array::map` overhead.
-#[inline(always)]
-fn quad_f32(v: [u32; 4]) -> [f32; 4] {
-    [f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2]), f32::from_bits(v[3])]
-}
-
-#[test]
-fn viewport_and_quad_f32_are_bit_exact() {
-    let special = [0u32, 0x8000_0000, 0x3f80_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_1234, 0xffc0_5678, 1];
-    for start in 0..special.len() {
-        let vp = std::array::from_fn(|k| special[(start + k) % special.len()]);
-        assert_eq!(viewport_f32(vp).map(f32::to_bits), vp.map(f32::from_bits).map(f32::to_bits));
-        let q = [vp[0], vp[1], vp[2], vp[3]];
-        assert_eq!(quad_f32(q).map(f32::to_bits), q.map(f32::from_bits).map(f32::to_bits));
-    }
-}
-
 #[test]
 fn run_cache_toggle_respects_fps_precedence() {
     use larp_core::fps::{Tier, eval};
@@ -4996,4 +5433,233 @@ fn runs_cache_vs_map_differential_parity() {
         assert_eq!(on.get(&k), None);
         assert_eq!(off.get(&k), None);
     }
+}
+
+#[test]
+fn target_list_cache_invalidation_wrap_and_reset() {
+    let Some(device) = crate::d3d::tests::device() else { return };
+    let mut targets = Targets::new(&device).unwrap();
+    let mut cache = TargetListCache::new(true);
+    assert!(cache.enabled);
+    assert_eq!(cache.released_gen, 0);
+    assert_eq!(cache.epoch, 1);
+
+    cache.released_gen = 7;
+    cache.bound_keys.push(BoundKey { id: 1, range: Range { mips: [0, 1], slices: [0, 1], planes: [0, 1] }, layout: layouts::Layout::Target });
+    cache.bound_populated = true;
+    cache.invalidate(&mut targets);
+    assert_eq!(cache.released_gen, 0);
+    assert_eq!(cache.epoch, 2);
+
+    // Epoch wraparound resets to 1 (never 0) and clears target epochs cleanly.
+    cache.epoch = u64::MAX;
+    cache.invalidate(&mut targets);
+    assert_eq!(cache.epoch, 1);
+
+    cache.reset(&mut targets);
+    assert_eq!(cache.released_gen, 0);
+    assert_eq!(cache.epoch, 2);
+    assert!(cache.bound_keys.is_empty());
+    assert!(!cache.bound_populated);
+}
+
+#[test]
+fn recorder_fast_cell_toggle_respects_fps_precedence() {
+    use larp_core::fps::{Tier, eval};
+    assert!(eval(None, None, None, Tier::Tier0, true));
+    assert!(eval(None, None, Some("1"), Tier::Tier0, true));
+    assert!(!eval(None, None, Some("0"), Tier::Tier0, true));
+    assert!(!eval(None, None, Some("off"), Tier::Tier0, true));
+    assert!(!eval(Some("0"), None, Some("1"), Tier::Tier0, true));
+}
+
+#[test]
+fn resolved_slots_drop_count_order_and_panic_safety() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    // Empty buffer drops nothing.
+    {
+        let mut empty = ResolvedSlots::<Arc<u32>, 9>::new();
+        let mut seen = Vec::new();
+        empty.drain_into(|v| seen.push(*v));
+        assert!(seen.is_empty());
+    }
+
+    // Differential ON vs OFF parity across partial (0..=9) lengths and early drop.
+    let items: Vec<Arc<u32>> = (0..9).map(Arc::new).collect();
+    for count in 0..=9 {
+        let mut on_out = Vec::new();
+        {
+            let mut buf = ResolvedSlots::<Arc<u32>, 9>::new();
+            for item in &items[..count] {
+                buf.push(Arc::clone(item));
+            }
+            buf.drain_into(|v| on_out.push(*v));
+        }
+        let mut off_out = Vec::new();
+        {
+            let mut legacy: [Option<Arc<u32>>; 9] = [const { None }; 9];
+            for (i, item) in items[..count].iter().enumerate() {
+                legacy[i] = Some(Arc::clone(item));
+            }
+            for item in legacy[..count].iter_mut().filter_map(Option::take) {
+                off_out.push(*item);
+            }
+        }
+        assert_eq!(on_out, off_out);
+        assert!(items.iter().all(|a| Arc::strong_count(a) == 1), "count={count}");
+    }
+
+    // Early drop without draining drops only the 0..count initialized slots.
+    {
+        let mut buf = ResolvedSlots::<Arc<u32>, 9>::new();
+        for item in &items[..4] {
+            buf.push(Arc::clone(item));
+        }
+        for item in &items[..4] {
+            assert_eq!(Arc::strong_count(item), 2);
+        }
+        drop(buf);
+        assert!(items.iter().all(|a| Arc::strong_count(a) == 1));
+    }
+
+    // Panic during population drops all previously pushed slots cleanly.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let mut buf = ResolvedSlots::<Arc<u32>, 9>::new();
+        buf.push(Arc::clone(&items[0]));
+        buf.push(Arc::clone(&items[1]));
+        buf.push(Arc::clone(&items[2]));
+        panic!("simulated resolve failure");
+    }));
+    assert!(res.is_err());
+    assert!(items.iter().all(|a| Arc::strong_count(a) == 1));
+
+    // Panic mid-drain drops consumed item and all remaining unconsumed slots exactly once.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let mut buf = ResolvedSlots::<Arc<u32>, 9>::new();
+        for item in &items[..5] {
+            buf.push(Arc::clone(item));
+        }
+        buf.drain_into(|v| {
+            if *v == 2 {
+                panic!("simulated consumer panic");
+            }
+        });
+    }));
+    assert!(res.is_err());
+    assert!(items.iter().all(|a| Arc::strong_count(a) == 1));
+}
+
+#[test]
+fn table_cell_gen_hit_miss_and_wraparound_parity() {
+    assert_eq!(std::mem::size_of::<Cell>(), 48);
+    let mut fast = Table::default();
+    let mut legacy = Table::default();
+    fast.cells.resize(8, EMPTY);
+    legacy.cells.resize(8, EMPTY);
+
+    let read_cell = |t: &Table, idx: usize, use_gen: bool| -> (u64, u32) {
+        let Some(c) = t.cells.get(idx) else { return (0, NULL) };
+        if use_gen && c.cell_gen != t.table_gen {
+            return (EMPTY.record, EMPTY.slot);
+        }
+        (c.record, c.slot)
+    };
+
+    // Generation 1 populates slots 1 and 5; holes remain empty.
+    let g1 = fast.next_gen();
+    assert_eq!(g1, 1);
+    for (idx, rec, slot) in [(1, 0x100u64, 11u32), (5, 0x500u64, 55u32)] {
+        fast.cells[idx] = Cell { record: rec, slot, cell_gen: g1, known: true, ..EMPTY };
+        legacy.cells[idx] = Cell { record: rec, slot, known: true, ..EMPTY };
+    }
+    for idx in 0..8 {
+        assert_eq!(read_cell(&fast, idx, true), read_cell(&legacy, idx, false));
+    }
+
+    // Generation 2 populates only slot 3 without clearing fast.cells; stale slots 1 and 5 read as EMPTY.
+    let g2 = fast.next_gen();
+    assert_eq!(g2, 2);
+    for c in &mut legacy.cells {
+        *c = EMPTY;
+    }
+    fast.cells[3] = Cell { record: 0x300, slot: 33, cell_gen: g2, known: true, ..EMPTY };
+    legacy.cells[3] = Cell { record: 0x300, slot: 33, known: true, ..EMPTY };
+    for idx in 0..8 {
+        assert_eq!(read_cell(&fast, idx, true), read_cell(&legacy, idx, false));
+    }
+    // Stale slot 1 still holds old record bytes in memory, proving O(1) gen bump skipped the clear loop.
+    assert_eq!(fast.cells[1].record, 0x100);
+    assert_ne!(fast.cells[1].cell_gen, fast.table_gen);
+
+    // Wraparound from u32::MAX -> 1 must reset all cell_gen tags to 0 so an old gen==1 cell never leaks.
+    fast.cells[6] = Cell { record: 0x600, slot: 66, cell_gen: 1, known: true, ..EMPTY };
+    fast.table_gen = u32::MAX - 1;
+    let g_max = fast.next_gen();
+    assert_eq!(g_max, u32::MAX);
+    fast.cells[7] = Cell { record: 0x700, slot: 77, cell_gen: g_max, known: true, ..EMPTY };
+    assert_eq!(read_cell(&fast, 7, true), (0x700, 77));
+    assert_eq!(read_cell(&fast, 6, true), (0, NULL));
+
+    let g_wrap = fast.next_gen();
+    assert_eq!(g_wrap, 1, "wraparound must skip sentinel 0");
+    assert_eq!(fast.table_gen, 1);
+    for idx in 0..8 {
+        assert_eq!(fast.cells[idx].cell_gen, 0, "wraparound must clear stale cell_gen at {idx}");
+        assert_eq!(read_cell(&fast, idx, true), (0, NULL));
+    }
+}
+
+/// Both ways a table is put together ([`Recorder::table`], [`super::gbuffer_fast::gather`]) name their cells so: in a table with generations a cell
+/// counts from then on, and one without a record is empty, whatever the table had there before.
+#[test]
+fn a_named_cell_counts_in_its_tables_generation() {
+    let mut t = Table::default();
+    t.cells.resize(3, EMPTY);
+    for (records, known) in [([0x100, 0x200, 0], [true, true, false]), ([0, 0x300, 0x400], [false, true, true])] {
+        let cell_gen = t.next_gen();
+        for (c, record) in t.cells.iter_mut().zip(records) {
+            c.names(record, Some(cell_gen));
+        }
+        assert_eq!(t.cells.iter().map(|c| c.cell_gen == t.table_gen).collect::<Vec<_>>(), known);
+        assert!(t.cells.iter().zip(records).all(|(c, record)| c.cell_gen != t.table_gen || (c.record, c.known) == (record, false)));
+    }
+    // Without generations every cell is looked at, one without a record too.
+    let mut c = EMPTY;
+    c.names(0, None);
+    assert_eq!((c.record, c.known, c.cell_gen), (0, false, 0));
+}
+
+#[test]
+fn stage_halves_fast_skip_matches_binary_search_parity() {
+    let cases: [&[(u8, u32)]; 3] = [
+        &[],
+        &[(2, 7)],
+        &[(0, 1), (1, 0), (1, 4), (2, 7), (7, 63)],
+    ];
+    let probes = [(0, 0), (0, 1), (1, 0), (1, 3), (1, 4), (2, 7), (2, 8), (7, 63), (9, 0)];
+    for halves in cases {
+        let skip_empty_on = halves.is_empty();
+        for key in probes {
+            let on = is_half_entry(halves, key, skip_empty_on);
+            let off = is_half_entry(halves, key, false);
+            assert_eq!(on, off, "halves={halves:?} key={key:?}");
+            assert_eq!(on, halves.binary_search(&key).is_ok());
+        }
+    }
+}
+
+#[test]
+fn runs_map_legacy_variant_is_boxed() {
+    assert_eq!(
+        std::mem::size_of::<Box<Map<RunKey, (u32, u32)>>>(),
+        std::mem::size_of::<usize>(),
+    );
+    let mut legacy = Runs::new(false);
+    let key = RunKey { run: 0x400, stamps: [1, 2, 3, 4], slots: [0, 1, 2, 3], program: 9, live_copies: false };
+    assert_eq!(legacy.get(&key), None);
+    legacy.insert(key, (77, 5));
+    assert_eq!(legacy.get(&key), Some((77, 5)));
+    legacy.clear();
+    assert_eq!(legacy.get(&key), None);
 }

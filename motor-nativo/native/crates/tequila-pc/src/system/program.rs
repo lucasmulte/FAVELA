@@ -419,6 +419,27 @@ pub fn own() -> Option<Own> {
     unsafe { read(base) }
 }
 
+/// The original title's `SizeOfImage`, if `base` is a program [`make`] wrote. Allocates nothing, so it is safe in a `DllMain`.
+///
+/// # Safety
+/// `base` is an image Windows has mapped.
+pub(crate) unsafe fn original_size_of_image(base: usize) -> Option<u32> {
+    // SAFETY: the first page of an image holds its headers.
+    let head = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+    let (file, opt) = (layout::file_header_offset(head)?, layout::optional_header_offset(head)?);
+    let table = opt + usize::from(read_u16(head, file + 16)?);
+    let row = (0..usize::from(read_u16(head, file + 2)?))
+        .filter_map(|i| head.get(table + i * SECTION..table + (i + 1) * SECTION))
+        .find(|row| row[..8] == DATA[..])?;
+    let (size, rva) = (read_u32(row, 8)?, read_u32(row, 12)?);
+    if (size as usize) < size_of::<Kept>() {
+        return None;
+    }
+    // SAFETY: a mapped section at least as large as what is read.
+    let kept = unsafe { std::ptr::read_unaligned((base + rva as usize) as *const Kept) };
+    (kept.magic == MAGIC).then_some(kept.size_of_image)
+}
+
 /// # Safety
 /// `base` is an image Windows has mapped.
 unsafe fn read(base: usize) -> Option<Own> {
@@ -730,6 +751,20 @@ mod tests {
             assert_eq!(own.info.entry_rva, info.entry_rva);
             assert_eq!(own.info.import_count(), info.import_count());
         });
+    }
+
+    #[test]
+    fn original_size_is_read_from_the_mapped_program_alone() {
+        let original = small_program();
+        let info = ImageInfo::parse(&original).unwrap();
+        mapped(&original, |module| {
+            // SAFETY: a module Windows mapped.
+            let size = unsafe { original_size_of_image(module as usize) };
+            assert_eq!(size, Some(info.size_of_image));
+        });
+        // SAFETY: the test program itself, which `make` did not write.
+        let own = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
+        assert_eq!(unsafe { original_size_of_image(own as usize) }, None);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crate::pad_camera::{self, Bind, Camera, PadConnection};
 use crate::script::Scripted;
 use crate::taps::PadTaps;
 use crate::{Asked, Look, flight, menumouse, mnk, pads, playstation, rumble, strength};
+use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The game's window is in front. Until a frame has looked it counts as if it were.
 static FOCUSED: AtomicBool = AtomicBool::new(true);
@@ -100,6 +101,46 @@ fn clock() -> u64 {
 pub(crate) fn touched() {
     if focused() {
         TOUCHED.store(clock() + 1, Relaxed);
+    }
+}
+
+/// A mouse that is free: on the map, in the game's menus, in a panel of ours. (While it turns the view [`crate::mouselook`] says when it moves; its
+/// buttons are among the keys.)
+struct FreeMouse {
+    /// Where its cursor was when it last counted, or was first seen.
+    at: Option<[i32; 2]>,
+}
+
+impl FreeMouse {
+    /// So many pixels are a hand's. Windows says "moved" of a cursor at rest too, and the desk may be knocked.
+    const MOVED: i32 = 4;
+    const NEW: Self = Self { at: None };
+
+    /// Whether a message of the window's says that somebody uses it.
+    fn is_used(&mut self, message: u32, lparam: isize) -> bool {
+        match message {
+            wm::WM_MOUSEMOVE => {
+                let now = [i32::from(lparam as i16), i32::from((lparam >> 16) as i16)];
+                let from = *self.at.get_or_insert(now);
+                let dx = i64::from(now[0]) - i64::from(from[0]);
+                let dy = i64::from(now[1]) - i64::from(from[1]);
+                let moved = dx * dx + dy * dy >= i64::from(Self::MOVED).pow(2);
+                if moved {
+                    self.at = Some(now);
+                }
+                moved
+            }
+            wm::WM_MOUSEWHEEL | wm::WM_MOUSEHWHEEL => true,
+            _ => false,
+        }
+    }
+}
+
+/// The window's messages about a free mouse: they come between the frames, however few those are.
+pub(crate) fn window_message(message: u32, lparam: isize) {
+    static MOUSE: Mutex<FreeMouse> = Mutex::new(FreeMouse::NEW);
+    if matches!(message, wm::WM_MOUSEMOVE | wm::WM_MOUSEWHEEL | wm::WM_MOUSEHWHEEL) && lock(&MOUSE).is_used(message, lparam) {
+        touched();
     }
 }
 
@@ -255,6 +296,8 @@ struct Reader {
     in_play: bool,
     /// Which pad was used between the last frame and this one.
     used: Option<LastInput>,
+    /// Physical inputs from the previous frame, by controller family.
+    prompt_pads: [PadState; 2],
     /// A pad was used: from then on a keyboard without bindings is a keyboard, and no stand-in for a pad.
     pad_used: bool,
     hotkeys: Hotkeys,
@@ -288,6 +331,27 @@ struct Reader {
 struct Pads {
     all: PadState,
     used: Option<LastInput>,
+    physical: [PadState; 2],
+}
+
+/// A pad already held down should not take the prompts back after a key press or mouse movement.
+fn new_pad_activity(before: PadState, pad: PadState) -> bool {
+    let active = |[before, now]: [f32; 2]| now.abs() > 0.25 && (before.abs() <= 0.25 || (now - before).abs() > 0.10);
+    pad.buttons & !before.buttons != 0
+        || [
+            [before.left_trigger, pad.left_trigger],
+            [before.right_trigger, pad.right_trigger],
+            [before.left_x, pad.left_x],
+            [before.left_y, pad.left_y],
+            [before.right_x, pad.right_x],
+            [before.right_y, pad.right_y],
+        ].into_iter().any(active)
+}
+
+fn prompt_pad(before: [PadState; 2], after: [PadState; 2]) -> Option<LastInput> {
+    // A native PlayStation report wins if Windows also exposes that input as an Xbox pad.
+    [LastInput::PlayStationPad, LastInput::Pad].into_iter().zip([1, 0])
+        .find_map(|(kind, i)| new_pad_activity(before[i], after[i]).then_some(kind))
 }
 
 impl Reader {
@@ -305,6 +369,7 @@ impl Reader {
             camera: None,
             in_play: false,
             used: None,
+            prompt_pads: [PadState::REST; 2],
             pad_used: false,
             hotkeys: Hotkeys::from_env(),
             bound: Router::default(),
@@ -339,7 +404,14 @@ impl Reader {
 
     /// The pads' part of a frame, after the Xbox pads were read; `read` reads the PlayStation pads.
     fn pads(&mut self, mode: playstation::Mode, focused: bool, now: u64, read: impl FnOnce(&mut Vec<(u64, PadState)>)) -> Pads {
-        self.auto.sample(mode, &self.pads, now, &mut self.reports, read);
+        let mut sony = PadState::REST;
+        self.auto.sample(mode, &self.pads, now, &mut self.reports, |reports| {
+            read(reports);
+            // Auto mode can suppress translated presses for gameplay. The prompt still needs their physical origin.
+            if focused && let Some(&(_, pad)) = reports.first() {
+                sony = pad;
+            }
+        });
         let mut pads = self.pads;
         if focused {
             self.auto.motor_targets(mode, &pads, &self.reports, &mut self.motors);
@@ -352,6 +424,7 @@ impl Reader {
         let active = any_pressed(&pads);
         let mut hid = self.reports.first().copied();
         let used = select_host_pads(mode, &mut pads, active, hid.map(|(_, pad)| pad));
+        let physical = [merged(&pads), sony];
         if let Some((bind, camera)) = &mut self.camera {
             let consumed = camera.poll(*bind, &self.connections, &mut pads, &mut hid, focused && self.in_play);
             self.taps.consume(consumed);
@@ -361,14 +434,14 @@ impl Reader {
         if let Some(script) = &self.script && !(mode == playstation::Mode::Native && hid.is_some()) {
             pads[0] = Some(script.over(pads[0].unwrap_or_default()));
         }
-        Pads { all: joined_input(mode, &pads, hid.map(|(_, pad)| pad)), used }
+        Pads { all: joined_input(mode, &pads, hid.map(|(_, pad)| pad)), used, physical }
     }
 
     /// Reads the pads between two frames, so that a press that begins and ends there is in the next frame.
     fn between(&mut self) {
         self.pads = pads::read(&mut self.xbox, &mut self.connections);
         let now = self.began.elapsed().as_micros() as u64;
-        let Pads { all, used } = self.pads(playstation::mode(), !pads::left_out(), now, playstation_pads);
+        let Pads { all, used, .. } = self.pads(playstation::mode(), !pads::left_out(), now, playstation_pads);
         self.used = used.or(self.used);
         self.taps.poll(all, true, now);
     }
@@ -519,7 +592,11 @@ pub(crate) fn next() -> Keys {
     reader.camera(bind, playing);
     reader.pads = pads::read(&mut reader.xbox, &mut reader.connections);
     let now = reader.began.elapsed().as_micros() as u64;
-    let Pads { all, used } = reader.pads(playstation::mode(), pad_focus && !pads::left_out(), now, playstation_pads);
+    let Pads { all, used, physical } = reader.pads(playstation::mode(), pad_focus && !pads::left_out(), now, playstation_pads);
+    let before = std::mem::replace(&mut reader.prompt_pads, physical);
+    if out && focused && let Some(input) = prompt_pad(before, physical) {
+        note_input(input);
+    }
     rumble::route(&reader.motors);
     let games = pad_focus && !out;
     let used = used.or(reader.used.take().filter(|_| games));
@@ -571,7 +648,8 @@ pub(crate) fn next() -> Keys {
     if focused && !out {
         strength::frame();
     }
-    let reserved = reader.menu_nav.begin(nav, down);
+    let of_panels = keys::of_panels();
+    let reserved = reader.menu_nav.begin(nav, down).or(of_panels);
     let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST }, reserved);
     let refused = mnk::refused();
     if !refused {
@@ -582,7 +660,7 @@ pub(crate) fn next() -> Keys {
     mnk::update_external_cursor_lock(window);
     let typed = mnk::sample(window.filter(|_| !(out || pad_alone)), keys::was_unfocused(), held, passed.buttons());
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
-    let raw_keyboard = raw.without(keys::MOUSE);
+    let raw_keyboard = raw.without(keys::MOUSE).without(of_panels);
     let typed = if crate::truekeys() {
         if world || reader.pad_used { PadState::REST } else { stand_in(held.without(keys::MOUSE)) }
     } else {
@@ -715,6 +793,21 @@ mod tests {
     }
 
     #[test]
+    fn prompts_follow_new_physical_activity_instead_of_held_buttons() {
+        let rest = PadState::REST;
+        let held = PadState { buttons: A, ..rest };
+        assert_eq!(prompt_pad([rest; 2], [held, rest]), Some(LastInput::Pad));
+        assert_eq!(prompt_pad([held, rest], [held, rest]), None);
+        assert_eq!(prompt_pad([held, rest], [held, held]), Some(LastInput::PlayStationPad));
+        assert_eq!(prompt_pad([held; 2], [held; 2]), None);
+        let new = PadState { buttons: A | MENU, ..rest };
+        assert_eq!(prompt_pad([held; 2], [new, held]), Some(LastInput::Pad));
+        let stick = PadState { right_x: 0.26, ..rest };
+        assert_eq!(prompt_pad([rest, PadState { right_x: 0.24, ..rest }], [rest, stick]), Some(LastInput::PlayStationPad));
+        assert_eq!(prompt_pad([rest, stick], [rest, PadState { right_x: 0.27, ..rest }]), None);
+    }
+
+    #[test]
     fn background_pads_are_opt_in() {
         assert!(!parse_background(None));
         assert!(!parse_background(Some("")));
@@ -769,6 +862,24 @@ mod tests {
         let later = untouched_for().expect("a touch");
         FOCUSED.store(true, Relaxed);
         assert!(at_once < Duration::from_secs(5) && later >= at_once + Duration::from_millis(25), "{at_once:?}, {later:?}");
+    }
+
+    #[test]
+    fn a_free_mouse_counts_once_it_moves_or_its_wheel_turns() {
+        let at = |x: i16, y: i16| (isize::from(y) << 16) | (x as u16 as isize);
+        let mut mouse = FreeMouse::NEW;
+        let mut moves = |x, y| mouse.is_used(wm::WM_MOUSEMOVE, at(x, y));
+        assert!(!moves(500, 300), "a first message says where the cursor is, not that it moved");
+        assert!(!moves(500, 300), "Windows says so of a cursor at rest too");
+        assert!(!moves(502, 299) && !moves(499, 301), "a knock on the desk");
+        assert!(moves(504, 300));
+        assert!(!moves(505, 300), "from where it counted last");
+        assert!(moves(505, 304));
+        // Left of the window and above it.
+        assert!(moves(-3, -2) && !moves(-4, -2));
+        assert!(moves(i16::MIN, i16::MIN) && moves(i16::MAX, i16::MAX), "cursor warps cannot overflow the distance check");
+        assert!(mouse.is_used(wm::WM_MOUSEWHEEL, 0) && mouse.is_used(wm::WM_MOUSEHWHEEL, 0));
+        assert!(!mouse.is_used(wm::WM_SETCURSOR, 0) && !mouse.is_used(wm::WM_PAINT, 0));
     }
 
     #[test]

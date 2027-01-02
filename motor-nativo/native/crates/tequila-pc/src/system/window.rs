@@ -378,8 +378,6 @@ enum Wish {
 
 /// In what comes with a key: it was down already.
 const STILL_DOWN: isize = 1 << 30;
-/// The key for looking through the eyes of the person played.
-const F7: usize = 0x76;
 /// The name of a timer.
 const HELD: usize = 0x850;
 
@@ -447,7 +445,7 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     }
     // FAVELA: the key of the subtitles' reader. (The game gets it too.)
     crate::voz::leitor::tecla_da_janela(message, wparam, lparam);
-    if message == WM_KEYDOWN && wparam == F7 && lparam & STILL_DOWN == 0 && crate::panels::first_person_key() {
+    if message == WM_KEYDOWN && lparam & STILL_DOWN == 0 && crate::panels::is_first_person_key(wparam, lparam) {
         crate::settings::change_first_person();
     }
     if let Some(answer) = MESSAGES.get().and_then(|messages| messages(window, message, wparam, lparam)) {

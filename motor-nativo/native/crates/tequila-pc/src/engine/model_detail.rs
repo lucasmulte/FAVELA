@@ -29,6 +29,7 @@ struct Detail {
     people: f32,
 }
 
+/// (FAVELA: where nobody asks, by the lines of the picture, as in our 0.7.0. Tequila 1.1.0 has 1 at every size.)
 fn detail(height: u32, models: Option<&str>, buildings: Option<&str>, people: Option<&str>) -> Detail {
     let models = factor(models, 2.0).unwrap_or_else(|| (height as f32 / 1080.0).clamp(1.0, 2.0));
     Detail { models, buildings: factor(buildings, 3.0).unwrap_or(1.0), people: factor(people, 2.0).unwrap_or(models) }
@@ -188,12 +189,14 @@ mod tests {
         for (height, want) in [(0, 1.0), (720, 1.0), (1080, 1.0), (1440, 4.0 / 3.0), (1620, 1.5), (2160, 2.0), (4320, 2.0)] {
             assert_eq!(detail(height, None, None, None), Detail { models: want, buildings: 1.0, people: want });
         }
+        assert_eq!(detail(1080, Some("1.5"), None, None), Detail { models: 1.5, buildings: 1.0, people: 1.5 });
     }
 
     #[test]
     fn overrides_and_independent_rollbacks() {
         for off in ["0", "1", "1.0x", " OFF ", "Game"] {
             assert_eq!(detail(2160, Some(off), Some(off), None), Detail { models: 1.0, buildings: 1.0, people: 1.0 });
+            assert_eq!(detail(2160, Some("2"), Some("3"), Some(off)), Detail { models: 2.0, buildings: 3.0, people: 1.0 });
             assert_eq!(detail(2160, None, Some("3"), Some(off)), Detail { models: 2.0, buildings: 3.0, people: 1.0 });
         }
         assert_eq!(detail(720, Some(" 1.25X "), Some("2.75x"), None), Detail { models: 1.25, buildings: 2.75, people: 1.25 });
@@ -224,8 +227,8 @@ mod tests {
 
     #[test]
     fn a_missing_start_or_tree_fix_cannot_enable_partial_model_scaling() {
-        let high = detail(2160, None, None, None);
-        let opt_in = detail(2160, None, Some("2.5"), None);
+        let high = detail(2160, Some("2"), None, None);
+        let opt_in = detail(2160, Some("2"), Some("2.5"), None);
         // SAFETY: no callback slots are accessed without both hooks and a model factor above 1.
         unsafe {
             assert!(prepare(0, &opt_in, false, false).unwrap().is_none());
@@ -357,7 +360,7 @@ mod tests {
             let trees = tree_quality::install(crate::title::BUILD, base).unwrap();
             let slots = || SLOTS.map(|at| ((base + at) as *const usize).read());
             let tree = slots();
-            let requested = detail(1620, None, None, None);
+            let requested = detail(1620, Some("1.5"), None, None);
             let table = prepare(base, &requested, start, trees).unwrap().unwrap();
             assert_eq!((table.models, table.buildings), (1.5, 1.0));
             assert_eq!(table.draws.unwrap().map(|draw| draw as usize), tree);

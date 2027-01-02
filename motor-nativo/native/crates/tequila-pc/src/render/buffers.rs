@@ -89,6 +89,12 @@ fn buffer_simd_opt() -> bool {
     *ON.get_or_init(|| says("LARP_PC_BUF_SIMD_OPT"))
 }
 
+/// LARP_PC_BUFFERS_V3=0 compares an unlock with a copy of the bytes sent before, instead of with a sum of each block of them.
+fn buffers_v3() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_BUFFERS_V3") && std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("avx"))
+}
+
 /// Both hints are maintained under the owning shard lock. Neither holds a pointer to a buffer.
 struct Hints {
     id: u64,
@@ -300,7 +306,9 @@ struct Shadow {
     stamp: Option<u64>,
     // Profile only: how often the former tile-wide check would have re-seeded.
     tile_stamp: Option<u64>,
+    /// What the card has: the bytes, or a sum of each CHUNK of them ([`Buffers::sums`]). Only one of the two is ever filled.
     data: Vec<u8>,
+    sums: Vec<u128>,
     comparisons: u32,
     dirty: u64,
     bypass: bool,
@@ -806,6 +814,88 @@ fn finish_page(mut blocks: u32, mut lines: u64, full: usize, tail: &[u8], rest: 
     (blocks, lines)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn avx512_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::is_x86_feature_detected!("avx512f") && says("LARP_PC_AVX512"))
+}
+
+// Return the 256-byte block mask and, when requested, the 64-byte line mask.
+// Each 64-byte cache line fits in one AVX-512F register, halving loads/XORs vs AVX2.
+// Uses pure AVX-512F intrinsics (no AVX-512BW/VL).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn scan_avx512<const LINES: bool>(source: &[u8], shadow: &mut [u8], ahead: Option<(&[u8], &[u8])>) -> (u32, u64) {
+    use std::arch::x86_64::{
+        _MM_HINT_T1, __m512i, _mm_prefetch, _mm512_loadu_si512, _mm512_or_si512, _mm512_storeu_si512,
+        _mm512_test_epi64_mask, _mm512_xor_si512,
+    };
+    const { assert!(CHUNK == 4 * size_of::<__m512i>() && LINE == size_of::<__m512i>()) };
+    let (blocks, tail) = source.as_chunks::<CHUNK>();
+    let (old, rest) = shadow.as_chunks_mut::<CHUNK>();
+    if let Some((next, previous)) = ahead {
+        for at in (0..PAGE / 4).step_by(64) {
+            _mm_prefetch::<_MM_HINT_T1>(next.as_ptr().wrapping_add(at).cast());
+            _mm_prefetch::<_MM_HINT_T1>(previous.as_ptr().wrapping_add(at).cast());
+        }
+    }
+    let (mut blocks_changed, mut lines) = (0, 0);
+    for (i, (src, dst)) in blocks.iter().zip(old).enumerate() {
+        // SAFETY: each chunk is exactly 4 * 64 = 256 bytes, loaded/stored unaligned.
+        unsafe {
+            let sp = src.as_ptr().cast::<__m512i>();
+            let dp = dst.as_mut_ptr().cast::<__m512i>();
+            let s0 = _mm512_loadu_si512(sp);
+            let s1 = _mm512_loadu_si512(sp.add(1));
+            let s2 = _mm512_loadu_si512(sp.add(2));
+            let s3 = _mm512_loadu_si512(sp.add(3));
+            let d0 = _mm512_loadu_si512(dp);
+            let d1 = _mm512_loadu_si512(dp.add(1));
+            let d2 = _mm512_loadu_si512(dp.add(2));
+            let d3 = _mm512_loadu_si512(dp.add(3));
+            let x0 = _mm512_xor_si512(s0, d0);
+            let x1 = _mm512_xor_si512(s1, d1);
+            let x2 = _mm512_xor_si512(s2, d2);
+            let x3 = _mm512_xor_si512(s3, d3);
+            let any = _mm512_or_si512(_mm512_or_si512(x0, x1), _mm512_or_si512(x2, x3));
+            if _mm512_test_epi64_mask(any, any) != 0 {
+                if LINES {
+                    let mut mask = 0u64;
+                    if _mm512_test_epi64_mask(x0, x0) != 0 {
+                        _mm512_storeu_si512(dp, s0);
+                        mask |= 1;
+                    }
+                    if _mm512_test_epi64_mask(x1, x1) != 0 {
+                        _mm512_storeu_si512(dp.add(1), s1);
+                        mask |= 2;
+                    }
+                    if _mm512_test_epi64_mask(x2, x2) != 0 {
+                        _mm512_storeu_si512(dp.add(2), s2);
+                        mask |= 4;
+                    }
+                    if _mm512_test_epi64_mask(x3, x3) != 0 {
+                        _mm512_storeu_si512(dp.add(3), s3);
+                        mask |= 8;
+                    }
+                    lines |= mask << (4 * i);
+                } else {
+                    _mm512_storeu_si512(dp, s0);
+                    _mm512_storeu_si512(dp.add(1), s1);
+                    _mm512_storeu_si512(dp.add(2), s2);
+                    _mm512_storeu_si512(dp.add(3), s3);
+                }
+                blocks_changed |= 1 << i;
+            }
+        }
+    }
+    if LINES {
+        finish_page(blocks_changed, lines, blocks.len(), tail, rest)
+    } else {
+        (blocks_changed | (update_scalar(tail, rest) << blocks.len()), 0)
+    }
+}
+
 /// Send contiguous dirty runs from the just-updated CPU shadow, even across page
 /// boundaries. The destination is never a comparison source.
 fn upload_dirty(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
@@ -821,6 +911,10 @@ fn upload_dirty(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8])
         if !buffer_simd_opt() {
             return unsafe { upload_avx2::<true>(source, shadow, send) };
         }
+        if avx512_opt() {
+            // SAFETY: AVX-512F checked above.
+            return unsafe { upload_runs_avx512(source, shadow, send) };
+        }
         // SAFETY: AVX2 checked above.
         return unsafe { upload_runs_avx2(source, shadow, send) };
     }
@@ -830,6 +924,13 @@ fn upload_dirty(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8])
         return upload_pages::<true>(source, shadow, |src, dst, _| unsafe { scan_sse2(src, dst) }, send);
     }
     upload_pages::<false>(source, shadow, |src, dst, _| (update_scalar(src, dst), 0), send)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn upload_runs_avx512(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
+    // SAFETY: the caller checked AVX-512F support.
+    upload_pages::<true>(source, shadow, |src, dst, ahead| unsafe { scan_avx512::<true>(src, dst, ahead) }, send)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -905,11 +1006,107 @@ fn upload_pages<const TRIM: bool>(
     Ok(())
 }
 
+/// A sum of one block of the title's bytes, only ever held against another of the same block. Two rounds lie between any two words of
+/// a lane, so what one word changes is all over the lane before the next word comes. (`files.rs` sees textures change by a like sum of 64 bits.)
+#[inline]
+#[target_feature(enable = "aes,avx")]
+fn block_sum(block: &[u8; CHUNK]) -> u128 {
+    use std::arch::x86_64::{__m128i, _mm_aesenc_si128 as round, _mm_loadu_si128, _mm_set_epi64x, _mm_xor_si128};
+    const WORD: usize = size_of::<__m128i>();
+    const { assert!(CHUNK == 16 * WORD) };
+    let words = block.as_chunks::<WORD>().0;
+    // SAFETY: sixteen whole words, which may lie anywhere.
+    let word = |i: usize| unsafe { _mm_loadu_si128(words[i].as_ptr().cast()) };
+    let k = _mm_set_epi64x(0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344);
+    let l = _mm_set_epi64x(0x4528_21e6_38d0_1377, 0x082e_fa98_ec4e_6c89);
+    let mut lanes = [word(0), word(1), word(2), word(3)];
+    for lane in &mut lanes {
+        *lane = _mm_xor_si128(*lane, k);
+    }
+    for row in 1..4 {
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            *lane = round(round(*lane, k), word(4 * row + i));
+        }
+    }
+    let [a, b, c, d] = lanes;
+    let (ab, cd) = (round(round(round(a, l), k), b), round(round(round(c, l), k), d));
+    let all = round(round(round(ab, l), k), cd);
+    let mut sum = 0u128;
+    // SAFETY: the same sixteen bytes.
+    unsafe { std::arch::x86_64::_mm_storeu_si128((&raw mut sum).cast(), round(round(all, l), k)) };
+    sum
+}
+
+/// As [`block_sum`], for the end of a buffer. Its length is the entry's, so what fills the block up says nothing wrong.
+#[target_feature(enable = "aes,avx")]
+fn tail_sum(tail: &[u8]) -> u128 {
+    let mut block = [0; CHUNK];
+    block[..tail.len()].copy_from_slice(tail);
+    block_sum(&block)
+}
+
+#[target_feature(enable = "aes,avx")]
+fn sum_blocks(source: &[u8], sums: &mut Vec<u128>) {
+    let (blocks, tail) = source.as_chunks::<CHUNK>();
+    for block in blocks {
+        sums.push(block_sum(block));
+    }
+    if !tail.is_empty() {
+        sums.push(tail_sum(tail));
+    }
+}
+
+/// [`upload_dirty`] with sums in place of the bytes sent before: a buffer nobody changed is read once, and nothing is read beside it but a
+/// sixteenth of its length. The other copy came from memory each frame, as nobody touches it between two unlocks. Runs are of whole blocks and
+/// come from the title's bytes, which are its alone until the unlock returns.
+#[target_feature(enable = "aes,avx")]
+fn upload_sums(source: &[u8], sums: &mut [u128], mut send: impl FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    const { assert!(FLUSH_SPAN.is_multiple_of(CHUNK)) };
+    debug_assert_eq!(sums.len(), source.len().div_ceil(CHUNK));
+    let (blocks, tail) = source.as_chunks::<CHUNK>();
+    let (mut first, mut past) = (0, 0);
+    for (i, old) in sums.iter_mut().enumerate() {
+        // A page ahead, where the processor's own look-ahead stops, and never past the end.
+        if let Some(next) = blocks.get(i + PAGE / CHUNK) {
+            for line in next.as_chunks::<LINE>().0 {
+                _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast());
+            }
+        }
+        let new = match blocks.get(i) {
+            Some(block) => block_sum(block),
+            None => tail_sum(tail),
+        };
+        if new == *old {
+            continue;
+        }
+        *old = new;
+        let at = i * CHUNK;
+        if past != at {
+            if first < past {
+                send(first, &source[first..past])?;
+            }
+            first = at;
+        }
+        past = (at + CHUNK).min(source.len());
+        if past - first == FLUSH_SPAN {
+            send(first, &source[first..past])?;
+            first = past;
+        }
+    }
+    if first < past {
+        send(first, &source[first..past])?;
+    }
+    Ok(())
+}
+
 /// See the module.
 pub(crate) struct Buffers {
     space: Arc<Space>,
     books: Registry,
     diff_uav: bool,
+    /// [`buffers_v3`]: only where the processor has what [`block_sum`] needs.
+    sums: bool,
     batch: bool,
     handed: bool,
     pieces: bool,
@@ -993,6 +1190,22 @@ struct Profile {
     diffed: AtomicU64,
     rows: AtomicU64,
     known: AtomicU64,
+    /// What came of the unlocks of each kind of buffer: its bytes, bind and memory flags.
+    kinds: Mutex<HashMap<(u64, u16, u16), Kind>>,
+    /// Sums of what went to pages the card may write, by address and length: whether the title said anything new.
+    guarded: Mutex<HashMap<(u64, u64), Vec<u128>>>,
+}
+
+/// Names the buffers behind the totals, for whoever looks for the function of the title's that fills them.
+#[derive(Default)]
+struct Kind {
+    unlocks: u64,
+    written: u64,
+    unchanged: u64,
+    /// Written whole because a view for writing lies over the pages, whatever the bytes were; and how many of these said nothing new. So many
+    /// could stay away at most, if the recorder told of each program that is given such a view.
+    guarded: u64,
+    same: u64,
 }
 
 fn timed<T>(total: Option<&AtomicU64>, f: impl FnOnce() -> T) -> T {
@@ -1023,6 +1236,58 @@ impl Profile {
         }
     }
 
+    fn of_kind(&self, s: &Seen, tell: impl FnOnce(&mut Kind)) {
+        /// Kinds there is room for.
+        const KINDS: usize = 4096;
+        let mut kinds = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (s.len, s.bind, s.flags);
+        if kinds.len() < KINDS || kinds.contains_key(&key) {
+            tell(kinds.entry(key).or_default());
+        }
+    }
+
+    /// How many of the bytes an unlock sent are the same ones as at the unlock before.
+    fn said_before(&self, address: u64, source: &[u8]) -> u64 {
+        /// Buffers there is room for.
+        const BUFFERS: usize = 256;
+        let key = (address, source.len() as u64);
+        let mut all = self.guarded.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() >= BUFFERS && !all.contains_key(&key) {
+            return 0;
+        }
+        let sums = all.entry(key).or_default();
+        // SAFETY: the caller has seen to it that the processor has these instructions.
+        unsafe {
+            if sums.is_empty() {
+                sum_blocks(source, sums);
+                return 0;
+            }
+            let mut new = 0;
+            let _ = upload_sums(source, sums, |_, run| {
+                new += run.len() as u64;
+                Ok(())
+            });
+            key.1 - new
+        }
+    }
+
+    /// The kinds that cost most.
+    fn kinds(&self) -> String {
+        /// How many are told of.
+        const TOLD: usize = 12;
+        let kinds = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all: Vec<_> = kinds.iter().collect();
+        all.sort_unstable_by_key(|(key, k)| (std::cmp::Reverse(k.written + k.unchanged), **key));
+        let mib = |n: u64| n >> 20;
+        let told = all.iter().take(TOLD).map(|((len, bind, flags), k)| {
+            format!(
+                "{len} bytes bind {bind:#x} flags {flags:#x}: {} unlocks, {} MiB written, {} unchanged, {} guarded ({} of them said before)",
+                k.unlocks, mib(k.written), mib(k.unchanged), mib(k.guarded), mib(k.same)
+            )
+        });
+        format!("; {} kinds of buffers, the most first: [{}]", all.len(), told.collect::<Vec<_>>().join("; "))
+    }
+
     fn line(&self) -> String {
         let ms = |n: &AtomicU64| n.load(Relaxed) as f64 / 1e6;
         let mib = |n: &AtomicU64| n.load(Relaxed) >> 20;
@@ -1043,7 +1308,7 @@ impl Profile {
             mib(&self.seeded), mib(&self.diffed), mib(&self.first_unlock), mib(&self.stale_stamp), mib(&self.seed_copy),
             mib(&self.seed_failed), mib(&self.scanned), mib(&self.tile_only), mib(&self.uav_guarded), mib(&self.uav_skipped),
             mib(&self.live_guarded[0]), mib(&self.live_guarded[1])
-        )
+        ) + &self.kinds()
     }
 }
 
@@ -1097,6 +1362,7 @@ impl Buffers {
             space,
             books: Registry::new(says("LARP_PC_BUFFER_SHARDS")),
             diff_uav: says("LARP_PC_DIFF_UAV"),
+            sums: buffers_v3(),
             batch: says("LARP_PC_BUFFER_DIFF_BATCH"),
             handed: says("LARP_PC_BUFFER_HANDED"),
             pieces: says("LARP_PC_BUFFER_PIECES"),
@@ -1199,20 +1465,30 @@ impl Buffers {
         // SAFETY: the caller's CPU source. Never read the WC destination.
         let source = unsafe { std::slice::from_raw_parts(from as *const u8, n) };
         let stamp = entry.stamp.load(Acquire);
-        if shadow.stamp != Some(stamp) || shadow.data.len() != n {
+        let known = if self.sums { shadow.sums.len() == n.div_ceil(CHUNK) } else { shadow.data.len() == n };
+        if shadow.stamp != Some(stamp) || !known {
             // Observe one successful unlock before reserving memory. A stale stamp always forces
             // a full upload. Seed first so Space can read the cached snapshot instead of the title again.
             let repeated = shadow.stamp.take().is_some();
-            let stale = shadow.data.len() == n;
+            let stale = known;
             shadow.data.clear();
+            shadow.sums.clear();
             let seeded = repeated && timed(profile.map(|p| &p.seed_ns), || {
+                if self.sums {
+                    if shadow.sums.try_reserve_exact(n.div_ceil(CHUNK)).is_err() {
+                        return false;
+                    }
+                    // SAFETY: sums is only set where the processor has these instructions.
+                    unsafe { sum_blocks(source, &mut shadow.sums) };
+                    return true;
+                }
                 if shadow.data.try_reserve_exact(n).is_err() {
                     return false;
                 }
                 shadow.data.extend_from_slice(source);
                 true
             });
-            let written = if seeded {
+            let written = if seeded && !self.sums {
                 // SAFETY: a private copy of the entire live range.
                 unsafe { self.put(address, shadow.data.as_ptr() as usize, len) }
             } else {
@@ -1225,7 +1501,7 @@ impl Buffers {
                 shadow.tile_stamp = self.space.stamp(address, len);
                 p.seeded.fetch_add(written, Relaxed);
                 // Disjoint reasons for the full upload. Only seed_copy and
-                // stale_stamp actually copied a snapshot into CPU memory.
+                // stale_stamp actually took a snapshot (or its sums).
                 let reason = match (repeated, seeded, stale) {
                     (false, _, _) => &p.first_unlock,
                     (_, false, _) => &p.seed_failed,
@@ -1249,8 +1525,9 @@ impl Buffers {
         }
         let mut batch = Written::batch(address, len);
         let mut written = 0;
+        let Shadow { data, sums, .. } = &mut *shadow;
         let result = timed(profile.map(|p| &p.diff_ns), || {
-            upload_dirty(source, &mut shadow.data, |first, span| {
+            let send = |first: usize, span: &[u8]| {
                 let at = address + first as u64;
                 let size = span.len() as u64;
                 timed(profile.map(|p| &p.span_ns), || {
@@ -1266,7 +1543,13 @@ impl Buffers {
                 })?;
                 written += size;
                 Ok(())
-            })
+            };
+            if self.sums {
+                // SAFETY: as above: the processor has these instructions.
+                unsafe { upload_sums(source, sums, send) }
+            } else {
+                upload_dirty(source, data, send)
+            }
         });
         if let Err(why) = result {
             drop(batch);
@@ -1293,7 +1576,7 @@ impl Buffers {
         }
         shadow.observe(written, len, || self.space.direct_upload(address, len));
         if shadow.bypass {
-            shadow.data = Vec::new();
+            (shadow.data, shadow.sums) = (Vec::new(), Vec::new());
             self.counts.bypasses.fetch_add(1, Relaxed);
         } else {
             shadow.stamp = Some(if written == 0 { stamp } else { entry.stamp.load(Acquire) });
@@ -1476,6 +1759,10 @@ impl Buffers {
         let began = Instant::now();
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
+        if !s.texture() {
+            // SAFETY: the caller's: the lock is open still, and to write.
+            unsafe { super::long_noise::hand_over(from, object, s.len, get(lock + 0x20)) };
+        }
         if self.space.in_arena(s.address) {
             // Only a lock on this very buffer can narrow the cached frame heap's write-back. In particular, keep texture rows whole.
             let range = if self.arena_parts && !s.texture() && self.space.title_address(from as u64) == s.address {
@@ -1563,6 +1850,7 @@ impl Buffers {
         let shadows = candidate.filter(|_| backing == Some(ShadowBacking::Separate));
         let locks = self.profile.as_ref().map(|p| &p.shadow_lock_ns);
         let entry = shadows.and_then(|shadows| timed(locks, || shadows.entry(address, len)));
+        let compared = entry.is_some();
         let written = if let Some(entry) = entry {
             // SAFETY: a complete unlock of a held CPU input. The engine owns this write window.
             let written = unsafe { self.put_diffed(&s, from, &entry) };
@@ -1596,6 +1884,23 @@ impl Buffers {
             p.unlocked(&s, partial, written);
         }
         self.took(began);
+        if let Some(p) = &self.profile {
+            let guarded = if candidate.is_some() && shadows.is_none() { written } else { 0 };
+            // (Not among the times: a run without the profile has none of it.)
+            let same = if guarded != 0 && self.sums {
+                // SAFETY: the whole buffer, which was just read. It is the caller's until this returns.
+                p.said_before(address, unsafe { std::slice::from_raw_parts(from as *const u8, len as usize) })
+            } else {
+                0
+            };
+            p.of_kind(&s, |k| {
+                k.unlocks += 1;
+                k.written += written;
+                k.unchanged += if compared { len.saturating_sub(written) } else { 0 };
+                k.guarded += guarded;
+                k.same += same;
+            });
+        }
     }
 
     /// The processor wrote a buffer's bytes without a lock (the engine's copies of vertices for its editor).
@@ -1781,6 +2086,15 @@ mod tests {
 
     fn sparse_unit() -> usize {
         if buffer_simd_opt() && (!std::is_x86_feature_detected!("avx2") || says("LARP_PC_BUFFER_DIFF_OPT2")) { 64 } else { CHUNK }
+    }
+
+    /// What one changed byte sends in an unlock.
+    fn unlock_unit() -> usize {
+        if buffers_v3() { CHUNK } else { sparse_unit() }
+    }
+
+    fn can_sum() -> bool {
+        std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("avx")
     }
 
     /// Memory at an address of the title's, for good.
@@ -1969,6 +2283,128 @@ mod tests {
                     assert_eq!(unsafe { update_avx2(src, &mut c[3..3 + n], None) }, mask);
                     assert_eq!(b, c);
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx512_matches_avx2_at_every_alignment_and_tail() {
+        if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2")) {
+            return;
+        }
+        let source: Vec<_> = (0..PAGE + 64).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let mut expected = vec![0xcc; PAGE + 128];
+        let mut actual = expected.clone();
+        for from in 0..64 {
+            for tail in (0..CHUNK).step_by(17).chain([CHUNK - 1]) {
+                let to = 1 + (from + tail) % 64;
+                let n = PAGE - CHUNK + tail;
+                let src = &source[from..from + n];
+                expected[to..to + n].copy_from_slice(src);
+                // Exercise 0, 1, 2, 3, and 4 dirty lines per 256-byte block.
+                for pattern in [0u8, 0b0001, 0b0101, 0b1011, 0b1111] {
+                    if pattern & 1 != 0 { expected[to + 3] ^= 1; }
+                    if pattern & 2 != 0 { expected[to + 64 + 5] ^= 2; }
+                    if pattern & 4 != 0 { expected[to + 128 + 7] ^= 4; }
+                    if pattern & 8 != 0 { expected[to + 192 + 9] ^= 8; }
+                    if tail > 0 { expected[to + n - 1] ^= 0x80; }
+                    actual.copy_from_slice(&expected);
+                    // SAFETY: AVX2 and AVX-512F checked above; equal-length slices.
+                    let (e_b, e_l) = unsafe { scan_avx2::<true>(src, &mut expected[to..to + n], None) };
+                    let (a_b, a_l) = unsafe { scan_avx512::<true>(src, &mut actual[to..to + n], None) };
+                    assert_eq!((a_b, a_l), (e_b, e_l), "from={from} tail={tail} pat={pattern:#b}");
+                    assert_eq!(actual, expected, "bytes mismatch from={from} tail={tail} pat={pattern:#b}");
+                    // Second pass must be clean.
+                    let (z_b, z_l) = unsafe { scan_avx512::<true>(src, &mut actual[to..to + n], None) };
+                    assert_eq!((z_b, z_l), (0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "AVX-512F vs AVX2 diff benchmark, run with --release --ignored --nocapture"]
+    #[cfg(target_arch = "x86_64")]
+    fn bench_diff_avx512_vs_avx2() {
+        if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2")) {
+            println!("AVX-512F or AVX2 unavailable");
+            return;
+        }
+        #[target_feature(enable = "avx2")]
+        unsafe fn run_avx2(source: &[u8], shadow: &mut [u8]) -> u64 {
+            let mut acc = 0u64;
+            for (page, src) in source.chunks(PAGE).enumerate() {
+                let base = page * PAGE;
+                let (dst, rest) = shadow[base..].split_at_mut(src.len());
+                let ahead = source.get(base + src.len()..base + src.len() + PAGE).zip(rest.get(..PAGE));
+                let (b, l) = unsafe { scan_avx2::<true>(src, dst, ahead) };
+                acc ^= u64::from(b) ^ l;
+            }
+            acc
+        }
+        #[target_feature(enable = "avx512f")]
+        unsafe fn run_avx512(source: &[u8], shadow: &mut [u8]) -> u64 {
+            let mut acc = 0u64;
+            for (page, src) in source.chunks(PAGE).enumerate() {
+                let base = page * PAGE;
+                let (dst, rest) = shadow[base..].split_at_mut(src.len());
+                let ahead = source.get(base + src.len()..base + src.len() + PAGE).zip(rest.get(..PAGE));
+                let (b, l) = unsafe { scan_avx512::<true>(src, dst, ahead) };
+                acc ^= u64::from(b) ^ l;
+            }
+            acc
+        }
+        use std::hint::black_box;
+        const RUNS: usize = 11;
+        for bytes in [64usize << 10, 256 << 10, 1 << 20, 4 << 20, 64 << 20] {
+            let iters = (64usize << 20) / bytes;
+            let mut src = vec![0x5au8; bytes];
+            let mut base_shadow = vec![0x5au8; bytes];
+            let mut shadow = vec![0u8; bytes];
+            for percent in [0u32, 1, 13, 100] {
+                for (i, block) in src.chunks_exact_mut(CHUNK).enumerate() {
+                    let dirty = (i as u32).wrapping_mul(0x9e37_79b9) % 100 < percent;
+                    block.fill(if dirty { 0xa5 } else { 0x5a });
+                    base_shadow[i * CHUNK..(i + 1) * CHUNK].fill(0x5a);
+                }
+                let mut times = [[0.0f64; RUNS]; 2];
+                for r in 0..RUNS {
+                    for which in [r % 2, 1 - r % 2] {
+                        if percent != 0 {
+                            shadow.copy_from_slice(&base_shadow);
+                        }
+                        let start = Instant::now();
+                        let mut acc = 0u64;
+                        for _ in 0..iters {
+                            if percent != 0 && iters > 1 {
+                                shadow.copy_from_slice(&base_shadow);
+                            }
+                            let res = unsafe {
+                                if which == 0 {
+                                    run_avx2(black_box(&src), black_box(&mut shadow))
+                                } else {
+                                    run_avx512(black_box(&src), black_box(&mut shadow))
+                                }
+                            };
+                            acc ^= res;
+                        }
+                        black_box(acc);
+                        times[which][r] = start.elapsed().as_secs_f64();
+                    }
+                }
+                for t in &mut times {
+                    t.sort_unstable_by(f64::total_cmp);
+                }
+                let total_gib = (bytes * iters) as f64 / (1u64 << 30) as f64;
+                let avx2 = total_gib / times[0][RUNS / 2];
+                let avx512 = total_gib / times[1][RUNS / 2];
+                println!(
+                    "diff {:>4} KiB | {:>3}% dirty | avx2={avx2:>6.2} GiB/s | avx512={avx512:>6.2} GiB/s ({:.2}x)",
+                    bytes >> 10,
+                    percent,
+                    avx512 / avx2,
+                );
             }
         }
     }
@@ -2259,6 +2695,292 @@ mod tests {
         });
         assert_eq!(failed, Err("failed span".into()));
         assert_eq!(calls, 2);
+    }
+
+    /// Bytes from nowhere in particular, the same ones each time.
+    fn dice(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |below| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % below
+        }
+    }
+
+    #[test]
+    fn blocks_that_differ_have_sums_that_differ_in_either_half() {
+        if !can_sum() {
+            return;
+        }
+        let mut next = dice(0x9e37_79b9_7f4a_7c15);
+        let mut blocks = std::collections::HashSet::new();
+        let ramp: [u8; CHUNK] = std::array::from_fn(|i| i as u8);
+        let floats: [u8; CHUNK] = std::array::from_fn(|i| (i as f32 / 4.0).floor().mul_add(0.25, 1.0).to_le_bytes()[i % 4]);
+        let any: [u8; CHUNK] = std::array::from_fn(|_| next(256) as u8);
+        for base in [[0; CHUNK], [0xff; CHUNK], ramp, floats, any] {
+            blocks.insert(base);
+            // Each bit, and each word of 4 and of 16 bytes in the place of another.
+            for bit in 0..8 * CHUNK {
+                let mut b = base;
+                b[bit / 8] ^= 1 << (bit % 8);
+                blocks.insert(b);
+            }
+            for size in [4, 16] {
+                for (i, j) in (0..CHUNK / size).flat_map(|i| (0..i).map(move |j| (i * size, j * size))) {
+                    let mut b = base;
+                    (0..size).for_each(|n| b.swap(i + n, j + n));
+                    blocks.insert(b);
+                }
+            }
+            // The same change at two places, as when an index or a number that is there twice goes up.
+            for change in [1u32, 0x8000_0000, 0x3f80_0000, 0xffff_ffff, 0x0301_0102] {
+                for (i, j) in (0..CHUNK / 4).flat_map(|i| (0..i).map(move |j| (4 * i, 4 * j))) {
+                    for add in [false, true] {
+                        let mut b = base;
+                        for at in [i, j] {
+                            let word: &mut [u8; 4] = (&mut b[at..at + 4]).try_into().unwrap();
+                            let old = u32::from_le_bytes(*word);
+                            *word = if add { old.wrapping_add(change) } else { old ^ change }.to_le_bytes();
+                        }
+                        blocks.insert(b);
+                    }
+                }
+            }
+        }
+        assert!(blocks.len() > 80_000);
+        // SAFETY: the instructions are there.
+        let sums: Vec<_> = blocks.iter().map(|b| unsafe { block_sum(b) }).collect();
+        for half in [0, 64] {
+            let seen: std::collections::HashSet<_> = sums.iter().map(|s| (s >> half) as u64).collect();
+            assert_eq!(seen.len(), blocks.len(), "bits {half} and on");
+        }
+        // The end of a buffer: each byte of each length counts.
+        for n in 1..CHUNK {
+            let mut tail = ramp[..n].to_vec();
+            // SAFETY: as above.
+            let before = unsafe { tail_sum(&tail) };
+            tail[n - 1] ^= 0x40;
+            assert_ne!(unsafe { tail_sum(&tail) }, before, "{n} bytes");
+        }
+    }
+
+    #[test]
+    fn sums_send_the_runs_that_a_look_at_every_byte_finds() {
+        if !can_sum() {
+            return;
+        }
+        let mut next = dice(0x1234_5678_9abc_def1);
+        for n in [1, CHUNK - 1, CHUNK, PAGE, PAGE + 1, FLUSH_SPAN - 1, FLUSH_SPAN, FLUSH_SPAN + 1, 3 * FLUSH_SPAN + PAGE + 193] {
+            for from in [0, 1, 16, 61] {
+                let mut memory = vec![0u8; from + n];
+                let source = &mut memory[from..];
+                source.fill_with(|| next(256) as u8);
+                let (mut shadow, mut card, mut sums) = (source.to_vec(), source.to_vec(), Vec::new());
+                // SAFETY: the instructions are there, here and below.
+                unsafe { sum_blocks(source, &mut sums) };
+                for density in [0, 1, 30, 97, 100, 100, 0] {
+                    for block in source.chunks_mut(CHUNK) {
+                        if next(100) < density {
+                            let at = next(block.len() as u64) as usize;
+                            block[at] ^= 1 << next(8);
+                        }
+                    }
+                    let (mut want, mut runs) = (Vec::new(), Vec::new());
+                    upload_pages::<false>(source, &mut shadow, |a, b, _| (update_scalar(a, b), 0), |at, bytes| {
+                        want.push((at, bytes.len()));
+                        Ok(())
+                    }).unwrap();
+                    unsafe {
+                        upload_sums(source, &mut sums, |at, bytes| {
+                            card[at..at + bytes.len()].copy_from_slice(bytes);
+                            runs.push((at, bytes.len()));
+                            Ok(())
+                        })
+                    }.unwrap();
+                    assert_eq!(runs, want, "{n} bytes, {density}% changed");
+                    assert!(card == *source);
+                }
+                unsafe { upload_sums(source, &mut sums, |_, _| panic!("unchanged")) }.unwrap();
+                source.iter_mut().for_each(|b| *b ^= 1);
+                let mut calls = 0;
+                let failed = unsafe {
+                    upload_sums(source, &mut sums, |_, _| {
+                        calls += 1;
+                        Err("failed span".into())
+                    })
+                };
+                assert_eq!((failed, calls), (Err("failed span".into()), 1));
+            }
+        }
+    }
+
+    /// Whatever can change the card's bytes behind an unlock, in no order: the title's writes under three objects that overlap, the card's
+    /// own with and without word of them, parts, reads, aliases and remakes. After each step the card has to have what the title expects.
+    #[test]
+    fn unlocks_with_sums_and_with_copies_never_leave_old_bytes_on_the_card() {
+        let Some(gpu) = checked_gpu() else { return };
+        const LEN: usize = 2 * GRANULE as usize + 5 * CHUNK + 16;
+        for sums in [true, false].into_iter().filter(|&sums| !sums || can_sum()) {
+            let mut space = Space::new(&gpu.device).unwrap();
+            space.shadows = Some(Shadows::new(Limits::WIDE));
+            let space = Arc::new(space);
+            let mut buffers = Buffers::new(space.clone(), Box::new(|_| {}), Box::new(|_, _| {}));
+            (buffers.sums, buffers.diff_uav) = (sums, true);
+            // Across two seams of the card's tiles.
+            let from = memory(0x9_5400_0000 + usize::from(sums) * 0x100_0000, 4 * GRANULE as usize) + GRANULE as usize - 16;
+            // All of it, the first half as something the card may write, and the end. No two begin at the same place.
+            let ranges = [(0, LEN), (16, LEN / 2 & !15), (LEN - 3 * PAGE - 16, 3 * PAGE + 16)];
+            let objects = [1, 0x81, 2].iter().zip(ranges).map(|(&bind, (at, len))| object(from + at, len as u32, 1, bind, 0)).collect::<Vec<_>>();
+            let ids: Vec<_> = objects.iter().map(|o| o.as_ptr() as usize).collect();
+            let mut next = dice(0xdead_beef_cafe_f00d);
+            let mut title = vec![0x5au8; LEN];
+            // SAFETY: the test owns this memory, the objects over it and every lock, here and below.
+            unsafe { std::ptr::copy_nonoverlapping(title.as_ptr(), from as *mut u8, LEN) };
+            ids.iter().for_each(|&id| unsafe { buffers.created(id) });
+            let mut card = title.clone();
+            let (window, place) = space.place(from as u64).unwrap();
+            let mut guarded = false;
+            for step in 0..500 {
+                let which = next(3) as usize;
+                let (at, len) = ranges[which];
+                let unlock = |range: [u64; 2], mode| unsafe { buffers.unlocked(lock(from + at, ids[which], range, mode).as_ptr() as usize) };
+                // Where the card or an alias writes.
+                let spot = next(LEN as u64 - 64) as usize;
+                match next(40) {
+                    0 => {
+                        // The card, with word of it before.
+                        buffers.invalidate((from + spot) as u64, 64);
+                        gpu.write_buffer(window, place + spot as u64, &[step as u8; 64]);
+                        card[spot..spot + 64].fill(step as u8);
+                    }
+                    1 => {
+                        // Through a root view, which has no end.
+                        buffers.root_uav((from + spot) as u64);
+                        gpu.write_buffer(window, place + LEN as u64 - 8, &[step as u8; 8]);
+                        card[LEN - 8..].fill(step as u8);
+                    }
+                    2 if step > 300 => {
+                        // Through a view in a table. Only its making is told, never its use.
+                        let end = LEN - PAGE;
+                        if !std::mem::replace(&mut guarded, true) {
+                            space.unordered_view((from + end) as u64, 32);
+                        }
+                        gpu.write_buffer(window, place + end as u64, &[step as u8; 32]);
+                        card[end..end + 32].fill(step as u8);
+                    }
+                    3 => {
+                        // Somebody else's bytes of the title's.
+                        unsafe { space.write((from + spot) as u64, [step as u8; 64].as_ptr(), 64) }.unwrap();
+                        card[spot..spot + 64].fill(step as u8);
+                    }
+                    4 => unlock([0, 0], 1),
+                    5 => {
+                        let begin = next(len as u64 - 1);
+                        let end = begin + 1 + next(len as u64 - begin);
+                        let end = end.min(len as u64);
+                        unlock([begin, end], 2);
+                        let part = at + begin as usize..at + end as usize;
+                        card[part.clone()].copy_from_slice(&title[part]);
+                    }
+                    6 => {
+                        unsafe { buffers.created(ids[which]) };
+                        card[at..at + len].copy_from_slice(&title[at..at + len]);
+                    }
+                    turn => {
+                        // An unlock, mostly of what is there already.
+                        for _ in 0..[0, 0, 0, 1, 7, 90][turn as usize % 6] {
+                            let to = at + next(len as u64) as usize;
+                            title[to] = next(256) as u8;
+                            put(from + to, title[to]);
+                        }
+                        unlock([0, 0], 2);
+                        card[at..at + len].copy_from_slice(&title[at..at + len]);
+                    }
+                }
+                assert!(gpu.read_buffer(window, place, LEN as u64) == card, "step {step}, sums {sums}");
+            }
+            assert!(guarded && buffers.counts.skipped.load(Relaxed) > 16 * LEN as u64, "{}", buffers.line());
+            ids.iter().for_each(|&id| buffers.released(id));
+            assert!(buffers.whys.lock().unwrap().is_empty());
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
+    }
+
+    /// As many unlocked bytes as a frame in the city has that say nothing new (13.9 MiB), while the rest of the frame goes through the processor's
+    /// caches in between.
+    #[test]
+    #[ignore = "CPU time of unlocks into the card's mapped memory, run optimized with --ignored --nocapture"]
+    fn unlock_cost_with_sums_and_with_copies() {
+        const LEN: usize = 392 << 10;
+        const MANY: usize = 36;
+        const RUNS: usize = if cfg!(debug_assertions) { 3 } else { 61 };
+        let gpu = checked_gpu().expect("a device");
+        assert!(can_sum());
+        let mut space = Space::new(&gpu.device).unwrap();
+        space.shadows = Some(Shadows::new(Limits::WIDE));
+        let space = Arc::new(space);
+        let sets = [false, true].map(|sums| {
+            let mut buffers = Buffers::new(space.clone(), Box::new(|_| {}), Box::new(|_, _| {}));
+            buffers.sums = sums;
+            let from = memory(0x9_6000_0000 + usize::from(sums) * 0x400_0000, LEN * MANY);
+            let objects: Vec<_> = (0..MANY).map(|i| object(from + i * LEN, LEN as u32, 1, 1, 0)).collect();
+            // SAFETY: the test's own objects and memory, here and below.
+            objects.iter().for_each(|o| unsafe { buffers.created(o.as_ptr() as usize) });
+            (buffers, from, objects)
+        });
+        let mut others = vec![1u8; 96 << 20];
+        // Bytes changed, one in each so many blocks; whether the title wrote all of it just before, the same bytes for the most part.
+        for (every, written) in [(0, false), (0, true), (1024, false), (16, false), (16, true), (3, true)] {
+            let mut times = [[0.0; RUNS]; 2];
+            let sent = |b: &Buffers| b.counts.bytes.load(Relaxed);
+            let mut before = [0; 2];
+            for run in 0..RUNS + 3 {
+                for way in [run % 2, 1 - run % 2] {
+                    let (buffers, from, objects) = &sets[way];
+                    others.iter_mut().step_by(LINE).for_each(|b| *b = b.wrapping_add(1));
+                    if run == 3 {
+                        before[way] = sent(buffers);
+                    }
+                    let mut time = std::time::Duration::ZERO;
+                    for (i, o) in objects.iter().enumerate() {
+                        let at = from + i * LEN;
+                        // SAFETY: as above.
+                        let bytes = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+                        if written {
+                            for word in bytes.as_chunks_mut::<32>().0 {
+                                *word = std::hint::black_box(*word);
+                            }
+                        }
+                        if every != 0 {
+                            (i % every..LEN / CHUNK).step_by(every).for_each(|b| bytes[b * CHUNK + 5] ^= 1);
+                        }
+                        let locked = lock(at, o.as_ptr() as usize, [0, 0], 2);
+                        let began = Instant::now();
+                        unsafe { buffers.unlocked(locked.as_ptr() as usize) };
+                        time += began.elapsed();
+                    }
+                    if run >= 3 {
+                        times[way][run - 3] = time.as_secs_f64() * 1e3;
+                    }
+                }
+            }
+            let [old, new] = times.map(|mut t| {
+                t.sort_unstable_by(f64::total_cmp);
+                [t[RUNS / 2], t[RUNS / 10]]
+            });
+            let kib = [0, 1].map(|w| (sent(&sets[w].0) - before[w]) / RUNS as u64 >> 10);
+            println!(
+                "one block in {every} changed, just written {written}: copies {:.3} ms a frame ({:.3} for the best tenth, {} KiB sent), sums {:.3} ({:.3}, {} KiB)",
+                old[0], old[1], kib[0], new[0], new[1], kib[1]
+            );
+            for (_, from, _) in &sets {
+                let (window, place) = space.place(*from as u64).unwrap();
+                // SAFETY: as above.
+                let title = unsafe { std::slice::from_raw_parts(*from as *const u8, LEN * MANY) };
+                assert!(gpu.read_buffer(window, place, (LEN * MANY) as u64) == title);
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
@@ -2759,6 +3481,32 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_names_the_buffers_and_what_they_said_before() {
+        let p = Profile::default();
+        for (n, len) in [(1, 64), (3, 4096), (2, 64)] {
+            p.of_kind(&Seen { address: n, len, bind: 0x188, flags: 0x168d }, |k| {
+                k.unlocks += 1;
+                k.written += n << 20;
+                k.guarded += n << 20;
+                k.same += 1 << 20;
+            });
+        }
+        let line = p.kinds();
+        let [first, second] = ["64 bytes bind 0x188 flags 0x168d: 2 unlocks, 3 MiB written, 0 unchanged, 3 guarded (2 of them said before)",
+            "4096 bytes bind 0x188 flags 0x168d: 1 unlocks, 3 MiB written, 0 unchanged, 3 guarded (1 of them said before)"].map(|k| line.find(k));
+        assert!(first.is_some() && first < second, "{line}");
+        assert!(line.contains("2 kinds of buffers") && p.line().ends_with(&line));
+        if can_sum() {
+            let mut bytes = vec![7u8; 3 * CHUNK + 5];
+            let len = bytes.len() as u64;
+            assert_eq!([p.said_before(16, &bytes), p.said_before(16, &bytes), p.said_before(32, &bytes)], [0, len, 0]);
+            bytes[CHUNK] = 8;
+            bytes[3 * CHUNK] = 9;
+            assert_eq!([p.said_before(16, &bytes), p.said_before(16, &bytes)], [2 * CHUNK as u64, len]);
+        }
+    }
+
+    #[test]
     fn full_tables_and_dense_bypasses_still_upload_and_are_profiled_separately() {
         let Some(gpu) = checked_gpu() else { return };
         let mut space = Space::new(&gpu.device).unwrap();
@@ -2930,8 +3678,8 @@ mod tests {
         assert_eq!(p.stale_stamp.load(Relaxed), 0);
         assert_eq!(p.scanned.load(Relaxed), 16 * len);
         assert_eq!(p.tile_only.load(Relaxed), 8 * len);
-        assert_eq!(p.uav_skipped.load(Relaxed), 16 * len - 8 * sparse_unit() as u64);
-        assert_eq!(p.diffed.load(Relaxed), 8 * sparse_unit() as u64);
+        assert_eq!(p.uav_skipped.load(Relaxed), 16 * len - 8 * unlock_unit() as u64);
+        assert_eq!(p.diffed.load(Relaxed), 8 * unlock_unit() as u64);
         let (window, place) = space.place(a as u64).unwrap();
         // A CPU alias which is not a Buffers unlock writes the last byte of a.
         // The next unchanged unlock must repair it, but leave b's seed valid.
@@ -2941,7 +3689,7 @@ mod tests {
         unlock(1);
         assert_eq!(p.stale_stamp.load(Relaxed), len);
         assert_eq!(p.seeded.load(Relaxed), 5 * len);
-        assert_eq!(p.unlock.load(Relaxed), 5 * len + 8 * sparse_unit() as u64);
+        assert_eq!(p.unlock.load(Relaxed), 5 * len + 8 * unlock_unit() as u64);
         assert_eq!(gpu.read_buffer(window, place, len), data);
         // A lengthless root binding can write inside a and all the way into b.
         // Reusing the same root address after re-seeding must notify again.
@@ -3153,7 +3901,7 @@ mod tests {
                 expected[64..128].fill(0x65);
                 put(from + 64, [0x65u8; 64]);
                 unlock();
-                let unit = sparse_unit() as u64;
+                let unit = unlock_unit() as u64;
                 assert_eq!(p.unlock.load(Relaxed) - initial, unit);
                 assert_eq!(read(), expected);
                 expected[len - 1] = 0xab;
@@ -3222,7 +3970,7 @@ mod tests {
             put(from + i, expected[i]);
         }
         all();
-        assert_eq!(bytes() - before.0, (FLUSH_SPAN - CHUNK + 3 * sparse_unit() + 16) as u64);
+        assert_eq!(bytes() - before.0, (FLUSH_SPAN - CHUNK + 3 * unlock_unit() + 16) as u64);
         if buffers.batch {
             assert_eq!(writes() - before.1, 1);
             assert_eq!(stamp() - before.2, 3, "one publication per dirty tile");

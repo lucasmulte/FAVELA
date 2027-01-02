@@ -1,82 +1,108 @@
 # Tequila-FPS Changelog (`CHANGELOG-FPS.md`)
 
-All performance changes in **Tequila-FPS v1.0.0 Wave 4** are strictly host-only Rust/D3D12 runtime optimizations built on upstream [**Tequila Native v1.0.0**](https://git.gtahub.st/github/recompdev--tequila) (`e5ae11a5`, GPL-3.0-or-later) with **`0` shader, `.dxil`, or `render.pack` diff lines**.
+All performance changes in **Tequila-FPS v1.0.0** are strictly host-only Rust/D3D12 runtime optimizations built on upstream [**Tequila Native v1.0.0**](https://git.gtahub.st/github/recompdev--tequila) (`e5ae11a5`, GPL-3.0-or-later) with **`0` shader, `.dxil`, or `render.pack` diff lines**.
+
+---
+
+## v1.0.0 Wave 6 + Zero-Leakage 6-Regime Weighted LLVM 23.1.6 PGO-6 (`cc9fd6e9`)
+
+### Highlights (10 Wave 6 Commits + Pruned Levers)
+
+- **New Tier-0 & Tier-1 host optimizations:**
+  - `TEQUILA_SUBMIT_WAIT_ELIDE` (`render/submit.rs`, `render/objects.rs`): 5-queue pre-flush wait elision, batched `go_batch`, and batched command-list return.
+  - `TEQUILA_RT_SHARED_SCRATCH` (`render/rays.rs`, `render/structures.rs`, `render/rr.rs`, `render/estimate.rs`): shared 64 MiB graphics-queue RT scratch buffer.
+  - `TEQUILA_VIEWS_COMING_EXACT` (`render/views.rs`): exact 2-level `is_coming` mask, PT-off dirty gate, zero-RMW `ALL=0` path, and Ray Reconstruction bind parity.
+  - `TEQUILA_SL_TAG_NULL_CMD` (`render/streamline.rs`): omit `cmdBuffer` for `VALID_UNTIL_PRESENT` Streamline tags.
+  - `TEQUILA_RECORDER_FAST_CELL` (`render/recorder.rs`): avoid `None` `Arc` drop glue in `bind_targets`, zero-size `Cell` generation counter, and boxed legacy fallback maps.
+  - `TEQUILA_PLACES_OWN_GUARD` (`render/places.rs`): fast relaxed zero-check guard on `Places::own`.
+  - `TEQUILA_JOB_ROOM_4X` (`engine/job_room.rs`): 4x job room pools.
+  - `TEQUILA_ORDER_READY_FIX` (`engine/order.rs`): `ready_at` cap and `Took::taken` fix.
+  - `TEQUILA_FUTEX_FAST_WAKE` (`engine/futex.rs`): fast futex wake path.
+  - `TEQUILA_UPLOAD_CHUNKS_SCALE` (`render/files_card.rs`): RAM-scaled texture upload chunks.
+  - `TEQUILA_STREAMED_ADAPTIVE_KEPT` (`system/streamed.rs`, Tier 1): adaptive RAM-scaled stream cache cap and waiter-gated wakeups.
+  - `LARP_X3D_CCD` (`system/threads.rs`, default `auto`, `auto|ccd<N>|off`): soft CPU-set placement for dual-CCD Ryzen X3D CPUs (disabled by `TEQUILA_FPS_ALL=0`).
+  - `TEQUILA_XMA_FAST_LOOP` (`larp-formats/src/xma.rs`): `#[inline(always)]` `Bits::bit`/`signed`.
+  - `TEQUILA_BUFFER_DEADLINE_20FPS` (`engine/buffer_deadline.rs`): promoted to an individual Wave 6 toggle.
+- **Benchmark & Visual QA harness (opt-in, never gated by `TEQUILA_FPS_ALL`):**
+  - `LARP_BENCH_HDR_BEND` (`scene/route/bench.rs`): opt-in HDR highlight-bend verification hook during visual-audit captures, alongside stationary settle/post-snap burst QA, cluster/AABB/firefly checks, and `1080p CPU-bound` / `4K Non-PT Raster` profiles.
+- **Cache-guard cleanup & 2-binary ZIP packaging:**
+  - Removed `LARP_DXCACHE_GUARD` (`a14f7f5b`) so global NVIDIA `DXCache` is never touched.
+  - Omitted 0-diff unsigned `native\tequila-native.exe` from both Wave 6 ZIPs so users keep official `v1.0.0`'s binary untouched.
+- **Pruned Wave 6 candidates (did not survive ablation/soundness gates):**
+  - `TEQUILA_CACHED_PIECES_PAD`, `TEQUILA_BUFFERS_SHARD_HINTS`, `TEQUILA_STORE_SLAB_SINGLE_IO`, `TEQUILA_REVERB_RADIX4_AVX2`, `TEQUILA_HOTSPOTS_SCAN64`, `TEQUILA_SEH_LOCAL_PROBE`, `TEQUILA_MAPPER_FAST_SIGNAL`, `TEQUILA_SCHED_SMT_BALANCE`, and `-EnableOrder`.
+- **Zero-leakage PGO-6 (`pgo6.profdata`):**
+  - Trained strictly on `pgo-diverse.route` + `pgo-cpu-stress.route` across 6 workload regimes (`3:3:1:1:1:1`), achieving **0% overlap** with `fast-screen`, `holdout-gate`, `ultra-gate`, and `visual-audit`.
+  - `8,200,968` B, `23,413` functions, `339,263` blocks, `1.76T` weighted execution count, crate hash `Cs965dHdIClRr`, **`0` PGO hash-mismatch warnings** (`1` benign LLVM startup-closure no-return-path notice in `start::install`).
+
+### Verified True 4-Way Ablation (`fast-screen`, `N=3`, 0% PGO Train Overlap)
+
+*Rig: RTX 4090 24 GB (driver `621.47`, ReBAR ON), 4K HDR10 RenoDX.4 + DLSS Ray Reconstruction, 8C/16T AMD Zen 3 (`znver3`), Windows 11, fixed benchmark save state.*
+
+| Arm (`N=3` unless noted) | `fast-screen` Avg (Mean ± SD) | 1% / 0.1% Low | `>=33ms` | `>=50ms` | GPU Util | `fast-drive-night` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Stock `v1.0.0`** | `44.92 ± 0.33` (warm `N=2`: `45.09 ± 0.22`) | `24.09` / `16.57` (warm: `26.78` / `22.17`) | `167.3` (warm: `159.0`) | `2.0` (warm: `1.0`) | `86.4%` | `38.05` |
+| **Fork No-PGO (`x86-64-v3`)** | `45.21 ± 0.35` (`+0.65%`) | `27.07` / `22.24` | `129.0` (`-22.9%`) | `1.3` | `87.6%` | `38.70` |
+| **Stock `v1.0.0` + PGO (`znver3`)** | `45.76 ± 0.19` (`+1.87%`) | `28.22` / `24.45` | `83.7` (`-50.0%`) | `0` | `88.5%` | `39.65` |
+| **Fork + PGO-6 `Universal x64`** | **`46.14 ± 0.15`** (`+2.72%`) | **`28.28` / `23.19`** | **`71.0`** (`-57.6%`) | `0.7` | `89.3%` | `40.25` |
+| **Fork + PGO-6 `Ryzen Zen 3`** | **`46.27 ± 0.02`** (`+3.01%`, `+1.11%` vs Stock+PGO) | **`29.18` / `25.40`** | **`51.7`** (`-69.1%`, `-38.2%` vs Stock+PGO) | **`0`** | `89.4%` | **`40.35`** |
+| *Fork `ALL=0` (`znver3` PGO-6, `N=1` sanity)* | *`45.22` (`+0.30` vs Stock, `-0.54` vs Stock+PGO)* | *`27.31` / `23.86`* | *`128`* | *`0`* | *`87.5%`* | *`38.80`* |
+
+### Verified Multi-Suite + Visual QA + Smoke Results
+
+*Wave 6 used the streamlined gate scope (`ultra-gate` and `4K DLAA` were omitted in Wave 6).*
+
+| Suite / Arm | Stock `v1.0.0` | Wave 6 + PGO-6 (`cc9fd6e9`) | Delta vs Stock |
+|---|---|---|---|
+| **Ryzen Zen 3 (`fast-screen`, `N=3`, 4K DLSS-Q)** | `44.92 ± 0.33` (warm `N=2`: `26.78` 1% / `22.17` 0.1% / `159.0` `>=33ms`) | **`46.27 ± 0.02`** (`46.30` peak; `29.18` 1% / `25.40` 0.1% / `51.7` `>=33ms` / **`0`** `>=50ms`) | **`+1.35 FPS` (`+3.01%`)**, **`+0.51 FPS` (`+1.11%`)** vs Stock+PGO, 1% **`+8.96%`**, 0.1% **`+14.57%`** (vs warm Stock), **`-69.1%`** `>=33ms` |
+| **Universal x64 (`fast-screen`, `N=3`, 4K DLSS-Q)** | `44.92 ± 0.33` (warm `N=2`: `26.78` 1% / `22.17` 0.1%) | **`46.14 ± 0.15`** (`46.31` peak; `28.28` 1% / `23.19` 0.1% / `71.0` `>=33ms`) | **`+1.22 FPS` (`+2.72%`)**, 1% **`+5.60%`**, 0.1% **`+4.60%`** (vs warm Stock), **`-57.6%`** `>=33ms` |
+| **1080p CPU-Bound (`N=2`, DLSS-P, Universal x64)** | `47.19 ± 0.24` (`26.75` 1% / `23.62` 0.1% / `194.5` `>=33ms`; Stock+PGO `znver3`: `49.27 ± 0.27`, `77.5` `>=33ms`) | **`49.78 ± 0.25`** (`49.95` peak; `29.31` 1% / `24.80` 0.1% / **`47.5`** `>=33ms`; `fdn 40.80` @ `68.3%` GPU) | **`+2.59 FPS` (`+5.49%`)**, **`+0.51 FPS` (`+1.04%`)** over Stock+PGO `znver3`, 1% **`+9.57%`**, **`-75.6%`** `>=33ms` |
+| **Unseen `4K holdout-gate` (`N=2` ABBA, Zen 3)** | `51.46 ± 0.00` (`37.73` 1% / `27.82` 0.1% / `4` `>=33ms` / `rec 12.21 ms` / `97.7%` GPU) | **`51.87 ± 0.06`** (`51.91` peak; `38.57` 1% / `28.95` 0.1% / `4` `>=33ms` / `rec 10.69 ms` / `98.4%` GPU) | **`+0.41 FPS` (`+0.80%`)**, 1% **`+2.23%`**, 0.1% **`+4.06%`**, `port-gellhorn-road` **`+2.47%`** |
+| **`4K 2x FG` (`fast-screen`, `N=1` paired, Zen 3)** | `41.54` base (`83.08` disp; `25.98` 1% / `20.93` 0.1% / `211` `>=33ms`) | **`42.78` base (`85.56` disp)** (`27.04` 1% / `20.45` 0.1% / **`108`** `>=33ms` / `1.98–2.0` pics/f) | **`+1.24` base (`+2.48` disp / `+2.99%`)**, 1% **`+4.08%`**, **`-48.8%`** `>=33ms`, `fdn` **`+5.60%`** |
+| **`4K Non-PT Raster` (`fast-screen`, `N=1` paired, Universal x64)** | `52.60` (`29.83` 1% / `24.28` 0.1% / `31` `>=33ms` / `rec 12.34 ms`) | **`54.18`** (`32.19` 1% / `27.39` 0.1% / **`9`** `>=33ms` / `rec 11.49 ms`) | **`+1.58 FPS` (`+3.00%`)**, 1% **`+7.91%`**, 0.1% **`+12.81%`**, **`-71.0%`** `>=33ms`, `fdn` **`+5.07%`** |
+| **Visual QA & 4-Corner Smoke** | Stock / `ALL=0` baseline (`--shots` captures pre-DLFG native frames only) | 3 visual pairs: 13 dynamic-world diffs (passing AI cars/headlights in zones 02/03/06/08/10 + lightning bolt in zone 09), manual 13/13 inspection confirmed **0 rendering defects** (`tSSIM 0.964–0.999`, `0` flicker/firefly); `c3-fg2x-rr` & `c4-4gb-gov` 8-frame bursts **`2/2 PASS`**; 4-Corner Smoke **4/4 OK** (`c1-async-off-8w` `48.30`, `c3-fg2x-rr` `43.89`, `c4-4gb-gov` `46.67`, `c6-6c12t-16gb-emu` `47.21`) | **`0` real ERROR, `0` `guard_lock`, `0` `waitCPUFence`, `0` `out_of_order`, `0` `rsync_mismatch`, `0` rearms, `0` `1x`** |
+
+### Verified Wave 6 PGO-6 Binary Metadata & SHA-256 Checksums
+
+*Note: `native\tequila-native.exe` has 0 diff lines vs upstream `v1.0.0` and is intentionally omitted from Wave 6 ZIPs so users keep official `v1.0.0`'s binary untouched.*
+
+| Binary | Target / Role | Size (Bytes) | SHA-256 |
+|---|---|---:|---|
+| `tequila.exe` | Host bootstrapper (`x86-64-v3`, `PARTS = &[]`, `native-pack` off) | `50,168,832` | `53C1043EDCECC409918F2EF8F3FBC0FB1E712972035AAD8B3D0F1A5574F8A6ED` |
+| `native\tequila_native.dll` *(Ryzen Zen 3)* | AMD Zen 3 `znver3` (PGO-6) | `30,768,640` | `C37D291FEEE423A68DF8FBC7F670DBFE87B4D96FA3E2050D40FB2AB1CA329B5B` |
+| `native\tequila_native.dll` *(Universal x64)* | Portable `x86-64-v3 +aes` (PGO-6) | `30,743,552` | `4BB23F5D5FE29A5CC35C7D474A553B23034AC1B3653B92A82B58B75CCF254E50` |
+
+---
+
+## v1.0.0 Wave 5 + Zero-Leakage 6-Regime Weighted LLVM 23.1.6 PGO-5 (`172f84b1`)
+
+### Highlights (Wave 5A + 5B + Blind-Audit Hardening)
+
+- **New Tier-0 & Tier-1 optimizations:**
+  - `TEQUILA_PRESSURE_LOCKFREE_STATS` (`render/pressure.rs`): lock-free atomic memory-pressure stats fast path.
+  - `TEQUILA_VIEWS_WORTH_PAGES` (`render/views.rs`): descriptor worth-page batching fast path.
+  - `TEQUILA_PT_SLOTS_DIRTY` (`render/views.rs`, `render/pt/gpu.rs`): dirty-tracked path-tracing descriptor slot updates with coalesced WC uploads.
+  - `TEQUILA_TARGETS_LIST_CACHE` (`render/targets.rs`): cached render-target list lookup.
+  - `TEQUILA_MODS_SCOPED_JOB_HOOKS` (`mods.rs`, `mods/job_code.rs`, Tier 1): RVA-scoped `HookMask` matching so a mod referencing one engine job address does not blanket-disable unrelated CPU job hooks.
+- **Blind-audit lifecycle & diff-hygiene hardening:**
+  - Added explicit clean shutdown (`AtomicBool` + bounded join) and `summary_line()` telemetry to the background `D3DSCache` WAL thread (`render/journal.rs` + `ending.rs`).
+  - Pruned dead/no-op code (`Views::told_word`, `LARP_PIPELINES_FAST_MADE`, `viewport_f32`/`quad_f32`), deduplicated `FastSum` and `is_fps_off`, and stripped non-crate bloat (`tests/holyroses/*.bcpack`, `examples/`, `tools/`, nested `Cargo.lock`) from `native/third-party/fast-bcpack-0.2.1/`.
+  - Logged all 26 active levers at startup in `start.rs::log_fps_switches()`.
+- **Zero-leakage PGO-5 (`pgo5.profdata`):**
+  - `8,187,320` B, `23,376` functions, `1.95T` weighted execution count, crate hash `Cs7ybcOkgARzO`, `0` LLVM PGO warnings on both `znver3` and `x86-64-v3 +aes`.
+- **Published reproducibility kit:** Added clean ASCII `.route` files, `.ini` profiles, `audit_logs.py`, `visual_mesh.py`, `test_tequila.ps1`, and `bench/PGO_REPRO.md`.
+
+### Verified Wave 5 PGO-5 Binary Metadata & SHA-256 Checksums
+
+| Binary | Target / Role | Size (Bytes) | SHA-256 |
+|---|---|---:|---|
+| `tequila.exe` | Host bootstrapper (`x86-64-v3`, `PARTS = &[]`, `native-pack` off) | `50,168,832` | `53C1043EDCECC409918F2EF8F3FBC0FB1E712972035AAD8B3D0F1A5574F8A6ED` |
+| `native\tequila-native.exe` | Native PE patcher (`x86-64-v3`) | `271,360` | `18DD2D17229251721440444F07BB6DF059AD9BA072F7D1C497B15F8C5096A1DB` |
+| `native\tequila_native.dll` *(Universal x64)* | Portable `x86-64-v3 +aes` (PGO-5) | `31,018,496` | `90E9D1A51017830CC7650510F45658787E354DC9463493AB17B795ABCF793CC2` |
+| `native\tequila_native.dll` *(Ryzen Zen 3)* | AMD Zen 3 `znver3` (PGO-5) | `31,022,080` | `5C17DEBB2ECC63EE13DEAD45DB1E09858BD5D3EBD4E783FCBB98107BF33F3A73` |
 
 ---
 
 ## v1.0.0 Wave 4 + 6-Regime Weighted LLVM 23.1.6 PGO-4 (`9e63b205`)
 
-### Commit Stack (`custom/tequila-fps-v100` on `v1.0.0` @ `e5ae11a5`)
-
-1. **`9cae38a2`** — `bench: port opt-in LARP_BENCH_ROUTE and frame-times CSV hooks to v1.0.0`
-   - Ported zero-overhead opt-in route benchmarking (`LARP_BENCH_ROUTE`, `LARP_BENCH_END`, `LARP_BENCH_SHOTS`, `LARP_FRAME_TIMES_CSV`).
-2. **`a503999e`** — `perf(v1.0.0): rebase non-superseded Wave 1-3 FPS stack onto Tequila Native v1.0.0`
-   - Clean rebase of non-superseded Wave 1–3 runtime improvements onto `v1.0.0` while preserving upstream `v1.0.0` `_V2` subsystems (`ORDER_V2`, `RECORDER_V2`, `VIEWS_V2`, `BUFFERS_V2`, `BARRIER_V2`, `RT_V2`, `DMA_FILES_V2`, `HAND_OVER`, `LARP_MEMORY_GOVERNOR`, `Flow::rides_cut`).
-   - Vendored `fast-bcpack 0.2.1` under `native/third-party/fast-bcpack-0.2.1` with safe high-water TLS scratch (`TEQUILA_BCPACK_FAST_SCRATCH`).
-3. **`45886fd9`** — `perf: prune 15 superseded v0.8.2 levers colliding with v1.0.0 _V2`
-   - Removed 15 legacy `v0.8.2` levers that overlapped or conflicted with upstream `v1.0.0`'s `_V2` subsystems across 15 renderer/engine modules (`order.rs`, `buffers.rs`, `cached.rs`, `commands.rs`, `layouts.rs`, `objects.rs`, `overlap.rs`, `rays.rs`, `recorder.rs`, `reflex.rs`, `space.rs`, `submit.rs`, `targets.rs`, `tickhold.rs`, `views.rs`), including `LARP_PC_READABLE_CACHE`, `LARP_BUFFERS_RANGE_INVALIDATE`, `LARP_CACHED_FAST_COPY`, `LARP_PC_RENDER_OVERLAP`, `LARP_REFLEX_WITHIN`, `LARP_RT_PREFER_STATIC_TRACE`, `LARP_SPACE_FAST_WRITE`, `LARP_SUBMIT_ELIDE`, `LARP_SUBMIT_DIAG`, `TEQUILA_ADAPTIVE_OVERLAP`, `TEQUILA_OVERLAP_CACHE`, `TEQUILA_FAST_LOOKS_UP`, `TEQUILA_INLINE_TARGET_BOUNDS`, `TEQUILA_KNOWN_PROGRAM_FILTER`, `TEQUILA_POOL_TOUCH`, `TEQUILA_SHORT_JOB_PRIO`, and `TEQUILA_V082_MICRO_OPT`.
-4. **`5c8cb2dc`** — `Wave 4A-Pre: master bisect switches (TEQUILA_FPS_ALL/TIER2) and strict Tier-0 default-ON compliance`
-   - Added centralized precedence evaluator in `larp-core/src/fps.rs` (`TEQUILA_FPS_ALL`, `TEQUILA_FPS_TIER2`, `Tier::{Tier0, Tier1, Tier2}`) with startup toggle summary in `start.rs`.
-   - Enforced strict Tier-0 default-ON compliance: moved trade-off/environment-sensitive levers (`TEQUILA_SYNC_LIGHTING_SPLIT`, `TEQUILA_POLKA_PRESENT_FIX`) to Tier 2 default OFF and kept `LARP_DXCACHE_GUARD` strictly opt-in OFF.
-5. **`93b01ac5`** — `Wave 4A: strict Tier-0 v1.0.0-native CPU, target-bind, views, copy, mmap, and I/O optimizations`
-   - Implemented 6 disjoint Tier-0 performance lanes tailored directly for `v1.0.0`:
-     - Target bind, barrier texture cache, and recorder run cache (`TEQUILA_FAST_TARGET_BIND`, `TEQUILA_BARRIER_TEX_CACHE`, `TEQUILA_RUN_CACHE`).
-     - Descriptor vacant-slot finder and worth/reuse fast path (`TEQUILA_VIEWS_FAST_VACANT`, `TEQUILA_VIEWS_WORTH_FAST`, preserving `says_all` Release/Acquire ordering).
-     - Contiguous VA / row-stride fast path (`TEQUILA_SURE_ROW`, Wine-safe with RAII `VirtualFree`), copy unroll, and map sweep candidates.
-     - Zero-copy compiled pipeline slices (`TEQUILA_COMPILED_ZERO_COPY`) and pipeline tier candidates.
-     - Direct unbuffered store reads, fast memory-mapped streamed archives, heap linear scan (`TEQUILA_STORE_DIRECT_READ`, `TEQUILA_STREAMED_FAST_MAP`, `TEQUILA_HEAP_LINEAR_SCAN`), and archive hint candidates.
-     - Auto large-pages candidate.
-6. **`9e63b205`** — `Wave 4: prune 7 regressive levers to proven Tier-0 winners and add opt-in LARP_BENCH_BURST`
-   - Pruned 7 levers that measured neutral or regressive on `v1.0.0`:
-     1. `TEQUILA_LARGE_PAGES_AUTO` / `LARP_LARGE_PAGES_MIB` (`larp-core/src/large_pages.rs`)
-     2. `TEQUILA_CACHED_COPY_UNROLL` (`render/cached.rs`)
-     3. `TEQUILA_FAST_MAP_SWEEP` (`render/space.rs`, `render/buffers.rs`, `render/pictures.rs`)
-     4. `TEQUILA_PIPELINES_TIERS` (`render/pipelines.rs`, `render/preload.rs`, `render/programs.rs`)
-     5. `TEQUILA_ARCHIVE_RANDOM_ACCESS` (`system/files.rs`)
-     6. `LARP_PLACES_FAST_REMOVE` (`render/places.rs`)
-     7. `TEQUILA_PACE_SHORT_HOLD` (`render/pace.rs`)
-   - Added opt-in `LARP_BENCH_BURST=<1..=32>` consecutive native swapchain PNG capture hook for automated temporal-flicker ABA testing.
-
----
-
-## Verified 7-Arm + Visual + Smoke Results
-
-*Rig: RTX 4090 24 GB (driver `621.47`, ReBAR ON), 4K HDR10 RenoDX.4 + DLSS Ray Reconstruction, 8C/16T AMD Zen 3 (`znver3`), Windows 11, fixed benchmark save state.*
-
-| Suite / Arm | Stock `v1.0.0` | Wave 4 PGO-4 (`9e63b205`) | Delta vs Stock |
-|---|---|---|---|
-| **ABBA `fast-screen` (`Ryzen Zen 3`, 4K DLSS-Q)** | `42.24` mean (`R1=42.75`, `R2=41.72`, `25.70` 1% / `22.15` 0.1% / `375.5` `>=33ms` / `82.5%` GPU; `downtown 49.56`, `fast-drive-night 35.10`) | **`44.70` mean** (peak **`44.95`**, `27.34` mean / `27.73` peak 1% / `22.86` mean / `23.77` peak 0.1% / **`121.5`** `>=33ms` / `0` `>=50ms` on C2 / `86.7%` GPU; `downtown 52.85`, `fast-drive-night 38.14`) | **`+2.46 FPS` (`+5.82%`)**, **`-67.6%`** `>=33ms`, `fast-drive-night` **`+8.66%`** |
-| **Portable `Universal x64` (`x86-64-v3 +aes`, `fast-screen`)** | `42.24` ABBA mean (`42.92` solo) | **`44.72` avg** (`27.55` 1% / **`24.58`** 0.1% / **`149`** `>=33ms` / **`0`** `>=50ms` / `86.7%` GPU; `abismo 53.59`, `downtown 53.58`, `fast-drive-night 37.83`) | **`+2.48 FPS` (`+5.87%`)** vs ABBA (`+1.80` / `+4.20%` vs solo), **`-60.3%`** `>=33ms` vs ABBA |
-| **`ultra-gate` (338 s 4-zone, `Ryzen Zen 3`)** | `46.36` (`27.94` 1% / `25.05` 0.1% / `269` `>=33ms` / `87.3%` GPU; `fast-drive 40.21`) | **`47.17`** (`28.51` 1% / `24.92` 0.1% / **`144`** `>=33ms` / **`0`** `>=50ms` / `89.4%` GPU; `fast-drive 41.74`) | **`+0.81 FPS` (`+1.75%`)**, **`-46.5%`** `>=33ms`, `fast-drive` **`+3.80%`** |
-| **Unseen `holdout-gate` (0% PGO overlap: `atlantic-coast`, `emerald-spring`, `port-gellhorn-road`)** | `51.05` (`37.27` 1% / `26.48` 0.1% / `39` `>=25ms` / `1` `>=50ms` / `96.2%` GPU; `port-gellhorn-road 49.83`) | **`52.23`** (`39.31` 1% / **`32.18`** 0.1% / **`26`** `>=25ms` / **`0`** `>=50ms` / `98.1%` GPU; `port-gellhorn-road 53.44`) | **`+1.18 FPS` (`+2.31%`)**, 1% **`+2.04`**, 0.1% **`+5.70` (`+21.5%`)**, **`-33.3%`** `>=25ms`, `port-gellhorn-road` **`+7.24%`** |
-| **`4K DLAA` (`fast-screen`, GPU-bound)** | `32.89` (`23.68` 1% / `18.16` 0.1% / `4` `>=50ms` / `98.2%` GPU) | **`32.95`** (`24.31` 1% / **`22.22`** 0.1% / **`0`** `>=50ms` / `98.8%` GPU) | 0.1% **`+4.06` (`+22.4%`)**, **`0`** `>=50ms` |
-| **`2x FG` (`4090-4k-dlssq-fg2x`, `fast-screen`)** | `40.95` base (`81.90` disp, `26.07` 1% / `22.14` 0.1% / `267` `>=33ms`) | **`42.16` base (`84.32` disp)** (`27.81` 1% / **`24.00`** 0.1% / **`96`** `>=33ms` / **`0`** `>=50ms` / `89.8%` GPU; `1.99–2.00` pics/f, `0` rearms, `0` `1x` warns) | **`+1.21` base (`+2.42` disp / `+2.95%`)**, **`+8.4%`** 0.1% low, **`-64.0%`** `>=33ms`, `0` rearms |
-| **Visual & 4-Corner Smoke QA** | `visual-audit` DLSS-Q `49.43`; `c3-fg2x-rr` Stock `41.83` base | `visual-audit` DLSS-Q `49.44`; Full PT + Ultra 16-frame ABA Burst (`160` frames): **`10/10 PASS`** (`SSIM 0.923–0.995`, `luma_drift < 0.004`, `aba_ratio 0.88–1.24`, `0` real black tiles); 4-Corner Smoke `c1-async-off-8w` `44.89`, `c2-sharp-rtlow` `45.84`, `c3-fg2x-rr` `43.45` base / `86.90` disp (`+3.87%`) | **`0` errors, `0` `guard_lock`, `0` `waitCPUFence`, `0` `Out of order`, `0` rearms, `0` detected temporal flicker** |
-
-*Note: All changes are host-only CPU/memory/I/O/D3D12 optimizations with zero shader or `render.pack` edits. No regressions were detected on our test rig, though untested hardware/driver/settings combinations may still differ; set `TEQUILA_FPS_ALL=0` at any time to compare directly against stock `v1.0.0`.*
-
----
-
-## Verified Wave 4 PGO-4 Binary Metadata & SHA-256 Checksums
-
-Crate hash **`Cs7ybcOkgARzO`** verified on both `znver3` and `x86-64-v3 +aes` (LLVM 23.1.6, 6-Regime Weighted `pgo4.profdata`: `8,169,584` B, `1.96T` weighted total count across `23,333` functions).
-
-| Binary | Target / Role | Size (Bytes) | SHA-256 |
-|---|---|---:|---|
-| `tequila.exe` | Host bootstrapper (`x86-64-v3`, `PARTS = &[]`, `native-pack` off) | `51,007,488` | `27439E1D0449BAFA0956787305EB7D20781FAF6DDB7BAA9F3E193E41E35FBF94` |
-| `native\tequila-native.exe` | Native PE patcher (`x86-64-v3`, exact `v1.0.0` match) | `271,360` | `839806F48EF562027A7C4E45C9E412D8611CFE575C0FE68B1CDD6300961E7628` |
-| `native\tequila_native.dll` *(Universal x64)* | Portable `x86-64-v3 +aes` (PGO-4) | `31,039,488` | `170321826091744B45E201F4ABBD26EDFB4052E92334260CAF9BB97CAB829AB7` |
-| `native\tequila_native.dll` *(Ryzen Zen 3)* | AMD Zen 3 `znver3` (PGO-4) | `31,047,168` | `283463A8AAF530ECDF9460C60F14A3344F0D449CA0A7AB5294D67BF943DF2FC9` |
-
----
-
-## Complete Active Toggle Reference (`9e63b205`)
-
-- **Master switches:** `TEQUILA_FPS_ALL=0` (unconditional kill switch for all gated levers), `TEQUILA_FPS_TIER2=0|1` (Tier 2 master switch, default OFF).
-- **Tier 0 Default-ON:** `TEQUILA_READ_NO_ZERO`, `TEQUILA_STORE_DIRECT_READ`, `TEQUILA_STREAMED_FAST_MAP`, `LARP_PIPELINES_FAST_MADE`, `TEQUILA_COMPILED_ZERO_COPY`, `TEQUILA_FAST_TARGET_BIND`, `TEQUILA_BARRIER_TEX_CACHE`, `TEQUILA_RUN_CACHE`, `TEQUILA_VIEWS_FAST_VACANT`, `TEQUILA_VIEWS_WORTH_FAST`, `TEQUILA_HEAP_LINEAR_SCAN`, `TEQUILA_SURE_ROW`, `LARP_JOURNAL_WAL`, `TEQUILA_BCPACK_FAST_SCRATCH`, `TEQUILA_XMA_FAST_LOOP`, `TEQUILA_XMA_POOL`, `LARP_REVERB_SIMD`, and 20 FPS `buffer_deadline` (gated only by `TEQUILA_FPS_ALL=0`).
-- **Tier 0 Opt-In (Default OFF):** `LARP_DXCACHE_GUARD`.
-- **Tier 1 Default-ON:** `TEQUILA_FILES_LOOK_OVER_BACKOFF`.
-- **Tier 2 Opt-In (Default OFF):** `TEQUILA_SYNC_LIGHTING_SPLIT`, `TEQUILA_POLKA_PRESENT_FIX`.
-- **Benchmark Harness Hooks (Opt-In, never gated by `TEQUILA_FPS_ALL`):** `LARP_BENCH_ROUTE`, `LARP_BENCH_END`, `LARP_BENCH_SHOTS`, `LARP_BENCH_BURST` (`1..=32`), `LARP_FRAME_TIMES_CSV`.
-
-See [docs/TECHNICAL.md](docs/TECHNICAL.md) for full descriptions and precedence rules.
+- Rebased non-superseded Wave 1–3 runtime improvements onto upstream `v1.0.0` (`e5ae11a5`), pruned 15 superseded `v0.8.2` levers colliding with `v1.0.0` `_V2` subsystems and 7 regressive Wave 4A levers (`TEQUILA_LARGE_PAGES_AUTO`, `TEQUILA_CACHED_COPY_UNROLL`, `TEQUILA_FAST_MAP_SWEEP`, `TEQUILA_PIPELINES_TIERS`, `TEQUILA_ARCHIVE_RANDOM_ACCESS`, `LARP_PLACES_FAST_REMOVE`, `TEQUILA_PACE_SHORT_HOLD`).
+- Added centralized `larp_core::fps` master switches (`TEQUILA_FPS_ALL`, `TEQUILA_FPS_TIER2`), `LARP_BENCH_BURST=<1..=32>`, and 3 helper `.bat` launchers.

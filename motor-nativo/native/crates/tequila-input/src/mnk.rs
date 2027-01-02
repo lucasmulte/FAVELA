@@ -29,9 +29,9 @@ use crate::pad::{
 };
 use crate::vehicle::{AutoCenterMode, Seat};
 
-/// `F5` toggles Force On-Foot Mode live (disables vehicle/aircraft overrides).
+/// [`Own::OnFoot`] toggles Force On-Foot Mode live (disables vehicle/aircraft overrides).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
-/// `F6` toggles manual cursor unlock so the player can free the mouse anytime.
+/// [`Own::CursorLock`] toggles manual cursor unlock so the player can free the mouse anytime.
 static USER_UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// True while a panel is listening for the next key or Mouse1..Mouse5 click.
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -132,6 +132,39 @@ const ROLL_ALIASES: [&[&str]; 2] = [&["aircraft_roll_left", "RollLeft"], &["airc
 /// An aircraft's throttle and brake (RT and LT). A file only has them if the player set them.
 const POWER: [&str; 2] = ["AircraftThrottle", "AircraftBrake"];
 const POWER_ALIASES: [&[&str]; 2] = [&["aircraft_throttle"], &["aircraft_brake"]];
+
+/// What Tequila itself does at a key. Which key is the player's to say, as for the game's controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Own {
+    NeuralRendering,
+    OnFoot,
+    CursorLock,
+    FirstPerson,
+    AutoCenter,
+}
+
+/// The line of each and its usual key.
+const OWN: [(&str, u8); 5] = [
+    ("ToggleNeuralRendering", 0x72),
+    ("ToggleOnFoot", 0x74),
+    ("ToggleCursorLock", 0x75),
+    ("ToggleFirstPerson", 0x76),
+    ("CycleAutoCenter", 0x77),
+];
+
+fn own_line(name: &str) -> Option<usize> {
+    OWN.iter().position(|(line, _)| line.eq_ignore_ascii_case(name))
+}
+
+/// Whether this line of `bindings.ini` is for something of Tequila's, and not for a control of the game's.
+pub(crate) fn is_own(name: &str) -> bool {
+    own_line(name).is_some()
+}
+
+/// Keys only: the mouse is the game's, F10 the menu's, and what is pressed with Alt is Windows'.
+fn can_be_own(vk: u8) -> bool {
+    !is_mouse_button(vk) && !matches!(vk, WHEEL_UP | WHEEL_DOWN | 0x12 | 0xA4 | 0xA5 | 0x79)
+}
 
 /// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
 const WHEEL_UP: u8 = 0x0E;
@@ -393,6 +426,11 @@ pub const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "LookDown", aliases: &[], label: "Right Stick Down (Minigame)", about: "Keyboard Right Stick down fallback (hotwiring/lockpicking).", default_text: "K" },
     ControlMeta { key: "LookLeft", aliases: &[], label: "Right Stick Left (Minigame)", about: "Keyboard Right Stick left fallback (hotwiring/lockpicking).", default_text: "J" },
     ControlMeta { key: "LookRight", aliases: &[], label: "Right Stick Right (Minigame)", about: "Keyboard Right Stick right fallback (hotwiring/lockpicking).", default_text: "L" },
+    ControlMeta { key: "ToggleNeuralRendering", aliases: &[], label: "Neural Rendering (Hotkey)", about: "Turns DLSS 5 Neural Rendering on or off while you play. Delete frees the key.", default_text: "F3" },
+    ControlMeta { key: "ToggleOnFoot", aliases: &[], label: "Keyboard Driving (Hotkey)", about: "Switches keys between driving and on-foot actions. Delete frees the key.", default_text: "F5" },
+    ControlMeta { key: "ToggleCursorLock", aliases: &[], label: "Release Mouse (Hotkey)", about: "Releases the mouse from the game's window and takes it back. Delete frees the key.", default_text: "F6" },
+    ControlMeta { key: "ToggleFirstPerson", aliases: &[], label: "First Person (Hotkey)", about: "Changes between first and third person. Delete frees the key.", default_text: "F7" },
+    ControlMeta { key: "CycleAutoCenter", aliases: &[], label: "Vehicle Auto-Center (Hotkey)", about: "Goes through the vehicle camera's auto-center modes. Delete frees the key.", default_text: "F8" },
 ];
 
 /// How far the left stick goes while Walk is held, without a line `WalkScale`: as in Darner.
@@ -404,7 +442,7 @@ const DEFAULT_AIM_SENSITIVITY: f32 = 0.0015;
 pub(crate) const DEFAULT_BINDINGS_INI: &str = "\
 # Save to reload bindings while playing, or use F10 -> Controls.
 # Restart to change Enabled, NativeAim, MenuMouse or prompt icons.
-# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
+# Live hotkeys: [/] = AimSensitivity, and the last five lines
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
@@ -457,6 +495,12 @@ LookUp = I
 LookDown = K
 LookLeft = J
 LookRight = L
+# FAVELA's own keys. none turns one off. A game control on the same key has it first.
+ToggleNeuralRendering = F3
+ToggleOnFoot = F5
+ToggleCursorLock = F6
+ToggleFirstPerson = F7
+CycleAutoCenter = F8
 ";
 
 /// The native look's settings; `None` while mouse and keyboard is off.
@@ -494,7 +538,7 @@ fn flag(input: &str) -> Option<bool> {
     }
 }
 
-fn is_unbound(input: &str) -> bool {
+pub(crate) fn is_unbound(input: &str) -> bool {
     matches!(input.trim().to_ascii_lowercase().as_str(), "" | "none" | "unbound" | "off")
 }
 
@@ -541,6 +585,8 @@ pub(crate) struct Bindings {
     /// LT/RT holds and their top-row decrease/increase keys. Zero means unavailable.
     light_triggers: [u8; 2],
     trigger_trim: [[u8; 2]; 2],
+    /// Tequila's own keys, as [`OWN`] has them.
+    own: [Vec<u8>; OWN.len()],
 }
 
 impl Bindings {
@@ -573,9 +619,9 @@ impl FlightControls {
     fn resolve(b: &Bindings) -> Self {
         let overlaps = |a, b| key_sides(a).iter().any(|side| key_sides(b).contains(side));
         let occupied = |vk| {
-            // F1, F3, F5–F10 and the sensitivity brackets run before gameplay sampling
+            // F1, F9, F10 and the sensitivity brackets run before gameplay sampling
             // or change modes. They cannot supply a reliable flight control.
-            if matches!(vk, 0x70 | 0x72 | 0x74..=0x79 | 0xDB | 0xDD) {
+            if matches!(vk, 0x70 | 0x78 | 0x79 | 0xDB | 0xDD) {
                 return true;
             }
             [b.aircraft_yaw_left, b.aircraft_yaw_right, b.right_stick_mouse].into_iter()
@@ -1011,12 +1057,30 @@ fn understood(file: &str, live: bool) -> Result<(Bindings, Vec<String>), String>
 }
 
 impl Bindings {
-    fn same_keys(&self, stock: &Self) -> bool {
-        let single = |b: &Self| [
+    /// The controls with one key each.
+    fn single(&self) -> [u8; 11] {
+        let b = self;
+        [
             b.horn, b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right, b.aircraft_gear,
             b.right_stick_mouse, b.native_actions.headlights, b.native_actions.quick_throw,
             b.native_actions.switch_shoulder, b.native_actions.dive, b.native_actions.vehicle_aim,
-        ];
+        ]
+    }
+
+    /// Whether a control of the game's is on this key. It has it before [`Own`] does.
+    fn control_on(&self, vk: u8) -> bool {
+        let sides = key_sides(vk);
+        let on = |key: u8| key != 0 && key_sides(key).iter().any(|side| sides.contains(side));
+        let lists = self.axes.iter().chain(&self.aircraft_roll).chain(&self.aircraft_power).chain([&self.sprint, &self.walk, &self.focus]);
+        self.buttons.iter().map(|&(key, _)| key).chain(lists.flatten().copied()).chain(self.single()).any(on)
+    }
+
+    /// Whether one of the keys for `which` that no control is on `is` so.
+    fn own_key(&self, which: Own, is: impl Fn(u8) -> bool) -> bool {
+        self.own[which as usize].iter().any(|&vk| !self.control_on(vk) && is(vk))
+    }
+
+    fn same_keys(&self, stock: &Self) -> bool {
         fn unique(keys: impl Iterator<Item = u8>) -> impl Iterator<Item = u8> {
             let mut seen = [false; 256];
             keys.filter(move |&vk| !std::mem::replace(&mut seen[usize::from(vk)], true))
@@ -1024,7 +1088,7 @@ impl Bindings {
         fn buttons(b: &Bindings, bit: u32) -> impl Iterator<Item = u8> + '_ {
             b.buttons.iter().filter_map(move |&(vk, mask)| (bit == mask).then_some(vk))
         }
-        single(self) == single(stock)
+        self.single() == stock.single()
             && unique(self.focus.iter().copied()).eq(stock.focus.iter().copied())
             && unique(self.sprint.iter().copied()).eq(stock.sprint.iter().copied())
             && unique(self.walk.iter().copied()).eq(stock.walk.iter().copied())
@@ -1096,6 +1160,7 @@ fn decode_bindings(file: &str) -> Decoded {
         right_stick_mouse: 0x12,
         light_triggers: [0; 2],
         trigger_trim: [[0; 2]; 2],
+        own: OWN.map(|(_, vk)| vec![vk]),
     };
     let mut focus_explicit = false;
     let mut horn_explicit = false;
@@ -1178,6 +1243,17 @@ fn decode_bindings(file: &str) -> Decoded {
                 let (keys, all) = keys_of(input);
                 b.aircraft_power[i].extend(keys);
                 return if all { Ok(()) } else { Err(err()) };
+            }
+            // (Read by `controls_ini::screenshot_keys`, which also has to know it with mouse and keyboard off.)
+            if out.eq_ignore_ascii_case("Screenshot") {
+                return Ok(());
+            }
+            // (Nor are Tequila's own. The last line counts.)
+            if let Some(i) = own_line(out) {
+                let (keys, all) = keys_of(input);
+                let (keys, not): (Vec<u8>, Vec<u8>) = keys.into_iter().partition(|&vk| can_be_own(vk));
+                b.own[i] = keys;
+                return if all && not.is_empty() { Ok(()) } else { Err(err()) };
             }
             if out.eq_ignore_ascii_case("VehicleAutoCenter") || out.eq_ignore_ascii_case("vehicle_auto_center") {
                 b.vehicle.auto_center = AutoCenterMode::parse(input).ok_or_else(err)?;
@@ -1301,6 +1377,7 @@ fn decode_bindings(file: &str) -> Decoded {
             || b.axes.iter().any(|axis| axis.contains(&key))
             || b.sprint.contains(&key)
             || b.focus.contains(&key)
+            || b.own.iter().any(|keys| keys.contains(&key))
             || [
                 b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right, b.aircraft_gear, b.right_stick_mouse,
                 b.native_actions.headlights, b.native_actions.quick_throw, b.native_actions.switch_shoulder,
@@ -1948,6 +2025,30 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     ]
 }
 
+/// The `bindings.ini` that counts now; with mouse and keyboard off, the file as it stands.
+pub(crate) fn bindings_text() -> String {
+    if let Some(live) = store() {
+        return live.raw_text.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    }
+    let (path, exists) = configured_path();
+    if exists { text_of(&path).unwrap_or_default() } else { String::new() }
+}
+
+/// Another number each time `bindings.ini` counts anew.
+pub(crate) fn config_rev() -> u64 {
+    CONFIG_REV.load(Acquire)
+}
+
+pub(crate) fn set_screenshot_line(value: &str) -> Result<PathBuf, String> {
+    if store().is_some() {
+        return mutate_key("Screenshot", &[], value);
+    }
+    let (path, _) = configured_path();
+    let text = text_of(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    save_atomic(&path, &upsert_ini_key(&text, "Screenshot", &[], value)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
 pub fn bindings_path() -> Option<PathBuf> {
     store().map(|live| live.path.clone())
 }
@@ -2093,6 +2194,9 @@ pub fn format_binding(control_key: &str) -> String {
     if let Some(i) = POWER.iter().position(|name| name.eq_ignore_ascii_case(control_key)) {
         return fmt_list(&b.aircraft_power[i]);
     }
+    if let Some(i) = own_line(control_key) {
+        return fmt_list(&b.own[i]);
+    }
     if control_key.eq_ignore_ascii_case("AircraftGear") {
         return fmt_one(b.aircraft_gear);
     }
@@ -2145,8 +2249,43 @@ pub fn set_binding(control_key: &str, vk: Option<u8>) -> Result<PathBuf, String>
         .iter()
         .find(|m| m.key.eq_ignore_ascii_case(control_key))
         .map_or(&[][..], |m| m.aliases);
+    if let Some(vk) = vk.filter(|_| is_own(control_key)) {
+        if !can_be_own(vk) {
+            return Err("this needs a key of the keyboard, not Alt or F10".to_owned());
+        }
+        if control_on(vk) {
+            return Err("a game control has this key".to_owned());
+        }
+    }
     let val = vk.map_or_else(|| "none".to_owned(), vk_name);
     save_binding(control_key, aliases, &val)
+}
+
+/// Whether a control of the game's is on this key.
+pub fn control_on(vk: u8) -> bool {
+    load_bindings().is_some_and(|b| b.control_on(vk))
+}
+
+/// Whether one of the keys for `which` `is` so: those the player gave it and no control is on.
+pub fn own_key(which: Own, is: impl Fn(u8) -> bool) -> bool {
+    match load_bindings() {
+        Some(b) => b.own_key(which, is),
+        None => own_alone()[which as usize].iter().any(|&vk| is(vk)),
+    }
+}
+
+/// Tequila's own keys while the file's others do not count (`LARP_MNK=0`, `Enabled = 0`, TrueKeys), as the file had them at the start.
+fn own_alone() -> &'static [Vec<u8>; OWN.len()] {
+    static ALONE: OnceLock<[Vec<u8>; OWN.len()]> = OnceLock::new();
+    ALONE.get_or_init(|| {
+        let (path, exists) = configured_path();
+        decode_bindings(&if exists { text_of(&path).unwrap_or_default() } else { String::new() }).b.own
+    })
+}
+
+/// Whether a key that went down, Shift and Ctrl by their side, is one for `which`.
+pub fn is_own_key(which: Own, pressed: u8) -> bool {
+    own_key(which, |vk| key_sides(vk).contains(&pressed))
 }
 
 /// All keys of a control, as the file names them: `Shift, Enter`, `none`.
@@ -2392,6 +2531,15 @@ impl HeldLayout {
         }
         self.layout = next;
         next
+    }
+
+    /// The layout of the keys on foot. A workout, a drill and the shooting range want LT and RT as they are, the other buttons
+    /// go on following the game's own layout. What is held back above is the game's layout alone: the triggers are literal at once.
+    fn on_foot(
+        &mut self, b: &Bindings, seat: Seat, detected: PadLayout, mode: TriggerMode, keys: Keys, held: impl Fn(u8) -> bool,
+    ) -> PadLayout {
+        let layout = self.select(b, seat, on_foot_layout(b, detected), keys, held);
+        if mode.paired() { layout.with_literal_triggers() } else { layout }
     }
 }
 
@@ -3101,15 +3249,17 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         rs_mouse_held,
     );
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
-    // Both workouts and drills expect literal LT/RT even on a remapped layout.
-    let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !mode.paired();
+    let on_foot = foot_gameplay && !any_cinematic && !minigame_override;
     let mut gameplay_controls = GameplayControls::default();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
         let detected = crate::native_actions::pad_layout(seat);
-        let next = if on_foot { on_foot_layout(b, detected) } else { detected };
-        m.routing.select(b, seat, next, keys, held)
+        if on_foot {
+            m.routing.on_foot(b, seat, detected, mode, keys, held)
+        } else {
+            m.routing.select(b, seat, detected, keys, held)
+        }
     } else {
         m.routing = HeldLayout::default();
         PadLayout::default()
@@ -3499,11 +3649,12 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
         }
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
     }
+    // (A mod's key is the mod's.)
+    let own = |which| !crate::mod_key(wparam) && is_own_key(which, keys::key(wparam as u8, lparam));
     if message == wm::WM_KEYDOWN
-        && wparam == 0x75 /* VK_F6 */
         && (lparam & (1 << 30)) == 0
         && !crate::held_out()
-        && !crate::mod_key(0x75)
+        && own(Own::CursorLock)
         && should_handle_f6(enabled(), crate::external_input_mod(), crate::gameinput_shim::external_gameinput_hooked())
         && crate::mouselook::ui_mode() == UiMode::None
     {
@@ -3514,7 +3665,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
             // frame thread decides when it is safe to capture again.
             unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
         }
-        tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
+        tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled");
         crate::tell(if unlocked { "Mouse released" } else { "Mouse captured" });
     }
     if message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT && crate::external_input_mod() {
@@ -3594,17 +3745,18 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
         wm::WM_KEYDOWN => {
             let is_repeat = (lparam & (1 << 30)) != 0;
             if !is_repeat && !crate::held_out() {
+                if own(Own::OnFoot) {
+                    let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+                    tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled");
+                    crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
+                }
+                let fastermps = wparam == 0x77 /* VK_F8 */ && crate::fastermp_keys();
+                if own(Own::AutoCenter) && !fastermps && crate::vehicle::auto_center_hook_active() {
+                    let next = crate::vehicle::cycle_auto_center();
+                    let _ = set_vehicle_auto_center_mode(next);
+                    crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));
+                }
                 match wparam {
-                    0x74 /* VK_F5 */ if !crate::mod_key(0x74) => {
-                        let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
-                        tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
-                        crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
-                    }
-                    0x77 /* VK_F8 */ if !crate::mod_key(0x77) && !crate::fastermp_keys() && crate::vehicle::auto_center_hook_active() => {
-                        let next = crate::vehicle::cycle_auto_center();
-                        let _ = set_vehicle_auto_center_mode(next);
-                        crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));
-                    }
                     0xDB | 0xDD if crate::mouselook::captured() => {
                         let factor = if wparam == 0xDB { 1.0 / 1.15 } else { 1.15 };
                         match step_aim_sensitivity(factor) {
@@ -4780,6 +4932,76 @@ mod tests {
     }
 
     #[test]
+    fn the_shooting_range_keeps_the_keys_actions_and_literal_triggers() {
+        let b = parse("AutoPadLayout = 1\nA = Shift, Enter\nX = Space, X\nB = R, Backspace\nLS = Ctrl\nLB = Q\nLT = Mouse2\nRT = Mouse1").unwrap();
+        // The game's layouts around the range, as a player's log has them (issue 173): Standard in it, Classic outside.
+        let classic = PadLayout::default();
+        let standard = PadLayout::with_routes(&[(6, 10), (7, 6), (10, 5), (5, 7)]);
+        let moved = PadLayout::with_routes(&[(6, 10), (7, 6), (10, 5), (5, 7), (9, 8), (8, 9), (12, 11), (11, 12)]);
+        let mut state = HeldLayout::default();
+        let mut sample = |b: &Bindings, detected, mode, vks: &[u8]| {
+            let keys = ks(vks);
+            let held = |vk| key_held(keys, vk);
+            let layout = state.on_foot(b, Seat::None, detected, mode, keys, held);
+            let pad = eval_pad(
+                b, held, keys, Seat::None, false, false, UiMode::None, PadState::default(),
+                0, [0.0; 2], GameplayControls { layout, ..Default::default() },
+            );
+            ((pad.buttons, pad.left_trigger, pad.right_trigger), foot_caps(layout))
+        };
+        let keys = [(0xa0, 6), (0x20, 7), (b'R', 5), (0xa2, 10)];
+        for mode in [TriggerMode::Digital, TriggerMode::Scripted] {
+            for detected in [standard, moved] {
+                for (vk, action) in keys {
+                    // Outside, then in the range: the key does the same, and the prompt for that button names it.
+                    let outside = sample(&b, detected, TriggerMode::Off, &[vk]);
+                    sample(&b, detected, TriggerMode::Off, &[]);
+                    let (pad, caps) = sample(&b, detected, mode, &[vk]);
+                    let to = standard.source(action);
+                    assert_eq!(pad, (PAD_SOURCES[usize::from(to)], 0.0, 0.0), "{vk:#x}");
+                    assert_eq!(pad, outside.0);
+                    assert_eq!((caps.foot_label(to), outside.1.foot_label(to)), (Some(action), Some(action)));
+                    sample(&b, detected, mode, &[]);
+                }
+                let (pad, caps) = sample(&b, detected, mode, &[1, 2]);
+                assert_eq!(pad, (0, 1.0, 1.0));
+                assert_eq!([caps.foot_label(9), caps.foot_label(12)], [Some(9), Some(12)]);
+                assert_eq!(sample(&b, detected, mode, b"Q").0, (LEFT_SHOULDER, 0.0, 0.0));
+                sample(&b, detected, mode, &[]);
+            }
+            // In and out with a key down: it keeps its button until it is let go, and a trigger is literal at once.
+            assert_eq!(sample(&b, classic, TriggerMode::Off, &[0xa0]).0, (A, 0.0, 0.0));
+            assert_eq!(sample(&b, standard, mode, &[0xa0]).0, (A, 0.0, 0.0));
+            assert_eq!(sample(&b, standard, mode, &[]).0, (0, 0.0, 0.0));
+            assert_eq!(sample(&b, standard, mode, &[0xa0]).0, (LEFT_STICK, 0.0, 0.0));
+            assert_eq!(sample(&b, classic, TriggerMode::Off, &[0xa0]).0, (LEFT_STICK, 0.0, 0.0));
+            sample(&b, classic, TriggerMode::Off, &[]);
+            assert_eq!(sample(&b, classic, TriggerMode::Off, &[0xa0]).0, (A, 0.0, 0.0));
+            sample(&b, moved, TriggerMode::Off, &[]);
+            assert_eq!(sample(&b, moved, TriggerMode::Off, &[2]).0, (LEFT_SHOULDER, 0.0, 0.0));
+            assert_eq!(sample(&b, moved, mode, &[2]).0, (0, 1.0, 0.0));
+            sample(&b, classic, TriggerMode::Off, &[]);
+        }
+        // Who has the automatic layout off keeps every key on its own button.
+        let off = parse("AutoPadLayout = 0\nA = Shift\nX = Space\nB = R\nLS = Ctrl").unwrap();
+        for (vk, action) in keys {
+            let (pad, caps) = sample(&off, standard, TriggerMode::Digital, &[vk]);
+            assert_eq!(pad.0, PAD_SOURCES[usize::from(action)]);
+            assert_eq!(caps, larp_game::prompts::KeyCapLayout::default());
+        }
+    }
+
+    #[test]
+    fn literal_triggers_leave_the_rest_of_a_layout_without_collisions() {
+        let of = |routes: &[(u8, u8)]| PadLayout::with_routes(routes).with_literal_triggers();
+        assert_eq!(of(&[]), PadLayout::default());
+        assert_eq!(of(&[(6, 7), (7, 6), (9, 8), (8, 9)]), PadLayout::with_routes(&[(6, 7), (7, 6)]));
+        // A whole cycle through a trigger is left out, not only its own two routes.
+        assert_eq!(of(&[(6, 12), (12, 5), (5, 6), (10, 7), (7, 10)]), PadLayout::with_routes(&[(10, 7), (7, 10)]));
+        assert_eq!(of(&[(9, 8)]), PadLayout::default());
+    }
+
+    #[test]
     fn rescans_keep_held_keys_and_prompts_on_one_layout_until_release() {
         let b = parse(DEFAULT_BINDINGS_INI).unwrap();
         let classic = PadLayout::default();
@@ -5810,7 +6032,7 @@ mod tests {
 
     #[test]
     fn aircraft_requires_reachable_pitch_and_gear_keys() {
-        for key in ["F1", "F3", "F5", "F6", "F7", "F8", "F9", "F10", "LBracket", "RBracket"] {
+        for key in ["F1", "F9", "F10", "LBracket", "RBracket"] {
             for (fwd, back) in [(key, "Num2"), ("Num8", key)] {
                 let b = parse(&format!(
                     "MoveUp = W\nAircraftPitchForward = {fwd}\nAircraftPitchBack = {back}",
@@ -5824,6 +6046,100 @@ mod tests {
         }
         let b = parse("AircraftPitchForward = F9, Num8\nAircraftPitchBack = Num2").unwrap();
         assert_eq!(b.flight.pitch, [vec![0x68], vec![0x62]]);
+        // Tequila's own keys give way to a control, so these work.
+        let b = parse("AircraftPitchForward = F3\nAircraftPitchBack = F5\nAircraftGear = F7").unwrap();
+        assert_eq!((b.flight.pitch.clone(), b.flight.gear), ([vec![0x72], vec![0x74]], 0x76));
+    }
+
+    fn own_keys(b: &Bindings, which: Own) -> Vec<u8> {
+        (1..=0xFE).filter(|&vk| b.own_key(which, |key| key == vk)).collect()
+    }
+
+    #[test]
+    fn tequilas_own_keys_are_the_players_to_choose() {
+        const ALL: [Own; 5] = [Own::NeuralRendering, Own::OnFoot, Own::CursorLock, Own::FirstPerson, Own::AutoCenter];
+        let keys = |b: &Bindings| ALL.map(|which| own_keys(b, which));
+        let usual = [vec![0x72], vec![0x74], vec![0x75], vec![0x76], vec![0x77]];
+        // A file from before has none of the lines.
+        for file in [DEFAULT_BINDINGS_INI, "MoveUp = W\n", ""] {
+            assert_eq!(keys(&parse(file).unwrap()), usual);
+        }
+        let own = |file: &str| keys(&parse(&format!("MoveUp = W\n{file}")).unwrap());
+        assert_eq!(own("togglefirstperson = Home, F2"), [vec![0x72], vec![0x74], vec![0x75], vec![0x24, 0x71], vec![0x77]]);
+        assert_eq!(own("ToggleNeuralRendering = none\nCycleAutoCenter = 0x91")[..], [vec![], vec![0x74], vec![0x75], vec![0x76], vec![0x91]]);
+        // A file with nothing else in it gets the usual controls, and keeps what it says of these.
+        let b = parse("ToggleNeuralRendering = none").unwrap();
+        assert_eq!((b.axes[5].clone(), own_keys(&b, Own::NeuralRendering)), (vec![b'W'], vec![]));
+        assert!(b.auto_pad_layout, "they are no part of the layout");
+        // The mouse, Alt and F10 are left out, and what is left counts.
+        for (line, left) in [("Mouse4", vec![]), ("WheelUp, F2", vec![0x71]), ("RAlt", vec![]), ("F10", vec![]), ("Qx, F4", vec![0x73])] {
+            let Decoded { b, wrong, .. } = decode_bindings(&format!("MoveUp = W\nToggleOnFoot = {line}"));
+            assert_eq!((own_keys(&b, Own::OnFoot), wrong.len()), (left, 1), "{line}");
+        }
+        // Every one is shown, and can be changed, in the panel's list.
+        for (i, (line, vk)) in OWN.into_iter().enumerate() {
+            assert_eq!(ALL[i] as usize, i);
+            assert!(CONTROLS.iter().any(|m| m.key == line && key(m.default_text) == Some(vk)), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_control_has_a_key_before_tequila_does() {
+        let own = |file: &str, which| own_keys(&parse(&format!("MoveUp = W\n{file}")).unwrap(), which);
+        for line in ["RS", "LT", "LookUp", "Sprint", "Walk", "Focus", "Horn", "Dive", "AircraftGear", "AircraftRollLeft", "AircraftBrake"] {
+            assert!(own(&format!("{line} = F3"), Own::NeuralRendering).is_empty(), "{line}");
+        }
+        assert_eq!(own("RS = F3\nToggleNeuralRendering = F3, F2", Own::NeuralRendering), [0x71]);
+        // Shift is either of the two.
+        assert!(own("A = Shift\nToggleOnFoot = RShift", Own::OnFoot).is_empty());
+        // The half presses of the triggers are on keys that nobody else has.
+        let b = parse("RT = Mouse1\nLT = Mouse2\nToggleOnFoot = O").unwrap();
+        assert_eq!((own_keys(&b, Own::OnFoot), b.light_triggers), (vec![b'O'], [b'U', 0]));
+    }
+
+    #[test]
+    fn a_chosen_key_does_what_the_usual_one_did() {
+        let this = concat!(module_path!(), "::a_chosen_key_does_what_the_usual_one_did");
+        let Some(ini) = alone_with_bindings(this, false) else { return };
+        let press = |vk: usize| window_message(std::ptr::null_mut(), wm::WM_KEYDOWN, vk, 1);
+        press(0x74);
+        assert!(force_on_foot_mode() && !user_unlocked());
+        press(0x74);
+        set_binding("ToggleOnFoot", Some(0x71)).unwrap();
+        press(0x74);
+        assert!(!force_on_foot_mode(), "F5 is free");
+        press(0x71);
+        assert!(force_on_foot_mode());
+        press(0x75);
+        assert!(user_unlocked());
+        set_binding("ToggleCursorLock", None).unwrap();
+        press(0x75);
+        assert!(user_unlocked(), "F6 does nothing");
+        assert!(is_own_key(Own::NeuralRendering, 0x72));
+        set_binding("RS", Some(0x72)).unwrap();
+        assert!(!is_own_key(Own::NeuralRendering, 0x72) && control_on(0x72));
+        // What would do nothing is refused, with the reason.
+        let before = std::fs::read_to_string(&ini).unwrap();
+        assert!(before.contains("\nToggleOnFoot = F2\nToggleCursorLock = none\n") && before.contains("\nRS = F3\n"));
+        for (vk, why) in [(5, "keyboard"), (0x12, "Alt"), (b'W', "control")] {
+            assert!(set_binding("ToggleNeuralRendering", Some(vk)).unwrap_err().contains(why), "{vk}");
+        }
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), before);
+    }
+
+    /// Who plays with a pad alone has these keys too.
+    #[test]
+    fn tequilas_own_keys_count_without_mouse_and_keyboard() {
+        let this = concat!(module_path!(), "::tequilas_own_keys_count_without_mouse_and_keyboard");
+        let ini = std::env::temp_dir().join(format!("tequila-own-{}.ini", std::process::id()));
+        std::fs::write(&ini, "MoveUp = W\nRS = F2\nToggleNeuralRendering = none\nToggleFirstPerson = F2\n").unwrap();
+        if crate::alone(this, &[("LARP_MNK", &"0"), ("LARP_MNK_BINDINGS", &ini)]) {
+            assert!(!enabled() && !control_on(0x71));
+            assert!(!is_own_key(Own::NeuralRendering, 0x72) && is_own_key(Own::FirstPerson, 0x71));
+            assert!(is_own_key(Own::AutoCenter, 0x77));
+            return;
+        }
+        std::fs::remove_file(ini).unwrap();
     }
 
     #[test]

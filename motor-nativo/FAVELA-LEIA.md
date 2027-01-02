@@ -2,7 +2,7 @@
 
 Este programa roda o jogo como um programa do Windows, feito no PC de cada jogador a partir da cópia dele. Nada do jogo vem aqui dentro.
 
-**De onde vem.** Tequila-FPS 1.0, commit 582d2f7 (GPL-3.0-or-later), de Skalle-Per, sobre o Tequila 1.0, de recompdev, que por sua vez usa trabalho de muitos outros. Os créditos e avisos de todos estão em `LICENSE`, `CREDITS.md` e `ATTRIBUTION.md`; no `CREDITS.md` e no `ATTRIBUTION.md` só acertamos o que é nosso. O `D3D12Core.dll` é da Microsoft, com a licença dele em `licenses`.
+**De onde vem.** Tequila 1.1.0, commit 156812b6 (GPL-3.0-or-later), de recompdev, com o Tequila-FPS até a onda 6, commit 94215122 (GPL-3.0-or-later), de Skalle-Per. O Tequila, por sua vez, usa trabalho de muitos outros. Os créditos e avisos de todos estão em `LICENSE`, `CREDITS.md` e `ATTRIBUTION.md`; no `CREDITS.md` e no `ATTRIBUTION.md` só acertamos o que é nosso. O `D3D12Core.dll` é da Microsoft, com a licença dele em `licenses`.
 
 **Licença.** GPL-3.0-or-later. O código completo desta versão é o do commit escrito no `VERSAO.txt`.
 
@@ -34,6 +34,16 @@ Em 31/12/2026, ao subir a base do Tequila-FPS 0328ce9e para o 1.0:
 - o botão do controle que abre o menu é só o `menu_chord`: as linhas `pad_menu` do Tequila contam apenas quando o menu da FAVELA está desligado;
 - os programas que o Tequila 1.0 carrega para destravar geração de quadros (NVIDIA e Intel) e o OptiScaler não são carregados;
 - as opções novas (HDR RenoDX, Dolby Vision, luz indireta estável, aviso da câmera) estão no F10 da FAVELA, em português.
+
+Em 01/01/2027, ao subir a base para o Tequila 1.1.0 com o Tequila-FPS até a onda 6:
+
+- a imagem de fábrica continua a da versão anterior nos pontos em que o Tequila 1.1.0 baixou ou mudou o padrão: textura no detalhe da tela com DLSS, FSR ou XeSS, textura que continua carregando ao dirigir rápido, modelos e pessoas em detalhe até 2x mais longe em 4K, água própria no Ray Reconstruction e PhotopicDRT no HDR RenoDX. O freio novo de memória do Tequila, para placa sem espaço, ficou junto. Para ter o jeito dele: `sharper_textures = off`, `LARP_MODEL_DETAIL=1`, `LARP_RR_WATER=0` e `hdr_tonemap = vanilla`;
+- o mouse mais lento na luneta vem desligado; `LARP_SCOPE_LOOK=1` liga;
+- o cabelo mais fino vem desligado, porque custa placa; `LARP_PC_RENDER_HAIR=1` liga;
+- em placas RTX 50 o vidro quebrando não é desenhado, porque esse desenho trava a placa; `LARP_BROKEN_GLASS=1` desenha mesmo assim;
+- o modelo automático do Ray Reconstruction passou a ser o D, que deixa menos rastro na pista e nas lanternas;
+- `TEQUILA_FPS_ALL=0` desliga de uma vez as chaves do Tequila-FPS, para comparar. As vagas para as tarefas do jogo são as do Tequila 1.1.0 (`LARP_JOB_ROOM`), e não a `TEQUILA_JOB_ROOM_4X`;
+- esta versão ainda não foi aberta no jogo por nós: passou pelos testes do código.
 
 ## Onde estão as mudanças
 

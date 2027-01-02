@@ -55,6 +55,7 @@ pub(crate) mod pacing;
 pub(crate) mod present_queue;
 #[allow(dead_code)]
 pub(crate) mod ramtrim;
+mod leaf_shadows;
 pub(crate) mod raw_shadows;
 #[allow(dead_code)]
 pub(crate) mod rrdecode;

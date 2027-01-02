@@ -249,6 +249,15 @@ pub(super) struct Bench {
     va: u64,
     bytes: u64,
     used: u64,
+    /// When `Some`, this bench leases [`rays::Rays`]'s shared graphics-queue scratch buffer.
+    shared: Option<Arc<rays::SharedBench>>,
+}
+
+/// Shared RT build scratch is sound strictly for inline graphics-queue builds.
+/// Async compute queues and deferred `Beside` builds (`apart`) execute concurrently with graphics
+/// lists and must retain dedicated fenced scratch buffers.
+fn use_shared_graphics_scratch(enabled: bool, queue: BenchQueue, apart: bool) -> bool {
+    enabled && queue == BenchQueue::Graphics && !apart
 }
 
 /// Validate before publishing a build, so a missing allocation never becomes a GPU address.
@@ -300,7 +309,7 @@ fn take_bench(pool: &mut Vec<IdleBuildBuffer>, bytes: u64, queue: BenchQueue, th
         .min_by_key(|(_, b)| b.bytes)
         .or_else(|| pool.iter().enumerate().find(|(_, b)| b.bytes >= bytes && through(b.returned)))?.0;
     let b = pool.swap_remove(i);
-    Some(Bench { buffer: b.buffer, va: b.va, bytes: b.bytes, used: 0 })
+    Some(Bench { buffer: b.buffer, va: b.va, bytes: b.bytes, used: 0, shared: None })
 }
 
 fn put_bench(pool: &mut Vec<IdleBuildBuffer>, bench: Bench, queue: BenchQueue) -> Option<ID3D12Resource> {
@@ -650,7 +659,16 @@ pub(super) struct Build {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
-    size: Option<(u64, usize)>,
+    size: Option<(Size, usize)>,
+}
+
+/// The size the engine is told for a smaller copy.
+#[derive(Clone, Copy)]
+enum Size {
+    /// The card's answer, at this address on the bench.
+    Asked(u64),
+    /// Its full one, at this place in the tables' buffer ([`rays::Rays::kept_whole`]).
+    Whole(u64),
 }
 
 #[cfg(test)]
@@ -842,12 +860,48 @@ impl Renderer {
         }
         // SAFETY: a plain query.
         let va = unsafe { buffer.GetGPUVirtualAddress() };
-        Ok(Bench { buffer, va, bytes, used: 0 })
+        Ok(Bench { buffer, va, bytes, used: 0, shared: None })
+    }
+
+    fn shared_graphics_bench(&self, bytes: u64) -> Result<Bench, String> {
+        let trace = scratch_mode() != ScratchMode::Off;
+        let counts = &self.rays.counts;
+        if trace {
+            counts.bench_requested_max.fetch_max(bytes, Relaxed);
+        }
+        let (shared, allocated) = self.rays.shared_bench(bytes)?;
+        if trace {
+            if allocated {
+                counts.bench_misses.fetch_add(1, Relaxed);
+                counts.bench_allocated.fetch_add(1, Relaxed);
+                counts.bench_allocated_bytes.fetch_add(shared.bytes, Relaxed);
+            } else {
+                counts.bench_hits.fetch_add(1, Relaxed);
+            }
+        }
+        Ok(Bench {
+            buffer: shared.buffer.clone(),
+            va: shared.va,
+            bytes: shared.bytes,
+            used: 0,
+            shared: Some(shared),
+        })
+    }
+
+    fn poll_retired_shared_bench(&self) {
+        if !self.rays.has_retired_shared_bench() {
+            return;
+        }
+        self.rays.poll_retired_shared_bench(|when| {
+            // SAFETY: plain device health query; a removed device may signal fences without completing work.
+            self.lists.through(when) && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+        });
     }
 
     /// Examine the shared pool once a second, on the existing pipeline worker. The default path
     /// does no work here. Trace mode observes the same candidates without retiring resources.
     pub(in crate::render) fn sweep_scratch(&self, sweep: &mut ScratchSweep, turn: u64) {
+        self.poll_retired_shared_bench();
         let mode = scratch_mode();
         if mode == ScratchMode::Off {
             return;
@@ -921,6 +975,14 @@ impl Recorder {
     }
 
     fn return_bench(&mut self, queue: BenchQueue) {
+        if self.bench.as_ref().is_some_and(|b| b.shared.is_some()) {
+            if self.apart.is_empty() {
+                // Release our lease on the shared graphics-queue scratch; never place it in `space.benches`.
+                self.bench = None;
+                self.shared().poll_retired_shared_bench();
+            }
+            return;
+        }
         if vram_trim() && self.apart.is_empty() && let Some(bench) = self.bench.take() {
             let r = self.shared();
             if scratch_mode() != ScratchMode::Off {
@@ -1005,7 +1067,13 @@ impl Recorder {
                     continue;
                 }
                 debug_assert!(room != 0);
-                list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                // (Told the full size, the engine makes that much room. Should it ever be less, a whole copy would write past it.)
+                let asked = r.rays.kept_whole(source.flags);
+                let whole = asked && r.rays.at(from).is_some_and(|(full, _)| full <= room);
+                let mode = if whole { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE } else { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT };
+                list.CopyRaytracingAccelerationStructure(to, from, mode);
+                r.rays.counts.kept_whole.fetch_add(whole.into(), Relaxed);
+                r.rays.counts.no_room.fetch_add((asked && !whole).into(), Relaxed);
                 r.rays.made_small(from, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
@@ -1259,6 +1327,9 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: descriptors, notes: 0, size: None };
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
+        if is.small {
+            all.counts.small_updated.fetch_add(1, Relaxed);
+        }
         let same = before == Some(is);
         let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
         all.set_update_scratch(job.to, update_scratch);
@@ -1349,7 +1420,15 @@ impl Recorder {
         }
         build.notes = bench.reserve(notes);
         if job.size_to != 0 {
-            build.size = Some((bench.reserve(8), job.size_to));
+            let size = if all.kept_whole(is.flags) {
+                let (at, to) = Self::room_in(r, &mut self.piece, 8, 8);
+                // SAFETY: room for it. The list copies it, so it still comes after what was in the engine's buffer before.
+                unsafe { to.cast::<u64>().write_unaligned(room) };
+                Size::Whole(at)
+            } else {
+                Size::Asked(bench.reserve(8))
+            };
+            build.size = Some((size, job.size_to));
         }
         batch.builds.push(build);
         if rays::cpu_opt2() && !opt {
@@ -1424,7 +1503,11 @@ impl Recorder {
 
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
     unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
-        let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
+        let queue = self.bench_queue();
+        let apart = batch.apart || !self.apart.is_empty();
+        let want_shared = use_shared_graphics_scratch(rays::rt_shared_scratch_enabled(), queue, apart);
+        let wrong_kind = self.bench.as_ref().is_some_and(|b| b.shared.is_some() != want_shared);
+        let full = wrong_kind || self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
         let scan = || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to);
         // With room already on the bench there is no fallible preparation left.
         // Register the target in the same probe that tests for a duplicate.
@@ -1443,11 +1526,23 @@ impl Recorder {
                 self.build_here();
             }
         }
-        if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
+        if self.bench.as_ref().is_none_or(|b| bytes > b.bytes || b.shared.is_some() != want_shared) {
             let r = self.shared();
-            let bench = r.build_bench(bytes, self.bench_queue())?;
-            if let Some(old) = self.bench.replace(bench) {
-                r.rays.no_longer(old.buffer);
+            if want_shared {
+                // Drop any prior lease first so `Arc::strong_count` reflects active recorders on growth.
+                if let Some(old) = self.bench.take()
+                    && old.shared.is_none()
+                {
+                    r.rays.no_longer(old.buffer);
+                }
+                self.bench = Some(r.shared_graphics_bench(bytes)?);
+            } else {
+                let bench = r.build_bench(bytes, queue)?;
+                if let Some(old) = self.bench.replace(bench)
+                    && old.shared.is_none()
+                {
+                    r.rays.no_longer(old.buffer);
+                }
             }
         }
         if register && (full || twice) {
@@ -1761,9 +1856,12 @@ impl Recorder {
                     SourceAccelerationStructureData: if b.again { b.to } else { 0 },
                     ScratchAccelerationStructureData: b.notes,
                 };
-                let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: at,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                let size = b.size.and_then(|(size, _)| match size {
+                    Size::Asked(at) => Some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: at,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    }),
+                    Size::Whole(_) => None,
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
@@ -1776,7 +1874,7 @@ impl Recorder {
             }
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
-            for (at, object) in builds.iter().filter_map(|b| b.size) {
+            for (size, object) in builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
                 self.answers_at(address, 8);
@@ -1787,7 +1885,10 @@ impl Recorder {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };
-                list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
+                match size {
+                    Size::Asked(at) => list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8),
+                    Size::Whole(at) => list.CopyBufferRegion(buffer, to, &r.views.tables.resource, at, 8),
+                }
                 copied = true;
             }
             if copied {
@@ -1848,7 +1949,30 @@ mod tests {
         let buffer = rays::own_buffer(&gpu.device, bytes).unwrap();
         // SAFETY: a plain query of the test buffer.
         let va = unsafe { buffer.GetGPUVirtualAddress() };
-        Bench { buffer, va, bytes, used: 256 }
+        Bench { buffer, va, bytes, used: 256, shared: None }
+    }
+
+    #[test]
+    fn shared_graphics_scratch_selects_only_inline_graphics_queue() {
+        use larp_core::fps::{Tier, eval};
+        use BenchQueue::{Beside, Compute, Graphics};
+
+        // Tier0 default ON, disabled cleanly by individual var=0 or TEQUILA_FPS_ALL=0.
+        assert!(eval(None, None, None, Tier::Tier0, true));
+        assert!(!eval(None, None, Some("0"), Tier::Tier0, true));
+        assert!(!eval(Some("0"), None, Some("1"), Tier::Tier0, true));
+
+        // Only inline Graphics queue builds may use the shared scratch buffer.
+        assert!(use_shared_graphics_scratch(true, Graphics, false));
+        // Toggle off -> stock fallback for all queues.
+        assert!(!use_shared_graphics_scratch(false, Graphics, false));
+        // Deferred Beside (`apart`) builds MUST retain dedicated fenced scratch.
+        assert!(!use_shared_graphics_scratch(true, Graphics, true));
+        assert!(!use_shared_graphics_scratch(true, Beside, false));
+        assert!(!use_shared_graphics_scratch(true, Beside, true));
+        // Async compute queues MUST retain dedicated fenced scratch.
+        assert!(!use_shared_graphics_scratch(true, Compute(1), false));
+        assert!(!use_shared_graphics_scratch(true, Compute(2), true));
     }
 
     /// ABBA on the recording thread. Use an optimized tequila-pc test build

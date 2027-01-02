@@ -973,7 +973,7 @@ fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme, style: MenuStyle) ->
             );
         }
         MenuStyle::Game => {
-            // Authentic GTA 6 matte dark obsidian backdrop (~92% alpha), sharp 3px
+            // Authentic game matte dark obsidian backdrop (~92% alpha), sharp 3px
             // corners, subtle 1px hairline border. No neon beam, no corner glows.
             let r = (3.0 * s).max(2.0);
             canvas.drop_shadow_rounded_rect(
@@ -1810,7 +1810,7 @@ fn paint_settings_card(
 }
 
 // ============================================================================
-// Authentic GTA 6 "Game Style" Monochrome Pause / Settings Menu Theme
+// Authentic game "Game Style" Monochrome Pause / Settings Menu Theme
 // ============================================================================
 
 const GAME_CARD_BG: [u8; 4] = [0x0f, 0x11, 0x17, 224];
@@ -2076,7 +2076,7 @@ fn paint_game_settings_list(canvas: &mut Canvas, model: &MenuModel, layout: &Men
         let sel = row.selected;
         let r = (2.0 * s).max(1.5);
         if sel {
-            // Iconic GTA 6 solid crisp white highlight bar with dark ink.
+            // The game's solid crisp white highlight bar with dark ink.
             canvas.fill_rounded_rect(rect, r, GAME_BAR_BG);
         } else if row.hovered {
             canvas.fill_rounded_rect(rect, r, GAME_HOVER);
@@ -2515,7 +2515,7 @@ fn paint_game_footer(canvas: &mut Canvas, _model: &MenuModel, layout: &MenuLayou
     let (_, sh) = Canvas::measure_text(FontStyle::Numeric, 10.5 * s, &sig);
     canvas.draw_text(foot.x + 22.0 * s, cy - sh * 0.5, FontStyle::Numeric, 10.5 * s, rgba(GAME_SUBTLE, 240), TextAlign::Left, &sig);
 
-    // Minimalist GTA 6 dark-keycap prompt strip on bottom-right.
+    // Minimalist dark-keycap prompt strip on bottom-right.
     let tr = super::tr;
     let prompts: [(&str, &str); 5] = [
         ("ESC", tr("menu.f10.hint.back", "Back")),
@@ -2883,6 +2883,8 @@ fn advisor_tag(summary: &str) -> &'static str {
         "LOW MEMORY"
     } else if up.contains("COMPILING") {
         "SHADERS"
+    } else if up.starts_with("IDLE") {
+        "IDLE SAVER"
     } else if up.contains("CAP") {
         "FPS CAP"
     } else if up.starts_with("GPU") {
@@ -4278,6 +4280,7 @@ mod tests {
             (Diagnosis::Fine { busy: 78.0 }, "OK"),
             (Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution }, "GPU BOUND"),
             (Diagnosis::CpuBound { busy: 40.0, frame_generation: true }, "CPU BOUND"),
+            (Diagnosis::IdleSaver { cap: 5 }, "IDLE SAVER"),
             (Diagnosis::FrameCap { cap: 30 }, "FPS CAP"),
             (Diagnosis::FrameCap { cap: 60 }, "FPS CAP"),
             (Diagnosis::VramFull { usage, fix: VramFix::RayReconstruction }, "VRAM FULL"),

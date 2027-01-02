@@ -1278,8 +1278,40 @@ fn read_with_skip(dir: &Path, bundled: bool, mut skipped: Vec<u64>) -> Result<Re
     // pipelines once DLSS Ray Reconstruction has upscaled a frame: without it nothing of them
     // runs and no pipeline, root signature or warm-manifest digest changes.
     let mode = crate::raw_shadows::mode();
+    if bundled && crate::leaf_shadows::asked() {
+        let stand = with_leaves(&mut files);
+        tracing::info!("the sun's shadows of leaves are the PS5 Pro's in {stand} programs (LARP_PRO_LEAF_SHADOWS)");
+    }
     let _ = RAW.set(raw_versions(dir, bundled, &files, |group| mode.covers(group)));
     Ok(Replacements { files, shadow_od: OnceLock::new(), skipped })
+}
+
+/// Puts the programs of [`crate::leaf_shadows`] in the place of the folder's, with all that is declared beside those. One that the folder has not, or
+/// that binds anything else there, is left. How many there are.
+fn with_leaves(files: &mut HashMap<ReplacementKey, File>) -> usize {
+    let mut stand = 0;
+    for (hash, code) in crate::leaf_shadows::LEAVES {
+        let Some(file) = files.get_mut(&(ReplacementHash(hash), "compute")) else { continue };
+        match load_bytes(&file.path, code.to_vec(), true) {
+            Ok((_, new)) if same_bindings(&new.bindings, &file.bindings) => {
+                file.bytes = new.bytes;
+                file.digest_set = false;
+                stand += 1;
+            }
+            Ok(_) => tracing::warn!(file = %file.path.display(), "it binds other things than its version for leaves, and stays"),
+            Err(why) => tracing::warn!("the version of {hash:016x} for leaves: {why}"),
+        }
+    }
+    stand
+}
+
+fn same_bindings(a: &[Binding], b: &[Binding]) -> bool {
+    let list = |of: &[Binding]| {
+        let mut all: Vec<_> = of.iter().map(|b| (b.kind, b.space, b.lower, b.upper, b.resource_kind)).collect();
+        all.sort_unstable();
+        all
+    };
+    list(a) == list(b)
 }
 
 /// A raw version of a shadow program (`crate::raw_shadows`) and whether a replacement in the
@@ -2335,6 +2367,34 @@ pub(crate) fn report() {
 mod tests {
     use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
     use std::sync::OnceLock;
+
+    #[test]
+    fn leaves_take_the_place_of_those_that_bind_the_same() {
+        let leaves = crate::leaf_shadows::LEAVES;
+        let read = |hash: u64, code: &[u8]| super::load_bytes(&std::path::PathBuf::from(format!("{hash:016x}.compute.dxil")), code.to_vec(), true).unwrap();
+        // The folder as the build makes it, where it is there: every one stands, and what is declared beside them stays.
+        let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        if built.join("1250dc0656b3c091.compute.dxil").is_file() {
+            let mut files = super::read(&built, true).unwrap().files;
+            let before: std::collections::HashMap<_, _> = files.iter().map(|(k, f)| (*k, (f.bytes.clone(), f.views.len(), f.interface.is_some()))).collect();
+            assert_eq!(super::with_leaves(&mut files), leaves.len());
+            for (key, file) in &files {
+                let (bytes, views, interface) = &before[key];
+                let leaf = leaves.iter().find(|l| key.1 == "compute" && l.0 == key.0.0);
+                assert_eq!(file.bytes, leaf.map_or(&bytes[..], |l| l.1));
+                assert_eq!((file.views.len(), file.interface.is_some()), (*views, *interface));
+                assert!(leaf.is_none() || *bytes != file.bytes);
+            }
+        }
+        // Another program under one of the names, which binds other things, stays; and none is added.
+        let (hash, other) = (leaves[0].0, leaves[1].1);
+        let (_, mut file) = read(hash, other);
+        file.bindings.pop();
+        let mut files = std::collections::HashMap::from([((ReplacementHash(hash), "compute"), file)]);
+        assert_eq!(super::with_leaves(&mut files), 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files.values().next().unwrap().bytes, other);
+    }
 
     #[test]
     fn wave7_compute_is_nvidia_only() {

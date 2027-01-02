@@ -5,6 +5,7 @@
 //! program reads it there, without a barrier. Its memory is a stretch of a heap, in steps of 4 KiB for small textures and of 64 KiB for all
 //! others. A stretch is looked for from the first heap on, so that the last ones run empty and can go. When much of the heaps is free and none is
 //! empty, the textures of the emptiest move into the others ([`Card::choose`]): a texture is the same one wherever it lies ([`Tex`], [`Made`]).
+//! A small one that nobody has any more is kept for a moment, for the next of the same shape to take over ([`Shelf`]).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
@@ -24,6 +25,7 @@ use windows::core::Interface;
 
 use super::card;
 use super::decode::{self, family, members, pc_format, typeless};
+use super::eh_repairs;
 use super::fast::Sum;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::limit::{self, Pressure};
@@ -70,6 +72,49 @@ const CHUNK: u64 = 16 << 20;
 const CHUNKS: usize = 16;
 /// Buffers for rows that nobody has used for a while go, but for these.
 const CHUNKS_KEPT: usize = 2;
+/// Adaptive upload chunk scaling (`TEQUILA_UPLOAD_CHUNKS_SCALE`): on `>=24 GiB` RAM systems, scale
+/// `(CHUNKS, CHUNKS_KEPT)` from `16/2` to `24/4`; keep `16/2` stock parity on `<24 GiB` (`<=16 GiB`, `20 GiB`).
+const CHUNKS_SCALED: usize = 24;
+const CHUNKS_KEPT_SCALED: usize = 4;
+const UPLOAD_CHUNKS_SCALE_RAM: u64 = 24 << 30;
+
+/// `TEQUILA_UPLOAD_CHUNKS_SCALE=0` (or `TEQUILA_FPS_ALL=0`) restores stock `16/2` upload chunk limits.
+/// Default ON (Tier 0): uses `24/4` on `>=24 GiB` total RAM and `16/2` on `<24 GiB` total RAM.
+#[allow(dead_code)]
+pub(crate) fn upload_chunks_scale_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_UPLOAD_CHUNKS_SCALE", larp_core::fps::Tier::Tier0, true))
+}
+
+fn total_ram_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut kib = 0u64;
+    // SAFETY: queries write into stack-allocated locals of the required size.
+    unsafe {
+        if GetPhysicallyInstalledSystemMemory(&mut kib) != 0 && kib != 0 {
+            return kib.saturating_mul(1024);
+        }
+        let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut all) != 0 { all.ullTotalPhys } else { 0 }
+    }
+}
+
+/// Pure RAM-tier selector for `(chunks_max, chunks_kept)`.
+fn upload_chunk_limits(enabled: bool, total_ram: u64) -> (usize, usize) {
+    if enabled && total_ram >= UPLOAD_CHUNKS_SCALE_RAM {
+        (CHUNKS_SCALED, CHUNKS_KEPT_SCALED)
+    } else {
+        (CHUNKS, CHUNKS_KEPT)
+    }
+}
+
+/// Effective `(chunks_max, chunks_kept)` for this machine and environment.
+#[allow(dead_code)]
+pub(crate) fn upload_chunks_effective() -> (usize, usize) {
+    static LIMITS: OnceLock<(usize, usize)> = OnceLock::new();
+    *LIMITS.get_or_init(|| upload_chunk_limits(upload_chunks_scale_enabled(), total_ram_bytes()))
+}
 /// More than those stay for so long after they were last wanted. (While one plays something is always loaded: a pause would never come.)
 const CHUNK_RESTS: Duration = Duration::from_secs(30);
 /// Bytes of rows the card gets in one go.
@@ -77,16 +122,23 @@ const AT_ONCE: u64 = 64 << 20;
 /// Small textures can fit by the thousand under AT_ONCE. Give the first ones a fence
 /// after about 1.6 ms of creation work at RC3's mean of 25 us per texture.
 const UPLOADS_PER_LIST: usize = 64;
-/// In play, two full lists' worth of background uploads per frame, including mip changes.
+/// With `LARP_PC_TURN_SMOOTH=1`, two full lists' worth of background uploads per frame, including mip changes.
 /// At 25 us per creation that leaves about 0.8 ms of the default budget for recording the copies.
 const UPLOADS_A_FRAME: usize = 2 * UPLOADS_PER_LIST;
+/// What a frame may make spreads a burst, as when the camera turns, over a few frames. It must not hold back a stream that goes on. Whoever drives fast
+/// gets 3,000 textures a second, and 128 a frame are too few for that once a frame takes 43 ms. From then on what waits makes frames longer, and longer
+/// frames let less go: it keeps its rows in the buffers of [`CHUNKS`], and when those are full neither the threads that read the game's files nor those
+/// that bring what a frame waits for get on. So nothing waits for that longer than this, however long frames take ([`Pace::relieve`]).
+const HELD_MOST: Duration = Duration::from_millis(100);
 /// Bytes of rows the card gets in one frame for textures that are shown already and become finer: what Classic lets go (`PACE_BUDGET_MB` in
 /// `larp_gpu::mips`). However many of them the engine asks for in a frame (`max_tex_upgrades_per_frame`), they do not all come in one.
 const FINER_A_FRAME: u64 = 48 << 20;
 /// Milliseconds of brand-new streamed texture creation (`CreatePlacedResource2`) the card gets in one frame once in-world.
-/// Prevents looking-back / camera-flip hitches (e.g. 600–800 new textures = 45 ms in a single frame) while leaving initial
-/// loading screens unlimited. Set `LARP_PC_FILE_NEW_MS=0` or `off` to restore unlimited behavior.
+/// Scales adaptively to `max(4 ms, 12% of last frame)` on slower frames. Set `LARP_PC_FILE_NEW_MS=0` or `off` to restore
+/// unlimited behavior.
 const NEW_A_FRAME_MS: u64 = 4;
+/// Pending queue length above which `texture_distance` clamps back to `1.0` while in-world without dropping queued jobs.
+const OVERFLOW_PENDING: usize = 1_000;
 /// The least and the most MiB either of the two byte budgets can be set to.
 const BUDGET_MIB: (u64, u64) = (4, 256);
 /// When none begins for so long, as while the game loads, the next frame is taken to have begun.
@@ -101,6 +153,12 @@ const TIDY: Duration = Duration::from_millis(250);
 const AHEAD: u64 = 4 << 20;
 /// Places given back to the heaps under one lock.
 const GIVEN: usize = 32;
+/// Small textures nobody has any more stay whole for the next ones like them ([`Shelf`]): of at most so many bytes, so many bytes and textures
+/// of them altogether, and each for so long.
+const SPARE_MOST: u64 = 64 << 10;
+const SPARE_BYTES: u64 = 32 << 20;
+const SPARES: usize = 2048;
+const SPARE_RESTS: Duration = Duration::from_secs(2);
 
 /// Sets of our own numbers and addresses, kept while the queue of jobs is locked.
 type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<Sum>>;
@@ -109,8 +167,10 @@ struct Options {
     /// Rollback `LARP_PC_FILES_OPT2`: less work under the locks that upload threads and frames share.
     opt2: bool,
     stutter_guard: bool,
-    /// Share the in-world time and count limits across all uploads. 0/off restores RC2 pacing.
+    /// Share the in-world time and count limits across all uploads, mip changes too ([`parse_turn_smooth`]).
     turn_smooth: bool,
+    /// How long a frame's budgets may hold uploads back. `None`: for as many frames as it takes, as RC2 did.
+    held_most: Option<Duration>,
     stream: bool,
     skip_empty: bool,
     batch: bool,
@@ -118,9 +178,13 @@ struct Options {
     heap_search: bool,
     casts: bool,
     allocation_size: bool,
+    /// Rollback `LARP_PC_FILES_CARD_OPT`: a small texture may take over one of the same shape that nobody has any more ([`Shelf`]).
+    spares: bool,
     trim: bool,
     /// Rollback `LARP_PC_DEFRAG_PACE_OPT`: moves share a frame's budget, and compaction does not chase heaps that come straight back.
     pace: bool,
+    /// Rollback `LARP_PC_EH_REPAIRS`: a list that needs what an earlier copy wrote is another one, and none has a barrier ([`eh_repairs`]).
+    apart: bool,
     /// `LARP_PC_FILES_CARD_HEAP_MIB=16`: heaps of 16 MiB for the files' textures in place of 32, an experiment.
     normal_heap: u64,
     /// `LARP_PC_FILES_CARD_HEAP_TRACE=1`: the log has the first places dealt out of those heaps and given back.
@@ -128,10 +192,25 @@ struct Options {
     /// Per-frame creation budget for brand-new streamed textures once in-world (`LARP_PC_FILE_NEW_MS`, `0`/`off` disables).
     new_budget: Option<Duration>,
     budgets: Budgets,
-    /// Lists for the files' copy queue have barriers in them ([`super::vendor::copy_barriers`]).
+    /// Lists for the files' copy queue have barriers in them where `apart` is off ([`super::vendor::copy_barriers`]).
     barriers: bool,
+    chunks_max: usize,
+    chunks_kept: usize,
     #[cfg(test)]
     in_world_override: Option<bool>,
+    /// The time budgets go by, where a test wants its own.
+    #[cfg(test)]
+    clock: Option<Arc<Mutex<Instant>>>,
+}
+
+/// `LARP_PC_TURN_SMOOTH`, as (`turn_smooth`, `held_most`). Unset: the making of new textures is paced (`LARP_PC_FILE_NEW_MS`), and nothing waits longer
+/// than [`HELD_MOST`]. `1`: mip changes and the recording of copies count too, with the same end to waiting. `0`: RC2's pacing exactly as it was.
+fn parse_turn_smooth(value: Option<&str>) -> (bool, Option<Duration>) {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => (false, Some(HELD_MOST)),
+        Some("0" | "off" | "false" | "no") => (false, None),
+        Some(_) => (true, Some(HELD_MOST)),
+    }
 }
 
 /// Bytes of rows for one list, and of those for finer levels in one frame.
@@ -168,6 +247,12 @@ fn unscaled(asked: u64, usual: u64, scaled: u64) -> u64 {
     asked.min(usual).max(scaled)
 }
 
+/// Adaptive per-frame creation budget: `max(base, 12% of last_frame)` with `last_frame` capped at [`FRAME_MOST`].
+fn adaptive_base(base: Duration, last_frame: Duration) -> Duration {
+    let scaled = Duration::from_secs_f64(last_frame.min(FRAME_MOST).as_secs_f64() * 0.12);
+    base.max(scaled)
+}
+
 /// Parses `LARP_PC_FILE_NEW_MS`: unset/empty uses [`NEW_A_FRAME_MS`], `0`/`off`/`false`/`no` disables pacing.
 fn parse_new_budget(value: Option<&str>) -> Option<Duration> {
     let Some(raw) = value else { return Some(Duration::from_millis(NEW_A_FRAME_MS)) };
@@ -191,10 +276,13 @@ fn parse_new_budget(value: Option<&str>) -> Option<Duration> {
 impl Options {
     fn new() -> Self {
         let on = |name| !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let (turn_smooth, held_most) = parse_turn_smooth(std::env::var("LARP_PC_TURN_SMOOTH").ok().as_deref());
+        let (chunks_max, chunks_kept) = upload_chunks_effective();
         Self {
             opt2: super::files::files_opt2(),
             stutter_guard: on("LARP_PC_STUTTER_GUARD"),
-            turn_smooth: on("LARP_PC_TURN_SMOOTH"),
+            turn_smooth,
+            held_most,
             stream: super::files::stream_opt(),
             skip_empty: on("LARP_PC_FILES_CARD_SKIP_EMPTY"),
             batch: on("LARP_PC_FILES_CARD_BATCH"),
@@ -202,8 +290,10 @@ impl Options {
             heap_search: on("LARP_PC_FILES_CARD_HEAP_SEARCH"),
             casts: on("LARP_PC_FILES_CARD_CASTS"),
             allocation_size: on("LARP_PC_FILES_CARD_ALLOCATION_SIZE"),
+            spares: on("LARP_PC_FILES_CARD_OPT"),
             trim: on("LARP_PC_FILES_CARD_TRIM"),
             pace: on("LARP_PC_DEFRAG_PACE_OPT"),
+            apart: eh_repairs::on(),
             normal_heap: normal_heap(std::env::var("LARP_PC_FILES_CARD_HEAP_MIB").ok().as_deref()),
             heap_trace: std::env::var("LARP_PC_FILES_CARD_HEAP_TRACE").as_deref() == Ok("1"),
             new_budget: parse_new_budget(std::env::var("LARP_PC_FILE_NEW_MS").ok().as_deref()),
@@ -211,9 +301,14 @@ impl Options {
                 at_once: parse_budget("LARP_PC_FILE_AT_ONCE_MIB", std::env::var("LARP_PC_FILE_AT_ONCE_MIB").ok().as_deref(), AT_ONCE),
                 finer: parse_budget("LARP_PC_FILE_FINER_MIB", std::env::var("LARP_PC_FILE_FINER_MIB").ok().as_deref(), FINER_A_FRAME),
             },
-            barriers: super::vendor::copy_barriers(),
+            // (With `apart` no list has one, whoever made the card.)
+            barriers: eh_repairs::on() || super::vendor::copy_barriers(),
+            chunks_max,
+            chunks_kept,
             #[cfg(test)]
             in_world_override: None,
+            #[cfg(test)]
+            clock: None,
         }
     }
 
@@ -453,14 +548,12 @@ struct CompactSource {
 
 /// `TEQUILA_HEAP_LINEAR_SCAN=0` falls back to O(N log N) BTreeMap `.range()` scans in [`Heap::places`].
 /// Default ON (Tier 0): O(N) two-pointer `peekable()` linear scan with zero struct growth.
-/// Source attribution: `water-baseline 11b47cd` (GPL-3.0-or-later).
 fn heap_linear_scan_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_HEAP_LINEAR_SCAN", larp_core::fps::Tier::Tier0, true))
 }
 
 /// O(N) two-pointer scan computing occupied `(at, len)` spans in a heap.
-/// Source attribution: `water-baseline 11b47cd` (GPL-3.0-or-later).
 fn heap_places_linear<T>(of: &BTreeMap<u64, T>, free: &BTreeMap<u64, u64>, bytes: u64) -> Vec<(u64, u64)> {
     let mut out = Vec::with_capacity(of.len());
     let mut of_iter = of.keys().copied().peekable();
@@ -587,17 +680,130 @@ impl HeapTrace {
     }
 }
 
+/// All that a description of [`Tex::new`] says. Textures alike in this are the same to the card, whatever is in them: the formats a view may ask
+/// for follow from their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Shape {
+    dimension: i32,
+    format: i32,
+    width: u64,
+    height: u32,
+    depth: u16,
+    mips: u16,
+}
+
+impl Shape {
+    fn of(d: &D3D12_RESOURCE_DESC1) -> Shape {
+        Shape { dimension: d.Dimension.0, format: d.Format.0, width: d.Width, height: d.Height, depth: d.DepthOrArraySize, mips: d.MipLevels }
+    }
+}
+
+/// A texture nobody has any more, and where it lies.
+struct Grave {
+    resource: ID3D12Resource,
+    place: Place,
+    shape: Shape,
+}
+
+impl Grave {
+    /// Whether nobody else has a share in the resource.
+    fn alone(&self) -> bool {
+        let raw = self.resource.as_raw();
+        // SAFETY: a live interface; the pair leaves its count as it was.
+        unsafe {
+            let calls = *raw.cast::<*const windows::core::IUnknown_Vtbl>();
+            ((*calls).AddRef)(raw);
+            ((*calls).Release)(raw) == 1
+        }
+    }
+}
+
+/// Textures nobody has any more, whole and with their places. The next one of the same shape is one of them: the card makes and destroys
+/// nothing, and no hole is looked for. What was in it is as undefined as what lies in any place dealt out again, and whoever takes it waited for
+/// the same: the last who showed it, or had it in a list, let go. The latest of a shape goes first, so what a shape has too many of grows old.
+/// (EngineHook keeps small buffers so, `enginehook-d3d12/src/resource/recycle.rs`, GPL-3.0-or-later.)
+struct Shelf<T> {
+    /// By their turn.
+    all: BTreeMap<u64, (Shape, u64, Instant, T)>,
+    /// The turns of each shape's, the latest last.
+    of: std::collections::HashMap<Shape, Vec<u64>>,
+    bytes: u64,
+    turn: u64,
+}
+
+impl<T> Default for Shelf<T> {
+    fn default() -> Self {
+        Shelf { all: BTreeMap::new(), of: Default::default(), bytes: 0, turn: 0 }
+    }
+}
+
+impl<T> Shelf<T> {
+    fn take(&mut self, shape: &Shape) -> Option<T> {
+        let turn = self.of.get_mut(shape)?.pop()?;
+        let (_, bytes, _, what) = self.all.remove(&turn)?;
+        self.bytes -= bytes;
+        Some(what)
+    }
+
+    /// What there is no room for any more goes into `gone`, the oldest first.
+    fn put(&mut self, shape: Shape, bytes: u64, now: Instant, what: T, gone: &mut Vec<T>) {
+        while self.all.len() >= SPARES || self.bytes + bytes > SPARE_BYTES {
+            let Some(old) = self.oldest() else { break };
+            gone.push(old);
+        }
+        self.turn += 1;
+        self.all.insert(self.turn, (shape, bytes, now, what));
+        self.of.entry(shape).or_default().push(self.turn);
+        self.bytes += bytes;
+    }
+
+    fn oldest(&mut self) -> Option<T> {
+        let (turn, (shape, bytes, _, what)) = self.all.pop_first()?;
+        self.forget(turn, &shape, bytes);
+        Some(what)
+    }
+
+    fn forget(&mut self, turn: u64, shape: &Shape, bytes: u64) {
+        self.bytes -= bytes;
+        if let Some(of) = self.of.get_mut(shape)
+            && let Ok(at) = of.binary_search(&turn)
+        {
+            of.remove(at);
+        }
+    }
+
+    /// Those nobody wanted for [`SPARE_RESTS`].
+    fn rested(&mut self, now: Instant, gone: &mut Vec<T>) {
+        while self.all.first_key_value().is_some_and(|(_, (_, _, since, _))| now.saturating_duration_since(*since) >= SPARE_RESTS) {
+            gone.extend(self.oldest());
+        }
+    }
+
+    fn remove(&mut self, which: impl Fn(&T) -> bool, gone: &mut Vec<T>) {
+        let turns: Vec<u64> = self.all.iter().filter(|(_, (_, _, _, what))| which(what)).map(|(&turn, _)| turn).collect();
+        for turn in turns {
+            if let Some((shape, bytes, _, what)) = self.all.remove(&turn) {
+                self.forget(turn, &shape, bytes);
+                gone.push(what);
+            }
+        }
+    }
+}
+
 /// Where a texture lies. Its memory goes back when the last who holds this lets go: whoever shows the resource, or has it in a list, does.
 pub(super) struct Made {
     card: Arc<Card>,
     pub(super) resource: ID3D12Resource,
     place: Place,
+    shape: Shape,
 }
 
 impl Drop for Made {
     fn drop(&mut self) {
+        self.card.counts.alive.fetch_sub(1, Relaxed);
+        self.card.counts.alive_bytes.fetch_sub(self.place.bytes, Relaxed);
         // (Letting go of many takes a while: the worker does, the resource first.)
-        lock(&self.card.graves).push((self.resource.clone(), self.place));
+        lock(&self.card.graves).push(Grave { resource: self.resource.clone(), place: self.place, shape: self.shape });
     }
 }
 
@@ -738,6 +944,14 @@ impl Tex {
     }
 
     fn placed(&self, only_free: bool, since: Option<Instant>) -> Result<Option<Made>, String> {
+        let shape = Shape::of(&self.desc);
+        if !only_free
+            && since.is_none()
+            && self.finest <= STEP[1]
+            && let Some((resource, place)) = self.card.spare(&shape, &self.me)
+        {
+            return Ok(Some(Made { card: self.card.clone(), resource, place, shape }));
+        }
         let device = &self.card.device;
         let ask = |alignment: u64| {
             let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
@@ -755,7 +969,7 @@ impl Tex {
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
         let created = unsafe { device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
         match (created, made) {
-            (Ok(()), Some(resource)) => Ok(Some(Made { card: self.card.clone(), resource, place })),
+            (Ok(()), Some(resource)) => Ok(Some(Made { card: self.card.clone(), resource, place, shape })),
             (created, _) => {
                 self.card.give(place);
                 Err(format!("{:?}: {created:?}", self.desc))
@@ -864,6 +1078,12 @@ impl Job {
     fn bytes(&self) -> u64 {
         self.uploads.iter().map(|u| u.bytes).sum()
     }
+
+    fn copies(&self) -> eh_repairs::Copies {
+        let at = |t: &Arc<Tex>| Arc::as_ptr(t) as usize;
+        let from = self.kept.as_ref().filter(|(_, parts)| !parts.is_empty()).map(|(old, _)| at(old));
+        eh_repairs::Copies { handle: self.handle, from, into: at(&self.into), fills: !self.cache_hit() }
+    }
 }
 
 #[derive(Default)]
@@ -924,6 +1144,10 @@ pub(super) struct Counts {
     stubborn: AtomicU64,
     /// Heaps made again right after compaction had given one back.
     rebounds: AtomicU64,
+    /// How often the budgets had held something for too long ([`Pace::relieve`]).
+    relieved: AtomicU64,
+    /// Textures that are one nobody had any more ([`Shelf`]).
+    again: AtomicU64,
     bursts: AtomicU64,
 }
 
@@ -968,10 +1192,14 @@ pub(super) struct Card {
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
     sizes: AllocationSizes,
+    /// (Whoever has this locked waits for nothing else.)
+    shelf: Mutex<Shelf<Grave>>,
+    /// Bytes of what is on it.
+    spared: AtomicU64,
     heaps: Mutex<Heaps>,
     /// Serialize misses without keeping unrelated placements, frees or budget snapshots behind CreateHeap.
     grow: Mutex<()>,
-    graves: Mutex<Vec<(ID3D12Resource, Place)>>,
+    graves: Mutex<Vec<Grave>>,
     /// Keep budget-driven moves distinct from ordinary defragmentation during upload bursts.
     moves: Mutex<VecDeque<(Weak<Tex>, Move)>>,
     /// Some of them wait for the next frame's budget.
@@ -987,6 +1215,8 @@ pub(super) struct Card {
     budget_bytes: AtomicU64,
     headroom: AtomicU64,
     room: Mutex<Room>,
+    /// How many threads wait for room to lay rows out.
+    starved: AtomicU32,
     /// Whoever makes another buffer for rows. (Never kept while waiting for the card: the worker may wait for it.)
     widen: Mutex<()>,
     pending: Mutex<Pending>,
@@ -1040,6 +1270,8 @@ impl Card {
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
                 sizes: AllocationSizes::default(),
+                shelf: Mutex::default(),
+                spared: AtomicU64::new(0),
                 heaps: Mutex::new(Heaps { trace, ..Default::default() }),
                 grow: Mutex::default(),
                 graves: Mutex::default(),
@@ -1052,6 +1284,7 @@ impl Card {
                 budget_bytes: AtomicU64::new(0),
                 headroom: AtomicU64::new(u64::MAX),
                 room: Mutex::default(),
+                starved: AtomicU32::new(0),
                 widen: Mutex::default(),
                 pending: Mutex::default(),
                 frames: AtomicU64::new(0),
@@ -1173,8 +1406,9 @@ impl Card {
             None => {
                 let of_the_card = || make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() });
                 let heap = card::again(of_the_card, || {
-                    let gone: Vec<_> = held.get_or_insert_with(|| lock(&self.heaps)).all.iter_mut().flatten()
-                        .filter_map(|h| h.take_if(|h| h.empty.is_some())).collect();
+                    let heaps = held.get_or_insert_with(|| lock(&self.heaps));
+                    self.give_spares(heaps);
+                    let gone: Vec<_> = heaps.all.iter_mut().flatten().filter_map(|h| h.take_if(|h| h.empty.is_some())).collect();
                     if self.options.stream {
                         drop(held.take());
                     }
@@ -1218,10 +1452,98 @@ impl Card {
     fn empties(&self) {
         // (Whoever has them now may be the one that waits for memory.)
         let Ok(mut heaps) = self.heaps.try_lock() else { return };
+        self.give_spares(&mut heaps);
         let gone: Vec<_> = heaps.all.iter_mut().flatten().filter_map(|h| h.take_if(|h| h.empty.is_some())).collect();
         drop(heaps);
         // Allocation recovery must actually free memory before card::again retries.
         drop(gone);
+    }
+
+    /// A small texture of this shape that nobody has any more, and its place, for `of`.
+    fn spare(&self, shape: &Shape, of: &Weak<Tex>) -> Option<(ID3D12Resource, Place)> {
+        if self.spared.load(Relaxed) == 0 {
+            return None;
+        }
+        let grave = {
+            let mut shelf = lock(&self.shelf);
+            let grave = shelf.take(shape);
+            self.spared.store(shelf.bytes, Relaxed);
+            grave?
+        };
+        let place = grave.place;
+        let mut heaps = lock(&self.heaps);
+        let Some(Some(h)) = heaps.all[place.kind].get_mut(place.heap).filter(|h| h.as_ref().is_some_and(|h| h.closing.is_none())) else {
+            // (Its heap is to become empty.)
+            drop(heaps);
+            lock(&self.graves).push(grave);
+            return None;
+        };
+        h.of.insert(place.at, of.clone());
+        drop(heaps);
+        self.counts.again.fetch_add(1, Relaxed);
+        Some((grave.resource, place))
+    }
+
+    /// Which of these textures nobody has any more are to go now. The small ones stay for the next of their shape while the card has room, and those
+    /// that stayed too long, or that are too many, go in their stead.
+    fn sorted(&self, graves: Vec<Grave>) -> Vec<Grave> {
+        let some = self.spared.load(Relaxed) > 0;
+        // (The trace of the heaps is to have every texture's own beginning and end.)
+        if !self.options.spares || self.options.heap_trace || (graves.is_empty() && !some) {
+            return graves;
+        }
+        if self.short.load(Relaxed) || self.urgent() || limit::pressure() != Pressure::Normal {
+            let mut gone = if some { self.spares(|_| true) } else { Vec::new() };
+            gone.extend(graves);
+            return gone;
+        }
+        let open: Vec<bool> = if graves.is_empty() {
+            Vec::new()
+        } else {
+            lock(&self.heaps).all[0].iter().map(|h| h.as_ref().is_some_and(|h| h.closing.is_none() && !h.beside)).collect()
+        };
+        let stays = |g: &Grave| g.place.kind == 0 && g.place.bytes <= SPARE_MOST && open.get(g.place.heap) == Some(&true) && g.alone();
+        let (stay, mut gone): (Vec<_>, Vec<_>) = graves.into_iter().partition(stays);
+        let now = Instant::now();
+        let mut shelf = lock(&self.shelf);
+        shelf.rested(now, &mut gone);
+        for g in stay {
+            shelf.put(g.shape, g.place.bytes, now, g, &mut gone);
+        }
+        self.spared.store(shelf.bytes, Relaxed);
+        gone
+    }
+
+    /// Takes some off the shelf.
+    fn spares(&self, which: impl Fn(&Grave) -> bool) -> Vec<Grave> {
+        let mut gone = Vec::new();
+        let mut shelf = lock(&self.shelf);
+        shelf.remove(which, &mut gone);
+        self.spared.store(shelf.bytes, Relaxed);
+        gone
+    }
+
+    /// Memory was refused to somebody: nothing is kept for later.
+    fn give_spares(&self, heaps: &mut Heaps) {
+        if self.spared.load(Relaxed) == 0 {
+            return;
+        }
+        for Grave { resource, place, .. } in self.spares(|_| true) {
+            drop(resource);
+            self.give_into(heaps, place);
+        }
+    }
+
+    /// What lies in a heap that is to become empty stays for nobody.
+    fn leave_closing(&self) {
+        if self.spared.load(Relaxed) == 0 {
+            return;
+        }
+        let closing: Vec<bool> = lock(&self.heaps).all[0].iter().map(|h| h.as_ref().is_some_and(|h| h.closing.is_some())).collect();
+        if closing.contains(&true) {
+            let gone = self.spares(|g| closing.get(g.place.heap) == Some(&true));
+            lock(&self.graves).extend(gone);
+        }
     }
 
     fn give(&self, p: Place) {
@@ -1392,7 +1714,8 @@ impl Card {
         let mut back = lock(&self.back);
         let beside = limit::beside();
         let (now, stayed) = *back;
-        if let Some(next) = fetch_back_step(now, stayed, sample, budget, beside, at) {
+        let governed = governed_budget(budget, super::card::governor::tight(), super::card::governor::cache_target());
+        if let Some(next) = fetch_back_step(now, stayed, sample, governed, beside, at) {
             match (next.0, now, sample, budget) {
                 (Back::Moving(_, _), Back::Wanted(_), Some(s), _) => {
                     tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", s.bytes >> 20);
@@ -1401,7 +1724,7 @@ impl Card {
                     tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, s.bytes >> 20);
                 }
                 (Back::No, Back::Moving(since, _), Some(s), Some((room, used))) if s.fresh(at) && s.valid_since <= since => {
-                    tracing::info!("PC renderer: stopping evicted texture recovery because VRAM headroom dropped ({} of {} MiB used)", used >> 20, room >> 20);
+                    tracing::info!("PC renderer: stopping evicted texture recovery because VRAM headroom dropped or the memory governor holds it back ({} of {} MiB used)", used >> 20, room >> 20);
                 }
                 (Back::No, Back::Moving(_, _), _, _) => {
                     tracing::info!("PC renderer: stopping evicted texture recovery until memory readings are steady again");
@@ -1466,9 +1789,10 @@ impl Card {
         some
     }
 
-    /// Bytes of the heaps on the card, and how many of them nobody has.
+    /// Bytes of the heaps on the card, and how many of them nobody has. (What is on the shelf is nobody's.)
     pub(super) fn memory(&self) -> (u64, u64) {
-        self.memory_of(false)
+        let (all, free) = self.memory_of(false);
+        (all, (free + self.spared.load(Relaxed)).min(all))
     }
 
     /// The same of those beside it.
@@ -1487,9 +1811,11 @@ impl Card {
             let (all, free) = self.memory();
             return (all, free, self.memory_beside().0);
         }
-        lock(&self.heaps).all.iter().flatten().flatten().fold((0, 0, 0), |(all, free, beside), h| {
+        let (all, free, beside) = lock(&self.heaps).all.iter().flatten().flatten().fold((0, 0, 0), |(all, free, beside), h| {
             if h.beside { (all, free, beside + h.bytes) } else { (all + h.bytes, free + h.bytes - h.used, beside) }
-        })
+        });
+        // (As in `memory`.)
+        (all, (free + self.spared.load(Relaxed)).min(all), beside)
     }
 
     /// What we may have of the card's memory, and what we have.
@@ -1543,7 +1869,7 @@ impl Card {
         if bytes > CHUNK / 2 {
             return Ok((self.chunk(bytes)?, 0));
         }
-        let mut waited = false;
+        let mut waited = None;
         let mut widening = None;
         loop {
             {
@@ -1563,7 +1889,7 @@ impl Card {
                 // (Only for the card, and only while it has something to do.)
                 let next = match free {
                     Some(c) => Some(c),
-                    None if room.all.len() < CHUNKS || !patient || !self.busy() => {
+                    None if room.all.len() < self.options.chunks_max || !patient || !self.busy() => {
                         if self.options.opt2 {
                             // Making and mapping one takes long. What still fits into the last one goes on meanwhile.
                             room.now = last;
@@ -1592,12 +1918,22 @@ impl Card {
                 }
             }
             widening = None;
-            if !waited {
+            if waited.is_none() {
                 self.counts.waits.fetch_add(1, Relaxed);
-                waited = true;
+                waited = Some(self.starves());
             }
             std::thread::sleep(Duration::from_micros(300));
         }
+    }
+
+    /// Somebody waits for room for rows. What is held for a later frame has such room: until what this gives back goes, nothing is held.
+    fn starves(&self) -> Starved<'_> {
+        self.starved.fetch_add(1, Relaxed);
+        if self.options.held_most.is_some() {
+            // SAFETY: our event.
+            let _ = unsafe { SetEvent(self.woken[0].0) };
+        }
+        Starved(&self.starved)
     }
 
     /// Whether the card, or the worker, has something of ours to do.
@@ -1681,28 +2017,70 @@ impl Card {
     }
 
     fn new_budget(&self) -> Option<Duration> {
-        self.options.new_budget.filter(|_| self.in_world())
+        let base = self.options.new_budget.filter(|_| self.in_world())?;
+        #[cfg(test)]
+        if self.options.in_world_override.is_some() {
+            return Some(base);
+        }
+        Some(adaptive_base(base, super::frames::last()))
     }
 
-    /// Brings `pace` up to date: the frame, the new-texture budget, and whose jobs somebody waits for.
-    fn look(&self, pace: &mut Pace, jobs: &VecDeque<Job>) {
-        pace.turn(self.frames.load(Relaxed), Instant::now());
+    /// When in-world and pending uploads overflow [`OVERFLOW_PENDING`] or VRAM is short,
+    /// clamp `texture_distance` back to `1.0` without dropping queued jobs (dropping a
+    /// finer promotion leaves the engine believing the level is resident).
+    fn clamp_on_overflow(&self) {
+        if !self.in_world() {
+            return;
+        }
+        let short = card::short() || self.short.load(Relaxed);
+        if short || lock(&self.pending).jobs.len() > OVERFLOW_PENDING {
+            crate::engine::texture_distance::clamp_to_game();
+        }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.options.clock {
+            return *lock(clock);
+        }
+        Instant::now()
+    }
+
+    /// Brings `pace` up to date: whether budgets count, the frame, the new-texture budget, and whose jobs somebody waits for. Gives back the time.
+    fn look(&self, pace: &mut Pace, jobs: &VecDeque<Job>) -> Instant {
+        let now = self.now();
+        if jobs.is_empty() {
+            pace.held = None;
+        }
+        if let Some(most) = self.options.held_most
+            && pace.relieve(now, most, self.starved.load(Relaxed) > 0)
+            && pace.new_budget.is_some()
+        {
+            self.counts.relieved.fetch_add(1, Relaxed);
+        }
+        pace.turn(self.frames.load(Relaxed), now);
         pace.new_budget = self.new_budget();
         pace.budgets = self.options.budgets;
         pace.hurried.clone_from(&lock(&self.hurried));
         pace.smooth = self.options.turn_smooth && pace.new_budget.is_some();
-        if (self.options.skip_empty || pace.smooth) && !pace.hurried.is_empty() {
-            // A waiter for a cache hit also waits for its producer, possibly on another handle.
+        if !pace.hurried.is_empty() {
+            // A waiter for a cache hit or a kept-levels copy also waits for its producer, possibly on another handle.
             let mut wanted = HashSet::default();
             for j in jobs.iter().rev() {
                 if !j.cache_hit() && wanted.contains(&Arc::as_ptr(&j.into)) && !pace.hurried.contains(&j.handle) {
                     pace.hurried.push(j.handle);
                 }
-                if j.cache_hit() && pace.hurried.contains(&j.handle) {
-                    wanted.insert(Arc::as_ptr(&j.into));
+                if pace.hurried.contains(&j.handle) {
+                    if j.cache_hit() {
+                        wanted.insert(Arc::as_ptr(&j.into));
+                    }
+                    if let Some((old, _)) = &j.kept {
+                        wanted.insert(Arc::as_ptr(old));
+                    }
                 }
             }
         }
+        now
     }
 
     /// Jobs for a list that goes before the next one: textures nobody sees yet, and what somebody waits for. In one list with finer levels asked for
@@ -1739,6 +2117,7 @@ impl Card {
         let mut before_count = 0;
         let mut goes = Vec::with_capacity(jobs.len());
         let mut filled = HashSet::default();
+        let urgent = !pace.hurried.is_empty() && jobs.iter().any(|j| pace.hurried.contains(&j.handle));
         let at_once = pace.budgets.at_once;
         let list_most = unscaled(at_once, AT_ONCE, super::pressure::list_budget(at_once));
         for j in &*jobs {
@@ -1750,8 +2129,8 @@ impl Card {
             let new_blocked = j.kept.is_none()
                 && !hit
                 && !hurried
-                && (pace.new_full() || (pace.new_budget.is_some() && new_picked >= UPLOADS_PER_LIST));
-            let go = (j.kept.is_none() || hurried)
+                && (pace.new_full() || (pace.new_budget.is_some() && new_picked >= pace.room()));
+            let go = (if urgent { hurried } else { j.kept.is_none() || hurried })
                 && !new_blocked
                 && !waiting.contains(&j.handle)
                 && !(hit && unfilled.contains(&Arc::as_ptr(&j.into)))
@@ -1810,17 +2189,19 @@ impl Card {
         pending.notified = false;
         let jobs = &mut pending.jobs;
         if jobs.is_empty() {
+            pace.held = None;
             return Vec::new();
         }
-        self.look(pace, jobs);
+        let now = self.look(pace, jobs);
         let list_most = super::pressure::list_budget(pace.budgets.at_once);
         let mut batch = Batch::default();
         let mut deferred = HashSet::default();
         let mut filled = HashSet::default();
         // As in LarpSandwich Native (MochaMishu, GPL-3.0-or-later), a waiter behind a
         // burst goes first. Keep its producers and all changes on those handles in order.
-        batch.urgent = pace.smooth && !pace.hurried.is_empty() && jobs.iter().any(|j| pace.hurried.contains(&j.handle));
+        batch.urgent = !pace.hurried.is_empty() && jobs.iter().any(|j| pace.hurried.contains(&j.handle));
         if pace.smooth && pace.new_full() && !batch.urgent && !jobs.iter().any(Job::cache_hit) {
+            pace.held.get_or_insert(now);
             return Vec::new();
         }
         let stop_after = if pace.smooth && !batch.urgent && !pace.new_full() { pace.room() } else { usize::MAX };
@@ -1839,6 +2220,7 @@ impl Card {
             // (Mandy 00899e89, GPL-3.0-or-later.)
             if !self.options.barriers && j.builds_on(&filled) {
                 self.counts.behind.fetch_add(1, Relaxed);
+                batch.left = true;
                 batch.waiting.insert(j.handle);
                 deferred.insert(Arc::as_ptr(&j.into));
                 return false;
@@ -1858,10 +2240,12 @@ impl Card {
             let mut go = Vec::new();
             let (mut bytes, mut waiting) = (0, 0);
             let mut uploads = 0;
+            let mut ended = false;
             for _ in 0..jobs.len() {
                 if self.options.opt2 && bytes >= list_most {
                     // The list is full: nothing behind goes. Those left for later get their place in front of it again.
                     jobs.rotate_right(waiting);
+                    ended = true;
                     break;
                 }
                 let Some(j) = jobs.pop_front() else {
@@ -1874,6 +2258,7 @@ impl Card {
                     go.push(j);
                     if uploads == stop_after {
                         jobs.rotate_right(waiting);
+                        ended = true;
                         break;
                     }
                 } else {
@@ -1881,9 +2266,11 @@ impl Card {
                     jobs.push_back(j);
                 }
             }
+            pace.holds(now, batch.held, batch.left || ended);
             return go;
         }
         let goes: Vec<_> = jobs.iter().map(pick).collect();
+        pace.holds(now, batch.held, batch.left);
         let (go, wait): (Vec<_>, Vec<_>) = jobs.drain(..).zip(goes).partition(|(_, goes)| *goes);
         jobs.extend(wait.into_iter().map(|(j, _)| j));
         go.into_iter().map(|(j, _)| j).collect()
@@ -1922,6 +2309,9 @@ impl Card {
         let extra = if pace.smooth { pace.room().min(8) } else { 8 };
         while room > 0 && jobs.len() - was < extra && jobs.len() < limit {
             let fits = |next: &mut Job| {
+                if self.options.apart && !eh_repairs::follows(jobs.iter().map(Job::copies), next.copies()) {
+                    return false;
+                }
                 let bytes = next.bytes();
                 let hit = next.cache_hit();
                 let finer = next.kept.is_some();
@@ -2035,7 +2425,8 @@ impl Card {
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free{experiment}); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              VRAM {:?}, {} burst checks, {} empty lists avoided, {} extra jobs batched, {} allocation queries reused, {} lists ahead of finer levels, \
-             {} heaps made again after compaction, {} jobs left for the next list for want of a barrier",
+             {} heaps made again after compaction, {} jobs left for the next list for want of a barrier, {} times too much waited for a later frame, \
+             {} small textures taken over from others and {} MiB kept for more",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -2063,6 +2454,9 @@ impl Card {
             n(&c.ahead),
             n(&c.rebounds),
             n(&c.behind),
+            n(&c.relieved),
+            n(&c.again),
+            n(&self.spared) >> 20,
         )
     }
 }
@@ -2137,6 +2531,7 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &mut Vec<Job>, fro
         }
         if let Some(started) = started && !job.cache_hit() {
             if !pace.hurried.contains(&job.handle)
+                && pace.relief.is_none()
                 && (card.frames.load(Relaxed) != pace.frame || (new_made > 0 && pace.full_after(started.elapsed(), new_made)))
             {
                 through = i;
@@ -2172,14 +2567,14 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &mut Vec<Job>, fro
         // SAFETY: the list names textures and buffers the jobs and `held` hold, which are kept until it has run.
         unsafe {
             if let Some((Some(old), parts)) = kept {
-                // (The older one may have been filled a moment ago, in this list: not without barriers, see `Card::next`.)
-                let b = [D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                }];
-                if card.options.barriers {
+                // (The older one may have been filled a moment ago: in this list only without `apart`, and not without barriers, see `Card::next`.)
+                if !card.options.apart && card.options.barriers {
+                    let b = [D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    }];
                     list.Barrier(&[D3D12_BARRIER_GROUP {
                         Type: D3D12_BARRIER_TYPE_GLOBAL,
                         NumBarriers: 1,
@@ -2223,6 +2618,15 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &mut Vec<Job>, fro
     copied
 }
 
+/// See [`Card::starves`].
+struct Starved<'a>(&'a AtomicU32);
+
+impl Drop for Starved<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 /// See [`Card::hurry`].
 pub(super) struct Hurry<'a>(&'a Card, u64);
 
@@ -2254,6 +2658,13 @@ struct Pace {
     budgets: Budgets,
     /// Handles nothing is held of ([`Card::hurry`]).
     hurried: Vec<u64>,
+    /// Since when there has always been something that waited because its frame had made enough.
+    held: Option<Instant>,
+    /// Something was held for too long, and this is when more came the last time than a frame may make. Until that is [`BURST_QUIET`] ago, frames may
+    /// make as much as comes.
+    relief: Option<Instant>,
+    /// Somebody waits for room for rows: finer levels may have as many bytes as they want, too ([`FINER_A_FRAME`]).
+    starved: bool,
 }
 
 impl Pace {
@@ -2265,11 +2676,38 @@ impl Pace {
         }
     }
 
+    /// Lets go of what has been held for `most`, or keeps somebody from laying rows out, and of all that comes after it for as long as that is more than
+    /// frames may make. It goes by time and not by frames: those may take so long because of what is held. Whether it begins now.
+    fn relieve(&mut self, now: Instant, most: Duration, starved: bool) -> bool {
+        let since = |t: Instant| now.saturating_duration_since(t);
+        self.starved = starved;
+        self.relief = self.relief.filter(|&t| since(t) < BURST_QUIET);
+        let goes_on = self.relief.is_some();
+        if starved || self.held.is_some_and(|t| since(t) >= most) || goes_on && self.over(Duration::ZERO, 0) {
+            (self.relief, self.held) = (Some(now), None);
+        }
+        self.relief.is_some() && !goes_on
+    }
+
+    /// Of a look at the queue: whether something is `held` for a later frame, and whether anything that is paced is `left` in it.
+    fn holds(&mut self, now: Instant, held: bool, left: bool) {
+        if held {
+            self.held.get_or_insert(now);
+        } else if !left {
+            self.held = None;
+        }
+    }
+
     fn new_full(&self) -> bool {
         self.full_after(Duration::ZERO, 0)
     }
 
     fn full_after(&self, elapsed: Duration, count: usize) -> bool {
+        self.relief.is_none() && self.over(elapsed, count)
+    }
+
+    /// Whether so much is what a frame may make, or more.
+    fn over(&self, elapsed: Duration, count: usize) -> bool {
         let made = self.new_made + count;
         (self.smooth && made >= UPLOADS_A_FRAME)
             || self.new_budget.is_some_and(|limit| made > 0 && self.new_spent + elapsed >= limit)
@@ -2277,7 +2715,7 @@ impl Pace {
 
     /// Number of ordinary uploads still admissible on one list in a paced frame.
     fn room(&self) -> usize {
-        if self.smooth { UPLOADS_A_FRAME.saturating_sub(self.new_made).min(UPLOADS_PER_LIST) } else { UPLOADS_PER_LIST }
+        if self.smooth && self.relief.is_none() { UPLOADS_A_FRAME.saturating_sub(self.new_made).min(UPLOADS_PER_LIST) } else { UPLOADS_PER_LIST }
     }
 
     fn record_new(&mut self, elapsed: Duration, count: usize) {
@@ -2321,6 +2759,10 @@ struct Batch {
     new_picked: usize,
     urgent: bool,
     waiting: HashSet<u64>,
+    /// Something waits because its frame has made enough.
+    held: bool,
+    /// Something that is paced waits, or was not looked at.
+    left: bool,
 }
 
 impl Batch {
@@ -2336,18 +2778,22 @@ impl Batch {
         let list_most = super::pressure::list_budget(pace.budgets.at_once);
         let finer_most = super::pressure::finer_budget(pace.budgets.finer);
         if self.bytes >= list_most || self.waiting.contains(&handle) {
+            self.left = true;
             return false;
         }
         let hurried = pace.hurried.contains(&handle);
-        if finer && bytes > 0 && pace.spent > 0 && pace.spent + bytes > finer_most && !hurried {
+        if finer && bytes > 0 && pace.spent > 0 && pace.spent + bytes > finer_most && !hurried && !pace.starved {
             self.waiting.insert(handle);
             return false;
         }
         if self.urgent && !hurried {
+            self.left = true;
             return false;
         }
         let paced = (!finer || pace.smooth) && !hit && !hurried;
         if paced && (pace.new_full() || (pace.new_budget.is_some() && self.new_picked >= pace.room())) {
+            self.held |= pace.new_full();
+            self.left = true;
             self.waiting.insert(handle);
             return false;
         }
@@ -2397,6 +2843,7 @@ impl Worker {
         if card.options.trim && card.budget_bytes.load(Relaxed) != 0 {
             self.trimmed.get_or_insert_with(Instant::now);
         }
+        card.clamp_on_overflow();
         let mut ahead = true;
         loop {
             let mut jobs = if ahead { card.ahead(&mut self.pace) } else { Vec::new() };
@@ -2477,18 +2924,36 @@ impl Worker {
     }
 
     fn upload(&mut self, card: &Card, jobs: Vec<Job>, done: &mut dyn FnMut(Done)) {
-        let boundary = |jobs: &[Job]| jobs.iter().enumerate().filter(|(_, j)| !j.cache_hit()).nth(UPLOADS_PER_LIST).map(|(i, _)| i);
-        if !card.options.stutter_guard || jobs.len() <= UPLOADS_PER_LIST {
-            return self.upload_list(card, jobs, done, true);
-        }
+        let jobs = if card.options.apart { eh_repairs::gathered(jobs, Job::copies) } else { jobs };
+        let full = |jobs: &[Job]| jobs.iter().enumerate().filter(|(_, j)| !j.cache_hit()).nth(UPLOADS_PER_LIST).map(|(i, _)| i);
+        let boundary = |jobs: &[Job]| {
+            let full = if card.options.stutter_guard && jobs.len() > UPLOADS_PER_LIST { full(jobs) } else { None };
+            if !card.options.apart {
+                return full;
+            }
+            eh_repairs::cut(jobs[..full.unwrap_or(jobs.len())].iter().map(Job::copies)).or(full)
+        };
         let Some(mut take) = boundary(&jobs) else {
-            return self.upload_list(card, jobs, done, true);
+            self.upload_list(card, jobs, done, true);
+            return;
         };
         // Split only after selection. Preserve the frame's byte charge and every dependency,
         // including a cache hit on a producer in an earlier list. Don't top up ahead of the tail.
         let mut remaining = jobs.into_iter();
         loop {
-            self.upload_list(card, remaining.by_ref().take(take).collect(), done, false);
+            let back = self.upload_list(card, remaining.by_ref().take(take).collect(), done, false);
+            if back > 0 {
+                // The frame's budget ended inside that list. What comes after it may need what went back: it goes back too, behind that.
+                let mut pending = lock(&card.pending);
+                for (i, job) in remaining.enumerate() {
+                    if job.kept.is_some() {
+                        self.pace.spent = self.pace.spent.saturating_sub(job.bytes());
+                    }
+                    let at = (back + i).min(pending.jobs.len());
+                    pending.jobs.insert(at, job);
+                }
+                return;
+            }
             // SAFETY: query only. Publish completed copies without waiting for the GPU.
             self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
             if let Some(next) = boundary(remaining.as_slice()) {
@@ -2500,7 +2965,9 @@ impl Worker {
         }
     }
 
-    fn upload_list(&mut self, card: &Card, mut jobs: Vec<Job>, done: &mut dyn FnMut(Done), top_up: bool) {
+    /// Gives back how many of the jobs, its last ones, are in front of all that is pending again: the frame's budget ended before them.
+    fn upload_list(&mut self, card: &Card, mut jobs: Vec<Job>, done: &mut dyn FnMut(Done), top_up: bool) -> usize {
+        let mut back = 0;
         let mut held = Vec::new();
         let mut copied = false;
         let recorded = if card.options.skip_empty && jobs.iter().all(Job::cache_hit) {
@@ -2511,6 +2978,7 @@ impl Worker {
             self.record(card, |list, pace| {
                 let first = jobs.len();
                 copied = fill(card, list, &mut jobs, 0, &mut held, pace);
+                back = first - jobs.len();
                 if top_up && card.options.batch && copied && jobs.len() == first {
                     card.top_up(pace, &mut jobs);
                     if jobs.len() > first {
@@ -2549,31 +3017,29 @@ impl Worker {
                 jobs.into_iter().for_each(|j| done(Done::finished(j)));
             }
         }
+        back
     }
 
     fn collect(card: &Card) {
         let graves = std::mem::take(&mut *lock(&card.graves));
+        let graves = card.sorted(graves);
         if card.options.opt2 {
             let mut graves = graves.into_iter();
             let mut places = Vec::with_capacity(graves.len().min(GIVEN));
             while graves.len() > 0 {
                 // (The resource goes before its place does. No lock is kept while the driver lets go of it.)
-                places.extend(graves.by_ref().take(GIVEN).map(|(resource, place)| {
+                places.extend(graves.by_ref().take(GIVEN).map(|Grave { resource, place, .. }| {
                     drop(resource);
                     place
                 }));
-                card.counts.alive.fetch_sub(places.len() as u64, Relaxed);
-                card.counts.alive_bytes.fetch_sub(places.iter().map(|p| p.bytes).sum(), Relaxed);
                 let mut heaps = lock(&card.heaps);
                 places.drain(..).for_each(|p| card.give_into(&mut heaps, p));
             }
             return;
         }
-        for (resource, place) in graves {
+        for Grave { resource, place, .. } in graves {
             drop(resource);
             card.give(place);
-            card.counts.alive.fetch_sub(1, Relaxed);
-            card.counts.alive_bytes.fetch_sub(place.bytes, Relaxed);
         }
     }
 
@@ -2750,13 +3216,14 @@ impl Worker {
         Self::release_empty(card);
         let pressure = limit::pressure();
         card.choose(limit::trims().compact && pressure == Pressure::Tight, self.defer(card, pressure));
+        card.leave_closing();
         let chunks = {
             let mut room = lock(&card.room);
             if room.used.is_some_and(|u| u.elapsed() >= KEPT) {
                 room.now = None;
             }
             // (Rows go into the first that is free, so it is the last ones that rest.)
-            let mut spare = room.all.len().saturating_sub(CHUNKS_KEPT);
+            let mut spare = room.all.len().saturating_sub(card.options.chunks_kept);
             let mut gone = Vec::new();
             for n in (0..room.all.len()).rev() {
                 let c = &room.all[n];
@@ -2782,7 +3249,11 @@ impl Worker {
             // SAFETY: our fence and event.
             let _ = unsafe { card.fence.SetEventOnCompletion(f.value, card.woken[1].0) };
         }
-        let nap = if card::adaptive_trim() { Self::interval(card).unwrap_or(NAP).min(NAP) } else { NAP };
+        let mut nap = if card::adaptive_trim() { Self::interval(card).unwrap_or(NAP).min(NAP) } else { NAP };
+        if let (Some(held), Some(most)) = (self.pace.held, card.options.held_most) {
+            // (No frame may begin until what is held goes.)
+            nap = nap.min(most.saturating_sub(card.now().saturating_duration_since(held)) + Duration::from_millis(1));
+        }
         // SAFETY: our events.
         unsafe { WaitForMultipleObjects(&[card.woken[0].0, card.woken[1].0], false, nap.as_millis() as u32) };
     }
@@ -2862,22 +3333,47 @@ mod tests {
     }
 
     #[test]
+    fn upload_chunk_scaling_selects_ram_tiers_and_respects_toggle() {
+        use larp_core::fps::{Tier, eval};
+        const GIB: u64 = 1 << 30;
+
+        // Tier 0 default ON, cleanly disabled by individual var=0 or TEQUILA_FPS_ALL=0.
+        assert!(eval(None, None, None, Tier::Tier0, true));
+        assert!(!eval(None, None, Some("0"), Tier::Tier0, true));
+        assert!(!eval(Some("0"), None, Some("1"), Tier::Tier0, true));
+
+        // Stock 16/2 parity on <=16 GiB and <24 GiB (including 20 GiB and failed query 0).
+        for ram in [0, 8 * GIB, 16 * GIB, 20 * GIB, 24 * GIB - 1] {
+            assert_eq!(upload_chunk_limits(true, ram), (16, 2), "ram={ram}");
+        }
+        // Scaled 24/4 on >=24 GiB when enabled.
+        for ram in [24 * GIB, 32 * GIB, 64 * GIB, 128 * GIB] {
+            assert_eq!(upload_chunk_limits(true, ram), (24, 4), "ram={ram}");
+        }
+        // Toggle off -> 16/2 regardless of RAM size.
+        for ram in [0, 16 * GIB, 20 * GIB, 24 * GIB, 32 * GIB, 64 * GIB] {
+            assert_eq!(upload_chunk_limits(false, ram), (16, 2), "disabled ram={ram}");
+        }
+    }
+
+    #[test]
     fn reaper_only_receives_uploads_after_the_last_borrow() {
         let Some(gpu) = Gpu::get() else { return };
         let card = Card::new(&gpu.device).unwrap();
+        let kept = card.options.chunks_kept;
         let held = card.chunk(65536).unwrap();
         let seen = crate::render::reaper::tests::watch(&held.resource);
         *lock(&held.taken) = Instant::now() - CHUNK_RESTS;
-        for _ in 0..CHUNKS_KEPT {
+        for _ in 0..kept {
             lock(&card.room).all.push(card.chunk(65536).unwrap());
         }
         lock(&card.room).all.push(held.clone());
         Worker::default().tidy(&card);
-        assert_eq!(lock(&card.room).all.len(), CHUNKS_KEPT + 1);
+        assert_eq!(lock(&card.room).all.len(), kept + 1);
         assert!(seen.try_recv().is_err());
         drop(held);
         Worker::default().tidy(&card);
-        assert_eq!(lock(&card.room).all.len(), CHUNKS_KEPT);
+        assert_eq!(lock(&card.room).all.len(), kept);
         let worker = card.reaper.as_ref().map(|r| r.thread().id());
         assert_eq!(worker.is_some(), Reaper::enabled());
         drop(card);
@@ -3684,6 +4180,123 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_base_scales_with_slow_frames() {
+        let base = Duration::from_millis(NEW_A_FRAME_MS);
+        assert_eq!(adaptive_base(base, Duration::ZERO), base);
+        assert_eq!(adaptive_base(base, Duration::from_millis(16)), base);
+        assert_eq!(adaptive_base(base, Duration::from_millis(33)), base);
+        assert_eq!(adaptive_base(base, Duration::from_millis(50)), Duration::from_millis(6));
+        assert_eq!(adaptive_base(base, Duration::from_millis(100)), Duration::from_millis(12));
+        // Clamped to FRAME_MOST (250 ms -> 30 ms) so an alt-tab stall cannot create an unbounded budget.
+        assert_eq!(adaptive_base(base, Duration::from_secs(10)), Duration::from_millis(30));
+
+        // Relief lifts the per-frame budget so slow frames cannot starve the row pool.
+        let now = Instant::now();
+        let mut pace = Pace { new_budget: Some(base), relief: Some(now), ..Pace::default() };
+        pace.turn(1, now);
+        assert!(!pace.full_after(Duration::from_millis(12), 64));
+        assert_eq!(pace.room(), UPLOADS_PER_LIST);
+    }
+
+    #[test]
+    fn hurried_textures_drain_before_speculative_ones_without_turn_smooth() {
+        let Some(gpu) = upload_test_gpu() else { return };
+        let card = Card::with(
+            &gpu.device,
+            Options { turn_smooth: false, new_budget: Some(Duration::from_millis(4)), in_world_override: Some(true), queue: true, skip_empty: true, ..Options::new() },
+        ).unwrap();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let chunk = card.room(16, true).unwrap().0;
+        for h in 1..=10u64 {
+            let tex = Tex::new(&card, &key, &layout, 0);
+            card.send(Job {
+                handle: h,
+                into: tex,
+                uploads: vec![Upload { chunk: chunk.clone(), parts: vec![(0, Default::default())], bytes: 64 }],
+                kept: None,
+                since: Instant::now(),
+            });
+        }
+        let mut pace = Pace::default();
+        let _hurry = card.hurry(9);
+        let urgent = card.next(&mut pace);
+        assert_eq!(urgent.iter().map(|j| j.handle).collect::<Vec<_>>(), vec![9]);
+        assert_eq!(lock(&card.pending).jobs.len(), 9);
+        lock(&card.pending).jobs.clear();
+    }
+
+    #[test]
+    fn overflow_or_short_memory_clamps_texture_distance_without_dropping_jobs() {
+        let Some(gpu) = upload_test_gpu() else { return };
+        let key = described(3, 64, 64, 1, 4, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let make_card = |in_world| Card::with(&gpu.device, Options { in_world_override: Some(in_world), ..Options::new() }).unwrap();
+
+        // While loading (not in-world), neither short VRAM nor overflow clamps texture_distance.
+        let loading = make_card(false);
+        let chunk = loading.room(16, true).unwrap().0;
+        let _ = crate::engine::texture_distance::take_clamped();
+        loading.short.store(true, Relaxed);
+        loading.clamp_on_overflow();
+        assert!(!crate::engine::texture_distance::take_clamped());
+        for h in 0..=OVERFLOW_PENDING as u64 {
+            let into = Tex::new(&loading, &key, &layout, 2);
+            loading.send(Job { handle: h, into, uploads: vec![Upload { chunk: chunk.clone(), parts: Vec::new(), bytes: 64 }], kept: None, since: Instant::now() });
+        }
+        loading.clamp_on_overflow();
+        assert!(!crate::engine::texture_distance::take_clamped());
+        lock(&loading.pending).jobs.clear();
+
+        // In-world: short VRAM clamps texture_distance while keeping every queued job intact.
+        let card = make_card(true);
+        let chunk = card.room(16, true).unwrap().0;
+        let send_job = |handle, into: Arc<Tex>, kept: Option<(Arc<Tex>, Vec<(u32, u32)>)>| {
+            card.send(Job {
+                handle,
+                into,
+                uploads: vec![Upload { chunk: chunk.clone(), parts: Vec::new(), bytes: 64 }],
+                kept,
+                since: Instant::now(),
+            });
+        };
+        let coarse = Tex::new(&card, &key, &layout, 2);
+        let fine = Tex::new(&card, &key, &layout, 0);
+        let hurried_fine = Tex::new(&card, &key, &layout, 0);
+        let downgrade = Tex::new(&card, &key, &layout, 3);
+        let first_view = Tex::new(&card, &key, &layout, 2);
+
+        send_job(1, first_view, None);
+        send_job(2, fine.clone(), Some((coarse.clone(), Vec::new())));
+        send_job(3, downgrade, Some((coarse.clone(), Vec::new())));
+        send_job(4, hurried_fine.clone(), Some((coarse.clone(), Vec::new())));
+        let _hurry = card.hurry(4);
+        let _ = crate::engine::texture_distance::take_clamped();
+        card.short.store(true, Relaxed);
+        card.clamp_on_overflow();
+        assert!(crate::engine::texture_distance::take_clamped());
+        assert!(!fine.upload_failed());
+        assert!(!hurried_fine.upload_failed());
+        assert_eq!(lock(&card.pending).jobs.iter().map(|j| j.handle).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        drop(_hurry);
+        lock(&card.pending).jobs.clear();
+
+        // In-world: pending queue > OVERFLOW_PENDING also clamps texture_distance without dropping promotions.
+        card.short.store(false, Relaxed);
+        for h in 0..=OVERFLOW_PENDING as u64 {
+            let into = Tex::new(&card, &key, &layout, 2);
+            send_job(h, into, None);
+        }
+        let extra_fine = Tex::new(&card, &key, &layout, 0);
+        send_job(9999, extra_fine.clone(), Some((coarse, Vec::new())));
+        card.clamp_on_overflow();
+        assert!(crate::engine::texture_distance::take_clamped());
+        assert!(!extra_fine.upload_failed());
+        assert_eq!(lock(&card.pending).jobs.len(), OVERFLOW_PENDING + 2);
+        lock(&card.pending).jobs.clear();
+    }
+
+    #[test]
     fn disabled_new_budget_or_loading_screen_allows_unlimited_new_textures() {
         let Some(gpu) = Gpu::get() else { return };
         let key = described(3, 64, 64, 1, 1, 28);
@@ -3691,7 +4304,7 @@ mod tests {
         let make_card = |new_budget, in_world| {
             Card::with(
                 &gpu.device,
-                Options { new_budget, in_world_override: Some(in_world), queue: true, skip_empty: true, ..Options::new() },
+                Options { new_budget, held_most: None, in_world_override: Some(in_world), queue: true, skip_empty: true, ..Options::new() },
             )
             .unwrap()
         };
@@ -4014,6 +4627,53 @@ mod tests {
         assert_eq!(upgrades.len(), 1, "urgent lists close immediately");
         assert_eq!(card.next(&mut worker.pace)[0].handle, 7);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A texture that gets finer four times before the card has begun with any of it, each time with the levels of the one before: the bytes are the same
+    /// in one list with barriers and in a list for each step without, and only a job that needs what its list fills goes into another one.
+    #[test]
+    fn levels_filled_a_moment_ago_come_through_with_barriers_and_without() {
+        for gpu in [Gpu::get(), upload_test_gpu()].iter().flatten() {
+            for apart in [false, true] {
+                let options = Options { apart, queue: true, skip_empty: true, new_budget: None, ..Options::new() };
+                let card = Card::with(&gpu.device, options).unwrap();
+                let mut worker = Worker::default();
+                let key = described(3, 256, 256, 1, 9, 98);
+                let layout = tiles::layout(&key).unwrap();
+                let (tiled, painted) = painted(&layout, 23);
+                let read = Read { bytes: &tiled, offset: 0, image: &layout, shift: 0 };
+                let job = |handle, first: u32, old: Option<&Arc<Tex>>| {
+                    let into = Tex::new(&card, &key, &layout, first);
+                    let through = if old.is_some() { first + 1 } else { layout.desc.mips };
+                    let uploads = vec![card.lay(&into, &read, &read.pieces((first, through)).0).unwrap().0];
+                    let kept = old.map(|old| (old.clone(), (through..layout.desc.mips).map(|level| Card::common(old, &into, level, 0).unwrap()).collect()));
+                    Job { handle, into, uploads, kept, since: Instant::now() }
+                };
+                let mut textures: Vec<Arc<Tex>> = Vec::new();
+                for first in (0..5).rev() {
+                    let job = job(1, first, textures.last());
+                    textures.push(job.into.clone());
+                    card.send(job);
+                }
+                card.send(job(2, 0, None));
+                // (What needs nothing of the others goes with the first.)
+                assert_eq!(settle(&card, &mut worker), if apart { [1, 2, 1, 1, 1, 1] } else { [1, 1, 1, 1, 1, 2] });
+                assert_eq!(card.counts.lists.load(Relaxed), if apart { 5 } else { 1 });
+                for (tex, first) in textures.iter().zip((0..5).rev()) {
+                    for level in first..layout.desc.mips {
+                        assert!(card.read(tex, &layout, level).unwrap() == painted[&(level, 0)], "level {level} of the one from {first} on, apart: {apart}");
+                    }
+                }
+                // Nor does one that arrives while its older texture's list is recorded go along with it.
+                let older = job(1, 1, Some(&textures[2]));
+                card.send(job(1, 0, Some(&older.into)));
+                card.send(job(3, 0, Some(&textures[3])));
+                let mut jobs = vec![older];
+                card.top_up(&mut Pace::default(), &mut jobs);
+                assert_eq!(jobs.len(), if apart { 1 } else { 3 });
+                assert_eq!(gpu.complaints(), Vec::<String>::new());
+            }
+        }
     }
 
     /// Of what is under way only that lands which the fence has reached, in order; a list takes along just as many jobs as it has room for.
@@ -4556,6 +5216,7 @@ mod tests {
     fn buffers_of_a_rush_go_back_while_others_are_in_use() {
         let Some(gpu) = Gpu::get() else { return };
         let card = Card::new(&gpu.device).expect("the card");
+        let kept = card.options.chunks_kept;
         let count = || lock(&card.room).all.len();
         let one = || card.room(CHUNK / 2, false).expect("room").0;
         let rush: Vec<_> = (0..12).map(|_| one()).collect();
@@ -4570,11 +5231,11 @@ mod tests {
         let held = lock(&card.room).all[4].clone();
         let busy = [one(), one(), one()];
         Worker::default().tidy(&card);
-        assert!(count() == 3 && lock(&card.room).all.iter().any(|c| Arc::ptr_eq(c, &held)));
+        assert!(count() == 3.max(kept) && lock(&card.room).all.iter().any(|c| Arc::ptr_eq(c, &held)));
         drop((held, busy));
         long_ago();
         Worker::default().tidy(&card);
-        assert_eq!(count(), CHUNKS_KEPT);
+        assert_eq!(count(), kept);
     }
 
     /// Of an sRGB texture and one without a kind of numbers, views of every kind its bits are read as.
@@ -4619,6 +5280,26 @@ mod tests {
         assert!(step(moving, tight_used, true).is_some_and(|(s, left)| matches!(s, Back::No) && left == outside));
         assert!(step(moving, room - HEAP[1] + 1, false).is_some_and(|(s, left)| matches!(s, Back::No) && left == outside));
         assert!(step(moving, room - (2 << 30), true).is_none());
+    }
+
+    #[test]
+    fn fetch_back_refuses_while_the_governor_is_tight_or_short_of_headroom() {
+        let at = Instant::now();
+        let (room, used) = (14 << 30, 12 << 30);
+        let sample = Some(super::super::strayed::Sample { bytes: OUTSIDE, at, valid_since: at });
+        let moves = |state, tight, target| {
+            let budget = governed_budget(Some((room, used)), tight, target);
+            fetch_back_step(state, 0, sample, budget, false, at).map(|(s, _)| s)
+        };
+        assert!(matches!(moves(Back::No, false, u64::MAX), Some(Back::Wanted(_))));
+        assert!(matches!(moves(Back::No, false, used + ROOM), Some(Back::Wanted(_))));
+        for (tight, target) in [(true, u64::MAX), (false, used + ROOM - 1)] {
+            assert!(matches!(moves(Back::No, tight, target), Some(Back::No)));
+            assert!(matches!(moves(Back::Wanted(at), tight, target), Some(Back::No)));
+        }
+        // A recovery under way stops as well.
+        assert!(matches!(moves(Back::Moving(at, OUTSIDE), true, u64::MAX), Some(Back::No)));
+        assert!(matches!(moves(Back::Moving(at, OUTSIDE), false, used), Some(Back::No)));
     }
 
     #[test]
@@ -4702,7 +5383,7 @@ mod tests {
     }
 
     /// Differential ON-vs-OFF test for `TEQUILA_HEAP_LINEAR_SCAN` (`heap_places_linear` vs
-    /// `heap_places_range`). Adapted from `water-baseline 11b47cd` (GPL-3.0-or-later).
+    /// `heap_places_range`).
     #[test]
     fn heap_places_linear_matches_range_across_varied_heap_states() {
         let check = |of: &BTreeMap<u64, u8>, free: &BTreeMap<u64, u64>, bytes: u64, label: &str| {
@@ -4785,6 +5466,12 @@ fn live_recovery(now: Back, sample: Option<super::strayed::Sample>, at: Instant)
     }
 }
 
+/// The budget recovery may go by under the memory governor: none of it while the governor is tight, and never more than its cache may take.
+/// (Without a governor, or with one that only watches, it is not tight and its target is `u64::MAX`.)
+fn governed_budget(budget: Option<(u64, u64)>, tight: bool, cache_target: u64) -> Option<(u64, u64)> {
+    budget.map(|(room, used)| (if tight { 0 } else { room.min(cache_target) }, used))
+}
+
 fn fetch_back_step(
     now: Back, stayed: u64, sample: Option<super::strayed::Sample>, budget: Option<(u64, u64)>, beside: bool, at: Instant,
 ) -> Option<(Back, u64)> {
@@ -4811,4 +5498,330 @@ fn fetch_back_step(
         _ => return None,
     };
     Some(next)
+}
+
+/// Small textures that take over one of the same shape ([`Shelf`], `LARP_PC_FILES_CARD_OPT`).
+#[cfg(test)]
+mod spare_tests {
+    use super::super::files_tiles::tests::{described, painted};
+    use super::super::testgpu::Gpu;
+    use super::*;
+
+    fn card(gpu: &Gpu, spares: bool) -> Arc<Card> {
+        limit::Pressure::Normal.publish();
+        Card::with(&gpu.device, Options { spares, new_budget: None, ..Options::new() }).unwrap()
+    }
+
+    fn small(card: &Arc<Card>, n: u32, format: u32) -> Arc<Tex> {
+        let key = described(3, n, n, 1, 5, format);
+        let t = Tex::new(card, &key, &tiles::layout(&key).unwrap(), 0);
+        assert!(t.there().is_some());
+        t
+    }
+
+    fn lies(t: &Tex) -> (usize, Place) {
+        let made = t.there().unwrap();
+        (made.resource.as_raw() as usize, made.place)
+    }
+
+    fn on_the_shelf(card: &Card) -> usize {
+        let shelf = lock(&card.shelf);
+        assert_eq!(shelf.bytes, card.spared.load(Relaxed));
+        assert_eq!(shelf.bytes, shelf.all.values().map(|(_, bytes, _, _)| bytes).sum::<u64>());
+        assert_eq!(shelf.all.len(), shelf.of.values().map(Vec::len).sum::<usize>());
+        shelf.all.len()
+    }
+
+    /// Everything went back to the heaps, and the books say so.
+    fn all_is_free(card: &Card) {
+        assert_eq!(on_the_shelf(card), 0);
+        let (all, free) = card.memory();
+        assert_eq!(all, free);
+        assert_eq!((card.counts.alive.load(Relaxed), card.counts.alive_bytes.load(Relaxed)), (0, 0));
+        assert!(lock(&card.heaps).all.iter().flatten().flatten().all(|h| h.of.is_empty()));
+    }
+
+    #[test]
+    fn a_shelf_gives_the_latest_of_exactly_that_shape_and_lets_the_oldest_go() {
+        let shape = |width, mips| Shape { dimension: 3, format: 98, width, height: 64, depth: 1, mips };
+        let (now, mut gone) = (Instant::now(), Vec::new());
+        let mut s = Shelf::<u32>::default();
+        for n in 0..4 {
+            s.put(shape(64, 7), 8 << 10, now, n, &mut gone);
+        }
+        s.put(shape(64, 6), 8 << 10, now, 9, &mut gone);
+        assert_eq!([s.take(&shape(128, 7)), s.take(&Shape { format: 71, ..shape(64, 7) }), s.take(&Shape { dimension: 4, ..shape(64, 7) })], [None; 3]);
+        assert_eq!([s.take(&shape(64, 7)), s.take(&shape(64, 6)), s.take(&shape(64, 6)), s.take(&shape(64, 7))], [Some(3), Some(9), None, Some(2)]);
+        assert_eq!((s.bytes, s.oldest(), s.oldest(), s.oldest(), s.bytes), (16 << 10, Some(0), Some(1), None, 0));
+
+        // No more than so many bytes, and no more than so many.
+        for (bytes, most) in [(SPARE_MOST, (SPARE_BYTES / SPARE_MOST) as usize), (4 << 10, SPARES)] {
+            for n in 0..most as u32 + 3 {
+                s.put(shape(64 + u64::from(n % 5), 7), bytes, now, n, &mut gone);
+            }
+            assert_eq!((s.all.len(), s.bytes, std::mem::take(&mut gone)), (most, most as u64 * bytes, vec![0, 1, 2]));
+            s.remove(|n| n % 2 == 0, &mut gone);
+            assert!(gone.iter().all(|n| n % 2 == 0) && s.all.values().all(|(_, _, _, n)| n % 2 == 1));
+            s.remove(|_| true, &mut gone);
+            assert_eq!((s.all.len(), s.bytes, std::mem::take(&mut gone).len()), (0, 0, most));
+        }
+
+        // Those that nobody wanted go in their time, the others stay.
+        s.put(shape(64, 7), 1, now, 1, &mut gone);
+        s.put(shape(64, 7), 1, now + SPARE_RESTS / 2, 2, &mut gone);
+        s.rested(now + SPARE_RESTS - Duration::from_nanos(1), &mut gone);
+        assert!(gone.is_empty());
+        s.rested(now + SPARE_RESTS, &mut gone);
+        assert_eq!((gone, s.take(&shape(64, 7)), s.take(&shape(64, 7))), (vec![1], Some(2), None));
+    }
+
+    #[test]
+    fn a_small_texture_takes_over_one_of_its_shape_that_nobody_has() {
+        let Some(gpu) = Gpu::get() else { return };
+        for spares in [false, true] {
+            let card = card(&gpu, spares);
+            let (first, neighbour) = (small(&card, 64, 98), small(&card, 64, 98));
+            let (was, other) = (lies(&first), lies(&neighbour));
+            // Somebody shows it still: a new one is another one.
+            let shown = first.there().unwrap();
+            drop(first);
+            Worker::collect(&card);
+            let beside = small(&card, 64, 98);
+            assert_ne!(lies(&beside), was);
+            drop(shown);
+            Worker::collect(&card);
+            assert_eq!(on_the_shelf(&card), usize::from(spares));
+            // Other shapes do not get it.
+            let others = [small(&card, 64, 71), small(&card, 128, 98)];
+            assert_eq!(card.counts.again.load(Relaxed), 0);
+            let next = small(&card, 64, 98);
+            assert_eq!(card.counts.again.load(Relaxed), u64::from(spares));
+            if spares {
+                assert_eq!(lies(&next), was);
+            }
+            // The heap knows whose place it is now, so that it can move him.
+            let place = lies(&next).1;
+            let its = lock(&card.heaps).all[place.kind][place.heap].as_ref().unwrap().of[&place.at].upgrade().unwrap();
+            assert!(Arc::ptr_eq(&its, &next));
+            assert_eq!(lies(&neighbour), other);
+            assert_eq!(card.counts.alive.load(Relaxed), 5);
+            drop((its, next, neighbour, beside, others));
+            Worker::collect(&card);
+            card.empties();
+            all_is_free(&card);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Each has its own bytes in every level, whoever had the texture before; and a list that is on its way still has what it copies.
+    #[test]
+    fn what_a_texture_had_before_is_never_seen() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = card(&gpu, true);
+        let mut worker = Worker::default();
+        let shapes = [described(3, 64, 64, 1, 7, 98), described(3, 128, 64, 1, 5, 71), described(3, 32, 32, 6, 6, 98), described(3, 60, 36, 1, 1, 28)];
+        let mut last: Vec<(Arc<Tex>, Layout, BTreeMap<(u32, u32), Vec<u8>>)> = Vec::new();
+        for round in 0..6u32 {
+            let before = std::mem::take(&mut last);
+            for (tex, layout, painted) in &before {
+                for level in 0..layout.desc.mips {
+                    let want: Vec<u8> = (0..tiles::slices(layout)).flat_map(|s| painted[&(level, s)].clone()).collect();
+                    assert_eq!(card.read(tex, layout, level).unwrap(), want, "level {level} of {:?} in round {round}", tex.desc);
+                }
+            }
+            drop(before);
+            for (n, key) in shapes.iter().enumerate() {
+                let layout = tiles::layout(key).unwrap();
+                let (tiled, painted) = painted(&layout, round * 16 + n as u32);
+                let read = Read { bytes: &tiled, offset: 0, image: &layout, shift: 0 };
+                let into = Tex::new(&card, key, &layout, 0);
+                let uploads = vec![card.lay(&into, &read, &read.pieces((0, layout.desc.mips)).0).unwrap().0];
+                card.send(Job { handle: n as u64, into: into.clone(), uploads, kept: None, since: Instant::now() });
+                last.push((into, layout, painted));
+            }
+            let mut done = 0;
+            while done < shapes.len() {
+                worker.turn(&card, &mut |d| done += usize::from(matches!(d, Done::Filled(_))));
+                worker.wait(&card);
+            }
+        }
+        assert!(card.counts.again.load(Relaxed) >= shapes.len() as u64, "{}", card.line());
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn nothing_is_kept_when_memory_is_short_or_a_heap_is_to_become_empty() {
+        let Some(gpu) = Gpu::get() else { return };
+        let keep = |card: &Arc<Card>| {
+            let t = small(card, 64, 98);
+            let place = lies(&t).1;
+            drop(t);
+            Worker::collect(card);
+            assert_eq!(on_the_shelf(card), 1);
+            place
+        };
+        let close = |card: &Card, p: Place, at| lock(&card.heaps).all[p.kind][p.heap].as_mut().unwrap().closing = at;
+
+        // The card gets short: what is there goes, and what comes does not stay.
+        let short = card(&gpu, true);
+        keep(&short);
+        short.short.store(true, Relaxed);
+        Worker::collect(&short);
+        all_is_free(&short);
+        drop(small(&short, 64, 98));
+        Worker::collect(&short);
+        all_is_free(&short);
+
+        // Memory was refused to somebody.
+        let refused = card(&gpu, true);
+        keep(&refused);
+        refused.empties();
+        all_is_free(&refused);
+        assert_eq!(refused.memory(), (0, 0));
+
+        // Its heap closes afterwards, and a texture comes before the worker has seen to it.
+        let closes = card(&gpu, true);
+        let place = keep(&closes);
+        close(&closes, place, Some(Instant::now()));
+        let other = small(&closes, 64, 98);
+        assert_ne!(lies(&other).1.heap, place.heap);
+        assert_eq!((closes.counts.again.load(Relaxed), on_the_shelf(&closes)), (0, 0));
+        Worker::collect(&closes);
+        assert!(lock(&closes.heaps).all[0][place.heap].as_ref().unwrap().empty.is_some());
+        drop(other);
+
+        // The same when the worker comes first.
+        let tidied = card(&gpu, true);
+        let place = keep(&tidied);
+        close(&tidied, place, Some(Instant::now()));
+        tidied.leave_closing();
+        assert_eq!((on_the_shelf(&tidied), lock(&tidied.graves).len()), (0, 1));
+        Worker::collect(&tidied);
+        all_is_free(&tidied);
+
+        // It rested too long.
+        let rested = card(&gpu, true);
+        keep(&rested);
+        lock(&rested.shelf).all.values_mut().for_each(|(_, _, since, _)| *since = since.checked_sub(SPARE_RESTS).unwrap());
+        Worker::collect(&rested);
+        all_is_free(&rested);
+
+        // Somebody has a share in the resource, or the texture is no small one.
+        let shared = card(&gpu, true);
+        let t = small(&shared, 64, 98);
+        let resource = t.there().unwrap().resource.clone();
+        drop((t, small(&shared, 512, 98)));
+        Worker::collect(&shared);
+        all_is_free(&shared);
+        drop(resource);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Compaction rehearsed the holes there are, and what comes back from ordinary memory goes into new heaps: neither takes what is on the shelf.
+    #[test]
+    fn moves_that_need_a_place_of_their_own_leave_the_shelf_alone() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = card(&gpu, true);
+        let (stays, goes) = (small(&card, 64, 98), small(&card, 64, 98));
+        let was = lies(&goes);
+        drop(goes);
+        Worker::collect(&card);
+        let hole = stays.make(true, None).unwrap();
+        assert_ne!(hole.place, was.1);
+        std::thread::sleep(Duration::from_millis(1));
+        let fresh = stays.make(false, Some(Instant::now())).unwrap();
+        assert_ne!(fresh.place.heap, was.1.heap);
+        assert_eq!((card.counts.again.load(Relaxed), on_the_shelf(&card)), (0, 1));
+        // What the shelf has counts as free for whoever trims.
+        let (all, free) = card.memory_of(false);
+        assert_eq!(card.memory(), (all, free + was.1.bytes));
+        assert_eq!(card.usage(), (all, free + was.1.bytes, 0));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Cycles of the thread itself: what else runs on the machine does not count.
+    fn cycles() -> u64 {
+        windows::core::link!("kernel32.dll" "system" fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32);
+        let mut n = 0;
+        // SAFETY: this thread, and a number of ours.
+        unsafe { QueryThreadCycleTime(windows::Win32::System::Threading::GetCurrentThread(), &mut n) };
+        n
+    }
+
+    /// The worker's own time for a stream of small textures as a flight over the city has it: 35 come and 35 go in a frame, of 700 shapes, with
+    /// 44000 there. Run alone: `-- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_a_stream_of_textures() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut shapes = Vec::new();
+        for (w, h) in (3..=9u32).flat_map(|w| (w.saturating_sub(2).max(3)..=(w + 2).min(9)).map(move |h| (w, h))) {
+            for format in [71, 80, 83, 98] {
+                for mips in 1..=w.max(h) + 1 {
+                    let key = described(3, 1 << w, 1 << h, 1, mips, format);
+                    if let Some(layout) = tiles::layout(&key) {
+                        shapes.push((key, layout));
+                    }
+                }
+            }
+        }
+        let every = shapes.len() / (shapes.len() - 725);
+        let shapes: Vec<_> = shapes.into_iter().enumerate().filter(|(n, _)| n % every != 0).map(|(_, s)| s).collect();
+        for spares in [false, true, true, false, false, true, true, false] {
+            let card = card(&gpu, spares);
+            let mut seed = 1u64;
+            let mut random = |n: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            };
+            // (The large ones are few.)
+            let some = |random: &mut dyn FnMut(usize) -> usize| loop {
+                let s = &shapes[random(shapes.len())];
+                if s.0[4] * s.0[6] <= 1 << 16 || random(8) == 0 {
+                    break s;
+                }
+            };
+            let mut live: Vec<Arc<Tex>> = (0..44000)
+                .map(|_| {
+                    let (key, layout) = some(&mut random);
+                    let t = Tex::new(&card, key, layout, 0);
+                    assert!(t.there().is_some());
+                    t
+                })
+                .collect();
+            let chunk = card.chunk(CHUNK).unwrap();
+            let mut worker = Worker::default();
+            let c = &card.counts;
+            let (made, making) = (c.made.load(Relaxed), c.making.load(Relaxed));
+            let mut spent = 0;
+            for frame in 0..1500u64 {
+                (0..35).for_each(|_| drop(live.swap_remove(random(live.len()))));
+                for n in 0..36u64 {
+                    if n < 35 {
+                        let (key, layout) = some(&mut random);
+                        let into = Tex::new(&card, key, layout, 0);
+                        let parts = (0..layout.desc.mips).map(|m| (m, Rows::of(layout, m, PITCH).footprint(into.desc.Format, 0))).collect();
+                        live.push(into.clone());
+                        let uploads = vec![Upload { chunk: chunk.clone(), parts, bytes: 4096 }];
+                        card.send(Job { handle: frame << 8 | n, into, uploads, kept: None, since: Instant::now() });
+                    } else {
+                        card.begins();
+                    }
+                    if n % 3 == 2 {
+                        let began = cycles();
+                        worker.turn(&card, &mut |_| {});
+                        spent += cycles() - began;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            let (made, making) = (c.made.load(Relaxed) - made, c.making.load(Relaxed) - making);
+            let ((all, free), again) = (card.memory(), c.again.load(Relaxed));
+            println!(
+                "spares {spares:>5}: {} shapes, {made} made, {again} of them taken over ({:.0} %); {:.2} us each by the log's clock, the worker {:.1} thousand cycles each; {} MiB of heaps, {} free",
+                shapes.len(), again as f64 * 100.0 / made as f64, making as f64 / made as f64, spent as f64 / made as f64 / 1000.0, all >> 20, free >> 20,
+            );
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
 }

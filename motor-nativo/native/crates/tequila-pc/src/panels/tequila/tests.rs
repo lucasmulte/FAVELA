@@ -154,6 +154,7 @@ fn reno4_reset_single_press_preserves_hdr_and_overlay() {
         assert!(saved.lines().any(|s| s == line), "{line} in {saved}");
     }
     let words = crate::reno4::constants(true, 446., 150., 203.).map(f32::from_bits);
+    // (FAVELA: PhotopicDRT by itself, as in our 0.7.0; Tequila 1.1.0 has Vanilla.)
     assert_eq!(&words[..3], &[2., 446., 203.]);
     press(&mut menu, f1::TOGGLE);
     std::fs::remove_file(file).unwrap();
@@ -256,6 +257,7 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
         (Bind::SquareDpadDown, "square_dpad_down"),
         (Bind::StickClicks, "stick_clicks"),
         (Bind::SteamGrip, "steam_grip"),
+        (Bind::TriangleDpadDown, "triangle_dpad_down"),
         (Bind::Off, "off"),
     ] {
         press(&mut menu, menu::CONFIRM);
@@ -840,7 +842,7 @@ fn f10_gives_the_overlay_another_key_and_passes_over_those_that_are_taken() {
     // Freed (default, F7, Off), it is to be had, and the camera's no more.
     next(&mut m, "first_person_key");
     next(&mut m, "first_person_key");
-    assert!(!crate::panels::first_person_key());
+    assert!(!crate::panels::is_first_person_key(0x76, 0));
     settings::choose("overlay_key", settings::named("overlay_key", "f6").unwrap()).unwrap();
     next(&mut m, "overlay_key");
     assert!(is(0x76));
@@ -850,7 +852,7 @@ fn f10_gives_the_overlay_another_key_and_passes_over_those_that_are_taken() {
     press(&mut m, f1::TOGGLE);
     std::fs::write(&file, "[picture]\n").unwrap();
     settings::load(file);
-    assert!(is(0x78) && crate::panels::first_person_key());
+    assert!(is(0x78) && crate::panels::is_first_person_key(0x76, 0));
     std::fs::remove_dir_all(folder).unwrap();
 }
 

@@ -553,7 +553,26 @@ fn transient_words_match_the_general_walk_through_rebinds() {
         d.constants(1, ARENA + 0x40, 16);
         d.constants(2, ARENA + 0x100, 256);
         d.constants(4, ARENA + 0x210, 16);
-        let plan = Plan { slot_entries: vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)], stages: vec![], system: None, reno4: None, dwords: 0 };
+        let slot_entries = vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)];
+        let slot_index = crate::render::plan::SlotIndex::new(&slot_entries);
+        let plan = Plan { slot_entries, slot_index, stages: vec![], system: None, reno4: None, dwords: 0 };
+        let halves = vec![(TABLE_A, 1)];
+        let stage = crate::render::plan::StagePlan {
+            stage: crate::render::desc::Stage::Compute,
+            words: None,
+            root_srvs: vec![],
+            root_uavs: vec![],
+            root_cbvs: vec![],
+            cbvs: vec![],
+            raw_srvs: vec![],
+            structures: vec![],
+            pool: None,
+            srvs: vec![],
+            uavs: vec![],
+            samplers: vec![],
+            halves_index: crate::render::plan::SlotIndex::new(&halves),
+            halves,
+        };
         let mut result = Vec::new();
         for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
             for place in [7, 8] {
@@ -564,7 +583,7 @@ fn transient_words_match_the_general_walk_through_rebinds() {
                     d.rec.table(pipe, n, 0, &roots);
                     assert_eq!(d.rec.transient_cell(n, 0, u32::MAX).slot, NULL);
                     for packed in [false, true] {
-                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[(TABLE_A, 1)]);
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &stage);
                         let words = get::<[u32; 9]>(d.r.views.tables.cpu + at as usize);
                         assert_eq!([words[0], words[1], words[2], words[3], words[4], words[5]],
                             [place, NULL, 8, 20, 8, NULL].map(|slot| d.r.views.slot_word(slot, packed)));
@@ -589,7 +608,7 @@ fn ordinary_words_match_across_layout_changes_and_holes() {
     d.bind(0, 4, d.record(8));
     d.constants(2, ARENA + 0x100, 80);
     let mut roots = Roots::default();
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
     let layouts = [
         d.layout(16, &[(2, 0), (4, 15)], &[], &[(2, 3)]),
         d.layout(16, &[(2, 1), (4, 1)], &[], &[]),
@@ -603,13 +622,29 @@ fn ordinary_words_match_across_layout_changes_and_holes() {
         for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
             for layout in layouts {
                 roots.tables[0] = (layout, TABLE_A);
+                let stage = crate::render::plan::StagePlan {
+                    stage: crate::render::desc::Stage::Compute,
+                    words: None,
+                    root_srvs: vec![],
+                    root_uavs: vec![],
+                    root_cbvs: vec![],
+                    cbvs: vec![],
+                    raw_srvs: vec![],
+                    structures: vec![],
+                    pool: None,
+                    srvs: vec![],
+                    uavs: vec![],
+                    samplers: vec![],
+                    halves_index: Default::default(),
+                    halves: vec![],
+                };
                 // SAFETY: the desk owns each layout, record and upload.
                 unsafe {
                     d.rec.table(pipe, n, 0, &roots);
                     let count = d.rec.tables[n][0].cells.len();
                     for packed in [false, true] {
-                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[]);
-                        assert_eq!(d.rec.words(n, 0, TABLE_A, packed, &plan, &[]), at);
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &stage);
+                        assert_eq!(d.rec.words(n, 0, TABLE_A, packed, &plan, &stage), at);
                         for e in 0..count {
                             result.push(get::<u32>(d.r.views.tables.cpu + at as usize + e * 4));
                         }
@@ -642,7 +677,23 @@ fn a_row_that_a_dispatch_reads_ends_with_its_view() {
     d.constants(2, places[2], 64);
     let mut roots = Roots::default();
     roots.tables[0] = (d.layout(3, &[(2, 0), (4, 1)], &[], &[(2, 2)]), TABLE_A);
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
+    let empty_stage = crate::render::plan::StagePlan {
+        stage: crate::render::desc::Stage::Compute,
+        words: None,
+        root_srvs: vec![],
+        root_uavs: vec![],
+        root_cbvs: vec![],
+        cbvs: vec![],
+        raw_srvs: vec![],
+        structures: vec![],
+        pool: None,
+        srvs: vec![],
+        uavs: vec![],
+        samplers: vec![],
+        halves: vec![],
+        halves_index: Default::default(),
+    };
     let short = places.map(|at| short_word(d.r.space.short(at, 64).expect("a short address")));
     for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
         for (opt, packed) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -651,7 +702,7 @@ fn a_row_that_a_dispatch_reads_ends_with_its_view() {
             // SAFETY: the desk owns the layout, the records and what the views show.
             let words = unsafe {
                 d.rec.table(pipe, n, 0, &roots);
-                let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[]);
+                let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &empty_stage);
                 get::<[u32; 3]>(d.r.views.tables.cpu + at as usize)
             };
             assert_eq!(words[1..], short[1..], "two rows and constants have short addresses");
@@ -1036,6 +1087,11 @@ fn state_fixture() -> Option<(Desk, [usize; 3], [usize; 2])> {
 }
 
 fn state_fixture_with_cbv(table_word: bool, cbv: bool) -> Option<(Desk, [usize; 3], [usize; 2])> {
+    state_fixture_of(table_word, cbv, |_| {})
+}
+
+/// `change`: what the engine's objects are to be else.
+fn state_fixture_of(table_word: bool, cbv: bool, change: impl FnOnce(&mut [Object; 5])) -> Option<(Desk, [usize; 3], [usize; 2])> {
     let vs = compiled("vs_6_0", PLACES)?;
     let ps = compiled("ps_6_0", "
         Buffer<float4> src : register(t0, space2);
@@ -1062,10 +1118,11 @@ fn state_fixture_with_cbv(table_word: bool, cbv: bool) -> Option<(Desk, [usize; 
         programs.push((0x52 + u64::from(i), 2, 0, pixel.written(), ps.clone()));
         programs.push((0x54 + u64::from(i), 3, 0, compute.written(), cs.clone()));
     }
-    let objects = [
+    let mut objects = [
         drawing(3, 0x52, true), drawing(3, 0x52, false), drawing(3, 0x53, true),
         Object { programs: vec![(5, 0x54)], parts: vec![] }, Object { programs: vec![(5, 0x55)], parts: vec![] },
     ];
+    change(&mut objects);
     // SAFETY: no engine TLS here. Both clears use the production zero fallback.
     let mut d = Desk::with_textures("state", &programs, &objects, |device| unsafe { Textures::with_trackers(device, 0) })?;
     let table = d.layout(2, &[(2, 0), (4, 1)], &[], &[]);
@@ -1187,7 +1244,7 @@ fn measure_recorder(v2: bool) {
     d.bind(0, 8, d.record(8));
     d.constants(2, ARENA + 0x100, 256);
     d.constants(4, ARENA + 0x240, 64);
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
     let work = Work::Indices { count: 3, instances: 1, first: 0, base: 0 };
     // SAFETY: current processor in the calling thread's group.
     let mask = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << GetCurrentProcessorNumber()) };
@@ -1225,12 +1282,28 @@ fn measure_recorder(v2: bool) {
                     let start = cycles();
                     match case {
                         "table+words" => {
+                            let stage = crate::render::plan::StagePlan {
+                                stage: crate::render::desc::Stage::Compute,
+                                words: None,
+                                root_srvs: vec![],
+                                root_uavs: vec![],
+                                root_cbvs: vec![],
+                                cbvs: vec![],
+                                raw_srvs: vec![],
+                                structures: vec![],
+                                pool: None,
+                                srvs: vec![],
+                                uavs: vec![],
+                                samplers: vec![],
+                                halves_index: Default::default(),
+                                halves: vec![],
+                            };
                             d.rec.views_base = Some(d.records as u64);
                             for j in 0..N {
                                 let n = (j & 1) as usize;
                                 d.rec.tables[n][0].dirty = true;
                                 d.rec.table(if n == 0 { Pipe::Graphics } else { Pipe::Compute }, n, 0, &roots);
-                                std::hint::black_box(d.rec.words(n, 0, TABLE_A, j & 2 != 0, &plan, &[]));
+                                std::hint::black_box(d.rec.words(n, 0, TABLE_A, j & 2 != 0, &plan, &stage));
                             }
                             d.rec.views_base = None;
                         }
@@ -1373,7 +1446,23 @@ fn transient_dependency_records_match_across_plans_rebuilds_and_lists() {
     d.bind(0, 4, d.record(8));
     let mut roots = Roots::default();
     roots.tables[0] = (d.layout(2, &[(2, 0), (4, 1)], &[], &[]), TABLE_A);
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
+    let empty_stage = crate::render::plan::StagePlan {
+        stage: crate::render::desc::Stage::Compute,
+        words: None,
+        root_srvs: vec![],
+        root_uavs: vec![],
+        root_cbvs: vec![],
+        cbvs: vec![],
+        raw_srvs: vec![],
+        structures: vec![],
+        pool: None,
+        srvs: vec![],
+        uavs: vec![],
+        samplers: vec![],
+        halves: vec![],
+        halves_index: Default::default(),
+    };
     let other = plan.clone();
     let mut record = |v2| {
         d.rec.v2 = v2;
@@ -1389,7 +1478,7 @@ fn transient_dependency_records_match_across_plans_rebuilds_and_lists() {
                     d.rec.tables[0][0].dirty = true;
                     d.rec.table(Pipe::Graphics, 0, 0, &roots);
                     for p in [&plan, &plan, &other, &plan, &other] {
-                        d.rec.words(0, 0, TABLE_A, false, p, &[]);
+                        d.rec.words(0, 0, TABLE_A, false, p, &empty_stage);
                     }
                 }
             }
@@ -1494,6 +1583,52 @@ fn draws_and_dispatches_are_named_for_the_end_of_the_log() {
         d.set(at::PIPELINE, graphics[0]);
     }
     d.quiet();
+}
+
+/// The first two differ in their depth bias alone and share a pipeline ([`list_bias`]), the third has none. The list is told behind the pipeline, and
+/// alone from one of the two to the other; never what it holds already, and again where something came between.
+#[test]
+fn a_shared_pipeline_is_told_its_depth_bias_and_nothing_twice() {
+    use super::super::smooth::tests::{available, clean};
+    let biased = |clamp: f32, slope: f32| words(&[3, 1, 0, 0, clamp.to_bits(), slope.to_bits(), 1, 0, 0, 0, 0]);
+    let fixture = state_fixture_of(false, false, |objects| {
+        *objects = [
+            drawing(3, 0x52, true), drawing(3, 0x52, true), drawing(3, 0x53, true),
+            Object { programs: vec![(5, 0x54)], parts: vec![] }, Object { programs: vec![(5, 0x55)], parts: vec![] },
+        ];
+        objects[0].parts[0].1 = biased(0.003, 2.265_625);
+        objects[1].parts[0].1 = biased(0.0015, 0.906_25);
+    });
+    let Some((mut d, graphics, _)) = available(fixture) else { return };
+    let shares = super::super::list_bias::on(&d.gpu.device);
+    let with = |all: &[&'static str]| -> Vec<&'static str> {
+        all.iter().flat_map(|&s| if shares && s == "SetPipelineState" { vec![s, "RSSetDepthBias"] } else { vec![s] }).collect()
+    };
+    d.rec.dedup = true;
+    for opt2 in [true, false] {
+        d.rec.opt2 = opt2;
+        d.set(at::PIPELINE, graphics[0]);
+        assert_eq!(draw_state(&mut d), with(DRAW_STATE));
+        assert!(draw_state(&mut d).is_empty());
+        for next in [1, 0, 1] {
+            d.set(at::PIPELINE, graphics[next]);
+            assert_eq!(draw_state(&mut d), [if shares { "RSSetDepthBias" } else { "SetPipelineState" }]);
+            assert!(draw_state(&mut d).is_empty());
+        }
+        // One without a bias in between: the pipeline is another one, and the bias of the next is told anew though the last one was the same.
+        d.set(at::PIPELINE, graphics[2]);
+        assert_eq!(draw_state(&mut d)[0], "SetPipelineState");
+        assert!(!draw_state(&mut d).contains(&"RSSetDepthBias"));
+        d.set(at::PIPELINE, graphics[1]);
+        assert_eq!(draw_state(&mut d), with(&DRAW_STATE[9..]));
+        // Work of the other kind takes the pipeline's place, and a new list begins with nothing.
+        dispatch_state(&mut d);
+        assert!(draw_state(&mut d).windows(2).any(|w| w == ["SetPipelineState", "RSSetDepthBias"]) == shares);
+        d.rec.end();
+        assert_eq!(draw_state(&mut d), with(DRAW_STATE));
+        d.rec.end();
+    }
+    clean(&d.gpu);
 }
 
 #[test]
@@ -2665,6 +2800,26 @@ fn rows_whose_address_nobody_has_stay_with_the_card() {
     }
     release(object);
 
+    // Written on both queues in the frame in which somebody asks. The copy at that frame's end is on the graphics queue, and need not find what the
+    // compute queue wrote: that is looked for one frame later all the same.
+    for (i, order) in [[false, true], [true, false]].into_iter().enumerate() {
+        let place = own + ((7 + i as u64) << 16);
+        let (texture, object) = new(&mut d, place);
+        for n in 0..=UNASKED {
+            write(&mut d, texture, n, false);
+            frame(&mut d);
+        }
+        assert_eq!(found(place), UNASKED - 1);
+        write(&mut d, texture, 400, order[0]);
+        write(&mut d, texture, 401, order[1]);
+        ask(object);
+        assert!(frame(&mut d));
+        // (As if the compute queue's list had come behind that copy.)
+        put(place as usize, 400u32);
+        assert_eq!(([(); 2].map(|()| frame(&mut d)), found(place)), ([true, false], 401), "graphics and compute, compute {order:?}");
+        release(object);
+    }
+
     // Asked for before anything was drawn into it: the texture made later knows.
     let place = own + (4 << 16);
     let (texture, object) = new(&mut d, place);
@@ -2698,6 +2853,9 @@ fn rows_whose_address_nobody_has_stay_with_the_card() {
 
 #[path = "device_tests.rs"]
 mod device;
+
+#[path = "gbuffer_fast_tests.rs"]
+mod gbuffer_fast;
 
 #[path = "hooks_tests.rs"]
 mod hooks;
@@ -2754,6 +2912,39 @@ fn distant_windows_wait_for_both_arguments_and_visible_data() {
         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
         (D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE).0 as u32,
     ]);
+}
+
+#[test]
+fn whatever_makes_blocks_waits_unasked() {
+    let of = |compute, pixel| [compute, None, pixel];
+    assert!(waits_for_blocks(of(None, Some(0x7684_dd77_8f02_c82f)), false) && !waits_for_blocks(of(None, Some(0x52)), false));
+    assert!(waits_for_blocks(of(Some(0x542c_f11d_9113_c8ad), None), true) && !waits_for_blocks(of(Some(0x54), None), true));
+    assert!([0x6c41_60ea_b4a5_73bb, 0xdc33_a831_d92a_ddd1].into_iter().all(|skin| waits_for_blocks(of(Some(skin), None), true)));
+    // A context keeps the names of the last program of the other kind.
+    assert!(!waits_for_blocks(of(Some(0x542c_f11d_9113_c8ad), Some(0x52)), false) && !waits_for_blocks(of(None, None), true));
+}
+
+#[test]
+fn a_copy_waits_for_the_shaders_that_wrote_its_source() {
+    let Some(mut d) = Desk::new("copy_waits", &[], &[]) else { return };
+    let (to, to_api, to_desc) = d.texture(28, 0, 1, false, 0x9_0000_0000);
+    let (written, written_api, written_desc) = d.texture(28, UNORDERED, 1, false, 0);
+    let (plain, plain_api, plain_desc) = d.texture(28, 0, 1, false, 0x9_0010_0000);
+    d.r.textures.of(to_api, &to_desc).unwrap();
+    d.r.textures.of(written_api, &written_desc).unwrap();
+    d.r.textures.of(plain_api, &plain_desc).unwrap();
+    for (from, waits) in [(written, 1), (plain, 0), (written, 1)] {
+        let (to, from) = (d.end(0, to, [0; 2], [0; 6], 0), d.end(0, from, [0; 2], [0; 6], 0));
+        // Once so all three are known, then flush any pending state returns before measuring.
+        d.copy(to, from);
+        let list = d.rec.list().expect("open copy list");
+        d.rec.tracker.emit(&list);
+        let before = d.rec.tracker.counts.emitted;
+        d.copy(to, from);
+        assert_eq!(d.rec.tracker.counts.emitted - before, waits);
+    }
+    d.rec.end();
+    d.quiet();
 }
 
 #[test]
@@ -2912,4 +3103,150 @@ fn the_history_of_the_lamps_shadows_follows_their_atlases() {
     assert!(d.r.textures.lamp_history(&atlas).is_some());
     assert_eq!(atlas.bytes(), bytes);
     d.quiet();
+}
+
+/// Differential ON-vs-OFF parity for `TEQUILA_TARGETS_LIST_CACHE` across `bind_targets`,
+/// `bound_depth`, `written_and_read` (`Pipe::Graphics`), mid-list `clear` listing, and
+/// `Textures::let_go` (`released_gen`) invalidation.
+#[test]
+fn targets_list_cache_differential_bind_clear_prove_and_release() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        bind_setters: [Vec<&'static str>; 3],
+        depth_initial: Option<u32>,
+        depth_hit: Option<u32>,
+        prove_initial: Vec<(String, bool)>,
+        prove_hit: Vec<(String, bool)>,
+        clear_line: String,
+        clears: u64,
+        depth_before_release: Option<u32>,
+        depth_after_release: Option<u32>,
+        prove_before_release: Vec<(String, bool)>,
+        prove_after_release: Vec<(String, bool)>,
+    }
+
+    let run = |enabled: bool| -> Option<Snapshot> {
+        let mut d = Desk::new("targets-list-cache-diff", &[], &[])?;
+        d.rec.target_cache.enabled = enabled;
+        d.rec.dedup = true;
+        d.rec.opt2 = true;
+
+        let (colour, colour_api, _) = d.texture(28, TARGET, 1, false, 0);
+        let (colour2, colour2_api, _) = d.texture(28, TARGET, 1, false, 0);
+        let (depth, depth_api, _) = d.texture(20, DEPTH, 1, false, 0);
+        let tracker = d.m.take(0x200);
+        put(d.r.engine.trackers, d.m.of([tracker]));
+        let onto = d.onto(colour, colour_api, false, None);
+        let onto2 = d.onto(colour2, colour2_api, false, None);
+        let deep = d.onto(depth, depth_api, true, None);
+        let layout = d.m.take(0x90);
+        put(layout + 0x50, [0xffu8; 4]);
+        d.set(at::LAYOUT, layout);
+        let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
+
+        // SAFETY: this desk owns the context, target views, trackers, and open command lists.
+        let (bind_setters, depth_initial, depth_hit, prove_initial, prove_hit, clear_line, clears) = unsafe {
+            assert!(d.rec.begin());
+            d.set(at::TARGETS, [onto, 0]);
+            d.set(at::TARGET_COUNT, 1u32);
+            d.set(at::DEPTH, deep);
+            let s1 = setters(|| d.rec.bind_targets(None).unwrap());
+            if enabled {
+                assert!(d.rec.bound.is_empty() && !d.rec.target_cache.bound_populated);
+            }
+            let depth_initial = d.rec.bound_depth().map(|t| t.id);
+            let prove_initial = d.rec.written_and_read_says(Pipe::Graphics, [&plan, &plan], false).unwrap();
+
+            // Rebind to a second colour target (depth hits the per-list cache on ON), then back to
+            // the first colour target (both colour and depth hit the per-list cache on ON).
+            d.set(at::TARGETS, [onto2, 0]);
+            let s2 = setters(|| d.rec.bind_targets(None).unwrap());
+            d.set(at::TARGETS, [onto, 0]);
+            let s3 = setters(|| d.rec.bind_targets(None).unwrap());
+            if enabled {
+                assert!(d.rec.bound.is_empty() && !d.rec.target_cache.bound_populated);
+            }
+            let depth_hit = d.rec.bound_depth().map(|t| t.id);
+            let prove_hit = d.rec.written_and_read_says(Pipe::Graphics, [&plan, &plan], false).unwrap();
+
+            // Enable listing mid-list while targets are already settled so `clear` takes the dedup
+            // shortcut in `bind_targets` and reads target names while `self.bound` is unpopulated.
+            let looks = crate::render::sheet::Programs::new(&d.gpu.device).unwrap();
+            listing::begin(&d.gpu.device, &looks).unwrap();
+            let clear_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                d.rec.clear(1, true, true);
+                if enabled {
+                    assert!(d.rec.bound.is_empty() && !d.rec.target_cache.bound_populated);
+                }
+                d.rec.end();
+            }));
+            let listing_text = listing::end().unwrap().text().unwrap();
+            if let Err(payload) = clear_res {
+                std::panic::resume_unwind(payload);
+            }
+            let clear_line = listing_text
+                .lines()
+                .find_map(|l| l.find("clear targets ").map(|i| l[i..].to_owned()))
+                .expect("clear line in listing");
+            assert!(clear_line.contains("TO [tex"), "expected populated target list, got: {clear_line}");
+            ([s1, s2, s3], depth_initial, depth_hit, prove_initial, prove_hit, clear_line, d.count(|c| &c.clears))
+        };
+
+        // List 2: verify mid-list `Textures::let_go` invalidates the per-list cache via `released_gen`.
+        // SAFETY: as above.
+        let (depth_before_release, depth_after_release, prove_before_release, prove_after_release) = unsafe {
+            assert!(d.rec.begin());
+            d.set(at::TARGETS, [onto, 0]);
+            d.set(at::TARGET_COUNT, 1u32);
+            d.set(at::DEPTH, deep);
+            d.rec.bind_targets(None).unwrap();
+            let depth_before = d.rec.bound_depth().map(|t| t.id);
+            let prove_before = d.rec.written_and_read_says(Pipe::Graphics, [&plan, &plan], false).unwrap();
+            if enabled {
+                assert_eq!(d.rec.target_cache.released_gen, d.r.textures.released_gen());
+            }
+
+            d.r.textures.let_go(colour_api, 0);
+            d.r.textures.let_go(depth_api, 0);
+            if enabled {
+                assert_ne!(d.rec.target_cache.released_gen, d.r.textures.released_gen());
+            }
+
+            // Rebinding `[onto2, deep]` observes the `released_gen` mismatch and bumps the list epoch
+            // (re-resolving `deep`); rebinding `[onto, deep]` then misses on `onto`'s stale epoch
+            // (re-resolving `onto`).
+            d.set(at::TARGETS, [onto2, 0]);
+            d.rec.bind_targets(None).unwrap();
+            d.set(at::TARGETS, [onto, 0]);
+            d.rec.bind_targets(None).unwrap();
+            let depth_after = d.rec.bound_depth().map(|t| t.id);
+            let prove_after = d.rec.written_and_read_says(Pipe::Graphics, [&plan, &plan], false).unwrap();
+            assert_ne!(depth_after, depth_before, "let_go must invalidate cached depth target");
+            assert_ne!(prove_after, prove_before, "let_go must invalidate cached colour/depth targets");
+            d.rec.end();
+            (depth_before, depth_after, prove_before, prove_after)
+        };
+
+        d.quiet();
+        Some(Snapshot {
+            bind_setters,
+            depth_initial,
+            depth_hit,
+            prove_initial,
+            prove_hit,
+            clear_line,
+            clears,
+            depth_before_release,
+            depth_after_release,
+            prove_before_release,
+            prove_after_release,
+        })
+    };
+
+    let (Some(on), Some(off)) = (run(true), run(false)) else { return };
+    assert_eq!(on, off);
+    assert_eq!(on.bind_setters, [vec!["OMSetRenderTargets"], vec!["OMSetRenderTargets"], vec!["OMSetRenderTargets"]]);
+    assert!(on.depth_initial.is_some());
+    assert_eq!(on.prove_initial.len(), 2);
+    assert!(on.prove_initial.iter().all(|(_, written)| *written));
 }

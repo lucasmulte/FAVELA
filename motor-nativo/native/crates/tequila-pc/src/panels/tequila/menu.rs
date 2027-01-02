@@ -149,7 +149,8 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "motion_blur_limit" | "motion_blur_scale" | "taa" | "rain_fix" | "weather" => HDR_FX_PAGE,
 
         // 5. Camera & World
-        "first_person" | "first_person_fov" | "fov_first_on_foot" | "fov_first_vehicle" | "fov_third_on_foot" | "fov_third_vehicle" | "pad_first_person" | "first_person_key" | "first_person_prompt"
+        "first_person" | "first_person_fov" | "fov_first_on_foot" | "fov_first_vehicle" | "third_person_fov" | "fov_third_on_foot" | "fov_third_vehicle"
+        | "pad_first_person" | "first_person_key" | "first_person_prompt"
         | "camera_notice" | "draw_scale" | "crowd_density" | "traffic_density" | "texture_detail"
         | "sharper_textures" | "mip_bias" | "leave_out" | "nvapi_cvv" => CAMERA_WORLD_PAGE,
 
@@ -236,7 +237,8 @@ const HDR_FX_ORDER: &[&str] = &[
     "motion_blur_scale", "taa", "rain_fix", "weather",
 ];
 const CAMERA_WORLD_ORDER: &[&str] = &[
-    "first_person", "first_person_fov", "fov_first_on_foot", "fov_first_vehicle", "fov_third_on_foot", "fov_third_vehicle", "pad_first_person", "first_person_key", "first_person_prompt",
+    "first_person", "first_person_fov", "fov_first_on_foot", "fov_first_vehicle", "third_person_fov", "fov_third_on_foot", "fov_third_vehicle",
+    "pad_first_person", "first_person_key", "first_person_prompt",
     "camera_notice", "draw_scale", "crowd_density", "traffic_density", "texture_detail",
     "sharper_textures", "mip_bias", "leave_out", "nvapi_cvv",
 ];
@@ -249,7 +251,7 @@ const INTERFACE_ORDER: &[&str] = &[
     "panel_side", "overlay_graph", "perf_alerts", "hud_placement", "hud_scale", "screen_overlay",
 ];
 
-/// The options on a page. (Those that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
+/// The options on a page.
 struct PageRows {
     options: Vec<Shown>,
     reset: Option<usize>,
@@ -342,7 +344,7 @@ fn taken(def: &Setting, to: Pick) -> bool {
     let vk = to.map_or(0, |i| def.choices[i].value as u8);
     match def.target {
         _ if vk == 0 => false,
-        Target::OverlayKey => crate::screenshot::is_key(vk.into()) || (vk == 0x76 && crate::panels::first_person_key()) || crate::voz::leitor::tem_a_tecla(vk) || bound(vk),
+        Target::OverlayKey => crate::screenshot::is_key(vk.into()) || crate::panels::is_first_person_key(vk.into(), 0) || crate::voz::leitor::tem_a_tecla(vk) || mnk::control_on(vk),
         Target::FirstPersonKey => crate::panels::is_overlay_key(vk.into()),
         _ => false,
     }
@@ -352,12 +354,6 @@ fn taken(def: &Setting, to: Pick) -> bool {
 fn step(def: &Setting, e: usize, by: usize) -> usize {
     let n = def.choices.len() + 1;
     (1..=n).map(|i| (e + i * by) % n).find(|&to| !taken(def, pick(to))).unwrap_or(e)
-}
-
-/// Whether the player has a control on a key.
-fn bound(vk: u8) -> bool {
-    let name = mnk::vk_name(vk);
-    mnk::CONTROLS.iter().any(|control| mnk::format_binding(control.key).split(", ").any(|key| key == name))
 }
 
 fn text(o: &Shown, pick: Pick) -> String {
@@ -376,6 +372,7 @@ fn text(o: &Shown, pick: Pick) -> String {
             Some(1) => "Square/X + D-Pad Down",
             Some(2) => "L3 + R3",
             Some(3) => "Steam Grip",
+            Some(4) => "Triangle/Y + D-Pad Down",
             _ => "Off",
         }.into();
     }
@@ -384,6 +381,9 @@ fn text(o: &Shown, pick: Pick) -> String {
         return larp_game::settings::nr_scale_name(part).map_or_else(|| part.into(), |name| format!("{part} {name}"));
     }
     match pick {
+        Some(i) if o.def.key == "depth_of_field" && o.def.choices[i].text == "cutscenes" => "Cutscenes only".into(),
+        // A render scale between the steps, from the launcher's slider.
+        None if target == Target::UpscalerScale && o.usual.parse::<f32>().is_ok() => format!("custom ({:.0}%)", o.usual.parse().unwrap_or(1.0_f32) * 100.0),
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
         None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
         None if is_fov(target) => "Game default".into(),
@@ -396,6 +396,8 @@ fn text(o: &Shown, pick: Pick) -> String {
         Some(i) if target == Target::Hdr => ["Off", "HDR10", "RenoDX HDR"][i].into(),
         Some(i) if target == Target::NrStyle => ["Standard", "Natural", "Cinematic", "Style 3"].get(i).copied().unwrap_or(o.def.choices[i].text).into(),
         None if target == Target::NrStyle => "default (Standard)".into(),
+        Some(i) if target == Target::NrPreset => larp_game::settings::NR_PRESET_NAMES.get(i).copied().unwrap_or(o.def.choices[i].text).into(),
+        None if target == Target::NrPreset => "default (Auto)".into(),
         Some(i) => o.def.choices[i].text.into(),
         None if o.usual.is_empty() => "title".into(),
         None if target.in_block() => format!("title ({})", o.usual),
@@ -404,7 +406,7 @@ fn text(o: &Shown, pick: Pick) -> String {
 }
 
 fn is_fov(target: Target) -> bool {
-    matches!(target, Target::FirstPersonFov | Target::FirstPersonFovOf { .. } | Target::ThirdPersonFov { .. })
+    matches!(target, Target::FirstPersonFov | Target::FirstPersonFovOf { .. } | Target::ThirdPersonFov | Target::ThirdPersonFovOf { .. })
 }
 
 fn has_track(def: &Setting) -> bool {
@@ -415,7 +417,7 @@ fn has_track(def: &Setting) -> bool {
 /// The percentage tracks reserve reset for the default (custom for darkening).
 fn track_range(def: &Setting) -> (usize, usize) {
     let first = match def.target {
-        Target::FirstPersonFov | Target::FirstPersonFovOf { .. } | Target::ThirdPersonFov { .. } => 0,
+        _ if is_fov(def.target) => 0,
         Target::Darkening => 2, // default, custom, 0%, ...
         _ => 1,
     };
@@ -1143,7 +1145,7 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
     let at = track_index(o, index(value)).saturating_sub(first);
     let mark = (at * usize::from(u16::MAX) / (last - first)) as u16;
     let value_at = match o.def.target {
-        Target::FirstPersonFov | Target::FirstPersonFovOf { .. } | Target::ThirdPersonFov { .. } => 21,
+        target if is_fov(target) => 21,
         Target::NeuralRenderingScale => SCALE_AT,
         _ => 28,
     };

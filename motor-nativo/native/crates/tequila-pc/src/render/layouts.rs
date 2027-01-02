@@ -266,7 +266,6 @@ impl States {
         self.tex_cache[0] = (id, idx);
     }
 
-    #[cfg(test)]
     #[inline]
     fn get(&self, id: &u32) -> Option<&State> {
         let id = *id;
@@ -331,6 +330,36 @@ impl States {
             self.promote_new(id, idx);
         }
         &mut self.entries[idx as usize]
+    }
+
+    /// Ensures `tex` is present in `entries` without cloning `Arc<Tex>` when inserting or hitting.
+    #[inline]
+    fn ensure(&mut self, tex: Arc<Tex>, in_place: InPlace) {
+        let id = tex.id;
+        if self.cache_on {
+            for slot in 0..TEX_CACHE_SLOTS {
+                let (cached_id, idx) = self.tex_cache[slot];
+                if idx != TEX_CACHE_EMPTY && cached_id == id {
+                    if slot != 0 {
+                        self.tex_cache.copy_within(0..slot, 1);
+                        self.tex_cache[0] = (cached_id, idx);
+                    }
+                    return;
+                }
+            }
+        }
+        let idx = if let Some(&idx) = self.index.get(&id) {
+            idx
+        } else {
+            debug_assert!(self.entries.len() < TEX_CACHE_EMPTY as usize);
+            let idx = self.entries.len() as u32;
+            self.entries.push(State::new_owned(tex, in_place));
+            self.index.insert(id, idx);
+            idx
+        };
+        if self.cache_on {
+            self.promote_new(id, idx);
+        }
     }
 
     #[cfg(test)]
@@ -429,9 +458,13 @@ struct State {
 impl State {
     /// Everything at home, nothing done to it yet.
     fn new(tex: &Arc<Tex>, in_place: InPlace) -> Self {
-        let n = shape(tex).iter().product::<u32>() as usize;
+        Self::new_owned(tex.clone(), in_place)
+    }
+
+    fn new_owned(tex: Arc<Tex>, in_place: InPlace) -> Self {
+        let n = shape(&tex).iter().product::<u32>() as usize;
         let home = || Layouts::home(n, in_place.0);
-        State { tex: tex.clone(), twins: None, now: home(), want: home(), wrote: false, drawn: false, tested: false }
+        State { tex, twins: None, now: home(), want: home(), wrote: false, drawn: false, tested: false }
     }
 
     fn marks(&mut self, layout: Layout) {
@@ -456,19 +489,25 @@ pub(crate) struct Bound {
     pub(crate) layout: Layout,
 }
 
-/// `Copy` target binding key kept by [`Tracker`] when `TEQUILA_FAST_TARGET_BIND` is enabled,
-/// avoiding `Arc<Tex>` clone/drop churn (`Tracker::states` keeps each bound texture alive for the segment).
+/// `Copy` target binding key kept by [`Tracker`] when `TEQUILA_FAST_TARGET_BIND` or
+/// `TEQUILA_TARGETS_LIST_CACHE` is enabled, avoiding `Arc<Tex>` clone/drop churn
+/// (`Tracker::states` keeps each bound texture alive for the segment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BoundKey {
-    id: u32,
-    range: Range,
-    layout: Layout,
+pub(crate) struct BoundKey {
+    pub(crate) id: u32,
+    pub(crate) range: Range,
+    pub(crate) layout: Layout,
 }
 
 impl BoundKey {
     #[inline]
-    fn of(b: &Bound) -> Self {
+    pub(crate) fn of(b: &Bound) -> Self {
         Self { id: b.tex.id, range: b.range, layout: b.layout }
+    }
+
+    /// For people.
+    pub(crate) fn says(&self) -> String {
+        format!("tex{}:{:?}", self.id, self.layout)
     }
 }
 
@@ -958,7 +997,7 @@ pub(crate) struct Tracker {
     in_place_wrote: bool,
     fast_target_bind: FastTargetBind,
     bound: Vec<BoundKey>,
-    bound_legacy: Vec<Bound>,
+    bound_legacy: Option<Box<Vec<Bound>>>,
     /// The bound targets are in their layouts.
     settled: bool,
     pending: Pending,
@@ -1062,11 +1101,16 @@ impl Tracker {
     }
 
     #[inline]
+    fn bound_legacy_slice(&self) -> &[Bound] {
+        self.bound_legacy.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
     fn is_bound(&self, id: u32) -> bool {
-        if self.fast_target_bind.0 {
+        if self.fast_target_bind.0 || self.bound_legacy.is_none() {
             self.bound.iter().any(|b| b.id == id)
         } else {
-            self.bound_legacy.iter().any(|b| b.tex.id == id)
+            self.bound_legacy_slice().iter().any(|b| b.tex.id == id) || self.bound.iter().any(|b| b.id == id)
         }
     }
 
@@ -1160,10 +1204,11 @@ impl Tracker {
     fn catch_up(&mut self) {
         let fast_target_bind = self.fast_target_bind.0;
         for id in self.behind.drain(..) {
-            let is_bound = if fast_target_bind {
+            let is_bound = if fast_target_bind || self.bound_legacy.is_none() {
                 self.bound.iter().any(|b| b.id == id)
             } else {
-                self.bound_legacy.iter().any(|b| b.tex.id == id)
+                self.bound_legacy.as_deref().is_some_and(|legacy| legacy.iter().any(|b| b.tex.id == id))
+                    || self.bound.iter().any(|b| b.id == id)
             };
             if is_bound {
                 continue;
@@ -1236,24 +1281,43 @@ impl Tracker {
                 self.bound = before;
             }
         } else {
-            let same = self.bound_legacy.len() == targets.len()
-                && self.bound_legacy.iter().zip(targets).all(|(a, b)| a.tex.id == b.tex.id && a.range == b.range && a.layout == b.layout);
+            if !self.bound.is_empty() {
+                let before = std::mem::take(&mut self.bound);
+                for b in before.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.id && t.range == b.range)) {
+                    self.back_key(*b);
+                }
+            }
+            let same = {
+                let legacy = self.bound_legacy_slice();
+                legacy.len() == targets.len()
+                    && legacy.iter().zip(targets).all(|(a, b)| a.tex.id == b.tex.id && a.range == b.range && a.layout == b.layout)
+            };
             if same && self.settled {
                 return;
             }
             if !same {
                 // What is no target any more goes back; what stays one keeps its layout.
-                let mut before = std::mem::take(&mut self.bound_legacy);
-                for b in before.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
-                    self.back(b);
+                let boxed = self.bound_legacy.take();
+                if let Some(before) = boxed.as_deref() {
+                    for b in before.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
+                        self.back(b);
+                    }
                 }
-                if self.in_place.0 {
-                    before.clear();
+                if targets.is_empty() {
+                    if let Some(mut b) = boxed && self.in_place.0 {
+                        b.clear();
+                        self.bound_legacy = Some(b);
+                    }
                 } else {
-                    before = Vec::new();
+                    let mut b = boxed.unwrap_or_default();
+                    if self.in_place.0 {
+                        b.clear();
+                    } else {
+                        *b = Vec::new();
+                    }
+                    b.extend_from_slice(targets);
+                    self.bound_legacy = Some(b);
                 }
-                before.extend_from_slice(targets);
-                self.bound_legacy = before;
             }
         }
         let in_place = self.in_place;
@@ -1264,14 +1328,78 @@ impl Tracker {
         self.settled = true;
     }
 
+    /// Registers `tex` in this segment's state map so subsequent [`Self::bind_keys`] calls
+    /// can transition its layouts without touching `Textures::live` or cloning `Arc<Tex>`.
+    #[inline]
+    pub(crate) fn ensure_state(&mut self, tex: Arc<Tex>) {
+        let in_place = self.in_place;
+        self.states.ensure(tex, in_place);
+    }
+
+    /// Returns a cloned `Arc<Tex>` for a texture already tracked in this segment (cold callers only).
+    #[inline]
+    pub(crate) fn state_tex(&self, id: u32) -> Option<Arc<Tex>> {
+        self.states.get(&id).map(|s| s.tex.clone())
+    }
+
+    /// Returns the currently bound depth texture (cold callers like `rr` when `Recorder::bound` is elided).
+    pub(crate) fn bound_depth(&self) -> Option<Arc<Tex>> {
+        if !self.bound.is_empty() {
+            return self.bound.iter().find_map(|b| {
+                let tex = &self.states.get(&b.id)?.tex;
+                tex.depth().then(|| tex.clone())
+            });
+        }
+        self.bound_legacy_slice().iter().map(|b| &b.tex).find(|t| t.depth()).cloned()
+    }
+
+    /// Binds the next draw's targets using `Copy` [`BoundKey`]s alone (`TEQUILA_TARGETS_LIST_CACHE`),
+    /// avoiding `Arc<Tex>` clone/drop churn. Every `target.id` must already be present in `self.states`.
+    pub(crate) fn bind_keys(&mut self, targets: &[BoundKey]) {
+        if let Some(before) = self.bound_legacy.take() {
+            for b in before.iter().filter(|b| !targets.iter().any(|t| t.id == b.tex.id && t.range == b.range)) {
+                self.back(b);
+            }
+        }
+        let same = self.bound == targets;
+        if same && self.settled {
+            return;
+        }
+        if !same {
+            // What is no target any more goes back; what stays one keeps its layout.
+            let mut before = std::mem::take(&mut self.bound);
+            for b in before.iter().filter(|b| !targets.iter().any(|t| t.id == b.id && t.range == b.range)) {
+                self.back_key(*b);
+            }
+            if self.in_place.0 {
+                before.clear();
+            } else {
+                before = Vec::new();
+            }
+            before.extend_from_slice(targets);
+            self.bound = before;
+        }
+        for b in targets {
+            if let Some(state) = self.states.get_mut(&b.id) {
+                Self::turn(&mut self.pending, &mut self.waits, &mut self.in_place_wrote, state, b.range, |_, _| b.layout);
+            } else {
+                debug_assert!(false, "Tracker::bind_keys called for unregistered texture {}", b.id);
+                tracing::warn!(texture = b.id, "PC renderer: Tracker::bind_keys missing texture state");
+            }
+        }
+        self.settled = true;
+    }
+
     /// Nothing is drawn into for now: targets go back to what the engine said of them.
     #[cfg(test)]
     pub(crate) fn unbind(&mut self) {
         for b in std::mem::take(&mut self.bound) {
             self.back_key(b);
         }
-        for b in std::mem::take(&mut self.bound_legacy) {
-            self.back(&b);
+        if let Some(before) = self.bound_legacy.take() {
+            for b in *before {
+                self.back(&b);
+            }
         }
         self.settled = false;
     }
@@ -1468,7 +1596,9 @@ impl Tracker {
         self.sleeping.clear();
         let written = self.written();
         self.bound.clear();
-        self.bound_legacy.clear();
+        if let Some(legacy) = self.bound_legacy.as_deref_mut() {
+            legacy.clear();
+        }
         self.settled = false;
         // Keep outstanding engine edges intact. Per-texture barriers already
         // cover the actual RT, UAV and depth layouts (including read-only depth).
@@ -3720,5 +3850,172 @@ mod tests {
         let (on, off) = (run(true), run(false));
         assert_eq!(on, off);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn targets_list_cache_bind_keys_on_vs_off_differential_barrier_parity() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let c0 = texture(&textures, 2, 1, 28, TARGET | UNORDERED);
+        let c1 = texture(&textures, 2, 1, 28, TARGET | UNORDERED);
+        let c2 = texture(&textures, 1, 1, 10, TARGET | UNORDERED);
+        let depth = texture(&textures, 1, 1, 118, DEPTH);
+        let r_c0_m0 = Range::one(0, 2, 1);
+        let r_c0_m1 = Range::one(1, 2, 1);
+        let r_c1_m0 = Range::one(0, 2, 1);
+        let r_c2 = Range::whole(&c2);
+        let r_d0 = Range { planes: [0, 1], ..Range::whole(&depth) };
+        let r_d1 = Range { planes: [1, 1], ..Range::whole(&depth) };
+        let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+        for fast_bind in [true, false] {
+            let run = |use_bind_keys: bool| {
+                let mut t = Tracker { fast_target_bind: FastTargetBind(fast_bind), ..Tracker::recording(false) };
+                let mut depth_ids = Vec::new();
+                let mut layouts = Vec::new();
+                PUT.take();
+
+                let bind_step = |t: &mut Tracker, items: &[(&Arc<Tex>, Range, Layout)], register: bool| {
+                    if use_bind_keys {
+                        if register {
+                            for &(tex, _, _) in items {
+                                t.ensure_state(Arc::clone(tex));
+                            }
+                        }
+                        let keys: Vec<BoundKey> = items.iter().map(|&(tex, range, layout)| BoundKey { id: tex.id, range, layout }).collect();
+                        let before_refs: Vec<usize> = items.iter().map(|&(tex, _, _)| Arc::strong_count(tex)).collect();
+                        t.bind_keys(&keys);
+                        if !register {
+                            // Cache-hit bind_keys must perform zero Arc<Tex> clones.
+                            let after_refs: Vec<usize> = items.iter().map(|&(tex, _, _)| Arc::strong_count(tex)).collect();
+                            assert_eq!(before_refs, after_refs);
+                        }
+                    } else {
+                        let bounds: Vec<Bound> = items.iter().map(|&(tex, range, layout)| Bound { tex: Arc::clone(tex), range, layout }).collect();
+                        t.bind(&bounds);
+                    }
+                };
+
+                for seg in 0..2 {
+                    t.segment();
+                    for list_idx in 0..2 {
+                        t.enter(list_idx == 0);
+                        gpu.run(|l| {
+                            // SAFETY: live scratch buffer outliving this test run.
+                            let touch_work = || unsafe {
+                                l.WriteBufferImmediate(
+                                    1,
+                                    &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: work.GetGPUVirtualAddress(), Value: 1 },
+                                    None,
+                                );
+                            };
+                            touch_work();
+                            // Register all targets once on first bind in the segment, then exercise zero-clone rebinds.
+                            t.state(&c0, Range::whole(&c0), true, true);
+                            bind_step(&mut t, &[(&c0, r_c0_m0, Layout::Target), (&depth, r_d0, Layout::Depth), (&depth, r_d1, Layout::DepthRead)], list_idx == 0);
+                            depth_ids.push(t.bound_depth().map(|d| d.id));
+                            t.emit_said(l);
+                            touch_work();
+
+                            // Settled repeat bind (no-op on both paths).
+                            bind_step(&mut t, &[(&c0, r_c0_m0, Layout::Target), (&depth, r_d0, Layout::Depth), (&depth, r_d1, Layout::DepthRead)], false);
+                            assert!(t.targets_settled());
+
+                            // Partial target swap: keep depth plane 0 (flip to DepthRead), swap c0 -> c1 + c2.
+                            bind_step(&mut t, &[(&c1, r_c1_m0, Layout::Target), (&c2, r_c2, Layout::Target), (&depth, r_d0, Layout::DepthRead)], list_idx == 0);
+                            depth_ids.push(t.bound_depth().map(|d| d.id));
+                            t.emit_said(l);
+                            touch_work();
+
+                            // UAV state change on currently bound c1 clears `settled`, followed by rebind with same keys.
+                            t.state(&c1, Range::whole(&c1), true, true);
+                            assert!(!t.targets_settled());
+                            bind_step(&mut t, &[(&c1, r_c1_m0, Layout::Target), (&c2, r_c2, Layout::Target), (&depth, r_d0, Layout::DepthRead)], false);
+                            assert!(t.targets_settled());
+                            t.emit_said(l);
+                            touch_work();
+
+                            // Visit/after_visit on bound c2 clears `settled`, then swap back to c0 mip1 without depth.
+                            t.visit(&c2, r_c2);
+                            t.emit_transfer(l);
+                            t.after_visit(&c2, r_c2);
+                            assert!(!t.targets_settled());
+                            bind_step(&mut t, &[(&c0, r_c0_m1, Layout::Target)], false);
+                            depth_ids.push(t.bound_depth().map(|d| d.id));
+                            t.emit_said(l);
+                            touch_work();
+
+                            if seg == 1 {
+                                t.unbind();
+                                depth_ids.push(t.bound_depth().map(|d| d.id));
+                            }
+                            layouts.push((
+                                t.layout(&c0, 0), t.layout(&c0, 1),
+                                t.layout(&c1, 0), t.layout(&c1, 1),
+                                t.layout(&c2, 0),
+                                t.layout(&depth, 0), t.layout(&depth, 1),
+                            ));
+                            t.leave();
+                            t.emit(l);
+                        });
+                    }
+                }
+                (PUT.take(), depth_ids, layouts, t.counts.textures, t.counts.emitted)
+            };
+
+            let (on, off) = (run(true), run(false));
+            assert!(on.0.len() > 10 && on.3 > 10, "expected real barriers emitted");
+            assert_eq!(on.0, off.0, "emitted barriers diverged (fast_bind={fast_bind})");
+            assert_eq!(on.1, off.1, "bound_depth diverged (fast_bind={fast_bind})");
+            assert_eq!(on.2, off.2, "tracked layouts diverged (fast_bind={fast_bind})");
+            assert_eq!((on.3, on.4), (off.3, off.4), "barrier counts diverged (fast_bind={fast_bind})");
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn bound_legacy_is_boxed_and_stays_none_on_default_on_path() {
+        assert_eq!(std::mem::size_of::<Option<Box<Vec<Bound>>>>(), std::mem::size_of::<usize>());
+        let on = Tracker { fast_target_bind: FastTargetBind(true), ..Tracker::recording(false) };
+        assert!(on.bound_legacy.is_none());
+        let off = Tracker { fast_target_bind: FastTargetBind(false), ..Tracker::recording(false) };
+        assert!(off.bound_legacy.is_none());
+        assert!(off.bound_legacy_slice().is_empty());
+
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let color = texture(&textures, 1, 1, 28, TARGET | UNORDERED);
+        let depth = texture(&textures, 1, 1, 118, DEPTH);
+        let r_c = Range::whole(&color);
+        let r_d = Range { planes: [0, 1], ..Range::whole(&depth) };
+        let items = [
+            Bound { tex: Arc::clone(&color), range: r_c, layout: Layout::Target },
+            Bound { tex: Arc::clone(&depth), range: r_d, layout: Layout::Depth },
+        ];
+
+        // Default-ON never allocates `bound_legacy`.
+        let mut t_on = Tracker { fast_target_bind: FastTargetBind(true), ..Tracker::recording(false) };
+        t_on.enter(true);
+        t_on.bind(&items);
+        assert!(t_on.bound_legacy.is_none());
+        assert!(t_on.is_bound(color.id) && t_on.is_bound(depth.id));
+        assert_eq!(t_on.bound_depth().map(|d| d.id), Some(depth.id));
+        t_on.leave();
+        assert!(t_on.bound_legacy.is_none());
+
+        // Legacy-OFF (`ALL=0`) lazily boxes `bound_legacy` and matches default-ON identically.
+        let mut t_off = Tracker { fast_target_bind: FastTargetBind(false), ..Tracker::recording(false) };
+        t_off.enter(true);
+        t_off.bind(&items);
+        assert!(t_off.bound_legacy.is_some());
+        assert!(t_off.is_bound(color.id) && t_off.is_bound(depth.id));
+        assert_eq!(t_off.bound_depth().map(|d| d.id), Some(depth.id));
+        assert_eq!(t_on.layout(&color, 0), Layout::Home);
+        assert_eq!(t_off.layout(&color, 0), Layout::Target);
+        t_off.leave();
+        assert!(t_off.bound_legacy_slice().is_empty());
+        assert_eq!(t_off.layout(&color, 0), Layout::Home);
+        assert_eq!(t_on.pending.changes, t_off.pending.changes);
     }
 }

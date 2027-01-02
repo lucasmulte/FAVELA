@@ -943,17 +943,14 @@ const fn performance_mode(quality: i32) -> bool {
     matches!(quality, 0 | 3)
 }
 
-/// RR's preset for a mode: the one asked, else (0, the default) E from Balanced
-/// up and F for Performance and Ultra Performance. F keeps hair, skin and signs
-/// sharper while the camera turns, but trembles more where it is dark: by 15 %
-/// under a turning camera, by a sixth to three quarters under a still one (RTX
-/// 4080 SUPER, 3440x1440 Quality, a yard in the afternoon). E stands in for F
-/// where the driver lacks it (`f_missing`, [`rr_f_missing`]).
-const fn rr_render_preset(preset: u32, performance_mode: bool, f_missing: bool) -> u32 {
-    match (preset, performance_mode) {
-        (0, true) | (RR_PRESET_F, _) => if f_missing { RR_PRESET_E } else { RR_PRESET_F },
-        (0, false) => RR_PRESET_E,
-        (preset, _) => preset,
+/// RR's preset for a mode: the one asked, else (0, the default) D, avoiding the road and tail-light ghosting reported with E and F.
+/// E and F remain selectable explicitly; E stands in for F where the driver lacks it (`f_missing`, [`rr_f_missing`]).
+const fn rr_render_preset(preset: u32, _performance_mode: bool, f_missing: bool) -> u32 {
+    const RR_PRESET_D: u32 = 4;
+    match preset {
+        0 => RR_PRESET_D,
+        RR_PRESET_F if f_missing => RR_PRESET_E,
+        preset => preset,
     }
 }
 
@@ -4698,11 +4695,12 @@ mod tests {
     }
 
     #[test]
-    fn ray_reconstruction_runs_e_from_balanced_up_and_f_below_unless_asked_otherwise() {
+    fn ray_reconstruction_runs_d_unless_asked_otherwise() {
         use super::{RR_PRESET_E, RR_PRESET_F, performance_mode, perf_quality, rr_preset_hints, rr_render_preset};
-        for (ratio, expected) in [(1.0, RR_PRESET_E), (0.667, RR_PRESET_E), (0.58, RR_PRESET_E), (0.5, RR_PRESET_F), (0.333, RR_PRESET_F)] {
-            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), false), expected, "{ratio}");
-            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), true), RR_PRESET_E, "{ratio}");
+        const RR_PRESET_D: u32 = 4;
+        for ratio in [1.0, 0.667, 0.58, 0.5, 0.333] {
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), false), RR_PRESET_D, "{ratio}");
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), true), RR_PRESET_D, "{ratio}");
         }
         for asked in [4u32, 5, 6] {
             for performance in [false, true] {
@@ -4711,8 +4709,7 @@ mod tests {
             }
         }
         let hints = rr_preset_hints(0, false);
-        assert_eq!(hints.iter().filter(|&&(_, v)| v == RR_PRESET_E).count(), 4);
-        assert_eq!(hints.iter().filter(|&&(_, v)| v == RR_PRESET_F).count(), 2);
+        assert!(hints.iter().all(|&(_, v)| v == RR_PRESET_D));
         assert!(rr_preset_hints(RR_PRESET_F, false).iter().all(|&(_, v)| v == RR_PRESET_F));
         assert_eq!(hints.iter().map(|&(mode, _)| mode).collect::<std::collections::HashSet<_>>().len(), 6);
     }

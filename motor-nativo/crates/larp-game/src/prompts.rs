@@ -923,6 +923,11 @@ pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(S
 /// keep showing the one picked now.
 pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 
+/// The package prefix of the live classes the right stick's own sprites show
+/// ([`STICK_ICONS`]). A movie can place such a sprite itself and never look its
+/// class up by name: the lookup hook gives it no live icon, so the sprite holds one.
+const PLACED_PLATFORM: &[u8] = b"platform_placed";
+
 /// The class a live icon looks up each frame; the lookup hook answers it
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
@@ -1117,29 +1122,37 @@ fn live_base(
         if classes.len() != count {
             continue;
         }
-        let name = abc.class_name(&icon_class(LIVE_PLATFORM, *number))?;
-        let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
-        for class in classes {
-            let class = abc.class_name(class)?;
-            code = code.getlex(class);
-        }
-        let probe = match count {
-            3 => abc.string(LOOK_PROBE),
-            _ if count == STICK_LOOK + 1 => {
-                abc.string(if flight_direction(*number) { FLIGHT_PROBE } else { STICK_PROBE })
+        let placed = has_stick_look(*number, classes).then_some(PLACED_PLATFORM);
+        for platform in [LIVE_PLATFORM].into_iter().chain(placed) {
+            let name = abc.class_name(&icon_class(platform, *number))?;
+            let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
+            for class in classes {
+                let class = abc.class_name(class)?;
+                code = code.getlex(class);
             }
-            _ => abc.string(&cap_probe(*number)?),
-        };
-        code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
-        let constructor = Body {
-            parameters: 0,
-            max_stack: count as u32 + 2,
-            locals: 1,
-            code,
-        };
-        abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
+            let probe = match count {
+                3 => abc.string(LOOK_PROBE),
+                _ if count == STICK_LOOK + 1 => {
+                    abc.string(if flight_direction(*number) { FLIGHT_PROBE } else { STICK_PROBE })
+                }
+                _ => abc.string(&cap_probe(*number)?),
+            };
+            code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
+            let constructor = Body {
+                parameters: 0,
+                max_stack: count as u32 + 2,
+                locals: 1,
+                code,
+            };
+            abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
+        }
     }
     Some(())
+}
+
+/// Whether live icon `number`, made of `classes`, has the look of [`show_stick_keys`].
+fn has_stick_look(number: u32, classes: &[Vec<u8>]) -> bool {
+    STICK_ICONS.contains(&number) && classes.len() == STICK_LOOK + 1
 }
 
 fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, driving_icons: u64) {
@@ -1301,7 +1314,21 @@ pub(crate) fn with_alternates(
     live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
     let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
-    Ok((combined, exported))
+    // The right stick's own sprites show their live icon, for a movie that places them.
+    let mut placed: Vec<(u16, Vec<u8>)> = Vec::new();
+    for (sprite, name) in movie.classes().ok_or(Refusal::Unreadable)? {
+        let number = name.strip_prefix(ICON_CLASS).and_then(|_| icon_number(name));
+        if let Some((number, _)) = live.iter().find(|(n, classes)| Some(*n) == number && has_stick_look(*n, classes))
+            && !placed.iter().any(|&(other, _)| other == sprite)
+        {
+            placed.push((sprite, icon_class(PLACED_PLATFORM, *number)));
+        }
+    }
+    if placed.is_empty() {
+        return Ok((combined, exported));
+    }
+    let shown = Movie::parse(&combined).and_then(|movie| movie.with_sprites_showing(&placed));
+    Ok((shown.unwrap_or(combined), exported))
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -2225,6 +2252,45 @@ mod tests {
         let asks = |probe: &[u8]| movie.windows(probe.len()).any(|at| at == probe);
         assert!(super::PAD_ICONS.into_iter().all(|number| asks(&super::cap_probe(number).unwrap())));
         assert!(asks(FLIGHT_PROBE));
+    }
+
+    #[test]
+    fn a_stick_icon_a_movie_places_itself_is_live_too() {
+        use super::{ICON_CLASS, PLACED_PLATFORM, STICK_ICONS, Style, icon_class, labels_for, with_alternates};
+        use larp_formats::gfx::{Change, Movie};
+        use PadControl as C;
+
+        let own = playstation::tests::title_like();
+        let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
+        let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
+        let sticks = [(C::RightStickUp, vec![b'I']), (C::RightStickDown, vec![b'K']), (C::RightStickLeft, vec![b'J']), (C::RightStickRight, vec![b'L'])];
+        let driving = draw_key_caps(&own, &square, &|c| labels_for(Some(&sticks), c)).unwrap();
+        let (served, _) = with_alternates(&keys, &looks, Some(&driving), Some(&keys)).unwrap();
+        let (without, _) = with_alternates(&keys, &looks, None, None).unwrap();
+
+        // What the title's own sprite of an icon places.
+        let places = |movie: &Movie, number: u32| -> Vec<u16> {
+            let name = icon_class(b"platform_xbsx", number);
+            let &(id, _) = movie.classes().unwrap().iter().find(|(_, class)| *class == name.as_slice()).unwrap();
+            let sprite = movie.sprites().unwrap().into_iter().find(|s| s.id == id).unwrap();
+            sprite.placements.iter().map(|p| match p.change {
+                Change::Place(character) => character,
+                _ => panic!("{number}"),
+            }).collect()
+        };
+        assert!(icon_class(b"platform_xbsx", 27).starts_with(ICON_CLASS));
+        let (served, without, base) = (Movie::parse(&served).unwrap(), Movie::parse(&without).unwrap(), Movie::parse(&keys).unwrap());
+        for number in STICK_ICONS {
+            let [instance] = places(&served, number)[..] else { panic!("{number}") };
+            let class = icon_class(PLACED_PLATFORM, number);
+            assert!(served.classes().unwrap().contains(&(instance, class.as_slice())), "{number}");
+            // Without those keys there is no other look to follow.
+            assert_eq!(places(&without, number), places(&base, number), "{number}");
+        }
+        // Every other icon is as it was.
+        for number in [4, 12, 18, 25, 30, 33, 34, 37] {
+            assert_eq!(places(&served, number), places(&base, number), "{number}");
+        }
     }
 
     #[test]

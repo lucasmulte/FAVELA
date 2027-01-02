@@ -121,7 +121,15 @@ const BRIGHT: u32 = 12;
 /// Somebody who wants to have what the window shows.
 pub(crate) trait Shots: Send {
     fn wants(&self, frame: u64) -> bool;
+    /// Whether this capture is a Photo Mode photo and must exclude Tequila overlay panes.
+    fn photo(&self, _frame: u64) -> bool {
+        false
+    }
     fn take(&self, frame: u64, shot: Shot);
+    /// Whether that frame is shown without our panels, so that the picture of it has none.
+    fn bare(&self, _frame: u64) -> bool {
+        false
+    }
 }
 
 /// What the window showed.
@@ -534,6 +542,7 @@ impl State {
             through.asked(dlss);
         }
         let panes = match (&mut chain.streamline, &self.sheets.growth) {
+            _ if self.shots.bare(frame) => Vec::new(),
             (Some(through), Some(growth)) => {
                 // A proxy always uses the engine queue. Only complete sets of panels are published.
                 match through.panels.ready(&mut self.sheets.all, growth, self.air.done(By::Engine), || (self.over)(size)) {
@@ -641,9 +650,22 @@ impl State {
                 under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
                 over: ui,
                 white,
-                shines: hdr::laid_as_light(chain.bright, picture_is),
+                shines: hdr::laid_as_light(chain.bright),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
+            let want_shot = self.shots.wants(frame);
+            let clean_photo = want_shot && self.shots.photo(frame);
+            let mut now = Use::Target;
+            let mut read = None;
+            if clean_photo {
+                barrier(&list, buffer, now, Use::CopiedFrom);
+                now = Use::CopiedFrom;
+                read = Some(read_back(&self.device, &list, buffer)?);
+                if !panes.is_empty() {
+                    barrier(&list, buffer, now, Use::Target);
+                    now = Use::Target;
+                }
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done);
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white()));
@@ -652,14 +674,11 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
-            let mut now = Use::Target;
-            let read = if self.shots.wants(frame) {
+            if want_shot && !clean_photo {
                 barrier(&list, buffer, now, Use::CopiedFrom);
                 now = Use::CopiedFrom;
-                Some(read_back(&self.device, &list, buffer)?)
-            } else {
-                None
-            };
+                read = Some(read_back(&self.device, &list, buffer)?);
+            }
             barrier(&list, buffer, now, Use::Shown);
             read
         };
@@ -726,6 +745,7 @@ impl State {
         }
         done?;
         frames::given_with(more);
+        super::rr::sync_glass_rays();
         self.shown += 1;
         Ok(true)
     }
@@ -1468,7 +1488,12 @@ impl Out {
     /// Generated frames have their own pacing, but still honour explicit VSync.
     fn present(&self, paced: bool) -> Result<(), String> {
         hdr::refresh_metadata(&self.swap);
-        let even = !paced && refresh::wait(&self.swap, frames::drawn());
+        let even = if paced {
+            refresh::clear_holds();
+            false
+        } else {
+            refresh::wait(&self.swap, frames::drawn())
+        };
         let interval = if self.loose { 0 } else { refresh::interval() };
         let how = present_flags(interval, !even && !self.loose && self.past_refresh());
         // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
@@ -1961,9 +1986,18 @@ impl Shots for Asked {
         pictures::wanted(frame)
     }
 
+    fn photo(&self, frame: u64) -> bool {
+        pictures::photo(frame)
+    }
+
     fn take(&self, frame: u64, shot: Shot) {
         let bend = pictures::photo(frame);
         pictures::give(frame, move || Self::texels(&shot, bend));
+    }
+
+    /// (The game's Photo Mode hides its own interface, too. Our screenshot key keeps the panels.)
+    fn bare(&self, frame: u64) -> bool {
+        pictures::photo(frame)
     }
 }
 

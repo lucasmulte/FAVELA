@@ -117,8 +117,10 @@ pub enum Target {
     FirstPersonFov,
     /// The same on foot or in a vehicle alone. Default: as [`Target::FirstPersonFov`] has both.
     FirstPersonFovOf { vehicle: bool },
-    /// The same of the camera behind the character, on foot or in a vehicle.
-    ThirdPersonFov { vehicle: bool },
+    /// The same for the camera behind the player, on foot and in vehicles.
+    ThirdPersonFov,
+    /// The same on foot or in a vehicle alone. Default: as [`Target::ThirdPersonFov`] has both (which FAVELA's menu has no row for).
+    ThirdPersonFovOf { vehicle: bool },
     /// The graph of the panel of F9: 0 none, 1 the last 12 seconds, 2 the last frames.
     OverlayGraph,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
@@ -301,7 +303,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FullReflections => Some("off"),
             Target::FirstPerson => Some("off"),
-            Target::FirstPersonFov | Target::ThirdPersonFov { .. } => Some("game"),
+            Target::FirstPersonFov | Target::ThirdPersonFov | Target::ThirdPersonFovOf { .. } => Some("game"),
             Target::FirstPersonFovOf { .. } => Some("same"),
             Target::OverlayGraph => Some("12s"),
             Target::ScreenEffect(_) => Some("on"),
@@ -367,7 +369,8 @@ impl Target {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::FirstPersonFovOf { .. }
-            | Target::ThirdPersonFov { .. }
+            | Target::ThirdPersonFov
+            | Target::ThirdPersonFovOf { .. }
             | Target::OverlayGraph
             | Target::ScreenEffect(_)
             | Target::Darkening
@@ -631,6 +634,19 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
+/// The names of DLSS 5's model presets, by their numbers (`nr_preset`, `DLSSNR.Hint.Render.Preset`): 0 leaves the
+/// choice to the DLL, 1 and 2 are NVIDIA's presets A and B, 3 has no name.
+pub const NR_PRESET_NAMES: [&str; 4] = ["Auto", "A", "B", "3"];
+
+/// The number of the preset `value` names (any case); any other value as it is.
+pub fn nr_preset_number(value: &str) -> &str {
+    let v = value.trim();
+    match NR_PRESET_NAMES.iter().position(|name| name.eq_ignore_ascii_case(v)) {
+        Some(i) => ["0", "1", "2", "3"][i],
+        None => v,
+    }
+}
+
 impl Setting {
     /// Whether the text in the file means that nothing is chosen.
     pub fn is_default_value(&self, value: &str) -> bool {
@@ -711,6 +727,8 @@ scene_levels!(
 /// What `dlss_preset = card` counts as: no model of NVIDIA's has this number.
 pub const DLSS_BY_CARD: u32 = 0xFFFF_FF00;
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Depth of field: also in cutscenes alone. (Off stays first and on last, as in a switch.)
+const DEPTH_OF_FIELD: &[Choice] = &[c("off", 0.0), c("cutscenes", 2.0), c("on", 1.0)];
 /// Ray Reconstruction that is never paused for low memory (`LARP_RR_FORCE=1`).
 pub const RR_FORCE: &str = "force on";
 /// Neural Rendering (DLSS 5) that skips VRAM, guardrail and backoff pauses (`LARP_NR_FORCE=1`).
@@ -941,7 +959,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 155;
+pub const TEQUILAS: usize = 156;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1148,7 +1166,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Quality. Native DLAA on Series S is experimental up to 2560x1440.",
+        about: "Series S and X default to Quality. DLAA and FSR Native AA on Series S are experimental at 1920x1080 and 2560x1440.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -1327,7 +1345,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "nr_preset",
         page: Page::Picture,
         label: "NR Preset",
-        about: "DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default. Reloads the model.",
+        about: "DLSS 5 model: Auto (the DLL's choice), A (first model), B (newer, faster) or 3. A missing preset falls back to the DLL default. Reloads the model.",
         target: Target::NrPreset,
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)],
         when: When::Now,
@@ -1367,9 +1385,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "depth_of_field",
         page: Page::Picture,
         label: "Depth of field",
-        about: "Off: no blur, everything stays in focus.",
+        about: "Off: no blur. Cutscenes: blur only while a cutscene plays.",
         target: Target::ScreenEffect(ScreenEffect::DepthOfField),
-        choices: SWITCH,
+        choices: DEPTH_OF_FIELD,
         when: When::Now,
         env: Some("LARP_DEPTH_OF_FIELD"),
     },
@@ -1389,6 +1407,22 @@ pub const SETTINGS: &[Setting] = &[
         label: "First-person FOV",
         about: "Base horizontal field of view at 16:9. Zoom still works.",
         target: Target::FirstPersonFov,
+        choices: numbers![
+            70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+            110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "third_person_fov",
+        page: Page::Picture,
+        label: "Third-person FOV",
+        about: "Horizontal view at 16:9, on foot and in vehicles. 84 is about the game's own. Zoom still works.",
+        target: Target::ThirdPersonFov,
         choices: numbers![
             70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
@@ -1757,7 +1791,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "rr_preset",
         page: Page::Picture,
         label: "Ray Reconstruction preset",
-        about: "The model Ray Reconstruction works with. Auto: E, and F for Performance and Ultra Performance where the driver has it.",
+        about: "The model Ray Reconstruction works with. Auto: D.",
         target: Target::RrPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
@@ -1998,7 +2032,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "sharper_textures",
         page: Page::Picture,
         label: "Sharper textures",
-        about: "Load up to one finer texture level when upscaling and keep loading detail at high speed. Uses more video memory. Off by default.",
+        about: "Load up to one finer texture level when upscaling and keep loading detail at high speed. Uses more video memory. Automatic by default.",
         target: Target::SharperTextures,
         choices: SWITCH,
         when: When::Now,
@@ -2361,7 +2395,7 @@ pub const SETTINGS: &[Setting] = &[
     ours(
         "steady_indirect_light",
         "Steady indirect light",
-        "Keeps light reflected from walls and floors steady, so soft spots and dots do not flash with DLSS or while the camera turns. Turn it off if trees flicker, or if light or shade trails behind vehicles.",
+        "Keeps light reflected from walls and floors steady, so soft spots and dots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles.",
         Ours::SteadyLight,
         SWITCH,
         When::Start("the program for it is chosen before the pipelines are made"),
@@ -2380,9 +2414,15 @@ pub const SETTINGS: &[Setting] = &[
     ours(
         "pad_first_person",
         "First-person shortcut",
-        "Switch camera for this session. A full trigger keeps both chords free for aiming. Steam Grip uses the upper right paddle.",
+        "Switch camera for this session. A full trigger keeps chords free for aiming. Steam Grip uses the upper right paddle.",
         Ours::PadFirstPerson,
-        &[c("off", 0.0), c("square_dpad_down", 1.0), c("stick_clicks", 2.0), c("steam_grip", 3.0)],
+        &[
+            c("off", 0.0),
+            c("square_dpad_down", 1.0),
+            c("stick_clicks", 2.0),
+            c("steam_grip", 3.0),
+            c("triangle_dpad_down", 4.0),
+        ],
         When::Now,
         Some("LARP_PAD_FIRST_PERSON"),
     ),
@@ -2491,7 +2531,7 @@ pub const SETTINGS: &[Setting] = &[
         page: Page::Picture,
         label: "3rd-person FOV",
         about: "Width of the view behind the character on foot at 16:9. Cutscenes and scopes keep theirs; aiming is widened less.",
-        target: Target::ThirdPersonFov { vehicle: false },
+        target: Target::ThirdPersonFovOf { vehicle: false },
         choices: THIRD_PERSON_FOV,
         when: When::Now,
         env: Some("LARP_FOV_THIRD_ON_FOOT"),
@@ -2501,7 +2541,7 @@ pub const SETTINGS: &[Setting] = &[
         page: Page::Picture,
         label: "Vehicle FOV",
         about: "Width of the view behind the vehicle you are in, at 16:9.",
-        target: Target::ThirdPersonFov { vehicle: true },
+        target: Target::ThirdPersonFovOf { vehicle: true },
         choices: THIRD_PERSON_FOV,
         when: When::Now,
         env: Some("LARP_FOV_THIRD_VEHICLE"),
@@ -2698,7 +2738,7 @@ mod tests {
         // Its renderer reads these once, at the start; here they count at once, and say so.
         let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze", "hud_placement"];
         // Which files are wanted (Frame Warp needs none here), and that it is changed at once.
-        let said_otherwise = ["frame_generator", "frame_warp", "frame_warp_reach"];
+        let said_otherwise = ["upscaler_mode", "frame_generator", "frame_warp", "frame_warp_reach"];
         assert!(SETTINGS.len() > tequila::SETTINGS.len());
         assert_eq!(TEQUILAS, tequila::SETTINGS.len());
         for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
@@ -2709,7 +2749,12 @@ mod tests {
             assert_eq!(ours.target.layer_default(), theirs.target.layer_default(), "{key}");
             assert_eq!(ours.target.in_block(), theirs.target.in_block(), "{key}");
             let values: Vec<_> = theirs.choices.iter().map(|c| (c.text, c.value)).collect();
-            assert_eq!(ours.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), values, "{key}");
+            // Only this engine can tell when a cutscene plays: one value more between the two, which stay theirs.
+            let mut mine: Vec<_> = ours.choices.iter().map(|c| (c.text, c.value)).collect();
+            if key == "depth_of_field" {
+                assert_eq!(mine.remove(1), ("cutscenes", 2.0));
+            }
+            assert_eq!(mine, values, "{key}");
             if live.contains(&key) {
                 assert_eq!(ours.when, When::Now, "{key}");
             } else {
@@ -2774,7 +2819,7 @@ mod tests {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");
             assert_eq!(s.page, Page::Picture, "{key}");
-            assert_eq!(s.choices, SWITCH, "{key}");
+            assert_eq!(s.choices, if key == "depth_of_field" { DEPTH_OF_FIELD } else { SWITCH }, "{key}");
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
             assert!(!s.at_launch(), "{key}");

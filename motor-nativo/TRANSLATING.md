@@ -5,7 +5,7 @@ Community translations and AI-assisted PRs are welcome! Tequila has **two** tran
 1. **Launcher UI** (`launcher/src/locales/` — TypeScript key-value dictionaries)
 2. **In-Game Overlay — Native F9 HUD & F10 Settings Menu** (`native/locales/` — JSON catalogs)
 
-> **Note about GTA 6's own in-game dialogue & subtitles:** Tequila distributes no game files and cannot directly translate the game's own story text or subtitles. The catalogs in this repository translate the **Tequila Launcher** and **Tequila's in-game overlays (F9 / F10 / alerts)**.
+> **Note about the game's own in-game dialogue & subtitles:** Tequila distributes no game files and cannot directly translate the game's own story text or subtitles. The catalogs in this repository translate the **Tequila Launcher** and **Tequila's in-game overlays (F9 / F10 / alerts)**.
 
 ---
 

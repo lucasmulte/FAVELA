@@ -132,6 +132,7 @@ f9.shaders.left = {0} kaldı
 f9.shaders.ready = hazır
 f9.limit = Sınır
 f9.limit.cap = FPS sınırı
+f9.limit.idle = boşta tasarruf
 f9.limit.none = yok
 f9.shared = paylaşılan
 f9.low_1 = %1 düşük

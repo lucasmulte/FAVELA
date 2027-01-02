@@ -13,9 +13,9 @@ use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::fast::Map;
-use super::layouts::{Bound, Layout, Range};
+use super::layouts::{Bound, BoundKey, Layout, Range};
 use super::resources::{Name, What};
-use super::textures::{Tex, Textures, as_desc};
+use super::textures::{Shape, Tex, Textures, as_desc};
 use crate::d3d::err;
 use crate::title::get;
 
@@ -28,6 +28,14 @@ const DEPTHS: u32 = 128;
 pub(super) fn fast_target_bind() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_FAST_TARGET_BIND", larp_core::fps::Tier::Tier0, true))
+}
+
+/// `TEQUILA_TARGETS_LIST_CACHE=0`: disable per-list target resolution caching via
+/// `Textures::released_gen`, [`Targets::get_key`], and `Tracker::bind_keys`.
+#[inline]
+pub(super) fn targets_list_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_TARGETS_LIST_CACHE", larp_core::fps::Tier::Tier0, true))
 }
 
 /// What an engine's target view shows: the texture's object, its description and the view's words.
@@ -154,7 +162,11 @@ pub(crate) struct Target {
     shows: Shows,
     /// The number of its texture.
     of: u32,
+    /// Per-list validation epoch set by [`Targets::get_key`] (0: not validated for any list).
+    list_epoch: u64,
     pub(crate) at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// Title description of the texture (for [`super::laid::drawn_into`] without holding `Arc<Tex>`).
+    pub(crate) title: Shape,
     /// The part and layout for each plane it is bound with.
     pub(crate) bound: TargetBounds,
 }
@@ -180,6 +192,14 @@ impl Target {
     #[inline]
     fn push_bounds_with(&self, tex: Arc<Tex>, out: &mut Vec<Bound>, fast: bool) {
         self.bound.push_into(tex, out, fast, Arc::clone, |tex, range, layout| Bound { tex, range, layout });
+    }
+
+    /// Appends each bound plane as a `Copy` [`BoundKey`] without cloning `Arc<Tex>`.
+    #[inline]
+    pub(crate) fn push_bound_keys(&self, out: &mut Vec<BoundKey>) {
+        for &(range, layout) in self.bound.as_slice() {
+            out.push(BoundKey { id: self.of, range, layout });
+        }
     }
 }
 
@@ -271,7 +291,69 @@ impl Targets {
         } else {
             TargetBounds::one((Range::of_part(&part, part.plane), Layout::Target))
         };
-        Ok(Target { shows, of: tex.id, at, bound })
+        Ok(Target { shows, of: tex.id, list_epoch: 0, at, title: tex.title, bound })
+    }
+
+    /// Resets per-list validation epochs across all cached target views (only on 64-bit epoch wrap).
+    #[cold]
+    pub(crate) fn clear_list_epochs(&mut self) {
+        for known in &mut self.known {
+            for target in known.values_mut() {
+                target.list_epoch = 0;
+            }
+        }
+    }
+
+    /// Resolves the engine's target view object `view` for the active list epoch `list_epoch`.
+    ///
+    /// On a per-list hit (`entry.list_epoch == list_epoch && entry.shows == shows`), skips
+    /// `Textures::of` (avoiding global `Textures::live` `RwLock::read` and `Arc<Tex>` clone/drop)
+    /// and returns `(None, &Target)`.
+    ///
+    /// On a miss, resolves `Arc<Tex>` via `Textures::of`, refreshes `known` if needed, stamps
+    /// `list_epoch`, and returns `(Some(tex), &Target)` so the caller can register `tex` in
+    /// `Tracker::states`.
+    ///
+    /// Callers MUST sample `textures.released_gen()` (`Acquire`) before resolving and advance
+    /// `list_epoch` whenever `released_gen()` mismatches, on list reset, or on segment reset.
+    ///
+    /// # Safety
+    /// `view` is a target (`depth`: depth) view of the engine's, alive.
+    pub(crate) unsafe fn get_key(
+        &mut self,
+        textures: &Textures,
+        view: usize,
+        depth: bool,
+        list_epoch: u64,
+    ) -> Result<(Option<Arc<Tex>>, &Target), String> {
+        debug_assert!(list_epoch != 0);
+        // SAFETY: the caller's.
+        let handle = unsafe { get::<u64>(view + 0x20) };
+        // SAFETY: as above.
+        let shows = unsafe { read(handle, depth) }.ok_or("a target view of nothing")?;
+        let known = &mut self.known[usize::from(depth)];
+        match known.entry(handle) {
+            Entry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                if entry.list_epoch == list_epoch && entry.shows == shows {
+                    return Ok((None, &*entry));
+                }
+                let tex = textures.of(shows.object, &shows.shape).ok_or("a target without a texture")?;
+                if entry.shows != shows || entry.of != tex.id {
+                    let heap = if depth { &mut self.depth } else { &mut self.colour };
+                    *entry = Self::make_target(&self.device, heap, &tex, shows, depth, self.fast)?;
+                }
+                entry.list_epoch = list_epoch;
+                Ok((Some(tex), &*entry))
+            }
+            Entry::Vacant(entry) => {
+                let tex = textures.of(shows.object, &shows.shape).ok_or("a target without a texture")?;
+                let heap = if depth { &mut self.depth } else { &mut self.colour };
+                let mut target = Self::make_target(&self.device, heap, &tex, shows, depth, self.fast)?;
+                target.list_epoch = list_epoch;
+                Ok((Some(tex), &*entry.insert(target)))
+            }
+        }
     }
 
     /// The texture of the engine's target view object `view`, and our view of it.
@@ -444,5 +526,152 @@ mod tests {
         // SAFETY: `view_addr` holds a colour record, not depth.
         assert!(unsafe { on.get(&textures, view_addr, true) }.is_err());
         assert!(unsafe { off.get(&textures, view_addr, true) }.is_err());
+    }
+
+    #[test]
+    fn targets_list_cache_toggle_respects_fps_precedence() {
+        use larp_core::fps::{Tier, eval};
+        assert!(eval(None, None, None, Tier::Tier0, true));
+        assert!(eval(None, None, Some("1"), Tier::Tier0, true));
+        assert!(eval(None, None, Some("on"), Tier::Tier0, true));
+        assert!(!eval(None, None, Some("0"), Tier::Tier0, true));
+        assert!(!eval(None, None, Some("off"), Tier::Tier0, true));
+        assert!(!eval(None, None, Some("false"), Tier::Tier0, true));
+        assert!(!eval(Some("0"), None, Some("1"), Tier::Tier0, true));
+        assert!(!eval(Some("off"), None, None, Tier::Tier0, true));
+    }
+
+    #[test]
+    fn targets_get_key_hits_without_arc_clone_and_invalidates_on_epoch_and_shows() {
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let textures = Textures::new(&device).unwrap();
+        let shape = [3, 0, 0, 0, 32, 0, 32, 1 | 1 << 16, 28, 1, 0, 0, super::super::textures::TARGET, 0];
+        let obj_a = crate::render::resources::tests::plain(shape, 0);
+        let obj_b = crate::render::resources::tests::plain(shape, 0);
+        let mut record_buf = [0u64; 16];
+        let record_addr = record_buf.as_mut_ptr() as u64;
+        let mut view_buf = [0u64; 8];
+        view_buf[4] = record_addr; // offset +0x20
+        let view_addr = view_buf.as_mut_ptr() as usize;
+
+        let mut on = Targets::new(&device).unwrap();
+        let mut off = Targets::new(&device).unwrap();
+        let words = [28u32, 4, 0, 0, 0, 0];
+        // SAFETY: 128-byte record buffer and view buffer live for this test.
+        unsafe { write(record_addr, false, obj_a, Some(&words)) };
+
+        // First call in epoch 1 misses and returns `Some(tex)` matching stock `Targets::get`.
+        // SAFETY: `view_addr` holds `record_addr` at +0x20.
+        let (tex_first, t_on) = unsafe { on.get_key(&textures, view_addr, false, 1) }.unwrap();
+        let (tex_off, t_off) = unsafe { off.get(&textures, view_addr, false) }.unwrap();
+        let tex_first = tex_first.expect("first get_key must resolve Arc<Tex>");
+        assert!(Arc::ptr_eq(&tex_first, &tex_off));
+        assert_eq!(t_on.of, t_off.of);
+        assert_eq!(t_on.title, tex_off.title);
+        assert_eq!(t_on.format(), t_off.format());
+        assert_eq!(t_on.bound, t_off.bound);
+
+        let mut keys = Vec::new();
+        t_on.push_bound_keys(&mut keys);
+        let mut bounds = Vec::new();
+        t_off.push_bounds(Arc::clone(&tex_off), &mut bounds);
+        assert_eq!(keys, bounds.iter().map(BoundKey::of).collect::<Vec<_>>());
+
+        // Second call in epoch 1 is a lock-free cache hit: returns `None` and zero Arc clones.
+        let refs_before = Arc::strong_count(&tex_first);
+        // SAFETY: `view_addr` holds `record_addr` at +0x20.
+        let (tex_hit, t_hit) = unsafe { on.get_key(&textures, view_addr, false, 1) }.unwrap();
+        assert!(tex_hit.is_none());
+        assert_eq!(Arc::strong_count(&tex_first), refs_before);
+        assert_eq!(t_hit.of, t_off.of);
+        assert_eq!(t_hit.bound, t_off.bound);
+        assert_eq!(on.colour.next, 1);
+
+        // Advancing `list_epoch` (simulating list reset) forces re-resolution while reusing the RTV slot.
+        // SAFETY: `view_addr` holds `record_addr` at +0x20.
+        let (tex_reval, t_reval) = unsafe { on.get_key(&textures, view_addr, false, 2) }.unwrap();
+        assert!(Arc::ptr_eq(&tex_reval.expect("epoch bump must re-resolve"), &tex_first));
+        assert_eq!(t_reval.of, t_off.of);
+        assert_eq!(on.colour.next, 1);
+
+        // Overwriting the record at the same handle with a different object misses even within epoch 2.
+        // SAFETY: 128-byte record buffer lives for this test.
+        unsafe { write(record_addr, false, obj_b, Some(&words)) };
+        // SAFETY: `view_addr` holds `record_addr` at +0x20.
+        let (tex_b, t_b) = unsafe { on.get_key(&textures, view_addr, false, 2) }.unwrap();
+        let tex_b = tex_b.expect("shows change must miss cache");
+        assert_ne!(tex_b.id, tex_first.id);
+        assert_eq!(t_b.of, tex_b.id);
+        assert_eq!(on.colour.next, 2);
+
+        // `clear_list_epochs` resets validation cleanly.
+        on.clear_list_epochs();
+        // SAFETY: `view_addr` holds `record_addr` at +0x20.
+        let (tex_after_clear, _) = unsafe { on.get_key(&textures, view_addr, false, 2) }.unwrap();
+        assert!(tex_after_clear.is_some());
+    }
+
+    #[test]
+    fn targets_get_key_concurrent_released_gen_invalidation_barrier() {
+        use std::sync::Barrier;
+
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let textures = Arc::new(Textures::new(&device).unwrap());
+        let shape = [3, 0, 0, 0, 32, 0, 32, 1 | 1 << 16, 28, 1, 0, 0, super::super::textures::TARGET, 0];
+        let obj = crate::render::resources::tests::plain(shape, 0);
+        let mut record_buf = [0u64; 16];
+        let record_addr = record_buf.as_mut_ptr() as u64;
+        let mut view_buf = [0u64; 8];
+        view_buf[4] = record_addr; // offset +0x20
+        let view_addr = view_buf.as_mut_ptr() as usize;
+        let words = [28u32, 4, 0, 0, 0, 0];
+        // SAFETY: 128-byte record buffer lives for this test.
+        unsafe { write(record_addr, false, obj, Some(&words)) };
+
+        // Seed texture so initial gen is stable before the recorder thread starts.
+        let initial = textures.of(obj, &shape).unwrap();
+        let initial_id = initial.id;
+        drop(initial);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mutator_textures = Arc::clone(&textures);
+        let mutator_barrier = Arc::clone(&barrier);
+        let mutator = std::thread::spawn(move || {
+            // Wait until recorder has populated and hit its cache.
+            mutator_barrier.wait();
+            mutator_textures.let_go(obj, 0);
+            // Release recorder to observe `released_gen()` mismatch.
+            mutator_barrier.wait();
+        });
+
+        let mut targets = Targets::new(&device).unwrap();
+        let mut epoch = 1u64;
+        let cached_gen = textures.released_gen();
+
+        // Miss -> populate cache in epoch 1.
+        // SAFETY: `view_addr` holds `record_addr` at +0x20.
+        let (first, t1) = unsafe { targets.get_key(&textures, view_addr, false, epoch) }.unwrap();
+        assert_eq!(first.expect("miss").id, initial_id);
+        assert_eq!(t1.of, initial_id);
+        // Hit in same epoch while `released_gen` unchanged.
+        assert_eq!(textures.released_gen(), cached_gen);
+        // SAFETY: as above.
+        let (hit, t_hit) = unsafe { targets.get_key(&textures, view_addr, false, epoch) }.unwrap();
+        assert!(hit.is_none());
+        assert_eq!(t_hit.of, initial_id);
+
+        // Let mutator call `let_go(obj, 0)` (bumping `released_gen` with Release).
+        barrier.wait();
+        barrier.wait();
+
+        let new_gen = textures.released_gen();
+        assert!(new_gen > cached_gen, "expected released_gen bump ({new_gen} <= {cached_gen})");
+        epoch += 1;
+        // SAFETY: as above.
+        let (reborn, t2) = unsafe { targets.get_key(&textures, view_addr, false, epoch) }.unwrap();
+        let reborn = reborn.expect("invalidated cache must re-resolve");
+        assert_ne!(reborn.id, initial_id);
+        assert_eq!(t2.of, reborn.id);
+        mutator.join().unwrap();
     }
 }

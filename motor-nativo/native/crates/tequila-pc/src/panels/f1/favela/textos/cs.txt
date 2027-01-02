@@ -127,6 +127,7 @@ f9.shaders.left = zbývá {0}
 f9.shaders.ready = hotové
 f9.limit = Omezení
 f9.limit.cap = limit FPS
+f9.limit.idle = úspora v nečinnosti
 f9.limit.none = žádné
 f9.shared = sdílená
 f9.low_1 = 1% low

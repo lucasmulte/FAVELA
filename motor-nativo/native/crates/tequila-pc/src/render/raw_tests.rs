@@ -463,26 +463,29 @@ fn small_things_keep_the_engines_own() {
 fn a_layer_is_written_where_it_has_samples() {
     let Some(gpu) = Gpu::get() else { return };
     make_passes(&gpu.device).unwrap();
-    let size = [4, 1];
+    let size = [5, 1];
     let texel = |v: [u16; 3]| [v[0], v[1], v[2], 0].map(u16::to_le_bytes).concat();
-    // One, one that is nobody's, one that is no number, and one again.
-    let colours = [[0x3c00; 3], [0x3c00; 3], [0x7e00, 0x3c00, 0x3c00], [0x3c00; 3]].map(texel);
+    // One, one that is nobody's, one that is no number, one again, and one filled from history.
+    let colours = [[0x3c00; 3], [0x3c00; 3], [0x7e00, 0x3c00, 0x3c00], [0x3c00; 3], [0x3c00; 3]].map(texel);
     let samples = tex(&gpu, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &colours.each_ref().map(|c| &c[..]));
-    let owners = [RAY, NONE, RAY, 0].map(u32::to_le_bytes);
+    let owners = [RAY, NONE, RAY, 0, FILLED].map(u32::to_le_bytes);
     let owners = tex(&gpu, size, WORDS, &owners.each_ref().map(|c| &c[..]));
     let nothing = buffer(&gpu, &[0; 16]);
-    for (groups, writes) in [(None, true), (Some([1, 1, 1]), true), (Some([1, 0, 1]), false)] {
-        let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
-        let counted = groups.map(|g| counts(&gpu, g));
-        let [a, b] = [0, 1].map(|i: usize| (&outputs[i], WORDS));
-        let reads = [(&samples, DXGI_FORMAT_R16G16B16A16_FLOAT), (&owners, WORDS)];
-        gpu.run(|list| layer(&gpu.device, list, reads, [a, b], size, counted.as_ref().map(va), va(&nothing)).unwrap());
-        for t in &outputs {
-            let got = words(&gpu, t, size);
-            if writes {
-                assert_eq!((got[0], got[1], got[2] & 0x7ff_ffff, got[3]), (ONE, UNTOUCHED, 0, ONE));
-            } else {
-                assert_eq!(got, [UNTOUCHED; 4]);
+    for water in [false, true] {
+        for (groups, writes) in [(None, true), (Some([1, 1, 1]), true), (Some([1, 0, 1]), false)] {
+            let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
+            let counted = groups.map(|g| counts(&gpu, g));
+            let [a, b] = [0, 1].map(|i: usize| (&outputs[i], WORDS));
+            let reads = [(&samples, DXGI_FORMAT_R16G16B16A16_FLOAT), (&owners, WORDS)];
+            gpu.run(|list| layer(&gpu.device, list, reads, [a, b], size, counted.as_ref().map(va), va(&nothing), water).unwrap());
+            for t in &outputs {
+                let got = words(&gpu, t, size);
+                if writes {
+                    let filled = if water { UNTOUCHED } else { ONE };
+                    assert_eq!((got[0], got[1], got[2] & 0x7ff_ffff, got[3], got[4]), (ONE, UNTOUCHED, 0, ONE, filled), "water={water}");
+                } else {
+                    assert_eq!(got, [UNTOUCHED; 5]);
+                }
             }
         }
     }

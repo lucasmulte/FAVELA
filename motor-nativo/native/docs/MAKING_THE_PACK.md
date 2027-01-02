@@ -287,6 +287,6 @@ Not known without a run of the game: whether the picture is right, and what the 
 
 ## Fine hair experiment (form 85)
 
-In Launcher → Debug, set `LARP_PC_RENDER_HAIR=1` before preparing shaders and keep it set for play. Restart and let Native update the pack. Remove the line and restart to disable it. Ordinary packs and Classic are unchanged by default.
+On by default. Launcher → Upscaling → Finer hair, or `LARP_PC_RENDER_HAIR=0`, turns it off for preparation and play. A change makes these two programs anew at the next start, or drops them. Classic has none of it.
 
 Only the strand vertex program and the hair blur pixel program get additional forms. Native selects them for DLSS (including DLAA) once their pipelines are ready. The original programs stay available for other upscalers, quad masking, shader overrides, and packs missing either matching form. To compare, use the same camera and resolution, checking fine strands close up and shimmer in motion.

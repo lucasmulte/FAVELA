@@ -19,6 +19,7 @@ use std::sync::atomic::{
 };
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard, Weak};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -35,6 +36,7 @@ use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
 
+pub(super) mod bvh_mem_eh;
 mod numbers;
 mod stream;
 pub(super) use stream::PositionStream;
@@ -68,6 +70,67 @@ pub(super) fn cpu_opt() -> bool {
 pub(super) fn cpu_opt2() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_CPU_OPT2"))
+}
+
+/// `TEQUILA_RT_SHARED_SCRATCH=0` (or `TEQUILA_FPS_ALL=0`) falls back to stock per-recorder / pooled
+/// 32 MiB RT build scratch allocation instead of a single shared 64 MiB graphics-queue scratch buffer.
+/// Default ON (Tier 0). Adapted from Darner `4cc5eefa` + `ec2e9cd3` (GPL-3.0-or-later).
+pub(crate) fn rt_shared_scratch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::fps::enabled("TEQUILA_RT_SHARED_SCRATCH", larp_core::fps::Tier::Tier0, true))
+}
+
+/// Initial size of the shared graphics-queue RT build scratch buffer (Darner `ec2e9cd3`).
+pub(super) const SHARED_GRAPHICS_BENCH: u64 = 64 << 20;
+
+/// Target size for a shared graphics-queue RT build scratch buffer serving `bytes`.
+pub(super) fn shared_bench_size(bytes: u64) -> u64 {
+    bytes.max(1).next_power_of_two().max(SHARED_GRAPHICS_BENCH)
+}
+
+/// Shared graphics-queue RT build scratch buffer owned by [`Rays`].
+/// Never shared with async compute or deferred `Beside` build queues.
+pub(super) struct SharedBench {
+    pub(super) buffer: ID3D12Resource,
+    pub(super) va: u64,
+    pub(super) bytes: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; immutable metadata after creation.
+unsafe impl Send for SharedBench {}
+// SAFETY: as above.
+unsafe impl Sync for SharedBench {}
+
+struct RetiredSlot<T> {
+    item: Arc<T>,
+    cutoff: Option<Instant>,
+}
+
+/// Advances fence-tracked retirement for detached scratch buffers.
+/// A retired buffer receives a completion timestamp only after every active recorder lease has been
+/// dropped (`Arc::strong_count == 1`), and is released only once `through(cutoff)` proves every
+/// command list opened at or before `cutoff` has completed on the GPU.
+fn poll_retired_slots<T>(retired: &mut Vec<RetiredSlot<T>>, now: Instant, through: impl Fn(Instant) -> bool) -> Vec<Arc<T>> {
+    retired
+        .extract_if(.., |slot| {
+            if slot.cutoff.is_none() && Arc::strong_count(&slot.item) == 1 {
+                slot.cutoff = Some(now);
+            }
+            slot.cutoff.is_some_and(&through)
+        })
+        .map(|slot| slot.item)
+        .collect()
+}
+
+struct SharedScratch {
+    current: Option<Arc<SharedBench>>,
+    retired: Vec<RetiredSlot<SharedBench>>,
+}
+
+impl Default for SharedScratch {
+    fn default() -> Self {
+        Self { current: None, retired: Vec::new() }
+    }
 }
 
 // The engine asks for sizes on several threads. Each lends its own lists to the next call.
@@ -104,11 +167,11 @@ const UNKEPT: u32 = NOWHERE - 1;
 
 /// Kinds of structures, as the API numbers them: one of instances, one of geometry.
 pub(super) const TOP: u32 = 0;
-const BOTTOM: u32 = 1;
+pub(super) const BOTTOM: u32 = 1;
 pub(super) const ALLOW_UPDATE: u32 = 1;
 pub(super) const ALLOW_COMPACTION: u32 = 2;
-const FAST_TRACE: u32 = 4;
-const FAST_BUILD: u32 = 8;
+pub(super) const FAST_TRACE: u32 = 4;
+pub(super) const FAST_BUILD: u32 = 8;
 const PERFORM_UPDATE: u32 = 0x20;
 /// The flags a PC has. (The engine's others are the console's own.)
 const KNOWN: u32 = 0x3f;
@@ -117,7 +180,7 @@ const KNOWN: u32 = 0x3f;
 /// PC's two floats).
 const PACKED: u32 = 53;
 const SMALL: u32 = 16;
-const NUMBERS_16: u32 = 57;
+pub(super) const NUMBERS_16: u32 = 57;
 const NUMBERS_32: u32 = 42;
 pub(super) const FLOATS_3: u32 = 6;
 /// The bytes in front of positions in 8 bytes that say how to read them.
@@ -157,7 +220,6 @@ impl Inputs {
         Inputs { kind: BOTTOM, flags: FAST_TRACE, count: 0, layout: 0, at: 0 }
     }
 
-    #[cfg(test)]
     pub(super) fn new(kind: u32, flags: u32, count: u32, at: u64) -> Inputs {
         Inputs { kind, flags, count, layout: 0, at }
     }
@@ -392,6 +454,8 @@ struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
+    /// It lies among all others in place of a piece of the stretch that begins there ([`bvh_mem_eh`]), and goes with that at the latest.
+    instead: Option<u64>,
     built: Option<Built>,
     /// The lookup table publishes a geometry offset here (instances publish NOWHERE).
     geometry: bool,
@@ -459,6 +523,12 @@ pub(crate) struct Counts {
     pub(super) of_instances: AtomicU64,
     pub(super) instances: AtomicU64,
     pub(super) made_small: AtomicU64,
+    /// Those of them that were copied at their full size.
+    pub(super) kept_whole: AtomicU64,
+    /// Those that should have been, but the engine had too little room for them: made smaller all the same.
+    pub(super) no_room: AtomicU64,
+    /// Updates of a copy, at its full size or a smaller one.
+    pub(super) small_updated: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
     pub(super) position_runs: AtomicU64,
@@ -571,11 +641,16 @@ pub(crate) struct Rays {
     on: bool,
     /// Flags a structure is not brought up to date with, though it was built with them.
     not_again: u32,
+    /// Structures that take updates keep their full size: see [`Self::kept_whole`].
+    keep_whole: bool,
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
     frame: AtomicU64,
     /// Buffers given up, and in which frame: lists in flight may still use them.
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Single shared graphics-queue RT build scratch buffer and its fence-retired predecessors.
+    shared_bench: Mutex<SharedScratch>,
+    has_retired_shared_bench: AtomicBool,
     reaper: Option<Arc<Reaper>>,
     /// Keep the original four-batch worker for rollback and startup failure.
     drops: Option<Drops<ID3D12Resource>>,
@@ -593,6 +668,11 @@ unsafe impl Sync for Rays {}
 impl Drop for Rays {
     fn drop(&mut self) {
         // This runs before any field goes, the device among them: no buffer is left to the thread after it.
+        {
+            let shared = self.shared_bench.get_mut().unwrap_or_else(|e| e.into_inner());
+            shared.current = None;
+            shared.retired.clear();
+        }
         if let Some(reaper) = &self.reaper {
             reaper.flush();
         }
@@ -712,7 +792,7 @@ pub(super) fn inputs(kind: u32, flags: u32, count: u32, instances: u64, descript
 }
 
 /// How much a structure takes, a build's own notes, and an update's.
-fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
+pub(super) fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: a description that lives for the call, and our own answer.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
@@ -822,6 +902,8 @@ impl Rays {
                 tracing::warn!("PC renderer: RT stream unavailable, using direct dispatch: {e}");
             }).ok()
         } else { None };
+        let keep_whole = keeps_whole(of_nvidia(device), crate::panels::f1::base::rig::on_wine(), std::env::var("LARP_PC_RT_KEEP_WHOLE").ok().as_deref());
+        tracing::info!("PC renderer: ray structures that take updates {} (LARP_PC_RT_KEEP_WHOLE)", if keep_whole { "keep their full size" } else { "are made smaller when the engine asks" });
         Ok(Rays {
             position_stream,
             positions_f32,
@@ -834,6 +916,7 @@ impl Rays {
             on: super::light::rays() && tier >= D3D12_RAYTRACING_TIER_1_1.0,
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
+            keep_whole,
             radeon,
             structures,
             pool,
@@ -847,6 +930,8 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            shared_bench: Mutex::default(),
+            has_retired_shared_bench: AtomicBool::new(false),
             drops: if async_drop && reaper.is_none() { Drops::new() } else { None },
             reaper,
             past: Mutex::default(),
@@ -871,6 +956,14 @@ impl Rays {
     /// beside them either. (VODKA's, too.)
     pub(super) fn at_once(&self) -> Option<usize> {
         (self.radeon == Some(Radeon::Rdna2)).then_some(4)
+    }
+
+    /// Whether a structure built with `flags` keeps its full size where the engine wants it smaller. The engine shrinks what moves and then updates the
+    /// shrunken copy where it lies. On NVIDIA through vkd3d-proton such updates can end in reads from addresses nothing was ever bound to, and the card
+    /// is lost. The size the engine is told and the kind of copy have to agree. (After dekrom, larpcity/larp #4021, and lysergia25, #6204.)
+    pub(super) fn kept_whole(&self, flags: u32) -> bool {
+        const BOTH: u32 = ALLOW_COMPACTION | ALLOW_UPDATE;
+        self.keep_whole && flags & BOTH == BOTH
     }
 
     /// The flags a structure built with `flags` is brought up to date with.
@@ -1025,7 +1118,7 @@ impl Rays {
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+            let left: Vec<_> = self.taken().extract_if(|a, t| (at..at + bytes).contains(a) || t.instead == Some(at)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
             return true;
@@ -1312,6 +1405,85 @@ impl Rays {
         self.inspect(|taken| taken.get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place))
     }
 
+    /// Acquires the single shared graphics-queue RT build scratch buffer with capacity for at least
+    /// `bytes`, starting at 64 MiB (`SHARED_GRAPHICS_BENCH`) and growing on demand. Any replaced
+    /// smaller buffer is retired strictly after all active leases drop and GPU completion is verified
+    /// via [`Self::poll_retired_shared_bench`]. Returns `(bench, allocated_new)`.
+    pub(super) fn shared_bench(&self, bytes: u64) -> Result<(Arc<SharedBench>, bool), String> {
+        {
+            let state = self.shared_bench.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(current) = &state.current
+                && bytes <= current.bytes
+            {
+                return Ok((current.clone(), false));
+            }
+        }
+        let target = shared_bench_size(bytes);
+        let buffer = own_buffer(&self.device, target)?;
+        // SAFETY: plain GPU VA query on a freshly created default-heap buffer.
+        let va = unsafe { buffer.GetGPUVirtualAddress() };
+        let made = Arc::new(SharedBench { buffer, va, bytes: target });
+        let (chosen, allocated, unused) = {
+            let mut state = self.shared_bench.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(current) = &state.current
+                && bytes <= current.bytes
+            {
+                (current.clone(), false, Some(made))
+            } else {
+                if let Some(old) = state.current.replace(made.clone()) {
+                    state.retired.push(RetiredSlot { item: old, cutoff: None });
+                    self.has_retired_shared_bench.store(true, Release);
+                }
+                (made, true, None)
+            }
+        };
+        // Drop any redundant allocation off-lock.
+        drop(unused);
+        Ok((chosen, allocated))
+    }
+
+    /// Lock-free check for whether any grown shared graphics-queue bench is awaiting GPU completion.
+    #[inline]
+    pub(super) fn has_retired_shared_bench(&self) -> bool {
+        self.has_retired_shared_bench.load(Acquire)
+    }
+
+    /// Releases grown shared graphics-queue benches strictly after every active recorder lease is
+    /// dropped and `through(cutoff)` confirms all lists opened at or before `cutoff` completed on GPU.
+    pub(super) fn poll_retired_shared_bench(&self, through: impl Fn(Instant) -> bool) -> usize {
+        if !self.has_retired_shared_bench.load(Acquire) {
+            return 0;
+        }
+        let done = {
+            let mut state = self.shared_bench.lock().unwrap_or_else(|e| e.into_inner());
+            let done = poll_retired_slots(&mut state.retired, Instant::now(), through);
+            if state.retired.is_empty() {
+                self.has_retired_shared_bench.store(false, Release);
+            }
+            done
+        };
+        let count = done.len();
+        if count == 0 {
+            return 0;
+        }
+        let buffers: Vec<ID3D12Resource> = done.into_iter().filter_map(|b| Arc::try_unwrap(b).ok().map(|b| b.buffer)).collect();
+        if buffers.is_empty() {
+            return count;
+        }
+        if let Some(reaper) = &self.reaper
+            && !super::card::short()
+        {
+            let back = reaper.buffers(buffers);
+            drop(back);
+            return count;
+        }
+        match &self.drops {
+            Some(drops) => drops.release(buffers),
+            None => drop(buffers),
+        }
+        count
+    }
+
     /// A buffer the lists recorded so far still use.
     pub(super) fn no_longer(&self, buffer: ID3D12Resource) {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
@@ -1371,11 +1543,12 @@ impl Rays {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
+        let (mut alive, mut pieces, mut instead, mut built) = (0u64, 0u64, 0u64, 0u64);
         self.inspect(|taken| {
             for t in taken.values() {
                 alive += 1;
                 pieces += if t.dealt { t.len } else { 0 };
+                instead += if t.instead.is_some() { t.len } else { 0 };
                 built += u64::from(t.built.is_some());
             }
         });
@@ -1386,7 +1559,9 @@ impl Rays {
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
              build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}; \
-             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; float3 dispatches={} checked={} transforms_reused={} rt_enabled={} f32_enabled={} delta_enabled={} stream_enabled={} stream_batches={} stream_runs={} stream_full={}",
+             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; \
+             {} of those made smaller kept their full size, {} had no room for it; {} updates of such copies, full or smaller; {} MiB among all others in place of pieces; \
+             float3 dispatches={} checked={} transforms_reused={} rt_enabled={} f32_enabled={} delta_enabled={} stream_enabled={} stream_batches={} stream_runs={} stream_full={}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1419,6 +1594,10 @@ impl Rays {
             n(&c.repeated_files),
             n(&c.indices_reused[0]),
             n(&c.indices_reused[1]),
+            n(&c.kept_whole),
+            n(&c.no_room),
+            n(&c.small_updated),
+            instead >> 20,
             n(&c.f32_runs),
             n(&c.position_runs),
             n(&c.reused_transforms),
@@ -1481,6 +1660,17 @@ fn recording_workers_share_the_same_built_structure_and_compaction_room() {
 }
 
 /// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
+fn keeps_whole(nvidia: bool, wine: bool, setting: Option<&str>) -> bool {
+    nvidia && wine && setting.is_none_or(|s| s.trim() != "0")
+}
+
+#[test]
+fn updated_structures_stay_whole_on_nvidia_under_wine_alone() {
+    assert!(keeps_whole(true, true, None) && keeps_whole(true, true, Some("1")));
+    assert!(!keeps_whole(true, true, Some(" 0 ")));
+    assert!(!keeps_whole(true, false, Some("1")) && !keeps_whole(false, true, None));
+}
+
 fn of_nvidia(device: &ID3D12Device) -> bool {
     // SAFETY: plain queries.
     unsafe {
@@ -1802,4 +1992,87 @@ fn build_barriers_close_on_both_kinds_of_list() {
             assert!(closed.is_ok() && said.is_empty(), "{closed:?} {said:?}");
         }
     }
+}
+
+#[test]
+fn shared_graphics_scratch_sizing_starts_at_64mib_and_rounds_pow2() {
+    assert_eq!(SHARED_GRAPHICS_BENCH, 64 << 20);
+    assert_eq!(shared_bench_size(0), 64 << 20);
+    assert_eq!(shared_bench_size(1), 64 << 20);
+    assert_eq!(shared_bench_size(32 << 20), 64 << 20);
+    assert_eq!(shared_bench_size(64 << 20), 64 << 20);
+    assert_eq!(shared_bench_size((64 << 20) + 1), 128 << 20);
+    assert_eq!(shared_bench_size(96 << 20), 128 << 20);
+    assert_eq!(shared_bench_size(128 << 20), 128 << 20);
+    assert_eq!(shared_bench_size((128 << 20) + 1), 256 << 20);
+}
+
+#[test]
+fn retired_shared_bench_waits_for_leases_and_gpu_fence_before_drop() {
+    let t0 = Instant::now();
+    let t1 = t0 + std::time::Duration::from_millis(10);
+    let t2 = t1 + std::time::Duration::from_millis(10);
+    let old = Arc::new(64u64 << 20);
+    let recorder_lease = old.clone();
+    let mut retired = vec![RetiredSlot { item: old, cutoff: None }];
+
+    // Active recorder lease prevents stamping a GPU completion cutoff.
+    assert!(poll_retired_slots(&mut retired, t0, |_| panic!("must not check fence while leased")).is_empty());
+    assert_eq!(retired.len(), 1);
+    assert!(retired[0].cutoff.is_none());
+
+    // Dropping the lease stamps cutoff = t1, but an incomplete GPU fence must still keep the buffer alive.
+    drop(recorder_lease);
+    assert!(poll_retired_slots(&mut retired, t1, |when| {
+        assert_eq!(when, t1);
+        false
+    }).is_empty());
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].cutoff, Some(t1));
+
+    // Subsequent polls preserve cutoff = t1 (never reset forward) until GPU completes.
+    assert!(poll_retired_slots(&mut retired, t2, |when| when < t1).is_empty());
+    assert_eq!(retired[0].cutoff, Some(t1));
+
+    // Once GPU fence passes t1, the retired bench is extracted cleanly for off-lock release.
+    let done = poll_retired_slots(&mut retired, t2, |when| when <= t1);
+    assert!(retired.is_empty());
+    assert_eq!(done.len(), 1);
+    assert_eq!(*done[0], 64 << 20);
+}
+
+#[test]
+fn shared_graphics_bench_reuses_grows_and_fence_retires_on_gpu() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let mapper = Mapper::new(&gpu.device).unwrap();
+    let r = Rays::new(&gpu.device, &mapper).unwrap();
+
+    // First acquisition allocates 64 MiB; second graphics caller reuses the exact same VA.
+    let (a, alloc_a) = r.shared_bench(1).unwrap();
+    let (b, alloc_b) = r.shared_bench(SHARED_GRAPHICS_BENCH).unwrap();
+    assert!(alloc_a && !alloc_b);
+    assert_eq!((a.va, a.bytes, b.va, b.bytes), (b.va, SHARED_GRAPHICS_BENCH, a.va, SHARED_GRAPHICS_BENCH));
+    assert!(!r.has_retired_shared_bench());
+
+    // Growth above 64 MiB allocates 128 MiB and moves the 64 MiB bench to fence-tracked retirement.
+    let (grown, alloc_g) = r.shared_bench(SHARED_GRAPHICS_BENCH + 1).unwrap();
+    assert!(alloc_g);
+    assert_ne!(grown.va, a.va);
+    assert_eq!(grown.bytes, 2 * SHARED_GRAPHICS_BENCH);
+    assert!(r.has_retired_shared_bench());
+    assert_eq!(r.shared_bench(1).unwrap().0.va, grown.va);
+
+    // While leases `a` and `b` are still held, retirement cannot proceed.
+    assert_eq!(r.poll_retired_shared_bench(|_| true), 0);
+    assert!(r.has_retired_shared_bench());
+
+    // Dropping leases allows stamping the cutoff, but an uncompleted GPU fence still holds it.
+    drop((a, b));
+    assert_eq!(r.poll_retired_shared_bench(|_| false), 0);
+    assert!(r.has_retired_shared_bench());
+
+    // Once GPU completion is signaled, the 64 MiB predecessor retires cleanly.
+    assert_eq!(r.poll_retired_shared_bench(|_| true), 1);
+    assert!(!r.has_retired_shared_bench());
+    assert!(gpu.complaints().is_empty());
 }

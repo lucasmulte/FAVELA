@@ -2,12 +2,15 @@
 //! and mouse are ours, as with the other panels.
 //!
 //! "Cancel" is chosen when it opens, so that a second press of what opened it closes it again. Left and right choose, A or Enter takes the chosen
-//! one, B, Esc, Backspace or the right mouse button go back to the pause menu, and either button can be clicked.
+//! one, B, Esc, Backspace or the right mouse button go back to the pause menu, and either button can be clicked. When the game last saved by itself
+//! stands over them.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 
 use super::page::*;
@@ -21,7 +24,8 @@ const LATE: Duration = Duration::from_millis(200);
 const WIDE: f32 = 30.0;
 const MARGIN: f32 = 1.5;
 const BUTTON: [f32; 2] = [12.75, 2.6];
-const BUTTONS_AT: f32 = 6.2;
+const AUTOSAVE_AT: f32 = 5.8;
+const BUTTONS_AT: f32 = 7.8;
 /// Where "Cancel" and "Exit Game" begin, from the left.
 const LEFTS: [f32; 2] = [MARGIN, WIDE - MARGIN - BUTTON[0]];
 const HIGH: f32 = BUTTONS_AT + BUTTON[1] + 1.2;
@@ -48,11 +52,12 @@ enum Outcome {
 struct Question {
     on_exit: bool,
     opened: Instant,
+    autosave: Option<SystemTime>,
 }
 
 impl Question {
-    fn new(now: Instant) -> Self {
-        Self { on_exit: false, opened: now }
+    fn new(now: Instant, autosave: Option<SystemTime>) -> Self {
+        Self { on_exit: false, opened: now, autosave }
     }
 
     fn go(&mut self, what: Go, now: Instant) -> Outcome {
@@ -80,7 +85,8 @@ pub(crate) fn open() {
     if !super::there_are_any() {
         return tracing::warn!("exit game: the question cannot be shown");
     }
-    *lock(&QUESTION) = Some(Question::new(Instant::now()));
+    let autosave = crate::system::last_autosave();
+    *lock(&QUESTION) = Some(Question::new(Instant::now(), autosave));
     OPEN.store(true, Relaxed);
     tracing::info!("exit game: asking");
     super::page_changed();
@@ -142,11 +148,43 @@ fn middle(picture: [u32; 2], size: [u32; 2]) -> [u32; 2] {
     [0, 1].map(|i| picture[i].saturating_sub(size[i]) / 2)
 }
 
-fn page(on_exit: bool, [title, warning, cancel, exit]: [String; 4]) -> Page {
+fn local_clock(at: SystemTime) -> Option<String> {
+    const UNIX_START: u64 = 116_444_736_000_000_000;
+    let since = at.duration_since(UNIX_EPOCH).ok()?;
+    let ticks = UNIX_START.checked_add(u64::try_from(since.as_nanos() / 100).ok()?)?;
+    let file_time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: the inputs and outputs are local structures; null selects the system time zone.
+    unsafe {
+        if FileTimeToSystemTime(&file_time, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return None;
+        }
+    }
+    Some(format!("{:02}:{:02}", local.wHour, local.wMinute))
+}
+
+pub(crate) fn autosave_text(saved: Option<(SystemTime, u64)>) -> String {
+    use crate::achievements::text;
+    let Some((clock, minutes)) = saved.and_then(|(at, minutes)| Some((local_clock(at)?, minutes))) else {
+        return text("exit_game.autosave_unavailable");
+    };
+    let age = match minutes {
+        0 => text("exit_game.autosave_now"),
+        1..60 => text("exit_game.autosave_minutes").replace("{0}", &minutes.to_string()),
+        60..1440 => text("exit_game.autosave_hours").replace("{0}", &(minutes / 60).to_string()),
+        _ => text("exit_game.autosave_days").replace("{0}", &(minutes / 1440).to_string()),
+    };
+    text("exit_game.autosave").replace("{0}", &clock).replace("{1}", &age)
+}
+
+fn page(on_exit: bool, [title, warning, autosave, cancel, exit]: [String; 5]) -> Page {
     let mut p = Page::wide(WIDE);
     p.more(HIGH);
     p.words([MARGIN, 0.8], [WIDE - 2.0 * MARGIN, 2.0], title, How::of(TEXT).em(1.35).bold().at(Side::Middle));
     p.words([MARGIN, 3.1], [WIDE - 2.0 * MARGIN, 2.6], warning, How::of(QUIET).at(Side::Middle).wrap());
+    p.words([MARGIN, AUTOSAVE_AT], [WIDE - 2.0 * MARGIN, 1.5], autosave, How::of(TEXT).em(0.9).at(Side::Middle));
     for (i, text) in [cancel, exit].into_iter().enumerate() {
         let (ground, ink) = if (i == 1) == on_exit { (ACCENT, INK) } else { (HEAD, TEXT) };
         p.round([LEFTS[i], BUTTONS_AT], BUTTON, 0.6, ground);
@@ -158,11 +196,16 @@ fn page(on_exit: bool, [title, warning, cancel, exit]: [String; 4]) -> Page {
     p
 }
 
+fn words(autosave: Option<(SystemTime, u64)>) -> [String; 5] {
+    let text = crate::achievements::text;
+    [text("exit_game.question"), text("exit_game.warning"), autosave_text(autosave), text("exit_game.cancel"), text("exit_game.row")]
+}
+
 /// What the panels' thread has of it.
 #[derive(Default)]
 pub(super) struct Shown {
-    /// What was painted last: the chosen button and the picture.
-    painted: Option<(bool, [u32; 2])>,
+    /// What was painted last: the chosen button, the picture and the age of the last autosave.
+    painted: Option<(bool, [u32; 2], Option<(SystemTime, u64)>)>,
     pane: Option<Arc<Pane>>,
     /// What the pad held, while it is open.
     held: Option<u32>,
@@ -181,7 +224,10 @@ impl Shown {
         let before = self.held.replace(held).unwrap_or(held);
         let now = Instant::now();
         let end = crate::system::end;
-        if let Some(what) = key.and_then(of_key).or_else(|| of_pad(held & !before)) {
+        if let Some(what) = key.and_then(of_key).or_else(|| of_pad(held & !before))
+            // (Before the player can see it, it only closes.)
+            && (what == Go::Back || self.pane.is_some())
+        {
             answer(what, now, end);
         }
         self.clicked = click.or(self.clicked);
@@ -199,7 +245,10 @@ impl Shown {
 
     /// Paints it anew if it has changed, or takes it away. Whether it did either.
     pub(super) fn repaint(&mut self, picture: [u32; 2], another: bool) -> bool {
-        let now = lock(&QUESTION).map(|question| (question.on_exit, picture));
+        let now = lock(&QUESTION).map(|question| {
+            let autosave = question.autosave.map(|at| (at, at.elapsed().unwrap_or_default().as_secs() / 60));
+            (question.on_exit, picture, autosave)
+        });
         if !is_open() {
             (self.held, self.clicked) = (None, None);
         }
@@ -208,8 +257,8 @@ impl Shown {
         }
         self.painted = now;
         // (The game has ended or the player stays: either way it goes. Without a picture nobody would see it: it waits.)
-        self.pane = now.filter(|_| picture[0] != 0).and_then(|(on_exit, _)| {
-            let words = ["exit_game.question", "exit_game.warning", "exit_game.cancel", "exit_game.row"].map(|key| crate::achievements::text(key).to_string());
+        self.pane = now.filter(|_| picture[0] != 0).and_then(|(on_exit, _, autosave)| {
+            let words = words(autosave);
             match paint::paint(&page(on_exit, words), em(picture)) {
                 Ok((size, texels)) => Some(Arc::new(Pane { at: middle(picture, size), size, texels })),
                 Err(why) => {
@@ -235,7 +284,7 @@ mod tests {
 
     fn asked() -> Instant {
         let now = Instant::now();
-        *lock(&QUESTION) = Some(Question::new(now));
+        *lock(&QUESTION) = Some(Question::new(now, None));
         OPEN.store(true, Relaxed);
         now + LATE
     }
@@ -273,7 +322,7 @@ mod tests {
     #[test]
     fn the_press_that_opened_it_confirms_nothing() {
         let now = Instant::now();
-        let mut question = Question::new(now);
+        let mut question = Question::new(now, None);
         question.go(Go::Right, now);
         assert_eq!(question.go(Go::Confirm, now), Outcome::Stays);
         assert_eq!(question.go(Go::Confirm, now + LATE), Outcome::Ends);
@@ -303,7 +352,7 @@ mod tests {
 
     #[test]
     fn the_panel_says_what_it_is_given_and_marks_the_chosen_button() {
-        let words = || ["Exit the game?", "Unsaved progress will be lost.", "Cancel", "Exit Game"].map(String::from);
+        let words = || ["Exit the game?", "Unsaved progress will be lost.", "Last autosave: 02:32 (12 min ago)", "Cancel", "Exit Game"].map(String::from);
         let p = page(false, words());
         assert_eq!(p.text(), words());
         let lit = |p: &Page| p.marks.iter().find_map(|m| match *m {
@@ -314,12 +363,23 @@ mod tests {
     }
 
     #[test]
+    fn autosave_line_shows_local_time_and_elapsed_minutes() {
+        use crate::achievements::text;
+        let at = UNIX_EPOCH + Duration::from_secs(86_400 * 20_000 + 12 * 3600 + 32 * 60);
+        let clock = local_clock(at).expect("system local time");
+        let age = text("exit_game.autosave_minutes").replace("{0}", "12");
+        let line = autosave_text(Some((at, 12)));
+        assert!(age.contains("12") && line.contains(&clock) && line.contains(&age), "{line}");
+        assert_eq!(autosave_text(None), text("exit_game.autosave_unavailable"));
+    }
+
+    #[test]
     fn retrato_da_pergunta_de_sair() {
         use crate::panels::retratos::{TELAS, grava, nas_duas};
         nas_duas(|lingua| {
             for (on_exit, picture) in TELAS.into_iter().map(|p| (false, p)).chain([(true, TELAS[0])]) {
-                let words = ["exit_game.question", "exit_game.warning", "exit_game.cancel", "exit_game.row"].map(|key| crate::achievements::text(key).to_string());
-                let (size, texels) = paint::paint(&page(on_exit, words), em(picture)).unwrap();
+                let saved = UNIX_EPOCH + Duration::from_secs(86_400 * 20_000 + 12 * 3600 + 32 * 60);
+                let (size, texels) = paint::paint(&page(on_exit, words(Some((saved, 12)))), em(picture)).unwrap();
                 grava(&format!("sair-{}-{lingua}", if on_exit { "sair" } else { "ficar" }), picture, &[&Pane { at: middle(picture, size), size, texels }]);
             }
         });

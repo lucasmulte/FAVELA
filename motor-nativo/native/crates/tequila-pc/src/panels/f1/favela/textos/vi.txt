@@ -127,6 +127,7 @@ f9.shaders.left = còn {0}
 f9.shaders.ready = sẵn sàng
 f9.limit = Giới hạn
 f9.limit.cap = giới hạn FPS
+f9.limit.idle = tiết kiệm khi nghỉ
 f9.limit.none = không có
 f9.shared = dùng chung
 f9.low_1 = 1% low

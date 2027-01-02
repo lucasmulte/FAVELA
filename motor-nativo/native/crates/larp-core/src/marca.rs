@@ -7,10 +7,11 @@
 pub const MOTOR: &str = "Motor FAVELA";
 
 /// Os arquivos, a pasta e o comando que aqui têm outro nome de verdade.
-const ARQUIVOS: [(&str, &str); 5] = [
+const ARQUIVOS: [(&str, &str); 6] = [
     ("\\TEQUILA", "\\FAVELA"),
     ("\\Tequila", "\\FAVELA"),
     ("tequila-controls-export.ini", "favela-controls-export.ini"),
+    ("tequila-controls-export-*.ini", "favela-controls-export-*.ini"),
     ("tequila.exe", "favela-motor.exe"),
     ("`tequila get-", "`favela-motor get-"),
 ];
@@ -67,6 +68,7 @@ mod tests {
             ("Tequila-Ordner", "Motor FAVELA-Ordner"),
             ("TEQUILA_HOME, tequila.exe, `tequila get-fsr`", "TEQUILA_HOME, favela-motor.exe, `favela-motor get-fsr`"),
             ("PICTURES\\TEQUILA tequila-controls-export.ini", "PICTURES\\FAVELA favela-controls-export.ini"),
+            ("to tequila-controls-export-*.ini next to", "to favela-controls-export-*.ini next to"),
             ("图片\\TEQUILA", "图片\\FAVELA"),
             ("", ""),
         ] {

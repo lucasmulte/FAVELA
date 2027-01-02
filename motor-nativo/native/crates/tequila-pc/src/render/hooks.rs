@@ -36,9 +36,11 @@ use super::views::TITLE;
 use super::written;
 use crate::title::get;
 
+#[path = "lock_opt_eh.rs"]
+mod lock_opt_eh;
+
 pub(super) fn opt2() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_HOOKS_OPT2"))
+    super::ab::ab_on!("LARP_PC_HOOKS_OPT2")
 }
 
 // Assign a worker once. Collisions after wrap are safe, and reporting doesn't
@@ -116,7 +118,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) const PARTS: usize = 29;
+    pub(super) const PARTS: usize = 30;
 
     /// The parts for this frame. `begins`: the lines are due again; what is left of the last ones comes before them then.
     pub(super) fn parts(&self, begins: bool, spread: bool) -> impl Iterator<Item = usize> + use<> {
@@ -144,7 +146,7 @@ struct State {
     given_back: GivenBack,
     stock: Stock,
     turns: Turns,
-    contexts: RwLock<HashMap<usize, &'static Context>>,
+    contexts: Contexts,
     frame_end: FrameEnd,
     /// What the last turn of the frame heaps found that the engine had not said ([`Stock::unsaid`]).
     unsaid: Mutex<String>,
@@ -216,26 +218,21 @@ pub(super) fn draws(object: usize) -> bool {
     STATE.get().is_some_and(|s| s.r.draws(object))
 }
 
+type Contexts = RwLock<HashMap<usize, &'static Context>>;
+
+fn registered(contexts: &Contexts, ctx: usize) -> &'static Context {
+    let known = contexts.read().unwrap_or_else(|e| e.into_inner()).get(&ctx).copied();
+    known.unwrap_or_else(|| {
+        let mut all = contexts.write().unwrap_or_else(|e| e.into_inner());
+        all.entry(ctx).or_insert_with(|| {
+            Box::leak(Box::new(Context { ctx, inbox: Arc::default(), recorder: UnsafeCell::new(None), busy: Cell::new(false), object: Kept::default() }))
+        })
+    })
+}
+
 impl State {
     fn context(&self, ctx: usize) -> Option<&'static Context> {
-        thread_local!(static LAST: Cell<Option<&'static Context>> = const { Cell::new(None) });
-        if let Some(c) = LAST.get()
-            && c.ctx == ctx
-        {
-            return Some(c);
-        }
-        if ctx == 0 {
-            return None;
-        }
-        let known = self.contexts.read().unwrap_or_else(|e| e.into_inner()).get(&ctx).copied();
-        let c = known.unwrap_or_else(|| {
-            let mut all = self.contexts.write().unwrap_or_else(|e| e.into_inner());
-            all.entry(ctx).or_insert_with(|| {
-                Box::leak(Box::new(Context { ctx, inbox: Arc::default(), recorder: UnsafeCell::new(None), busy: Cell::new(false), object: Kept::default() }))
-            })
-        });
-        LAST.set(Some(c));
-        Some(c)
+        lock_opt_eh::context(&self.contexts, ctx)
     }
 
     fn panicked(&self, what: &str) {
@@ -387,8 +384,19 @@ extern "system" fn nothing() {}
 /// The barriers that wait go to the recorder, whatever it is doing.
 fn barriers(b: usize, back: usize) {
     // SAFETY: a call of the engine's with a block of a context this thread has.
-    if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
+    let groups = unsafe { get::<u32>(b + block::GROUP_COUNT) };
+    if groups == 0 {
         return;
+    }
+    if groups == 1 && lock_opt_eh::enabled() {
+        let mut batch = [Said::Everything; lock_opt_eh::INLINE];
+        // SAFETY: this thread owns the block and its single group until the flush returns.
+        if let Some(said) = unsafe { lock_opt_eh::take_group(b, &mut batch) } {
+            if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
+                c.inbox.put(said.iter().copied());
+            }
+            return;
+        }
     }
     if super::layouts::barriers_in_place() {
         thread_local! {
@@ -1121,6 +1129,7 @@ extern "system" fn frame_ends() -> u64 {
             super::pt::frame(&s.r);
         }
         super::frames::ends(s.r.counts.draws.load(Relaxed));
+        super::ab::frame();
         s.r.views.settle();
         // SAFETY: the engine's image, with its pool, and records it gave back.
         unsafe {
@@ -1204,6 +1213,7 @@ impl State {
             25 => clock::running().into_iter().for_each(|clock| ours(clock.line())),
             26 => self.say_unsaid(),
             27 => other(crate::engine::object_room::line()),
+            28 => other(crate::engine::job_room::line()),
             _ => {
                 let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
                 let panics = self.panics.load(Relaxed);
