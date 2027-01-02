@@ -106,7 +106,7 @@ fn call(hash: u64, args: &[u64]) -> Option<[u64; 4]> {
         // SET_CAM_ACTIVE, RENDER_SCRIPT_CAMS, DESTROY_CAM.
         0x9EC7_FF37_78D6_A435 | 0x1B6B_D1B0_CCD7_EE98 => return Some([0; 4]),
         0x2802_AEBA_B198_1F49 => {
-            camera::end();
+            camera::end(n);
             return Some([0; 4]);
         }
         PLAYER_PED_ID => (Native::PlayerPedId, 0, 2),

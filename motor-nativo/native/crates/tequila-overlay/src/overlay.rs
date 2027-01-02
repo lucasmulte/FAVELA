@@ -226,26 +226,24 @@ pub fn ask_panel_scale(percent: u32) {
     PANEL_PERCENT.store(percent.clamp(75, 200), Ordering::Relaxed);
 }
 
-/// Whether the player's row puts F9's panel at the right.
-static PANEL_RIGHT: AtomicBool = AtomicBool::new(false);
-
-/// F9's panel at the right side, or where it is by default.
-pub fn ask_panel_side(right: bool) {
-    PANEL_RIGHT.store(right, Ordering::Relaxed);
-}
-
-/// The corner F9's panels are in: at the right, and at the bottom.
-fn panel_corner() -> [bool; 2] {
-    let [right, bottom] = minibar::corner();
-    [right || PANEL_RIGHT.load(Ordering::Relaxed), bottom]
-}
-
 /// F9 background opacity in percent of the theme's glass (default 80%).
 static PANEL_OPACITY: AtomicU32 = AtomicU32::new(80);
 
 /// Set the F9 background opacity on its next drawing, within 20% to 100%.
 pub fn ask_panel_opacity(percent: u32) {
     PANEL_OPACITY.store(percent.clamp(20, 100), Ordering::Relaxed);
+}
+
+pub use minibar::corner_named;
+
+/// Move the F9 panels to a corner from the next picture on: 0 top left (the default), 1 top right, 2 bottom left, 3 bottom right.
+pub fn ask_panel_corner(corner: u32) {
+    minibar::ask_corner(corner);
+}
+
+/// Whether the F9 panels are at the right, and at the bottom.
+pub fn panel_corner() -> [bool; 2] {
+    minibar::corner()
 }
 
 /// Visual style / layout theme for the F10 in-game settings menu.
@@ -973,6 +971,9 @@ fn prepare_corner_tequila(snapshot: &tequila_perf::PerfSnapshot, output: CornerO
     }
     let theme = theme::glass_theme();
     let mut snapshot = snapshot.clone();
+    if crate::of(|now| now.anti_lag2) {
+        snapshot.reflex_label = Some("AL2".to_owned());
+    }
     if let Some(vram) = &mut snapshot.vram {
         pools(vram, theme.metric);
     }

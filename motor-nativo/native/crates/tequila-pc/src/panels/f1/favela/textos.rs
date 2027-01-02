@@ -158,11 +158,20 @@ pub(in crate::panels::f1) fn frase(texto: &str) -> String {
     if let Some(frase) = frases.get(texto) {
         return (*frase).to_owned();
     }
+    // What VIPT does now, and what it waits for.
+    for (ingles, nosso) in [("VIPT: ", "VIPT: "), ("Not yet: ", "Ainda n\u{e3}o: "), ("On: ", "Ligado: ")] {
+        if let Some(porque) = texto.strip_prefix(ingles) {
+            return format!("{nosso}{}", frases.get(porque).copied().unwrap_or(porque));
+        }
+    }
     // "Bound <row> -> <key> (saved to controls.ini)."
     if let Some((_, depois)) = texto.strip_prefix("Bound ").and_then(|t| t.split_once(" -> ")) {
         let tecla = depois.split(" (").next().unwrap_or(depois);
         let (_, tambem) = depois.split_once(" Also on: ").unwrap_or(("", ""));
         return if tambem.is_empty() { format!("Tecla trocada: {tecla}.") } else { format!("Tecla trocada: {tecla}. Ela também está em: {tambem}") };
+    }
+    if let Some(quais) = texto.strip_prefix("The previous run ended before it was proven. Restored: ") {
+        return format!("A \u{fa}ltima partida acabou antes de essa escolha mostrar que funciona. Voltou: {quais}");
     }
     if texto.starts_with("Cleared ") {
         return "Tecla apagada.".to_owned();

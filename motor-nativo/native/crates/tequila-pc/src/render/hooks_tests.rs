@@ -301,7 +301,8 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (TURNS_READ, TURNS_READ_CODE, false), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, vec![(rings::STAMPED, rings::ENTRY, true)]].concat();
     let all = [all, on256::places().into_iter().chain(asked::places()).map(|(place, was)| (place, was, false)).collect()].concat();
-    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MORE_TURNS]);
+    // (0x570_1E63: where the hair's buffer in pieces looks first; it finds other code there and changes nothing.)
+    let base = image(&all, &[0x570_1E63, 0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MORE_TURNS]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
     let lists = Arc::new(Submission::new(&d.gpu.device, d.gpu.queue.clone(), d.r.space.mapper().clone()).unwrap());
@@ -667,18 +668,21 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     type Registers = extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> usize;
     // SAFETY: a function of the image with these arguments.
     let register: Registers = unsafe { std::mem::transmute(base + OF_FILE) };
-    let entry = d.m.take(0x78);
+    let [entry, moved] = [0; 2].map(|_| d.m.take(0x78));
+    let other = d.m.take(0x40);
+    put(other + 0x28, Inputs::new(1, 0x14, 1, geometry as u64));
     let rays = &d.r.rays;
-    ENTRY.store(entry, Relaxed);
-    let registered = |flags: u32, record: usize| {
+    let register_at = |entry: usize, flags: u32, record: usize, destination: u64| {
+        ENTRY.store(entry, Relaxed);
         put(entry, flags);
         put(entry + 0x18, 0x1111u64);
-        put(entry + 0x20, 0x2222u64);
+        put(entry + 0x20, destination);
         put(entry + 0x28, record);
         assert_eq!(register(1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21), entry);
         // SAFETY: the test's entry.
         unsafe { get::<[u64; 2]>(entry + 0x18) }
     };
+    let registered = |flags, record| register_at(entry, flags, record, 0x2222);
     assert_eq!(registered(0, record), [0x1111, 0x2222], "one the engine builds itself");
     let [_, first] = registered(1 << 9, record);
     assert!(rays.at(first).is_some_and(|(len, _)| len == sizes[0]));
@@ -697,6 +701,19 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     assert_eq!(unsafe { (get::<u64>(gone + 0x10), get::<u64>(gone + 0x40)) }, (0, 0x3333));
     assert_eq!((rays.at(second), calls()[0].0), (None, GONE));
     assert!(rays.at(first).is_some());
+    // (After VODKA Continued 60cd241d, GPL-3.0-or-later.)
+    assert_eq!(register_at(moved, 1 << 9, record, first), [0x1111, first], "one that was moved over");
+    for (owner, old) in [(record, second), (record, first + 1), (other, first)] {
+        let [source, new] = register_at(moved, 1 << 9, owner, old);
+        assert_eq!(source, 0x1111);
+        assert_ne!(new, old, "given back, in the middle of one, and another's");
+        assert_eq!(rays.at(new), Some((sizes[0], None)));
+        put(gone + 0x10, new);
+        at_place!(GONE, fn(u32))(2);
+        assert_eq!((rays.at(new), calls()[0].0), (None, GONE));
+    }
+    assert_eq!(rays.counts.reassigned.load(Relaxed), 3);
+    assert!(rays.at(first).is_some());
     put(gone + 0x10, first);
     at_place!(GONE, fn(u32))(2);
     assert_eq!((rays.at(first), calls()[0].0), (None, GONE));
@@ -704,14 +721,22 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
 
     // Built where it was to be unpacked; then its bytes are "copied" to be brought up to date from then on.
     let [_, at] = registered(1 << 9, record);
-    let lists = [d.m.of(at), d.m.of(record), d.m.of(0u8), d.m.of(0x1111u64)];
+    // (A copy of the record is of the same packed bytes.)
+    let lists = [d.m.of(at), d.m.of(other), d.m.of(0u8), d.m.of(0x1111u64)];
     let rays = &d.r.rays;
     at_place!(UNPACK, fn(usize, usize, usize, usize, u32))(b, lists[3], lists[0], lists[1], 1);
     assert!(rays.at(at).is_some_and(|(_, built)| built.is_some()));
     let copies = at_place!(COPIES, fn(usize, usize, usize) -> usize);
     let own = take(sizes[0], 1);
+    copies(at as usize, at as usize, 1 << 20);
+    back(at);
+    assert!(rays.at(at).is_some(), "the file's own");
     assert_eq!(copies(own as usize, at as usize, 1 << 20), own as usize);
     assert!(rays.at(at).is_none());
+    copies(at as usize, own as usize, 1 << 20);
+    put(gone + 0x10, own);
+    at_place!(GONE, fn(u32))(2);
+    assert_eq!((rays.at(own), calls()[0].0), (Some((sizes[0], None)), GONE), "the engine's own");
     let (from, to) = (d.m.of(0x1234_5678u64), d.m.take(8));
     let rays = &d.r.rays;
     assert_eq!(copies(to, from, 8), to);
@@ -721,6 +746,7 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     // Built by its record; a structure of instances begins the other half of their records.
     let build = at_place!(BUILD, fn(usize, usize, usize, usize, u32, u64, u64, u8));
     put(record, sizes);
+    put(lists[1], record);
     put(lists[0], own);
     build(b, lists[1], lists[0], lists[2], 1, 0, 0, 1);
     assert!(rays.at(own).is_some_and(|(_, built)| built.is_some()));

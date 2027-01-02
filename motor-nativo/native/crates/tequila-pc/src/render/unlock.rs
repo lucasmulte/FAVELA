@@ -31,3 +31,21 @@ pub(super) fn at_work(_each: u32, _offered: u32) -> bool {
 pub(super) fn proxy() -> bool {
     false
 }
+
+/// The most pictures to a frame there may ever be of DLSS's. What the card makes is asked for elsewhere.
+pub(super) fn cap() -> u32 {
+    super::generate::MOST_BY_DLSS
+}
+
+/// Nobody puts another maker's pictures in the place of NVIDIA's here.
+pub(crate) fn optiscaler_xefg_active() -> bool {
+    false
+}
+
+pub(super) fn optiscaler_set_to() -> Option<u32> {
+    None
+}
+
+pub(super) fn optiscaler_makes_with() -> &'static str {
+    "OptiScaler"
+}

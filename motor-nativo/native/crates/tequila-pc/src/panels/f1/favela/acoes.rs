@@ -267,7 +267,7 @@ pub(super) fn tem_padrao(s: &State, item: Item) -> bool {
 
 /// The rows of settings that are always there, besides those of other parts.
 const NOSSOS: [Nosso; 6] =
-    [Nosso::Combinacao, Nosso::Tempo, Nosso::Ajuste("overlay_mode"), Nosso::Ajuste("panel_side"), Nosso::Ajuste("panel_scale"), Nosso::Ajuste("panel_opacity")];
+    [Nosso::Combinacao, Nosso::Tempo, Nosso::Ajuste("overlay_mode"), Nosso::Ajuste("panel_corner"), Nosso::Ajuste("panel_scale"), Nosso::Ajuste("panel_opacity")];
 
 /// Which of its values a row of this menu's own has by itself.
 fn padrao_de(nosso: Nosso) -> Option<usize> {
@@ -666,7 +666,11 @@ pub(in crate::panels::f1) fn age(s: &mut State, nosso: Nosso, act: u32) {
         Nosso::Busca => _ = abre_busca(s),
         Nosso::Padrao => s.menu.look.ask_reset = true,
         Nosso::Gravar => grava::comeca(s),
-        Nosso::Fora(n) => s.menu.note = fora::escolhe(n, None),
+        Nosso::Fora(n) => {
+            s.menu.note = fora::escolhe(n, None);
+            // (What was done may have changed options of the other rows.)
+            crate::panels::f1::renew(s);
+        }
         Nosso::Combinacao | Nosso::Tempo | Nosso::Ajuste(_) | Nosso::Grupo(_) | Nosso::Troca(_) => {}
     }
 }

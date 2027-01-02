@@ -313,6 +313,86 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
     Geometry([1 << 32, 0, both(formats), both(counts), numbers_at, corners_at, stride])
 }
 
+// The next four after VODKA Continued 60cd241d, 02f5dba5, 01ed6c77 (zx3467, Eduard Suroviy), 9014952c, 71f0785a, 37ebf2c1 (Alexey Ivanov); GPL-3.0-or-later.
+#[test]
+fn a_packed_place_tells_files_apart_whose_record_is_the_same() {
+    let live = Owner { record: 22, source: 200 };
+    assert!(!live.matches(Owner { record: 22, source: 100 }));
+    assert!(live.matches(Owner { record: 11, source: 200 }), "a copied record");
+    // An entry goes by its record alone. A place nobody knows never makes two the same.
+    let entry = Owner { record: 22, source: 0 };
+    assert!(entry.matches(live) && live.matches(entry));
+    assert!(!entry.matches(Owner { record: 11, source: 0 }));
+}
+
+#[test]
+fn pieces_lie_inside_a_stretch_and_never_in_each_other() {
+    let mut dealt = Dealt { stretches: vec![(1 << 20, 1 << 16)], ..Default::default() };
+    let from = 1 << 20;
+    assert!(dealt.fits(from, 1 << 16) && !dealt.fits(from, (1 << 16) + 1) && !dealt.fits(from + 1, 256) && !dealt.fits(from - 256, 512));
+    assert!(!dealt.fits(from, u64::MAX) && !dealt.fits(from + (1 << 16), 256));
+    dealt.live.insert(from + 4096, from + 8192);
+    assert!(dealt.fits(from, 4096) && dealt.fits(from + 8192, 256), "right before and right behind");
+    assert!(!dealt.fits(from, 4096 + 256) && !dealt.fits(from + 4096 + 256, 256) && !dealt.fits(from + 8192 - 256, 512));
+    assert!(dealt.fits(from + 4096, 256) && dealt.fits(from + 4096, 8192), "in its own place");
+    dealt.live.insert(from + 8192, from + 8448);
+    assert!(!dealt.fits(from + 4096, 8192), "not across its neighbour");
+}
+
+#[test]
+fn only_its_file_gives_a_files_structure_back() {
+    let Some((_gpu, r)) = rays() else { return };
+    let file = Owner { record: 123, source: 456 };
+    let a = r.take_for(1000, Some(file)).unwrap();
+    assert!(r.known(a, file) && !r.known(a, Owner { record: 9, source: 0 }));
+    assert!(!r.piece(a, 256), "the engine cannot deal it out");
+    assert!(r.given_back(a, "") && r.at(a).is_some());
+    let late = r.target(a, Some(file)).unwrap();
+    assert!(r.file_back(a, "") && r.file_back(a, "") && r.at(a).is_none());
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    // The same address, the engine's own now.
+    assert_eq!(r.take(1000).unwrap(), a);
+    assert!(r.file_back(a, "") && r.at(a).is_some() && r.target(a, Some(file)).is_none() && !r.known(a, file));
+    let is = Built { flags: 0, sum: 1, small: false };
+    assert_eq!((r.built_in(a, &late, is, 64, false), r.updated_in(a, &late, is, 64, false)), (None, None), "a build that comes too late");
+    assert_eq!(r.at(a), Some((1000, None)));
+    assert!(r.given_back(a, "") && r.at(a).is_none());
+
+    let stretch = r.take_stretch(1 << 20).unwrap();
+    assert!(r.file_back(stretch, ""), "a file cannot give the stretch back");
+    assert!(r.piece(stretch, 2048) && r.piece(stretch + 2048, 256) && !r.piece(stretch + 1024, 256) && !r.piece(stretch, 2304));
+    assert!(r.file_back(stretch, "") && r.at(stretch).is_some());
+    assert!(!r.given_back(stretch, ""), "its first piece");
+    assert!(r.piece(stretch + 1024, 256), "there is room again");
+    assert!(r.given_back(stretch, ""), "all of it");
+    assert!(r.at(stretch + 1024).is_none() && !r.piece(stretch, 256));
+}
+
+#[test]
+fn nothing_is_made_smaller_when_either_end_has_changed() {
+    let Some((_gpu, r)) = rays() else { return };
+    let from = r.take_stretch(8192).unwrap();
+    let to = from + 4096;
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    for replaced in [from, to] {
+        for at in [from, to] {
+            assert!(r.piece(at, 4096));
+            assert_ne!(r.built(at, is, 256, false), NOWHERE);
+        }
+        let (source, target) = r.ends(from, to).unwrap();
+        assert!(r.piece(replaced, 4096));
+        r.built(replaced, is, 512, false);
+        let before = [from, to].map(|at| r.beside(at));
+        assert!(!r.made_small_in(from, &source, to, &target, || panic!("a copy of what is gone")));
+        assert_eq!([from, to].map(|at| r.beside(at)), before);
+        assert_eq!(r.at(to), Some((4096, Some(is))));
+    }
+    let (source, target) = r.ends(from, from).unwrap();
+    assert!(!r.made_small_in(from, &source, from, &target, || panic!("onto itself")));
+    r.made_small(from, to);
+    assert_eq!(r.at(to), Some((4096, Some(Built { small: true, ..is }))));
+}
+
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };

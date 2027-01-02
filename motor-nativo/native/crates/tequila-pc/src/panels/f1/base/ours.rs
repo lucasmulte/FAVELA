@@ -13,11 +13,15 @@ fn name(row: &str) -> &str {
 
 /// Whether some row of the menu's start options is this setting.
 pub(crate) fn has_row(setting: &str) -> bool {
-    // (The first row of the card for DLSS 5 is the one, and the panel's corner has the side in it. How DLSS's pictures are made is the row `fg_backend`.)
-    matches!(setting, "neural_rendering" | "panel_side" | "frame_generation_backend") || NAMES.iter().any(|(_, name)| *name == setting) || super::super::extra::STARTS.iter().any(|o| o.key == setting)
+    // (The first row of the card for DLSS 5 is the one. How DLSS's pictures are made is the row `fg_backend`.)
+    matches!(setting, "neural_rendering" | "frame_generation_backend") || NAMES.iter().any(|(_, name)| *name == setting) || super::super::extra::STARTS.iter().any(|o| o.key == setting)
 }
 
 fn shown(row: &str) -> Option<Shown> {
+    // (The menu's file has that of its own panels, and they go by the setting while it has none.)
+    if row == "panel_corner" {
+        return None;
+    }
     let name = name(row);
     settings::shown().into_iter().find(|o| o.def.key == name)
 }

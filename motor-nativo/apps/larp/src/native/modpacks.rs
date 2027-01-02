@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use larp_modman::compat::Profile;
 use larp_pack::{Card, Made};
-use std::{fs, path::Path};
+use std::{fs, path::Path, path::PathBuf};
 
 fn serialize(mut parts: Vec<(u64, Made)>) -> Result<Vec<u8>> {
     parts.sort_by_key(|(key, m)| (*key, m.stage as u8));
@@ -107,6 +107,15 @@ fn compile(p: &Profile, folder: &Path, card: Card, recipe: &str) -> Result<Strin
     Ok(key)
 }
 
+/// Why Native would leave the profile out, judged by the files on disk. Native checks the loaded modules again, so a
+/// requirement is looked for wherever it may load from, and a conflict only in the mods folders, which it always loads.
+fn blocked(p: &Profile, mods: &[PathBuf], hosts: &[PathBuf]) -> Option<String> {
+    let has = |dirs: &[PathBuf], name: &str| dirs.iter().any(|dir| dir.join(name).is_file());
+    p.blocked(|name| {
+        has(mods, name) || (!p.conflicts.iter().any(|c| c == name) && has(hosts, name))
+    })
+}
+
 pub(super) fn prepare(root: &Path, folder: &Path, kind: &str) -> String {
     let mods = root.join("mods");
     if larp_modman::env_off()
@@ -120,7 +129,7 @@ pub(super) fn prepare(root: &Path, folder: &Path, kind: &str) -> String {
     // (FAVELA: the launcher names the folder of this session's mods. Of two profiles with one name the first counts, as with the mods themselves.)
     let named = std::env::var_os("LARP_MODS_DIR").filter(|d| !d.is_empty()).map(|d| folder.join(d));
     let (mut profiles, mut issues) = (Vec::<Profile>::new(), Vec::new());
-    for dir in named.into_iter().chain([mods]) {
+    for dir in named.into_iter().chain([mods.clone()]) {
         let (more, wrong) = larp_modman::compat::profiles(&dir);
         profiles.extend(more.into_iter().filter(|p| !profiles.iter().any(|have| have.id == p.id)).collect::<Vec<_>>());
         issues.extend(wrong);
@@ -132,12 +141,54 @@ pub(super) fn prepare(root: &Path, folder: &Path, kind: &str) -> String {
         return String::new();
     };
     let recipe = fs::read_to_string(folder.join("render.pack.from")).unwrap_or_default();
+    let mut loaded = vec![mods, folder.join("mods")];
+    loaded.extend(
+        std::env::var_os("LARP_MODS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|s| folder.join(s)),
+    );
+    let hosts = [
+        root.to_owned(),
+        folder.to_owned(),
+        root.join("plugins"),
+        folder.join("plugins"),
+    ];
     let mut result = Vec::new();
     for p in profiles.iter().filter(|p| !p.sources.is_empty()) {
+        if let Some(why) = blocked(p, &loaded, &hosts) {
+            println!("native         Mod overlay {} skipped: {why}", p.id);
+            continue;
+        }
         match compile(p, folder, card, &recipe) {
             Ok(key) => result.push(format!("{}={key}", p.id)),
             Err(e) => println!("native         Mod conversion failed for {}: {e:#}", p.id),
         }
     }
     result.join(";")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_and_conflicting_modules_block_an_overlay() {
+        let root = std::env::temp_dir().join(format!("tq-modpacks-{}", std::process::id()));
+        let (mods, host) = (root.join("mods"), root.join("plugins"));
+        fs::create_dir_all(&mods).unwrap();
+        fs::create_dir_all(&host).unwrap();
+        let p = Profile {
+            requires: vec!["need.asi".into()],
+            conflicts: vec!["old.asi".into()],
+            ..Profile::default()
+        };
+        let check = || blocked(&p, std::slice::from_ref(&mods), std::slice::from_ref(&host));
+        assert_eq!(check().as_deref(), Some("needs need.asi"));
+        fs::write(host.join("need.asi"), b"").unwrap();
+        fs::write(host.join("old.asi"), b"").unwrap();
+        assert_eq!(check(), None);
+        fs::write(mods.join("old.asi"), b"").unwrap();
+        assert_eq!(check().as_deref(), Some("conflict with old.asi"));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

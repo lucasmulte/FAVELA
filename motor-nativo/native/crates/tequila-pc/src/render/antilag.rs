@@ -466,6 +466,14 @@ fn counted(status: i32) {
     }
 }
 
+/// In front of [`super::reflex`]'s look at who has the tick: the driver's interface is looked for here, so that Reflex is off
+/// from the first tick on where this runs.
+pub(super) fn gets_ready() {
+    if runs() {
+        let _ = sdk(true);
+    }
+}
+
 /// The title's update thread is about to run a game tick, which reads the
 /// input: the SDK's `Update`, with its delay.
 pub(super) fn before_input() {
@@ -515,6 +523,16 @@ pub(crate) fn frame_type(interpolated: bool) {
     if let Some(sdk) = enabled() {
         counted(sdk.set_frame_gen_frame_type(interpolated));
     }
+}
+
+/// What the player asks for. (`None` would be: there is no switch for it here. There always is.)
+pub(super) fn requested() -> Option<bool> {
+    Some(WANTED.load(Relaxed))
+}
+
+/// The driver has it on now.
+pub(super) fn active() -> bool {
+    enabled().is_some()
 }
 
 /// The log's line of what was counted since the last, while it is on.

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::generate::{Generator, MOST};
+use super::generate::{Generator, MOST_BY_DLSS as MOST};
 use measure::Dynamic;
 
 mod measure;

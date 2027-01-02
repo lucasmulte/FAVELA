@@ -211,7 +211,7 @@ fn is_off(value: Option<&str>) -> bool {
 }
 
 /// (Wine calls itself an older Windows.)
-fn on_wine() -> bool {
+pub(super) fn on_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     // SAFETY: plain lookups in ntdll, always loaded.
     unsafe {
@@ -384,6 +384,26 @@ fn turn_rebar_on(vendor: u32) -> String {
     )
 }
 
+/// The largest window on a card's memory that a card with more than this was found to have (64 GB of 72, issue 391). Windows and NVIDIA's driver
+/// then refuse, as when there is none.
+const LARGEST_WINDOW: u64 = 64 << 30;
+
+/// Whether the card has more memory than such a window can show, and nothing says that Resizable BAR is off: the BIOS cannot help then.
+fn larger_than_window(vendor: u32, vram: u64, why: &Refusal) -> bool {
+    vendor == NVIDIA && vram > LARGEST_WINDOW && matches!(why, Refusal::Status(_))
+}
+
+/// What such a card is told: it goes behind the card's name.
+fn window_too_small(vram: u64) -> String {
+    format!(
+        "has {} GiB of memory, and cards with more than {} GiB may show the processor only a part of it even with Resizable BAR on. Windows and the \
+         driver then refuse what the game needs. If NVIDIA Control Panel, Help, System Information says \"Resizable BAR: Yes\", no BIOS \
+         setting changes this.",
+        vram >> 30,
+        LARGEST_WINDOW >> 30
+    )
+}
+
 /// What a card without such memory is told. `refused`: an older Windows was asked for it, and its Developer Mode is off.
 fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Refusal) -> String {
     let mut text = String::new();
@@ -522,21 +542,25 @@ fn probe(windows: WindowsUpload, vendor: u32, asked: bool, query: impl FnOnce() 
 /// Why a card has no such memory, and whether that is for want of Resizable BAR.
 struct NoUpload {
     rebar: bool,
+    /// The card may have more memory than its window shows ([`larger_than_window`]).
+    larger: bool,
     why: String,
 }
 
-fn upload(device: &ID3D12Device, vendor: u32, asked: bool) -> Result<Upload, NoUpload> {
+fn upload(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: bool) -> Result<Upload, NoUpload> {
+    let vendor = desc.VendorId;
     let windows = windows_upload(device);
     match probe(windows, vendor, asked, || seen(device)) {
         Ok(method) => Ok(method),
         Err(why) => {
             let rebar = without_rebar(windows_build(), windows, &why);
+            let larger = larger_than_window(vendor, desc.DedicatedVideoMemory as u64, &why);
             let why = diagnostic(windows_build(), REFUSED.load(Relaxed), windows, why);
             if shared() {
                 tracing::warn!("PC renderer: {why} Drawing out of shared system memory, which is very slow (LARP_PC_RENDER_SHARED=1)");
                 Ok(Upload::Shared)
             } else {
-                Err(NoUpload { rebar, why })
+                Err(NoUpload { rebar, larger, why })
             }
         }
     }
@@ -551,12 +575,13 @@ pub(crate) fn check(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: boo
     if expected != actual {
         return Err(format!("Direct3D opened LUID {actual:016x} instead of the selected LUID {expected:016x}"));
     }
-    let upload = upload(device, desc.VendorId, asked);
+    let upload = upload(device, desc, asked);
     let can = Can::of(device, upload.is_ok());
     let lacks = can.lacks();
     if !lacks.is_empty() {
         return Err(match upload {
             // (The rest is for a report of a fault.)
+            Err(no) if no.rebar && no.larger && lacks.len() == 1 => format!("{} [{}]", window_too_small(desc.DedicatedVideoMemory as u64), no.why),
             Err(no) if no.rebar && lacks.len() == 1 => format!("{} [{}]", turn_rebar_on(desc.VendorId), no.why),
             Err(no) => format!("lacks {}. {}", lacks.join(", "), no.why),
             Ok(_) => format!("lacks {}", lacks.join(", ")),
@@ -578,11 +603,12 @@ pub(crate) enum InPlace {
 /// FAVELA: what [`check`] refused a card for, by the names the launcher has words for.
 #[allow(dead_code)]
 pub(crate) fn wants(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: bool) -> (Vec<&'static str>, InPlace) {
-    let upload = upload(device, desc.VendorId, asked);
+    let upload = upload(device, desc, asked);
     let can = Can::of(device, upload.is_ok());
     let why = match &upload {
         Ok(_) => InPlace::Has,
-        Err(no) if no.rebar => InPlace::NoRebar,
+        // (A card with more memory than its window shows is not sent to the BIOS: [`larger_than_window`].)
+        Err(no) if no.rebar && !no.larger => InPlace::NoRebar,
         Err(_) if windows_build().is_some_and(|build| build < ITSELF) => InPlace::OldWindows,
         Err(_) => InPlace::Driver,
     };
@@ -825,7 +851,7 @@ pub(crate) mod tests {
         let of = |build, windows, why| diagnostic(build, false, windows, why);
         let why = of(Some(19045), WindowsUpload::Missing, Refusal::Status(-104));
         assert!(why.contains("Windows build 19045 is below build 26080"));
-        assert!(why.contains("NVAPI_NOT_SUPPORTED (-104)") && !why.contains("Classic"));
+        assert!(why.contains("NVAPI_NOT_SUPPORTED (-104)") && !why.contains("Classic") && !why.contains("legacy"));
         assert!(!why.contains("Resizable BAR") && !why.contains("Developer Mode"));
         let mode = diagnostic(Some(19045), true, WindowsUpload::Missing, Refusal::Status(-104));
         assert!(mode.contains("Windows build 19045") && mode.contains("Developer Mode") && mode.contains("Resizable BAR"));
@@ -860,10 +886,25 @@ pub(crate) mod tests {
         let text = turn_rebar_on(NVIDIA);
         assert!(["BIOS", "Above 4G Decoding", "Resizable BAR: Yes", "RTX 20"].iter().all(|part| text.contains(part)));
         // (FAVELA: não há outra versão para oferecer daqui.)
-        assert!([NVIDIA, 0x1002, 0x8086].iter().all(|&vendor| !turn_rebar_on(vendor).contains("Classic") && !turn_rebar_on(vendor).contains("Native")));
+        assert!([NVIDIA, 0x1002, 0x8086].iter().all(|&vendor| ["Classic", "Native", "legacy"].iter().all(|word| !turn_rebar_on(vendor).contains(word))));
         // One line: the launcher takes the reason from a line of the log.
         assert!([NVIDIA, 0x1002, 0x8086].iter().all(|&vendor| !turn_rebar_on(vendor).contains(['\n', '\r'])));
         assert!(!turn_rebar_on(0x1002).contains("NVIDIA"));
+    }
+
+    #[test]
+    fn a_card_larger_than_its_window_is_not_sent_to_the_bios() {
+        let no = Refusal::Status(-104);
+        // (An RTX PRO 5000 says 72412 MiB.)
+        let large = 72412 << 20;
+        assert!(larger_than_window(NVIDIA, large, &no) && larger_than_window(NVIDIA, 96 << 30, &no));
+        assert!(!larger_than_window(NVIDIA, 64 << 30, &no) && !larger_than_window(NVIDIA, 8 << 30, &no) && !larger_than_window(NVIDIA, 0, &no));
+        // The driver shows the usual 256 MiB: Resizable BAR is off on a large card too.
+        assert!(!larger_than_window(NVIDIA, large, &Refusal::Small(LITTLE)) && !larger_than_window(NVIDIA, large, &Refusal::NotRequested));
+        assert!(!larger_than_window(0x1002, large, &no));
+        let text = window_too_small(large);
+        assert!(text.contains("70 GiB") && text.contains("64 GiB") && text.contains("Resizable BAR: Yes") && !text.contains("legacy"), "{text}");
+        assert!(!text.contains("Turn it on") && !text.contains(['\n', '\r']), "{text}");
     }
 
     #[test]

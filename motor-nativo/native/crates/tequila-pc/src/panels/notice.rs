@@ -36,12 +36,21 @@ impl Notice {
 
 static WAITING: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
 static AT_ONCE: Mutex<Option<Notice>> = Mutex::new(None);
+/// A line that stays while nothing else is said, until it is taken away: the free camera's keys. (A picture taken there has no panel of ours on
+/// it. From Xiaohu 4.3.0, GPL-3.0-or-later.)
+static STRIP: Mutex<Option<String>> = Mutex::new(None);
+
+/// Shows `line` wherever no other words are seen, from now until `None` takes it away. From any thread.
+pub(crate) fn strip(line: Option<String>) {
+    *lock(&STRIP) = line;
+    tell(Event::Changed);
+}
 
 /// What is drawn on the badge of what the program says under this heading (as it has it, in English).
 fn badge_of(head: &str, text: &str) -> Badge {
     match head {
         "Screenshot" | "Photo" | "Photo saved" => if text.starts_with("not ") { Badge::Warning } else { Badge::Camera },
-        "Memory" | "Graphics driver" | "Path Tracing" | "Path Tracing is not running" | "settings.ini was not read" => Badge::Warning,
+        "Memory" | "Graphics memory" | "Graphics driver" | "Path Tracing" | "Path Tracing is not running" | "settings.ini was not read" => Badge::Warning,
         _ if head.ends_with(" is off now") => Badge::Warning,
         _ => Badge::Info,
     }
@@ -71,7 +80,7 @@ fn waits(head: String, text: String, badge: Badge) {
 }
 
 /// What only notices say (the rest is with the menu's sentences), in Portuguese: how it begins and ends, `{}` being what stands between, which stays as it is.
-const PORTUGUESE: [(&str, &str); 8] = [
+const PORTUGUESE: [(&str, &str); 12] = [
     ("not taken: {}", "n\u{e3}o foi tirada: {}"),
     ("not saved: {}", "n\u{e3}o foi guardada: {}"),
     ("Benchmark", "Teste de desempenho"),
@@ -79,13 +88,20 @@ const PORTUGUESE: [(&str, &str); 8] = [
     ("Nothing in it counts until the next start. The log says why.", "Nada do settings.ini vale at\u{e9} a pr\u{f3}xima abertura. O registro diz por qu\u{ea}."),
     ("{} is off now", "{}: desligado"),
     ("The last run ended because of it. F10 has the switch.", "O jogo fechou por causa disso da \u{fa}ltima vez. Para ligar de novo, use o F10."),
+    ("Previous {} setting reverted", "Ajuste desfeito: {}"),
+    ("The previous run ended before it was proven. Restored: {}.", "A \u{fa}ltima partida fechou antes de mostrar imagem com ele. Voltou para: {}."),
+    ("Graphics memory", "Mem\u{f3}ria da placa"),
+    (
+        "Windows moved the game's memory off the graphics card. Restart the game: it then works around this.",
+        "O Windows tirou a mem\u{f3}ria do jogo da placa de v\u{ed}deo. Feche e abra o jogo: ele passa a contornar isso.",
+    ),
     ("It runs at {}: XMP or EXPO is off in the BIOS.", "Ela est\u{e1} a {}: o XMP ou EXPO est\u{e1} desligado na BIOS."),
 ];
 
 fn in_portuguese(text: &str) -> Option<String> {
     PORTUGUESE.iter().find_map(|(english, own)| match english.split_once("{}") {
         None => (text == *english).then(|| (*own).to_owned()),
-        Some((begins, ends)) => text.strip_prefix(begins)?.strip_suffix(ends).map(|what| own.replace("{}", &what.replace(" and is made for ", " e foi feita para "))),
+        Some((begins, ends)) => text.strip_prefix(begins)?.strip_suffix(ends).map(|what| own.replace("{}", &what.replace(" and is made for ", " e foi feita para ").replace("frame generation", "gera\u{e7}\u{e3}o de quadros").replace("upscaler", "amplia\u{e7}\u{e3}o"))),
     })
 }
 
@@ -136,6 +152,8 @@ impl Seen {
 #[derive(Default)]
 pub(super) struct Notices {
     now: Option<Seen>,
+    /// The line that stays, as it was looked at last.
+    strip: Option<String>,
     /// It as it was laid over the picture last: how, where, and for which painted one.
     laid: Option<(Pose, [u32; 2], Arc<Pane>, Option<Arc<Pane>>)>,
 }
@@ -151,13 +169,15 @@ impl Notices {
 
     /// Goes on to the next one when it is time. Whether another is seen now, or none any more.
     pub(super) fn turn(&mut self, now: Instant) -> bool {
+        let strip = lock(&STRIP).clone();
+        let another_strip = std::mem::replace(&mut self.strip, strip) != self.strip;
         let at_once = lock(&AT_ONCE).take();
         let mut waiting = lock(&WAITING);
         if let Some(brief) = at_once {
             self.interrupt(brief, &mut waiting, now);
             return true;
         }
-        self.turn_with(&mut waiting, now)
+        self.turn_with(&mut waiting, now) || another_strip
     }
 
     fn interrupt(&mut self, brief: Notice, waiting: &mut VecDeque<Notice>, now: Instant) {
@@ -190,11 +210,12 @@ impl Notices {
 
     /// It as it lies over the picture now, beside `others`.
     pub(super) fn lay(&mut self, painted: Option<&Arc<Pane>>, others: &[Arc<Pane>], picture: [u32; 2], now: Instant) -> Option<Arc<Pane>> {
-        let (Some(seen), Some(card)) = (&self.now, painted) else {
+        let Some(card) = painted else {
             self.laid = None;
             return None;
         };
-        let pose = seen.pose(now);
+        // (The line that stays is just there.)
+        let pose = self.now.as_ref().map_or(cartao::REST, |seen| seen.pose(now));
         let others: Vec<_> = others.iter().map(|o| [o.at[0], o.at[1], o.size[0], o.size[1]]).collect();
         let at = cartao::place(picture, card.size, &others);
         if let Some((p, a, of, pane)) = &self.laid
@@ -211,7 +232,14 @@ impl Notices {
     /// What it looks like, and how many texels a point of that has.
     pub(super) fn page(&self, picture: [u32; 2]) -> Option<(Page, f32)> {
         const ACROSS: f32 = 52.0;
-        let notice = &self.now.as_ref()?.notice;
+        let stays;
+        let notice = match &self.now {
+            Some(seen) => &seen.notice,
+            None => {
+                stays = Notice { head: String::new(), text: self.strip.clone()?, badge: Badge::Camera };
+                &stays
+            }
+        };
         let s = cartao::point(picture);
         let most = (picture[0] as f32 / s * 0.5).max(160.0);
         let measured = |text: &str, em: f32| paint::room(text, em * s, false, most * s).map(|n| (n / s).ceil());
@@ -265,6 +293,25 @@ mod tests {
         assert!(notices.page(PICTURE).is_none() && !notices.turn_with(&mut waiting, t + 3 * all));
         // What takes longer to read stays longer.
         assert!(of("head", &"long ".repeat(12)).stays() > STAYS && of("head", &"long ".repeat(99)).stays() == MOST_STAYS);
+    }
+
+    #[test]
+    fn a_line_that_stays_is_seen_while_nothing_else_is_said() {
+        let (mut notices, t) = (Notices { strip: Some("keys".into()), ..Default::default() }, Instant::now());
+        assert_eq!(says(&notices), ["keys"]);
+        // (It is there whole, and nothing of it moves.)
+        let (page, s) = notices.page(PICTURE).unwrap();
+        let (size, texels) = paint::paint(&page, s).unwrap();
+        let card = Arc::new(Pane { at: [0, 0], size, texels });
+        assert!(!notices.moves(t) && notices.next(t).is_none());
+        assert_eq!(notices.lay(Some(&card), &[], PICTURE, t).unwrap().size, size);
+        let mut waiting = VecDeque::from([of("head", "first")]);
+        assert!(notices.turn_with(&mut waiting, t));
+        assert_eq!(says(&notices), ["head", "first"]);
+        assert!(notices.turn_with(&mut waiting, t + cartao::lasts(STAYS)));
+        assert_eq!(says(&notices), ["keys"]);
+        notices.strip = None;
+        assert!(notices.page(PICTURE).is_none());
     }
 
     #[test]

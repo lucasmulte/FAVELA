@@ -1,6 +1,6 @@
 //! The engine's functions around structures for rays ([`super::super::rays`]): their memory, their sizes, those of the game's files, and what
 //! builds, copies and unpacks them.
-use super::super::rays::Inputs;
+use super::super::rays::{Inputs, Owner};
 use super::*;
 
 /// What is known of the engine here.
@@ -112,7 +112,7 @@ extern "system" fn bytes_copied(to: usize, from: usize, bytes: usize) -> usize {
     if ours {
         // (The entry forgets where the first one was.)
         listening("a file's structure", |s| {
-            s.r.rays.given_back(from as u64, "copied away");
+            s.r.rays.copied_away(from as u64, to as u64);
         });
     } else {
         // SAFETY: the engine's own copy.
@@ -146,14 +146,19 @@ impl State {
             }
             // Fidelity-Hustler via Nerr 5bf70b4 (GPL-3.0-or-later). A gap can still be a streamed address.
             let address = get(entry + 0x20);
-            if rays.known(address) {
+            let record = get::<usize>(entry + 0x28);
+            // (By its record alone: where its bytes lie packed is what the entry says of them now.)
+            if rays.known(address, Owner { record, source: 0 }) {
                 return;
             }
-            let record = get::<usize>(entry + 0x28);
             if record == 0 {
                 self.r.why("a structure of a file without its geometry");
             }
-            let at = if record == 0 || !rays.on() { None } else { rays.take(rays.sizes_of(record + 0x28)[0]) };
+            let file = Owner { record, source: get(entry + 0x18) };
+            let at = if record == 0 || !rays.on() { None } else { rays.take_for(rays.sizes_of(record + 0x28)[0], Some(file)) };
+            if at.is_some() && rays.holds(address) {
+                rays.counts.reassigned.fetch_add(1, Relaxed);
+            }
             put(entry + 0x20, at.unwrap_or(0));
             if at.is_none() {
                 put(entry + 0x18, 0u64);
@@ -170,7 +175,7 @@ impl State {
             let (count, all) = (get::<u32>(list), get::<usize>(list + 4));
             for one in (0..count as usize).map(|i| all + place::GONE * i) {
                 // (The engine gives back memory of its own itself; a file's belongs to the file.)
-                if get::<u32>(one) & 1 != 0 && self.r.rays.given_back(get(one + 0x10), "its file is gone") {
+                if get::<u32>(one) & 1 != 0 && self.r.rays.file_back(get(one + 0x10), "its file is gone") {
                     put(one + 0x10, 0u64);
                 }
             }
@@ -216,8 +221,8 @@ own! {
     async_build(b: usize, records: *const usize, to: *const u64, again: *const u8, count: u32, _notes: u64, _bytes: u64, bottoms: u8) of b.wrapping_sub(COMPUTE_BLOCK), true, |r| builds(r, records, to, again, count, bottoms);
     make_small(b: usize, from: *const u64, to: *const u64, count: u32) of b.wrapping_sub(GRAPHICS_BLOCK), false, |r| r.make_small(row(from, count), row(to, count));
     async_make_small(b: usize, from: *const u64, to: *const u64, count: u32) of b.wrapping_sub(COMPUTE_BLOCK), true, |r| r.make_small(row(from, count), row(to, count));
-    unpack(b: usize, _from: *const u64, to: *const u64, records: *const usize, count: u32) of b.wrapping_sub(GRAPHICS_BLOCK), false, |r| r.unpack(row(to, count), row(records, count));
-    async_unpack(b: usize, _from: *const u64, to: *const u64, records: *const usize, count: u32) of b.wrapping_sub(COMPUTE_BLOCK), true, |r| r.unpack(row(to, count), row(records, count));
+    unpack(b: usize, from: *const u64, to: *const u64, records: *const usize, count: u32) of b.wrapping_sub(GRAPHICS_BLOCK), false, |r| r.unpack(row(from, count), row(to, count), row(records, count));
+    async_unpack(b: usize, from: *const u64, to: *const u64, records: *const usize, count: u32) of b.wrapping_sub(COMPUTE_BLOCK), true, |r| r.unpack(row(from, count), row(to, count), row(records, count));
 }
 
 pub(super) fn hooks() -> Vec<Hook> {

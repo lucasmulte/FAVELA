@@ -37,6 +37,8 @@ type Alias = (&'static str, &'static str, fn(&str) -> Option<&'static str>);
 const ALIASES: &[Alias] = &[
     ("color_filter", "yellow_filter", tint_left),
     ("overlay_opacity", "panel_opacity", panel_opacity),
+    // (Our own until v1.1.0, with the two upper corners.)
+    ("panel_side", "panel_corner", panel_side),
     ("dlss_rr", "ray_reconstruction", ray_reconstruction),
 ];
 
@@ -86,6 +88,14 @@ fn panel_opacity(theirs: &str) -> Option<&'static str> {
     nearest("panel_opacity", percent(theirs)?)
 }
 
+fn panel_side(theirs: &str) -> Option<&'static str> {
+    match theirs.to_ascii_lowercase().as_str() {
+        "left" => Some("top-left"),
+        "right" => Some("top-right"),
+        _ => None,
+    }
+}
+
 /// The option's choice nearest to so many percent; of two the higher one.
 fn nearest(key: &str, percent: u32) -> Option<&'static str> {
     let of = SETTINGS.iter().find(|s| s.key == key)?;
@@ -133,16 +143,23 @@ impl File {
         self.lines.iter().any(|l| entry(l).is_some_and(|(k, _)| k == key))
     }
 
+    /// FAVELA: the launcher chooses the overlay's side by its old key, while a new file has `panel_corner = default` in it. So the side counts there,
+    /// until a corner is chosen.
+    fn side_counts(&self) -> bool {
+        let last = |key| self.lines.iter().rev().filter_map(|l| entry(l)).find(|(k, _)| *k == key).map(|(_, value)| value);
+        last("panel_corner").is_some_and(|corner| corner.eq_ignore_ascii_case("default")) && last("panel_side").and_then(panel_side).is_some()
+    }
+
     /// The key and value a line counts as here ([`ALIASES`]); none: it does
     /// not count ([`OBSOLETE`], or the file has our own key too).
     fn meant<'a>(&self, key: &'a str, value: &'a str) -> Option<(&'a str, &'a str)> {
-        if OBSOLETE.contains(&key) {
+        if OBSOLETE.contains(&key) || key == "panel_corner" && self.side_counts() {
             return None;
         }
         let Some(&(_, ours, of)) = ALIASES.iter().find(|(theirs, ..)| *theirs == key) else {
             return Some((key, value));
         };
-        if self.has(ours) {
+        if self.has(ours) && !(key == "panel_side" && self.side_counts()) {
             return None;
         }
         if value.eq_ignore_ascii_case("default") {
@@ -283,7 +300,7 @@ pub(super) fn default_text() -> String {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let timing = match s.key {
-                "path_tracing" | "standalone_rtao" => "Off by default.".to_owned(),
+                "path_tracing" | "standalone_rtao" | "vipt" | "vipt_split" => "Off by default.".to_owned(),
                 _ => when(s.when),
             };
             let mut tail = format!("Values: {}. {timing}", values(s));
@@ -322,6 +339,9 @@ mod tests {
             ("overlay_opacity = 40%", ("panel_opacity", "50%")),
             ("overlay_opacity = 85%", ("panel_opacity", "90%")),
             ("overlay_opacity = 80%", ("panel_opacity", "80%")),
+            ("panel_side = right", ("panel_corner", "top-right")),
+            ("panel_side = Left", ("panel_corner", "top-left")),
+            ("panel_side = default", ("panel_corner", "default")),
             ("dlss_rr = on", ("ray_reconstruction", "on")),
             ("dlss_rr = 0", ("ray_reconstruction", "off")),
             // Nothing they have: named in the log as it stands.
@@ -347,6 +367,16 @@ rr_mode = quality
             assert_eq!(o.pick.map(|i| o.def.choices[i].text), Some(value), "{key}");
         }
         assert_eq!(opts.iter().filter(|o| o.pick.is_some()).count(), 3);
+    }
+
+    #[test]
+    fn the_overlays_side_counts_until_a_corner_is_chosen() {
+        for text in ["panel_side = right\npanel_corner = default", "panel_corner = default\npanel_side = right"] {
+            assert_eq!(one(text), ("panel_corner".into(), "top-right".into()));
+        }
+        assert_eq!(one("panel_side = right\npanel_corner = bottom-left").1, "bottom-left");
+        assert_eq!(one("panel_side = default\npanel_corner = default").1, "default");
+        assert_eq!(one("panel_corner = default").1, "default");
     }
 
     #[test]

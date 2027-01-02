@@ -39,11 +39,11 @@ impl Rays {
         if bytes == 0 {
             return None;
         }
-        let stretch = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).last()?.0;
+        let stretch = self.dealt().stretches.last()?.0;
         let at = self.structures.take(bytes).ok()?;
-        self.counts.taken.fetch_add(1, Relaxed);
+        let generation = self.counts.taken.fetch_add(1, Relaxed);
         self.notes("taken for a piece", at, bytes);
-        self.taken().insert(at, Taken { len: bytes, instead: Some(stretch), ..Default::default() });
+        self.taken().insert(at, Taken { generation, len: bytes, instead: Some(stretch), ..Default::default() });
         Some(self.structures.va + at)
     }
 }
@@ -343,7 +343,7 @@ mod tests {
             assert!(r.holds(at) && !(stretch..stretch + 64 * MIB).contains(&at) && at % super::super::ALIGN == 0);
             assert_eq!(r.at(at), Some((bytes, None)));
         }
-        assert!(r.line().ends_with("; 3 MiB among all others in place of pieces"), "{}", r.line());
+        assert!(r.line().contains("; 3 MiB among all others in place of pieces;"), "{}", r.line());
         assert!(r.given_back(a, "test"), "the engine's own function must not hear of it");
         assert!(r.at(a).is_none());
         // Lists that were recorded may still read it.

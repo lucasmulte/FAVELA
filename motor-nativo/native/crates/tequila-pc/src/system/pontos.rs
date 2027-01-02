@@ -49,6 +49,11 @@ pub(crate) fn ao_abrir(dados: &Path) {
     *lock(&ESTADO) = Some(estado);
 }
 
+/// Se os pontos são feitos nesta partida, ou se ela é uma medida com uma cópia dos saves: nos dois casos ninguém mais precisa copiá-los.
+pub(crate) fn liga() -> bool {
+    lock(&ESTADO).is_some() || crate::scene::bench::runs() || crate::scene::ferramenta::asked()
+}
+
 /// Um save acabou de ficar inteiro no disco.
 pub(super) fn salvou() {
     if let Some(estado) = &mut *lock(&ESTADO) {

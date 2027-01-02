@@ -896,7 +896,27 @@ pub fn alert_lines(cause: Cause) -> [String; 3] {
         Cause::Vram { .. } => crate::host::host().map_or(0, |h| h.adapter_memory()),
         _ => 0,
     };
-    alert_lines_for_card(cause, physical)
+    with_hint(alert_lines_for_card(cause, physical), cause, *VRAM_HINT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// What a full card's alert says in place of its keys, for whoever has a key of its own for that ([`set_vram_hint`]). Empty: nobody.
+static VRAM_HINT: Mutex<&str> = Mutex::new("");
+
+/// Has the alert of a full card say `hint` in place of its keys.
+pub fn set_vram_hint(hint: &'static str) {
+    *VRAM_HINT.lock().unwrap_or_else(|e| e.into_inner()) = hint;
+}
+
+/// Whether the alert of a full card is on the screen.
+pub fn shows_vram() -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).alerts.shown == Some(AlertKind::Vram)
+}
+
+fn with_hint(mut lines: [String; 3], cause: Cause, hint: &str) -> [String; 3] {
+    if !hint.is_empty() && matches!(cause, Cause::Vram { .. }) {
+        lines[2] = format!("{hint}  |  F10 -> HDR & FX -> Perf Alerts to disable");
+    }
+    lines
 }
 
 /// `key`'s sentence in the player's language (`english` without one), its numbers put in where `{0}` and so on stand.
@@ -1900,7 +1920,8 @@ mod tests {
         assert_eq!(alerts.step(t0 + TICK * 20, conditions(&full), Mode::Always), Some(AlertKind::Vram));
         let banner = alerts.banner(Mode::Always, &diagnose(&full)).unwrap();
         assert_eq!(banner.rows.len(), 3);
-        assert!(banner.rows[0].spans[0].text.starts_with("VRAM NEARLY FULL (16.0 / 15.0 GB)"));
+        // (On a PC whose card has much more than that the line goes on with its size.)
+        assert!(banner.rows[0].spans[0].text.starts_with("VRAM NEARLY FULL (16.0 / 15.0 GB"));
     }
 
     #[test]
@@ -1986,7 +2007,8 @@ mod tests {
         let usage = Usage { used: 146 * GB / 10, budget: 148 * GB / 10 };
         let vram = Cause::Vram { usage, fix: VramFix::TextureDetail };
         assert_eq!(
-            alert_lines(vram),
+            // (Without a card: this PC's may be so large that its size is in the line.)
+            alert_lines_for_card(vram, 0),
             [
                 "VRAM NEARLY FULL (14.6 / 14.8 GB) - FPS drops, stutters & slow/blurry textures".to_owned(),
                 "Fix: Press F10 -> lower Texture detail, lower DLSS mode, or lower resolution".to_owned(),
@@ -2015,6 +2037,19 @@ mod tests {
                 assert!(line.is_ascii(), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn a_hint_is_only_in_the_alert_of_a_full_card() {
+        let usage = Usage { used: 146 * GB / 10, budget: 148 * GB / 10 };
+        let vram = Cause::Vram { usage, fix: VramFix::TextureDetail };
+        let hint = "F11 dismiss, Shift+F11 free VRAM";
+        let lines = with_hint(alert_lines(vram), vram, hint);
+        assert!(lines[2].starts_with(hint) && lines[2].len() <= usize::from(ALERT_COLUMNS), "{}", lines[2]);
+        assert_eq!(lines[..2], alert_lines(vram)[..2]);
+        assert_eq!(with_hint(alert_lines(vram), vram, ""), alert_lines(vram));
+        let low = Cause::LowCommit { left: GB };
+        assert_eq!(with_hint(alert_lines(low), low, hint), alert_lines(low));
     }
 
     #[test]

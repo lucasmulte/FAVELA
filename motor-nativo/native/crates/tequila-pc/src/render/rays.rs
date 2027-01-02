@@ -12,13 +12,14 @@
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
 use std::cell::{Cell, LazyCell};
+use std::collections::BTreeMap;
 use std::hash::Hasher;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -43,6 +44,9 @@ pub(super) use stream::PositionStream;
 mod prebuild;
 pub(super) use prebuild::{MAX_GEOMETRIES, Prebuild};
 pub(super) mod room;
+
+#[path = "../journal/taps/rays.rs"]
+pub(crate) mod tap;
 
 /// LARP_PC_RT_V2=0 restores RC2 sizing, decode lookup, bindings and build ordering.
 pub(super) fn rt_v2() -> bool {
@@ -151,6 +155,63 @@ fn lend<T, R>(from: &'static std::thread::LocalKey<Cell<Vec<T>>>, reuse: bool, w
     answer
 }
 
+// VODKA Continued 60cd241d, 02f5dba5, 01ed6c77 (zx3467, Eduard Suroviy), 9014952c, f104f689, 71f0785a and 37ebf2c1 (Alexey Ivanov), GPL-3.0-or-later.
+/// An address goes from one structure to the next: what was prepared for the first must not end in the second, and a file gives back its own alone.
+/// `LARP_PC_RT_OWNERS=0`: whatever lies at an address is taken for the one that is meant, as before.
+fn owners() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_OWNERS"))
+}
+
+/// Whose structure out of one of the game's files: the record of its geometry, which its entry carries along between the engine's tables, and where its bytes
+/// lie packed (0: not known here).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Owner {
+    pub(super) record: usize,
+    pub(super) source: u64,
+}
+
+impl Owner {
+    fn matches(self, other: Self) -> bool {
+        // A record can be copied, and its memory used again. Where both packed places are known they say which one it is.
+        if self.source != 0 && other.source != 0 { self.source == other.source } else { self.record == other.record }
+    }
+}
+
+/// What lay at an address when somebody began to work on it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Target {
+    /// Of all memory for structures, which one that was ([`Taken::generation`]).
+    generation: u64,
+    pub(super) room: u64,
+    pub(super) built: Option<Built>,
+}
+
+impl Target {
+    /// Whether it still lies there.
+    fn still(&self, t: &Taken) -> bool {
+        !owners() || t.generation == self.generation
+    }
+}
+
+/// What the engine deals out by itself.
+#[derive(Default)]
+struct Dealt {
+    /// The stretches: where each begins, and its bytes.
+    stretches: Vec<(u64, u64)>,
+    /// The pieces that are in use: where each begins and ends. None begins in another.
+    live: BTreeMap<u64, u64>,
+}
+
+impl Dealt {
+    /// Whether a piece can lie there: all of it in one stretch, and in no other piece. One that begins where another does takes its place.
+    fn fits(&self, at: u64, bytes: u64) -> bool {
+        let inside = self.stretches.iter().any(|&(from, len)| at >= from && bytes <= len && at - from <= len - bytes);
+        // (Only the last one that begins before its end can reach into it.)
+        at.is_multiple_of(ALIGN) && inside && self.live.range(..at + bytes).next_back().is_none_or(|(&from, &to)| from == at || to <= at)
+    }
+}
+
 /// Reserve matching process addresses and distinguish live structures from gaps in the field.
 fn separate_addresses() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -160,6 +221,10 @@ fn separate_addresses() -> bool {
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
 const SPAN: u64 = 2 << 30;
 const POOL: u64 = 4 << 30;
+/// (Windows' software device, which tests can ask for, has no buffer of 4 GiB.)
+fn pool_bytes() -> u64 {
+    if cfg!(test) && std::env::var("TEQUILA_TEST_WARP").is_ok_and(|v| v == "1") { POOL / 4 } else { POOL }
+}
 /// "Nowhere", where a program looks for the triangles it hit.
 pub(super) const NOWHERE: u32 = u32::MAX;
 /// What the list of places says of a structure whose triangles are not kept. (Of memory without one it says [`NOWHERE`].)
@@ -451,7 +516,11 @@ pub(super) fn ran(list: u64) {
 /// Memory of one structure.
 #[derive(Clone, Debug, Default)]
 struct Taken {
+    /// No other has the same number, wherever it lies.
+    generation: u64,
     len: u64,
+    /// Of one of the game's files: whose.
+    file: Option<Owner>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
     /// It lies among all others in place of a piece of the stretch that begins there ([`bvh_mem_eh`]), and goes with that at the latest.
@@ -465,6 +534,13 @@ struct Taken {
     update_scratch: u64,
     /// Per-geometry cached unpacked 16-bit index buffers in [`Rays::ib_cache`].
     unpacked_ibs: Vec<Option<CachedIb>>,
+}
+
+impl Taken {
+    fn built_instances(&self) -> Option<u64> {
+        self.built?;
+        self.beside.filter(|_| !self.geometry).map(|(place, _)| place)
+    }
 }
 
 /// Programs of ours that run for builds.
@@ -550,6 +626,10 @@ pub(crate) struct Counts {
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
+    /// Files' structures whose address had come to be another's, and were given one of their own.
+    pub(super) reassigned: AtomicU64,
+    /// Builds and copies that were dropped because what they were for no longer lay there.
+    pub(super) lost: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
     /// The engine's room for the corners of moving objects.
@@ -623,8 +703,8 @@ pub(crate) struct Rays {
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: RwLock<Map<u64, Taken>>,
     shared_reads: bool,
-    /// The stretch the engine deals out by itself.
-    dealt: Mutex<Vec<(u64, u64)>>,
+    /// (Locked before `taken`, where both are.)
+    dealt: Mutex<Dealt>,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 4],
     pub(super) positions_f32: Option<ID3D12PipelineState>,
@@ -857,6 +937,7 @@ impl Rays {
                 } else {
                     CODE[i]
                 };
+                let code = if i == Program::Positions as usize && super::renewed::normals::kept() { super::renewed::normals::WRITES } else { code };
                 pipeline(device, &signature, code)
             };
             let programs = [make(0)?, make(1)?, make(2)?, make(3)?];
@@ -868,7 +949,7 @@ impl Rays {
         } else {
             (make()?, None)
         };
-        let pool = Field::new(device, mapper, POOL, false)?;
+        let pool = Field::new(device, mapper, pool_bytes(), false)?;
         let ib_cache = Field::new(device, mapper, 128 << 20, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
@@ -880,8 +961,10 @@ impl Rays {
         pool.take(ALIGN)?;
         let reaper = if async_drop { Reaper::shared() } else { None };
         // LARP_PC_RT_FLOAT3=1 specializes all-float3 position batches without changing their math.
+        // (It writes corners and nothing else, so it is not for a run that keeps directions: `renewed/normals.rs`.)
         let positions_f32 = if builds && std::env::var("LARP_PC_RT_FLOAT3").as_deref() == Ok("1")
             && super::dlss_inputs::says("LARP_PC_RT_POSITIONS")
+            && !super::renewed::normals::kept()
         {
             match pipeline(device, &signature, POSITIONS_F32) {
                 Ok(pso) => {
@@ -988,6 +1071,10 @@ impl Rays {
         }
     }
 
+    fn dealt(&self) -> MutexGuard<'_, Dealt> {
+        self.dealt.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
     pub(super) fn pool(&self) -> u64 {
         self.pool.va
@@ -1059,11 +1146,16 @@ impl Rays {
 
     /// Memory for a structure: its address.
     pub(crate) fn take(&self, bytes: u64) -> Option<u64> {
+        self.take_for(bytes, None)
+    }
+
+    /// The same for one of the game's files.
+    pub(super) fn take_for(&self, bytes: u64, file: Option<Owner>) -> Option<u64> {
         match self.structures.take(bytes) {
             Ok(at) => {
-                self.counts.taken.fetch_add(1, Relaxed);
+                let generation = self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
-                self.taken().insert(at, Taken { len: bytes, ..Default::default() });
+                self.taken().insert(at, Taken { generation, len: bytes, file, ..Default::default() });
                 Some(self.structures.va + at)
             }
             Err(_) => {
@@ -1076,7 +1168,7 @@ impl Rays {
     /// A stretch the engine deals out by itself: memory comes behind the pieces.
     pub(crate) fn take_stretch(&self, bytes: u64) -> Option<u64> {
         let at = self.structures.take_bare(bytes)?;
-        self.dealt.lock().unwrap_or_else(|e| e.into_inner()).push((at, bytes));
+        self.dealt().stretches.push((at, bytes));
         Some(self.structures.va + at)
     }
 
@@ -1086,13 +1178,16 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
-        if self.structures.back(at, bytes).is_err() {
+        let mut dealt = self.dealt();
+        if owners() && !dealt.fits(at, bytes) || self.structures.back(at, bytes).is_err() {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
         }
-        self.counts.taken.fetch_add(1, Relaxed);
+        let generation = self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
-        let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+        let before = self.taken().insert(at, Taken { generation, len: bytes, dealt: true, ..Default::default() });
+        dealt.live.insert(at, at + bytes);
+        drop(dealt);
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
@@ -1103,28 +1198,60 @@ impl Rays {
     /// The engine gives an address back (`why`: for whoever looks at it later). `true`: it was ours to deal out, and nobody else has to hear
     /// of it.
     pub(crate) fn given_back(&self, address: u64, why: &'static str) -> bool {
+        self.release(address, why, false)
+    }
+
+    /// The same where one of the game's files gives its structure back, and has nothing but the address to name it: if another's lies there by now, that stays.
+    pub(super) fn file_back(&self, address: u64, why: &'static str) -> bool {
+        self.release(address, why, owners())
+    }
+
+    /// The engine copies a file's structure into memory of its own, and forgets where the first one was.
+    pub(super) fn copied_away(&self, from: u64, to: u64) {
+        if !owners() || from != to {
+            self.file_back(from, "copied away");
+        }
+    }
+
+    fn release(&self, address: u64, why: &'static str, file: bool) -> bool {
         if !self.holds(address) {
             return false;
         }
         let at = address - self.structures.va;
-        self.notes(why, at, 0);
         let now = self.frame.load(Relaxed);
+        let mut dealt = self.dealt();
         // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
-        let gone = self.taken().remove(&at);
+        let gone = {
+            let mut taken = self.taken();
+            if owners() && taken.get(&at).is_some_and(|t| t.file.is_some() != file) {
+                // (It is over already, and the address is no longer its to give back. The engine must not touch it either.)
+                return true;
+            }
+            taken.remove(&at)
+        };
         if let Some(t) = gone {
+            if t.dealt {
+                dealt.live.remove(&at);
+            }
+            drop(dealt);
+            self.notes(why, at, 0);
             self.leaves(at, &t, now);
             return !t.dealt;
         }
-        let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = stretches.iter().position(|s| s.0 == at) {
-            let (at, bytes) = stretches.swap_remove(i);
+        if file {
+            return true;
+        }
+        self.notes(why, at, 0);
+        if let Some(i) = dealt.stretches.iter().position(|s| s.0 == at) {
+            let (at, bytes) = dealt.stretches.swap_remove(i);
             let left: Vec<_> = self.taken().extract_if(|a, t| (at..at + bytes).contains(a) || t.instead == Some(at)).collect();
+            dealt.live.retain(|from, _| !(at..at + bytes).contains(from));
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
             return true;
         }
         // (A piece nobody told us of is the engine's own to give back.)
-        !stretches.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
+        !dealt.stretches.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
     }
 
     fn notes(&self, what: &'static str, at: u64, number: u64) {
@@ -1177,9 +1304,22 @@ impl Rays {
     // What the recorder does.
     // -----------------------------------------------------------------------
 
-    /// A streamed file can have the same numerical address as unused space inside the field.
-    pub(super) fn known(&self, address: u64) -> bool {
-        if separate_addresses() { self.at(address).is_some() } else { self.holds(address) }
+    /// Whether a file's structure has its memory at `address` already. (A streamed file can have the same numerical address as unused space inside the field, or
+    /// name what was its own once and is another's now.)
+    pub(super) fn known(&self, address: u64, file: Owner) -> bool {
+        if owners() || separate_addresses() { self.target(address, Some(file)).is_some() } else { self.holds(address) }
+    }
+
+    /// What lies at an address now, for whoever is going to build there. `file`: only if it is this one's.
+    pub(super) fn target(&self, address: u64, file: Option<Owner>) -> Option<Target> {
+        if !self.holds(address) {
+            return None;
+        }
+        let file = file.filter(|_| owners());
+        self.inspect(|taken| {
+            let t = taken.get(&(address - self.structures.va))?;
+            file.is_none_or(|file| t.file.is_some_and(|whose| file.matches(whose))).then_some(Target { generation: t.generation, room: t.len, built: t.built })
+        })
     }
 
     /// How much memory a structure's address has, and what was built there.
@@ -1208,57 +1348,77 @@ impl Rays {
         if let Some((from, len)) = self.inspect(|taken| taken.iter().map(|(from, t)| (*from, t.len)).find(|&(from, len)| (from..from + len).contains(&at))) {
             return format!("{address:#x}, {} bytes into one of {len}", at - from);
         }
-        let dealt = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, len)| (from..from + len).contains(&at));
+        let dealt = self.dealt().stretches.iter().any(|&(from, len)| (from..from + len).contains(&at));
         format!("{address:#x}, {}", if dealt { "in a stretch of the engine's, dealt out to nobody" } else { "given back or never dealt out" })
     }
 
     /// Get both ends under one guard. A compaction must see the built source and the destination together.
-    pub(super) fn compaction(&self, from: u64, to: u64) -> Option<(Built, u64)> {
+    pub(super) fn ends(&self, from: u64, to: u64) -> Option<(Target, Target)> {
         let base = self.structures.va;
-        self.inspect(|taken| Some((taken.get(&from.checked_sub(base)?)?.built?, taken.get(&to.checked_sub(base)?)?.len)))
+        self.inspect(|taken| {
+            let at = |address: u64| taken.get(&address.checked_sub(base)?).map(|t| Target { generation: t.generation, room: t.len, built: t.built });
+            Some((at(from)?, at(to)?))
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn compaction(&self, from: u64, to: u64) -> Option<(Built, u64)> {
+        self.ends(from, to).and_then(|(source, target)| Some((source.built?, target.room)))
     }
 
     /// A rebuild or refit with unchanged metadata needs neither a new allocation nor a
     /// write to the mapped offset table. Recheck the kind and size under the same guard.
     /// This only reuses storage. The GPU still builds and writes the new contents.
-    pub(super) fn updated(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
+    pub(super) fn updated_in(&self, address: u64, target: &Target, built: Built, beside: u64, top: bool) -> Option<u32> {
         let at = address.wrapping_sub(self.structures.va);
         let place = self.inspect(|taken| {
-            let t = taken.get(&at)?;
+            let t = taken.get(&at).filter(|t| target.still(t))?;
             let (place, bytes) = t.beside?;
             (t.geometry != top && t.built == Some(built) && serves(bytes, beside)).then_some(place as u32)
         });
         if let Some(place) = place {
             self.notes("built", at, built.flags.into());
-            return place;
+            return Some(place);
         }
         // Re-lookup under the writer lock, including on a previous allocation failure.
-        self.built(address, built, beside, top)
+        self.built_in(address, target, built, beside, top)
+    }
+
+    /// The same two for what lies there now.
+    #[cfg(test)]
+    pub(super) fn updated(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
+        self.target(address, None).and_then(|target| self.updated_in(address, &target, built, beside, top)).unwrap_or(NOWHERE)
+    }
+
+    #[cfg(test)]
+    pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+        self.target(address, None).and_then(|target| self.built_in(address, &target, built, beside, varies)).unwrap_or(NOWHERE)
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
     /// instances.
-    /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+    /// Where they go (the same place as before if it serves), or [`NOWHERE`]. `None`: what the build was for (`target`) no longer lies there, and nothing is to be
+    /// built.
+    pub(super) fn built_in(&self, address: u64, target: &Target, built: Built, beside: u64, varies: bool) -> Option<u32> {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
-        self.notes("built", at, built.flags.into());
         let room = if varies { beside + beside / 4 } else { beside };
         let mut taken = self.taken();
         // The pool may have to create heaps for it. Nobody who only looks a structure up should stand still for that.
         let mut fresh = None;
-        if cpu_opt2() && beside != 0 && taken.get(&at).is_some_and(|t| !t.beside.is_some_and(|(_, bytes)| serves(bytes, beside))) {
+        if cpu_opt2() && beside != 0 && taken.get(&at).is_some_and(|t| target.still(t) && !t.beside.is_some_and(|(_, bytes)| serves(bytes, beside))) {
             drop(taken);
             fresh = Some(self.pool.take(room).ok().map(|place| (place, room)));
             taken = self.taken();
         }
-        let Some(t) = taken.get_mut(&at) else {
+        let Some(t) = taken.get_mut(&at).filter(|t| target.still(t)) else {
             // (Given back meanwhile.)
             if let Some((place, bytes)) = fresh.flatten() {
                 self.pool.leave(place, bytes, now);
             }
-            return NOWHERE;
+            return (!owners()).then_some(NOWHERE);
         };
+        self.notes("built", at, built.flags.into());
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| !serves(bytes, beside)) {
             self.pool.leave(place, bytes, now);
             t.beside = None;
@@ -1284,17 +1444,31 @@ impl Rays {
         } else if was_top {
             self.tells(Change::Replaced(address));
         }
-        place.unwrap_or(NOWHERE)
+        Some(place.unwrap_or(NOWHERE))
     }
 
-    /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
+    #[cfg(test)]
     pub(super) fn made_small(&self, from: u64, to: u64) {
+        let (source, target) = self.ends(from, to).expect("both ends");
+        assert!(self.made_small_in(from, &source, to, &target, || {}));
+    }
+
+    /// A structure is made smaller (`record` puts the copy into a list): what is kept beside it goes along. (The first one's lists still find it where it was.)
+    /// `false`: one of the two is no longer the one that was looked at, and nothing was done. Once recorded, a copy cannot be taken back.
+    pub(super) fn made_small_in(&self, from: u64, source: &Target, to: u64, target: &Target, record: impl FnOnce()) -> bool {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
-        self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some(source) = taken.get(&from).cloned() else { return };
+        if owners() {
+            let lies = |at: &u64, was: &Target| taken.get(at).filter(|t| was.still(t)).map(|t| t.built);
+            if from == to || lies(&from, source) != Some(source.built) || lies(&to, target).is_none() {
+                return false;
+            }
+        }
+        record();
+        self.notes("made smaller at", from, self.structures.va + to);
+        let Some(source) = taken.get(&from).cloned() else { return true };
         if !taken.contains_key(&to) {
-            return;
+            return true;
         }
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
@@ -1317,6 +1491,7 @@ impl Rays {
         if source.built.is_some() && !source.geometry {
             self.tells(Change::Built(self.structures.va + to));
         }
+        true
     }
 
     /// The scratch bytes an update of the structure at `address` takes, as last asked. 0: not known.
@@ -1484,6 +1659,12 @@ impl Rays {
         count
     }
 
+    /// VIPT caches addresses across lists. Check the build, kind and table under
+    /// one guard so address reuse cannot pair a TLAS with a BLAS's triangle data.
+    pub(super) fn built_instances(&self, address: u64) -> Option<u64> {
+        self.inspect(|taken| taken.get(&address.wrapping_sub(self.structures.va))?.built_instances())
+    }
+
     /// A buffer the lists recorded so far still use.
     pub(super) fn no_longer(&self, buffer: ID3D12Resource) {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
@@ -1552,12 +1733,12 @@ impl Rays {
                 built += u64::from(t.built.is_some());
             }
         });
-        let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
+        let stretch: u64 = self.dealt().stretches.iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
+             {} sizes asked, {} taken, {} given back, {} without memory; {} of files given an address of their own, {} dropped whose address was another's by then; {} times one was named before it was built; \
              build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}; \
              {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; \
              {} of those made smaller kept their full size, {} had no room for it; {} updates of such copies, full or smaller; {} MiB among all others in place of pieces; \
@@ -1584,6 +1765,8 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
+            n(&c.reassigned),
+            n(&c.lost),
             n(&c.early),
             n(&c.on_compute),
             n(&c.disabled),
@@ -1617,13 +1800,27 @@ fn serves(have: u64, beside: u64) -> bool {
 }
 
 #[test]
+fn vipt_requires_a_built_tlas_at_a_reused_address() {
+    let mut taken = Taken { beside: Some((64, 512)), ..Default::default() };
+    assert_eq!(taken.built_instances(), None);
+    taken.built = Some(Built { flags: 0, sum: 42, small: false });
+    assert_eq!(taken.built_instances(), Some(64));
+    taken.geometry = true;
+    assert_eq!(taken.built_instances(), None);
+    taken.geometry = false;
+    taken.beside = None;
+    assert_eq!(taken.built_instances(), None);
+}
+
+#[test]
 fn recording_workers_share_the_same_built_structure_and_compaction_room() {
     let Some(gpu) = super::testgpu::Gpu::get() else { return };
     let mapper = Mapper::new(&gpu.device).unwrap();
     let r = Rays::new(&gpu.device, &mapper).unwrap();
-    let (a, b) = (r.take(4096).unwrap(), r.take(2048).unwrap());
-    assert_eq!(r.known(a + ALIGN), !separate_addresses());
-    assert!(r.known(a) && r.compaction(a, b).is_none());
+    let file = Owner { record: 22, source: 200 };
+    let (a, b) = (r.take_for(4096, Some(file)).unwrap(), r.take(2048).unwrap());
+    assert_eq!(r.known(a + ALIGN, file), !owners() && !separate_addresses());
+    assert!(r.known(a, file) && r.compaction(a, b).is_none());
     let built = Built { flags: ALLOW_COMPACTION, sum: 42, small: false };
     let beside = r.built(a, built, 1024, false);
     std::thread::scope(|scope| {
@@ -1653,7 +1850,7 @@ fn recording_workers_share_the_same_built_structure_and_compaction_room() {
     assert_eq!(entry(), NOWHERE);
     assert_eq!(r.updated(a, changed, 16384, false), larger);
     assert_eq!(entry(), larger);
-    assert!(r.given_back(a, "test"));
+    assert!(r.file_back(a, "test"));
     assert!(r.compaction(a, b).is_none());
     assert!(r.given_back(b, "test"));
     assert_eq!(gpu.complaints(), Vec::<String>::new());

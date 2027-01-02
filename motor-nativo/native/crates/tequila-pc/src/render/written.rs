@@ -32,6 +32,7 @@ use Many::{At, InEbx, InSi};
 /// Behind the call of the unlock; how many entries; bytes of one.
 const FILLERS: [(usize, Many, u32); 10] = [
     // Instances for rays, by the function that makes ready what a structure is built from: it leaves out those the rays are not to meet.
+    // (With `LARP_PC_TLAS_TRIM=0` only. Else `hooks::instances_unlock` has this call, and says itself how far the list was written.)
     (0x7_58E8, InEbx, 0x40),
     // For each of these, which of the scene's things it is.
     (0x16E_FF00, InEbx, 2),

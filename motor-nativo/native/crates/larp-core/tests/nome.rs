@@ -19,6 +19,14 @@ const FICAM: &[(&str, &str)] = &[
     ("share.rs", "[tequila-settings]"),
     // O programa de linha de comando de quem mexe nos mods; não vai com o jogo.
     ("larp-modman/src/main.rs", "tequila-mods"),
+    // Ferramentas que não vão no pacote: a que arruma mods e a que lê o diário de uma partida, que se chama assim.
+    ("crates/tequila-modtool/src", ""),
+    ("crates/tequila-journal/src", "tequila-journal"),
+    // Uma biblioteca que não oferecemos, e que só conhece quem a chama por esse nome.
+    ("crates/tequila-anr/src", ""),
+    // O começo de uma soma que dá nome a arquivos guardados: outro texto, outros arquivos. Ninguém lê.
+    ("render/gdeflate_mod_guard.rs", "Tequila GDeflate mod order v1"),
+    ("system/pools.rs", "Tequila texture file v1"),
     // Nomes de linhas de execução.
     ("tequila-sound/src", "tequila sound"),
 ];

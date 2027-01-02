@@ -123,6 +123,17 @@ Both are native ports of the game under GPL-3.0-or-later; what was taken keeps t
 - A thread that waits for its turn in one of the engine's queues sleeps: **Clancy** 2.1, by way of **Hustler AMD** `6c78810` and **Mandy** (OreoFR); `engine/queue_put.rs`.
 - A worker for each job (`engine/job_share.rs`, off) and where a job's time goes (`engine/phases.rs`, off): **Mandy** (OreoFR).
 
+## Fixes from VODKA Continued (FAVELA)
+
+**VODKA Continued** 1.1.6 beta 2 (`git.gtahub.st/ClemEsBot1/vodka-continued`, GPL-3.0-or-later) is another native port of the game. Its fixes were brought over by hand; what was taken keeps that licence.
+
+- The water's reflections when they are traced at full size: **hombagay** (hombx) and **Han5uk3** (`#943`, `dfef7dab`, `0b6fcab3`), adapted there from **Nerr/larp-nerr** `f73e22b` via **aqu1nex**; `render/water_record.rs`, `render/space.rs`.
+- Whose a structure for rays is, when an address goes from one to the next: **zx3467** (Eduard Suroviy; `#998`, `60cd241d`, `02f5dba5`, `01ed6c77`) and **Alexey Ivanov** (`9014952c`, `f104f689`); `render/rays.rs`, `render/structures.rs`, `render/hooks_rays.rs`.
+- No piece of the engine's stretch inside another, and both ends of a smaller copy looked at again when it is recorded: **Alexey Ivanov** (`#1128`, `71f0785a`, `37ebf2c1`); the same files.
+- The game starts where mods have left no long stretch of low addresses: **Sinkleberg** (`#920`, `436d603c`); `render/space.rs`.
+- Copies of depth and movement for frame generation are written again only when nobody reads them: **zx3467** (Eduard Suroviy) and **Alexey Ivanov** (`#996`, `a28d6c23`, `c9c56ed0`, `2b6e0909`); `render/generate.rs`, `render/streamline.rs`.
+- A word in the log when descriptors are used again too soon: **Alexey Ivanov** (`#1118`, `fa4969bd`), whose version refuses them; `render/views.rs`.
+
 ## The launcher's tools (FAVELA)
 
 - The benchmark (`native/crates/tequila-pc/src/funcoes/bench`, `docs/bench`), the previews (`funcoes/previas.rs`, `funcoes/recorte.rs`), the limit on Reflex's wait and XeLL without frame generation (`render/sleep_limit.rs`, `render/sleep_auto.rs`, `render/xell.rs`) are the FAVELA engine's (`larp-hle`, `larp-gpu`, GPL-3.0-or-later).

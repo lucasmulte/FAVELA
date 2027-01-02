@@ -22,15 +22,30 @@ fn the_launchers_xess_multiplier_overrides_only_the_initial_request() {
 #[test]
 fn xess_owns_only_enabled_frames_and_can_change_count_on_the_same_chain() {
     use Generator::*;
-    let requests = [(1, Dlss), (1, Xess), (3, Xess), (0, Xess), (2, Xess), (1, Fsr)];
-    assert_eq!(requests.map(|r| intel_chain(r, || true)), [false, true, true, false, true, false]);
+    let requests = [(1, Dlss), (1, Xess), (3, Xess), (0, Xess), (2, Xess), (1, Fsr), (5, Anr)];
+    assert_eq!(requests.map(|r| intel_chain(r, || true)), [false, true, true, false, true, false, false]);
     assert!(!intel_chain((2, Xess), || false));
     assert!(!intel_chain((0, Xess), || panic!("an idle generator should not load the library")));
 }
 
 #[test]
+fn the_menu_says_who_makes_fewer_than_were_chosen() {
+    assert_eq!(fewer_by(5, 1, Generator::Xess).as_deref(), Some("XeSS: 2x"));
+    // As many as were chosen, none (a cutscene), or it is off.
+    assert_eq!([(5, 5, Generator::Anr), (5, 0, Generator::Xess), (0, 0, Generator::Dlss)].map(|(count, made, who)| fewer_by(count, made, who)), [None, None, None]);
+}
+
+#[test]
+fn each_one_s_scale_ends_where_it_does() {
+    // (No library of a player's in a test.)
+    assert_eq!([Generator::Dlss, Generator::Anr, Generator::Fsr, Generator::Xess].map(super::cap), [5, 5, 3, 3]);
+    // At 4x and below, and for the others, there is nothing less to try before one is given up. (6x would change what the other tests are told.)
+    assert!(!super::rather_4x(Generator::Dlss, 3, "") && !super::rather_4x(Generator::Anr, 5, ""));
+}
+
+#[test]
 fn a_frame_s_pictures_come_at_even_steps_and_its_own_last() {
-    for each in 1..=3 {
+    for each in 1..=5 {
         let (mut pace, now) = steady(24);
         pace.plan(now, each, 7);
         assert!(!pace.begins(6, now + ms(1)), "the first is not made yet");
@@ -48,7 +63,7 @@ fn a_frame_s_pictures_come_at_even_steps_and_its_own_last() {
 
 #[test]
 fn a_card_that_is_late_does_not_put_the_engine_s_own_behind_the_next_frame() {
-    for each in 1..=3 {
+    for each in 1..=5 {
         let (mut pace, now) = steady(30);
         pace.plan(now, each, 7);
         assert!(pace.begins(0, now + ms(29)));
@@ -248,29 +263,79 @@ const SAID: Said =
 
 #[test]
 fn ring_fills_four_slots_before_reusing_and_retires_on_shape_change() {
-    let mut ring: Ring<4, (u32, u32)> = Ring::new();
+    let mut ring: Ring<4, 12, (u32, u32)> = Ring::new();
     let shape_a = 10u32;
     let shape_b = 20u32;
     // Cold fill allocates 4 distinct slots without retiring earlier matching entries.
     for id in 0..4u32 {
-        let (idx, existing, retired) = ring.take_slot(&shape_a, |item| &item.0);
+        let (idx, existing, retired) = ring.take_slot(&shape_a, |item| &item.0, |_| false);
         assert_eq!((idx, existing, retired.is_empty()), (id as usize, None, true));
         ring.slots[idx] = Some((shape_a, id));
     }
     // Next rotation reuses slot 0, then 1, with no retirements.
     for expected in [0u32, 1] {
-        let (idx, existing, retired) = ring.take_slot(&shape_a, |item| &item.0);
+        let (idx, existing, retired) = ring.take_slot(&shape_a, |item| &item.0, |_| false);
         assert_eq!((idx, existing, retired.is_empty()), (expected as usize, Some((shape_a, expected)), true));
         ring.slots[idx] = Some((shape_a, expected));
     }
     // Shape change retires all 4 populated slots at once.
-    let (idx, existing, retired) = ring.take_slot(&shape_b, |item| &item.0);
+    let (idx, existing, retired) = ring.take_slot(&shape_b, |item| &item.0, |_| false);
     assert_eq!((idx, existing, retired.len()), (2, None, 4));
     ring.slots[idx] = Some((shape_b, 99));
     // Drain returns remaining entries and resets the cursor.
     let drained = ring.drain();
     assert_eq!(drained, vec![(shape_b, 99)]);
     assert_eq!(ring.next, 0);
+}
+
+#[test]
+fn a_slot_that_is_held_is_passed_over_and_more_come_up_to_the_limit() {
+    let mut ring: Ring<2, 4, (u32, u32)> = Ring::new();
+    let mut take = |shape: u32, held: &[u32]| {
+        let (idx, existing, retired) = ring.take_slot(&shape, |item| &item.0, |item| held.contains(&item.1));
+        ring.slots[idx] = existing.or(Some((shape, idx as u32)));
+        (idx, existing.is_some(), retired.len(), ring.len, ring.full)
+    };
+    assert_eq!([take(1, &[]), take(1, &[])], [(0, false, 0, 2, 0), (1, false, 0, 2, 0)]);
+    assert_eq!(take(1, &[0]), (1, true, 0, 2, 0), "the next that is free");
+    assert_eq!(take(1, &[0, 1]), (2, false, 0, 3, 0), "one more");
+    assert_eq!(take(1, &[1, 2]), (0, true, 0, 3, 0), "the oldest kept its turn");
+    assert_eq!(take(1, &[0, 1, 2]), (3, false, 0, 4, 0));
+    assert_eq!(take(1, &[0, 1, 2, 3]), (1, true, 0, 4, 1), "no more than that: as ever");
+    // Another shape: all go, held or not, and there are as few as before.
+    assert_eq!(take(2, &[0, 1, 2, 3]), (2, false, 4, 3, 1));
+    assert_eq!(take(2, &[]), (0, false, 0, 3, 1));
+}
+
+#[test]
+fn slots_that_came_up_go_again_once_they_are_to_spare_for_long() {
+    let mut ring: Ring<2, 4, (u32, u32)> = Ring::new();
+    let mut take = |held: &[u32]| {
+        let (idx, existing, retired) = ring.take_slot(&1, |item| &item.0, |item| held.contains(&item.1));
+        ring.slots[idx] = existing.or(Some((1, idx as u32)));
+        (retired, ring.len)
+    };
+    for held in [&[][..], &[], &[0, 1], &[0, 1, 2]] {
+        take(held);
+    }
+    // As many as are needed: none goes, however long that lasts.
+    for _ in 0..2 * COPIES_CALM {
+        assert_eq!(take(&[0, 1, 2]), (vec![], 4));
+    }
+    // One is to spare, but not for long enough; then the last one is still held, and goes as soon as nobody does.
+    for _ in 1..COPIES_CALM {
+        assert_eq!(take(&[3]), (vec![], 4));
+    }
+    assert_eq!(take(&[3]), (vec![], 4));
+    assert_eq!(take(&[]), (vec![(1, 3)], 3));
+    // The next one after as long again, and no more than that.
+    for _ in 1..COPIES_CALM {
+        assert_eq!(take(&[]), (vec![], 3));
+    }
+    assert_eq!(take(&[]), (vec![(1, 2)], 2));
+    for _ in 0..2 * COPIES_CALM {
+        assert_eq!(take(&[]), (vec![], 2));
+    }
 }
 
 #[test]
@@ -355,4 +420,27 @@ fn a_point_is_where_the_other_camera_sees_it() {
     assert!(View::of(&camera_at([0.0; 3], 0.0), [900.0, 0.1], fov, true).is_none());
     assert!(View::of(&camera_at([0.0; 3], 0.0), [900.0, 0.2], fov * 1.1, true).is_none());
     assert!(View::of(&camera_at([f32::NAN; 3], 0.0), [900.0, 0.2], fov, true).is_none());
+}
+
+/// The game asks DLSS for 3x and something else makes the pictures: the menu says what was counted, else what it was set to, and never one for the other.
+#[test]
+fn the_menu_says_who_makes_them_in_the_place_of_dlss() {
+    let said = |optiscaler: bool, xemfg, counted, set| super::in_place_of_dlss(3, optiscaler.then_some("Intel XeSS"), xemfg, counted, set).unwrap_or_default();
+    assert_eq!(super::in_place_of_dlss(3, None, false, Some(3), Some(5)), None);
+    assert_eq!(super::in_place_of_dlss(2, Some("AMD FSR"), false, Some(2), Some(2)).unwrap(), "Frame generation: 2x shown by OptiScaler with AMD FSR");
+    assert_eq!(super::in_place_of_dlss(6, Some("NVIDIA DLSS"), false, None, None).unwrap(), "Frame generation: 6x asked for; OptiScaler makes them with NVIDIA DLSS");
+    for xemfg in [false, true] {
+        // What was counted goes before what was set.
+        for set in [None, Some(5)] {
+            assert_eq!(said(true, xemfg, Some(3), set), "Frame generation: 3x shown by OptiScaler with Intel XeSS");
+            assert_eq!(said(true, xemfg, Some(6), set), "Frame generation: 3x is asked for, OptiScaler shows 6x");
+        }
+        assert_eq!(said(true, xemfg, None, Some(5)), "Frame generation: 3x asked for; OptiScaler is set to 5x, not counted yet");
+        assert_eq!(said(true, xemfg, None, None), "Frame generation: 3x asked for; OptiScaler makes them with Intel XeSS");
+    }
+    assert_eq!(said(false, true, Some(3), Some(5)), "Frame generation: 3x asked for; MFG Unlocker makes them with Intel XeSS");
+    let lines = [said(true, false, Some(3), None), said(true, false, Some(6), None), said(true, false, None, Some(5)), said(true, false, None, None), said(false, true, None, None)];
+    assert!(lines.iter().all(|line| line.len() <= 74), "one row of the menu");
+    // Counted for another number than the one asked for now, or not at all: nothing is known.
+    assert_eq!([super::counted(3, 3 << 4 | 5), super::counted(3, 3 << 4 | 3), super::counted(4, 3 << 4 | 5), super::counted(3, 0)], [Some(5), Some(3), None, None]);
 }

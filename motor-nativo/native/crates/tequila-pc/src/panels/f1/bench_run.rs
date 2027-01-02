@@ -77,7 +77,9 @@ pub(super) fn tick(s: &mut State, fresh_keys: &[u8], _: u32) -> bool {
         if first {
             crate::panels::notice("Benchmark", tr("bench.run.loading").to_owned());
         }
-        if fresh_keys.iter().any(|key| [ESC, F1].contains(key)) {
+        // (FAVELA: and the keys its menu opens with. They are what is said to end it.)
+        const F10: u8 = 0x79;
+        if fresh_keys.iter().any(|key| [ESC, F1, F10].contains(key) || crate::panels::is_menu_key((*key).into())) {
             bench::cancel();
         }
         return true;
@@ -85,6 +87,7 @@ pub(super) fn tick(s: &mut State, fresh_keys: &[u8], _: u32) -> bool {
     if first {
         take(s);
     }
+    super::look::favela::ajusta::toma(s);
     false
 }
 

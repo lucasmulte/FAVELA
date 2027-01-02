@@ -15,8 +15,9 @@ struct Wish {
     from: u64,
     /// For the game's Photo Mode: in HDR what is brighter than white still differs.
     photo: bool,
-    /// For [`super::capture`]: nobody asks how it went. Of half the size.
+    /// For [`super::capture`] and the journal's marks: nobody asks how it went.
     kept: bool,
+    /// Of half the size.
     half: bool,
     taken: bool,
     done: Option<Result<(), String>>,

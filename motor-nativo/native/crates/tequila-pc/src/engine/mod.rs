@@ -9,23 +9,28 @@ use larp_game::hooks::{Function, Hooks};
 
 mod addon_records;
 mod aim_selection;
+mod anim_walk;
 mod at_speed;
 mod audio_cmd_ring;
 mod beside;
+pub(crate) mod bones;
+mod broken_halves;
 pub mod budget;
 mod buffer_deadline;
 mod buffer_eh;
 mod bvh_pool;
 pub mod color_filter;
 mod command_pages;
+mod countdown_carry;
 mod crashguard;
 mod crit_path_opt;
 mod drawn_steps;
 mod vehicleguard;
 mod junctionguard;
 pub mod crowds;
-mod csm_tuning;
+pub(crate) mod csm_tuning;
 pub mod cutscene_bars;
+pub(crate) mod cutscene_question;
 mod depth_copy;
 pub mod draw_distance;
 mod early;
@@ -40,6 +45,8 @@ pub(crate) use exit_game::{answers as game_exit_answers, show_game_row as show_g
 /// # Safety
 /// The title image is mapped and nothing of it has run yet.
 pub(crate) unsafe fn install_exit_game(base: usize) {
+    // Profiles, accepted archive overlays and late storage plugins are now known.
+    gdeflate_mod_guard::start();
     // SAFETY: by contract.
     unsafe { exit_game::install(base) };
 }
@@ -48,11 +55,16 @@ mod far_objects;
 pub(crate) mod fast_startup;
 pub(crate) mod finer;
 pub mod first_person;
+mod first_speed;
 pub(crate) mod futex;
-mod gradient;
-mod guards;
+#[path = "../render/gdeflate_mod_guard.rs"]
+pub mod gdeflate_mod_guard;
+pub(crate) mod gradient;
+pub(crate) mod guards;
 mod hair;
+mod hair_rays;
 mod hand_over;
+mod highfps_fixes;
 pub(crate) mod hotspots;
 mod tick_world;
 pub mod hud_width;
@@ -62,13 +74,21 @@ mod interior_bounds;
 mod job_share;
 mod job_wake;
 mod jobpool;
-mod joinwake;
+pub(crate) mod joinwake;
 mod kind_lookup;
+mod lamp_sort;
+mod light_halves;
+mod loads;
 mod model_check;
 mod model_detail;
 mod lock_retry;
+mod long_session_pools;
+mod many_doors;
 mod map_instances_eh;
 mod masked_stores;
+mod missing_part;
+mod model_waits;
+mod near_detail;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
@@ -102,18 +122,27 @@ mod record_room;
 mod release_lists;
 mod repairguard;
 mod requests;
+mod reset_pass;
 mod rt_gather;
+mod script_end;
+mod script_fixes;
+mod script_rate;
+mod script_time;
 pub mod shapes;
 mod shared_pages;
+mod shared_shader;
 mod slots;
 mod small;
 mod sooner;
 mod sound_flags;
 mod spins;
 mod split;
+mod stability_fixes;
+mod stale_job;
 mod steady_areas;
 mod steady_reflections;
 mod streamed_geom_eh;
+mod sun_every_pixel;
 mod tables;
 pub(crate) mod texture_distance;
 mod temporal_mask;
@@ -149,21 +178,35 @@ mod view_guard;
 mod view_watch;
 mod visible;
 mod watchdog_table;
+mod water_glass;
 mod water_order;
 mod water_step;
-mod weather;
+pub(crate) mod weather;
 mod weathers;
 mod wheelguard;
 mod wide_clear;
 pub mod wide;
 pub mod wide_interface;
+mod world_clear;
 
 pub use small::leave_out_levels;
 
 /// Optional retail fixes apply by default. Explicit switch values use the same
 /// vocabulary and diagnostics as the rest of Native.
 fn enabled(name: &str) -> bool {
-    std::env::var_os(name).is_none() || larp_core::switch::on(name)
+    enabled_with(name, std::env::var_os(name).as_deref())
+}
+
+/// The same for a value already read.
+fn enabled_with(name: &str, value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none() || larp_core::switch::value_on(name, value)
+}
+
+/// A fix that does not find the code it was written for is left out, and the log says so.
+fn or_without(placed: Result<(), String>) {
+    if let Err(why) = placed {
+        tracing::warn!("{why}; left out");
+    }
 }
 
 /// Whether this PC has so few processors that a thread which turns while it waits keeps the one it waits for off them: up to four cores of two threads
@@ -188,7 +231,7 @@ fn known<T>(entry: Option<T>, what: &str) -> Result<T, String> {
 ///
 /// # Safety
 /// `f` is of the program mapped at `base`, of which nothing runs yet, and `ours` has the function's signature.
-unsafe fn before(base: usize, f: &Function, ours: usize, original: &AtomicUsize, what: &str) -> Result<(), String> {
+pub(crate) unsafe fn before(base: usize, f: &Function, ours: usize, original: &AtomicUsize, what: &str) -> Result<(), String> {
     // SAFETY: by contract; the bytes are compared.
     unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, ours, original) }.map_err(|e| format!("the engine: {what} at +{:#x}: {e}", f.rva))
 }
@@ -200,6 +243,22 @@ unsafe fn before(base: usize, f: &Function, ours: usize, original: &AtomicUsize,
 unsafe fn change(base: usize, rva: usize, old: &[u8], new: &[u8], what: &str) -> Result<(), String> {
     // SAFETY: by contract; the bytes are compared.
     unsafe { larp_loader::patch(base + rva, old, new) }.map_err(|e| format!("the engine: {what} at +{rva:#x}: {e}"))
+}
+
+/// The same for a mistake of the engine's that the game can be played with: `switch` set to 0 leaves it, and where the bytes are others (a mod was there
+/// before us, perhaps) they stay, with a word in the log.
+///
+/// # Safety
+/// As [`change`].
+unsafe fn mend(base: usize, switch: &str, rva: usize, old: &[u8], new: &[u8], what: &str) {
+    if !enabled(switch) {
+        tracing::info!("the engine: {what}: left as it is ({switch})");
+        return;
+    }
+    // SAFETY: by contract.
+    if let Err(why) = unsafe { change(base, rva, old, new, what) } {
+        tracing::warn!("{why}; it stays as it is");
+    }
 }
 
 /// The calling thread's block of the program's thread-local data (nought: it has none).
@@ -219,6 +278,9 @@ pub(crate) fn thread_block() -> usize {
 /// # Safety
 /// As [`install`], and nothing else is put in after it.
 pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
+    // (Behind `order`, which says whether `split` has the lighting, and behind path tracing, which compares some of the job's calls and takes others.)
+    // SAFETY: by contract.
+    unsafe { light_halves::install(base) };
     // (It compares all of the walk's code, in which the hint of `hotspots` goes, and is called by `pt_plants`, which compares its head.)
     rt_gather::install(base);
     // Join wake and jobs have checked the original scheduler. The scan's hash
@@ -256,6 +318,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         ray_scene::install(crate::title::BUILD, base);
         indirect_mesh::install(base);
         far_objects::install(crate::title::BUILD, base);
+        larp_rays::install(base);
         steady_reflections::install(crate::title::BUILD, base);
         photo_mode::install(crate::title::BUILD, base);
         streamed_geom_eh::install(crate::title::BUILD, base)?;
@@ -266,6 +329,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         tables::install(base, hooks)?;
         tick_2628::install(crate::title::BUILD, base)?;
         textures::install(base)?;
+        // (On unless `LARP_MODEL_WAITS=0`.)
+        model_waits::install(base);
         buffer_eh::install(base);
         depth_copy::install(crate::title::BUILD, base)?;
         small::install(base, hooks)?;
@@ -298,7 +363,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         effects::install(base)?;
         finer::install(base)?;
         texture_distance::install(base)?;
+        // (From EngineHook: mistakes in the game's scripts, on unless `LARP_PC_SCRIPT_FIXES=0`.
+        // Verify the constructor bytes before any entry-point hook on `+0x3e091c0`, e.g. `script_time`.)
+        script_fixes::install(base);
         at_speed::install(base);
+        script_time::install(crate::title::BUILD, base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crate::funcoes::campo_visao::instala(base);
@@ -313,14 +382,18 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     cutscene_bars::install(base);
     // (What a frame without projected decals need not do, on unless `LARP_WIDE_CLEAR=0`.)
     wide_clear::install(base);
+    // SAFETY: by contract.
+    unsafe { cutscene_question::install(base) };
     csm_tuning::install(crate::title::BUILD, base);
     ultra::install(base);
     // SAFETY: by contract.
     unsafe { ultra::full_reflections(base) };
     hair::install(base, image::BYTES);
+    // (Before the renderer's `rays::room`, see there.)
+    hair_rays::install(base, image::BYTES);
     // SAFETY: by contract.
     let trees = unsafe { tree_quality::install(crate::title::BUILD, base) }?;
-    if trees {
+    if tree_quality::gap_closed() {
         crate::settings::trees_mended();
     }
     // SAFETY: the image is still idle. Only a successful tree installation owns all three group slots.
@@ -335,6 +408,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Off with `LARP_TITLE_CAP_EH=0`: as many records from the layout on, and the lists of map objects' instances kept as they are for their fires.)
     title_cap_eh::install(crate::title::BUILD, base);
     map_instances_eh::install(crate::title::BUILD, base);
+    // (And a shader that is still drawn with when it is given back.)
+    // SAFETY: by contract.
+    unsafe { shared_shader::install(base) };
     // (And those Tequila's met: pools that run empty, lists that run in a circle, an object that is gone, a repair asked for without end.)
     guards::install(base);
     // SAFETY: by contract.
@@ -345,7 +421,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         vehicleguard::install(crate::title::BUILD, base);
         junctionguard::install(crate::title::BUILD, base);
     }
-    jobpool::install(crate::title::BUILD, base);
+    // SAFETY: the verified title is still stopped.
+    unsafe { long_session_pools::install(crate::title::BUILD, base) };
     poolfull::install(crate::title::BUILD, base);
     vehfree::install(crate::title::BUILD, base, image::BYTES);
     vehlock::install();
@@ -371,6 +448,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (The waves of shallow water at one speed at any frame rate, on unless `LARP_WATER_STEP=game`.)
     // SAFETY: by contract.
     unsafe { water_step::install(base) };
+    // SAFETY: by contract.
+    unsafe { countdown_carry::install(base) };
     // (More of the kind, from Suspect Native and Darner: each compares its places first, and is left out where one of them differs.)
     event_pool::install(base);
     vehicle_lod_distances::install(base);
@@ -378,6 +457,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     entity_components::install(base);
     page_transitions::install(base);
     model_check::install(base);
+    // (A walk the update tick waits for, and the order of a frame's lamps, unless `LARP_ANIM_WALK=0` and `LARP_LAMP_SORT=0`.)
+    anim_walk::install(base);
+    lamp_sort::install(base);
     kind_lookup::install(base);
     tick_4da0::install(base);
     addon_records::install(base);
@@ -387,6 +469,24 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         aim_selection::install(base, image::BYTES);
         release_lists::install(base);
     }
+    // (A loop without an end, a teleport while people are placed, a session that ends: from Mandy and Bedrock.)
+    // SAFETY: by contract.
+    unsafe {
+        many_doors::install(base);
+        world_clear::install(base);
+        script_end::install(base);
+    }
+    // (From Mandy, Suspect Native and Bedrock: ends of the game, and what a high frame rate or a change of the settings makes visible.
+    // Each compares its places first and has its own switch.)
+    reset_pass::install(base);
+    missing_part::install(base);
+    broken_halves::install(base);
+    bones::install(base);
+    near_detail::install(base);
+    water_glass::install(base);
+    script_rate::install(base);
+    loads::install(base);
+    first_speed::install(base);
     // (The streets' globe lamps light the road from afar as well, on unless `LARP_STREET_LAMPS=0`.)
     let clock = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.weather).map_or(0, |w| base + w.globals.clock);
     // SAFETY: by contract.
@@ -409,11 +509,28 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Two loops of the engine's jobs in fewer cycles, on unless `LARP_TICK_4DCD=0`. FAVELA: behind `sooner` as well. Its triangles go in only where the
     // group `HIDDEN` is not there, which looks at eight at once; its filter of the mixer's always does.)
     tick_4dcd::install(base, sooner.contains(&"SOONER_HIDDEN"));
+    // (What the title does once a frame by a fixed amount, made to follow the clock, each with a switch `LARP_FIX_*=0` of its own. It goes on from
+    // `water_step` and `fade_in`, so both are in before it.)
+    // SAFETY: by contract.
+    unsafe { highfps_fixes::install(base) };
+    // (A job whose object is gone, and the sun's shadows for every second pixel only. `stale_job` looks at the lock that `spins` replaces in
+    // `finish`, and leaves it as it is for it. The world's clearing and the scripts' frame rate, which came with these two, are in already.)
+    // SAFETY: by contract.
+    unsafe {
+        or_without(stale_job::install(base));
+        or_without(sun_every_pixel::install(base));
+    }
     // (From EngineHook: Focus mode where the game's own upscaler draws less than it shows.)
     temporal_mask::install(base);
     // (Only on AMD processors from Zen to Zen 4, and not with `LARP_MASKED_STORES=0`.)
     // SAFETY: by contract.
     unsafe { masked_stores::install(base) };
+    // (Each on unless its own `LARP_FIX_*=0`.)
+    // SAFETY: by contract.
+    unsafe { stability_fixes::install(base) };
+    // (Behind all the others, for it only listens: they compare the engine's own code first, and `gradient` changes one of the places it listens at.)
+    // SAFETY: by contract.
+    unsafe { crate::journal::listens(base) };
     Ok(())
 }
 

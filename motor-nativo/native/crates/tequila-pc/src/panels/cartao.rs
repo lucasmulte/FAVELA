@@ -31,7 +31,6 @@ pub(super) fn point_for(picture: [u32; 2], wide: f32) -> f32 {
 /// How it is seen: how far past the right edge (1: gone), and how much of it there is.
 pub(super) type Pose = (f32, f32);
 /// In its place, whole.
-#[cfg(test)]
 pub(super) const REST: Pose = (0.0, 1.0);
 
 /// How it is seen `since` it came, when it stays `whole` in between; `fades`: in its place.

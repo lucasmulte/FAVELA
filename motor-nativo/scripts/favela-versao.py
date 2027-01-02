@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
-BASE = "Tequila 1.1.0 156812b6 + Tequila-FPS onda 6 94215122"
+BASE = "Tequila 2.0.0 415e0594 + Tequila-FPS onda 6 94215122 + consertos do Vodka Continued 1.1.6-beta.2"
 # O pacote da Microsoft de onde vem o D3D12Core.dll. (O número do meio é o que o código exige.)
 DIRECT3D = "1.620.2"
 

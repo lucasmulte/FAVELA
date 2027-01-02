@@ -338,7 +338,8 @@ struct Job {
     again: bool,
     /// The engine's buffer that takes the size it can be made smaller to (0: none).
     size_to: usize,
-    of_file: bool,
+    /// Of one of the game's files: whose.
+    file: Option<rays::Owner>,
 }
 
 // Positions takes the whole transform plus twelve geometry words. The other
@@ -1012,7 +1013,7 @@ impl Recorder {
             // SAFETY: the caller's.
             let (of, size_to) = unsafe { (get::<Inputs>(record + 0x28), get::<usize>(record + 0x20)) };
             let small = !again && of.kind != TOP && of.flags & ALLOW_COMPACTION != 0;
-            Job { of, to, again, size_to: if small { size_to } else { 0 }, of_file: false }
+            Job { of, to, again, size_to: if small { size_to } else { 0 }, file: None }
         };
         let mut jobs = self.spare.jobs();
         jobs.extend(records.iter().zip(to).enumerate().map(job));
@@ -1021,18 +1022,19 @@ impl Recorder {
         self.spare.keep_jobs(jobs);
     }
 
-    /// The engine unpacks structures of the game's files: they are built out of the geometry that came with them.
+    /// The engine unpacks structures of the game's files: they are built out of the geometry that came with them. `from`: where each one's bytes lie packed.
     ///
     /// # Safety
     /// As [`Self::build`].
-    pub(crate) unsafe fn unpack(&mut self, to: &[u64], records: &[usize]) {
+    pub(crate) unsafe fn unpack(&mut self, from: &[u64], to: &[u64], records: &[usize]) {
         if self.open.is_some() {
             self.release_for_write(None);
         }
-        let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
+        let known = records.iter().zip(to).enumerate().filter(|(_, (record, to))| **record != 0 && **to != 0);
+        let file = |i: usize, record| Some(rays::Owner { record, source: from.get(i).copied().unwrap_or(0) });
         let mut jobs = self.spare.jobs();
         // SAFETY: the caller's.
-        jobs.extend(known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }));
+        jobs.extend(known.map(|(i, (&record, &to))| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, file: file(i, record) }));
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
         self.spare.keep_jobs(jobs);
@@ -1057,24 +1059,28 @@ impl Recorder {
             self.tracker.memory();
             self.tracker.emit(&list);
             for (&from, &to) in from.iter().zip(to) {
-                let Some((source, room)) = r.rays.compaction(from, to) else {
+                let Some((source @ rays::Target { built: Some(built), .. }, target)) = r.rays.ends(from, to) else {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
                     continue;
                 };
-                if source.flags & ALLOW_COMPACTION == 0 || source.small {
+                if built.flags & ALLOW_COMPACTION == 0 || built.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
                     continue;
                 }
-                debug_assert!(room != 0);
+                debug_assert!(target.room != 0);
                 // (Told the full size, the engine makes that much room. Should it ever be less, a whole copy would write past it.)
-                let asked = r.rays.kept_whole(source.flags);
-                let whole = asked && r.rays.at(from).is_some_and(|(full, _)| full <= room);
+                let asked = r.rays.kept_whole(built.flags);
+                let whole = asked && source.room <= target.room;
                 let mode = if whole { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE } else { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT };
-                list.CopyRaytracingAccelerationStructure(to, from, mode);
+                // (Recorded while nobody can change either end.)
+                if !r.rays.made_small_in(from, &source, to, &target, || list.CopyRaytracingAccelerationStructure(to, from, mode)) {
+                    r.rays.counts.lost.fetch_add(1, Relaxed);
+                    r.why("a structure to be made smaller whose address was given to another");
+                    continue;
+                }
                 r.rays.counts.kept_whole.fetch_add(whole.into(), Relaxed);
                 r.rays.counts.no_room.fetch_add((asked && !whole).into(), Relaxed);
-                r.rays.made_small(from, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
             rays::build_barrier(&list, Edge::Compacted, self.compute_queue);
@@ -1138,18 +1144,18 @@ impl Recorder {
             let mut batch = std::mem::take(&mut self.batch);
             batch.apart = self.goes_apart();
             for job in jobs {
-                if let Err(why) = self.prepare(&mut batch, job) {
-                    if r.rays.at(job.to).is_none() {
-                        r.why_of(&why, || format!("{}: {} of {}{}", r.rays.whereabouts(job.to), if job.of.kind == TOP { "instances" } else { "geometries" }, job.of.count, if job.again { ", again" } else { "" }));
-                    } else {
-                        r.why(&why);
-                    }
+                let Some(target) = r.rays.target(job.to, job.file) else {
+                    r.rays.counts.lost.fetch_add(u64::from(r.rays.at(job.to).is_some()), Relaxed);
+                    r.why_of("a structure without memory of ours", || {
+                        format!("{}: {} of {}{}", r.rays.whereabouts(job.to), if job.of.kind == TOP { "instances" } else { "geometries" }, job.of.count, if job.again { ", again" } else { "" })
+                    });
+                    continue;
+                };
+                if let Err(why) = self.prepare(&mut batch, job, &target) {
+                    r.why(&why);
                     // Rays may come to it nevertheless: then there is nothing in it.
-                    if let Some((room, None)) = r.rays.at(job.to)
-                        && room >= r.rays.least
-                        && job.of.count != 0
-                    {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                    if target.built.is_none() && target.room >= r.rays.least && job.of.count != 0 {
+                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, file: None }, &target);
                     }
                 }
             }
@@ -1204,6 +1210,7 @@ impl Recorder {
     fn on_card(&mut self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
+        crate::render::lives::gives(crate::render::lives::For::Rays, address, len);
         let backed = address != 0 && space.backed(address, len);
         if address != 0 && (!backed || space.any_copied(address, len)) && !space.any_shown(address, len) && pieces::around(address as usize).is_none() {
             // Streamed memory whose buffer is gone: copy it instead of opening the page in place for good.
@@ -1231,10 +1238,10 @@ impl Recorder {
     }
 
     /// Adds a job to those that can run beside each other. What is in the way of it runs first.
-    unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job) -> Result<(), String> {
+    unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job, target: &rays::Target) -> Result<(), String> {
         let mut geometries = std::mem::take(&mut batch.geometry);
         // SAFETY: the caller's.
-        let done = unsafe { self.prepare_of(batch, job, &mut geometries) };
+        let done = unsafe { self.prepare_of(batch, job, target, &mut geometries) };
         // (A job that cannot be done lends its list to the next one, too.)
         if rays::cpu_opt() && (done.is_ok() || self.spare.opt2.0) {
             batch.geometry = geometries;
@@ -1242,10 +1249,10 @@ impl Recorder {
         done
     }
 
-    unsafe fn prepare_of(&mut self, batch: &mut Batch, job: &Job, geometries: &mut Vec<Geometry>) -> Result<(), String> {
+    unsafe fn prepare_of(&mut self, batch: &mut Batch, job: &Job, target: &rays::Target, geometries: &mut Vec<Geometry>) -> Result<(), String> {
         let r = self.shared();
         let all = &r.rays;
-        let (room, before) = all.at(job.to).ok_or("a structure without memory of ours")?;
+        let (room, before) = (target.room, target.built);
         let top = job.of.kind == TOP;
         let reuse = rays::cpu_opt();
         let opt = rays::rt_opt();
@@ -1325,14 +1332,25 @@ impl Recorder {
         }
         let descriptors = if reuse { self.spare.descriptions(geometries.len()) } else { Vec::with_capacity(geometries.len()) };
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: descriptors, notes: 0, size: None };
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let form = crate::render::renewed::normals::form();
+        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + form.bytes() * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         if is.small {
             all.counts.small_updated.fetch_add(1, Relaxed);
         }
         let same = before == Some(is);
-        let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
-        all.set_update_scratch(job.to, update_scratch);
+        let place = if (reuse && again && !top) || (opt && same) { all.updated_in(job.to, target, is, kept, top) } else { all.built_in(job.to, target, is, kept, top) };
+        let Some(place) = place else {
+            // Another's by now. (No error: whoever asks would have it built anew with nothing in it, at the same address.)
+            self.spare.targets.remove(&job.to);
+            all.counts.lost.fetch_add(1, Relaxed);
+            r.why("a structure whose address was given to another before it was built");
+            return Ok(());
+        };
+        // (One that came from there is there already.)
+        if cached_scratch == 0 {
+            all.set_update_scratch(job.to, update_scratch);
+        }
         // A structure that may be brought up to date keeps its unpacked indices: they do not change between refits.
         let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0;
         if !top && (!again || !use_ib_cache) {
@@ -1400,7 +1418,7 @@ impl Recorder {
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
                 let mut words = [0; 24];
                 words[..12].copy_from_slice(&rows.map(f32::to_bits));
-                words[12..16].copy_from_slice(&[here, first, i as u32, geometries.len() as u32]);
+                words[12..16].copy_from_slice(&[here, first, i as u32, form.of(geometries.len())]);
                 words[16..20].copy_from_slice(&[g.corners_format(), if g.small() { 12 } else { g.stride() as u32 }, at, g.counts().1]);
                 words[20..].copy_from_slice(&[g.number_bytes(), numbers_from, place, triangles]);
                 let words = RunWords::new(words, reuse);
@@ -1458,9 +1476,9 @@ impl Recorder {
             if !opt || job.again && !again {
                 c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
             }
-            if !opt || job.of_file {
-                c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
-                if job.of_file && same {
+            if !opt || job.file.is_some() {
+                c.of_files.fetch_add(u64::from(job.file.is_some()), Relaxed);
+                if job.file.is_some() && same {
                     c.repeated_files.fetch_add(1, Relaxed);
                 }
             }

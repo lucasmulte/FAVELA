@@ -3,7 +3,7 @@
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
 ## 0.7.2
-Lançador 0.7.2 + motor <!--motor-0.7.2-->**motor a definir**<!--/motor-->, GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.2/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.2/motor)).
+Lançador 0.7.2 + motor <!--motor-0.7.2-->FAVELA nativo (commit [`e7959c9`](motor-nativo/LEIA-ME-FAVELA.md)) e, de reserva, o **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.2/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.2/motor)).
 
 Quem está na 0.6.25 ou mais nova atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 

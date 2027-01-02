@@ -87,7 +87,7 @@ impl Eased {
 }
 
 /// The lens of the last frame the title published, in degrees from bottom to top.
-pub(super) fn lens() -> Option<f32> {
+pub(crate) fn lens() -> Option<f32> {
     let lens = f32::from_bits(LENS.load(Ordering::Relaxed));
     (1.0..=130.0).contains(&lens).then_some(lens)
 }

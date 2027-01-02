@@ -2,7 +2,7 @@
 
 Este programa roda o jogo como um programa do Windows, feito no PC de cada jogador a partir da cópia dele. Nada do jogo vem aqui dentro.
 
-**De onde vem.** Tequila 1.1.0, commit 156812b6 (GPL-3.0-or-later), de recompdev, com o Tequila-FPS até a onda 6, commit 94215122 (GPL-3.0-or-later), de Skalle-Per. O Tequila, por sua vez, usa trabalho de muitos outros. Os créditos e avisos de todos estão em `LICENSE`, `CREDITS.md` e `ATTRIBUTION.md`; no `CREDITS.md` e no `ATTRIBUTION.md` só acertamos o que é nosso. O `D3D12Core.dll` é da Microsoft, com a licença dele em `licenses`.
+**De onde vem.** Tequila 2.0.0, commit 415e0594 (GPL-3.0-or-later), de recompdev, com o Tequila-FPS até a onda 6, commit 94215122 (GPL-3.0-or-later), de Skalle-Per, e seis consertos do VODKA Continued 1.1.6-beta.2 (GPL-3.0-or-later). O Tequila, por sua vez, usa trabalho de muitos outros. Os créditos e avisos de todos estão em `LICENSE`, `CREDITS.md` e `ATTRIBUTION.md`; no `CREDITS.md` e no `ATTRIBUTION.md` só acertamos o que é nosso. O `D3D12Core.dll` é da Microsoft, com a licença dele em `licenses`.
 
 **Licença.** GPL-3.0-or-later. O código completo desta versão é o do commit escrito no `VERSAO.txt`.
 
@@ -20,7 +20,7 @@ Em 30/12/2026, para entrar no FAVELA:
 - nenhum save é apagado: a versão trocada vai para `.antigas` e o save apagado no jogo vai para `.apagadas`, dentro da pasta do save;
 - com `FAVELA_PONTOS_DIR`, um ponto de restauração é feito antes da partida, durante e ao fechar;
 - `LARP_SETTINGS_NAME` dá um arquivo de ajustes próprio, e `LARP_NATIVE_DIR` diz onde fica o que é feito neste PC;
-- o motor comum que vem junto não é mais aberto: nem por falha, nem por escolha no menu. Quem diz isso ao lançador é a linha `RECUSA` e o código de saída, de 80 a 92 (`FAVELA_SEM_CLASSICO=0` volta ao jeito antigo, só para teste);
+- o motor comum não vem mais junto: o Tequila 2.0.0 o tirou. Quando o jogo não abre, quem diz o motivo ao lançador é a linha `RECUSA` e o código de saída, de 80 a 92;
 - tudo é preparado antes de jogar, por `prepare-shaders --native`. O arquivo `preparar.parar` pausa, e `estado` responde se está pronto;
 - `LARP_ADAPTER` aceita também a placa por `VVVV:MMMM`;
 - `fsr4_int8` funciona também com `LARP_FSR_PATH`;
@@ -43,6 +43,19 @@ Em 01/01/2027, ao subir a base para o Tequila 1.1.0 com o Tequila-FPS até a ond
 - em placas RTX 50 o vidro quebrando não é desenhado, porque esse desenho trava a placa; `LARP_BROKEN_GLASS=1` desenha mesmo assim;
 - o modelo automático do Ray Reconstruction passou a ser o D, que deixa menos rastro na pista e nas lanternas;
 - `TEQUILA_FPS_ALL=0` desliga de uma vez as chaves do Tequila-FPS, para comparar. As vagas para as tarefas do jogo são as do Tequila 1.1.0 (`LARP_JOB_ROOM`), e não a `TEQUILA_JOB_ROOM_4X`;
+- esta versão ainda não foi aberta no jogo por nós: passou pelos testes do código.
+
+Em 02/01/2027, ao subir a base para o Tequila 2.0.0 e trazer consertos do VODKA Continued 1.1.6-beta.2:
+
+- do VODKA Continued vieram seis consertos, cada um com a chave que o desliga: reflexo na água com GI Ultra ou reflexo em detalhe total (`LARP_PC_WATER_FULL_RECORD=0`); dois no ray tracing, para um endereço reaproveitado não ser usado pelo dono errado e para pedaços sobrepostos serem recusados (`LARP_PC_RT_OWNERS=0`); o jogo abre mesmo com os endereços baixos picados por mods; a geração de quadros não escreve por cima de uma cópia ainda em uso (`LARP_PC_FG_COPIES_HELD=0`), e devolve a memória das cópias a mais depois de alguns segundos; e um aviso no registro sobre o anel de descritores;
+- vem desligado, e o Tequila liga: sombra do sol calculada em todo ponto (`LARP_SUN_SHADOW_CHEQUERED=0` liga), gente e carros finos e folhas com furos nos reflexos (`LARP_RAY_BODIES=1`, `LARP_RAY_CUTOUTS=1`), gatilho reforçado, estrada e pancadas no DualSense (no F10), e ligar sozinho o HDR do Windows (`LARP_HDR_AUTO=1`). O HDR do Windows continua sendo ligado por quem joga;
+- o sombreamento mais grosso que o jogo pode pedir (VRS) só vale com `LARP_PC_VRS=1`. No Tequila a chave é `LARP_VRS_ALLOW`, que aqui só libera a opção do arquivo de ajustes;
+- o path tracing antigo saiu. No lugar há o VIPT, desligado: quem usava o antigo fica sem, até ligar o novo no F10;
+- o motor Clássico não vem mais;
+- o lugar do contador (F9) tem quatro cantos, em `panel_corner`. O `panel_side` antigo continua valendo enquanto nenhum canto for escolhido;
+- o ajuste de ampliação que derrubou o jogo antes de aparecer a imagem volta sozinho ao que funcionava, também para quem abre pelo lançador;
+- o Apex Neural Rendering, o OptiScaler e os destravadores de geração de quadros não são oferecidos nem carregados;
+- os shaders são preparados de novo uma vez;
 - esta versão ainda não foi aberta no jogo por nós: passou pelos testes do código.
 
 ## Onde estão as mudanças

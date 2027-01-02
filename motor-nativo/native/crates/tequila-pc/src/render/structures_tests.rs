@@ -1,7 +1,7 @@
 //! Structures from the engine's records to what rays hit in them: built, brought up to date, made smaller, traced, and the corners of what was
 //! hit looked up.
 use super::super::super::card::{Radeon, TEST_RADEON};
-use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
+use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, Owner, TOP};
 use super::super::super::records;
 use super::*;
 
@@ -117,6 +117,12 @@ impl Scene {
         let sizes = unsafe { self.d.r.rays.sizes_of(record + 0x28) };
         put(record, sizes);
         (record, self.d.r.rays.take(sizes[0]).expect("memory for a structure"))
+    }
+
+    /// Memory for the same out of one of the game's files, as the engine's entry for it gets.
+    fn of_file(&self, record: usize, source: u64) -> u64 {
+        // SAFETY: the sizes [`Self::record_of`] has written.
+        self.d.r.rays.take_for(unsafe { get(record) }, Some(Owner { record, source })).expect("memory for a file's structure")
     }
 
     /// A buffer of the engine's that takes a size.
@@ -292,7 +298,8 @@ fn shared_packed_inputs_follow_refits_and_same_address_rebuilds() {
     let Some(mut s) = Scene::new("rays-shared-packed") else { return };
     let (plain, packed) = (HIGH + 0x100, HIGH + 0x404);
     let g = s.geometry([53, 6], [3, 6], 0, packed, plain, 12);
-    let [(a, left), (b, right)] = std::array::from_fn(|_| s.record(ALLOW_UPDATE | 4, &[g], 0));
+    let [a, b] = std::array::from_fn(|_| s.record(ALLOW_UPDATE | 4, &[g], 0).0);
+    let [left, right] = [a, b].map(|record| s.of_file(record, 0));
     for frame in 0..4 {
         // Refit moving vertices, then rebuild from different indices at the same
         // address and refit again. Both the ray hit and the pool must follow.
@@ -304,7 +311,7 @@ fn shared_packed_inputs_follow_refits_and_same_address_rebuilds() {
         // SAFETY: two distinct destinations, sharing the test's input ranges.
         unsafe {
             if frame % 2 == 0 {
-                s.d.rec.unpack(&[left, right], &[a, b]);
+                s.d.rec.unpack(&[], &[left, right], &[a, b]);
             } else {
                 s.d.rec.build(&[a, b], &[left, right], &[1, 1]);
             }
@@ -324,6 +331,37 @@ fn shared_packed_inputs_follow_refits_and_same_address_rebuilds() {
     if crate::render::recorder::structures::beside_on() {
         assert_eq!(c.copied.load(Relaxed), 72 * if sharing { 4 } else { 8 });
     }
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+// VODKA Continued 7373b67d, 9014952c (zx3467, Alexey Ivanov; GPL-3.0-or-later).
+#[test]
+fn a_reused_address_of_a_file_has_only_its_new_geometry() {
+    let Some(mut s) = Scene::new("rays-owners") else { return };
+    let places = [HIGH + 0x100, HIGH + 0x200];
+    for (at, z) in places.into_iter().zip([2.0, 7.0]) {
+        s.d.write(at, &corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    }
+    let [first, second] = places.map(|at| {
+        let g = s.geometry([0, 6], [0, 3], 0, 0, at, 12);
+        s.record(4, &[g], 0).0
+    });
+    let old = s.of_file(first, 1);
+    assert!(s.d.r.rays.file_back(old, "gone"));
+    (0..8).for_each(|_| s.d.r.rays.frame());
+    let to = s.of_file(second, 2);
+    assert_eq!(to, old);
+    // What was to be unpacked there before comes too late, also where the memory of its record is the new one's by now. Not even an empty one is built.
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.unpack(&[1, 1], &[old, old], &[first, second]) };
+    assert_eq!(s.d.r.rays.at(to).map(|(_, built)| built), Some(None));
+    assert_eq!(s.d.r.rays.counts.lost.load(Relaxed), 2);
+    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure without memory of ours"), Some(2));
+    // SAFETY: as above.
+    unsafe { s.d.rec.unpack(&[2], &[to], &[second]) };
+    s.top(&[(0.0, 7, to)]);
+    assert_eq!(s.hits()[0], hit(70000, 7.0, 1, 0.0));
     s.d.rec.segment();
     s.d.quiet();
 }
@@ -441,11 +479,12 @@ fn structures_of_the_games_files_are_never_made_smaller() {
     s.d.write(SIZES, &[77, 78, 77, 78]);
     let one = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
     let (of_file, own) = (s.size_object(SIZES), s.size_object(SIZES + 8));
-    let (a, a_at) = s.record(ALLOW_COMPACTION | 4, &[one], of_file);
+    let (a, _) = s.record(ALLOW_COMPACTION | 4, &[one], of_file);
+    let a_at = s.of_file(a, 0);
     let (b, b_at) = s.record(ALLOW_COMPACTION | 4, &[one], own);
     // SAFETY: records of the test's.
     unsafe {
-        s.d.rec.unpack(&[a_at], &[a]);
+        s.d.rec.unpack(&[], &[a_at], &[a]);
         s.d.rec.build(&[b], &[b_at], &[0]);
     }
     s.top(&[(0.0, 1, a_at), (2.0, 2, b_at)]);

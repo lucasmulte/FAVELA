@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 use super::camera;
-use super::natives::{Extra, Native, Natives};
+use super::natives::{BenchNative, Native, Natives};
 use super::world::{World as _, cells, vector};
 use crate::funcoes::bench::anchor::Reached;
 use crate::funcoes::bench::camera::Titulo;
@@ -67,9 +67,9 @@ pub(super) fn tick(n: &Natives<'_>) {
 struct Title<'a>(&'a Natives<'a>);
 
 impl Title<'_> {
-    fn of_player(&self, native: Extra) -> Option<u32> {
+    fn of_player(&self, native: BenchNative) -> Option<u32> {
         let me = self.0.player();
-        (me != [0, 0]).then(|| self.0.extra(native, &mut cells(&me), 2, 1)).flatten().map(|r| r.0[0] as u32)
+        (me != [0, 0]).then(|| self.0.bench(native, &mut cells(&me), 2, 1)).flatten().map(|r| r.0[0] as u32)
     }
 }
 
@@ -82,13 +82,13 @@ impl Titulo for Title<'_> {
         camera::show(self.0, &camera::Pose { at: pose.pos, pitch: pose.rot_deg[0], heading: pose.rot_deg[2], fov: pose.fov.clamp(1.0, 130.0) })
     }
     fn end_camera(&self) {
-        camera::end();
+        camera::end(self.0);
     }
     fn rendered(&self) -> Option<[f32; 3]> {
         self.0.camera()
     }
     fn switching(&self) -> bool {
-        self.0.extra(Extra::IsPlayerSwitchInProgress, &mut cells(&[]), 0, 1).is_some_and(|r| r.0[0] & 0xFF != 0)
+        self.0.bench(BenchNative::IsPlayerSwitchInProgress, &mut cells(&[]), 0, 1).is_some_and(|r| r.0[0] & 0xFF != 0)
     }
     fn focus(&self, at: [f32; 3], speed: [f32; 3]) {
         let (at, speed) = (vector(at), vector(speed));
@@ -111,7 +111,7 @@ impl Titulo for Title<'_> {
         }
     }
     fn rain(&self, rain: f32) {
-        self.0.extra(Extra::SetRain, &mut cells(&[u64::from(rain.to_bits())]), 1, 0);
+        self.0.bench(BenchNative::SetRain, &mut cells(&[u64::from(rain.to_bits())]), 1, 0);
     }
     fn collision(&self, at: [f32; 3]) {
         motor::request_collision(at);
@@ -134,11 +134,11 @@ impl Titulo for Title<'_> {
     fn turn_player(&self, radians: f32) {
         let me = self.0.player();
         if me != [0, 0] {
-            self.0.extra(Extra::SetEntityHeading, &mut cells(&[me[0], me[1], u64::from(radians.to_bits())]), 3, 0);
+            self.0.bench(BenchNative::SetEntityHeading, &mut cells(&[me[0], me[1], u64::from(radians.to_bits())]), 3, 0);
         }
     }
     fn radar(&self, on: bool) -> bool {
-        self.0.extra(Extra::SetShowMinimapOverride, &mut cells(&[u64::from(on)]), 1, 0).is_some()
+        self.0.bench(BenchNative::SetShowMinimapOverride, &mut cells(&[u64::from(on)]), 1, 0).is_some()
     }
     fn player(&self) -> Option<[f32; 3]> {
         motor::player_position()
@@ -148,21 +148,21 @@ impl Titulo for Title<'_> {
     }
     fn reached(&self) -> Reached {
         let pos = motor::player_position();
-        let interior = self.of_player(Extra::GetInteriorFromEntity);
-        let of_interior = |native: Extra| interior.and_then(|i| self.0.extra(native, &mut cells(&[u64::from(i)]), 1, 1)).map(|r| r.0[0] & 0xFF != 0);
-        let inside = of_interior(Extra::IsValidInterior);
+        let interior = self.of_player(BenchNative::GetInteriorFromEntity);
+        let of_interior = |native: BenchNative| interior.and_then(|i| self.0.bench(native, &mut cells(&[u64::from(i)]), 1, 1)).map(|r| r.0[0] & 0xFF != 0);
+        let inside = of_interior(BenchNative::IsValidInterior);
         Reached {
             pos,
-            heading: self.of_player(Extra::GetEntityHeading).map(|h| f32::from_bits(h).to_degrees().rem_euclid(360.0)).filter(|h| h.is_finite()),
+            heading: self.of_player(BenchNative::GetEntityHeading).map(|h| f32::from_bits(h).to_degrees().rem_euclid(360.0)).filter(|h| h.is_finite()),
             in_vehicle: motor::in_vehicle(),
             // (From half a metre over the player's place: under a roof, the floor.)
             ground: pos.and_then(|[x, y, z]| motor::ground_under([x, y, z + 0.5])),
             interior: interior.map(|i| i as i32),
             inside,
-            interior_ready: if inside == Some(true) { of_interior(Extra::IsInteriorReady) } else { None },
-            room: self.of_player(Extra::GetRoomKeyFromEntity),
+            interior_ready: if inside == Some(true) { of_interior(BenchNative::IsInteriorReady) } else { None },
+            room: self.of_player(BenchNative::GetRoomKeyFromEntity),
             camera: self.0.camera(),
-            camera_rot: self.0.extra(Extra::GetFinalRenderedCamRot, &mut cells(&[2]), 1, 2).map(|r| three(&r.0)),
+            camera_rot: self.0.bench(BenchNative::GetFinalRenderedCamRot, &mut cells(&[2]), 1, 2).map(|r| three(&r.0)),
         }
     }
 }

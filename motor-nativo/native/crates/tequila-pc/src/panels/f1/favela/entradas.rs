@@ -5,6 +5,7 @@ use super::{acoes, fora};
 use crate::funcoes::marca;
 use crate::panels::f1::base::core::i18n;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use tequila_input::favela_luz::{self as luz, Mode};
 use tequila_input::favela_som::{self as som, Route, Wireless};
 use tequila_input::favela_teclado as teclado;
@@ -37,7 +38,10 @@ const SOM: &str = "favela.section.sound";
 const PS: &str = "look.section.pad";
 const ENTRADA: &str = "look.section.input";
 
-const OPCOES: [Opcao; 14] = [
+/// How far a trigger is pulled when the game sees it pulled whole.
+const CURSO: &[&str] = &["100", "95", "90", "85", "80", "75", "70", "65", "60", "55", "50"];
+
+const OPCOES: [Opcao; 19] = [
     Opcao { chave: "ds_lightbar", palavras: &["game", "fixed", "off"], padrao: 0, tipo: Tipo::Palavra, aba: CONTROLE, secao: PS },
     Opcao { chave: "ds_lightbar_color", palavras: CORES, padrao: 0, tipo: Tipo::Cor, aba: CONTROLE, secao: PS },
     Opcao { chave: "ds_lightbar_brightness", palavras: PORCENTO, padrao: 10, tipo: Tipo::Porcento, aba: CONTROLE, secao: PS },
@@ -46,6 +50,12 @@ const OPCOES: [Opcao; 14] = [
     Opcao { chave: "ds_audio_content", palavras: &["calls", "calls_radio"], padrao: 1, tipo: Tipo::Palavra, aba: CONTROLE, secao: SOM },
     Opcao { chave: "ds_speaker_volume", palavras: PORCENTO, padrao: 10, tipo: Tipo::Porcento, aba: CONTROLE, secao: SOM },
     Opcao { chave: "ds_bt_haptics", palavras: &["hd", "rumble", "off"], padrao: 0, tipo: Tipo::Palavra, aba: CONTROLE, secao: "look.section.vibration" },
+    // (Of Tequila 2.0.0, where the first three are on by themselves. Here the player asks for them: they change how the pad feels.)
+    Opcao { chave: "ds_trigger_style", palavras: &["ps5", "enhanced"], padrao: 0, tipo: Tipo::Palavra, aba: CONTROLE, secao: PS },
+    Opcao { chave: "ds_road_feel", palavras: &["off", "normal", "strong"], padrao: 0, tipo: Tipo::Palavra, aba: CONTROLE, secao: "look.section.vibration" },
+    Opcao { chave: "ds_knocks", palavras: DESLIGA_LIGA, padrao: 0, tipo: Tipo::Palavra, aba: CONTROLE, secao: "look.section.vibration" },
+    Opcao { chave: "pad_trigger_full_left", palavras: CURSO, padrao: 0, tipo: Tipo::Porcento, aba: CONTROLE, secao: ENTRADA },
+    Opcao { chave: "pad_trigger_full_right", palavras: CURSO, padrao: 0, tipo: Tipo::Porcento, aba: CONTROLE, secao: ENTRADA },
     Opcao { chave: "mnk_aim_mult", palavras: &["0.5", "0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.25", "1.5"], padrao: 5, tipo: Tipo::Vezes, aba: TECLADO, secao: "look.section.mouse" },
     Opcao { chave: "mnk_auto_sprint", palavras: DESLIGA_LIGA, padrao: 0, tipo: Tipo::Palavra, aba: TECLADO, secao: ENTRADA },
     Opcao { chave: "mnk_walk", palavras: &["hold", "toggle"], padrao: 0, tipo: Tipo::Palavra, aba: TECLADO, secao: ENTRADA },
@@ -59,9 +69,55 @@ pub(super) fn chaves() -> Vec<crate::settings::chaves::Chave> {
         "ds_police" => Some("LARP_DS_POLICE"),
         "ds_bt_haptics" => Some("LARP_DS_BT_HAPTICS"),
         "ds_lightbar" => Some("LARP_DS_LIGHTBAR"),
-        _ => None,
+        _ => da_abertura(chave),
     };
     OPCOES.iter().map(|o| crate::settings::chaves::Chave { chave: o.chave, valores: o.palavras.to_vec(), variavel: variavel(o.chave), funciona: true }).collect()
+}
+
+/// The variable a part of the program reads once for this row, when it begins: the row counts from the next start on.
+fn da_abertura(chave: &str) -> Option<&'static str> {
+    match chave {
+        "ds_trigger_style" => Some("LARP_DS_TRIGGER_STYLE"),
+        "ds_road_feel" => Some("LARP_DS_ROAD_FEEL"),
+        "ds_knocks" => Some("LARP_DS_KNOCKS"),
+        "pad_trigger_full_left" | "pad_trigger_full_right" => Some(CURSOS),
+        _ => None,
+    }
+}
+
+/// Both triggers' in one: `100,70`.
+const CURSOS: &str = "LARP_TRIGGER_FULL_AT";
+
+/// What a text of [`CURSOS`] says of each.
+fn cursos(dito: &str) -> [String; 2] {
+    let (esquerdo, direito) = dito.split_once(',').unwrap_or((dito, dito));
+    [esquerdo, direito].map(|p| p.trim().to_owned())
+}
+
+/// What one of these variables was before this menu gave it anything: somebody set it outside.
+fn de_fora(variavel: &'static str) -> Option<String> {
+    static VISTAS: Mutex<Vec<(&str, Option<String>)>> = Mutex::new(Vec::new());
+    let mut vistas = VISTAS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, vista)) = vistas.iter().find(|(v, _)| *v == variavel) {
+        return vista.clone();
+    }
+    let vista = std::env::var(variavel).ok().filter(|v| !v.trim().is_empty());
+    vistas.push((variavel, vista.clone()));
+    vista
+}
+
+/// Gives a variable that is read when its part begins what the row says.
+fn da_na_abertura(chave: &str, variavel: &'static str, palavra: &str) {
+    let valor = match chave {
+        "pad_trigger_full_left" | "pad_trigger_full_right" => {
+            let mut ambos = cursos(&std::env::var(CURSOS).unwrap_or_default()).map(|p| if p.is_empty() { "100".to_owned() } else { p });
+            ambos[usize::from(chave.ends_with("right"))] = palavra.to_owned();
+            ambos.join(",")
+        }
+        _ => palavra.to_owned(),
+    };
+    // SAFETY: Windows has a lock of its own for these.
+    unsafe { std::env::set_var(variavel, valor) };
 }
 
 const MARCAR: &str = "mark_now";
@@ -127,7 +183,12 @@ fn vale(chave: &str, palavra: &str) {
         "mnk_walk" => teclado::set_walk_toggles(palavra == "toggle"),
         "mnk_ignore_with_pad" => teclado::set_pad_alone(liga),
         "mnk_steer_ramp" => teclado::set_steer_ramp(liga),
-        _ => marca::usa_tecla(palavra),
+        "mark_key" => marca::usa_tecla(palavra),
+        _ => {
+            if let Some(variavel) = da_abertura(chave) {
+                da_na_abertura(chave, variavel, palavra);
+            }
+        }
     }
 }
 
@@ -171,7 +232,8 @@ impl Entradas {
                 "dynamic" | "auto" => "game".to_owned(),
                 _ => "fixed".to_owned(),
             }),
-            _ => None,
+            "pad_trigger_full_left" | "pad_trigger_full_right" => de_fora(CURSOS).and_then(|v| serve(opcao, &cursos(&v)[usize::from(opcao.chave.ends_with("right"))])),
+            _ => da_abertura(opcao.chave).and_then(de_fora).and_then(|v| serve(opcao, v.trim())),
         };
         palavra.and_then(|p| opcao.palavras.iter().find(|q| **q == p)).unwrap_or(&opcao.palavras[opcao.padrao])
     }
@@ -194,6 +256,8 @@ impl Entradas {
             match opcao.chave {
                 "ds_lightbar" if self.escrita(opcao).is_none() => luz::set_mode(None),
                 "ds_lightbar_color" if self.escrita(opcao).is_none() => luz::forget_colour(),
+                // (What somebody set outside stays as it is.)
+                chave if da_abertura(chave).and_then(de_fora).is_some() && self.escrita(opcao).is_none() => {}
                 _ => {
                     let (palavras, at) = self.valores(opcao);
                     vale(opcao.chave, &palavras[at]);
@@ -265,6 +329,30 @@ impl fora::Parte for Entradas {
 mod testes {
     use super::fora::Parte;
     use super::*;
+
+    #[test]
+    fn what_a_part_reads_as_it_begins_gets_its_variable() {
+        let _so = crate::settings::alone();
+        let antes: Vec<_> = ["LARP_DS_TRIGGER_STYLE", CURSOS].map(|v| (v, std::env::var(v).ok())).into();
+        // SAFETY: `alone` keeps the other tests of the settings away, and Windows has a lock of its own for these.
+        let poe = |v: &str, valor: Option<&str>| unsafe { valor.map_or_else(|| std::env::remove_var(v), |valor| std::env::set_var(v, valor)) };
+        antes.iter().for_each(|(v, _)| poe(v, None));
+        let pasta = std::env::temp_dir().join(format!("favela-abertura-{}", std::process::id()));
+        std::fs::create_dir_all(&pasta).unwrap();
+        let parte = Entradas { ajustes: pasta.join("settings-nativo.ini") };
+        let so = |chave: &str| matches!(chave, "ds_trigger_style" | "pad_trigger_full_left" | "pad_trigger_full_right");
+        let agora = |v: &str| std::env::var(v).unwrap();
+        // Nothing chosen: the triggers are the PS5's, and every pull is as long as it is.
+        parte.vale_de(&so);
+        assert_eq!((agora("LARP_DS_TRIGGER_STYLE"), agora(CURSOS)), ("ps5".to_owned(), "100,100".to_owned()));
+        std::fs::write(pasta.join("settings.ini"), "[menu]\nds_trigger_style = enhanced\npad_trigger_full_right = 70\n").unwrap();
+        parte.vale_de(&so);
+        assert_eq!((agora("LARP_DS_TRIGGER_STYLE"), agora(CURSOS)), ("enhanced".to_owned(), "100,70".to_owned()));
+        for (v, valor) in &antes {
+            poe(v, valor.as_deref());
+        }
+        std::fs::remove_dir_all(pasta).unwrap();
+    }
 
     #[test]
     fn the_older_engines_choices_are_these_rows() {

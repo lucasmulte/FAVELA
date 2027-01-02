@@ -937,6 +937,16 @@ static DEFERRED: AtomicBool = AtomicBool::new(false);
 /// plays the haptics, the pad speaker and the PS5 feel itself.
 pub const DUALSENSE_MOD: [&str; 2] = ["dualsense-ps5.dll", "dualsense_ps5.dll"];
 
+/// Whether haptics stream to a DualSense now.
+pub(super) fn streams() -> bool {
+    streaming(false) || streaming(true)
+}
+
+/// Whether the DualSense's stream runs: for the haptics, and with the in-game strength at 0 (`feedback` off) still for its speaker.
+fn runs(feedback: bool, speaker: bool) -> bool {
+    feedback || speaker
+}
+
 /// Whether haptics stream to a DualSense on this link now: its output
 /// reports must then leave the rumble-emulation bits clear.
 pub(super) fn streaming(bluetooth: bool) -> bool {
@@ -1955,8 +1965,8 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             let mut applied = crate::Feedback::current();
-            // FAVELA: the voices play on where the vibration is at 0.
-            let mut running = applied.enabled() || crate::favela_som::takes();
+            // FAVELA: the voices play on where the vibration is at 0, as the game's own sounds for the speaker do.
+            let mut running = super::runs(applied.enabled(), super::speaker_on());
             if running {
                 client.Start()?;
                 set_playing(true);
@@ -1974,6 +1984,8 @@ mod player {
             let mut speaker_frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut hum = Hum::default();
+            let mut road = larp_triggers::road::Road::default();
+            let mut knocks = larp_triggers::knocks::Knocks::default();
             let mut band = Band::new();
             // GIN TONIC AMERICA / VODKA 0.9.2's chain (`crate::gin_feel`), unless LARP_DS_GIN_FEEL=0.
             let gin = crate::gin_feel::enabled();
@@ -2002,18 +2014,18 @@ mod player {
                     break;
                 }
                 let now = crate::Feedback::current();
-                let runs = now.enabled() || crate::favela_som::takes();
-                if now != applied || runs != running {
+                let run = super::runs(now.enabled(), super::speaker_on());
+                if now != applied || run != running {
+                    // What waits at the endpoint goes. The speaker's route stays while the stream does.
                     if running {
-                        set_playing(false);
                         let _ = client.Stop();
                         let _ = client.Reset();
                     }
-                    if runs {
+                    if run {
                         client.Start()?;
-                        set_playing(true);
                     }
-                    (applied, running) = (now, runs);
+                    set_playing(run);
+                    (applied, running) = (now, run);
                 }
                 if running && crate::favela_som::takes() {
                     crate::favela_som::sounded();
@@ -2063,11 +2075,12 @@ mod player {
                     }
                     (0, 0.0)
                 };
-                let motors = motors();
+                let feels = applied.enabled();
+                let motors = if feels { motors() } else { (0.0, 0.0) };
                 let humming = motors != (0.0, 0.0);
                 // GIN: the filter and the limit play out after the last sound.
                 let draining = gin && gin_band.busy([motors.0, motors.1]);
-                let got = got_haptics.max(got_speaker).max(if humming || draining { want } else { 0 });
+                let got = got_haptics.max(got_speaker).max(if humming || draining || feels && (road.plays() || knocks.plays()) { want } else { 0 });
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
@@ -2078,6 +2091,10 @@ mod player {
                     };
                     frames[got_haptics..got].fill([0.0; 2]);
                     at_strength(&mut frames[..got_haptics], crate::vibration::haptics_scale());
+                    if feels {
+                        knocks.add(&mut frames[..got], 1.0 / gain);
+                        road.add(&mut frames[..got], 1.0 / gain);
+                    }
                     if gin {
                         let boost = crate::gin_feel::boost();
                         let asked = [motors.0, motors.1];
@@ -2320,6 +2337,8 @@ mod player {
 
         let mut band = Band::new();
         let mut hum = Hum::default();
+        let mut road = larp_triggers::road::Road::default();
+        let mut knocks = larp_triggers::knocks::Knocks::default();
         let gin = crate::gin_feel::enabled();
         let mut gin_band = crate::gin_feel::Band::new();
         let (mut rise, mut settle) = (crate::gin_feel::Rise::default(), crate::gin_feel::Rise::default());
@@ -2340,20 +2359,20 @@ mod player {
         // FAVELA: the voices play on where the vibration is at 0, and `LARP_DS_BT_HAPTICS` can leave the actuators out.
         let fine = || crate::favela_som::wireless() == crate::favela_som::Wireless::Fine;
         let mut envelope = crate::favela_som::Envelope::default();
-        let initial_enabled = crate::Feedback::current().enabled() || crate::favela_som::takes();
+        let initial_enabled = crate::Feedback::current().enabled();
         let initial_want_speaker = encoder.is_some()
-            && initial_enabled
             && super::speaker_on()
             && BT_SPEAKER.load(Ordering::Relaxed)
             && !link.headphones();
-        BLUETOOTH_STREAMING.store(initial_enabled && fine(), Ordering::Release);
+        let initial_run = super::runs(initial_enabled, initial_want_speaker);
+        BLUETOOTH_STREAMING.store(initial_run && fine(), Ordering::Release);
         set_bt_speaker_live(initial_want_speaker);
         // Give the BT reader thread a brief window to send the `0x31` haptics-mode
         // and speaker-routing report before the first `0x32`/`0x35` stream packet.
         std::thread::sleep(Duration::from_millis(20));
 
         let short_waits = !std::env::var("LARP_DS_BT_WAIT_OPT").is_ok_and(|v| v.trim() == "0");
-        let mut feedback = initial_enabled;
+        let mut feedback = initial_run;
         let mut next = Instant::now();
         if encoder.is_some() && super::speaker_on() && BT_SPEAKER.load(Ordering::Relaxed)
         {
@@ -2381,23 +2400,23 @@ mod player {
             {
                 break;
             }
-            let enabled = crate::Feedback::current().enabled() || crate::favela_som::takes();
-            feedback = enabled;
+            let enabled = crate::Feedback::current().enabled();
             let wireless = crate::favela_som::wireless();
             let actuators = wireless == crate::favela_som::Wireless::Fine;
-            BLUETOOTH_STREAMING.store(enabled && actuators, Ordering::Release);
             let headphones = link.headphones();
             // (The pad takes what is sent now: "on the pad alone" may leave the PC silent.)
-            if failed == 0 && enabled && !headphones && encoder.is_some() && BT_SPEAKER.load(Ordering::Relaxed) && crate::favela_som::takes() {
+            if failed == 0 && !headphones && encoder.is_some() && BT_SPEAKER.load(Ordering::Relaxed) && crate::favela_som::takes() {
                 crate::favela_som::sounded();
             }
             let want_speaker = encoder.is_some()
-                && enabled
                 && super::speaker_on()
                 && BT_SPEAKER.load(Ordering::Relaxed)
                 && !headphones;
-            set_bt_speaker_live(want_speaker);
-            if !enabled {
+            let run = super::runs(enabled, want_speaker);
+            feedback = run;
+            BLUETOOTH_STREAMING.store(run && actuators, Ordering::Release);
+            set_bt_speaker_live(want_speaker && run);
+            if !run {
                 clear_rings();
                 speaker_flowing = false;
                 speaker_tail = 0;
@@ -2416,14 +2435,21 @@ mod player {
             frames[got..].fill([0.0; 2]);
             at_strength(&mut frames[..got], crate::vibration::haptics_scale());
             let mut gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+            if enabled {
+                knocks.add(&mut frames, 1.0 / gain);
+            }
+            // (The road is too fine for the motors: it is left to the actuators.)
             let (heavy, light) = match wireless {
                 crate::favela_som::Wireless::Motors => envelope.update(&frames, gain),
                 _ => (0, 0),
             };
             WIRELESS_MOTORS.store(u32::from(heavy) << 16 | u32::from(light), Ordering::Relaxed);
+            if enabled {
+                road.add(&mut frames, 1.0 / gain);
+            }
             let samples = if gin {
                 let boost = crate::gin_feel::boost();
-                let asked = motors();
+                let asked = if enabled { motors() } else { (0.0, 0.0) };
                 let asked = [asked.0, asked.1];
                 let mut out = [0i8; crate::playstation::HAPTICS_SAMPLES];
                 for (chunk, pair) in frames.chunks_exact_mut(BT_STEP).zip(out.chunks_exact_mut(2)) {
@@ -2440,7 +2466,7 @@ mod player {
                 let _ = gain;
                 out
             } else {
-                hum.add(&mut frames, motors(), 1.0 / gain);
+                hum.add(&mut frames, if enabled { motors() } else { (0.0, 0.0) }, 1.0 / gain);
                 bluetooth_samples(&mut band, &frames, gain)
             };
 
@@ -2975,6 +3001,13 @@ mod tests {
         assert_eq!(resumed.motors(10, 20).speeds(), (10, 20));
         playstation::keep(resumed, active);
         assert_eq!(playstation::triggers(), active);
+    }
+
+    #[test]
+    fn the_speaker_plays_on_when_the_strength_is_0() {
+        assert!(runs(true, false) && runs(true, true));
+        assert!(runs(false, true), "the speaker is no vibration");
+        assert!(!runs(false, false), "nothing to play");
     }
 
     #[test]

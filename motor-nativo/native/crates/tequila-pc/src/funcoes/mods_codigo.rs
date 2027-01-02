@@ -22,12 +22,17 @@ pub(crate) fn pasta() -> Option<PathBuf> {
         tracing::warn!("mods: LARP_MODS_DIR refused, it is not an absolute path: {}", named.display());
         return None;
     }
-    Some(named)
+    Some(crate::mods::absolute_dir(named))
 }
 
 /// Of the folders `dirs` only the launcher's, if it wants no other to be read.
 pub(crate) fn so_a_nossa(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
-    only(dirs, pasta().as_deref(), on("LARP_MODS_DIR_ONLY"))
+    only(dirs, pasta().as_deref(), so_a_do_lancador())
+}
+
+/// Whether the launcher wants no folder of mods read but its own.
+pub(crate) fn so_a_do_lancador() -> bool {
+    on("LARP_MODS_DIR_ONLY")
 }
 
 fn only(mut dirs: Vec<PathBuf>, named: Option<&Path>, only: bool) -> Vec<PathBuf> {
@@ -82,7 +87,6 @@ pub(crate) fn deixado(path: &Path) {
 }
 
 pub(crate) fn duplicado(path: &Path) {
-    tracing::info!("mods: {} is left out: one of that name comes from an earlier folder", path.display());
     mods_result::codigo_arquivo(path, CodeResult::Duplicado);
 }
 

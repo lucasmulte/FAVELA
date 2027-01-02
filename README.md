@@ -120,7 +120,7 @@ A lista completa está em [Recursos](docs/RECURSOS.md). <a id="conhecidos"></a>O
 
 ## Novidades
 
-**Versão 0.7.2**, com o motor <!--motor-0.7.2-->**motor a definir**<!--/motor-->:
+**Versão 0.7.2**, com o motor <!--motor-0.7.2-->FAVELA nativo (commit [`e7959c9`](motor-nativo/LEIA-ME-FAVELA.md)) e, de reserva, o **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Tequila 2.0.0 e seis consertos do Vodka Continued 1.1.6 Beta 2** no motor nativo: quedas, imagem, memória de vídeo e trabalho do processador.
 - **Novo no F10:** ajustar ao meu PC, liberar memória da placa, câmera livre para fotos, sentir o asfalto no DualSense e o path tracing VIPT, que vem desligado.

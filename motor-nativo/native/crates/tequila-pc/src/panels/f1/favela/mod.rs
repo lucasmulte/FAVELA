@@ -4,6 +4,7 @@
 //!
 //! It is the menu there is, unless `LARP_F1_MENU=1` or `FAVELA_F10=0` ask for another (for a comparison).
 pub(super) mod abas;
+pub(in crate::panels::f1) mod ajusta;
 pub(in crate::panels) mod acoes;
 mod arte;
 pub(in crate::panels::f1) mod busca;
@@ -135,6 +136,7 @@ pub(in crate::panels::f1) fn instala(path: &Path) {
         aparencia.vale(&|_| true);
         fora::registra(Box::new(aparencia));
         fora::registra(Box::new(instalados::Instalados));
+        fora::registra(Box::new(ajusta::Ajusta));
         vigia::comeca(path);
     }
     // (The letters and the pictures come from the disk: read once, away from the game.)

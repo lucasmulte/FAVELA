@@ -136,7 +136,7 @@ const MAPA: &[(&str, &[(&str, &[&str])])] = &[
     (
         "menu.tab.nvidia",
         &[
-            ("menu.section.upscaling", &["upscaler", "upscaler_mode", "upscaler_sharpening", "exp_sharpener_cas", "ray_reconstruction", "+sharpener", "+dlss_preset", "+ray_reconstruction", "+rr_preset", "+fsr4_int8"]),
+            ("menu.section.upscaling", &["upscaler", "upscaler_mode", "upscaler_sharpening", "exp_sharpener_cas", "ray_reconstruction", "+sharpener", "+dlss_preset", "+ray_reconstruction", "+rr_preset", "+fsr4_int8", "fsr_version"]),
             ("favela.section.neural", &["*dlss5", "neural_rendering_scale"]),
             ("menu.section.frame_generation", &["frame_generation", "frame_generation_target", "frame_generator", "frame_generation_backend", "+fg_backend", "+cutscene_gate", "+movie_gate"]),
             ("menu.section.latency", &["reflex", "reflex_sleep_limit", "frame_warp", "frame_warp_reach", "anti_lag", "anti_lag_max_fps", "xell"]),
@@ -289,7 +289,7 @@ const MAPA: &[(&str, &[(&str, &[&str])])] = &[
     (
         "menu.tab.ray_tracing",
         &[
-            ("menu.section.rays", &["+ray_tracing", "+path_tracing", "+standalone_rtao", "beer_rr", "bvh_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("menu.section.rays", &["+ray_tracing", "+vipt", "+vipt_profile", "+vipt_split", "+path_tracing", "+standalone_rtao", "beer_rr", "water_steady", "water_brightness", "water_sharpness", "bvh_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
             ("menu.section.ray_shadows", &["+distant_rt_shadows", "rt_directional_shadows", "rt_dynamic_shadows", "rt_local_shadows", "rt_lod_light_shadows"]),
         ],
     ),
@@ -346,13 +346,13 @@ const MAPA: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             // (How large it is and how much it covers: `aparencia`.)
-            ("favela.section.menu", &["*text"]),
+            ("favela.section.menu", &["menu_key", "*text"]),
             (
                 "favela.section.sound",
                 &["+audio_device", "+audio_volume", "+audio_mute_background", "+audio_speakers", "+audio_latency", "+audio_cores", "+audio_realtime", "+dsp_gain"],
             ),
             ("favela.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
-            ("favela.section.photos", &["+screenshot_folder", "+achievements"]),
+            ("favela.section.photos", &["photo_mode", "+screenshot_folder", "+achievements"]),
         ],
     ),
     (
@@ -386,6 +386,10 @@ const DA_NEURAL: &[&str] = &["nr_preset", "nr_style", "nr_intensity", "nr_struct
 /// Whether this engine answers a row of the menu's own file at all.
 pub(super) fn vale(i: usize) -> bool {
     let chave = extra::STARTS[i].key;
+    // (VIPT has taken its place: the row would change nothing.)
+    if chave == "path_tracing" && !crate::settings::old_path_tracing() {
+        return false;
+    }
     !FORA.contains(&chave) && !do_outro_painel(chave) && f1::base::ready::start(chave)
 }
 
@@ -410,7 +414,7 @@ fn especiais(chave: &str) -> Option<Vec<Item>> {
         "*troca_botoes" => Some(super::troca::DO_CONTROLE.map(|l| Item::Favela(Nosso::Troca(l))).to_vec()),
         "*desfazer_teclas" => um(Item::Favela(Nosso::Troca(super::troca::Linha::DesfazTeclas))),
         "*contador" => um(Item::Favela(Nosso::Ajuste("overlay_mode"))),
-        "*contador_lado" => um(Item::Favela(Nosso::Ajuste("panel_side"))),
+        "*contador_lado" => um(Item::Favela(Nosso::Ajuste("panel_corner"))),
         "*contador_tamanho" => um(Item::Favela(Nosso::Ajuste("panel_scale"))),
         "*contador_fundo" => um(Item::Favela(Nosso::Ajuste("panel_opacity"))),
         "*exportar" => um(Item::Export),

@@ -157,12 +157,6 @@ pub(super) fn recusa(erro: anyhow::Error, senao: Motivo) -> i32 {
     recusa.motivo.codigo()
 }
 
-/// Se o jogo abre só por este motor. É assim, a não ser que `FAVELA_SEM_CLASSICO=0` peça o contrário para um teste: nenhuma falha, escolha guardada ou
-/// pedido de dentro do jogo leva ao motor que o Tequila traz junto.
-pub(crate) fn so_este_motor() -> bool {
-    std::env::var("FAVELA_SEM_CLASSICO").map_or(true, |v| v.trim() != "0")
-}
-
 /// O programa do jogo é compilado para processadores com tudo isto. Este aqui não é: ele confere antes, para nada cair sem explicação.
 pub(super) fn processador() -> Result<()> {
     let falta = sem([
@@ -401,7 +395,7 @@ fn responde(paths: &[PathBuf]) -> Result<Estado> {
     };
     let game = super::resolve_game_exe(paths, config.game_dir.as_deref())?;
     let title = game.parent().map(Path::to_owned).unwrap_or_default();
-    let settings = ajustes(crate::translate::settings_path(&config, &[title]));
+    let settings = ajustes(super::title::settings_path(&config, Some(&title)));
     let var = |nome: &str| std::env::var(nome).ok();
     let options = super::card::options(&super::settings_text(&settings), var("LARP_CVV").as_deref(), var("LARP_ADAPTER").as_deref());
     let selected = match super::preflight::ask(options) {

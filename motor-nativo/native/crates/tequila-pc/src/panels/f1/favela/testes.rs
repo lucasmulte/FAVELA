@@ -116,7 +116,7 @@ fn the_groups_and_tabs_are_ours_and_every_row_is_in_one() {
         }
         assert!(!abas::vale(extra::start("mfg_unlocker").unwrap()) && abas::vale(extra::start("ray_tracing").unwrap()));
         // The panel of F9 is the one these rows are about.
-        for chave in ["overlay_mode", "panel_side", "panel_scale", "panel_opacity"] {
+        for chave in ["overlay_mode", "panel_corner", "panel_scale", "panel_opacity"] {
             let linha = Nosso::Ajuste(chave);
             assert!(todos.contains(&Item::Favela(linha)));
             let (n, _) = super::acoes::valores(linha).unwrap();

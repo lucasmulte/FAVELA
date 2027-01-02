@@ -86,7 +86,7 @@ fn aviso(at: usize) -> Option<&'static str> {
 /// Whether the player has that key for something else of this menu's: marking a moment, the panel of F9, a picture, the reader. The window has it first.
 fn e_de_outro(vk: u8) -> bool {
     let tecla = usize::from(vk);
-    vk != 0 && (crate::funcoes::marca::e_a_tecla(tecla) || crate::panels::is_overlay_key(tecla) || crate::screenshot::is_key(tecla) || crate::voz::leitor::tem_a_tecla(vk))
+    vk != 0 && (crate::funcoes::marca::e_a_tecla(tecla) || crate::panels::is_overlay_key(tecla) || crate::screenshot::is_key(tecla) || crate::voz::leitor::tem_a_tecla(vk) || crate::scene::photo::is_key(tecla, true))
 }
 
 /// Whether the pad's word at `at` is a button that opens this menu already, so that the window never sees it: PS or Guide, held alone.

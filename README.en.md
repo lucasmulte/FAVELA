@@ -120,7 +120,7 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.7.2**, with the engine <!--motor-0.7.2-->**motor a definir**<!--/motor-->:
+**Version 0.7.2**, with the engine <!--motor-0.7.2-->FAVELA native (commit [`e7959c9`](motor-nativo/LEIA-ME-FAVELA.md)) and, in reserve, **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
 
 - **Tequila 2.0.0 and six fixes of Vodka Continued 1.1.6 Beta 2** in the native engine: crashes, picture, video memory and processor work.
 - **New in F10:** fit to my PC, free the card's memory, a free camera for photos, the road felt in the DualSense, and VIPT path tracing, which is off by default.

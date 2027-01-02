@@ -30,6 +30,8 @@ pub enum Target {
     /// The render size while an upscaler of ours answers the title's, as
     /// a part of the output size (`apps/larp` `fsr_render_size`).
     UpscalerScale,
+    /// The version FSR upscales with: 0 the one AMD's library picks, 3.1 FSR 3.1.
+    FsrVersion,
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
@@ -66,6 +68,10 @@ pub enum Target {
     RayReconstruction,
     PathTracing,
     StandaloneRtao,
+    /// VIPT's path traced light, which of its profiles, and whether the left half of the picture keeps the game's own.
+    Vipt,
+    ViptProfile,
+    ViptSplit,
     /// DLSS's model, as NGX's number for it (11 K, 13 M); not chosen: M, and K at the full size.
     DlssPreset,
     /// Ray Reconstruction's (4 D, 5 E); not chosen: the library's own choice.
@@ -154,14 +160,15 @@ pub enum Target {
     ColorFilter,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
-    /// Which top corner the F9 performance overlay sits in
-    /// (`larp_gpu::overlay::ask_panel_side`): 0 left, 1 right.
-    PanelSide,
+    /// The corner of the F9 performance overlay: 1 is the right side, 2 the bottom.
+    PanelCorner,
     /// How much of the performance overlay there is: 0 none, 1 the strip, 2 the small panel, 3 all. Kept from one start to the next.
     /// Not chosen: as the launcher's switch says. (The two after VK v0.9.1, `perf_overlay` and `panel_key`, GPL-3.0-or-later.)
     OverlayMode,
     /// A key of the program's own, by Windows' number for it (0: none), and which it is unless chosen.
     OverlayKey,
+    /// ... and the one that opens the menu, which there always is.
+    MenuKey,
     FirstPersonKey,
     /// The title's own 1P/3P button prompt: 0 as the title has it (none), 1 offered from the start on.
     FirstPersonPrompt,
@@ -195,6 +202,8 @@ pub enum Ours {
     SkipStart,
     /// Where pictures of the screen go: 0 the player's data, 1 Windows' Pictures, 2 Videos/Captures.
     ScreenshotFolder,
+    /// The End key stops the world and frees the camera (`scene/photo.rs`).
+    PhotoMode,
     /// How loud what the reverbs give is.
     SpeakerVolume,
     /// The output the sound goes to, by its place in the list of them the program has in this run (the file names it by Windows' name for it).
@@ -221,8 +230,16 @@ pub enum Ours {
     PauseBars,
     /// The title's bars above and below its scenes.
     CutsceneBars,
+    /// No pictures are generated while a cutscene plays.
+    CutsceneGate,
     /// Light from walls and floors is kept from more frames, and steadier (`render::renewed`): 0 the title's own way, 1 on.
     SteadyLight,
+    /// With Max Ray Tracing, lamps in water are gathered over frames and do not flash (`render::raw`): 0 off to 3.
+    WaterSteady,
+    /// How bright those lamps are shown there, 1 to 4 times as they are.
+    WaterBrightness,
+    /// From spread and smooth (0) to as the rays found them (4).
+    WaterSharpness,
     /// Threads that compile pipelines before play (0: all but two).
     PreloadWorkers,
     /// The light of the finished picture on a screen in HDR, times this.
@@ -277,6 +294,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => None,
+            Target::FsrVersion => Some("auto"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
@@ -285,7 +303,8 @@ impl Target {
             Target::NrColorTone => Some("100%"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::RayReconstruction | Target::PathTracing | Target::StandaloneRtao | Target::Fsr4Int8 => Some("off"),
+            Target::RayReconstruction | Target::PathTracing | Target::StandaloneRtao | Target::Vipt | Target::ViptSplit | Target::Fsr4Int8 => Some("off"),
+            Target::ViptProfile => Some("normal"),
             Target::DlssPreset => Some("m, k on RTX 20 and 30"),
             Target::RrPreset => Some("auto"),
             Target::NeuralRendering => Some("off"),
@@ -314,9 +333,10 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
-            Target::PanelSide => Some("left"),
+            Target::PanelCorner => Some("top-left"),
             Target::OverlayMode => Some("launcher"),
             Target::OverlayKey => Some("f9"),
+            Target::MenuKey => Some("f10"),
             Target::FirstPersonKey => Some("f7"),
             Target::FirstPersonPrompt => Some("off"),
             Target::BeerRr => Some("off"),
@@ -337,6 +357,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
+            | Target::FsrVersion
             | Target::Reflex
             | Target::FrameWarp
             | Target::FrameWarpReach
@@ -354,6 +375,9 @@ impl Target {
             | Target::RayReconstruction
             | Target::PathTracing
             | Target::StandaloneRtao
+            | Target::Vipt
+            | Target::ViptProfile
+            | Target::ViptSplit
             | Target::DlssPreset
             | Target::RrPreset
             | Target::Fsr4Int8
@@ -383,9 +407,10 @@ impl Target {
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
-            | Target::PanelSide
+            | Target::PanelCorner
             | Target::OverlayMode
             | Target::OverlayKey
+            | Target::MenuKey
             | Target::FirstPersonKey
             | Target::FirstPersonPrompt
             | Target::BeerRr
@@ -405,7 +430,9 @@ impl Ours {
     /// What it is if nothing is chosen.
     pub const fn usual(self) -> &'static str {
         match self {
-            Self::DolbyVision | Self::SteadyLight => "off",
+            Self::DolbyVision | Self::SteadyLight | Self::WaterSteady => "off",
+            Self::WaterBrightness => "100%",
+            Self::WaterSharpness => "normal",
             Ours::PadFirstPerson => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
@@ -423,7 +450,7 @@ impl Ours {
             Ours::FrameGenerationTarget => "monitor",
             Ours::FrameGenerationBackend => "auto",
             Ours::AntiLag | Ours::AntiLagMaxFps | Ours::ReflexSleepLimit | Ours::Xell => "off",
-            Ours::Pace | Ours::PauseIdle | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
+            Ours::PhotoMode | Ours::Pace | Ours::PauseIdle | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch | Ours::CutsceneGate => "off",
         }
     }
 }
@@ -726,6 +753,21 @@ scene_levels!(
 
 /// What `dlss_preset = card` counts as: no model of NVIDIA's has this number.
 pub const DLSS_BY_CARD: u32 = 0xFFFF_FF00;
+const WATER_BRIGHTNESS: &[Choice] = &[
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+    c("175%", 1.75),
+    c("200%", 2.0),
+    c("225%", 2.25),
+    c("250%", 2.5),
+    c("275%", 2.75),
+    c("300%", 3.0),
+    c("325%", 3.25),
+    c("350%", 3.5),
+    c("375%", 3.75),
+    c("400%", 4.0),
+];
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// Depth of field: also in cutscenes alone. (Off stays first and on last, as in a switch.)
 const DEPTH_OF_FIELD: &[Choice] = &[c("off", 0.0), c("cutscenes", 2.0), c("on", 1.0)];
@@ -749,6 +791,8 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+/// `panel_corner`, by the words of `LARP_PANEL_CORNER`.
+const PANEL_CORNERS: &[Choice] = &[c("top-left", 0.0), c("top-right", 1.0), c("bottom-left", 2.0), c("bottom-right", 3.0)];
 const PANEL_SCALES: &[Choice] = &[
     c("75%", 0.75),
     c("100%", 1.0),
@@ -846,9 +890,7 @@ const VOLUMES: &[Choice] = &[
     c("100%", 100.0),
 ];
 
-/// The F9 overlay's corner.
-const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
-/// ... its sizes, in the order its key goes through them ...
+/// The F9 overlay's sizes, in the order its key goes through them ...
 const OVERLAY_MODES: &[Choice] = &[c("off", 0.0), c("mini", 1.0), c("simple", 2.0), c("full", 3.0)];
 /// ... and the keys it can have. (F10 has the menu, F11 the alerts and F12 the pictures of the screen; Windows tells no window that Print Screen
 /// went down.)
@@ -870,6 +912,27 @@ const OVERLAY_KEYS: &[Choice] = &[
     c("pause", 0x13 as f64),
     c("scrolllock", 0x91 as f64),
     c("off", 0.0),
+];
+
+/// The keys that the menu can have: those, and F10. (There is no "off": nobody would find the way back.)
+const MENU_KEYS: &[Choice] = &[
+    c("f1", 0x70 as f64),
+    c("f2", 0x71 as f64),
+    c("f3", 0x72 as f64),
+    c("f4", 0x73 as f64),
+    c("f5", 0x74 as f64),
+    c("f6", 0x75 as f64),
+    c("f7", 0x76 as f64),
+    c("f8", 0x77 as f64),
+    c("f9", 0x78 as f64),
+    c("f10", 0x79 as f64),
+    c("insert", 0x2d as f64),
+    c("home", 0x24 as f64),
+    c("end", 0x23 as f64),
+    c("pageup", 0x21 as f64),
+    c("pagedown", 0x22 as f64),
+    c("pause", 0x13 as f64),
+    c("scrolllock", 0x91 as f64),
 ];
 
 /// Shares of the whole.
@@ -959,7 +1022,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 156;
+pub const TEQUILAS: usize = 158;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1178,6 +1241,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "fsr_version",
+        page: Page::Picture,
+        label: "FSR version",
+        about: "The version FSR upscales with. Auto: AMD's library picks, FSR 4 where the card has it. 3.1: FSR 3.1, or auto where the library does not have it. Frame generation is not changed by it.",
+        target: Target::FsrVersion,
+        choices: &[c("auto", 0.0), c("3.1", 3.1)],
+        when: When::Reset,
+        env: Some("LARP_FSR_VERSION"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -1651,6 +1724,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_PANEL_OPACITY"),
     },
     Setting {
+        key: "panel_corner",
+        page: Page::Picture,
+        label: "Performance overlay position",
+        about: "The corner of the screen that the F9 performance overlay sits in.",
+        target: Target::PanelCorner,
+        choices: PANEL_CORNERS,
+        when: When::Now,
+        env: Some("LARP_PANEL_CORNER"),
+    },
+    Setting {
         key: "perf_alerts",
         page: Page::Picture,
         label: "Perf Alerts",
@@ -1787,11 +1870,72 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: Some("LARP_STANDALONE_RTAO"),
     },
+    // VIPT 0.4.2 by noasden (https://github.com/noasden/VIPT), GPL-3.0-or-later
+    Setting {
+        key: "vipt",
+        page: Page::Picture,
+        label: "VIPT Path Tracing",
+        about: "VIPT 0.4.2 by noasden. Path traced sun, lamps, bounced light and reflections. Requires ray tracing, DLSS and Ray Reconstruction. The first start takes a minute or more.",
+        target: Target::Vipt,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "vipt_profile",
+        page: Page::Picture,
+        label: "VIPT profile",
+        about: "How many rays VIPT may use. Normal is meant for most cards, light is the fastest, high and max cost much more.",
+        target: Target::ViptProfile,
+        choices: &[c("normal", 0.0), c("light", 1.0), c("high", 2.0), c("max", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "vipt_split",
+        page: Page::Picture,
+        label: "VIPT comparison",
+        about: "The left half of the picture keeps the game's own light, the right half has VIPT's.",
+        target: Target::ViptSplit,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "water_steady",
+        page: Page::Picture,
+        label: "Steady water lights",
+        about: "Lamps and signs mirrored in water do not flicker. Higher is calmer. Needs Max Ray Tracing and Water in Ray Reconstruction.",
+        target: Target::Ours(Ours::WaterSteady),
+        choices: &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "water_brightness",
+        page: Page::Picture,
+        label: "Water light brightness",
+        about: "How bright lamps and signs are in water. 100% is as the rays found them. Needs Steady water lights.",
+        target: Target::Ours(Ours::WaterBrightness),
+        choices: WATER_BRIGHTNESS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "water_sharpness",
+        page: Page::Picture,
+        label: "Water sharpness",
+        about: "Sharper keeps lamps in water small and shaped by the waves, but can show spots. Softer hides spots. Needs Steady water lights.",
+        target: Target::Ours(Ours::WaterSharpness),
+        choices: &[c("softest", 0.0), c("soft", 1.0), c("normal", 2.0), c("sharp", 3.0), c("sharpest", 4.0)],
+        when: When::Now,
+        env: None,
+    },
     Setting {
         key: "rr_preset",
         page: Page::Picture,
         label: "Ray Reconstruction preset",
-        about: "The model Ray Reconstruction works with. Auto: D.",
+        about: "The model Ray Reconstruction works with. Auto: D. E leaves a ghost behind fast vehicles and spots of light in their shadows.",
         target: Target::RrPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
@@ -2100,16 +2244,6 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_WEATHER"),
     },
     Setting {
-        key: "panel_side",
-        page: Page::Picture,
-        label: "F9 panel side",
-        about: "Put the F9 performance overlay in the top left (the default) or the top right corner of the screen.",
-        target: Target::PanelSide,
-        choices: PANEL_SIDES,
-        when: When::Now,
-        env: Some("LARP_HUD_SIDE"),
-    },
-    Setting {
         key: "overlay_mode",
         page: Page::Picture,
         label: "Performance overlay mode",
@@ -2128,6 +2262,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: OVERLAY_KEYS,
         when: When::Now,
         env: Some("LARP_OVERLAY_KEY"),
+    },
+    Setting {
+        key: "menu_key",
+        page: Page::Picture,
+        label: "Menu key",
+        about: "Opens and closes this menu. While something else has the key, it is F10.",
+        target: Target::MenuKey,
+        choices: MENU_KEYS,
+        when: When::Now,
+        env: Some("LARP_MENU_KEY"),
     },
     Setting {
         key: "first_person_key",
@@ -2282,6 +2426,16 @@ pub const SETTINGS: &[Setting] = &[
         When::Now,
         None,
     ),
+    // (From Xiaohu 4.3.0, GPL-3.0-or-later.)
+    ours(
+        "photo_mode",
+        "Free-camera photo mode",
+        "End stops the world and frees the camera: fly, zoom, change hour and weather, save a clean picture. Next start.",
+        Ours::PhotoMode,
+        SWITCH,
+        When::Start("its places in the title are taken before that runs"),
+        Some("LARP_PC_PHOTO_MODE"),
+    ),
     ours(
         "dsp_gain",
         "World speaker volume",
@@ -2391,6 +2545,15 @@ pub const SETTINGS: &[Setting] = &[
         SWITCH,
         When::Now,
         Some("LARP_CUTSCENE_BARS"),
+    ),
+    ours(
+        "cutscene_gate",
+        "Frame gen paused in cutscenes",
+        "Frame generation pauses while a cutscene plays and comes back when it ends, so its sound and timing stay right. Game build 1.0.2.1 only.",
+        Ours::CutsceneGate,
+        SWITCH,
+        When::Now,
+        Some("LARP_CUTSCENE_GATE"),
     ),
     ours(
         "steady_indirect_light",
@@ -2709,6 +2872,18 @@ mod tests {
     }
 
     #[test]
+    fn panel_corner_is_a_live_setting_beside_the_overlays_others() {
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        let def = &SETTINGS[at("panel_corner")];
+        assert_eq!((def.target, def.target.layer_default(), def.env), (Target::PanelCorner, Some("top-left"), Some("LARP_PANEL_CORNER")));
+        assert!(def.when == When::Now && !def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+        let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("top-left", 0.0), ("top-right", 1.0), ("bottom-left", 2.0), ("bottom-right", 3.0)]);
+        assert_eq!([at("panel_opacity"), at("panel_corner"), at("perf_alerts")], [1, 2, 3].map(|n| at("panel_scale") + n));
+    }
+
+    #[test]
     fn the_overlay_keeps_its_mode_and_has_a_key_of_its_own() {
         let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
         for (key, target, usual, env) in [
@@ -2732,6 +2907,19 @@ mod tests {
     #[allow(dead_code)]
     #[path = "../../../../../../crates/larp-game/src/settings.rs"]
     mod tequila;
+
+    #[test]
+    fn the_menu_always_has_a_key() {
+        let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let def = of("menu_key");
+        assert_eq!((def.target, def.target.layer_default(), def.env, def.when), (Target::MenuKey, Some("f10"), Some("LARP_MENU_KEY"), When::Now));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+        // The overlay's keys and F10, without "off".
+        let keys = |def: &Setting, but: &str| def.choices.iter().filter(|c| c.text != but).map(|c| (c.text, c.value)).collect::<Vec<_>>();
+        assert_eq!(keys(def, "f10"), keys(of("overlay_key"), "off"));
+        assert!(def.choices.iter().any(|c| (c.text, c.value) == ("f10", 121.0)) && def.choices.iter().all(|c| c.value != 0.0));
+    }
 
     #[test]
     fn tequilas_rows_come_first_and_are_the_truth() {

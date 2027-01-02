@@ -1,42 +1,43 @@
-//! Places where the title's own code reads through nothing, or stops itself, on a PC and not on the console, and goes
-//! on with an answer the title has itself for "there is none" (Series X 1.0.2.1). On unless `LARP_FAULT_GUARD=0`;
-//! `LARP_FAULT_GUARD_SKIP` names those to leave alone.
+//! Places where the engine reads through nothing, or stops itself, and goes on here with an answer it has itself for "there is none".
 //!
-//! Most are a lookup whose result is tested everywhere but at one place, and an object that another thread takes away
-//! between the question and the use. On the console the threads keep other times, and freed memory keeps what it held.
+//! Most are a look-up whose result is tested everywhere but at one place, or an object that another thread takes away between the question and the
+//! use. Nothing of the program is written, and nothing is done before the fault: the handler of crashes finds the place in [`PLACES`], compares the
+//! program's code as it stands, the register that holds nothing and the address that was read, and changes registers alone. (One place gets its
+//! answer written where the engine asked for it.) Any other fault stays a crash, and so does a place that comes back without the engine getting on.
 //!
-//! Nothing of the title is written, and nothing is done before the fault itself: the exception handler finds the
-//! place in [`PLACES`], compares the title's code as it stands, the register that holds nothing and the address read,
-//! and changes registers alone. Anything else stays a crash and is reported as one, and so is a place that comes back
-//! without the title getting on. The handler only counts; [`title_fault_notice`] has another thread say it.
+//! The places are in groups, each turned on by itself ([`enable_title_faults`]). The interrupted thread may hold any lock, so nothing is said here:
+//! [`title_faults_passed`] is for others to say.
 //!
-//! From Clancy 3.1.11 (`4dd41feb`) and Mandy (`ef4e8a9e`, OreoFR), both GPL-3.0-or-later; `slot` and `names` after KittenSX, `collector` and `helper`
-//! after larpcity/larp 1.4.1 and WingVIn. Places this engine has a guard of its own for are not here: the kind of a streamed object
-//! (`engine/kind_lookup.rs`), a vehicle without a model (`vehicleguard.rs`), parts of entities, rooms, a script without a name and the frame's contexts.
-
+//! (From Mandy, `crates/leonida-loader/src/title_faults.rs`, GPL-3.0-or-later, without the places other parts of ours are for. The bytes are written
+//! out here, and the three places of the ground also take a list that goes while it is walked.)
+//!
+//! (FAVELA: the groups "table", "size" and "chain" are from Clancy 3.1.11 (`4dd41feb`), "collector" and "helper" after larpcity/larp 1.4.1 and WingVIn,
+//! all GPL-3.0-or-later. Their code is known by its length and a sum, not written out.)
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
+use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, GetLastError, SetLastError};
+use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, WriteProcessMemory};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::crash::diagnostic_read;
+use crate::crash::{diagnostic_bytes, diagnostic_read};
 
-/// Code of the title's known by its length and its FNV-1a (64-bit): none of its bytes are kept here.
+/// The image this is written for.
+const TITLE_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+/// How far the image goes at the least: its tables of functions are in it.
+const IMAGE: usize = 0xAC0_0000;
+
+/// Code of the engine's known by its length and its FNV-1a (64-bit): none of its bytes are kept here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Code {
+struct Sum {
     len: usize,
     fnv: u64,
 }
 
-impl Code {
+impl Sum {
     const fn new(len: usize, fnv: u64) -> Self {
         Self { len, fnv }
-    }
-
-    const fn length(&self) -> usize {
-        self.len
     }
 
     fn is(&self, found: &[u8]) -> bool {
@@ -71,405 +72,485 @@ fn r12(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.R12
 }
 
-/// `N` bytes of the title's at `at`, if they can be read.
-fn number<const N: usize>(at: u64) -> Option<[u8; N]> {
-    let mut bytes = [0; N];
-    diagnostic_read(at as usize, &mut bytes).then_some(bytes)
-}
-
-/// How far the title's image goes at the least: its tables of functions are in it.
-const IMAGE: usize = 0xAC0_0000;
-
 /// What is wrong at a place.
 enum Fault {
-    /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
-    Reads { register: Register, holds: u64, field: u64 },
-    /// The same where the register may hold either of these.
-    ReadsEither { register: Register, holds: [u64; 2], field: u64 },
-    /// The same with nothing in the register, and only where this is so.
-    ReadsWhere { register: Register, field: u64, so: fn(&CONTEXT) -> bool },
+    /// A read at `field` behind this register, which holds nothing.
+    Reads(Register, u64),
+    /// The same, and only where this is so.
+    ReadsWhere(Register, u64, fn(&CONTEXT) -> bool),
+    /// A read in a list that is not there: the register that should have its address, the one that has how far into it, and the field.
+    ReadsList(Register, Register, u64),
+    /// A read at a field behind this register, which holds either of these.
+    ReadsEither(Register, [u64; 2], u64),
     /// A read somewhere behind this register, which holds nothing.
     ReadsFrom(Register),
-    /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the title's.
+    /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the program's.
     NoTable,
-    /// A stop of the title's own (`int3`).
+    /// A stop of the engine's own (`int3`).
     Stop,
 }
 
-/// Bytes read in the place of an object that is not there, on a boundary any of the title's reads can ask for.
+/// The furthest into a list of contacts: 65535 of them, 64 bytes each, and the 32 bytes a walk begins at.
+const LIST_MOST: u64 = 0xFFFF * 0x40 + 0x20;
+
+/// Bytes read in the place of an object that is not there, on a boundary any of the engine's reads can ask for.
 #[repr(C, align(64))]
-struct Bytes([f32; 16]);
+struct Bytes([u8; 64]);
+static NOUGHTS: Bytes = Bytes([0; 64]);
 
-static ZEROS: Bytes = Bytes([0.; 16]);
-
-/// How the title goes on.
+/// How the engine goes on.
 enum Answer {
-    /// At this place, `eax` with this in it where the title reads one there.
+    /// At this place, with this in `eax` where it reads one there.
     At(usize, Option<u32>),
     /// At the first of these places if `eax` is 0, else at the second.
     ByAnswer(usize, usize),
-    /// With the same read, of these bytes: the register then holds their address.
-    Instead(&'static Bytes),
-    /// At this place, once the caller of the search for a name in a full set has been told that the name is not new.
+    /// With the same read, of [`NOUGHTS`].
+    Noughts,
+    /// At this place, once whoever asked for a name to be put into a full set has been told that the name is not new.
     NameLeftOut(usize),
 }
 
+type Code = (usize, &'static [u8]);
+
 struct Place {
-    /// Its name in `LARP_FAULT_GUARD_SKIP`; places of one cause share it.
-    name: &'static str,
+    group: &'static str,
     /// The instruction that faults.
     at: usize,
     fault: Fault,
     answer: Answer,
-    /// The code around the fault and where the title goes on.
-    code: &'static [(usize, Code)],
-    /// What happened, for the log.
-    what: &'static str,
+    /// The code around the fault and where the engine goes on.
+    code: &'static [Code],
+    /// The same where it is known by its sum.
+    sums: &'static [(usize, Sum)],
 }
 
-const fn reads(register: Register, field: u64) -> Fault {
-    Fault::Reads { register, holds: 0, field }
+/// The groups, and what happened there, for the log.
+pub const TITLE_FAULTS: [(&str, &str); 14] = [
+    ("ground", "a character's list of what it touches was gone while its count was not: it stands on nothing"),
+    ("legs", "a character's shape was gone as its legs were set on uneven ground: height 0"),
+    ("pair", "one of two fast bodies was gone before their meeting was worked out: no meeting"),
+    ("halves", "one half of an object that broke was gone before what was fixed to it went over to the other: left out"),
+    ("job", "a queued job's object was destroyed before its turn: the job is left out"),
+    ("paths", "a piece of the walkers' paths was still in use as they were emptied: it stays"),
+    ("scripts", "a pool of the scripts' objects still had some as the session ended: taken down all the same"),
+    ("slot", "an object had no slot in its parent this frame: the first one"),
+    ("names", "a set of names was full: the name is left out"),
+    ("table", "the table of what the frame draws was not made yet: nothing found"),
+    ("size", "a streamed object is in none of the three tables that know its size: 0"),
+    ("chain", "the last of the things that hang on each other had lost its object: the way up ends there"),
+    ("collector", "the scripts' collector met an object without a kind: passed over"),
+    ("helper", "a thread came to help with moving bodies when that work was over and gone: it leaves again"),
+];
+
+const fn legs(at: usize, code: &'static [Code]) -> Place {
+    Place { group: "legs", at, fault: Fault::Reads(rax, 0x28), answer: Answer::Noughts, code, sums: &[] }
 }
 
-const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
-    Place {
-        name: "legs",
-        at,
-        fault: reads(rax, 0x28),
-        answer: Answer::Instead(&ZEROS),
-        code,
-        what: "a character's shape was gone as its legs were set on the ground: height 0",
+/// Whether the parent in `rsi` has room for the object in `rdi` from its first matrix on: for this one frame its parts then stand in a neighbour's
+/// place.
+fn parent_has_room<const PARTS: bool>(ctx: &CONTEXT) -> bool {
+    let room = |field: u64| diagnostic_bytes(ctx.Rsi.wrapping_add(field) as usize).map(u32::from_le_bytes);
+    // The interrupted branch has already selected one of two different arrays.
+    // A lost object or a changed type cannot justify resuming with the other's capacity.
+    let Some([kind]) = diagnostic_bytes(ctx.Rdi.wrapping_add(0x30) as usize) else { return false };
+    if (kind == 0xC) != PARTS {
+        return false;
     }
-}
-
-/// Whether the parent in `rsi` has room for the object in `rdi` from its first matrix on: for this one frame its parts
-/// then stand in a neighbour's place.
-fn parent_has_room(ctx: &CONTEXT) -> bool {
-    let room = |field: u64| number(ctx.Rsi + field).map(u32::from_le_bytes);
-    if number(ctx.Rdi + 0x30) != Some([0xc_u8]) {
+    if !PARTS {
         return room(0x358).is_some_and(|room| room != 0);
     }
-    let parts = number(ctx.Rdi + 0x110).map(u64::from_le_bytes).filter(|&parts| parts != 0);
-    let count = parts.and_then(|parts| number(parts + 0x98)).map(u16::from_le_bytes);
+    let parts = diagnostic_bytes(ctx.Rdi.wrapping_add(0x110) as usize).map(usize::from_le_bytes);
+    let count = parts.filter(|&parts| parts != 0).and_then(|parts| diagnostic_bytes(parts.wrapping_add(0x98))).map(u16::from_le_bytes);
     count.zip(room(0x364)).is_some_and(|(count, room)| u32::from(count) <= room)
 }
 
-const fn no_slot(at: usize, field: u64, code: &'static [(usize, Code)]) -> Place {
-    Place {
-        name: "slot",
-        at,
-        fault: Fault::ReadsWhere { register: r12, field, so: parent_has_room },
-        answer: Answer::Instead(&ZEROS),
-        code,
-        what: "an object had no slot in its parent this frame: the first one",
-    }
-}
-
-const PAIR: &[(usize, Code)] =
-    &[(0x51c_350a, Code::new(38, 0xa2fe_3893_e16e_58ca)), (0x51c_3534, Code::new(17, 0x0c72_a106_9512_953b))];
+const PAIR: &[Code] = &[
+    // movzx r9d, [rcx]; shl r9d, 4; mov rdx, [rdx+r9]; cmp byte [rdx+156h], 3; je; cmp byte [r8+156h], 3; jne; mov rdx, [rdx+20h]; mov r8b, 1
+    (
+        0x51C_350A,
+        &[
+            0x44, 0x0F, 0xB7, 0x09, 0x41, 0xC1, 0xE1, 0x04, 0x4A, 0x8B, 0x14, 0x0A, 0x80, 0xBA, 0x56, 0x01, 0x00, 0x00, 0x03, 0x74,
+            0x26, 0x41, 0x80, 0xB8, 0x56, 0x01, 0x00, 0x00, 0x03, 0x75, 0x21, 0x48, 0x8B, 0x52, 0x20, 0x41, 0xB0, 0x01,
+        ],
+    ),
+    // call (gives the pair's slot back, by `rcx` alone); nop; the function's end
+    (0x51C_3534, &[0xE8, 0x17, 0x01, 0x00, 0x00, 0x90, 0x48, 0x81, 0xC4, 0xB0, 0x00, 0x00, 0x00, 0x5B, 0x5F, 0x5E, 0xC3]),
+];
 
 static PLACES: [Place; 24] = [
-    // The ground under a character: the list of what the character touches is gone while its count is not yet 0. The
-    // three searches in it answer as for a character that touches nothing.
+    // The ground under a character: the list of what it touches is gone while its count is not yet 0. The three searches in it answer as for a
+    // character that touches nothing.
     Place {
-        name: "ground",
-        at: 0x33a_e9a0,
-        fault: reads(rcx, 0x8),
-        answer: Answer::At(0x33a_e9d9, Some(0)),
+        group: "ground",
+        sums: &[],
+        at: 0x33A_E9A0,
+        fault: Fault::ReadsList(rcx, rax, 0x8),
+        answer: Answer::At(0x33A_E9D9, Some(0)),
         code: &[
-            (0x33a_e999, Code::new(13, 0x0b10_2c3a_6d1e_63f9)),
-            (0x33a_e9d3, Code::new(18, 0xe187_0399_b519_cbe2)),
+            // mov rcx, [rsi]; shl rax, 6; vmovss xmm0, [rcx+rax+8]
+            (0x33A_E999, &[0x48, 0x8B, 0x0E, 0x48, 0xC1, 0xE0, 0x06, 0xC5, 0xFA, 0x10, 0x44, 0x01, 0x08]),
+            // test bx, bx; setne al; the function's end
+            (0x33A_E9D3, &[0x66, 0x85, 0xDB, 0x0F, 0x95, 0xC0, 0x48, 0x83, 0xC4, 0x70, 0x5B, 0x5F, 0x5E, 0x41, 0x5E, 0x41, 0x5F, 0xC3]),
         ],
-        what: "a character's list of contacts was gone while its count was not: no ground",
     },
     Place {
-        name: "ground",
-        at: 0x33a_e356,
-        fault: reads(rcx, 0x8),
-        answer: Answer::At(0x33a_e309, Some(0)),
+        group: "ground",
+        sums: &[],
+        at: 0x33A_E356,
+        fault: Fault::ReadsList(rcx, rax, 0x8),
+        answer: Answer::At(0x33A_E309, Some(0)),
         code: &[
-            (0x33a_e34f, Code::new(13, 0x0b10_2c3a_6d1e_63f9)),
-            (0x33a_e304, Code::new(9, 0xe4c8_61e2_cf55_d2f1)),
+            (0x33A_E34F, &[0x48, 0x8B, 0x0E, 0x48, 0xC1, 0xE0, 0x06, 0xC5, 0xFA, 0x10, 0x44, 0x01, 0x08]),
+            // mov edi, eax; jmp: behind the call of the function above
+            (0x33A_E309, &[0x89, 0xC7, 0xEB, 0x7F]),
         ],
-        what: "a character's list of contacts was gone while its count was not: no ground",
     },
     Place {
-        name: "ground",
-        at: 0x33a_db05,
-        fault: reads(rax, 0x30),
-        answer: Answer::At(0x33a_dee9, None),
+        group: "ground",
+        sums: &[],
+        at: 0x33A_DB05,
+        fault: Fault::ReadsList(rax, rdi, 0x10),
+        answer: Answer::At(0x33A_DEE9, None),
         code: &[
-            (0x33a_daf5, Code::new(22, 0xbcf2_3255_4b55_43e0)),
-            (0x33a_dee9, Code::new(11, 0x0949_e920_3832_50a2)),
+            // mov rax, [rsi]; vmovaps xmm0, [r14]; cmp byte [rsp+1A8h], 0; vmulps xmm0, xmm0, [rax+rdi+10h]
+            (
+                0x33A_DAF5,
+                &[
+                    0x48, 0x8B, 0x06, 0xC4, 0xC1, 0x78, 0x28, 0x06, 0x80, 0xBC, 0x24, 0xA8, 0x01, 0x00, 0x00, 0x00, 0xC5, 0xF8, 0x59, 0x44,
+                    0x38, 0x10,
+                ],
+            ),
+            // xor ebp, ebp; vmovaps xmm6, [rsp+90h]: the way of an empty list
+            (0x33A_DEE9, &[0x31, 0xED, 0xC5, 0xF8, 0x28, 0xB4, 0x24, 0x90, 0x00, 0x00, 0x00]),
         ],
-        what: "a character's list of contacts was gone while its count was not: the first, as in an empty list",
     },
-    // The legs of a character on uneven ground: how high its shape stands is read from the shape, which another thread
-    // takes away while a character is put together anew. Six functions read it; without a shape it is 0. None of them
-    // uses the register again.
-    legs(0x202_1665, &[(0x202_1659, Code::new(17, 0xdfd3_8f8f_ed0c_8300))]),
-    legs(0x340_a489, &[(0x340_a482, Code::new(12, 0x0de4_2586_d2b4_f8bc))]),
-    legs(0xd_6458, &[(0xd_644c, Code::new(17, 0xd406_106a_73bd_30d8))]),
-    legs(0xd_1823, &[(0xd_181c, Code::new(12, 0x0dff_a586_d2cc_99f4))]),
-    legs(0xc_aa81, &[(0xc_aa76, Code::new(17, 0xcc0f_fa49_b339_4a33))]),
-    legs(0x202_6fde, &[(0x202_6fd2, Code::new(17, 0xcb97_13ca_beac_2226))]),
-    // Two fast bodies that may have met: one was taken away by another thread since the pair was noted. A pair that did
-    // not meet is ended as it always is (its slot given back); of one that did, nothing is left to do.
+    // The legs of a character on uneven ground: how high its shape stands is read from the shape, which another thread takes away while a character
+    // is put together anew. Six functions read it, and none uses the register again.
+    legs(0x202_1665, &[(0x202_1659, &[0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00, 0xC4, 0xE2, 0x49, 0xAB, 0xC8, 0xC5, 0xF2, 0x58, 0x40, 0x28])]),
+    legs(0x340_A489, &[(0x340_A482, &[0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00, 0xC5, 0x7A, 0x10, 0x58, 0x28])]),
+    legs(0xD_6458, &[(0xD_644C, &[0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00, 0xC4, 0xE2, 0x41, 0xAB, 0xC8, 0xC5, 0xF2, 0x58, 0x40, 0x28])]),
+    legs(0xD_1823, &[(0xD_181C, &[0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00, 0xC5, 0x7A, 0x10, 0x50, 0x28])]),
+    legs(0xC_AA81, &[(0xC_AA76, &[0x49, 0x8B, 0x86, 0x28, 0x09, 0x00, 0x00, 0xC5, 0xF8, 0x59, 0xC6, 0xC4, 0xE2, 0x79, 0x18, 0x48, 0x28])]),
+    legs(0x202_6FDE, &[(0x202_6FD2, &[0x48, 0x8B, 0x80, 0x28, 0x09, 0x00, 0x00, 0xC5, 0xC1, 0xC6, 0xC7, 0x01, 0xC5, 0xFA, 0x58, 0x40, 0x28])]),
+    // Two fast bodies that may have met: one was taken away by another thread since the pair was noted. A pair that did not meet (`eax`) is ended as
+    // it always is; of one that did, nothing is left to do.
+    Place { group: "pair", at: 0x51C_3516, fault: Fault::Reads(rdx, 0x156), answer: Answer::ByAnswer(0x51C_3534, 0x51C_3539), code: PAIR, sums: &[] },
+    Place { group: "pair", at: 0x51C_351F, fault: Fault::Reads(r8, 0x156), answer: Answer::ByAnswer(0x51C_3534, 0x51C_3539), code: PAIR, sums: &[] },
+    // What was fixed to an object that broke in two goes over to its other half; one of the halves is gone already. The engine goes on to the next
+    // thing that was fixed to it, as it does where the other half has no such bone.
     Place {
-        name: "pair",
-        at: 0x51c_3516,
-        fault: reads(rdx, 0x156),
-        answer: Answer::ByAnswer(0x51c_3534, 0x51c_3539),
-        code: PAIR,
-        what: "one of two fast bodies was gone before their meeting was worked out: no meeting",
-    },
-    Place {
-        name: "pair",
-        at: 0x51c_351f,
-        fault: reads(r8, 0x156),
-        answer: Answer::ByAnswer(0x51c_3534, 0x51c_3539),
-        code: PAIR,
-        what: "one of two fast bodies was gone before their meeting was worked out: no meeting",
-    },
-    // What was fixed to an object that broke in two goes over to its other half; one of the halves is gone already.
-    // The title goes on to the next thing that was fixed to it.
-    Place {
-        name: "halves",
-        at: 0x131_a8c5,
-        fault: reads(rcx, 0),
-        answer: Answer::At(0x131_ab2a, None),
+        group: "halves",
+        sums: &[],
+        at: 0x131_A8C5,
+        fault: Fault::Reads(rcx, 0),
+        answer: Answer::At(0x131_AB2A, None),
         code: &[
-            (0x131_a8c2, Code::new(12, 0xaa62_1d85_6bdd_61df)),
-            (0x131_ab2a, Code::new(15, 0x5453_661f_fa67_a653)),
+            // mov ebp, [rax+10h]; mov rax, [rcx]; call [rax+288h]
+            (0x131_A8C2, &[0x8B, 0x68, 0x10, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0x88, 0x02, 0x00, 0x00]),
+            // mov rbp, [rsp+88h]; inc edi; jmp: the next thing
+            (0x131_AB2A, &[0x48, 0x8B, 0xAC, 0x24, 0x88, 0x00, 0x00, 0x00, 0xFF, 0xC7, 0xE9, 0x30, 0xFC, 0xFF, 0xFF]),
         ],
-        what: "an object that broke was gone before what was fixed to it went over to its other half: left out",
     },
     Place {
-        name: "halves",
-        at: 0x131_a90e,
-        fault: reads(rcx, 0),
-        answer: Answer::At(0x131_ab2a, None),
+        group: "halves",
+        sums: &[],
+        at: 0x131_A90E,
+        fault: Fault::Reads(rcx, 0),
+        answer: Answer::At(0x131_AB2A, None),
         code: &[
-            (0x131_a906, Code::new(11, 0xafdc_fee3_d693_4374)),
-            (0x131_ab2a, Code::new(15, 0x5453_661f_fa67_a653)),
+            // mov rcx, [rsp+80h]; mov rax, [rcx]
+            (0x131_A906, &[0x48, 0x8B, 0x8C, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x01]),
+            (0x131_AB2A, &[0x48, 0x8B, 0xAC, 0x24, 0x88, 0x00, 0x00, 0x00, 0xFF, 0xC7, 0xE9, 0x30, 0xFC, 0xFF, 0xFF]),
         ],
-        what: "the other half of an object that broke was gone before what was fixed to it went over: left out",
     },
-    // A queued job whose object was destroyed before its turn: its table of functions is no table. The title has a kind
-    // of object it does not call there either; this one goes the same way.
+    // A queued job whose object was destroyed before its turn: its table of functions is no table. The engine has a kind of object it does not call
+    // there either; this one goes the same way.
     Place {
-        name: "job",
-        at: 0x27_efbe,
+        group: "job",
+        sums: &[],
+        at: 0x27_EFBE,
         fault: Fault::NoTable,
-        answer: Answer::At(0x27_efc1, None),
+        answer: Answer::At(0x27_EFC1, None),
         code: &[
-            (0x27_efb1, Code::new(16, 0x500a_6b05_a3e9_1f2e)),
-            (0x27_efc1, Code::new(11, 0x1f5b_4365_6c8f_5b4c)),
+            // cmp dword [r15+0Ch], 3; je; mov rax, [r15]; mov rcx, r15; call [rax+8]; mov rcx, r13; call
+            (
+                0x27_EFB1,
+                &[
+                    0x41, 0x83, 0x7F, 0x0C, 0x03, 0x74, 0x09, 0x49, 0x8B, 0x07, 0x4C, 0x89, 0xF9, 0xFF, 0x50, 0x08, 0x4C, 0x89, 0xE9, 0xE8,
+                    0xE7, 0xEA, 0xB1, 0x04,
+                ],
+            ),
         ],
-        what: "a queued job's object was destroyed before its turn: the job is left out",
     },
-    // Stops of the title's own (`int3`), after which it goes on by itself where a debugger lets it.
-    //
-    // The world's paths for walkers are emptied while a piece of them is still loading or in use: the piece stays, as in
-    // the two stores beside it, which look before they ask.
+    // The world's paths for walkers are emptied while a piece of them is still loading or in use: the piece stays.
     Place {
-        name: "paths",
-        at: 0x1bb_686b,
+        group: "paths",
+        sums: &[],
+        at: 0x1BB_686B,
         fault: Fault::Stop,
-        answer: Answer::At(0x1bb_686c, None),
+        answer: Answer::At(0x1BB_686C, None),
         code: &[
-            (0x1bb_685e, Code::new(14, 0xbdce_55a8_7cff_f5c7)),
-            (0x1bb_686c, Code::new(8, 0x6997_7fa9_61b8_61cf)),
+            // mov ecx, [rsp+2Ch]; call; test al, al; jne; int3; mov rcx, r14
+            (0x1BB_685E, &[0x8B, 0x4C, 0x24, 0x2C, 0xE8, 0x79, 0xFD, 0x3A, 0x03, 0x84, 0xC0, 0x75, 0x01, 0xCC, 0x4C, 0x89, 0xF1]),
         ],
-        what: "a piece of the walkers' paths was still in use as they were emptied: it stays",
     },
-    // A pool of the scripts' objects is taken down with some left in it. The title has cleared the pool's marks right
-    // before it stops, and takes the pool down right after.
+    // A pool of the scripts' objects is taken down with some left in it. The engine has cleared the pool's marks right before it stops, and takes the
+    // pool down right after. (`LARP_SCRIPT_END` collects them first; this is for what that leaves.)
     Place {
-        name: "scripts",
-        at: 0x3dd_e8ad,
+        group: "scripts",
+        sums: &[],
+        at: 0x3DD_E8AD,
         fault: Fault::Stop,
-        answer: Answer::At(0x3dd_e8ae, None),
-        code: &[(0x3dd_e89c, Code::new(21, 0xc232_114e_57b0_9405))],
-        what: "a pool of the scripts' objects still had some as the session ended: taken down all the same",
+        answer: Answer::At(0x3DD_E8AE, None),
+        code: &[
+            // cmp dword [rsi+2Ch], 0; je; shl r8, 2; xor edx, edx; call; int3; mov edi, [rsi]; test edi, edi
+            (
+                0x3DD_E89C,
+                &[
+                    0x83, 0x7E, 0x2C, 0x00, 0x74, 0x0B, 0x49, 0xC1, 0xE0, 0x02, 0x31, 0xD2, 0xE8, 0xD3, 0x1C, 0x16, 0x02, 0xCC, 0x8B, 0x3E,
+                    0x85, 0xFF,
+                ],
+            ),
+        ],
     },
-    // The table of what a frame draws, looked in before it is made: no table, so nothing is found. (Where the table is
-    // there and the entry is not, `LARP_LIST_SEARCH` has the search end.)
+    // Each frame one job notes the slot of every object in its parent's matrices, and later jobs look it up. It is read unchecked for an object that
+    // is not in the list.
     Place {
-        name: "table",
-        at: 0x50e_b81a,
+        group: "slot",
+        sums: &[],
+        at: 0x4F1_3BAD,
+        fault: Fault::ReadsWhere(r12, 4, parent_has_room::<false>),
+        answer: Answer::Noughts,
+        code: &[
+            // movzx ebp, byte [rdi+30h]; cmp ebp, 0Ch; je; three loads; movzx r12d, word [r12+4]
+            (
+                0x4F1_3B91,
+                &[
+                    0x0F, 0xB6, 0x6F, 0x30, 0x83, 0xFD, 0x0C, 0x0F, 0x84, 0xC4, 0x04, 0x00, 0x00, 0xC5, 0xFC, 0x10, 0x57, 0x40, 0xC5, 0xFC,
+                    0x10, 0x5F, 0x50, 0xC5, 0xF8, 0x28, 0x47, 0x50, 0x45, 0x0F, 0xB7, 0x64, 0x24, 0x04,
+                ],
+            ),
+        ],
+    },
+    Place {
+        group: "slot",
+        sums: &[],
+        at: 0x4F1_4120,
+        fault: Fault::ReadsWhere(r12, 6, parent_has_room::<true>),
+        answer: Answer::Noughts,
+        code: &[
+            // mov dword [rsi+35Ch], 0; movzx ecx, word [r12+6]
+            (0x4F1_4116, &[0xC7, 0x86, 0x5C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0F, 0xB7, 0x4C, 0x24, 0x06]),
+        ],
+    },
+    // A small set of names is full (27): the engine stops. Its five callers go on to their next name if this one is not new.
+    Place {
+        group: "names",
+        sums: &[],
+        at: 0x2B2_258F,
+        fault: Fault::Stop,
+        answer: Answer::NameLeftOut(0x2B2_26F6),
+        code: &[
+            // cmp ebp, r15d; jne; int3
+            (0x2B2_2586, &[0x44, 0x39, 0xFD, 0x0F, 0x85, 0x74, 0x01, 0x00, 0x00, 0xCC]),
+            // mov [rax+8], edx; mov [rax+0Ch], ecx; mov byte [rax+10h], 0; mov [rax], r9; the function's end
+            (
+                0x2B2_26E9,
+                &[
+                    0x89, 0x50, 0x08, 0x89, 0x48, 0x0C, 0xC6, 0x40, 0x10, 0x00, 0x4C, 0x89, 0x08, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41,
+                    0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC3,
+                ],
+            ),
+        ],
+    },
+    // The table of what a frame draws, looked in before it is made: no table, so nothing is found. (Where the table is there and the entry is not,
+    // `LARP_LIST_SEARCH` has the search end.)
+    Place {
+        group: "table",
+        at: 0x50E_B81A,
         fault: Fault::ReadsFrom(rdx),
-        answer: Answer::At(0x50e_b910, None),
-        code: &[
-            (0x50e_b80f, Code::new(27, 0xe6b4_cc97_ae96_7ce1)),
-            (0x50e_b910, Code::new(17, 0xa8cb_c5f5_ec1e_4f4e)),
-        ],
-        what: "the table of what the frame draws was not made yet: nothing found",
+        answer: Answer::At(0x50E_B910, None),
+        code: &[],
+        sums: &[(0x50E_B80F, Sum::new(27, 0xe6b4_cc97_ae96_7ce1)), (0x50E_B910, Sum::new(17, 0xa8cb_c5f5_ec1e_4f4e))],
     },
-    // Each frame one job notes the slot of every object in its parent's matrices, and later jobs look it up. The title
-    // reads it unchecked for an object that is not in the list.
-    no_slot(0x4f1_3bad, 4, &[(0x4f1_3b91, Code::new(34, 0x1798_756d_67d2_e669))]),
-    no_slot(0x4f1_4120, 6, &[(0x4f1_4116, Code::new(16, 0xe873_8a17_9c3b_8d94))]),
-    // A small set of names is full (27): the title stops. Its callers go on to their next name if this one is not new.
+    // The size of a streamed object, asked by its name of three tables. For one without a size the first two have the function answer 0, as it does
+    // here.
     Place {
-        name: "names",
-        at: 0x2b2_258f,
-        fault: Fault::Stop,
-        answer: Answer::NameLeftOut(0x2b2_26f6),
-        code: &[(0x2b2_258f, Code::new(12, 0x6752_85fa_4bcc_cdfc)), (0x2b2_26f6, Code::new(13, 0x26d5_d98e_3dcc_2cd5))],
-        what: "a set of names was full: the name is left out",
+        group: "size",
+        at: 0x28C_DEBD,
+        fault: Fault::Reads(rax, 0xF),
+        answer: Answer::Noughts,
+        code: &[],
+        sums: &[(0x28C_DEB8, Sum::new(13, 0x10f0_261d_d730_6937))],
     },
-    // The size of a streamed object, asked by its name of three tables. For one without a size the first two have
-    // the function answer 0, as it does here.
+    // What an object hangs on, and that on another: as one of them moves or goes, the engine goes up to the last. It asks that one's object whether it
+    // counts without a look whether there still is one. With 0 the way up ends at it, and nothing there is touched; what comes after does look.
     Place {
-        name: "size",
-        at: 0x28c_debd,
-        fault: reads(rax, 0xf),
-        answer: Answer::Instead(&ZEROS),
-        code: &[(0x28c_deb8, Code::new(13, 0x10f0_261d_d730_6937))],
-        what: "a streamed object is in none of the three tables that know its size: 0",
-    },
-    // What an object hangs on, and that on another: as one of them moves or goes, the title goes up to the last. It asks
-    // that one's object whether it counts without a look whether there still is one. With 0 the way up ends at it, and
-    // nothing there is touched; what comes after does look.
-    Place {
-        name: "chain",
+        group: "chain",
         at: 0x73_6546,
-        fault: reads(rax, 0x1a),
-        answer: Answer::Instead(&ZEROS),
-        code: &[(0x73_6546, Code::new(4, 0x33f9_682b_7065_05d9))],
-        what: "the last of the things that hang on each other had lost its object: the way up ends there",
+        fault: Fault::Reads(rax, 0x1A),
+        answer: Answer::Noughts,
+        code: &[],
+        sums: &[(0x73_6546, Sum::new(4, 0x33f9_682b_7065_05d9))],
     },
     // The scripts' collector marks what is still in use. An object whose first word is empty, or has nothing but the mark (2) for which the function
     // leaves by its other way, has no kind to look up: it leaves here too.
     Place {
-        name: "collector",
-        at: 0x6e_03db,
-        fault: Fault::ReadsEither { register: rax, holds: [0, 2], field: 8 },
-        answer: Answer::At(0x6e_039a, None),
-        code: &[
-            (0x6e_03db, Code::new(4, 0xcabe_17da_68a2_95a4)),
-            (0x6e_039a, Code::new(17, 0xd3ea_d9d8_62df_e0a1)),
-        ],
-        what: "the scripts' collector met an object without a kind: passed over",
+        group: "collector",
+        at: 0x6E_03DB,
+        fault: Fault::ReadsEither(rax, [0, 2], 8),
+        answer: Answer::At(0x6E_039A, None),
+        code: &[],
+        sums: &[(0x6E_03DB, Sum::new(4, 0xcabe_17da_68a2_95a4)), (0x6E_039A, Sum::new(17, 0xd3ea_d9d8_62df_e0a1))],
     },
     // A thread shares its work on moving bodies with others, and its own part can end the sharing and take away what is shared before one of them has
-    // begun. That one leaves as the title has it leave who comes when the work is over, and takes back what it had counted until here.
+    // begun. That one leaves as the engine has it leave who comes when the work is over, and takes back what it had counted until here.
     Place {
-        name: "helper",
-        at: 0x4ba_e4fb,
-        fault: reads(rdi, 0x170),
-        answer: Answer::At(0x4ba_e5ff, None),
-        code: &[
-            (0x4ba_e4fb, Code::new(6, 0xaca6_f1d6_93cf_154c)),
-            (0x4ba_e5ff, Code::new(6, 0x9397_ec04_b950_36fa)),
-        ],
-        what: "a thread came to help with moving bodies when that work was over and gone: it leaves again",
+        group: "helper",
+        at: 0x4BA_E4FB,
+        fault: Fault::Reads(rdi, 0x170),
+        answer: Answer::At(0x4BA_E5FF, None),
+        code: &[],
+        sums: &[(0x4BA_E4FB, Sum::new(6, 0xaca6_f1d6_93cf_154c)), (0x4BA_E5FF, Sum::new(6, 0x9397_ec04_b950_36fa))],
     },
 ];
 
-/// Where the known image is, 0 without it or with the guard off.
+/// Where the image is, 0 without it; the places that are on, a bit each; the answers so far at each.
 static BASE: AtomicUsize = AtomicUsize::new(0);
-/// The places left alone, a bit each.
-static SKIPPED: AtomicU64 = AtomicU64::new(0);
-/// Answers so far at each place, and the places given up.
+static ON: AtomicU64 = AtomicU64::new(0);
 static COUNTS: [AtomicU64; PLACES.len()] = [const { AtomicU64::new(0) }; PLACES.len()];
+/// How often a place was given up, as it came back without the engine getting on.
 static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 
-/// The places whose names `skip` has (with commas between them), and the names it has that are none's.
-fn skipped(skip: &str) -> (u64, Vec<&str>) {
-    let names = || skip.split(',').map(str::trim).filter(|name| !name.is_empty());
-    let named = |place: &Place| names().any(|name| name.eq_ignore_ascii_case(place.name));
-    let bits = PLACES.iter().enumerate().filter(|(_, place)| named(place)).fold(0, |bits, (i, _)| bits | 1 << i);
-    (bits, names().filter(|name| !PLACES.iter().any(|place| name.eq_ignore_ascii_case(place.name))).collect())
-}
-
-/// Turns the guard on for the image at `base` whose BLAKE3 is `hash`, if it is the one known; whether it did, and what
-/// of `skip` names nothing. Before the title runs.
-pub fn enable_title_faults<'a>(hash: &str, base: usize, skip: &'a str) -> (bool, Vec<&'a str>) {
-    let on = hash.starts_with(crate::hooks::BUILD_1_0_2_1) && base != 0;
-    let (bits, unknown) = skipped(skip);
-    SKIPPED.store(bits, Relaxed);
-    BASE.store(if on { base } else { 0 }, Relaxed);
-    (on, unknown)
-}
-
-/// Whether `code` is at `at` now. No use of the heap.
-fn stands(at: usize, code: &Code) -> bool {
-    let mut found = [0u8; 64];
-    found.get_mut(..code.length()).is_some_and(|found| diagnostic_read(at, found) && code.is(found))
-}
-
-/// For the exception handler: whether `ctx` now goes on past the fault. If not, nothing was changed.
-pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
-    let base = BASE.load(Relaxed);
-    if base == 0 || !matches!(fault.ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_BREAKPOINT) {
+/// Turns the places of `group` ([`TITLE_FAULTS`]) on for the image of `hash`, mapped at `base`, if all their code is there; whether it did. Call
+/// before running title code.
+pub fn enable_title_faults(group: &str, hash: &str, base: usize) -> bool {
+    let of_it = || PLACES.iter().enumerate().filter(move |(_, place)| place.group == group);
+    if hash != TITLE_HASH || base == 0 || of_it().next().is_none() || !of_it().all(|(_, place)| is_there(base, place)) {
         return false;
     }
-    let at = (fault.ExceptionAddress as usize).wrapping_sub(base);
-    let Some(i) = PLACES.iter().position(|place| place.at == at) else { return false };
-    if SKIPPED.load(Relaxed) >> i & 1 != 0 {
-        return false;
+    if BASE.swap(base, Relaxed) != base {
+        ON.store(0, Relaxed);
     }
-    let before = *ctx;
-    if !answer(&PLACES[i], base, fault, ctx, stands) {
-        return false;
-    }
-    if !gets_on(i, Instant::now()) {
-        GIVEN_UP.fetch_add(1, Relaxed);
-        *ctx = before;
-        return false;
-    }
-    COUNTS[i].fetch_add(1, Relaxed);
+    ON.fetch_or(of_it().fold(0, |bits, (n, _)| bits | 1 << n), Relaxed);
     true
 }
 
-/// Whether a read, at `address` where that is known, is what failed.
-fn read_failed(fault: &EXCEPTION_RECORD, address: Option<usize>) -> bool {
+/// The code a group's places are compared by, for the tests of who turns it on. (None for a group known by its sums.)
+pub fn title_fault_code(group: &str) -> impl Iterator<Item = (usize, &'static [u8])> {
+    PLACES.iter().filter(move |place| place.group == group).flat_map(|place| place.code.iter().copied())
+}
+
+/// How often the engine went on at the places of each group, in the order of [`TITLE_FAULTS`].
+pub fn title_faults_passed() -> [u64; TITLE_FAULTS.len()] {
+    TITLE_FAULTS.map(|(group, _)| PLACES.iter().zip(&COUNTS).filter(|(place, _)| place.group == group).map(|(_, count)| count.load(Relaxed)).sum())
+}
+
+/// What the crash report says of the places that were answered, `None` if none was.
+pub(crate) fn for_the_report() -> Option<String> {
+    let mut said: Vec<String> = Vec::new();
+    for (place, count) in PLACES.iter().zip(&COUNTS) {
+        let n = count.load(Relaxed);
+        if n != 0 {
+            let what = TITLE_FAULTS.iter().find(|(group, _)| *group == place.group).map_or("", |(_, what)| what);
+            said.push(format!("{what} ({}, title+{:#x}, {n} times)", place.group, place.at));
+        }
+    }
+    let given_up = GIVEN_UP.load(Relaxed);
+    if given_up != 0 {
+        said.push(format!("gave up {given_up} times"));
+    }
+    (!said.is_empty()).then(|| format!("  fault guard: the engine went on: {}", said.join("; ")))
+}
+
+/// Whether all the code of `place` is in the image at `base` now.
+fn is_there(base: usize, place: &Place) -> bool {
+    !(place.code.is_empty() && place.sums.is_empty())
+        && place.code.iter().all(|code| stands(base, code))
+        && place.sums.iter().all(|sum| sum_stands(base, sum))
+}
+
+/// Whether the code of this sum is in the image at `base` now. No use of the heap.
+fn sum_stands(base: usize, (rva, sum): &(usize, Sum)) -> bool {
+    let mut found = [0u8; 64];
+    found.get_mut(..sum.len).is_some_and(|found| base.checked_add(*rva).is_some_and(|at| diagnostic_read(at, found)) && sum.is(found))
+}
+
+/// Whether this code is in the image at `base` now. No use of the heap.
+fn stands(base: usize, &(rva, code): &Code) -> bool {
+    let mut found = [0u8; 64];
+    let found = &mut found[..code.len()];
+    base.checked_add(rva).is_some_and(|at| diagnostic_read(at, found)) && found == code
+}
+
+/// For the handler of crashes: whether the thread can go on, with the registers as they are then. If not, nothing was changed.
+pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    let (base, on) = (BASE.load(Relaxed), ON.load(Relaxed));
+    if on == 0 || !matches!(fault.ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_BREAKPOINT) {
+        return false;
+    }
+    let Some(n) = PLACES.iter().position(|place| is_at(place, base, fault, ctx)) else { return false };
+    if on >> n & 1 == 0 {
+        return false;
+    }
+    // The engine's code goes on as if nothing had happened: its last error too.
+    // SAFETY: this thread's last error only.
+    let last = unsafe { GetLastError() };
+    let in_time = gets_on(n, Instant::now());
+    if !in_time {
+        GIVEN_UP.fetch_add(1, Relaxed);
+    }
+    let goes_on = in_time && answer(&PLACES[n], base, fault, ctx, is_there);
+    if goes_on {
+        COUNTS[n].fetch_add(1, Relaxed);
+    }
+    // SAFETY: as above.
+    unsafe { SetLastError(last) };
+    goes_on
+}
+
+/// (Windows can report a stop itself or the byte after it.)
+fn is_at(place: &Place, base: usize, fault: &EXCEPTION_RECORD, ctx: &CONTEXT) -> bool {
+    let at = base + place.at;
+    let stop = fault.ExceptionCode == EXCEPTION_BREAKPOINT;
+    [fault.ExceptionAddress as usize, ctx.Rip as usize].iter().all(|&pc| pc == at || stop && pc == at + 1)
+}
+
+/// Whether a read at `address` is what failed.
+fn read_failed(fault: &EXCEPTION_RECORD, address: u64) -> bool {
     fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         && fault.NumberParameters == 2
         && fault.ExceptionInformation[0] == 0
-        && address.is_none_or(|address| fault.ExceptionInformation[1] == address)
+        && fault.ExceptionInformation[1] as u64 == address
 }
 
-/// Whether `fault` is what is wrong at a place of the image at `base`.
 fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     match *kind {
-        Fault::Reads { register, holds, field } => {
-            read_failed(fault, Some((holds + field) as usize)) && *register(ctx) == holds
+        Fault::Reads(register, field) => read_failed(fault, field) && *register(ctx) == 0,
+        Fault::ReadsWhere(register, field, so) => read_failed(fault, field) && *register(ctx) == 0 && so(ctx),
+        Fault::ReadsList(list, into, field) => {
+            let into = *into(ctx);
+            into <= LIST_MOST && read_failed(fault, into + field) && *list(ctx) == 0
         }
-        Fault::ReadsEither { register, holds, field } => {
-            let holds_now = *register(ctx);
-            holds.contains(&holds_now) && read_failed(fault, Some((holds_now + field) as usize))
+        Fault::ReadsEither(register, holds, field) => {
+            let now = *register(ctx);
+            holds.contains(&now) && read_failed(fault, now + field)
         }
-        Fault::ReadsWhere { register, field, so } => {
-            read_failed(fault, Some(field as usize)) && *register(ctx) == 0 && so(ctx)
-        }
-        Fault::ReadsFrom(register) => read_failed(fault, None) && *register(ctx) == 0,
+        Fault::ReadsFrom(register) => read_failed(fault, fault.ExceptionInformation[1] as u64) && *register(ctx) == 0,
         // (An address no pointer can have is told as the last one.)
         Fault::NoTable => {
-            let slot = ctx.Rax.wrapping_add(8) as usize;
-            (read_failed(fault, Some(slot)) || read_failed(fault, Some(usize::MAX)))
-                && (ctx.Rax as usize).wrapping_sub(base) >= IMAGE
+            (read_failed(fault, ctx.Rax.wrapping_add(8)) || read_failed(fault, u64::MAX)) && (ctx.Rax as usize).wrapping_sub(base) >= IMAGE
         }
         Fault::Stop => fault.ExceptionCode == EXCEPTION_BREAKPOINT,
     }
 }
 
 /// Has `ctx` go on with `place`'s answer, if the fault is the one it is for.
-fn answer(
-    place: &Place,
-    base: usize,
-    fault: &EXCEPTION_RECORD,
-    ctx: &mut CONTEXT,
-    stands: impl Fn(usize, &Code) -> bool,
-) -> bool {
-    // (After a stop the system may say either end of it for where the thread is.)
-    let there = fault.ExceptionFlags == 0
-        && (fault.ExceptionCode == EXCEPTION_BREAKPOINT || fault.ExceptionAddress as usize == ctx.Rip as usize);
-    if !there
+fn answer(place: &Place, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT, is_there: impl Fn(usize, &Place) -> bool) -> bool {
+    if fault.ExceptionFlags != 0
+        || !is_at(place, base, fault, ctx)
         || !is_the_fault(&place.fault, base, fault, ctx)
-        || !place.code.iter().all(|(at, code)| stands(base + at, code))
+        || !is_there(base, place)
     {
         return false;
     }
@@ -481,31 +562,30 @@ fn answer(
             ctx.Rip = (base + at) as u64;
         }
         Answer::ByAnswer(none, some) => ctx.Rip = (base + if ctx.Rax as u32 == 0 { none } else { some }) as u64,
-        Answer::Instead(bytes) => {
-            let (Fault::Reads { register, .. } | Fault::ReadsWhere { register, .. }) = place.fault else { return false };
-            *register(ctx) = bytes.0.as_ptr() as u64;
+        Answer::Noughts => {
+            let (Fault::Reads(register, _) | Fault::ReadsWhere(register, ..)) = place.fault else { return false };
+            *register(ctx) = NOUGHTS.0.as_ptr() as u64;
         }
-        // `rax` is where the answer goes, `rdx` the set's count of groups of 16 and `r9` the first of them.
+        // `rax` is where the answer goes, `rdx` the set's count of groups of 16 and `r9` the first of them: the end of the set, and not new.
         Answer::NameLeftOut(then) => {
-            const SAID: usize = 17;
-            if number::<SAID>(ctx.Rax).is_none() {
-                return false;
-            }
             let end = (ctx.Rdx as u32).wrapping_mul(16).to_le_bytes();
-            let mut said = [0u8; SAID];
+            let mut said = [0u8; 17];
             said[..8].copy_from_slice(&ctx.R9.to_le_bytes());
             said[8..12].copy_from_slice(&end);
             said[12..16].copy_from_slice(&end);
-            // SAFETY: the title's own place for it on this thread's stack, there a moment ago, which its next instructions fill in.
-            unsafe { std::ptr::copy_nonoverlapping(said.as_ptr(), ctx.Rax as *mut u8, SAID) };
+            let mut wrote = 0;
+            // SAFETY: the kernel checks the place, which the engine's next instructions would fill in the same way.
+            let ok = unsafe { WriteProcessMemory(GetCurrentProcess(), ctx.Rax as *const _, said.as_ptr().cast(), said.len(), &mut wrote) };
+            if ok == 0 || wrote != said.len() {
+                return false;
+            }
             ctx.Rip = (base + then) as u64;
         }
     }
     true
 }
 
-/// More answers for one place of one thread within [`TIGHT`] are a loop that does not get on. A walk over the objects
-/// around the player asks some hundreds of times in a frame.
+/// More answers for one place of one thread within [`TIGHT`] are a loop that does not get on.
 const MOST: u32 = 4096;
 const TIGHT: Duration = Duration::from_millis(100);
 
@@ -514,7 +594,7 @@ thread_local! {
     static REPEAT: Cell<(usize, Option<Instant>, u32)> = const { Cell::new((0, None, 0)) };
 }
 
-/// Counts an answer for `place` on this thread: false once it repeats without the title getting on.
+/// Counts an answer for `place` on this thread: false once it repeats without the engine getting on.
 fn gets_on(place: usize, now: Instant) -> bool {
     REPEAT
         .try_with(|repeat| {
@@ -527,47 +607,275 @@ fn gets_on(place: usize, now: Instant) -> bool {
         .unwrap_or(false)
 }
 
-/// The counts in words, `None` while there are none.
-fn counts() -> Option<String> {
-    let mut said: Vec<String> = Vec::new();
-    for (place, count) in PLACES.iter().zip(&COUNTS) {
-        let n = count.load(Relaxed);
-        if n != 0 {
-            said.push(format!("{} ({}, title+{:#x}, {n} times)", place.what, place.name, place.at));
-        }
-    }
-    let given_up = GIVEN_UP.load(Relaxed);
-    if given_up != 0 {
-        said.push(format!("gave up {given_up} times"));
-    }
-    (!said.is_empty()).then(|| format!("fault guard: the title went on: {}", said.join("; ")))
-}
-
-/// What the crash report says of the guard.
-pub(crate) fn for_the_report() -> Option<String> {
-    counts().map(|text| format!("  {text}"))
-}
-
-/// What there is to say since the last time: the first eight of a place, then each doubling. For the one thread that
-/// asks now and then.
-pub fn title_fault_notice() -> Option<String> {
-    static SAID: [AtomicU64; PLACES.len()] = [const { AtomicU64::new(0) }; PLACES.len()];
-    let news = SAID.iter().zip(&COUNTS).any(|(said, n)| {
-        let (said, n) = (said.load(Relaxed), n.load(Relaxed));
-        n > said && (said < 8 || n >= 2 * said)
-    });
-    if !news {
-        return None;
-    }
-    for (said, n) in SAID.iter().zip(&COUNTS) {
-        said.store(n.load(Relaxed), Relaxed);
-    }
-    counts()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AT: usize = 0x1_8000_0000;
+
+    fn place(at: usize) -> &'static Place {
+        PLACES.iter().find(|place| place.at == at).expect("a place of the table")
+    }
+
+    /// The fault `place` is for, with the other registers at a value of their own.
+    fn faulting(place: &Place) -> (EXCEPTION_RECORD, CONTEXT) {
+        // SAFETY: plain numbers and addresses.
+        let (mut fault, mut ctx): (EXCEPTION_RECORD, CONTEXT) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        (ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rdi, ctx.R8, ctx.R12) = (0x7777, 0x7777, 0x7777, 0x7777, 0x7777, 0x7777);
+        ctx.Rip = (AT + place.at) as u64;
+        fault.ExceptionAddress = ctx.Rip as *mut _;
+        (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_ACCESS_VIOLATION, 2);
+        match place.fault {
+            Fault::Reads(register, field) | Fault::ReadsWhere(register, field, _) => {
+                *register(&mut ctx) = 0;
+                fault.ExceptionInformation[1] = field as usize;
+            }
+            Fault::ReadsList(list, into, field) => {
+                (*list(&mut ctx), *into(&mut ctx)) = (0, 0x60);
+                fault.ExceptionInformation[1] = 0x60 + field as usize;
+            }
+            Fault::ReadsEither(register, holds, field) => {
+                *register(&mut ctx) = holds[0];
+                fault.ExceptionInformation[1] = (holds[0] + field) as usize;
+            }
+            Fault::ReadsFrom(register) => *register(&mut ctx) = 0,
+            Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
+            Fault::Stop => (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_BREAKPOINT, 1),
+        }
+        (fault, ctx)
+    }
+
+    fn there(_: usize, _: &Place) -> bool {
+        true
+    }
+
+    /// Where the engine goes on after the fault at `at`, and what `rax` is then.
+    fn goes_on(at: usize) -> (usize, u64) {
+        let (fault, mut ctx) = faulting(place(at));
+        assert!(answer(place(at), AT, &fault, &mut ctx, there), "{at:#x}");
+        (ctx.Rip as usize - AT, ctx.Rax)
+    }
+
+    #[test]
+    fn every_place_goes_on_where_the_engine_has_its_answer() {
+        assert_eq!([0x33A_E9A0, 0x33A_E356].map(goes_on), [(0x33A_E9D9, 0), (0x33A_E309, 0)]);
+        assert_eq!(goes_on(0x33A_DB05).0, 0x33A_DEE9);
+        assert_eq!([0x131_A8C5, 0x131_A90E].map(|at| goes_on(at).0), [0x131_AB2A; 2]);
+        assert_eq!([0x1BB_686B, 0x3DD_E8AD].map(|at| goes_on(at).0), [0x1BB_686C, 0x3DD_E8AE]);
+        for place in PLACES.iter().filter(|place| place.group == "legs") {
+            let (at, shape) = goes_on(place.at);
+            assert_eq!((at, shape), (place.at, NOUGHTS.0.as_ptr() as u64), "the same read again, of noughts");
+        }
+        for at in [0x51C_3516, 0x51C_351F] {
+            for (met, on) in [(0, 0x51C_3534), (1, 0x51C_3539), (2, 0x51C_3539)] {
+                let (fault, mut ctx) = faulting(place(at));
+                ctx.Rax = 0xFFFF_FFFF_0000_0000 | met;
+                assert!(answer(place(at), AT, &fault, &mut ctx, there));
+                assert_eq!(ctx.Rip as usize - AT, on);
+            }
+        }
+    }
+
+    /// Only where the table is no part of the program: a read that fails in one of its tables is something else.
+    #[test]
+    fn a_job_of_a_destroyed_object_is_left_out() {
+        let asked = |table: usize, address: usize| {
+            let (mut fault, mut ctx) = faulting(place(0x27_EFBE));
+            (ctx.Rax, fault.ExceptionInformation[1]) = (table as u64, address);
+            answer(place(0x27_EFBE), AT, &fault, &mut ctx, there).then_some(ctx.Rip as usize - AT)
+        };
+        for (table, address) in [(0, 8), (0x1000_0170_0E05_E7A0, usize::MAX), (0x2_0000_0000, 0x2_0000_0008)] {
+            assert_eq!(asked(table, address), Some(0x27_EFC1), "{table:#x}");
+        }
+        assert_eq!(asked(AT + 0x600_0000, AT + 0x600_0008), None);
+    }
+
+    /// An object that is in none of its parent's slots stands in the first where its parts fit, and is a crash where not.
+    #[test]
+    fn an_object_without_a_slot_gets_the_first_where_it_fits() {
+        let mut parts = [0u16; 0x50];
+        parts[0x98 / 2] = 3;
+        let (mut object, mut parent) = ([0u64; 0x24], [0u64; 0x6E]);
+        object[0x110 / 8] = parts.as_ptr() as u64;
+        for (kind, at, room, fits) in [(0xC, 0x4F1_4120, 3, true), (0xC, 0x4F1_4120, 2, false), (2, 0x4F1_3BAD, 1, true), (2, 0x4F1_3BAD, 0, false)] {
+            object[0x30 / 8] = kind;
+            (parent[0x358 / 8], parent[0x360 / 8]) = (room, room << 32);
+            let (fault, mut ctx) = faulting(place(at));
+            (ctx.Rdi, ctx.Rsi) = (object.as_ptr() as u64, parent.as_ptr() as u64);
+            assert_eq!(answer(place(at), AT, &fault, &mut ctx, there), fits, "{kind:#x} {room}");
+            assert_eq!(ctx.R12, if fits { NOUGHTS.0.as_ptr() as u64 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn slot_recovery_requires_the_layout_that_faulted() {
+        let mut object = [0u64; 0x24];
+        let mut parent = [0u64; 0x6E];
+        let mut parts = [0u16; 0x50];
+        parts[0x98 / 2] = 1;
+        object[0x110 / 8] = parts.as_ptr() as u64;
+        // Leave room in both arrays. Neither can vouch for the other.
+        parent[0x358 / 8] = 1;
+        parent[0x360 / 8] = 1 << 32;
+        for place in PLACES.iter().filter(|place| place.group == "slot") {
+            let (fault, ctx) = faulting(place);
+            let wrong = if fault.ExceptionInformation[1] == 4 { 0xC } else { 2 };
+            object[0x30 / 8] = wrong;
+            for ptr in [0, object.as_ptr() as u64] {
+                let mut trial = ctx;
+                (trial.Rdi, trial.Rsi) = (ptr, parent.as_ptr() as u64);
+                assert!(!answer(place, AT, &fault, &mut trial, there), "slot +{}, readable = {}", fault.ExceptionInformation[1], ptr != 0);
+                assert_eq!((trial.R12, trial.Rip), (0, ctx.Rip));
+            }
+        }
+    }
+
+    /// The caller hears that the name is there already, at the end of the set; without a place to say it, it is a crash.
+    #[test]
+    fn a_name_too_many_is_left_out() {
+        let mut said = [0xFFu8; 24];
+        let (fault, mut ctx) = faulting(place(0x2B2_258F));
+        (ctx.Rax, ctx.Rdx, ctx.R9) = (said.as_mut_ptr() as u64, 2, 0x1234_5678);
+        assert!(answer(place(0x2B2_258F), AT, &fault, &mut ctx, there));
+        assert_eq!(ctx.Rip as usize - AT, 0x2B2_26F6);
+        // SAFETY: read as the kernel wrote it.
+        let said = unsafe { std::ptr::read_volatile(&raw const said) };
+        assert_eq!(said[..8], 0x1234_5678u64.to_le_bytes());
+        assert_eq!(said[8..17], [32, 0, 0, 0, 32, 0, 0, 0, 0]);
+        assert_eq!(said[17..], [0xFF; 7]);
+        ctx = faulting(place(0x2B2_258F)).1;
+        ctx.Rax = 0;
+        assert!(!answer(place(0x2B2_258F), AT, &fault, &mut ctx, there));
+    }
+
+    #[test]
+    fn any_other_fault_stays_a_crash() {
+        for place in PLACES.iter().filter(|place| !matches!(place.group, "slot" | "names")) {
+            let (fault, ctx) = faulting(place);
+            assert!(answer(place, AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
+            assert!(!answer(place, AT, &fault, &mut { ctx }, |_, _| false), "other code there");
+            let refused = |change: &dyn Fn(&mut EXCEPTION_RECORD, &mut CONTEXT)| {
+                let (mut fault, mut ctx) = faulting(place);
+                change(&mut fault, &mut ctx);
+                let now = |ctx: &CONTEXT| (ctx.Rip, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rdi, ctx.R8, ctx.R12);
+                let before = now(&ctx);
+                assert!(!answer(place, AT, &fault, &mut ctx, there), "{:#x}", place.at);
+                assert_eq!(before, now(&ctx), "nothing changed");
+            };
+            refused(&|fault, _| fault.ExceptionFlags = 1);
+            refused(&|_, ctx| ctx.Rip += 2);
+            refused(&|fault, _| {
+                let stop = fault.ExceptionCode == EXCEPTION_BREAKPOINT;
+                (fault.ExceptionCode, fault.NumberParameters) = (if stop { EXCEPTION_ACCESS_VIOLATION } else { EXCEPTION_BREAKPOINT }, 0);
+            });
+            if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+                refused(&|_, ctx| ctx.Rip += 1);
+                refused(&|fault, _| fault.ExceptionInformation[0] = 1); // a write
+                if !matches!(place.fault, Fault::ReadsFrom(_)) {
+                    refused(&|fault, _| fault.ExceptionInformation[1] += 8);
+                }
+            }
+            if let Fault::Reads(register, _) | Fault::ReadsList(register, ..) | Fault::ReadsEither(register, ..) | Fault::ReadsFrom(register) = place.fault {
+                refused(&|_, ctx| *register(ctx) = 0x1000);
+            }
+            if let Fault::ReadsList(_, into, field) = place.fault {
+                refused(&|fault, ctx| {
+                    *into(ctx) = LIST_MOST + 0x40;
+                    fault.ExceptionInformation[1] = (LIST_MOST + 0x40 + field) as usize;
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_that_comes_back_without_end_is_given_up() {
+        let start = Instant::now();
+        assert!((0..MOST).all(|_| gets_on(usize::MAX, start)));
+        assert!(!gets_on(usize::MAX, start));
+        assert!(gets_on(usize::MAX, start + TIGHT), "one in a while is none");
+    }
+
+    /// Each place and where it goes on begin in the code that is compared for it, or right behind it.
+    #[test]
+    fn the_table_is_whole() {
+        assert!(PLACES.len() <= 64, "a bit each");
+        for (n, place) in PLACES.iter().enumerate() {
+            assert!(TITLE_FAULTS.iter().any(|(group, _)| *group == place.group), "{}", place.group);
+            assert!(PLACES[..n].iter().all(|other| other.at != place.at), "{:#x} twice", place.at);
+            let mut on = match place.answer {
+                Answer::At(at, _) | Answer::NameLeftOut(at) => vec![at],
+                Answer::ByAnswer(none, some) => vec![none, some],
+                Answer::Noughts => vec![],
+            };
+            on.push(place.at);
+            // (What is known by its sum is looked at in the player's copy: `the_places_known_by_their_sums_are_the_engines`.)
+            assert!(place.code.is_empty() != place.sums.is_empty(), "{:#x}: one or the other", place.at);
+            if place.code.is_empty() {
+                continue;
+            }
+            for (at, code) in place.code {
+                assert!(code.len() <= 64);
+                let begins: Vec<usize> = iced_x86::Decoder::with_ip(64, code, *at as u64, iced_x86::DecoderOptions::NONE).iter().map(|i| i.ip() as usize).collect();
+                on.retain(|on| !begins.contains(on));
+            }
+            assert!(on.is_empty(), "{on:x?}");
+        }
+        assert!(TITLE_FAULTS.iter().all(|(group, _)| PLACES.iter().any(|place| place.group == *group)));
+    }
+
+    #[test]
+    fn the_sum_is_the_published_one() {
+        assert!(Sum::new(0, 0xcbf2_9ce4_8422_2325).is(b""));
+        assert!(Sum::new(6, 0x8594_4171_f739_67e8).is(b"foobar"));
+        assert!(!Sum::new(5, 0x8594_4171_f739_67e8).is(b"foobar"));
+    }
+
+    #[test]
+    fn an_object_in_no_table_has_no_size() {
+        let (at, record) = goes_on(0x28c_debd);
+        assert_eq!(at, 0x28c_debd, "the same read again");
+        // SAFETY: the bytes the register now holds the address of.
+        assert_eq!(unsafe { *((record + 0xf) as *const u8) }, 0);
+    }
+
+    /// The end of what hangs on each other without its object: the bit the title asks for is not set.
+    #[test]
+    fn the_last_of_a_chain_without_its_object_ends_it() {
+        let (at, record) = goes_on(0x73_6546);
+        assert_eq!(at, 0x73_6546, "the same read again");
+        // SAFETY: the bytes the register now holds the address of.
+        assert_eq!(unsafe { *((record + 0x1a) as *const u8) } & 0x20, 0);
+    }
+
+    /// An object of the scripts with an empty first word, or the mark alone, and no other.
+    #[test]
+    fn an_object_without_a_kind_is_passed_over_by_the_collector() {
+        let place = place(0x6e_03db);
+        for (holds, goes) in [(0u64, true), (2, true), (1, false), (0x1_0000, false)] {
+            let (mut fault, mut ctx) = faulting(place);
+            (ctx.Rax, fault.ExceptionInformation[1]) = (holds, holds as usize + 8);
+            assert_eq!(answer(place, AT, &fault, &mut ctx, there), goes, "{holds:#x}");
+            assert_eq!(ctx.Rip as usize - AT, if goes { 0x6e_039a } else { place.at });
+        }
+        // A read of another field is another fault.
+        let (mut fault, mut ctx) = faulting(place);
+        fault.ExceptionInformation[1] = 0x10;
+        assert!(!answer(place, AT, &fault, &mut ctx, there));
+    }
+
+    #[test]
+    fn a_helper_that_comes_too_late_leaves_again() {
+        assert_eq!(goes_on(0x4ba_e4fb).0, 0x4ba_e5ff);
+    }
+
+    #[test]
+    fn a_table_that_is_not_there_has_nothing() {
+        let place = place(0x50e_b81a);
+        let (mut fault, mut ctx) = faulting(place);
+        fault.ExceptionInformation[1] = 0x12_3450; // the place of a group, from nothing
+        assert!(answer(place, AT, &fault, &mut ctx, there));
+        assert_eq!(ctx.Rip, (AT + 0x50e_b910) as u64);
+    }
 
     /// The program of the player's own copy (`TEQUILA_GAME_DIR`), which is only read; without one the test is skipped.
     fn player_copy() -> Option<Vec<u8>> {
@@ -593,282 +901,64 @@ mod tests {
         })
     }
 
+    /// The groups known by their sums, in the player's copy (`TEQUILA_GAME_DIR`): the code is the one summed, and the place and where the engine goes on
+    /// each begin an instruction in it.
     #[test]
-    fn the_hash_is_the_published_one() {
-        assert!(Code::new(0, 0xcbf2_9ce4_8422_2325).is(b""));
-        assert!(Code::new(6, 0x8594_4171_f739_67e8).is(b"foobar"));
-        assert!(!Code::new(5, 0x8594_4171_f739_67e8).is(b"foobar"));
-    }
-
-    const BASE_AT: usize = 0x1_8000_0000;
-    fn place(at: usize) -> &'static Place {
-        PLACES.iter().find(|place| place.at == at).expect("a place of the table")
-    }
-
-    /// The fault `place` is for, with every other register at a value of its own.
-    fn faulting(place: &Place) -> (EXCEPTION_RECORD, CONTEXT) {
-        // SAFETY: numbers, pointers and arrays of bytes.
-        let (mut fault, mut ctx): (EXCEPTION_RECORD, CONTEXT) = unsafe { std::mem::zeroed() };
-        (ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8) = (0x7777, 0x7777, 0x7777, 0x7777);
-        ctx.Rip = (BASE_AT + place.at) as u64;
-        fault.ExceptionAddress = ctx.Rip as *mut _;
-        (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_ACCESS_VIOLATION, 2);
-        match place.fault {
-            Fault::Reads { register, holds, field } => {
-                *register(&mut ctx) = holds;
-                fault.ExceptionInformation[1] = (holds + field) as usize;
-            }
-            Fault::ReadsEither { register, holds, field } => {
-                *register(&mut ctx) = holds[0];
-                fault.ExceptionInformation[1] = (holds[0] + field) as usize;
-            }
-            Fault::ReadsWhere { register, field, .. } => {
-                *register(&mut ctx) = 0;
-                fault.ExceptionInformation[1] = field as usize;
-            }
-            Fault::ReadsFrom(register) => *register(&mut ctx) = 0,
-            Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
-            Fault::Stop => (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_BREAKPOINT, 1),
-        }
-        (fault, ctx)
-    }
-
-    fn there(_: usize, _: &Code) -> bool {
-        true
-    }
-
-    /// Where the title goes on after the fault of the place at `at`, and what `rax` then is.
-    fn goes_on(at: usize) -> (usize, u64) {
-        let (fault, mut ctx) = faulting(place(at));
-        assert!(answer(place(at), BASE_AT, &fault, &mut ctx, there), "{at:#x}");
-        (ctx.Rip as usize - BASE_AT, ctx.Rax)
-    }
-
-    /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
-    #[test]
-    fn a_character_without_contacts_stands_on_nothing() {
-        for (at, on) in [(0x33a_e9a0, 0x33a_e9d9), (0x33a_e356, 0x33a_e309), (0x33a_db05, 0x33a_dee9)] {
-            assert_eq!(goes_on(at), (on, 0));
-        }
-    }
-
-    #[test]
-    fn a_shape_that_is_gone_stands_at_height_0() {
-        let legs: Vec<_> = PLACES.iter().filter(|place| place.name == "legs").collect();
-        assert_eq!(legs.len(), 6);
-        for place in legs {
-            let (at, shape) = goes_on(place.at);
-            assert_eq!(at, place.at, "the same read again");
-            // SAFETY: the bytes the register now holds the address of.
-            assert_eq!(unsafe { *((shape + 0x28) as *const f32) }, 0.0);
-        }
-    }
-
-    #[test]
-    fn an_object_in_no_table_has_no_size() {
-        let (at, record) = goes_on(0x28c_debd);
-        assert_eq!(at, 0x28c_debd, "the same read again");
-        // SAFETY: the bytes the register now holds the address of.
-        assert_eq!(unsafe { *((record + 0xf) as *const u8) }, 0);
-    }
-
-    /// The end of what hangs on each other without its object: the bit the title asks for is not set.
-    #[test]
-    fn the_last_of_a_chain_without_its_object_ends_it() {
-        let (at, record) = goes_on(0x73_6546);
-        assert_eq!(at, 0x73_6546, "the same read again");
-        // SAFETY: the bytes the register now holds the address of.
-        assert_eq!(unsafe { *((record + 0x1a) as *const u8) } & 0x20, 0);
-    }
-
-    /// A pair that did not meet gives its slot back; one that did ends there.
-    #[test]
-    fn a_pair_without_one_of_its_bodies_ends_by_what_was_found() {
-        for at in [0x51c_3516, 0x51c_351f] {
-            for (found, on) in [(0, 0x51c_3534), (1, 0x51c_3539), (2, 0x51c_3539)] {
-                let (fault, mut ctx) = faulting(place(at));
-                ctx.Rax = 0xffff_ffff_0000_0000 | found;
-                assert!(answer(place(at), BASE_AT, &fault, &mut ctx, there));
-                assert_eq!(ctx.Rip, (BASE_AT + on) as u64);
-            }
-        }
-    }
-
-    #[test]
-    fn a_half_that_is_gone_gets_nothing() {
-        for at in [0x131_a8c5, 0x131_a90e] {
-            assert_eq!(goes_on(at).0, 0x131_ab2a);
-        }
-    }
-
-    /// Only where the table is no part of the title: a read that fails in one of its tables is something else.
-    #[test]
-    fn a_job_of_a_destroyed_object_is_left_out() {
-        let place = place(0x27_efbe);
-        let asked = |table: usize, address: usize| {
-            let (mut fault, mut ctx) = faulting(place);
-            (ctx.Rax, fault.ExceptionInformation[1]) = (table as u64, address);
-            answer(place, BASE_AT, &fault, &mut ctx, there).then_some(ctx.Rip as usize - BASE_AT)
-        };
-        for (table, address) in [(0, 8), (0x1000_0170_0e05_e7a0, usize::MAX), (0x2_0000_0000, 0x2_0000_0008)] {
-            assert_eq!(asked(table, address), Some(0x27_efc1), "{table:#x}");
-        }
-        assert_eq!(asked(BASE_AT + 0x600_0000, BASE_AT + 0x600_0008), None);
-    }
-
-    /// An object of the scripts with an empty first word, or the mark alone, and no other.
-    #[test]
-    fn an_object_without_a_kind_is_passed_over_by_the_collector() {
-        let place = place(0x6e_03db);
-        for (holds, goes) in [(0u64, true), (2, true), (1, false), (0x1_0000, false)] {
-            let (mut fault, mut ctx) = faulting(place);
-            (ctx.Rax, fault.ExceptionInformation[1]) = (holds, holds as usize + 8);
-            assert_eq!(answer(place, BASE_AT, &fault, &mut ctx, there), goes, "{holds:#x}");
-            assert_eq!(ctx.Rip as usize - BASE_AT, if goes { 0x6e_039a } else { place.at });
-        }
-        // A read of another field is another fault.
-        let (mut fault, mut ctx) = faulting(place);
-        fault.ExceptionInformation[1] = 0x10;
-        assert!(!answer(place, BASE_AT, &fault, &mut ctx, there));
-    }
-
-    #[test]
-    fn a_helper_that_comes_too_late_leaves_again() {
-        assert_eq!(goes_on(0x4ba_e4fb).0, 0x4ba_e5ff);
-    }
-
-    #[test]
-    fn a_stop_of_the_title_s_own_is_stepped_over() {
-        for at in [0x1bb_686b, 0x3dd_e8ad] {
-            assert_eq!(goes_on(at).0, at + 1);
-        }
-    }
-
-    #[test]
-    fn a_table_that_is_not_there_has_nothing() {
-        let place = place(0x50e_b81a);
-        let (mut fault, mut ctx) = faulting(place);
-        fault.ExceptionInformation[1] = 0x12_3450; // the place of a group, from nothing
-        assert!(answer(place, BASE_AT, &fault, &mut ctx, there));
-        assert_eq!(ctx.Rip, (BASE_AT + 0x50e_b910) as u64);
-    }
-
-    /// An object that is in none of its parent's slots stands in the first where its parts fit, and is a crash where not.
-    #[test]
-    fn an_object_without_a_slot_gets_the_first_where_it_fits() {
-        let mut parts = [0u16; 0x50];
-        parts[0x98 / 2] = 3;
-        let (mut object, mut parent) = ([0u64; 0x24], [0u64; 0x6e]);
-        object[0x110 / 8] = parts.as_ptr() as u64;
-        for (kind, at, room, fits) in
-            [(0xc, 0x4f1_4120, 3, true), (0xc, 0x4f1_4120, 2, false), (2, 0x4f1_3bad, 1, true), (2, 0x4f1_3bad, 0, false)]
-        {
-            object[0x30 / 8] = kind;
-            (parent[0x358 / 8], parent[0x360 / 8]) = (room, room << 32);
-            let (fault, mut ctx) = faulting(place(at));
-            (ctx.Rdi, ctx.Rsi) = (object.as_ptr() as u64, parent.as_ptr() as u64);
-            assert_eq!(answer(place(at), BASE_AT, &fault, &mut ctx, there), fits, "{kind:#x} {room}");
-            assert_eq!(ctx.R12, if fits { ZEROS.0.as_ptr() as u64 } else { 0 });
-        }
-    }
-
-    /// The caller hears that the name is there already, at the end of the set; a place for that which is not there is a crash.
-    #[test]
-    fn a_name_too_many_is_left_out() {
-        let place = place(0x2b2_258f);
-        let mut said = [0xffu8; 24];
-        let (fault, mut ctx) = faulting(place);
-        (ctx.Rax, ctx.Rdx, ctx.R9) = (said.as_mut_ptr() as u64, 2, 0x1234_5678);
-        assert!(answer(place, BASE_AT, &fault, &mut ctx, there));
-        assert_eq!(ctx.Rip, (BASE_AT + 0x2b2_26f6) as u64);
-        assert_eq!(said[..8], 0x1234_5678_u64.to_le_bytes());
-        assert_eq!((&said[8..12], &said[12..16], said[16]), (&[32, 0, 0, 0][..], &[32, 0, 0, 0][..], 0));
-        assert_eq!(said[17..], [0xff; 7]);
-        let (fault, mut ctx) = faulting(place);
-        ctx.Rax = 0;
-        assert!(!answer(place, BASE_AT, &fault, &mut ctx, there));
-    }
-
-    /// Every place: its own fault is answered, and no other.
-    #[test]
-    fn any_other_fault_stays_a_crash() {
-        // (Those that look at more of the title than registers have tests of their own.)
-        let alone = |place: &&Place| !matches!(place.fault, Fault::ReadsWhere { .. }) && place.name != "names";
-        for place in PLACES.iter().filter(alone) {
-            let (fault, ctx) = faulting(place);
-            assert!(answer(place, BASE_AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
-            assert!(!answer(place, BASE_AT, &fault, &mut { ctx }, |_, _| false), "other code there");
-            let refused = |change: &dyn Fn(&mut EXCEPTION_RECORD, &mut CONTEXT)| {
-                let (mut fault, mut ctx) = faulting(place);
-                change(&mut fault, &mut ctx);
-                let before = (ctx.Rip, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8);
-                assert!(!answer(place, BASE_AT, &fault, &mut ctx, there), "{:#x}", place.at);
-                assert_eq!(before, (ctx.Rip, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8), "nothing changed");
-            };
-            refused(&|fault, _| fault.ExceptionFlags = 1);
-            refused(&|fault, _| {
-                let other = [EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT];
-                fault.ExceptionCode = other[usize::from(fault.ExceptionCode == other[0])];
-                fault.NumberParameters = 0;
-            });
-            if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
-                refused(&|_, ctx| ctx.Rip += 1);
-                refused(&|fault, _| fault.ExceptionInformation[0] = 1); // a write
-            }
-            match place.fault {
-                Fault::Reads { register, .. } | Fault::ReadsEither { register, .. } => {
-                    refused(&|fault, _| fault.ExceptionInformation[1] += 8);
-                    refused(&|_, ctx| *register(ctx) += 0x1000);
-                }
-                Fault::ReadsWhere { .. } => {}
-                Fault::ReadsFrom(register) => refused(&|_, ctx| *register(ctx) += 0x1000),
-                Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
-                Fault::Stop => {}
-            }
-        }
-    }
-
-    #[test]
-    fn a_place_that_comes_back_without_end_is_given_up() {
-        let start = Instant::now();
-        assert!((0..MOST).all(|_| gets_on(usize::MAX, start)));
-        assert!(!gets_on(usize::MAX, start));
-        assert!(gets_on(usize::MAX, start + TIGHT), "one in a while is none");
-    }
-
-    #[test]
-    fn the_places_to_leave_alone_go_by_their_names() {
-        assert_eq!(skipped(""), (0, vec![]));
-        assert_eq!(skipped(" Ground, ,nothing"), (0b111, vec!["nothing"]));
-        assert!(PLACES.len() <= 64, "a bit each");
-        for (i, place) in PLACES.iter().enumerate() {
-            assert!(PLACES[..i].iter().all(|other| other.at != place.at), "{:#x} twice", place.at);
-        }
-    }
-
-    /// The title's own code, in the player's copy (`TEQUILA_GAME_DIR`): each place is in the code compared for it, as is
-    /// where the title goes on, and both begin an instruction.
-    #[test]
-    fn the_places_are_the_titles() {
+    fn the_places_known_by_their_sums_are_the_engines() {
         let Some(file) = player_copy() else { return };
-        for place in &PLACES {
-            let mut on: Vec<usize> = match &place.answer {
-                Answer::At(at, _) => vec![*at],
-                Answer::ByAnswer(none, some) => vec![*none, *some],
-                Answer::Instead(_) => vec![],
-                Answer::NameLeftOut(then) => vec![*then],
+        for place in PLACES.iter().filter(|place| !place.sums.is_empty()) {
+            let mut on = match place.answer {
+                Answer::At(at, _) | Answer::NameLeftOut(at) => vec![at],
+                Answer::ByAnswer(none, some) => vec![none, some],
+                Answer::Noughts => vec![],
             };
             on.push(place.at);
-            for (at, code) in place.code {
-                let found = in_file(&file, *at, code.length()).unwrap();
-                assert!(code.is(found), "{at:#x}");
-                let decoder = iced_x86::Decoder::with_ip(64, found, *at as u64, iced_x86::DecoderOptions::NONE);
-                let begins: Vec<usize> = decoder.into_iter().map(|i| i.ip() as usize).collect();
+            for (at, sum) in place.sums {
+                let found = in_file(&file, *at, sum.len).unwrap();
+                assert!(sum.is(found), "{at:#x}");
+                let begins: Vec<usize> = iced_x86::Decoder::with_ip(64, found, *at as u64, iced_x86::DecoderOptions::NONE).iter().map(|i| i.ip() as usize).collect();
                 on.retain(|on| !begins.contains(on));
             }
-            // (A stop stands at the end of what is compared: the place after it is the next instruction's.)
-            on.retain(|on| *on != place.at + 1);
-            assert!(on.is_empty(), "{on:#x?}");
+            assert!(on.is_empty(), "{on:x?}");
         }
+    }
+
+    /// (The one test that uses the switches.)
+    #[test]
+    fn a_group_is_on_only_for_its_code_and_by_itself() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: memory of the test's own, for good; every place lies in it.
+        let base = unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x520_0000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for (rva, code) in ["halves", "job"].into_iter().flat_map(title_fault_code) {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), (base + rva) as *mut u8, code.len());
+            }
+            base
+        };
+        for (group, hash, at) in [("halves", "another build", base), ("halves", TITLE_HASH, 0), ("legs", TITLE_HASH, base), ("nothing", TITLE_HASH, base)] {
+            assert!(!enable_title_faults(group, hash, at), "{group}");
+        }
+        let faulting = |rva: usize| {
+            let (mut fault, mut ctx) = faulting(place(rva));
+            (ctx.Rip, fault.ExceptionAddress) = ((base + rva) as u64, (base + rva) as *mut _);
+            (fault, ctx)
+        };
+        let (fault, mut ctx) = faulting(0x131_A8C5);
+        assert!(!recover(&fault, &mut ctx), "it is not on");
+        assert!(enable_title_faults("halves", TITLE_HASH, base));
+        assert!(recover(&fault, &mut ctx));
+        assert_eq!(ctx.Rip as usize, base + 0x131_AB2A);
+        let (job, mut ctx) = faulting(0x27_EFBE);
+        assert!(!recover(&job, &mut ctx), "another group");
+        assert!(enable_title_faults("job", TITLE_HASH, base));
+        assert!(recover(&job, &mut ctx));
+        let halves = TITLE_FAULTS.iter().position(|(group, _)| *group == "halves").unwrap();
+        assert_eq!(title_faults_passed()[halves], 1);
+        // Code that somebody changed meanwhile.
+        // SAFETY: in the test's memory.
+        unsafe { *((base + 0x131_AB2A) as *mut u8) ^= 1 };
+        assert!(!recover(&fault, &mut faulting(0x131_A8C5).1));
+        assert!(!enable_title_faults("halves", TITLE_HASH, base));
     }
 }

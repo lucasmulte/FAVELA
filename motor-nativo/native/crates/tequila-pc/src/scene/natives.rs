@@ -1,7 +1,8 @@
 //! The title's script natives, called from a tick that runs on the title's
 //! own script thread, once a frame.
 //!
-//! Ported from PengVIn, GPL-3, crates/pengvin-loader/src/script_hook.rs.
+//! Ported from PengVIn, GPL-3, crates/pengvin-loader/src/script_hook.rs. The natives outside the table ([`Extra`]) are from
+//! Xiaohu 4.3.0 (`larpxiaohu/xiaohu-launcher`, GPL-3.0-or-later), `native/crates/xiaohu-native-pc/src/scene/natives.rs`.
 //!
 //! 12-20. For build 1.0.2.1 only (the PE timestamp 0x6AF783D4, which
 //! `larp-ultrawide` keys its offsets on too; every address below is an offset
@@ -148,7 +149,7 @@ const NATIVES: [(Native, &str, u64, usize); 38] = [
 
 /// FAVELA: natives only the benchmark asks ([`super::ferramenta`]). One that is not found as a native's handler is not asked, and the rest goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Extra {
+pub(super) enum BenchNative {
     SetEntityHeading,
     GetEntityHeading,
     GetInteriorFromEntity,
@@ -161,17 +162,17 @@ pub(super) enum Extra {
     SetRain,
 }
 
-const EXTRAS: [(Extra, u64); 10] = [
-    (Extra::SetEntityHeading, 0xBA3B_9AE4_30D4_63F9),
-    (Extra::GetEntityHeading, 0x91D0_AAF8_3DCF_226A),
-    (Extra::GetInteriorFromEntity, 0xA89B_909E_4BE8_9767),
-    (Extra::IsValidInterior, 0xA608_6093_FE83_E4CE),
-    (Extra::IsInteriorReady, 0x2BA2_4037_6BEA_9F2D),
-    (Extra::GetRoomKeyFromEntity, 0x14AD_5039_F891_B91F),
-    (Extra::SetShowMinimapOverride, 0xA1EA_197B_4968_2366),
-    (Extra::GetFinalRenderedCamRot, 0x7A22_D935_9FD9_7A42),
-    (Extra::IsPlayerSwitchInProgress, 0xAD68_86E2_12DF_34E0),
-    (Extra::SetRain, 0xD97C_F029_E6C2_03FA),
+const BENCH_NATIVES: [(BenchNative, u64); 10] = [
+    (BenchNative::SetEntityHeading, 0xBA3B_9AE4_30D4_63F9),
+    (BenchNative::GetEntityHeading, 0x91D0_AAF8_3DCF_226A),
+    (BenchNative::GetInteriorFromEntity, 0xA89B_909E_4BE8_9767),
+    (BenchNative::IsValidInterior, 0xA608_6093_FE83_E4CE),
+    (BenchNative::IsInteriorReady, 0x2BA2_4037_6BEA_9F2D),
+    (BenchNative::GetRoomKeyFromEntity, 0x14AD_5039_F891_B91F),
+    (BenchNative::SetShowMinimapOverride, 0xA1EA_197B_4968_2366),
+    (BenchNative::GetFinalRenderedCamRot, 0x7A22_D935_9FD9_7A42),
+    (BenchNative::IsPlayerSwitchInProgress, 0xAD68_86E2_12DF_34E0),
+    (BenchNative::SetRain, 0xD97C_F029_E6C2_03FA),
 ];
 
 /// The offsets `i` in `code` where `48 B9 <8-byte id>` (`mov rcx, id`) starts,
@@ -253,9 +254,26 @@ fn functions(base: usize, pdata: &larp_pe::SectionInfo) -> Vec<(u32, u32)> {
 
 struct Hook {
     base: usize,
+    size: usize,
     handlers: [usize; NATIVES.len()],
-    /// Those of [`EXTRAS`]; 0: not found.
-    extras: [usize; EXTRAS.len()],
+    /// Those of [`BENCH_NATIVES`]; 0: not found.
+    bench: [usize; BENCH_NATIVES.len()],
+}
+
+/// A native outside the table, for what a feature can do without (`photo.rs`): a title that does not have it where it is expected
+/// loses that one ask, and nothing else. The handler's code carries the id.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Extra {
+    pub(super) id: u64,
+    pub(super) at: usize,
+}
+
+/// The longest of these handlers has its id 136 bytes in.
+const EXTRA_HANDLER: usize = 0x140;
+
+/// Whether `code`, a handler's beginning, carries `id`.
+fn carries(code: &[u8], id: u64) -> bool {
+    memchr::memmem::find(code, &id.to_le_bytes()).is_some()
 }
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
@@ -293,16 +311,33 @@ impl Natives<'_> {
         // A slot is bound at install, with its handler found and compared, or not at all.
         let handler = self.0.handlers[native as usize];
         assert_ne!(handler, 0, "unbound native {native:?}");
-        Self::call_at(handler, args, argc, retc)
+        self.run(handler, args, argc, retc)
     }
 
-    /// The same of one of [`EXTRAS`]; none where this title has it not.
-    pub(super) fn extra(&self, native: Extra, args: &mut Cells, argc: usize, retc: usize) -> Option<Cells> {
-        let handler = self.0.extras[native as usize];
-        (handler != 0).then(|| Self::call_at(handler, args, argc, retc))
+    /// The same of one of [`BENCH_NATIVES`]; none where this title has it not.
+    pub(super) fn bench(&self, native: BenchNative, args: &mut Cells, argc: usize, retc: usize) -> Option<Cells> {
+        let handler = self.0.bench[native as usize];
+        (handler != 0).then(|| self.run(handler, args, argc, retc))
     }
 
-    fn call_at(handler: usize, args: &mut Cells, argc: usize, retc: usize) -> Cells {
+    /// Where the title's image is: its numbers are read as its natives read them, on this thread.
+    pub(super) fn base(&self) -> usize {
+        self.0.base
+    }
+
+    /// Whether the title has `extra` where it is expected. To be asked before [`Natives::call_extra`], once.
+    pub(super) fn has(&self, extra: &Extra) -> bool {
+        let Some(end) = extra.at.checked_add(EXTRA_HANDLER).filter(|&end| end <= self.0.size) else { return false };
+        // SAFETY: inside the mapped image, by its size.
+        carries(unsafe { std::slice::from_raw_parts((self.0.base + extra.at) as *const u8, end - extra.at) }, extra.id)
+    }
+
+    /// Calls a native outside the table that [`Natives::has`] found.
+    pub(super) fn call_extra(&self, extra: &Extra, args: &mut Cells, argc: usize, retc: usize) -> Cells {
+        self.run(self.0.base + extra.at, args, argc, retc)
+    }
+
+    fn run(&self, handler: usize, args: &mut Cells, argc: usize, retc: usize) -> Cells {
         let mut ret = Cells([0; 16]);
         assert!(argc <= args.0.len() && retc <= ret.0.len());
         let mut context = Context {
@@ -374,10 +409,16 @@ fn tick(hook: &Hook, thread: usize, frame: u32) {
         current.write(thread);
         id.write(thread_id);
         LAST_FRAME.store(frame, Ordering::Relaxed);
+        super::camera::clear_away();
         super::tick(frame, ped != 0, &Natives(hook));
         super::route::tick(&Natives(hook));
         super::ferramenta::tick(&Natives(hook));
     }
+}
+
+/// Whether the script hook is there already: a scene's, in this start.
+pub(super) fn is_hooked() -> bool {
+    HOOK.get().is_some()
 }
 
 /// Called with every call of `script_call` (`script_call_hook`), `thread` its
@@ -475,12 +516,12 @@ pub(super) fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) 
     // SAFETY: the image is mapped from its base to the end of `.text`.
     let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, text_range.end) };
     let more = super::ferramenta::asked();
-    let ids: Vec<u64> = NATIVES.iter().map(|n| n.2).chain(EXTRAS.iter().filter(|_| more).map(|e| e.1)).collect();
+    let ids: Vec<u64> = NATIVES.iter().map(|n| n.2).chain(BENCH_NATIVES.iter().filter(|_| more).map(|e| e.1)).collect();
     let mut found = find_handlers(bytes, text_range, &functions(base, pdata), &ids);
-    let mut extras = [0; EXTRAS.len()];
-    for (&(native, _), found) in EXTRAS.iter().zip(found.split_off(NATIVES.len())) {
+    let mut bench = [0; BENCH_NATIVES.len()];
+    for (&(native, _), found) in BENCH_NATIVES.iter().zip(found.split_off(NATIVES.len())) {
         match found {
-            Ok(at) => extras[native as usize] = base + at,
+            Ok(at) => bench[native as usize] = base + at,
             Err(why) => tracing::warn!("bench: the title's native {native:?} is not asked: {why}"),
         }
     }
@@ -497,7 +538,7 @@ pub(super) fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) 
         return Err(format!("natives not found as expected: {}", refused.join("; ")));
     }
     tracing::info!("scene: {} natives found by their ids in {} ms", NATIVES.len(), start.elapsed().as_millis());
-    if HOOK.set(Hook { base, handlers, extras }).is_err() {
+    if HOOK.set(Hook { base, size, handlers, bench }).is_err() {
         return Err("the script hook is already placed".into());
     }
     // SAFETY: the table is for this exact image (its hash and timestamp, and
@@ -529,6 +570,14 @@ mod tests {
         assert_eq!(ids.len(), NATIVES.len(), "two natives share an id");
         assert_eq!(at.len(), NATIVES.len(), "two natives share a handler");
         assert!(NATIVES.iter().all(|n| n.3 % 16 == 0), "a handler starts on 16 bytes");
+    }
+
+    #[test]
+    fn a_native_outside_the_table_is_known_by_the_id_in_its_code() {
+        let mut code = vec![0x90u8; EXTRA_HANDLER];
+        assert!(!carries(&code, 0x18AF_B445_82A4_E077));
+        code[136..144].copy_from_slice(&0x18AF_B445_82A4_E077u64.to_le_bytes());
+        assert!(carries(&code, 0x18AF_B445_82A4_E077) && !carries(&code, 0x158C_3F08_7DC9_7878));
     }
 
     #[test]
