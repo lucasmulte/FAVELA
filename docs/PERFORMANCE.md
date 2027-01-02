@@ -12,7 +12,7 @@ Every number below is from our PC: a laptop with an **NVIDIA RTX 5090** and an *
 | 0.7.0, native engine | heavy, always the same one | 4K, ray tracing, DLSS Balanced | off | **28.7 ms per frame, about 35 fps** | 33.0 ms |
 | 0.6.33 | the same | the same | off | 39.4 ms per frame, about 25 fps | 65.2 ms |
 
-Measured on 30 December 2026, on a balcony over a crowded street, by day. It is the average of 2 runs of each version, with other programs open on the PC. The native engine was a build older than the one published; on 31 December a newer one took 29.3 ms on the same balcony. The final one was not compared with 0.6.33 again. **Worst 1%** means that one frame in a hundred took longer than this.
+Measured on 30 December 2026, on a balcony over a crowded street, by day. It is the average of 2 runs of each version, with other programs open on the PC. The native engine was a build older than the one published; on 31 December a newer one took 29.3 ms on the same balcony. The final one was not compared with 0.6.33 again. 0.7.1 has not been measured yet. **Worst 1%** means that one frame in a hundred took longer than this.
 <!--/fps-detalhe-->
 
 - **Game frames** are the ones the game draws. They are what counts here.

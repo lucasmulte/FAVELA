@@ -8,7 +8,7 @@ Repository: https://github.com/lucasmulte/FAVELA
 Download: https://github.com/lucasmulte/FAVELA/releases/latest
 License: GPL-3.0-or-later (engine); launcher distributed in binary form with its terms in the install folder
 Languages: Portuguese (pt-BR) and English
-Current version: 0.7.0
+Current version: 0.7.1
 
 ## What it is
 
@@ -45,7 +45,8 @@ Before the first session the launcher prepares the shaders and the card's pipeli
 ## Status and what was tested
 
 - Working on the project's reference PC (NVIDIA RTX): launcher, installer and one-click update; saves, photos, achievements, mods; ray tracing; DLSS, frame generation, Reflex, HDR; DualSense, Xbox controller, keyboard and mouse.
-- In progress: speed. <!--fps-curta-->About 35 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on 30 December 2026 on a laptop with an RTX 5090, with a build of the 0.7.0 native engine.<!--/fps-curta--> Other PCs will differ.
+- In progress: speed. <!--fps-curta-->About 35 fps of game frames at 4K with ray tracing, DLSS Balanced, in a heavy scene, without frame generation. Measured on 30 December 2026 on a laptop with an RTX 5090, with a build of the 0.7.0 native engine. 0.7.1 has not been measured yet.<!--/fps-curta--> Other PCs will differ.
+- New in 0.7.1: the fixes of Tequila 1.0.1 and 1.1.0 and the improvements of Tequila-FPS in the native engine. Only the automated tests of the code were run; the project did not open this version in the game before publishing. 0.7.0 stays available to go back to.
 - New in 0.7.0: the native engine; an F10 menu with a search, comparison photos and fps at the top; "My controller" with a large drawing; a small window with 148 mods over the game.
 - Not yet tested on real hardware: AMD and Intel cards and AMD processors (none available). Reports from Radeon and Arc users are welcome.
 - Online and co-op: only in your own room or by invitation; public servers are not promised. Not tested between two PCs.

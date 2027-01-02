@@ -2,8 +2,153 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/). O que mudou no **motor** em cada fase está também no `motor/CHANGELOG.md` (herdado dos projetos de origem).
 
+## 0.7.1
+Lançador 0.7.1 + motor <!--motor-0.7.1-->**motor a definir**<!--/motor-->, GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.1/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.1/motor)).
+
+Quem está na 0.6.25 ou mais nova atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
+
+**Motor nativo de PC: o jogo roda direto em DirectX 12, com os shaders preparados antes de jogar.** Esta versão traz para ele os consertos do Tequila 1.0.1 e 1.1.0 e as melhorias novas do Tequila-FPS.
+
+### Leia antes de atualizar
+
+- **Esta versão não foi aberta por nós no jogo antes de publicar.** Só rodamos os testes automáticos do código, e parte dos testes de imagem ficou de fora porque precisa da placa de vídeo livre. Se algo der errado, volte para a 0.7.0 e mande um relato pelo **Reportar problema**.
+- **Ainda não medimos esta versão no jogo.** Não prometemos mais FPS.
+- **O jogo é preparado de novo, uma vez.** O lançador percebe o motor novo sozinho, e o botão JOGAR vira PREPARAR. Clique nele: o jogo é preparado e abre no fim. Leva de meia hora a algumas horas e pode pedir até 11 GB livres. Dá para pausar e continuar.
+
+### Como voltar para a 0.7.0
+
+- No lançador, abra **Configurações** e clique em **Voltar à versão anterior**. O FAVELA guarda a 0.7.0 quando você atualiza pelo botão dele, e copia os seus saves antes de trocar.
+- Ou instale a [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) por cima. Saves, ajustes e mods ficam.
+- Nos dois casos, o jogo é preparado mais uma vez.
+
+### Imagem
+
+- **Brilhos fortes** não estouram mais em volta das luzes.
+- **Postes iluminam a rua de longe** à noite.
+- **Menos rastro em carros e na pista** com o Ray Reconstruction no automático.
+- **Menos pontinhos** em folhas, cabelo e sombras com DLSS.
+- **Luz mais firme nas lojas:** os produtos nas prateleiras não fazem mais a luz em volta piscar.
+- **Plantas piscam menos à noite**, com a luz indireta estável ligada.
+- **Ondas na água rasa** na velocidade certa acima de 30 FPS.
+- **A chuva não começa mais** com o céu ainda limpo, se você usa o conserto da chuva.
+
+### Menos quedas e travadas
+
+- Duas quedas com veículos e uma ao se teleportar foram corrigidas.
+- **RTX 50:** o efeito de vidro quebrando que podia travar a placa fica desligado.
+- **Placas AMD:** as sombras das lâmpadas por ray tracing ficam no nível baixo, porque acima dele a placa podia travar.
+- **Dirigir rápido:** as texturas novas entram aos poucos, e as que você está vendo entram primeiro.
+- **Pouca memória de vídeo:** ajuste próprio para placas de 4 GB, e placas de 12 GB guardam mais texturas prontas.
+- **Preparo dos shaders:** se o driver recusar tudo, ele para e diz o que fazer, em vez de recomeçar sem fim.
+
+### Processador
+
+- Entraram as melhorias novas do **Tequila-FPS**, que tiram trabalho do processador. Segundo o autor, elas não mudam a imagem. Ele mediu, numa RTX 4090 com Ryzen, menos quadros lentos que no Tequila 1.0.0. É a medida dele, na versão dele, não a nossa.
+
+### Menus
+
+- **Profundidade de campo só nas cenas:** opção nova no F10.
+- **Modo foto:** os painéis do FAVELA somem da tela e da foto, e a imagem mantém a qualidade do jogo.
+- **Sair do jogo**, no menu de pausa, abre a pergunta do próprio jogo.
+- **Exportar ajustes:** o arquivo leva a data e a hora, e um não apaga o outro.
+
+### Ainda não foi provado
+
+- **Tudo desta lista, no jogo.** Os consertos vêm dos autores do Tequila e do Tequila-FPS. Nós só rodamos os testes do código.
+- **Placas AMD e Intel, e processadores AMD:** sem teste nosso.
+- **Online e co-op:** jogue pela sua própria sala ou por convite. Nesta versão, nada disso foi testado.
+- O que já faltava provar na [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) continua faltando.
+
+Se o motor novo não abrir no seu PC, o lançador diz o motivo e usa o motor de reserva, que é o mesmo da 0.7.0.
+
+### Obrigado a quem fez
+
+Esta versão existe por causa do **Tequila**, de recompdev, e do **Tequila-FPS**, de Skalle-Per (GPL-3.0), e de todos que mandaram consertos para eles. Quem trouxe o quê está em [CREDITOS.md](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md).
+
+### Instalar
+
+Baixe o `FAVELA-Setup-0.7.1.exe`. O instalador não tem assinatura digital, então o Windows pode mostrar um aviso. O SHA-256 está nesta página, para você conferir o arquivo. Você precisa da sua própria cópia do jogo, obtida legalmente: não há arquivo do jogo aqui nem no instalador.
+
+Motor nativo, commit `32e435d`. Motor de reserva **FAVELA-50**, commit `2d17f32`, sem mudança.
+
+### ☕ Apoie o FAVELA
+
+O FAVELA é grátis e continua grátis. Se ele fez seu jogo rodar melhor e você quiser ajudar a manter o trabalho, pode me pagar um café: https://ko-fi.com/favelaa. Obrigado!
+
+### English
+
+From 0.6.25 or newer, update with one click in the launcher. Saves, settings and mods stay as they are.
+
+**A native PC engine: the game runs straight on DirectX 12, with the shaders prepared before you play.** This version brings it the fixes of Tequila 1.0.1 and 1.1.0 and the new improvements of Tequila-FPS.
+
+**Read before you update**
+
+- **We did not open it in the game before publishing.** We only ran the automated tests of the code, and part of the picture tests was left out because they need a free graphics card. If something goes wrong, go back to 0.7.0 and send us a report with **Report a problem**.
+- **We have not measured this version in the game yet.** We do not promise more FPS.
+- **The game is prepared again, once.** The launcher notices the new engine by itself, and the PLAY button becomes PREPARE. Click it: the game is prepared and opens when it is done. It takes from half an hour to a few hours and may need up to 11 GB free. You can pause and go on later.
+
+**How to go back to 0.7.0**
+
+- In the launcher, open **Settings** and click **Go back to the previous version**. FAVELA keeps 0.7.0 when you update with its button, and copies your saves before it changes anything.
+- Or install [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) over it. Saves, settings and mods stay.
+- Either way, the game is prepared once more.
+
+**Picture**
+
+- **Bright highlights** no longer blow out around lights.
+- **Street lamps light the road from afar** at night.
+- **Less ghosting on cars and on the road** with Ray Reconstruction on automatic.
+- **Fewer dots** in leaves, hair and shadows with DLSS.
+- **Steadier light in shops:** goods on the shelves no longer make the light around them flicker.
+- **Plants flicker less at night**, with steady indirect light on.
+- **Waves in shallow water** move at the right speed above 30 FPS.
+- **Rain no longer starts** under a sky that is still clear, if you use the rain fix.
+
+**Fewer crashes and stutters**
+
+- Two crashes with vehicles and one when teleporting are fixed.
+- **RTX 50:** the breaking glass effect that could hang the card is off.
+- **AMD cards:** ray-traced lamp shadows stay at the low level, because above it the card could hang.
+- **Driving fast:** new textures come in little by little, and the ones you are looking at come first.
+- **Little video memory:** a setting of its own for 4 GB cards, and 12 GB cards keep more textures ready.
+- **Shader preparation:** if the driver refuses everything, it stops and says what to do, instead of starting over without end.
+
+**Processor**
+
+- The new improvements of **Tequila-FPS** are in. They take work off the processor and, according to its author, do not change the picture. The author measured fewer slow frames than in Tequila 1.0.0, on an RTX 4090 with a Ryzen. That is their measurement, in their version, not ours.
+
+**Menus**
+
+- **Depth of field in cutscenes only:** a new choice in F10.
+- **Photo mode:** FAVELA's panels leave the screen and the photo, and the picture keeps the quality of play.
+- **Exit game**, in the pause menu, opens the game's own question.
+- **Exporting settings:** the file carries the date and time, and one does not overwrite another.
+
+**Not proven yet**
+
+- **Everything on this list, in the game.** The fixes come from the authors of Tequila and Tequila-FPS. We only ran the tests of the code.
+- **AMD and Intel graphics cards, and AMD processors:** not tested by us.
+- **Online and co-op:** play in your own room or by invitation. None of it was tested in this version.
+- What was still to be proven in [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) still is.
+
+If the new engine does not open on your PC, the launcher says why and uses the reserve engine, which is the same as in 0.7.0.
+
+**Thanks to those who made it**
+
+This version exists because of **Tequila**, by recompdev, and **Tequila-FPS**, by Skalle-Per (GPL-3.0), and of everyone who sent them fixes. Who brought what is in [CREDITOS.md](https://github.com/lucasmulte/FAVELA/blob/main/CREDITOS.md).
+
+**Install**
+
+Download `FAVELA-Setup-0.7.1.exe`. The installer is not digitally signed, so Windows may show a warning. Its SHA-256 is on this page, so you can check the file. You need your own copy of the game, obtained legally: there are no game files here or in the installer.
+
+Native engine, commit `32e435d`. Reserve engine **FAVELA-50**, commit `2d17f32`, unchanged.
+
+**☕ Support FAVELA**
+
+FAVELA is free and stays free. If it made your game run better and you want to help keep the work going, you can buy me a coffee: https://ko-fi.com/favelaa. Thank you!
+
 ## 0.7.0
-Lançador 0.7.0 + motor <!--motor-0.7.0-->FAVELA nativo (commit [`2362a1c`](motor-nativo/LEIA-ME-FAVELA.md)) e, de reserva, o **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->, GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.0/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.0/motor)).
+Lançador 0.7.0 + motor FAVELA nativo (commit [`2362a1c`](https://github.com/lucasmulte/FAVELA/tree/v0.7.0/motor-nativo)) e, de reserva, o **FAVELA-50** (commit [`2d17f32`](https://github.com/lucasmulte/FAVELA/tree/v0.7.0/motor)), GPL-3.0 (código-fonte: [nativo](https://github.com/lucasmulte/FAVELA/tree/v0.7.0/motor-nativo) e [reserva](https://github.com/lucasmulte/FAVELA/tree/v0.7.0/motor)).
 
 Quem está na 0.6.25 ou mais nova atualiza com um clique no lançador. Saves, ajustes e mods ficam como estão.
 

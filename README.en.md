@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.7.0" src="https://img.shields.io/badge/version-0.7.0-107c10">
+  <img alt="Version 0.7.1" src="https://img.shields.io/badge/version-0.7.1-107c10">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-2d7d9a">
   <img alt="Engine licensed under GPL-3.0" src="https://img.shields.io/badge/engine-GPL--3.0-2f6fb5">
 </p>
@@ -70,7 +70,7 @@ Windows may warn that the installer is not signed: choose *More info > Run anywa
 ## Performance
 
 <!--fps-frase-->
-**About 35 frames per second at 4K, with ray tracing, in a heavy scene.** These are the game's own frames, without frame generation.<!--/fps-frase-->
+**About 35 frames per second at 4K, with ray tracing, in a heavy scene.** These are the game's own frames, without frame generation, measured with 0.7.0. 0.7.1 has not been measured yet.<!--/fps-frase-->
 
 <!--fps-tabela-->
 | What we measured | Result |
@@ -80,7 +80,7 @@ Windows may warn that the installer is not signed: choose *More info > Run anywa
 | Picture | 4K, ray tracing on, DLSS Balanced |
 | Frame generation | off |
 | PC | laptop with an RTX 5090 and a Core Ultra 9 290HX Plus |
-| Version | the 0.7.0 native engine, in a build of 30 December 2026; the final one was not compared again |
+| Version | the 0.7.0 native engine, in a build of 30 December 2026; the final one was not compared again, and 0.7.1 has not been measured yet |
 <!--/fps-tabela-->
 
 This is a single PC and a single scene; your result will differ. Frame generation puts more frames on the screen but does not make the game faster, so it is not counted here. See [how we measure](docs/PERFORMANCE.md), or use the launcher's **BENCHMARK** button to measure your own PC.
@@ -120,7 +120,15 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 
 ## What's new
 
-**Version 0.7.0**, with the engine <!--motor-0.7.0-->FAVELA native (commit [`2362a1c`](motor-nativo/LEIA-ME-FAVELA.md)) and, in reserve, **FAVELA-50** (commit [`2d17f32`](motor/LEIA-ME-FAVELA.md))<!--/motor-->:
+**Version 0.7.1**, with the engine <!--motor-0.7.1-->**motor a definir**<!--/motor-->:
+
+- **The fixes of Tequila 1.0.1 and 1.1.0 and the improvements of Tequila-FPS** in the native engine: picture, video memory, crashes and processor work.
+- **We did not open it in the game before publishing**, and we have not measured this version yet. We do not promise more FPS.
+- **The game is prepared again, once**, which takes from half an hour to a few hours. The launcher tells you, and the PLAY button becomes PREPARE until it is ready.
+- **Trouble?** In Settings, click **Go back to the previous version**, or install [0.7.0](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) over it. Then send us a report.
+- **Reserve engine:** the same as in 0.7.0.
+
+In 0.7.0:
 
 - **A native PC engine:** the game runs straight on DirectX 12, with the shaders prepared before you play.
 - **Faster in the busy city:** 28.7 ms per frame, against 39.4 ms in 0.6.33, and the worst 1% was halved. That was an earlier build of the native engine, on a single PC; the final one was not compared again.
@@ -132,7 +140,8 @@ The full list is in [Features](docs/FEATURES.md). <a id="known-issues"></a>Today
 - **Bringing saves** is safer with the other program open.
 - **Online:** only in your own room and by invitation. **AMD and Intel:** not tested; we tested only on an NVIDIA.
 
-In 0.6.33:
+<details>
+<summary>What came in 0.6.33</summary>
 
 - **Each character always in the same voice:** when the subtitles are read aloud, Jason has his, Lucia has hers, and the others share the rest. One click in the launcher downloads the four voices (about 280 MB), which speak Portuguese only. Lucia's (Dii, by TigreGotico, CC BY-NC-ND 4.0) is for personal use only, not for commercial use.
 - **Reading speed fixed:** above 110%, the reading now comes very close to the speed you chose.
@@ -141,7 +150,7 @@ In 0.6.33:
 - **Fuller medium ray tracing:** more moving objects in reflections and shadows, in Series X mode and on cards with more than 10 GB. It uses more video memory and has not been measured yet.
 - **Mods and online updated**, and fewer pauses in the F10 menu.
 
-This version does not promise more FPS.
+</details>
 
 <details>
 <summary>What came in 0.6.32</summary>
@@ -207,7 +216,7 @@ This version does not promise more FPS.
 
 **The first preparation of this version is long:** from half an hour to a few hours, once.
 
-Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.0) and the [changelog](CHANGELOG.md).
+Everything that changed is in the [release notes](https://github.com/lucasmulte/FAVELA/releases/tag/v0.7.1) and the [changelog](CHANGELOG.md).
 
 <a id="problems"></a>
 
@@ -244,7 +253,7 @@ FAVELA is free for everyone and stays that way. If you want to help, it is optio
 The engine is **GPL-3.0-or-later** and exists thanks to the community's free projects: VIctory, larp, ReLarpory, Darner, VODKA and many others. **Every name, with what each one brought, is in [CREDITOS.md](CREDITOS.md) and, for the benchmark places, in [motor/CREDITOS.md](motor/CREDITOS.md).**
 
 <!--creditos-versao-->
-From 0.6.28 to 0.6.30: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage. In 0.6.33: PengVIn, Darner, VODKA and vodka-continued, Tequila, Leonida, QFV, LarpCity, LarpSandwich and champagne, larp-more-better, NEAT and Clancy; voices from Piper (Rhasspy) and from TigreGotico, published by OpenVoiceOS; ViceHook, FasterMP, AVIator and PortWatch. In 0.7.0, the native engine: Tequila-FPS, Mandy (Leonida), PengVIn, Darner, VODKA, NEAT, Clancy, Hustler AMD, kelvaroq, Suspect, Xiaohu Native, larpcity, WingVIn, XTrainerVI, ReVIctory, VilocityMod, ScriptHook VI (modpapi) and VISE (letilav0).<!--/creditos-versao-->
+From 0.6.28 to 0.6.30: zeldapkmn, Darner, VIda, VI-Patch by ZiZc3, VGLALALA, aqu1nex, larp-nerr, larpcity and skuza-oss/vodka; for the benchmark places, AvixWinner, kylepelham, gtadb.org and Open GTA 6 Map (CC BY 4.0). New: larp-more-better and Beer; VODKA 0.9.0 and whoever made each fix brought from it; VI-Ultrawide by outcome (screen shape); Larp Universal Rain Fix by KetcappDev, with Enlil, kGierek and CUWF (rain); VISE by letilav0 (subtitles); VIctory Bogdy (settings by brand); PengVIn; Kelvaroq; and VIrage. In 0.6.33: PengVIn, Darner, VODKA and vodka-continued, Tequila, Leonida, QFV, LarpCity, LarpSandwich and champagne, larp-more-better, NEAT and Clancy; voices from Piper (Rhasspy) and from TigreGotico, published by OpenVoiceOS; ViceHook, FasterMP, AVIator and PortWatch. In 0.7.0 and 0.7.1, the native engine: Tequila (recompdev), Tequila-FPS (Skalle-Per), Mandy (Leonida), PengVIn, Darner, VODKA, NEAT, Clancy, Hustler AMD, kelvaroq, Suspect, Xiaohu Native, larpcity, WingVIn, XTrainerVI, ReVIctory, VilocityMod, ScriptHook VI (modpapi) and VISE (letilav0).<!--/creditos-versao-->
 
 The source matching the installer is in [`motor-nativo/`](motor-nativo/) and, for the reserve engine, in [`motor/`](motor/), each at the commit given in its `LEIA-ME-FAVELA.md` ([native](motor-nativo/LEIA-ME-FAVELA.md), [reserve](motor/LEIA-ME-FAVELA.md)). The launcher is distributed as a binary, with its terms in the installation's `licenses` folder. The NVIDIA (DLSS, Reflex, Streamline) and AMD (FidelityFX) components are official and follow their own licences. The Manrope font uses the SIL OFL 1.1.
 

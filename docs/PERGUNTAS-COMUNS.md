@@ -2,7 +2,7 @@
 
 *[English version](FAQ.md)*
 
-Respostas curtas para o que mais aparece, conferidas para a versão 0.7.0. Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
+Respostas curtas para o que mais aparece, conferidas para a versão 0.7.0 (a 0.7.1 mudou só o motor nativo). Se a sua dúvida não estiver aqui, veja [Como reportar um problema](#como-reportar-um-problema).
 
 - [O meu PC roda?](#o-meu-pc-roda)
 - [O jogo não abre](#o-jogo-não-abre)
@@ -33,7 +33,7 @@ Respostas curtas para o que mais aparece, conferidas para a versão 0.7.0. Se a 
 
 Só medimos **um PC**, então não dá para prometer nada para os outros.
 
-- **O que medimos:** <!--fps-curta-->Cerca de 35 fps do jogo em 4K com ray tracing, DLSS Equilibrado, numa cena pesada, sem geração de quadros. Medido em 30/12/2026 num notebook com RTX 5090, com uma montagem do motor nativo da 0.7.0.<!--/fps-curta--> Esse notebook tem a RTX 5090 Laptop de 24 GB, o Core Ultra 9 290HX Plus e 64 GB de RAM. Outros PCs não foram medidos.
+- **O que medimos:** <!--fps-curta-->Cerca de 35 fps do jogo em 4K com ray tracing, DLSS Equilibrado, numa cena pesada, sem geração de quadros. Medido em 30/12/2026 num notebook com RTX 5090, com uma montagem do motor nativo da 0.7.0. A 0.7.1 ainda não foi medida.<!--/fps-curta--> Esse notebook tem a RTX 5090 Laptop de 24 GB, o Core Ultra 9 290HX Plus e 64 GB de RAM. Outros PCs não foram medidos.
 - **O que é obrigatório:** Windows 11 de 64 bits e uma placa de vídeo com DirectX 12 e "barreiras avançadas" (um recurso do driver). Sem isso, o jogo não abre.
 - **O que o motor nativo também usa:** Resizable BAR ligado na BIOS, mesh shaders, Windows 11 24H2 e processador com AVX2. Se faltar algo, o lançador diz o motivo e o jogo abre com o motor anterior, que vai junto como reserva.
 - **PCs mais fracos, placas AMD e Intel:** não testamos. O jogo pesa muito no processador.
@@ -243,7 +243,7 @@ Quando sai uma versão nova, o lançador avisa. Clique em **Atualizar agora**: e
 
 Se piorar, use **Voltar à versão anterior** no lançador e [conte o que aconteceu](#como-reportar-um-problema).
 
-Depois de atualizar, o jogo pode precisar ser preparado de novo antes de abrir. O lançador avisa. Para a 0.7.0, esse preparo é o do motor novo e leva de meia hora a algumas horas.
+Depois de atualizar, o jogo pode precisar ser preparado de novo antes de abrir. O lançador avisa. Foi assim na 0.7.0, com o motor novo, e é assim na 0.7.1: uma vez, de meia hora a algumas horas. Voltar à versão anterior também pede outro preparo.
 
 ## Tem voz em português?
 
